@@ -152,6 +152,36 @@ fn line_color(scene: &crate::gpu::GpuScene, line: &[u8]) -> [u8; 4] {
     scene.palette.get(crate::gpu::PaletteIndex(index)).unwrap_or([0; 4])
 }
 
+#[test]
+fn projected_centerline_has_the_same_dashes_and_dots_as_a_drawn_centerline() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane":"XY","name":"Guide"})).unwrap();
+    app.run("sketch.line", json!({"points":[[0,0],[40,0]],"ids":["guide"]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sketch.create", json!({"plane":"XY","offset":5})).unwrap();
+    let linked = app.run("sketch.project", json!({"refs":[{"sketch":"Guide","curve":"guide"}]})).unwrap()["links"][0]["curves"][0].clone();
+    app.run("sketch.line", json!({"points":[[0,10],[40,10]],"ids":["drawn"],"infer":false})).unwrap();
+    app.run("sketch.centerline", json!({"curves":[linked,"drawn"],"value":true})).unwrap();
+
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
+    // Both lines span the same x coordinates. Compare the start and end of every painted stroke.
+    let spans = |color| {
+        scene
+            .overlay
+            .as_chunks::<{ crate::gpu::LINE_SIZE }>()
+            .0
+            .iter()
+            .filter(|line| line_color(&scene, &line[..]) == super::c4(color))
+            .map(|line| (f32::from_le_bytes(line[0..4].try_into().unwrap()), f32::from_le_bytes(line[12..16].try_into().unwrap())))
+            .collect::<Vec<_>>()
+    };
+    let tokens = solidcraft_theme::Tokens::get();
+    let drawn = spans(tokens.sketch_centerline);
+    assert!(drawn.len() >= 2 && drawn[0].1 - drawn[0].0 > drawn[1].1 - drawn[1].0, "expected a dash followed by a dot: {drawn:?}");
+    assert_eq!(spans(tokens.sketch_projected), drawn);
+}
+
 /// The first vertex's palette index and its colour.
 fn first_vertex(scene: &crate::gpu::GpuScene, vertices: &[u8]) -> (u32, Option<[u8; 4]>) {
     let index = vertices.get(24..28).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes);
@@ -834,6 +864,29 @@ fn vertex_markers_follow_the_edges_display_mode() {
         let corners: std::collections::HashSet<_> = front.iter().map(|(p, _)| *p).collect();
         assert_eq!(corners.len(), front.len(), "style {style}: each corner once");
         assert!(front.iter().all(|(_, c)| Some(*c) == edge), "style {style}: markers in the edge colour");
+    }
+}
+
+/// #18508: a ball cut through by a slot with walls at x = ±7 and its roof at z = 4.5 is marked at
+/// the roof's four corners alone, two on each wall: not where the ball's seam ends on the +7
+/// wall's rim, which is one edge to the user though the record holds it in two pieces, nor where
+/// the roof's rims run on through a vertex of their own.
+#[test]
+fn vertex_markers_leave_out_where_a_seam_splits_a_rim() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.run("solid.sphere", json!({"center": [0, 0, 12.5], "radius": 12.5})).unwrap();
+    app.run("solid.box", json!({"corner": [-7, -30, -4.5], "length": 14, "width": 60, "height": 9, "operation": "cut"})).unwrap();
+    app.preferences.vertex_markers = true;
+    app.ui.visual_style = 0;
+    let scene = build_scene(&app).merged();
+    let (records, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+    let xs: Vec<f32> =
+        records.iter().filter(|r| r[..12] == r[12..24] && r[31] & 0x80 != 0).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect();
+    assert_eq!(xs.len(), 4, "{xs:?}");
+    for x in [7.0f32, -7.0] {
+        assert_eq!(xs.iter().filter(|m| (**m - x).abs() < 1e-4).count(), 2, "x = {x}: {xs:?}");
     }
 }
 

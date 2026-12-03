@@ -501,6 +501,13 @@ pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
     (enter, changed)
 }
 
+/// Plain single-line field that also accepts horizontal wheel and trackpad input.
+/// Returns (Enter, changed). Tokens: `same as field`.
+pub fn scrollable_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
+    let (enter, changed, _) = editor_with(ui, value, hint, false, 0.0, |ui, edit| scroll_text_edit(ui, row_height(), false, edit.clip_text(false)));
+    (enter, changed)
+}
+
 /// Plain field reserving trailing space for an in-field value such as a counter.
 pub fn text_field_reserving(ui: &mut Ui, value: &mut String, hint: &str, reserve: f32) -> (bool, Response) {
     let (enter, _, response) = editor_reserving(ui, value, hint, false, reserve);
@@ -535,18 +542,71 @@ pub fn focused_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> bool {
 pub fn multiline_text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String) -> Response {
     super::layout::sized_row(ui, label, row_height() * 3.0, |ui| {
         let t = Tokens::get();
-        let mut response = ui.add_sized(
-            vec2(dimension(ui.available_width()), row_height() * 3.0),
-            text_input(egui::TextEdit::multiline(value))
-                .id(id)
-                .desired_rows(3)
-                .font(egui::FontId::monospace(t.font_label))
-                .background_color(t.input_fill()),
-        );
+        let edit = text_input(egui::TextEdit::multiline(value)).id(id).desired_rows(3).font(egui::FontId::monospace(t.font_label));
+        let mut response = scroll_text_edit(ui, row_height() * 3.0, true, edit);
         super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
         publish(ui, &response, egui::Role::TextInput);
         response
     })
+}
+
+/// The viewport owns the field chrome; only the editable text and caret scroll.
+fn scroll_text_edit(ui: &mut Ui, height: f32, multiline: bool, edit: egui::TextEdit<'_>) -> Response {
+    use egui::scroll_area::{DragScroll, ScrollBarVisibility, ScrollSource};
+
+    let t = Tokens::get();
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        let size = vec2(dimension(ui.available_width()), height);
+        let rect = egui::Rect::from_min_size(ui.cursor().min, size);
+        ui.set_clip_rect(ui.clip_rect().intersect(rect));
+        ui.painter().rect_filled(rect, t.control_radius, t.input_fill());
+        // Don't turn vertical wheel input into horizontal motion (or vice versa).
+        ui.style_mut().always_scroll_the_only_direction = false;
+        let area = if multiline {
+            egui::ScrollArea::vertical()
+        } else {
+            egui::ScrollArea::horizontal().scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        };
+        let mut response = area
+            .max_width(size.x)
+            .max_height(size.y)
+            .min_scrolled_width(0.0)
+            .min_scrolled_height(0.0)
+            .auto_shrink(false)
+            .animated(false)
+            // A pointer drag belongs to text selection, not scrolling the viewport.
+            .scroll_source(ScrollSource { drag: DragScroll::Never, ..Default::default() })
+            .show(ui, |ui| {
+                let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(t.form_inset.round() as i8, 0));
+                let width = dimension(ui.available_width());
+                // `add_sized` centres overflowing widgets; grow from the top left instead.
+                let reveal_caret = ui.input(|input| input.key_pressed(egui::Key::Home) || input.key_pressed(egui::Key::End));
+                let output = edit.frame(frame).desired_width(width).min_size(vec2(width, height)).show(ui);
+                if reveal_caret
+                    && output.response.has_focus()
+                    && let Some(cursor) = output.cursor_range
+                {
+                    // TextEdit requests scrolling on cursor changes. Home or End must also
+                    // reveal a caret that was already at the boundary before a wheel scroll.
+                    let origin = output.galley_pos.to_vec2() - vec2(output.galley.rect.left(), 0.0);
+                    let caret = output.galley.pos_from_cursor(cursor.primary).translate(origin);
+                    let axis = usize::from(multiline);
+                    let clip = ui.clip_rect();
+                    if caret.min[axis] < clip.min[axis] || caret.max[axis] > clip.max[axis] {
+                        ui.scroll_to_rect(caret, None);
+                    }
+                }
+                output.response.response
+            })
+            .inner;
+        let visuals = ui.visuals();
+        let stroke = if response.has_focus() { visuals.selection.stroke } else { visuals.widgets.style(&response).bg_stroke };
+        ui.painter().rect_stroke(rect, t.control_radius, stroke, egui::StrokeKind::Inside);
+        // Keep the text editor's ID and events, but anchor menus and scenario handles to the viewport.
+        response.rect = rect;
+        response
+    })
+    .inner
 }
 
 /// Supplied entry in a searchable dropdown. Handles are optional stable application aliases.
@@ -1187,15 +1247,25 @@ fn editor(ui: &mut Ui, value: &mut String, hint: &str, completion: bool) -> (boo
 
 /// `editor` whose text stops `reserve` points short of its right edge, for controls drawn there.
 fn editor_reserving(ui: &mut Ui, value: &mut String, hint: &str, completion: bool, reserve: f32) -> (bool, bool, Response) {
+    editor_with(ui, value, hint, completion, reserve, |ui, edit| ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit))
+}
+
+fn editor_with(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    completion: bool,
+    reserve: f32,
+    show: impl FnOnce(&mut Ui, egui::TextEdit<'_>) -> Response,
+) -> (bool, bool, Response) {
     let t = Tokens::get();
-    let width = dimension(ui.available_width());
     let font = egui::FontId::monospace(t.font_label);
     let mut edit = text_input(egui::TextEdit::singleline(value)).hint_text(hint).font(font).background_color(t.input_fill()).clip_text(true);
     if reserve > 0.0 {
         let inset = t.form_inset.round() as i8;
         edit = edit.margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 });
     }
-    let mut response = ui.add_sized(vec2(width, row_height()), edit);
+    let mut response = show(ui, edit);
     if response.has_focus() {
         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("sc_focused_editor"), response.id));
     }
@@ -1350,6 +1420,45 @@ pub fn dropdown_picked(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&
         }
     });
     picked
+}
+
+/// [`dropdown`] over a long list, its options under group headings, that opens with its current
+/// choice in the middle of its view, the options on either side of it shown ([`dropdown`] always
+/// opens at the top of its list). `headings` puts a heading over the option at its index; headings
+/// and options are translated. The choice is brought into view once, as the list opens, and the
+/// list scrolls freely after that. Its options are published as [`dropdown`]'s are
+/// (`dialog:<row>:<option>`), and the part of the list in view as `dialog:list:<row>`. Tokens:
+/// dropdown tokens, the menu heading's.
+pub fn dropdown_grouped(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], headings: &[(usize, &str)]) -> Response {
+    let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
+    let row = label(ui).to_string();
+    // Whether the list was open the frame before.
+    let was_open = ui.make_persistent_id((id, "open"));
+    let revealed = ui.ctx().data(|d| d.get_temp::<bool>(was_open)).unwrap_or(false);
+    let mut open = false;
+    let trigger = dropdown_menu(ui, id, text, |ui| {
+        open = true;
+        // As wide as its widest heading: a heading is drawn, not laid out, so it would not widen
+        // the list as a long option does, and would run past its edge.
+        let widest = headings.iter().map(|(_, heading)| crate::Menu::heading_width(ui, heading)).fold(0.0, f32::max);
+        ui.set_min_width(widest);
+        solidcraft_ui_registry::publish_rect(&format!("dialog:list:{row}"), ui.clip_rect());
+        for (index, option) in options.iter().enumerate() {
+            for (_, heading) in headings.iter().filter(|(at, _)| *at == index) {
+                crate::Menu::heading(ui, heading);
+            }
+            let response = ui.selectable_value(&mut *selected, index, solidcraft_ui_text::tr_label(option));
+            solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{option}"), response.rect);
+            if !revealed && index == *selected && !ui.clip_rect().contains_rect(response.rect) {
+                response.scroll_to_me_animation(Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+                // The list is laid out again where it opens, in the same frame: it is never shown,
+                // nor its options published, at the top first.
+                ui.ctx().request_discard("a long list opens at its choice");
+            }
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(was_open, open));
+    trigger
 }
 
 /// Dropdown with caller-supplied kit choices/actions, including disabled entries and stable
@@ -1550,17 +1659,34 @@ pub fn selection_field(ui: &mut Ui, text: &str, options: Selection) -> Response 
 
 /// Paired values with compact captions and optional independent scenario/accessibility names.
 pub fn value_pair(ui: &mut Ui, label: &str, values: [&mut String; 2], axes: [&str; 2], names: Option<[&str; 2]>) -> bool {
-    let names = names.unwrap_or(axes);
+    paired_fields(ui, label, values, axes, names.unwrap_or(axes), |ui, value, _| field(ui, value))
+}
+
+/// A pair of plain text fields, with the control column shared evenly.
+pub fn text_pair(ui: &mut Ui, label: &str, values: [&mut String; 2], names: [&str; 2], hints: [&str; 2]) -> bool {
+    paired_fields(ui, label, values, ["", ""], names, |ui, value, index| text_field(ui, value, hints[index]).0)
+}
+
+fn paired_fields(
+    ui: &mut Ui,
+    label: &str,
+    values: [&mut String; 2],
+    axes: [&str; 2],
+    names: [&str; 2],
+    mut show: impl FnMut(&mut Ui, &mut String, usize) -> bool,
+) -> bool {
     let t = Tokens::get();
     super::row(ui, label, |ui| {
         let width = ((dimension(ui.available_width()) - t.space_8) / 2.0).max(0.0);
         let mut enter = false;
         ui.spacing_mut().item_spacing.x = t.space_8;
-        for ((axis, value), name) in axes.into_iter().zip(values).zip(names) {
+        for (index, ((axis, value), name)) in axes.into_iter().zip(values).zip(names).enumerate() {
             ui.allocate_ui_with_layout(vec2(width, row_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                ui.label(RichText::new(axis).size(t.font_label).color(t.dialog_label));
-                enter |= super::layout::named_control(ui, name, |ui| field(ui, value));
+                if !axis.is_empty() {
+                    ui.label(RichText::new(axis).size(t.font_label).color(t.dialog_label));
+                }
+                enter |= super::layout::named_control(ui, name, |ui| show(ui, value, index));
             });
         }
         enter

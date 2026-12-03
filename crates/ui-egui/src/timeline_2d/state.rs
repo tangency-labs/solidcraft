@@ -86,7 +86,27 @@ impl Default for Timeline2DState {
 
 pub const STATE_ID: &str = "sc_timeline_2d_state";
 
+/// Elasticity requires a positively identified continuous gesture. Some
+/// adapters report both pixel wheel steps and trackpads as Point/Unknown.
+/// Keep point-sized movement for those events, but stop them at the edges.
+pub(super) fn discrete_wheel(unit: egui::MouseWheelUnit, source: egui::MouseWheelSource) -> bool {
+    unit != egui::MouseWheelUnit::Point || !matches!(source, egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum)
+}
+
 impl Timeline2DState {
+    /// Apply a vertical wheel delta, with elastic overscroll only for continuous input.
+    pub(super) fn scroll_wheel_y(&mut self, delta: f32, max_scroll: f32, discrete: bool) {
+        let target = self.scroll_y - delta;
+        self.scroll_y = target.clamp(0.0, max_scroll);
+        self.overscroll_y = if discrete {
+            0.0
+        } else if target != self.scroll_y {
+            (target - self.scroll_y) * 0.35
+        } else {
+            self.overscroll_y * 0.85
+        };
+    }
+
     /// Computes the storage ID scoped to a specific design UID.
     pub fn state_id(doc_uid: Option<u64>) -> egui::Id {
         match doc_uid {
@@ -262,6 +282,8 @@ impl Timeline2DState {
         let title = tr!("ui.timeline_2d_group_tip_title", name = group_name, count = &count);
         let mut tip = format!("{title}\n{step_range} • {status}\n\n{}\n", tr!("ui.timeline_2d_group_tip_features"));
         for (step, name, comp) in features {
+            let name = crate::i18n::tr_name(name);
+            let comp = crate::i18n::tr_name(comp);
             tip.push_str(&format!("  • [{step:02}] {name} ({comp})\n"));
         }
         tip.push('\n');

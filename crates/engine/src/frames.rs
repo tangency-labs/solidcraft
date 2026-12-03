@@ -107,7 +107,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // turns a bare direction (including X, Y or Z by name, #21098) as `PrimitiveAxis` does.
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
         "solid.fillet" | "solid.chamfer" => &[("edges", Picks), ("body", Body)],
-        "solid.hole" => &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body)],
+        "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
+        "solid.hole" => {
+            &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
+        }
         "solid.scale" => &[("origin", Make), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
@@ -835,10 +838,12 @@ pub(crate) fn picked_world(point: Vec3, nth: usize) -> Option<Vec3> {
     PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).map(|p| p.world))
 }
 
-/// Forget the picks of the last command: a new one starts with none.
-pub(crate) fn forget_picks() {
+/// Start a command with picks from the viewport and map them into their components' frames.
+pub(crate) fn prepare_world_picks(s: &Session, id: &str, params: &Value) -> crate::Result<Option<Value>> {
     PICKS.with(|picks| picks.borrow_mut().clear());
     BOX_NAMES.with(|names| names.borrow_mut().clear());
+    refuse_posed_picks(s, id, params)?;
+    to_local(s, id, params)
 }
 
 /// Did this module map the running command's coordinates? (Otherwise a new feature's geometry
@@ -1133,8 +1138,7 @@ fn kept_picks<'a>(id: &str, params: &'a Value, out: &mut Vec<KeptPick<'a>>) {
 /// pose. A flexible occurrence of a linked subassembly shows its own copy of the occurrences
 /// inside it where its joints stand (`Assembly::poses`), while a feature reads every body where
 /// the design has it: the reference would be looked for where the body is not shown, and miss
-/// it or find another. Asked once, for the outermost command, before its picks are mapped:
-/// every one of them is still where it was picked.
+/// it or find another. Check before mapping the picks, while each still names the shown placement.
 ///
 /// A pick is refused when every placement that has a face there is posed
 /// (`Document::path_is_posed`): one that also lies on a body standing as designed means that
@@ -1510,6 +1514,9 @@ fn map_local_with_input(
     }
     // Exact face capture retains the original world pick and occurrence identity; an explicit
     // plane with `frame: "component"` is already in the component's own coordinates (#6000).
+    if id == "solid.mirror" && params.get("plane").and_then(|plane| plane.get("face")).is_some() {
+        return None;
+    }
     if matches!(id, "sketch.create" | "sketch.redefine" | "mesh.section_stack")
         && (params.get("plane").and_then(|plane| plane.get("face")).is_some() || params.get("frame").and_then(Value::as_str) == Some("component"))
     {
@@ -1581,6 +1588,54 @@ fn map_local_with_input(
     let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     let mut out: Map<String, Value> = obj.clone();
+    // A literal start in free space belongs to the active component. With a named body, leave
+    // the old pick in that body's frame when the position is actually on a placed face.
+    let free_hole_position = id == "solid.hole"
+        && (obj.get("from_position").and_then(Value::as_bool) == Some(true)
+            || (obj.get("direction").is_some_and(|v| !v.is_null())
+                && (obj.get("depth").is_some_and(|v| !v.is_null()) || obj.contains_key("to"))
+                && obj.get("position").is_some_and(|position| {
+                    position.as_array().is_some_and(|coordinates| coordinates.iter().any(Value::is_string))
+                        || (body.is_some() && crate::params::vec3(position).is_some_and(|p| frame_at(s, world, &m.f, p, None, None).is_none()))
+                })));
+    if id == "solid.vertex_chamfer"
+        && obj.get("body").is_none_or(Value::is_null)
+        && let Some(verts) = obj.get("vertices").and_then(Value::as_array)
+        && (1..=1000).contains(&verts.len())
+    {
+        let mut owners: Vec<String> = Vec::new();
+        for item in verts {
+            let pick_body = item.get("body").and_then(Value::as_str);
+            let Some(p) = crate::params::vec3(item).or_else(|| ["point", "vertex"].iter().find_map(|k| item.get(*k).and_then(crate::params::vec3)))
+            else {
+                continue;
+            };
+            let Some((_, names)) = frame_at(s, world, &m.f, p, pick_body, None) else {
+                continue;
+            };
+            if names.len() > 1 {
+                let list = crate::cmd::and_list(&names, 4);
+                refuse(format!("[{}, {}, {}] lies on {} bodies, {list}: name the one to chamfer with `body`", p.x, p.y, p.z, names.len()));
+                return None;
+            }
+            if let [owner] = names.as_slice()
+                && !owners.contains(owner)
+            {
+                owners.push(owner.clone());
+            }
+        }
+        if owners.len() > 1 {
+            let list = crate::cmd::and_list(&owners, 4);
+            refuse(format!("the picks lie on {} bodies, {list}: chamfer each body in a command of its own, naming it with `body`", owners.len()));
+            return None;
+        }
+        if let [owner] = owners.as_slice()
+            && m.f.bodies(s).len() > 1
+        {
+            out.insert("body".into(), Value::String(owner.clone()));
+            m.changed = true;
+        }
+    }
     let box_done = id == "solid.box" && m.world_box(obj, &mut out);
     if id == "solid.move" && obj.get("copy").and_then(Value::as_bool) == Some(true) {
         let copies = match saved_copies {
@@ -1610,6 +1665,13 @@ fn map_local_with_input(
                 continue;
             }
             let new = match kind {
+                Pick if free_hole_position && *k == "position" => {
+                    let local = m.make(v);
+                    if let Some(p) = crate::params::vec3(v) {
+                        remember(local.as_ref().and_then(vec3).unwrap_or(p), p, Vec::new());
+                    }
+                    local
+                }
                 Pick => m.pick(v, body.as_deref()),
                 Picks => m.picks(v, body.as_deref()),
                 ToolPicks => m.picks(v, obj.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str)),

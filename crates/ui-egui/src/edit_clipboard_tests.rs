@@ -93,6 +93,29 @@ fn middle_button_release_and_single_frame_click_do_not_paste() {
     }
 }
 
+/// #24684: the web runner paints a frame on pointerup, so the browser's PRIMARY paste that
+/// follows a middle click in the canvas arrives one frame after the release.
+#[test]
+fn paste_in_the_frame_after_a_middle_release_does_not_paste() {
+    let (mut h, _) = rectangle();
+    assert!(super::copy(&mut h.app));
+    let before = curves(&h);
+    let undo = h.app.session.undo.len();
+    let ctx = egui::Context::default();
+    clipboard_frame(&mut h, &ctx, vec![middle_button(true)]);
+    clipboard_frame(&mut h, &ctx, vec![middle_button(false)]);
+    clipboard_frame(&mut h, &ctx, vec![egui::Event::Paste("primary selection".into())]);
+    assert_eq!(curves(&h), before, "a middle click in the canvas must only navigate");
+    assert_eq!(h.app.session.undo.len(), undo);
+    // Only that one paste is navigation's: a later paste, and Ctrl+V straight away, still paste.
+    clipboard_frame(&mut h, &ctx, vec![egui::Event::Paste("keyboard clipboard".into())]);
+    assert_eq!(curves(&h).len(), before.len() + 4, "the next paste works");
+    clipboard_frame(&mut h, &ctx, vec![middle_button(true), middle_button(false)]);
+    let command = egui::Event::ModifiersChanged(egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+    clipboard_frame(&mut h, &ctx, vec![command, egui::Event::Paste("keyboard clipboard".into())]);
+    assert_eq!(curves(&h).len(), before.len() + 8, "Ctrl+V right after a middle click works");
+}
+
 #[test]
 fn keyboard_paste_still_works_with_and_without_middle_button() {
     for modifiers in [egui::Modifiers::CTRL | egui::Modifiers::COMMAND, egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND] {
@@ -107,7 +130,8 @@ fn keyboard_paste_still_works_with_and_without_middle_button() {
         );
         assert_eq!(curves(&h).len(), before + 4, "explicit keyboard paste works while navigating");
         clipboard_frame(&mut h, &ctx, vec![middle_button(false)]);
-        clipboard_frame(&mut h, &ctx, vec![egui::Event::Paste("keyboard clipboard".into())]);
+        // The window system's paste for Ctrl/Cmd+V arrives with the modifier held (#24684).
+        clipboard_frame(&mut h, &ctx, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Paste("keyboard clipboard".into())]);
         assert_eq!(curves(&h).len(), before + 8, "keyboard paste events work after navigation ends");
     }
 }

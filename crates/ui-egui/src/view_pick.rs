@@ -605,7 +605,7 @@ fn near_edges(
             }
             if last_edge != Some(ei) {
                 last_edge = Some(ei);
-                for v in [e.first(), e.last()].into_iter().flatten().map(|v| at(*v)) {
+                for v in crate::viewport::vertex_ends(e, ei, &b.running_on()).map(|v| at(*v)) {
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
                         if dd <= edge_px + 1.0 && visible(v, body_slack) && best_v.as_ref().is_none_or(|x| dd < x.dist_px) {
@@ -647,7 +647,7 @@ struct VertexHit {
 }
 
 /// Where on the screen segment `a`–`b` the pixel `p` lies closest, as a 0..1 parameter.
-fn seg_param(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+pub(crate) fn seg_param(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let l2 = ab.length_sq();
     if l2 < 1e-9 { 0.0 } else { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) }

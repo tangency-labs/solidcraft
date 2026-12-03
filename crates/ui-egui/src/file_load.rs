@@ -264,8 +264,8 @@ struct Made {
     /// Draw its Home picture once it is open (off the UI thread: a large design takes a while).
     thumbnail: bool,
 }
-/// Keep a plugin's deliberate refusal alongside the worker's localised error text until it
-/// reaches the window. All other failures retain their existing status-line behaviour.
+/// Keep a plugin's failure alongside the worker's localised error text until it reaches the
+/// window, so an interactive import can show why it failed instead of only the status line.
 #[derive(Debug)]
 struct LoadFailure {
     text: String,
@@ -288,14 +288,7 @@ impl From<solidcraft_engine::EngineError> for LoadFailure {
     fn from(error: solidcraft_engine::EngineError) -> Self {
         // Format here, within the worker's language scope, as before.
         let text = error.to_string();
-        let refusal = match error {
-            solidcraft_engine::EngineError::PluginFailed(failure)
-                if matches!(failure.error, solidcraft_engine::plugin::HostError::Unsupported { .. }) =>
-            {
-                Some(failure)
-            }
-            _ => None,
-        };
+        let refusal = if let solidcraft_engine::EngineError::PluginFailed(failure) = error { Some(failure) } else { None };
         Self { text, refusal }
     }
 }
@@ -428,7 +421,7 @@ pub struct FileLoad {
     import_question: Option<solidcraft_engine::plugin::import_consent::Question>,
     /// Home was showing when Open started; read by the next request that begins.
     pub(crate) home_at_start: bool,
-    /// Interactive importer refusals, each kept until the person acknowledges it.
+    /// Interactive importer failures, each kept until the person acknowledges it.
     refusals: VecDeque<solidcraft_engine::plugin::PluginFailure>,
     queued: VecDeque<Request>,
     running: Option<Running>,
@@ -1836,15 +1829,19 @@ pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
     show_import_question(app, ctx);
 
     let Some(refusal) = app.file_load.refusals.front().cloned() else { return };
-    let solidcraft_engine::plugin::HostError::Unsupported { reason } = &refusal.error else { return };
-    let (closed, action) =
-        crate::ui_kit::Confirm::new(egui::Id::unique("sc_import_refusal"), "status_warning", tr!(app, "plugin_import.refused_title"))
-            .tone(crate::ui_kit::Tone::Warning)
-            .actions(tr!(app, "ui.heading_ok"), "", None)
-            .show(ctx, true, |ui| {
-                crate::ui_kit::text(ui, &refusal.plugin, crate::ui_kit::Text::Report("plugin", false));
-                crate::ui_kit::text(ui, reason, crate::ui_kit::Text::Report("message", false));
-            });
+    let title = if matches!(refusal.error, solidcraft_engine::plugin::HostError::Unsupported { .. }) {
+        tr!(app, "plugin_import.refused_title")
+    } else {
+        tr!(app, "plugin_import.failed_title")
+    };
+    let reason = refusal.reason();
+    let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique("sc_import_refusal"), "status_warning", title)
+        .tone(crate::ui_kit::Tone::Warning)
+        .actions(tr!(app, "ui.heading_ok"), "", None)
+        .show(ctx, true, |ui| {
+            crate::ui_kit::text(ui, &refusal.plugin, crate::ui_kit::Text::Report("plugin", false));
+            crate::ui_kit::text(ui, &reason, crate::ui_kit::Text::Report("message", false));
+        });
     app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
     if closed || action != crate::ui_kit::Action::None {
         app.file_load.refusals.pop_front();
@@ -1997,6 +1994,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             }
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
+            app.say_link_open_warning(&made.result);
             request.answer(Ok(made.result));
         }
         Err(e) => {
@@ -2154,6 +2152,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     // A tab of its own at the place asked for, or the blank design's place.
                     // Opened by a program, not the user: nothing is asked about its links.
                     app.docs.quiet_open = request.reply.is_some() || request.chat_turn.is_some();
+                    app.docs.keep_saved_links_on_open = made.result["link_warning"].is_string();
                     // The design keeps the folders its caller may use: what it reads by itself stays within them.
                     app.docs.opening_scope = request.link_scope();
                     let shown = if provisional.is_some() {
@@ -2162,10 +2161,17 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| match request.new_tab_at {
                             Some(at) => crate::documents::open_tab_at(app, made.session, at).map_err(|e| app.set_status(e, true)).is_ok(),
                             None if request.new_tab => crate::documents::adopt_in_new_tab(app, made.session),
+                            None if app.preferences.agent_shared_session
+                                && request.chat_turn.is_some()
+                                && !crate::agent_chat::is_turn_on_active_tab(app) =>
+                            {
+                                crate::documents::adopt_in_new_tab(app, made.session)
+                            }
                             None => crate::documents::adopt(app, made.session),
                         })
                     };
                     app.docs.quiet_open = false;
+                    app.docs.keep_saved_links_on_open = false;
                     app.docs.opening_scope = None;
                     // No tab left for it: the status said why, and nothing else of the open happens.
                     if !shown {
@@ -2251,6 +2257,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 if request.kind == Kind::Open {
                     crate::documents::design_opened(app, &request.path);
                 }
+                if !request.insert() {
+                    app.say_link_open_warning(&made.result);
+                }
                 request.answer(Ok(made.result));
             }
             Ok(_) => {
@@ -2261,11 +2270,11 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
             }
             Err(failure) => {
                 request.answer_failure(&failure);
-                if request.from_home && failure.refusal.is_some() {
+                if request.from_home && failure.refusal.is_some() && running.matches(&app.session) {
                     app.home.open = true;
                 }
-                // Only an interactive Open asks for acknowledgement. Programs get the error;
-                // traps, invalid input and host failures keep the status-line path.
+                // Only an interactive Open asks for acknowledgement. Programs get the error, and
+                // the status line still says it while the dialog waits.
                 if request.kind == Kind::Open
                     && request.reply.is_none()
                     && let Some(refusal) = failure.refusal
@@ -2528,6 +2537,29 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
 
+    /// A plugin answering `invalid_input` for the file is refusing it, as an importer built
+    /// against the first plugin API had to: its reason reaches the window like an `unsupported`
+    /// refusal's.
+    #[test]
+    fn an_importer_invalid_input_refusal_keeps_its_reason_for_the_window() {
+        let failure = solidcraft_engine::plugin::PluginFailure {
+            plugin: "Sample Importer".into(),
+            file: Some("placed_cubes.sldasm".into()),
+            exporting: false,
+            error: solidcraft_engine::plugin::HostError::InvalidInput {
+                field: "file".into(),
+                reason: "none of the assembly's parts could be found or read".into(),
+            },
+            requested_limits: None,
+        };
+        let failure = LoadFailure::from(solidcraft_engine::EngineError::PluginFailed(Box::new(failure)));
+        let refusal = failure.refusal.expect("the refusal keeps the plugin's message for the window");
+        assert!(matches!(
+            refusal.error,
+            solidcraft_engine::plugin::HostError::InvalidInput { ref field, .. } if field == "file"
+        ));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn file_first_import_carries_the_chosen_folder_outside_its_json_options() {
@@ -2562,6 +2594,9 @@ mod tests {
                 pictures: Vec::new(),
                 updates: None,
                 themes: Vec::new(),
+                screen: None,
+                screen_shader: None,
+                screen_frames: false,
             }];
             h.app.plugin_menu.loaded = true;
             crate::plugin_menu::open_entry(&mut h.app, 0, 0);
@@ -4089,7 +4124,7 @@ M30
         app.file_load.import_question =
             Some(solidcraft_engine::plugin::import_consent::Question { plugin: "Sample Importer".into(), folder: "/parts".into(), reply });
         let ctx = crate::fonts::test_context();
-        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.viewport.dialog_rect.is_some());
         assert!(app.file_load.import_question.is_some(), "drawing must not approve access");
         let request = Request::new("next.step", Kind::Open);
@@ -4103,7 +4138,7 @@ M30
         let (reply, next_answer) = std::sync::mpsc::channel();
         sender.send(solidcraft_engine::plugin::import_consent::Question { plugin: "Next Importer".into(), folder: "/next".into(), reply }).unwrap();
         app.file_load.import_questions = Some(questions);
-        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert_eq!(app.file_load.import_question.as_ref().unwrap().plugin, "Next Importer");
         assert!(next_answer.try_recv().is_err(), "the next question needs its own answer");
         app.file_load.cancel_running();

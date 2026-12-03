@@ -48,7 +48,7 @@ struct Hit {
     point: MapPoint,
     current: ShadingSurface,
     role: usize,
-    footprint: Option<[solidcore_record::Vec3; 2]>,
+    footprint: Option<[solidcraft_kernel_api::record::Vec3; 2]>,
 }
 pub(crate) struct CpuTextureCache {
     resources: Arc<RuntimeTextures>,
@@ -245,7 +245,7 @@ impl CpuTextureCache {
         input: ShadingSurface,
         body: Option<usize>,
         point: MapPoint,
-        footprint: Option<[solidcore_record::Vec3; 2]>,
+        footprint: Option<[solidcraft_kernel_api::record::Vec3; 2]>,
     ) -> Result<()> {
         if !self.ready {
             return Err(invalid("CPU surface maps are not completely prepared"));
@@ -265,10 +265,11 @@ impl CpuTextureCache {
             let binding = self.resources.bindings().get(prepared.source).ok_or_else(|| invalid("CPU mapped source disappeared"))?;
             let map = self.maps.get(index).ok_or_else(|| invalid("CPU prepared map disappeared"))?;
             let gradients = hit.footprint.and_then(|[dx, dy]| {
-                let u = solidcore_record::Vec3::new(binding.frame.u[0], binding.frame.u[1], binding.frame.u[2]);
-                let v = solidcore_record::Vec3::new(binding.frame.v[0], binding.frame.v[1], binding.frame.v[2]);
-                let gradient =
-                    |delta: solidcore_record::Vec3| [delta.dot(u) / u.len2(), delta.dot(v) / v.len2() * if binding.flip_v { -1.0 } else { 1.0 }];
+                let u = solidcraft_kernel_api::record::Vec3::new(binding.frame.u[0], binding.frame.u[1], binding.frame.u[2]);
+                let v = solidcraft_kernel_api::record::Vec3::new(binding.frame.v[0], binding.frame.v[1], binding.frame.v[2]);
+                let gradient = |delta: solidcraft_kernel_api::record::Vec3| {
+                    [delta.dot(u) / u.len2(), delta.dot(v) / v.len2() * if binding.flip_v { -1.0 } else { 1.0 }]
+                };
                 let (dx, dy) = (gradient(dx), gradient(dy));
                 dx.iter().chain(&dy).all(|value| value.is_finite() && value.abs() <= crate::texture_lod::MAX_UV_GRADIENT).then_some((dx, dy))
             });

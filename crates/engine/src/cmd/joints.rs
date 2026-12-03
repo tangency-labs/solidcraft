@@ -111,7 +111,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          closed loop follow, and the motion stops where the loop can no longer close → stopped_by_loop); quiet?: bool (leave out dof \
          and fixed) → values: [{name, value, unit: deg|mm, limits}] as joint.list gives them; requested: the values asked for, in the same form; \
          held: [{name, requested, value, unit, why}] for each driven value that ended up elsewhere (a motion link sets it, as a screw's \
-         travel follows its turn; a limit; contact; a closed loop); moved: whether any occurrence moved; \
+         travel follows its turn; a limit; contact; a closed loop); warnings?: [string] (one for each value asked for beyond its limits, which holds it at the limit); moved: whether any occurrence moved; \
          reason: why the joint can move nothing (suppressed: nothing is stored; its origins lost; its chain joined to nothing grounded → unconnected: \
          the occurrence named; or, when nothing moved, the first held value's why); index?: zero-based coordinate to drive with value (the other coordinates follow); continuous?: bool (drag frame, suppress UI echo); stop_at_budget?: bool (default false: a contact check past its sample or work budget fails the drive; true: the drive stops at the last placement checked clear → stopped_by_budget {budget: samples|work|intersections, fraction})",
     ),
@@ -188,7 +188,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EditJointResult>)
         .params(
             "joint; a?, b?: joint origins as joint.create takes them (a side left out keeps its place; the two must stay on different occurrences); \
-             translate_world?: [dx,dy,dz] mm in world coordinates, shifting b relative to a (plain rigid joint only; not with a, b, type or offsets), type?, flip?, offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name?; the joint re-solves, keeping \
+             translate_world?: [dx,dy,dz] mm in world coordinates, shifting b relative to a (plain rigid joint only; not with a, b, type or offsets), \
+             keep_in_place?: bool (default false; true derives flip, offset, offset_x/offset_y, angle and relation values from the current world poses so moving a/b or changing alignment/type keeps the parts in place; refuses if combined with offset/offset_x/offset_y/angle/flip/translate_world, expression-driven offsets/angle, or incompatible origins), \
+             type?, flip?, offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name?; the joint re-solves, keeping \
              its limits and expressions (a relation's values start again where its parts are); an edit that places it again (not a rename alone) \
              meets a loop it closes as joint.create does, turning an angle a half turn where only that meets it",
         ),
@@ -238,7 +240,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("interference")
         .noundo()
         .params(
-        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}] and ms",
+        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded); ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in interferences; true: it is left out of interferences and count) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, and each pair with an open body (surface body or open shell) that touches or lies inside the other with reason \"open body: not checked ...\", so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}] and ms",
     ),
 ];
 
@@ -2402,10 +2404,22 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
         held: None,
         reason: None,
         unconnected: None,
+        warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
     if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id) {
         out.requested = Some(named_value_list(j, &requested));
+        // A value asked for beyond a limit is held at it: say so (#24243).
+        for &i in &driven {
+            if let Some(past) = requested.get(i).and_then(|v| super::limit_warnings::beyond(j, i, *v)) {
+                out.warnings.push(format!(
+                    "joint `{}`: the requested {} is {}; the value is held at the limit (joint.limits changes it)",
+                    j.name,
+                    past.name,
+                    past.phrase()
+                ));
+            }
+        }
         let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r) };
         if let Some(first) = held.first()
             && !out.moved
@@ -3447,6 +3461,72 @@ fn edited_name(s: &Session, id: u64, p: &Value, called: &str) -> Result<Option<S
     Ok(Some(n.to_string()))
 }
 
+fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
+    let was = j.kind;
+    j.kind = k;
+    // A constraint changed to another kind of joint is a plain joint now: its tag would keep
+    // restarting it, and a tangent's gap expression would leave the radius out of its offset.
+    if k != was && plain {
+        if j.constraint == Some(joints::Constraint::Tangent) {
+            j.exprs.offset = None;
+        }
+        j.constraint = None;
+    }
+    j.values.resize(k.dofs().len(), 0.0);
+    j.limits.resize(k.dofs().len(), None);
+    j.dynamics.truncate(k.dofs().len());
+    j.exprs.values.truncate(k.dofs().len());
+    j.exprs.limits.truncate(k.dofs().len());
+    // A value that changes unit with the type (a slide becoming a turn) drops its expression,
+    // which would no longer work out and leave the joint out of the solve.
+    for i in 0..j.exprs.values.len() {
+        if was.is_angle(i) != k.is_angle(i) {
+            j.exprs.set_value(i, None);
+        }
+    }
+    for i in 0..j.exprs.limits.len() {
+        if was.is_angle(i) != k.is_angle(i) {
+            j.exprs.set_limit(i, [None, None]);
+        }
+    }
+    if k == JointKind::Rigid {
+        j.base_values = None;
+        j.base_exprs.clear();
+    } else {
+        if let Some(base) = &mut j.base_values {
+            base.resize(k.dofs().len(), 0.0);
+        }
+        j.base_exprs.truncate(k.dofs().len());
+        for (i, slot) in j.base_exprs.iter_mut().enumerate() {
+            if was.is_angle(i) != k.is_angle(i) {
+                *slot = None;
+            }
+        }
+        j.base_exprs = crate::normalize_joint_exprs(&j.base_exprs, k.dofs().len());
+    }
+}
+
+fn clear_incompatible_study_keys(doc: &mut Document, id: u64, was_kind: JointKind, k: JointKind) {
+    if k != was_kind
+        && doc.assembly.studies.iter().any(|m| {
+            m.keys.iter().any(|key| {
+                (key.has_exprs() || key.has_curves())
+                    && key.joint == id
+                    && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index))
+            })
+        })
+    {
+        for study in &mut doc.assembly.studies {
+            for key in &mut study.keys {
+                if key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index)) {
+                    key.exprs.clear();
+                    key.curves.clear();
+                }
+            }
+        }
+    }
+}
+
 /// joint.edit's change, also run by `assembly.constraint.edit`. `plain`: a change of kind makes a
 /// constraint a plain joint (joint.edit); the constraint command keeps the rule it has just set.
 pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Value> {
@@ -3454,6 +3534,15 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     let id = joint_id(s, p.get("joint"), cmd)?;
     if let Some(why) = super::component_link::linked_joint_refusal(s, id) {
         return Err(bad(cmd, why));
+    }
+    let keep_in_place = match p.get("keep_in_place") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`keep_in_place` must be true or false")),
+    };
+    if keep_in_place && let Some(k) = ["offset", "offset_x", "offset_y", "angle", "flip", "translate_world"].into_iter().find(|k| p.get(*k).is_some())
+    {
+        return Err(bad(cmd, format!("give either keep_in_place or {k}, not both")));
     }
     let kind = match str_(p, "type") {
         Some(t) => Some(JointKind::parse(t).ok_or_else(|| bad(cmd, "unknown joint type"))?),
@@ -3510,6 +3599,115 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     } else {
         retain_alignment(s, b, &saved.b, p.get("b"), cmd)?
     };
+    if keep_in_place {
+        if let Some((field, expr)) =
+            [("offset", &saved.exprs.offset), ("offset_x", &saved.exprs.offset_x), ("offset_y", &saved.exprs.offset_y), ("angle", &saved.exprs.angle)]
+                .into_iter()
+                .find_map(|(k, v)| v.as_deref().map(|e| (k, e)))
+        {
+            return Err(bad(cmd, format!("{}'s {field} follows an expression (`{expr}`), so keep_in_place cannot change it", saved.name)));
+        }
+        let mut candidate = saved.clone();
+        let was_kind = candidate.kind;
+        if let Some(a) = a {
+            candidate.a = a;
+        }
+        if let Some(b) = b {
+            candidate.b = b;
+        }
+        if let Some(k) = kind {
+            apply_joint_kind_change(&mut candidate, k, plain);
+        }
+        if let Some(n) = name {
+            candidate.name = n;
+        }
+        let q_cur = if kind.is_none_or(|k| k == was_kind) {
+            joints::joint_values(&s.doc.active_assembly().assembly).remove(&id).unwrap_or_else(|| {
+                let mut q = candidate.values.clone();
+                q.resize(candidate.kind.dofs().len(), 0.0);
+                joints::clamp(&candidate, &mut q);
+                q
+            })
+        } else {
+            let mut q = candidate.values.clone();
+            q.resize(candidate.kind.dofs().len(), 0.0);
+            joints::clamp(&candidate, &mut q);
+            q
+        };
+        let forbids_lateral =
+            candidate.constraint.is_some() || persistent_alignment(&candidate.a).is_some() || persistent_alignment(&candidate.b).is_some();
+        let st = s.model.state();
+        let kept = joints::keep_in_place_params(&s.doc, &st, &candidate, &q_cur, forbids_lateral).map_err(|e| bad(cmd, e))?;
+        check_alignment_offsets(&candidate.a, &candidate.b, kept.offset_xy, cmd)?;
+        if candidate.constraint.is_some() && kept.offset_xy != [0.0, 0.0] {
+            return Err(bad(cmd, "lateral offsets require a plain joint; assembly constraints keep their reference geometry"));
+        }
+        candidate.flip = kept.flip;
+        candidate.offset_xy = kept.offset_xy;
+        candidate.offset = kept.offset;
+        candidate.angle = kept.angle;
+        candidate.values = kept.values;
+
+        let mut trial = (*s.doc).clone();
+        if let Some(slot) = trial.assembly.joints.iter_mut().find(|j| j.id == id) {
+            *slot = candidate.clone();
+        }
+        if let Some(x) = bool_(p, "suppressed") {
+            suppress_joints(&mut trial, &[id], x);
+        }
+        if let Some(k) = kind {
+            clear_incompatible_study_keys(&mut trial, id, was_kind, k);
+        }
+        let changed = reexpressed(&trial, &st);
+        set_reexpressed(&mut trial, changed);
+        let changed = recoupled(&trial, &st);
+        set_recoupled(&mut trial, changed);
+        let trial_sol = joints::solve_holding_with_analysis(&trial, &st, &BTreeMap::new(), joints::Analysis::Placement);
+        if let Some((_, _, why)) = trial_sol.errors.iter().find(|(jid, ..)| *jid == id) {
+            return Err(bad(cmd, why.clone()));
+        }
+        if let Some((_, _, why)) = trial_sol.conflicts.iter().find(|(jid, ..)| *jid == id) {
+            return Err(bad(cmd, format!("keep_in_place: {why}")));
+        }
+        trial.apply_joint_solution(&trial_sol);
+        for occ in [candidate.a.occurrence, candidate.b.occurrence] {
+            if occ == 0 {
+                continue;
+            }
+            let before = joints::occurrence_world(&s.doc, occ);
+            let after = joints::occurrence_world(&trial, occ);
+            let (dt, da) = joints::transform_mismatch(&before, &after);
+            if dt > 1e-4 || da > 1e-6 {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "{}: keep_in_place could not hold occurrence {occ} in place (moved by {dt:.4} mm and {:.3}°)",
+                        candidate.name,
+                        da.to_degrees()
+                    ),
+                ));
+            }
+        }
+
+        let doc = s.doc_mut();
+        if let Some(slot) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+            *slot = candidate;
+        }
+        if let Some(x) = bool_(p, "suppressed") {
+            suppress_joints(s.doc_mut(), &[id], x);
+        }
+        if let Some(k) = kind {
+            clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
+        }
+        s.pending_joint_bases.remove(&id);
+        let sol = resolve(s);
+        let mut reply = sol_json(&sol, p);
+        if let Some(o) = reply.as_object_mut() {
+            o.insert("joint".into(), json!(id));
+        }
+        return Ok(reply);
+    }
+
     check_alignment_offsets(
         a.as_ref().unwrap_or(&saved.a),
         b.as_ref().unwrap_or(&saved.b),
@@ -3537,48 +3735,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         j.b = b;
     }
     if let Some(k) = kind {
-        let was = j.kind;
-        j.kind = k;
-        // A constraint changed to another kind of joint is a plain joint now: its tag would keep
-        // restarting it, and a tangent's gap expression would leave the radius out of its offset.
-        if k != was && plain {
-            if j.constraint == Some(joints::Constraint::Tangent) {
-                j.exprs.offset = None;
-            }
-            j.constraint = None;
-        }
-        j.values.resize(k.dofs().len(), 0.0);
-        j.limits.resize(k.dofs().len(), None);
-        j.dynamics.truncate(k.dofs().len());
-        j.exprs.values.truncate(k.dofs().len());
-        j.exprs.limits.truncate(k.dofs().len());
-        // A value that changes unit with the type (a slide becoming a turn) drops its expression,
-        // which would no longer work out and leave the joint out of the solve.
-        for i in 0..j.exprs.values.len() {
-            if was.is_angle(i) != k.is_angle(i) {
-                j.exprs.set_value(i, None);
-            }
-        }
-        for i in 0..j.exprs.limits.len() {
-            if was.is_angle(i) != k.is_angle(i) {
-                j.exprs.set_limit(i, [None, None]);
-            }
-        }
-        if k == JointKind::Rigid {
-            j.base_values = None;
-            j.base_exprs.clear();
-        } else {
-            if let Some(base) = &mut j.base_values {
-                base.resize(k.dofs().len(), 0.0);
-            }
-            j.base_exprs.truncate(k.dofs().len());
-            for (i, slot) in j.base_exprs.iter_mut().enumerate() {
-                if was.is_angle(i) != k.is_angle(i) {
-                    *slot = None;
-                }
-            }
-            j.base_exprs = crate::normalize_joint_exprs(&j.base_exprs, k.dofs().len());
-        }
+        apply_joint_kind_change(j, k, plain);
     }
     if let Some(x) = offset_x {
         j.offset_xy[0] = x;
@@ -3612,21 +3769,8 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     if let Some(x) = bool_(p, "suppressed") {
         suppress_joints(s.doc_mut(), &[id], x);
     }
-    if let Some(k) = kind
-        && k != was_kind
-        && s.doc.assembly.studies.iter().any(|m| {
-            m.keys.iter().any(|key| {
-                key.has_exprs() && key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index))
-            })
-        })
-    {
-        for study in &mut s.doc_mut().assembly.studies {
-            for key in &mut study.keys {
-                if key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index)) {
-                    key.exprs.clear();
-                }
-            }
-        }
+    if let Some(k) = kind {
+        clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
     }
     // A side moved without an angle turns B as joint.create would: the least turn from where it
     // is now, keeping the turn the joint was given within a half turn (#22215). A relation's

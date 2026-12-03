@@ -1,8 +1,11 @@
 {
  "sources": [],
- "what": "011's Tr20x4 thread with a chamfered tip and no depth: refused, ISO 4753 is for metric threads",
- "source": "invariants",
- "method": "ISO 4753's chamfered end (d_f at most the external minor diameter, ISO 724's d3) is defined for ISO metric threads only: a trapezoidal thread has no standard chamfer depth, so without `chamfer_depth` there is no right answer and the thread must be refused, naming the depth to give",
- "outcome": "refused",
- "refusal": "ISO 4753's chamfered end is for ISO metric threads"
+ "what": "011's modelled Tr20x4 thread with chamfered ends and no depth given: the default 45 deg cone, its depth in proportion to the thread's",
+ "source": "analytic",
+ "method": "ISO 2904 Tr20x4 (011): crest flat 0.366 P, minor d3 = 15.5, so the thread is h3 = H1 + ac = 2.25 deep. ISO 4753 gives the chamfer depth of an ISO metric shaft only, down to ISO 724's root d3 = d - 1.226869 P, past the basic root d1 = d - 1.082532 P; with no depth given, any other thread's chamfer goes as far past its root in proportion to its depth: 2.25 x 1.226869 / 1.082532 = 2.549999, so d_f = d - 2 x that = 14.900002, below the root, and a whole ring is left on the end. As 028: V = 2 pi int int r m(r) dr dz over the stock's section, m = 1 - w(r)/P the tooth's share of a pitch (1 below the root r 7.75); both ends are free, and the chamfer is axisymmetric, so whether it is cut before or after the groove it only lowers the stock's radius, to d_f/2 + y at y mm from each end (the default 45 deg to the axis), reaching the major 2.549999 mm in",
+ "body_count": 1,
+ "volume_mm3": 5886.654963561,
+ "tolerance": {
+  "rel": 0.0001
+ }
 }

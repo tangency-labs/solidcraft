@@ -639,6 +639,10 @@ fn display_menu(app: &SolveApp) -> Menu {
     let mut browser = row("browser_tree", tr!(app, "cmd.view_browser"), "list", "view:browser_tree", crate::browser::panel_open(app));
     browser.tip = Some(tr!(app, "help.view.browser").to_owned());
     entries.push(browser);
+    // The History timeline bar closes from its own host menu too, so keep a toggle here (#25216).
+    let mut timeline = row("timeline", tr!(app, "cmd.view_timeline"), "list", "view:timeline", crate::timeline::panel_open(app));
+    timeline.tip = Some(tr!(app, "help.view.timeline").to_owned());
+    entries.push(timeline);
     entries.extend([ui_kit::Item::sep(), ui_kit::Item::heading(tr!(app, "navbar.projection_heading"))]);
     for (perspective, key) in [(false, "navbar.orthographic"), (true, "navbar.perspective")] {
         let mut item = row(
@@ -695,6 +699,9 @@ fn display_pick(app: &mut SolveApp, item: &str) {
         }
         "browser_tree" => {
             let _ = app.run("view.browser", json!({}));
+        }
+        "timeline" => {
+            let _ = app.run("view.timeline", json!({}));
         }
         "agent_cursor" => app.ui.agent_cursor.show = !app.ui.agent_cursor.show,
         "agent_chat" => {

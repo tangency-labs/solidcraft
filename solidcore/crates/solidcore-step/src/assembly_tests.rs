@@ -1608,6 +1608,45 @@ fn rational_circle(r: f64, k: f64) -> Vec<Curve2> {
         .collect()
 }
 
+/// A closed cubic pcurve with `n` control points on a circle of radius `r` about `centre` (the
+/// first repeated last): `n - 2` polynomial spans, as a fitted trim of a modelled thread has.
+fn dense_cubic_loop(n: usize, centre: [f64; 2], r: f64) -> (Vec<f64>, Vec<[f64; 2]>) {
+    let mut points: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / n as f64;
+            [centre[0] + r * det::cos(a), centre[1] + r * det::sin(a)]
+        })
+        .collect();
+    points.push(points[0]);
+    let spans = points.len() - 3;
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..spans).map(|i| i as f64 / spans as f64));
+    knots.extend([1.0; 4]);
+    (knots, points)
+}
+
+/// A loop of a dense polynomial pcurve far from the parameter origin (a trim of a modelled thread
+/// on a periodic face: 256 cubic spans of a circle of radius 0.01 at (1000, 1000)). The
+/// eight-point rule is exact on each span (the Green integrand has degree 5), so the loop takes
+/// one piece per span and one halving: three pieces each. Its evaluations round at 1e-13 of 1000,
+/// a millionth of the loop's own size, so halves that differ by rounding alone must not be
+/// halved again. The same curve with unit weights (a rational spline) is refined adaptively and
+/// encloses the same area.
+#[test]
+fn a_dense_polynomial_loop_takes_three_pieces_per_span() {
+    let (knots, points) = dense_cubic_loop(258, [1000.0, 1000.0], 0.01);
+    let spans = points.len() - 3;
+    let scale = std::f64::consts::PI * 1e-4;
+    let uses = [(0_u32, true)];
+    let polynomial = [Curve2::Spline { knots: knots.clone(), points: points.clone() }];
+    let rational = [Curve2::RationalSpline { knots, homogeneous: points.iter().map(|&[x, y]| [x, y, 1.0]).collect() }];
+    let ((area, error), pieces) = loop_area_pieces(&uses, &polynomial, scale).unwrap();
+    let ((area_r, error_r), pieces_r) = loop_area_pieces(&uses, &rational, scale).unwrap();
+    assert!(area > 0.99 * scale && area < scale, "area {area}");
+    assert!((area - area_r).abs() <= error + error_r + 1e-9 * scale, "{area} against {area_r}");
+    assert_eq!(pieces, 3 * spans, "pieces of the polynomial loop (the rational one took {pieces_r})");
+}
+
 /// #20514: of two nested loops of nearly one size, the larger is told whatever the loops'
 /// parameterisation: a ring 3.1 m across and 0.05 mm wide, its inner circle's arcs parameterised
 /// fifty times more unevenly than its outer circle's. Each area is the circle's to well within the
@@ -1626,4 +1665,90 @@ fn nested_loops_of_nearly_one_size_are_told_apart_whatever_their_parameterisatio
     assert_eq!(largest_loop(&[Some(inner), Some(outer)]), Some(1));
     // Two loops the bounds can't tell apart leave the choice to the file.
     assert_eq!(largest_loop(&[Some((100.0, 1.0)), Some((100.5, 1.0))]), None);
+}
+
+/// A flat C-shaped ring thinner than the sag of the chords that sample its long outer arc: arcs
+/// of radius 8.72 and 8.69 over 323 degrees, the outer one edge and the inner one four. Sixteen
+/// chords on the outer arc fall inside the inner circle, so a polygon of the loop runs the other
+/// way round; the loop as written runs counter-clockwise about the plane's normal.
+#[test]
+fn a_thin_ring_with_one_long_outer_arc_is_not_turned_over() {
+    let (inner, outer) = (8.6866, 8.7187);
+    let (from, to) = (108.4_f64.to_radians(), 431.6_f64.to_radians());
+    let at = |r: f64, a: f64| {
+        let (sin, cos) = det::sin_cos(a);
+        [r * cos, r * sin, 0.0]
+    };
+    let circle = |radius: f64| BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius };
+    let mut asm = Assembly::new(1e-5, None);
+    let o0 = asm.add_vertex(at(outer, from)).unwrap();
+    let o1 = asm.add_vertex(at(outer, to)).unwrap();
+    let angles: Vec<f64> = (0..=4).map(|k| from + (to - from) * f64::from(k) / 4.0).collect();
+    let on_inner: Vec<u32> = angles.iter().map(|&a| asm.add_vertex(at(inner, a)).unwrap()).collect();
+    let line = |a: [f64; 3], b: [f64; 3]| BCurve::Line { start: a, end: b };
+    let mut uses = vec![(asm.add_edge(1, circle(outer), [from, to], [o0, o1]).unwrap().0, true)];
+    uses.push((asm.add_edge(2, line(at(outer, to), at(inner, to)), [0.0, 1.0], [o1, on_inner[4]]).unwrap().0, true));
+    for k in (0..4).rev() {
+        let arc = asm.add_edge(3 + k as u64, circle(inner), [angles[k], angles[k + 1]], [on_inner[k], on_inner[k + 1]]).unwrap().0;
+        uses.push((arc, false));
+    }
+    uses.push((asm.add_edge(7, line(at(inner, from), at(outer, from)), [0.0, 1.0], [on_inner[0], o0]).unwrap().0, true));
+    let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let face = asm.add_face(1, plane, vec![Bound::Edges(uses)], Some(0), true).unwrap();
+    let solid = asm.finish(0, "ring".into(), vec![vec![(face, true)]], Kind::Open { voids: false, outer: true }).unwrap();
+    assert_eq!(solid.brep.faces.len(), 1);
+    assert!(solid.turned.is_empty(), "the face keeps its side: {:?}", solid.turned);
+}
+
+/// A ball of radius 10 about the origin cut flat at x = 6 (#25090), its flat face holed by a
+/// polygon of `sides` chords of the circle of radius 2 about the flat's centre: the sphere face is
+/// all of the sphere but the cap past the cut, its one loop the cut's circle run clockwise about
+/// the sphere's outward normal, and the flat runs that circle counter-clockwise about its own, so
+/// it settles the loop's way round. Returns the assembly and the sphere face, the two faces in
+/// one shell with their own sides.
+fn ball_cut_flat(sides: usize) -> (Assembly<'static>, usize) {
+    let mut asm = Assembly::new(1e-6, None);
+    let rim = asm.add_vertex([6.0, 8.0, 0.0]).unwrap();
+    let cut = BCurve::Circle { frame: Frame { origin: [6.0, 0.0, 0.0], x_axis: [0.0, 1.0, 0.0], y_axis: [0.0, 0.0, 1.0] }, radius: 8.0 };
+    let (circle, along) = asm.add_edge(1, cut, [0.0, std::f64::consts::TAU], [rim, rim]).unwrap();
+    // The hole runs clockwise about the flat's normal (+x): its angle in (y, z) falls.
+    let at = |k: usize| {
+        let (sin, cos) = det::sin_cos(-std::f64::consts::TAU * k as f64 / sides as f64);
+        [6.0, 2.0 * cos, 2.0 * sin]
+    };
+    let corners: Vec<u32> = (0..sides).map(|k| asm.add_vertex(at(k)).unwrap()).collect();
+    let hole: Vec<(u32, bool)> = (0..sides)
+        .map(|k| {
+            let line = BCurve::Line { start: at(k), end: at((k + 1) % sides) };
+            let (e, along) = asm.add_edge(2 + k as u64, line, [0.0, 1.0], [corners[k], corners[(k + 1) % sides]]).unwrap();
+            (e, along)
+        })
+        .collect();
+    let sphere = BSurface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 };
+    let ball = asm.add_face(1, sphere, vec![Bound::Edges(vec![(circle, !along)])], Some(0), true).unwrap();
+    let plane = BSurface::Plane { origin: [6.0, 0.0, 0.0], u_axis: [0.0, 1.0, 0.0], v_axis: [0.0, 0.0, 1.0] };
+    asm.add_face(2, plane, vec![Bound::Edges(vec![(circle, along)]), Bound::Edges(hole)], Some(0), true).unwrap();
+    (asm, ball as usize)
+}
+
+/// The check that a flat settles the loop's way round only decides whether a face is completed,
+/// so a flat whose exact pcurves can't be made leaves the face as read instead of failing the
+/// pass (#25133). The pcurve maker takes at most 100 000 edge uses on a face (`MAX_USES` in
+/// `solidcore::eval::pcurve`); a hole of 100 001 sides puts the flat past it, and its pcurves
+/// come back `TooLarge`. A flat with a bound on an edge the assembly doesn't have settles
+/// nothing either. The same ball with a square hole is completed, so the check is reached.
+#[test]
+fn a_ball_cut_flat_whose_flat_has_no_pcurves_is_left_as_read() {
+    let shells = vec![vec![(0, true), (1, true)]];
+    let (mut asm, _) = ball_cut_flat(4);
+    assert_eq!(asm.complete_outsides(&shells), Ok(1), "a square hole: the flat settles the loop");
+    let (mut asm, ball) = ball_cut_flat(4);
+    asm.faces[1].loops.push(Bound::Edges(vec![(u32::MAX, true)]));
+    let before = (asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone());
+    assert_eq!(asm.complete_outsides(&shells), Ok(0), "an edge missing on the flat: nothing completed, nothing refused");
+    assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
+    let (mut asm, ball) = ball_cut_flat(100_001);
+    let before = (asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone());
+    assert_eq!(asm.complete_outsides(&shells), Ok(0), "no pcurves on the flat: nothing completed, nothing refused");
+    assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
 }
