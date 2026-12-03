@@ -1389,7 +1389,7 @@ pub enum BlendFailure {
     /// caller's arguments ([`ErrorKind::InvalidInput`]); status `SM_ERR_NULL_POINTER`
     /// (upstream dereferences the list).
     VariableRadiusLawsNotGiven,
-    /// A weld bead the kernel does not build yet (#15129, `solidcore_blend::blend::weld_bead`), for
+    /// A weld bead the kernel does not build yet (#15129, `solidcraft_features_weld::weld_bead`), for
     /// the gap named: not a fact of the geometry and not a defect, so no size is named. Its
     /// class is [`ErrorKind::Unsupported`]. Not upstream.
     /// Status `SM_ERR`.
@@ -3417,6 +3417,12 @@ mod tests {
             (R::NotOneTangentChain, ErrorKind::NotARemovableFillet),
             (R::OppositeEdgeNotTangent, ErrorKind::NotARemovableFillet),
             (R::NoTangentEdge, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesAmbiguous, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesUndecided, ErrorKind::NotARemovableFillet),
+            (
+                R::ChamferNeighboursNotCoaxial,
+                ErrorKind::NotARemovableFillet,
+            ),
             (R::EdgeWithoutTwoVertices, ErrorKind::NotARemovableFillet),
             (R::EdgeNotBetweenTwoFaces, ErrorKind::NotARemovableFillet),
             (R::TangentFaceNotBSpline, ErrorKind::NotARemovableFillet),
@@ -5134,6 +5140,16 @@ mod tests {
             (
                 RemovalStop::SharpDropStopped,
                 ErrorKind::NotConverged,
+                SM_ERR,
+            ),
+            (
+                RemovalStop::SharpEdgeDropStopped,
+                ErrorKind::NotConverged,
+                SM_ERR,
+            ),
+            (
+                RemovalStop::SharpEdgeOffItsFaces,
+                ErrorKind::NotWithinTolerance,
                 SM_ERR,
             ),
             (RemovalStop::SideEdgeDropFailed, ErrorKind::Failed, SM_ERR),

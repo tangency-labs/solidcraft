@@ -53,6 +53,9 @@ pub enum CornerShape {
     /// A Join whose one edge between the blends on a side does not meet the first blended
     /// edge in a loop of either of its faces.
     SideEdgeNotBesideBlend,
+    /// An end cap with more than three boundary edges whose end surface failed the
+    /// extension check; the three-sided default patch cannot close that boundary.
+    WideCapEndFaceNotExtended,
 }
 
 impl CornerShape {
@@ -77,6 +80,7 @@ impl CornerShape {
             Self::RingEdgesShareNoFace => SM_ERR_NULL_POINTER,
             Self::SeamCapEndFaceNotExtended => SM_ERR,
             Self::SideEdgeNotBesideBlend => SM_ERR_NULL_POINTER,
+            Self::WideCapEndFaceNotExtended => SM_ERR,
         }
     }
 }

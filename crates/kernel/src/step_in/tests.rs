@@ -1713,7 +1713,7 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     let body = &imp.bodies[0].body;
     assert!(body.smlib_refusal().is_none(), "SMLib takes the part");
     assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 13, 9), "the block's topology as the file writes it");
-    let check = body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
+    let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
     assert!(!check.is_valid(), "the check fails it");
     let summary = crate::validation::CheckFailure::of(&check).unwrap().to_string();
     let issue = imp.report.issues.iter().find(|i| i.kind == IssueKind::NeedsRepair).unwrap_or_else(|| panic!("{:?}", imp.warnings));
@@ -1730,7 +1730,7 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert_eq!(clean.bodies.len(), 1, "{:?}", clean.warnings);
     let b = &clean.bodies[0].body;
     assert_eq!((b.face_count(), b.edge_count(), b.vertex_count()), (6, 13, 9), "the same topology with the edge on its face");
-    assert!(clean.bodies[0].body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap().is_valid());
+    assert!(clean.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
     assert!(clean.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", clean.warnings);
 }
 
@@ -1926,7 +1926,7 @@ fn checked_blocks() -> (Body, Body) {
 fn a_stopped_import_stops_in_the_check() {
     let (fails, _) = checked_blocks();
     let jobs = || vec![check_job(&fails, "Bloco", 1), check_job(&fails, "Bloco", 1)];
-    let stop = solidcore_ops::isolated::stop::Stop::new();
+    let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
     assert!(stop.within(|| jobs().iter().all(|j| matches!(checks::check(j), checks::Outcome::Stopped))), "the check stops with the work");
     assert_eq!(ImportChecks::start(jobs(), checks::Heals::default(), 2, Some(stop)).wait(), None, "checks stopped by the caller's token say so");
@@ -3775,8 +3775,8 @@ fn faces_with_too_many_bounds_are_refused() {
 
 /// Independent boxes as one STEP file (about 3 KB a box).
 /// Times making SMLib's body of a block with nine cavities read from STEP, keeping the file's
-/// order of its shells ([`solidcore_ops::isolated::Brep::from_record_enclosing_first`]) and, alternating,
-/// proving it again by casting rays ([`solidcore_ops::isolated::Brep::from_record`]). Run by hand, without
+/// order of its shells ([`solidcraft_smlib::Brep::from_record_enclosing_first`]) and, alternating,
+/// proving it again by casting rays ([`solidcraft_smlib::Brep::from_record`]). Run by hand, without
 /// other builds running:
 /// `cargo test -p solidcraft-kernel --profile ci benchmark_declared_void_order -- --ignored --nocapture`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -3787,15 +3787,15 @@ fn benchmark_declared_void_order() {
     let block = w.voided_block([0.0, 0.0], 10, [200, 8], [4, 0]);
     let text = w.file(&[block]);
     let ex = p21::parse(&text).unwrap();
-    let solid = solidcore_step::topology::read_solid_with(&ex, block, Units::default(), &solidcore_ops::isolated::pcurves::SmlibImportTrims).unwrap();
+    let solid = solidcore_step::topology::read_solid_with(&ex, block, Units::default(), &solidcraft_smlib::pcurves::SmlibImportTrims).unwrap();
     assert!(solid.enclosing_shell_first);
     for run in 0..5 {
         for keep in if run % 2 == 0 { [true, false] } else { [false, true] } {
             let start = std::time::Instant::now();
             let body = if keep {
-                solidcore_ops::isolated::Brep::from_record_enclosing_first(&solid.brep, true)
+                solidcraft_smlib::Brep::from_record_enclosing_first(&solid.brep, true)
             } else {
-                solidcore_ops::isolated::Brep::from_record(&solid.brep, true)
+                solidcraft_smlib::Brep::from_record(&solid.brep, true)
             }
             .unwrap();
             let elapsed = start.elapsed();
@@ -4364,6 +4364,55 @@ fn faces_smaller_than_a_coarse_tolerance_read() {
     assert!(rel(m.area, area) < 1e-3, "area {} vs {area}", m.area);
 }
 
+/// Knot insertion leaves a rational quarter-cylinder unchanged. A ball as wide as
+/// the quarter-cylinder rounds its top edge into an octant of the sphere (#431).
+#[test]
+fn a_top_fillet_at_the_radius_of_an_imported_spline_corner_builds() {
+    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+    use std::fmt::Write as _;
+
+    let (cx, cy) = (300.0, 8.0);
+    let block = box_solid(Vec3::new(cx - 9.0, cy - 11.0, 0.0), Vec3::new(cx + 1.0, cy + 1.0, 10.0)).unwrap();
+    let rounded = fillet(&block, &[Vec3::new(cx + 1.0, cy + 1.0, 5.0)], 1.0).unwrap();
+    let text = step_export(&[&rounded], "corner").unwrap();
+
+    // The quadratic quarter-circle's three homogeneous poles are (0,1,1), (k,k,k)
+    // and (1,0,1), k = cos(pi/4). Knot insertion gives each new pole by evaluating
+    // the symmetric bilinear form of the original arc at two successive knots.
+    let mut points = String::new();
+    let mut rows = Vec::new();
+    let mut weights = Vec::new();
+    for (i, span) in [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0].windows(2).enumerate() {
+        let (u, v) = (span[0], span[1]);
+        let a = (1.0 - u) * (1.0 - v);
+        let b = FRAC_1_SQRT_2 * ((1.0 - u) * v + u * (1.0 - v));
+        let c = u * v;
+        let w = a + b + c;
+        let (x, y) = (cx + (b + c) / w, cy + (a + b) / w);
+        let top = 900000 + 2 * i;
+        let bottom = top + 1;
+        writeln!(points, "#{top}=CARTESIAN_POINT('',({x:?},{y:?},10.0));").unwrap();
+        writeln!(points, "#{bottom}=CARTESIAN_POINT('',({x:?},{y:?},0.0));").unwrap();
+        rows.push(format!("(#{top},#{bottom})"));
+        weights.push(format!("({w:?},{w:?})"));
+    }
+    let wall = text.lines().find(|line| line.contains("=CYLINDRICAL_SURFACE(")).unwrap();
+    let (id, _) = wall.split_once('=').unwrap();
+    let spline = format!(
+        "{id}=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,1,1,1,3),(2,2),(0.,0.25,0.5,0.75,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE());",
+        rows.join(","),
+        weights.join(",")
+    );
+    let imported = step_import(&stating(&text.replace(wall, &spline), &points)).unwrap();
+    let edges = [Vec3::new(cx + 1.0, cy - 5.5, 10.0), Vec3::new(cx + FRAC_1_SQRT_2, cy + FRAC_1_SQRT_2, 10.0), Vec3::new(cx - 4.5, cy + 1.0, 10.0)];
+    let top = fillet(&imported.bodies[0].body, &edges, 1.0).unwrap();
+    // The straight rounds remove corners of cross-section 1 - pi/4 along 10, 9 and 11 mm.
+    // The meeting of the three rounds leaves a sphere octant in the quarter cylinder's top 1 mm.
+    let expected = 1200.0 - 30.0 * (1.0 - PI / 4.0) - PI / 12.0;
+    let actual = measure(&top).unwrap().volume;
+    assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+}
+
 /// `cylinder_spline_rims` (tests/step-regressions): a cylinder of radius 10 and height 5 whose
 /// rims are closed rational cubic splines of two pieces, each an exact half circle, with no seam
 /// edge. A piece reaching half a turn about the axis was taken to reach every angle, so the wall
@@ -4578,7 +4627,7 @@ fn a_closed_spline_wall_with_a_curved_seam_keeps_all_faces() {
         assert_eq!(m.faces, 3);
         assert!(rel(m.volume, 100.0 * std::f64::consts::PI) < 1e-6, "{}", m.volume);
         assert_periodic_trim_domains_and_seams(&imp.bodies[0].body);
-        let check = imp.bodies[0].body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
+        let check = imp.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
         assert!(check.is_valid(), "start {start}: {check}");
     }
 }
@@ -4795,7 +4844,7 @@ fn a_tube_with_a_fitted_edge_across_its_closed_splines_start_reads_closed() {
         assert!(imp.bodies[0].closed, "first {first}");
         let m = measure(&imp.bodies[0].body).unwrap();
         assert!(rel(m.volume, volume) < 1e-9, "first {first}: volume {}, {volume} expected", m.volume);
-        let check = imp.bodies[0].body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
+        let check = imp.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
         assert!(check.is_valid(), "first {first}: {check}");
     }
 }
@@ -4832,7 +4881,7 @@ fn a_swept_tube_wall_with_its_seam_on_the_knots_start_reads_whole() {
         .collect();
     assert_eq!(ranges, vec![(Some((0.0, 1.0)), 1.0)]);
     assert_periodic_trim_domains_and_seams(&imp.bodies[0].body);
-    let check = imp.bodies[0].body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
+    let check = imp.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{check}");
 }
 
@@ -4912,7 +4961,7 @@ fn assert_periodic_trim_domains_and_seams(body: &Body) {
 /// measured as the body of that record.
 pub(super) fn schema_4_volume(text: &str) -> f64 {
     let ex = solidcore_step::p21::parse(text).unwrap();
-    let r = solidcore_step::topology::read_solids_with(&ex, &solidcore_ops::isolated::pcurves::SmlibImportTrims);
+    let r = solidcore_step::topology::read_solids_with(&ex, &solidcraft_smlib::pcurves::SmlibImportTrims);
     assert!(r.failures.is_empty() && r.solids.len() == 1, "{:?}", r.failures);
     measure(&Body::from_record(r.solids[0].brep.clone()).unwrap()).unwrap().volume
 }
@@ -6444,7 +6493,7 @@ fn a_solid_with_edges_shorter_than_the_stated_tolerance_is_read_at_its_own() {
     assert_eq!(imp.warnings, [note]);
     let body = &imp.bodies[0].body;
     assert_eq!(body.record().tolerance, 1e-3);
-    let report = body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
+    let report = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
     let m = measure(body).unwrap();
     assert!(rel(m.volume, 0.4) < 1e-9, "volume {}", m.volume);
@@ -6806,7 +6855,7 @@ fn a_stopped_heal_changes_nothing() {
     let hair = hair_step_body(3e-4, 1e-3);
     let source = hair.record().clone();
     assert!(crate::validation::failing_check(&hair).unwrap().is_some());
-    let stop = solidcore_ops::isolated::stop::Stop::new();
+    let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
     assert_eq!(stop.within(|| crate::heal_tolerance_defects(&hair)).err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
     let part = Part { closed: true, file_faces: 8, face_origin: (0..8).collect(), refused: None, split_edges: 0, body: hair.clone() };
@@ -6988,7 +7037,7 @@ fn the_instance_a_part_is_read_at_never_decides_its_heal() {
 fn a_stopped_heal_at_a_stretched_placement_stops_the_import() {
     let stretch: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 3.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
     let ring = torus(Vec3::new(0.0, 0.0, 0.0), 10.0, 2.0).unwrap();
-    let stop = solidcore_ops::isolated::stop::Stop::new();
+    let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
     for part in [ring, hair_step_body(3e-4, 1e-3)] {
         let (jobs, heals) = part_jobs(&part, &[stretch]);
@@ -7123,7 +7172,7 @@ fn a_token_stopped_after_the_heals_stops_the_run() {
     let hair = hair_step_body(3e-4, 1e-3);
     let (jobs, heals) = part_jobs(&hair, &[IDENTITY]);
     let outcomes = || vec![checks::Outcome::CouldNotRun("SMLib's check could not run".into())];
-    let stop = solidcore_ops::isolated::stop::Stop::new();
+    let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
     let run = stop.within(|| ImportChecks::ran(&jobs, outcomes(), &heals));
     assert!(run.stopped());
@@ -7155,7 +7204,7 @@ fn a_heal_stopped_with_one_worker_fails_the_import_uncached() {
     };
     let cached = |key: ImportKey| RECENT.lock().unwrap().iter().any(|r| r.key == key && r.import.strong_count() > 0);
     let (key, read) = reading("stopped heal, one worker");
-    let stop = solidcore_ops::isolated::stop::Stop::new();
+    let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
     let err = stop.within(|| read.finish_shared()).expect_err("the stopped heal stops the import");
     assert!(err.to_string().contains("cancelled"), "{err}");
