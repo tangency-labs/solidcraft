@@ -155,6 +155,8 @@ pub enum Target {
     },
     /// The tubes picked in the Frame Member dialog: Remove Tube (#15705).
     FrameTubes,
+    /// A section's outline in the Loft or Surface Loft dialog: Add Connector (#16528).
+    LoftOutline,
     /// A component's Bodies, Sketches or Construction folder, under the design (`scope` `c0`)
     /// or a placement (`o:<path>`).
     Folder {
@@ -734,6 +736,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Analysis => crate::browser::analysis_items(app),
         Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
+        Target::LoftOutline => crate::loft_handles::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
         Target::Link { index } => link_items(app, *index),
         Target::ToolbarCommand { id } => crate::toolbar_custom::command_items(app, id),
@@ -2601,6 +2604,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.removeTubes" => {
             crate::dialogs_frame::remove_picked(app);
         }
+        "ui.loftAddConnector" => crate::loft_handles::add_from_menu(app),
         "ui.horizontalConstraint" | "ui.verticalConstraint" => {
             let selection = app.session.selection.clone();
             let keep_midpoints = selection.iter().any(|s| matches!(s, Sel::SketchMidpoint { .. }));
@@ -3930,6 +3934,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::Analysis => !app.session.section.is_empty() || !app.session.section_hidden.is_empty() || !doc.saved_sections.is_empty(),
         Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
+        Target::LoftOutline => crate::loft_handles::menu_valid(app),
     };
     if found {
         return Ok(());

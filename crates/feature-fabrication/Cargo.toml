@@ -1,0 +1,24 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-fabrication"
+description = "SolidCraft fabrication: tab and slot, finger joints, plate contact, dogbones and machinability"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+solidcraft-geom = { workspace = true }
+solidcraft-kernel = { workspace = true }
+solidcraft-kernel-api = { workspace = true }
+solidcraft-math = { workspace = true }
+cad-values = { workspace = true }
+serde = { workspace = true }
+solidcore = { workspace = true }
+solidcore-convert = { workspace = true }
+solidcore-record = { workspace = true }
+solidcraft-feature-holes = { workspace = true }
