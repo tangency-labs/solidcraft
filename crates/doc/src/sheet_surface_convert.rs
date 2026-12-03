@@ -21,8 +21,10 @@
 //! joined by seams where the sheet runs on smoothly. Those thicknesses are the body's own where
 //! Recognize reads one, else the rule's. Every sharp edge between two faces
 //! of the sheet is cut open, half the rule's gap from the plane halfway between the two faces as
-//! `sheet.convert` cuts it, unless the user picks it as a bend. A ring of bends and seams is
-//! refused, naming its edges. A solid's material lies inside its faces, or outside them.
+//! `sheet.convert` cuts it, unless the user picks it as a bend. A ring of bends and seams that
+//! doesn't close (a tube's walls round to the first) is refused, naming its edges; one that does
+//! (strips side by side between two panels, bent alike) lies flat as a tree of panels does. A
+//! solid's material lies inside its faces, or outside them.
 //!
 //! No panel comes first, and nothing depends on which way a joint runs. Two bends standing on one
 //! panel and meeting at a corner of it end where their tangent lines on it cross, with the
@@ -499,7 +501,7 @@ fn segments(pieces: &[solidcraft_kernel::PlanarPiece], tol: f64) -> Option<Vec<S
 fn exact_edge(b: &Body, shape: &Shape, e: usize, path: &[Vec2], tol: f64) -> Vec<Seg2> {
     let Shape::Plane { plane, .. } = shape else { return Vec::new() };
     let (Some(first), Some(last)) = (path.first(), path.last()) else { return Vec::new() };
-    let Some(Some(pieces)) = b.planar_edges(plane, &[e]).into_iter().next() else { return Vec::new() };
+    let Some(Some(pieces)) = b.planar_edges_within(plane, &[e], &mut 0).into_iter().next() else { return Vec::new() };
     let Some(curve) = segments(&pieces, tol) else { return Vec::new() };
     let Some((p, q)) = curve.first().zip(curve.last()).map(|(p, q)| (p.start(), q.end())) else { return Vec::new() };
     // A closed edge (a whole circle) ends where it starts: it runs the path's way where it
@@ -2790,8 +2792,11 @@ fn read_surfaces(
         }
     }
     let development = develop(&model, &made_anchors(&model, &places)).map_err(|e| DocError::Invalid(e.to_string()))?;
-    if !development.loops.is_empty() {
-        let names: Vec<String> = development.loops.iter().filter_map(|m| edges.get(m.joint)).map(|p| at(*p)).collect();
+    // A ring that closes lies flat as a tree of panels does (see `ring_closes`); one that doesn't
+    // needs a rip.
+    let open: Vec<_> = development.loops.iter().filter(|m| !ring_closes(m.distance, m.angle, tol)).collect();
+    if !open.is_empty() {
+        let names: Vec<String> = open.iter().filter_map(|m| edges.get(m.joint)).map(|p| at(*p)).collect();
         return err(format!(
             "the edge at {} closes a ring of bends and seams: leave one of the ring's edges out of the bends to cut it open",
             names.join(" and the one at ")
@@ -2887,6 +2892,30 @@ enum Part {
 /// What [`SurfaceConversion::overlap`] finds: the first two parts that share material, with the
 /// middle of what they share; and each pair whose share could not be worked out, with why.
 type Overlaps = (Option<(Part, Part, Vec3)>, Vec<(Part, Part, String)>);
+
+/// How far (radians) a joint that closes a ring may turn from where the rest of the ring puts it.
+const RING_TURN: f64 = 1e-6;
+
+/// Whether a joint that closes a ring of bends and seams, `distance` (mm) and `angle` (radians)
+/// from where the rest of the ring puts it, lands there: within ten of the tolerance `tol` and
+/// [`RING_TURN`]. The ring then lies flat as a tree of panels does, as strips side by side
+/// between two panels do, each bent alike (a row of lanced offsets). A ring that doesn't (a
+/// tube's walls round to the first) needs a rip.
+fn ring_closes(distance: f64, angle: f64, tol: f64) -> bool {
+    distance <= tol * 10.0 && angle <= RING_TURN
+}
+
+/// The tolerance a sheet's rings close to: a millionth of its flat's size, at least 1e-6 mm.
+fn ring_tol(dev: &Development) -> f64 {
+    let size = dev
+        .panels
+        .iter()
+        .flatten()
+        .map(|p| crate::sheet_surface_cuts::loop_box(&p.region.outer))
+        .reduce(|a, b| a.union(&b))
+        .map_or(0.0, |b| b.size().len());
+    (size * 1e-6).max(1e-6)
+}
 
 /// Settles where each bend of `sheet` ends and what is cut there, from where `places` put its
 /// panels in space. Where two bends standing on one panel meet at a corner of it, both end where
@@ -3681,10 +3710,21 @@ pub(crate) fn fold_onto(sheet: &Sheet, dev: &Development, places: &[Option<Rigid
         folded = fold(sheet, dev, &roots).map_err(|e| DocError::Invalid(e.to_string()))?;
     }
     let reach = dev.panels.iter().flatten().map(|p| crate::sheet_surface_cuts::loop_box(&p.region.outer).size().len()).fold(1.0, f64::max);
+    let tol = (reach * 1e-6).max(1e-6);
+    // A ring that closes laid flat must close folded too: strips side by side, bent alike, do;
+    // one stepping up beside one stepping down as far lies flat the same but parts when folded.
+    if let Some(m) = folded.loops.iter().find(|m| !ring_closes(m.distance, m.angle, tol)) {
+        let panel = sheet.joints.get(m.joint).map_or(0, |j| j.b.panel);
+        let name = sheet.panels.get(panel).map_or_else(|| format!("panel {panel}"), |p| p.name.clone());
+        return err(format!(
+            "the sheet closes a ring of bends and seams that parts {:.3e} mm at {name} when folded: cut one of the ring's joints open",
+            m.distance
+        ));
+    }
     for (i, (got, own)) in folded.places.iter().zip(places).enumerate() {
         let (Some(got), Some(own)) = (got, own) else { continue };
         let off = got.shift.dist(own.shift) + reach * (got.x.dist(own.x) + got.y.dist(own.y) + got.z.dist(own.z));
-        if off > (reach * 1e-6).max(1e-6) {
+        if off > tol {
             let name = sheet.panels.get(i).map_or_else(|| format!("panel {i}"), |p| p.name.clone());
             return err(format!("the sheet folds {name} {off:.3e} mm from where the body has it"));
         }
@@ -4850,7 +4890,8 @@ impl SurfaceSheet {
     /// its flat while it is unfolded.
     pub fn build(&mut self) -> Result<Body> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
-        if let Some(m) = dev.loops.first() {
+        let tol = ring_tol(&dev);
+        if let Some(m) = dev.loops.iter().find(|m| !ring_closes(m.distance, m.angle, tol)) {
             let panel = self.sheet.joints.get(m.joint).map_or(0, |j| j.a.panel);
             let name = self.sheet.panels.get(panel).map_or("", |p| p.name.as_str());
             return err(format!("the sheet closes a ring of bends and seams at {name}: cut one of the ring's joints open"));
@@ -5455,7 +5496,7 @@ mod tests {
     use std::f64::consts::PI;
 
     use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-    use solidcraft_geom::PlaneGeom;
+    use solidcraft_geom::{PlaneGeom, Seg2Geom};
 
     use super::extent_across;
 
@@ -5721,6 +5762,48 @@ mod tests {
     }
 
     #[test]
+    fn a_large_sketch_skips_mapping_sheet_walls_with_no_name_sources() {
+        let mut sheet = review_source_plate();
+        let panel = sheet.sheet.panels[0].name.clone();
+        let outline = Loop2::polygon(&[Vec2::new(2.0, 2.0), Vec2::new(4.0, 2.0), Vec2::new(4.0, 4.0), Vec2::new(2.0, 4.0)]);
+        let drawn = Region2 { outer: outline.clone(), holes: Vec::new() };
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        for edge in &outline.segs {
+            sketch.add_line(edge.start(), edge.end(), None, None, None).unwrap();
+        }
+        for i in 0..2000 {
+            let y = 15.0 + f64::from(i);
+            sketch.add_line(Vec2::new(0.0, y), Vec2::new(2.0, y), None, None, None).unwrap();
+        }
+        let mut solved = crate::SolvedSketch {
+            feature: 2,
+            name: "Large sketch".into(),
+            plane: super::Plane::XY,
+            report: solidcraft_sketch::solve(&mut sketch),
+            sketch,
+            profiles: Vec::new(),
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        let mappings = std::cell::Cell::new(0);
+        sheet.name_hole(&panel, &outline, 3, &solved, std::slice::from_ref(&drawn), &|p| {
+            mappings.set(mappings.get() + 1);
+            p
+        });
+        assert_eq!(mappings.get(), 0);
+        let hole = &sheet.holes[0];
+        let expected: Vec<_> = outline.segs.iter().map(|edge| (*edge, String::new(), None)).collect();
+        assert_eq!(hole.segs, expected);
+
+        solved.sketch.curves.truncate(outline.segs.len());
+        sheet.name_hole(&panel, &outline, 4, &solved, std::slice::from_ref(&drawn), &|p| p);
+        for ((edge, name, source), curve) in sheet.holes[1].segs.iter().zip(&solved.sketch.curves) {
+            assert_eq!(name, &curve.id);
+            assert_eq!(source, &Some(*edge));
+        }
+    }
+
+    #[test]
     fn unknown_panel_origins_do_not_persist_a_geometry_only_sidecar() {
         let mut sheet = review_source_plate();
         let region = sheet.sheet.panels[0].region.clone();
@@ -5836,6 +5919,74 @@ mod tests {
                 .unwrap_or_else(|e| panic!("start {k}: {e}"));
             let area: f64 = both.iter().map(Region2::area).sum();
             assert!((area - want).abs() < 1e-6, "start {k}: {area} against {want}");
+        }
+    }
+
+    /// Two strips 10 × 10 join a plate to a far plate, each with two 90° bends (1 mm sheet, R 1,
+    /// K 0.5): the plates are joined two ways, a ring. Both stepping the same way, the far plate
+    /// lands where either strip puts it, laid flat and folded: the ring closes, and the sheet
+    /// folds. With the second strip stepping the other way (its bends turned away from the
+    /// material first), each strip still lays out as long, so the ring closes flat; folded, the
+    /// far plate lands above the plate through one strip and below it through the other: refused.
+    #[test]
+    fn a_ring_that_closes_flat_but_parts_folded_is_refused() {
+        use solidcraft_feature_sheet_metal::{Anchor, Bend, Datum, Joint, JointKind, Panel, Relief, Rigid2, Rigid3, Sheet, Tail, ZoneEnds, develop};
+        use solidcraft_geom::Loop2Geom;
+
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            let pts = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
+            Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() }
+        };
+        let bend = |toward_material: bool| Bend {
+            angle: PI / 2.0,
+            radius: 1.0,
+            toward_material,
+            datum: Datum::Sharp,
+            length: 10.0,
+            ends: ZoneEnds { near: (0.0, 10.0), far: (0.0, 10.0) },
+            tails: (Tail::Keep, Tail::Keep),
+            relief: (Relief::None, Relief::None),
+        };
+        let joint = |a: usize, b: usize, at: Vec2, toward: bool| Joint {
+            a: Anchor { panel: a, origin: at, dir: Vec2::X },
+            b: Anchor { panel: b, origin: at, dir: Vec2::X },
+            kind: JointKind::Bend(bend(toward)),
+        };
+        let sheet = |alike: bool| Sheet {
+            thickness: 1.0,
+            k_factor: 0.5,
+            panels: [
+                ("plate", rect(0.0, 0.0, 30.0, 20.0)),
+                ("one", rect(0.0, -10.0, 10.0, 0.0)),
+                ("two", rect(20.0, -10.0, 30.0, 0.0)),
+                ("far", rect(0.0, -30.0, 30.0, -10.0)),
+            ]
+            .into_iter()
+            .map(|(name, region)| Panel { name: name.into(), region, ..Panel::default() })
+            .collect(),
+            joints: vec![
+                joint(0, 1, Vec2::new(0.0, 0.0), true),
+                joint(1, 3, Vec2::new(0.0, -10.0), false),
+                joint(0, 2, Vec2::new(20.0, 0.0), alike),
+                joint(2, 3, Vec2::new(20.0, -10.0), !alike),
+            ],
+            corners: Vec::new(),
+            cuts: Vec::new(),
+        };
+        let places = [Some(Rigid3::IDENTITY), None, None, None];
+        for alike in [true, false] {
+            let sheet = sheet(alike);
+            let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap_or_else(|e| panic!("the sheet lays out: {e}"));
+            let [ring] = dev.loops.as_slice() else { panic!("one ring: {:?}", dev.loops) };
+            assert!(super::ring_closes(ring.distance, ring.angle, 1e-6), "laid flat, the ring closes: {ring:?}");
+            match super::fold_onto(&sheet, &dev, &places) {
+                Ok(_) if alike => {}
+                Err(e) if !alike => assert!(
+                    e.to_string().contains("closes a ring of bends and seams that parts") && e.to_string().contains("at far when folded"),
+                    "{e}"
+                ),
+                other => panic!("alike {alike}: {:?}", other.map(|f| f.loops)),
+            }
         }
     }
 }

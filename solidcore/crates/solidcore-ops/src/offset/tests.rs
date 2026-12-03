@@ -7495,7 +7495,7 @@ fn grown_napkin_ring(distance: f64) -> (Body, [usize; 3], crate::Result<()>) {
             merge_results: true,
         };
         match offset_brep_simple(k, b, options) {
-            Ok(made) => super::replace(k, b, made, expect),
+            Ok(made) => Ok(crate::body::finish(k, made, expect)?.map(|r| *b = r)),
             Err(e) => Ok(Err(super::status(e, &super::in_list(b)))),
         }
     })
@@ -7984,6 +7984,62 @@ fn a_drafted_spline_extrusion_shells_closed_to_its_offset_family() {
     }
 }
 
+/// #25333: #25014's ellipse extruded 25 with the draft in the extrusion itself (the taper
+/// extrusion, one step), shelled closed. The side at height z is the outline offset inward by
+/// z tan(draft), as the Draft about the bottom makes it, so the shell is the same closed form
+/// ([`drafted_ellipse_shell`]). The rows are the issue's: 3 degrees at walls 1.9, 1 and 0.5,
+/// and 1 degree at 1.9.
+#[test]
+fn a_tapered_spline_extrusion_shells_closed_to_its_offset_family() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let (a, b) = (30.0, 20.0);
+    let ellipse = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [a, 0.0, 0.0, 1.0],
+            [a, b, 0.0, r],
+            [0.0, b, 0.0, 1.0],
+            [-a, b, 0.0, r],
+            [-a, 0.0, 0.0, 1.0],
+            [-a, -b, 0.0, r],
+            [0.0, -b, 0.0, 1.0],
+            [a, -b, 0.0, r],
+            [a, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ],
+    };
+    let z = [0.0, 0.0, 1.0];
+    let deg = PI / 180.0;
+    for (draft, wall) in [
+        (3.0 * deg, 1.9),
+        (3.0 * deg, 1.0),
+        (3.0 * deg, 0.5),
+        (1.0 * deg, 1.9),
+    ] {
+        let part = extrude(
+            std::slice::from_ref(&ellipse),
+            z,
+            25.0,
+            draft,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let o = part.own_order();
+        shell(&part, &o, &[], -wall)
+            .unwrap_or_else(|e| panic!("draft {draft}, wall {wall}: {e:?}"));
+        let want = drafted_ellipse_shell(draft, wall);
+        let got = volume(&part);
+        assert!(
+            rel(got, want) < 1e-6,
+            "draft {draft}, wall {wall}: {got} vs {want}"
+        );
+    }
+}
+
 /// #25015: a 0.48 cube on a 1000 x 200 plate turned 45 degrees about its vertical axis, its +X
 /// corner 0.00001 past the plate's +X edge, shelled closed at 0.24, half the cube's width. The
 /// issue's part is a 1000 x 200 x 1 plate split at z = 0.5, the upper part shelled; the same
@@ -8123,6 +8179,180 @@ fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
         lo < got && got < hi,
         "volume {got:.4} outside [{lo:.4}, {hi:.4}] (sharp tee shelled {sharp:.4})"
     );
+}
+
+/// A block `size` with a slot `width` wide cut through it from top to bottom, from `slot`
+/// (its low corner in x and y) out through the block's far side in y, and the top edge of
+/// one of the slot's walls, through `edge`, chamfered by `chamfer`.
+fn slotted_block_with_a_chamfer(
+    size: [f64; 3],
+    slot: [f64; 2],
+    width: f64,
+    edge: [f64; 3],
+    chamfer: f64,
+) -> Body {
+    let cut = make_box(
+        [slot[0], slot[1], -1.0],
+        [width, size[1] - slot[1] + 1.0, size[2] + 2.0],
+    )
+    .unwrap();
+    let b = crate::boolean::boolean(
+        make_box([0.0; 3], size).unwrap(),
+        cut,
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let picked = [edge_at(&b, edge)];
+    blend(
+        &b,
+        Blend::Chamfer,
+        &picked,
+        &[chamfer],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    b
+}
+
+/// solidcraft#17130: an inward shell thicker than a small chamfer can survive. A chamfer of
+/// c between two faces at a right angle is c √2 wide and its inset narrows by 2 t tan 22.5°,
+/// so it closes at t = c √2 / (2 tan 22.5°) = c / (2 - √2), 0.854 for c = 0.5. Past that the
+/// chamfer has no inset: the wall's and the top's insets meet in a sharp edge and the cavity
+/// is the unchamfered body's. The outside keeps the chamfer, a prism of c² / 2 by its length.
+///
+/// First body: 37.5 x 37.5 x 7.5 with a slot 10 wide from (12.5, 20), 17.5 long, the top edge
+/// of its wall x = 22.5 chamfered 0.5; open at the bottom. Its volume is
+/// (37.5² - 10 17.5) 7.5 - 0.125 17.5 = 9232.1875, and the cavity at a wall of t is the
+/// profile inset by t, (37.5 - 2t)² - (10 + 2t) 17.5, times 7.5 - t: 4824.875 at 2 and
+/// 6826.625 at 1.
+///
+/// Second body: 20 x 40 x 15 with a slot 7.5 wide from (5, 20), 20 long, the top edge of its
+/// wall x = 5 chamfered 0.5; open at the side x = 20. Its volume is
+/// (20 40 - 7.5 20) 15 - 0.125 20 = 9747.5, and the cavity at t is
+/// ((20 - t)(40 - 2t) - (7.5 + 2t) 20)(15 - 2t): 4598 at 2 and 6916 at 1.
+///
+/// Either shell has the outside's 11 faces, 27 edges and 18 vertices and a cavity of 9 faces
+/// (7 or 8 walls, a floor or none, a ceiling) with 24 edges and 16 vertices: an eight-sided
+/// prism, of which one face is the opening.
+#[test]
+fn a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity() {
+    all_fixes();
+    for (t, first, second) in [(2.0, 4824.875, 4598.0), (1.0, 6826.625, 6916.0)] {
+        let b = slotted_block_with_a_chamfer(
+            [37.5, 37.5, 7.5],
+            [12.5, 20.0],
+            10.0,
+            [22.5, 28.75, 7.5],
+            0.5,
+        );
+        assert!(rel(volume(&b), 9232.1875) < 1e-12, "{}", volume(&b));
+        let o = order(&b);
+        let open = through(&b, &o, [17.0, 17.5, 0.0]);
+        shell(&b, &o, &[open], -t).unwrap();
+        let want = 9232.1875 - first;
+        assert!(rel(volume(&b), want) < 1e-9, "{t}: {} {want}", volume(&b));
+        assert_eq!(b.counts().unwrap(), [20, 51, 34], "{t}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{t}");
+
+        let b = slotted_block_with_a_chamfer(
+            [20.0, 40.0, 15.0],
+            [5.0, 20.0],
+            7.5,
+            [5.0, 30.0, 15.0],
+            0.5,
+        );
+        assert!(rel(volume(&b), 9747.5) < 1e-12, "{}", volume(&b));
+        let o = order(&b);
+        let open = through(&b, &o, [20.0, 20.0, 7.5]);
+        shell(&b, &o, &[open], -t).unwrap();
+        let want = 9747.5 - second;
+        assert!(rel(volume(&b), want) < 1e-9, "{t}: {} {want}", volume(&b));
+        assert_eq!(b.counts().unwrap(), [20, 51, 34], "{t}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{t}");
+    }
+}
+
+/// solidcraft#17130, where the strips that close meet each other: the 30 x 20 x 10 block with
+/// its four top edges chamfered 0.5, shelled closed with a wall of 2. The chamfers take the
+/// frame between the top and the top inset by s, s from 0 to c:
+/// ∫ (600 - (30 - 2s)(20 - 2s)) ds = 50 c² - 4 c³ / 3. None of them has an inset, so the
+/// cavity is the plain block's, 26 x 16 x 6 with 6 faces, 12 edges and 8 vertices, inside
+/// the outside's 10 faces, 20 edges and 12 vertices.
+#[test]
+fn a_closed_shell_thicker_than_the_chamfers_round_a_top_has_a_plain_cavity() {
+    all_fixes();
+    let b = block();
+    let picked = [
+        edge_at(&b, [15.0, 0.0, 10.0]),
+        edge_at(&b, [15.0, 20.0, 10.0]),
+        edge_at(&b, [0.0, 10.0, 10.0]),
+        edge_at(&b, [30.0, 10.0, 10.0]),
+    ];
+    blend(&b, Blend::Chamfer, &picked, &[0.5], &[], Corners::Filled).unwrap();
+    let body = ABC - (50.0 * 0.25 - 4.0 * 0.125 / 3.0);
+    assert!(rel(volume(&b), body) < 1e-12, "{}", volume(&b));
+    shell(&b, &order(&b), &[], -2.0).unwrap();
+    let want = body - 26.0 * 16.0 * 6.0;
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [16, 32, 20]);
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+}
+
+/// solidcraft#17130, where the strip that closes is not the chamfer: a 10 x 30 x 10 block
+/// with both long top edges chamfered 4.5, which leaves a top 1 wide between two faces at
+/// 45° to it. Its inset narrows by 2 t tan 22.5° and closes at t = 1.207, so at a wall of 2
+/// the two chamfers' insets meet in a ridge. In section the cavity is bounded by x = 2,
+/// x = 8, z = 2 and the chamfers' insets x + z = 15.5 - 2 √2 and z - x = 5.5 - 2 √2, which
+/// leave the walls at z = 7.5 - 2 √2 and meet at x = 5, z = 10.5 - 2 √2, under the top's
+/// inset z = 8: a rectangle 6 by 5.5 - 2 √2 under a triangle 6 wide and 3 high,
+/// 42 - 12 √2, over a length of 26. The body is (100 - 4.5²) 30 = 2392.5. The cavity has 7 faces (floor, two
+/// walls, two slopes, two ends), 15 edges and 10 vertices, inside the outside's 8, 18 and 12.
+#[test]
+fn a_shell_thicker_than_a_top_between_two_chamfers_ends_in_a_ridge() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 30.0, 10.0]).unwrap();
+    let picked = [
+        edge_at(&b, [0.0, 15.0, 10.0]),
+        edge_at(&b, [10.0, 15.0, 10.0]),
+    ];
+    blend(&b, Blend::Chamfer, &picked, &[4.5], &[], Corners::Filled).unwrap();
+    assert!(rel(volume(&b), 2392.5) < 1e-12, "{}", volume(&b));
+    shell(&b, &order(&b), &[], -2.0).unwrap();
+    let want = 2392.5 - 26.0 * (42.0 - 12.0 * std::f64::consts::SQRT_2);
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [15, 33, 22]);
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+}
+
+/// solidcraft#17130, the face that must stay: a 20 x 30 x 10 block with both long sides
+/// drafted inward by atan 0.3 about its base, so the section is 20 wide at the bottom and 14
+/// at the top. The bottom lies between two faces that lean towards each other, with convex
+/// edges, but it is no chamfer of their wedge (their ridge is 33.3 above the bottom, on the
+/// far side of the body), and its inset bounds the cavity. Shelled closed by 2, the cavity's
+/// section is between z = 2 and z = 8 with half-width 10 - 0.3 z - 2 √1.09 (a side's inset
+/// moves 2 / cos of the draft across): ∫ 2 (10 - 0.3 z - 2 √1.09) dz = 102 - 24 √1.09, over
+/// a length of 26. The body is (20 + 14) / 2 · 10 · 30 = 5100. Two six-faced solids: 12
+/// faces, 24 edges, 16 vertices.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_base_between_two_sides_leaning_together_keeps_its_inset() {
+    all_fixes();
+    let b = make_box([-10.0, 0.0, 0.0], [20.0, 30.0, 10.0]).unwrap();
+    let o = order(&b);
+    let sides = [
+        through(&b, &o, [-10.0, 15.0, 5.0]),
+        through(&b, &o, [10.0, 15.0, 5.0]),
+    ];
+    let z = [0.0, 0.0, 1.0];
+    super::draft(&b, &o, &sides, [0.0; 3], z, z, 0.3_f64.atan()).unwrap();
+    assert!(rel(volume(&b), 5100.0) < 1e-9, "{}", volume(&b));
+    shell(&b, &order(&b), &[], -2.0).unwrap();
+    let want = 5100.0 - 26.0 * (102.0 - 24.0 * 1.09_f64.sqrt());
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [12, 24, 16]);
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
 /// #24852: the inset circle no longer reaches the opening. The cavity boundary is
@@ -8404,4 +8634,86 @@ fn opposing_opening_tubes_refuse_when_their_original_rails_meet() {
             }
         }
     }
+}
+
+/// A solid with a cavity offsets shell by shell (tangency-labs/solidcore#3526): the 20 mm cube
+/// about the origin less the ball of radius 5 grown by 1 is the rounded 22 mm cube less the
+/// ball of radius 4, and shrunk by 1 the 18 mm cube less the ball of radius 6. Closed forms:
+/// the rounded box (a, b, c, d) has volume abc + 2(ab + bc + ca) d + pi (a + b + c) d^2 +
+/// 4/3 pi d^3 and area 2(ab + bc + ca) + 2 pi (a + b + c) d + 4 pi d^2; the ball 4/3 pi r^3 and
+/// 4 pi r^2. The cavity used to be lost: the result was the cube's offset alone.
+#[test]
+fn a_cavity_offsets_the_other_way() {
+    all_fixes();
+    let hollow = || {
+        crate::boolean::boolean(
+            make_box([-10.0; 3], [20.0; 3]).unwrap(),
+            make_sphere([0.0; 3], 5.0).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let ball = |r: f64| (4.0 / 3.0 * PI * r * r * r, 4.0 * PI * r * r);
+    let s = 20.0f64;
+    let rounded = (
+        s * s * s + 6.0 * s * s + 3.0 * PI * s + 4.0 / 3.0 * PI,
+        6.0 * s * s + 6.0 * PI * s + 4.0 * PI,
+    );
+    for (d, round, (v, a)) in [
+        (
+            1.0,
+            true,
+            (rounded.0 - ball(4.0).0, rounded.1 + ball(4.0).1),
+        ),
+        (
+            -1.0,
+            true,
+            (
+                18.0 * 18.0 * 18.0 - ball(6.0).0,
+                6.0 * 18.0 * 18.0 + ball(6.0).1,
+            ),
+        ),
+        (
+            -1.0,
+            false,
+            (
+                18.0 * 18.0 * 18.0 - ball(6.0).0,
+                6.0 * 18.0 * 18.0 + ball(6.0).1,
+            ),
+        ),
+    ] {
+        let x = hollow();
+        offset_solid(&x, d, round).unwrap();
+        let area = x.area(1e-10).unwrap();
+        assert!(rel(volume(&x), v) < 1e-9, "d {d}: V {} vs {v}", volume(&x));
+        assert!(rel(area, a) < 1e-9, "d {d}: A {area} vs {a}");
+        assert!(x.check(crate::CheckLevel::All).unwrap().is_valid(), "d {d}");
+    }
+}
+
+/// A torus grown past its hole is its tube's section outside the axis turned about the axis
+/// (tangency-labs/solidcore#3526): R 4, r 2 grown by 3 is the disk of radius t = 5 about the
+/// point 4 from the axis, cut at the axis (a segment of half-chord h = 3 lost), turned a whole
+/// turn. Pappus: `V = 2 pi (pi t^2 R - S x_S)`, with `S = t^2 acos(R/t) - R h` the segment's
+/// area and `x_S = R - 2 h^3 / (3 S)` its centroid's distance from the axis (negative: past
+/// it); `A = 2 pi L x_L` for the kept arc, `L = 2 t a` and `x_L = R + t sin(a) / a`,
+/// `a = acos(-R/t)`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_torus_grown_past_its_hole_is_trimmed_at_its_axis() {
+    all_fixes();
+    let (big, t) = (4.0f64, 5.0f64);
+    let h = det::sqrt(t * t - big * big);
+    let seg = t * t * det::acos(big / t) - big * h;
+    let seg_x = big - 2.0 * h * h * h / (3.0 * seg);
+    let v = 2.0 * PI * (PI * t * t * big - seg * seg_x);
+    let half = det::acos(-big / t);
+    let a = 2.0 * PI * (2.0 * t * half) * (big + t * det::sin(half) / half);
+    let x = crate::make_torus([0.0; 3], big, 2.0).unwrap();
+    offset_solid(&x, 3.0, true).unwrap();
+    let area = x.area(1e-10).unwrap();
+    assert!(rel(volume(&x), v) < 1e-9, "V {} vs {v}", volume(&x));
+    assert!(rel(area, a) < 1e-9, "A {area} vs {a}");
+    assert!(x.check(crate::CheckLevel::All).unwrap().is_valid());
 }

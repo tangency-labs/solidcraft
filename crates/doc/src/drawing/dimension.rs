@@ -81,7 +81,7 @@ use super::coverage::{edge_makers, face_maker};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
-use crate::display_units::length_number;
+use crate::display_units::unit_scale;
 use crate::format::MAX_REAL;
 use solidcraft_kernel::{FaceSurface, PointClass, edge_circle, face_surface};
 
@@ -106,10 +106,18 @@ pub enum LabelKind {
     SphericalDiameter,
 }
 
+/// A length in model millimetres, written in `units` with exactly `decimals` places.
+///
+/// A dimension asks for the places it shows, in inches as in any other unit. The shared length
+/// helper keeps extra inch digits for labels that did not ask; a dimension did (#25623).
+fn length_as_asked(mm: f64, units: &str, decimals: u8) -> String {
+    format!("{:.*}", usize::from(decimals), mm * unit_scale(units).0)
+}
+
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
 /// `decimals`. The one rule for a dimension's text and a view's measurements.
 pub fn reading_label(kind: LabelKind, value: f64, units: &str, decimals: u8) -> String {
-    let length = || length_number(value, units, decimals);
+    let length = || length_as_asked(value, units, decimals);
     match kind {
         LabelKind::Length => length(),
         LabelKind::Angle => format!("{:.*}°", usize::from(decimals), value.to_degrees()),
@@ -1235,7 +1243,7 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| length_number(m.value, units, d.decimals);
+        let length = |m: Measured| length_as_asked(m.value, units, d.decimals);
         let number = measured.zip(label).map(|(m, kind)| reading_label(kind, m.value, units, d.decimals));
         let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
         Resolved {
@@ -1432,7 +1440,7 @@ impl<'a> Lookup<'a> {
         let through = Plane { origin: *line.first().ok_or_else(face_on)?, ..*basis };
         let local = mat_inverse(&found.frame).and_then(|back| map_plane(&back, &through)).ok_or_else(face_on)?;
         let body = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
-        let pieces = body.body.planar_edges(&local, &[*index]).pop().flatten().ok_or_else(face_on)?;
+        let pieces = body.body.planar_edges_within(&local, &[*index], &mut 0).pop().flatten().ok_or_else(face_on)?;
         let not_round = || Status::Unmeasurable(format!("edge `{}` isn't a circle or an arc", edge.name));
         // A spline piece is no arc: only the pieces the kernel gives as segments can be one.
         let segments = |pieces: Vec<crate::kernel::PlanarPiece>| -> Option<Vec<Seg2>> {
