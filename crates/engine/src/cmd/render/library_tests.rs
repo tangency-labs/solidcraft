@@ -12,7 +12,7 @@ fn authored_library_search_is_bounded_and_concepts_are_not_runtime_presets() {
         ("materials", 600),
         ("lighting", 280),
         ("environments", 280),
-        ("surfaces", 48),
+        ("surfaces", 70),
         ("selene_appearances", 48),
         ("hdr", 24),
         ("rigs", 24),
@@ -204,7 +204,7 @@ fn built_in_maps_keep_exact_published_bytes_and_explicit_channel_roles() {
             count += 1;
         }
     }
-    assert_eq!(count, 192);
+    assert_eq!(count, 280);
     for key in ["../SURF-001/base_color", "SURF-001/../base_color", "SURF-001/height", "SURF-999/base_color"] {
         assert!(texture_bytes(key, MapRole::BaseColor, 16 * 1024 * 1024, "test").is_err());
     }

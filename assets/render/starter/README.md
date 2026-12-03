@@ -9,7 +9,7 @@ checkpoint `10ada1b45a4eb285ce752ac72f9aaa968ff8b5c4`, on the fixed
 
 | Resource | Delivered data | Availability |
 | --- | --- | --- |
-| [48 surfaces](materials/README.md) | 240 PNGs at 512 × 512: base color, OpenGL normal, roughness, metallic and 16-bit height | Authored, numerically checked; renderer binding and reference renders pending |
+| [70 surfaces](materials/README.md) | 350 PNGs at 512 × 512: base color, OpenGL normal, roughness, metallic and 16-bit height | Authored, numerically checked; renderer binding and reference renders pending |
 | [24 illumination environments](environments/README.md) | 24 original 1024 × 512 Radiance RGBE HDR inputs | Authored, independently decoded; complete scene geometry and runtime binding pending |
 | [24 lighting recipes](lighting/README.md) | Finite-area source transforms and radiance, finite-angular Sun, passive cards and explicit blockers | 19 numerical recipes; 3 calibration blockers; 2 require an existing environment-owned Sun |
 

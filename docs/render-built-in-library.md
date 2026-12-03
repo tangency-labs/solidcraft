@@ -12,7 +12,7 @@ The Render panel now has a library section using the existing dropdown, list-pic
 
 | Source | Application projection | Explicit exclusions |
 |---|---|---|
-| 48 authored PBR surfaces | Uniform opaque assignment, or CPU/GPU built-in planar color/normal/roughness/metallic maps | Height/displacement, manufacturing geometry and true anisotropic BRDF |
+| 70 authored PBR surfaces | Uniform opaque assignment, or CPU/GPU built-in planar color/normal/roughness/metallic maps | Height/displacement, manufacturing geometry and true anisotropic BRDF |
 | 48 SELENE appearance recipes | Original uniform opaque baseline | The advanced-target properties listed in each recipe |
 | 24 HDR environment fields | Hash-verified, embedded CPU/GPU environment in a saved setup | Finite room geometry, parallax, contact floor and measured photometry |
 | Numeric rectangular/sun rigs | Exact emitter conversion at an explicit subject scale and center | Passive cards require an explicitly acknowledged emitters-only variant; calibration-blocked and externally owned sun rigs refuse |
@@ -42,7 +42,7 @@ route; the separate portable external-PNG importer is not delivered here.
 
 `tools/render-library/generate.py` validates every included source against its manifest SHA-256 and generates `crates/engine/src/cmd/render/library_data.rs`. Use `--check` to verify that the lookup is current. No Python interpreter is required at application runtime.
 
-The generated lookup embeds 192 eight-bit surface maps and 24 original HDR files. It deliberately excludes the 48 sixteen-bit height maps from runtime use. Those height files remain in the authored pack and its independent conformance path; they are not passed through an eight-bit color decoder.
+The generated lookup embeds 280 eight-bit surface maps and 24 original HDR files. It deliberately excludes the 70 sixteen-bit height maps from runtime use. Those height files remain in the authored pack and its independent conformance path; they are not passed through an eight-bit color decoder.
 
 Runtime texture identifiers use the fixed syntax `builtin://SURF-001/base_color`, with corresponding `normal_open_gl`, `roughness` and `metallic` channels. The identifier is matched against generated constants, never joined to a user-controlled filesystem path. The requested channel role must match. Capture checks the encoded digest and byte admission before retaining an immutable buffer. External files retain their existing scoped VFS route.
 
