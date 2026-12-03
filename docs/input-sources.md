@@ -43,7 +43,9 @@ The desktop app gets every main-window event from eframe (`App::repaint_on_windo
 ## Discovering pen buttons
 
 Pointer Events describe each event's held buttons, not the buttons a pen could have. A hover
-press with `buttons=2` or `4` and pressure zero is still evidence of a barrel button. Eraser bits
+press with `buttons=2` or `4` and pressure zero is still evidence of a barrel button. The raw pen
+listener requests a frame itself: eframe listens to compatibility mouse movement and recognised
+mouse buttons, so a pen-only hover event must not wait for the next tip tap to drain the queue. Eraser bits
 alone do not prove contact: an eraser with zero pressure can hover too. Some firmware reports an
 eraser button only when the tip touches, so there is no earlier pointer event to discover.
 
