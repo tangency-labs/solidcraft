@@ -547,6 +547,24 @@ fn a_tube_whose_windows_together_cover_every_angle_imports_closed() {
     assert!(rel(m.volume, 280.0 * PI) < 1e-6, "volume {} vs {}", m.volume, 280.0 * PI);
 }
 
+/// A shaft of radius 10 and length 20 (z = 0..20) with a central groove of radius 6 and width 4
+/// (z = 8..12) whose two outer cylindrical lands are written as one `ADVANCED_FACE` bounded by
+/// four full-turn circle loops with no seam edges (#25900). The outer face splits into one face
+/// per band, each gets a ruling seam, and the shaft imports as one closed solid of 7 faces, 9
+/// edges and 6 vertices, with volume π·10²·16 + π·6²·4 = 1744π and area 696π.
+#[test]
+fn a_grooved_shaft_with_two_lands_in_one_cylinder_face_imports_closed() {
+    use std::f64::consts::PI;
+    let imp = step_import(include_str!("../../../../tests/step-regressions/grooved_shaft_one_cylinder_face.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("surfaces")), "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.edges, m.vertices, m.shells), (7, 9, 6, 1));
+    assert!(rel(m.volume, 1744.0 * PI) < 1e-6, "volume {} vs {}", m.volume, 1744.0 * PI);
+    assert!(rel(m.area, 696.0 * PI) < 1e-6, "area {} vs {}", m.area, 696.0 * PI);
+}
+
 /// A ball of radius 5 and the plane z = 3 written as two faces sharing the plane's circle of
 /// radius 4 about +z (run counter-clockwise about +z): the flat, on the plane with normal
 /// `normal`, its loop the circle run `flat`; the sphere about `axis` (x axis `reference`), its
