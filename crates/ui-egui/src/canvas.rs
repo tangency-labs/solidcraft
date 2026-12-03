@@ -10,8 +10,8 @@ use crate::ui_kit::{Container, Surface};
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::PatternDistance;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
 
@@ -119,7 +119,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
                 (true, true) => [taper.as_str(), taper2.as_str()],
             };
             let from = from_slope_height(app, d, &plane, at, *all, tapers, two_sided)
-                .or_else(|| reference_height(app, d, "From Object", &plane, at))
+                .or_else(|| reference_height(app, d, ObjectEnd::From, &plane, at))
                 .unwrap_or(0.0);
             let offset = if start.trim().is_empty() { 0.0 } else { crate::length_input::eval(&app.session.doc, start, ValueKind::Length).ok()? };
             (at + n * (from + offset), Some(n))
@@ -201,6 +201,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
 /// is square to the first unless one is picked.
 fn pattern_dir2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     match &d.kind {
+        Kind::PatternRect { .. } if d.pattern_reference_input(1).is_some() => None,
         Kind::PatternRect { .. } => match d.inputs.get(2).and_then(|i| i.items.first()) {
             Some(x) => crate::dialogs::axis_of(app, x).map(|a| a.1),
             None => d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2])),
@@ -284,11 +285,15 @@ fn from_slope_height(
     solidcraft_engine::doc::from_slope_height(&crate::open_meshing::session_world(&app.session), plane, centre, p, to_point, ends)
 }
 
-fn reference_height(app: &SolveApp, d: &Dialog, label: &str, plane: &solidcore_record::Plane, centre: Vec3) -> Option<f64> {
+fn reference_height(app: &SolveApp, d: &Dialog, end: ObjectEnd, plane: &solidcore_record::Plane, centre: Vec3) -> Option<f64> {
+    let label = match end {
+        ObjectEnd::From => "From Object",
+        ObjectEnd::To => "To Object",
+    };
     let point = crate::dialogs::object_point(&d.inputs, label)?;
     let p = point.as_array()?;
     let p = Vec3::new(p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?);
-    Some(solidcraft_engine::doc::object_height(&crate::open_meshing::session_world(&app.session), plane, centre, p))
+    Some(end.height(&crate::open_meshing::session_world(&app.session), plane, centre, p))
 }
 
 /// The two faces at an edge, near `p`: for each, the normal and centroid of its triangle nearest
@@ -485,6 +490,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::place_gizmo::contains_pointer(app, p)
         || crate::place_gizmo::frame_anchor::contains_pointer(app, p)
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
+        || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
 }
 
@@ -600,9 +606,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
-    // A cylinder's values are typed in its window; its distances from its reference edges
-    // (#6380) are shown and typed on the canvas, as a hole's, then its placement handles drawn.
-    if matches!(d.kind, Kind::Primitive { cmd: "solid.cylinder", .. }) {
+    // A cylinder's (or a cone's) values are typed in its window; its distances from its reference
+    // edges (#6380) are shown and typed on the canvas, as a hole's, then its placement handles drawn.
+    if matches!(d.kind, Kind::Primitive { cmd, .. } if crate::hole_refs::stands(cmd)) {
         let handles = crate::place_gizmo::value_box_obstacles(app, &d);
         let place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
         crate::hole_refs::canvas(app, ui, painter, proj, &mut d, place);
@@ -646,6 +652,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         }
         app.dialog = Some(d);
         return;
+    }
+    // Loft and Surface Loft: the connectors' dots and the end arrows (#16528).
+    if crate::loft_handles::applies(&d) {
+        crate::loft_handles::show(app, ui, painter, proj, &mut d);
     }
     // Section Analysis: orbit rings turn the plane (its X and Y Angle); the distance arrow and
     // box below then run along the turned normal. While a ring turns, its angle is beside the
@@ -889,7 +899,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let t = Tokens::get();
     let to_span = dir.and_then(|n| {
         let plane = solidcore_record::Plane::from_normal(base, n)?;
-        reference_height(app, d, "To Object", &plane, base)
+        reference_height(app, d, ObjectEnd::To, &plane, base)
     });
     let all_on = matches!(d.kind, Kind::Extrude { all: true, .. });
     let all_span = if all_on {
@@ -2098,7 +2108,7 @@ fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
 }
 
 /// The distance from `p` to the segment from `a` to `b` on screen.
-fn to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+pub(crate) fn to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let v = b - a;
     let t = if v.length_sq() > 0.0 { ((p - a).dot(v) / v.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
     p.distance(a + v * t)
@@ -3687,7 +3697,7 @@ fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32) {
 }
 
 /// [`arrow`] with a stem `width` points wide.
-fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, width: f32) {
+pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, width: f32) {
     let v = b - a;
     let l = v.length();
     if l < 1.0 {

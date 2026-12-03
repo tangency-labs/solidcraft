@@ -685,6 +685,73 @@ fn plane_tangent_lined_up_with_a_reference() {
     assert_eq!(construction_planes(&s).len(), count);
 }
 
+/// A tangent plane on a cylinder side saved as a piece of it still touches the side once an
+/// edit makes the side whole again and also moves it off the saved point. A post of diameter
+/// `d` (10 mm) has a round cut across its side: the cut and the cylinder's seam leave two pieces
+/// that the same faces bound, so only a number tells them apart (`side:c1#1`). Another post has
+/// two notches that split its side into pieces the notches' faces tell apart (`side:c1#[…]`).
+/// At 7 mm neither cut reaches the side, which is one face again, and the saved point lies
+/// 1.5 mm off it. Each plane touches the whole side where the saved point is nearest, at the
+/// same angle round the post: (0, 3.5) and (3.5, 0) for picks at (0, 5) and (5, 0).
+#[test]
+fn plane_tangent_to_a_side_piece_made_whole_again_follows_the_new_radius() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "10 mm"}));
+    let post = |s: &mut Session, sketch: &str, x: f64| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+        let c = run(s, "sketch.circle.center", json!({"center": [x, 0], "radius": 5}))["curves"][0].as_str().unwrap_or_default().to_string();
+        run(s, "sketch.dimension", json!({"entities": [c.clone()], "type": "diameter", "value": "d"}));
+        if x == 0.0 {
+            run(s, "sketch.constraint.coincident", json!({"a": format!("{c}.center"), "b": "origin"}));
+        } else {
+            run(s, "sketch.constraint.horizontal_vertical", json!({"points": ["origin", format!("{c}.center")], "mode": "horizontal"}));
+            run(s, "sketch.dimension", json!({"entities": ["origin", format!("{c}.center")], "type": "horizontal", "value": x}));
+        }
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": sketch, "profiles": [0], "distance": 10, "body_name": sketch, "name": sketch}));
+    };
+    // Round cut: centre (0, -3.08), radius 5.4, meets the 5 mm circle 10° below the seam at +x
+    // and the 3.5 mm circle 20° above it (y = (5.4² - r² - 3.08²) / (2 · 3.08)).
+    post(&mut s, "Round", 0.0);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cutter"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, -3.08], "radius": 5.4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Cutter", "profiles": [0], "distance": 10, "operation": "cut", "targets": ["Round"]}));
+    // Notches 1 mm wide from y = ±4 outwards: they reach the 5 mm circle, not the 3.5 mm one.
+    post(&mut s, "Notched", 30.0);
+    for y in [4.0, -14.0] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 1, "width": 10, "height": 12, "corner": [29.5, y, -1], "operation": "cut", "targets": ["Notched"]}),
+        );
+    }
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [0, 5, 5]}, "name": "T"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [35, 0, 5]}, "name": "N"}));
+    let saved = s.doc.to_json();
+    assert!(saved.contains(":side:c1#1\""), "the round post's side is a numbered piece: {saved}");
+    assert!(saved.contains(":side:c1#[F"), "the notched post's side is a piece told apart by the notches: {saved}");
+    let t = plane(&s, "T");
+    assert!(parallel(t.normal(), Vec3::Y) && on_plane(&t, Vec3::new(2.0, 5.0, 9.0)), "{t:?}");
+    let n = plane(&s, "N");
+    assert!(parallel(n.normal(), Vec3::X) && on_plane(&n, Vec3::new(35.0, 2.0, 9.0)), "{n:?}");
+
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "7 mm"}));
+    // Each plane by the point the saved pick moves to along its radius, a second point on the
+    // new plane and the plane's normal.
+    for (name, at, other, out) in
+        [("T", Vec3::new(0.0, 3.5, 5.0), Vec3::new(2.0, 3.5, 9.0), Vec3::Y), ("N", Vec3::new(33.5, 0.0, 5.0), Vec3::new(33.5, -2.0, 9.0), Vec3::X)]
+    {
+        let id = s.doc.find_feature(name).map(|f| f.id).unwrap_or_else(|| panic!("no feature {name}"));
+        let (warning, error) = feature_notes(&s, id);
+        assert_eq!(error, None, "{name}");
+        let warning = warning.unwrap_or_else(|| panic!("{name}: no warning"));
+        assert!(warning.contains("found by geometry"), "{name}: {warning}");
+        let pl = plane(&s, name);
+        assert!(parallel(pl.normal(), out) && on_plane(&pl, at) && on_plane(&pl, other), "{name}: {pl:?}");
+    }
+}
+
 #[test]
 fn plane_along_a_path() {
     let mut s = part();
@@ -949,6 +1016,25 @@ fn disambiguated_top_plane_pocket_survives_undo_and_cold_reopen() {
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
     let measured = run(&mut reopened, "inspect.measure", json!({}));
     assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6, "{measured}");
+}
+
+/// #25221: a base plane given by its feature id, which stays when the plane is renamed.
+#[test]
+fn offset_plane_and_plane_at_angle_take_a_base_plane_by_feature_id_and_say_so() {
+    let mut s = Session::default();
+    let shelf = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Shelf"}))["feature"].as_u64().unwrap();
+    // 5 above the plane at z = 10.
+    run(&mut s, "construct.plane.offset", json!({"base": shelf, "offset": 5, "name": "Upper"}));
+    let upper = plane(&s, "Upper");
+    assert!(parallel(upper.normal(), Vec3::Z) && on_plane(&upper, Vec3::Z * 15.0), "{upper:?}");
+    // The plane at z = 10 turned a quarter turn about X: its normal lies along Y.
+    run(&mut s, "construct.plane.at_angle", json!({"base": shelf, "axis": "X", "angle": "90 deg", "name": "Turned"}));
+    let turned = plane(&s, "Turned");
+    assert!(parallel(turned.normal(), Vec3::Y), "{turned:?}");
+    for id in ["construct.plane.offset", "construct.plane.at_angle"] {
+        let spec = crate::cmd::find_command(id).unwrap();
+        assert!(spec.params.contains("construction plane name or id"), "{id}: {}", spec.params);
+    }
 }
 
 /// Plane at Angle with "use axis direction only": the axis direction is projected onto the base
@@ -1938,4 +2024,55 @@ fn spherical_cap_face_centre_snaps_to_sphere_centre_not_circular_rim_edge() {
     let pt = point(&s, "SphereCentre");
     assert!(near(pt, Vec3::new(0.0, 0.0, 0.0)), "expected sphere centre (0, 0, 0), got {:?}", pt);
     assert!((pt.z - 6.0).abs() > 1.0, "incorrectly snapped to rim circle centre (0, 0, 6)");
+}
+
+#[test]
+fn an_axis_of_planes_a_hair_from_parallel_refuses_as_parallel() {
+    let mut s = part();
+    let b = json!({"plane": {"origin": [0, 0, 10], "normal": [0, 2e-9, 1]}});
+    let error = s.execute("construct.axis.two_planes", &json!({"a": "XY", "b": b})).unwrap_err().to_string();
+    assert!(error.contains("the planes are parallel"), "{error}");
+}
+
+/// Two planes a degree apart, facing one way, take the midplane of their normals, the one that
+/// tends to their parallel midplane (not the difference of the normals, which is about -Y).
+#[test]
+fn a_midplane_of_planes_facing_one_way_follows_their_parallel_midplane() {
+    let mut s = Session::default();
+    let (sin, cos) = (1.0_f64.to_radians().sin(), 1.0_f64.to_radians().cos());
+    run(&mut s, "construct.plane.midplane", json!({"a": "XY", "b": {"plane": {"origin": [0, 0, 10], "normal": [0, sin, cos]}}, "name": "M"}));
+    let m = plane(&s, "M");
+    let half = 0.5_f64.to_radians();
+    assert!(parallel(m.normal(), Vec3::new(0.0, half.sin(), half.cos())), "{m:?}");
+}
+
+/// A plane turned about an axis turns its frame with it: a quarter turn about Y takes x to -Z and keeps y.
+#[test]
+fn a_plane_at_an_angle_keeps_turning_its_frame() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "construct.plane.at_angle",
+        json!({"base": "XY", "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "angle": "90 deg", "name": "Turned"}),
+    );
+    let t = plane(&s, "Turned");
+    assert!(near(t.x, Vec3::new(0.0, 0.0, -1.0)) && near(t.y, Vec3::Y), "{t:?}");
+}
+
+/// A spline edge has no centre: the centre is refused as not circular, not fitted to its drawn points.
+#[test]
+fn the_centre_of_a_spline_edge_is_refused_not_fitted() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+    let cubic = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 0], [20, 0], [30, 30]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Curve", "curves": [cubic], "distance": 10, "body_name": "Wall"}));
+    // The bottom edge of the wall is the cubic itself (y = x³/900 at z = 0).
+    let error =
+        s.execute("construct.point.center", &json!({"of": {"edge": [15, 3.75, 0]}, "name": "C"})).expect_err("a spline has no centre").to_string();
+    assert!(error.contains("the edge is not circular"), "{error}");
+    assert!(construction_points(&s).iter().all(|p| p.1 != "C"));
 }
