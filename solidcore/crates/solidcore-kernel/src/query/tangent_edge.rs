@@ -2879,6 +2879,12 @@ fn tube_run(
     let mut stack: Vec<(f64, f64, u32)> =
         pieces(breaks).into_iter().map(|(a, z)| (a, z, 0)).collect();
     while let Some((a, z, depth)) = stack.pop() {
+        // Initial knot spans spend the same budget as pieces introduced by halving.
+        // Any unvisited span prevents a certificate of regularity for the whole edge.
+        if count == MAX_TUBE_PIECES {
+            undecided = true;
+            break;
+        }
         if count % POLL_POINTS == 0 {
             k.check_cancelled(OP)?;
         }
@@ -3328,6 +3334,33 @@ pub fn side_along(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A straight line has zero curvature, so every visited span certifies at radius 1.
+    /// Exactly the budget can certify the whole line; an extra initial span must remain
+    /// undecided, including in the sizing runs that ask only for regularity.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn tube_initial_spans_spend_the_piece_budget() {
+        let k = Kernel::default();
+        let cn = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+        };
+        for spans in [MAX_TUBE_PIECES, MAX_TUBE_PIECES + 1] {
+            let breaks: Vec<f64> = (0..=spans).map(|i| i as f64 / spans as f64).collect();
+            for regular_only in [false, true] {
+                let result =
+                    tube_run(&k, &cn, None, Ivl::from(1.0), 1.0, regular_only, &breaks).unwrap();
+                if spans == MAX_TUBE_PIECES {
+                    assert!(matches!(result, TubeRun::Regular));
+                } else {
+                    assert!(matches!(result, TubeRun::Undecided));
+                }
+            }
+        }
+    }
 
     /// A box's edge, as a test's plain body.
     #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -3866,7 +3899,9 @@ mod tests {
                 acute += 1;
             }
         }
-        eprintln!("{obtuse} obtuse, {between} of them between the points, {acute} acute, {tighter} of them tighter");
+        eprintln!(
+            "{obtuse} obtuse, {between} of them between the points, {acute} acute, {tighter} of them tighter"
+        );
         // not vacuous
         assert!(
             obtuse > 1000 && between > 500 && acute > 1000 && tighter > 1000,
