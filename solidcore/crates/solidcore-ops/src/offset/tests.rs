@@ -614,6 +614,89 @@ fn a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis() {
     }
 }
 
+/// The volume a radial disc of radius `r`, its centre `off` from the axis's plane, takes out of
+/// the cylinder of radius `big` about +Z when it runs out from `x0` along +X: the integral over
+/// the disc of `sqrt(big² − y²) − x0`, with `y = off + r sin t` (the disc's width `2 r cos t`).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn radial_disc_to_wall(big: f64, r: f64, off: f64, x0: f64) -> f64 {
+    integral(-PI / 2.0, PI / 2.0, |t| {
+        let (s, c) = det::sin_cos(t);
+        let y = off + r * s;
+        2.0 * r * r * c * c * ((big * big - y * y).sqrt() - x0)
+    })
+}
+
+/// A cylinder r 10, h 20 about +Z (its seam the line at +X) with a blind radial hole r 2 from
+/// the wall in to x = 6 at z = 10, the hole's axis `2 + 1e-5` beside the seam's plane, so its
+/// wall passes 1e-5 from the seam line; turned `quarter` quarter turns about +Z
+/// (tangency-labs/solidcore#3475).
+#[allow(clippy::disallowed_methods)] // the hole's place, not ops geometry
+fn radial_hole_off_seam(quarter: bool) -> Body {
+    let off = 2.0 + 1e-5;
+    let body = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let hole = make_cylinder([0.0; 3], 2.0, 8.0).unwrap();
+    // its axis along +X from x = 6, or along +Y from y = 6 a quarter turn on
+    let along = if quarter {
+        [
+            [0.0, 0.0, -1.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [-off, 6.0, 10.0, 1.0],
+        ]
+    } else {
+        [
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [6.0, off, 10.0, 1.0],
+        ]
+    };
+    hole.transform(&along).unwrap();
+    crate::boolean::boolean(body, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The cylinder with a radial hole a hair off its seam, shelled 1 in and open at its top, is the
+/// same part as the hole a quarter turn round the axis (tangency-labs/solidcore#3475). Before,
+/// the boolean put the hole's mouth through a vertex on the seam line and the shell's result
+/// failed the check (`NotSolidBecause(PointersInvalid)`).
+///
+/// Every face but the open top moves in by 1 and the shell's convex edges are extended, so the
+/// cavity is the r 9 cylinder from z = 1 to the top less the hole grown to r 3 from its floor
+/// moved out to x = 5: π·81·19 − ∫ over the r 3 disc of (√(81 − y²) − 5). The body before is
+/// π·100·20 − ∫ over the r 2 disc of (√(100 − y²) − 6).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cylinder_with_a_radial_hole_a_hair_off_its_seam_shells_to_its_closed_form() {
+    crate::test_corpus::rig_fixes();
+    let off = 2.0 + 1e-5;
+    let before = PI * 100.0 * 20.0 - radial_disc_to_wall(10.0, 2.0, off, 6.0);
+    let cavity = PI * 81.0 * 19.0 - radial_disc_to_wall(9.0, 3.0, off, 5.0);
+    let want = before - cavity;
+    for quarter in [false, true] {
+        let body = radial_hole_off_seam(quarter);
+        let got = volume(&body);
+        assert!(
+            rel(got, before) < 1e-9,
+            "quarter {quarter}: the body {got:.13} want {before:.13}"
+        );
+        let o = order(&body);
+        let top = face(&body, &o, |bx| {
+            (bx.min().z - 20.0).abs() < 1e-9 && (bx.max().z - 20.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -1.0).unwrap_or_else(|e| panic!("quarter {quarter}: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "quarter {quarter}: {}", report.text);
+        assert!(body.is_manifold_solid().unwrap(), "quarter {quarter}");
+        let got = volume(&body);
+        assert!(
+            rel(got, want) < 1e-9,
+            "quarter {quarter}: {got:.13} want {want:.13}"
+        );
+    }
+}
+
 /// A frustum r 25 at z = 0 to r 10 at z = 50 about +Z (stress corpus S0440, #18285) with a
 /// Ø2.4 x 10 notch cut into its top rim, the notch's axis on the rim `at` degrees round from +X,
 /// the frustum's and the notch's seams turned `seam` radians about their axes.
