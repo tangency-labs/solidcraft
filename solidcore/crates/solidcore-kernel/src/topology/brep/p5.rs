@@ -2940,6 +2940,14 @@ fn remove_topological_in(
             if b.vertex(vertex).is_err() {
                 continue;
             }
+            // Not upstream: a named join's vertex may also carry a vertex loop on a face
+            // whose edge loops run through it (a cut protrusion's footprint, collapsed to
+            // the corner where it touched its support's edge): it marks nothing, and keeps
+            // the vertex from being joined
+            if joins.is_some() {
+                let mut d = crate::topology::brep::p4::DeleteEnv::from_notify(env);
+                crate::topology::brep::p4::delete_redundant_vertex_loops(k, b, &mut d, vertex)?;
+            }
             if vertex::is_loop_vertex(b, vertex)? {
                 delete_vertex(k, b, vertex, Some(env))?;
                 continue;

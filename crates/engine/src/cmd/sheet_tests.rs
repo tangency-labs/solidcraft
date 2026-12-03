@@ -1,5 +1,5 @@
 use solidcraft_geom::prelude::*;
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -3138,7 +3138,9 @@ fn a_tongue_that_does_not_lie_clear_in_its_hole_is_refused() {
 /// Tongues on a hole's opposite edges (40 x 60) are laid out in it together: 20 high each they fit;
 /// 35 high each flat reaches 29 + π into the hole from its edge (its tangent line 3 outside the
 /// hole, π of bend and 32 of leg), together 2π − 2 more than the hole's 60, and they are refused.
-/// Two at a corner of the hole run into each other there. One feature or two alike.
+/// One feature or two alike. Two at a corner of the hole run into each other there, added by two
+/// features; picked together in one, they end on the corner's diagonal (see
+/// `flanges_on_a_holes_edges_picked_together_end_on_its_corners_diagonals`).
 #[test]
 fn tongues_on_opposite_edges_share_their_hole_and_two_at_a_corner_are_refused() {
     let hole = [[80.0, 30.0], [120.0, 90.0]];
@@ -3166,11 +3168,88 @@ fn tongues_on_opposite_edges_share_their_hole_and_two_at_a_corner_are_refused() 
         let error = flanges(&mut s, [[100.0, 30.0, 2.0], [100.0, 90.0, 2.0]], 35.0).unwrap_err().to_string();
         let want = 2.0 * (29.0 + PI) - 60.0;
         assert!(error.contains(&format!("two flanges on opposite edges of a hole run {want:.3} mm into each other")), "{one_feature}: {error}");
+        // Two at a corner of the hole: added by two features, the first ends square there and the
+        // second's flat runs into it, refused; picked together, they end on the corner's
+        // diagonal (see `flanges_on_a_holes_edges_picked_together_end_on_its_corners_diagonals`).
         let mut s = Session::default();
         plate_with_a_cut(&mut s, hole);
-        let error = flanges(&mut s, [[100.0, 30.0, 2.0], [80.0, 60.0, 2.0]], 20.0).unwrap_err().to_string();
-        assert!(error.contains("two flanges at a corner of a hole run into each other when laid flat"), "{one_feature}: {error}");
+        let made = flanges(&mut s, [[100.0, 30.0, 2.0], [80.0, 60.0, 2.0]], 20.0);
+        if one_feature {
+            assert!(made.is_ok() && no_errors_or_warnings(&s) && one_valid_shell(&s), "{made:?}: {:?}", s.model.results);
+        } else {
+            let error = made.unwrap_err().to_string();
+            assert!(error.contains("two flanges at a corner of a hole run into each other when laid flat"), "{one_feature}: {error}");
+        }
     }
+}
+
+/// Edge flanges picked together on edges that meet at a corner of a hole (#11903): laid flat
+/// beside their edges in the hole, they would run into each other there. The feature slits the
+/// corner first, along its bisector into the plate: each flange then ends on the corner's
+/// diagonal as on #11903's flat with its slits drawn, giving up no relief there, and the corner
+/// opens up as they rise. The 200 x 100 plate (2 mm, K 0.5, R 1, the rule's gap a thickness) with
+/// its 40 x 60 hole, all four edges 15 high: picked on the plate's face, each bends away from
+/// the material (its sharp 2 inside its edge), and laid flat its allowance π puts it π − 2 further
+/// out than the plate unfolded about its sharp, so each slit is 2 + 2 (π − 2) cos 45° wide. Each
+/// bend runs between the slits' sides on its anchor: its edge less (w / 2) / sin 45° at each end,
+/// and 2 more where the sides lie 2 further apart. One valid shell, no piece of the flat over
+/// another (its area the solid's over 2, K 0.5 keeping the volume), and the same unfolded and
+/// refolded. Before, refused: "two flanges at a corner of a hole run into each other".
+#[test]
+fn flanges_on_a_holes_edges_picked_together_end_on_its_corners_diagonals() {
+    let wide = 2.0 + 2.0 * (PI - 2.0) * FRAC_1_SQRT_2;
+    let cut = wide / 2.0 / FRAC_1_SQRT_2 - 2.0;
+    for (edges, lengths) in [
+        (json!([[100, 30, 2], [80, 60, 2]]), vec![40.0 - cut - 2.0, 60.0 - cut - 2.0]),
+        (
+            json!([[100, 30, 2], [120, 60, 2], [100, 90, 2], [80, 60, 2]]),
+            vec![40.0 - 2.0 * cut, 60.0 - 2.0 * cut, 40.0 - 2.0 * cut, 60.0 - 2.0 * cut],
+        ),
+    ] {
+        let mut s = Session::default();
+        plate_with_a_cut(&mut s, [[80.0, 30.0], [120.0, 90.0]]);
+        run(&mut s, "sheet.flange", json!({"edges": edges, "height": 15, "angle": 90}));
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{edges}: {:?}", s.model.results);
+        let folded = volume(&mut s);
+        let f = flat(&mut s);
+        let mut got: Vec<f64> = f["bends"].as_array().cloned().unwrap_or_default().iter().map(|b| b["length"].as_f64().unwrap_or(f64::NAN)).collect();
+        let mut want = lengths.clone();
+        got.sort_by(f64::total_cmp);
+        want.sort_by(f64::total_cmp);
+        assert!(got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-9), "{edges}: {got:?} vs {want:?}");
+        assert!((folded - 2.0 * flat_area(&f)).abs() < 1e-6, "{edges}: the flat's pieces overlap: {} vs {}", folded, 2.0 * flat_area(&f));
+        run(&mut s, "sheet.unfold", json!({}));
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{edges}: unfolded {:?}", s.model.results);
+        assert!(rel(volume(&mut s), folded) < 1e-9, "{edges}: unfolded {} vs {folded}", volume(&mut s));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!(rel(volume(&mut s), folded) < 1e-9, "{edges}: refolded {} vs {folded}", volume(&mut s));
+    }
+}
+
+/// Edge flanges picked together on the two edges at the corner an L's outline turns in at: laid
+/// flat beside their edges, both would take the square at that corner. As at a hole's corner,
+/// the feature slits the corner along its bisector and each flange ends on its diagonal: one
+/// valid shell, no piece of the flat over another (its area the solid's over 2, K 0.5), the same
+/// unfolded. Before, it built with both flats over the corner's square, the flat's outline
+/// hiding it: the flat 147.418 mm² short of the solid's 50104.142 mm³ over 2 (#11903's geometry
+/// on the outline).
+#[test]
+fn flanges_on_both_edges_at_an_outlines_inside_corner_end_on_its_diagonal() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0], [200, 80], [100, 80], [100, 150], [0, 150], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[150, 80, 2], [100, 115, 2]], "height": 15, "angle": 90}));
+    assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{:?}", s.model.results);
+    let folded = volume(&mut s);
+    let f = flat(&mut s);
+    assert_eq!(f["bends"].as_array().map(Vec::len), Some(2), "{f}");
+    assert!((folded - 2.0 * flat_area(&f)).abs() < 1e-6, "the flat's pieces overlap: {} vs {}", folded, 2.0 * flat_area(&f));
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "unfolded {:?}", s.model.results);
+    assert!(rel(volume(&mut s), folded) < 1e-9, "unfolded {} vs {folded}", volume(&mut s));
 }
 
 /// A hole's edge split into stretches bends each to its own side, height and angle, all laid out
@@ -11918,6 +11997,209 @@ fn a_spline_sheet_with_a_notch_at_its_edge_folds() {
         let folded = sheet(Some(depth), true);
         assert!((folded - flat - bend).abs() < 1e-3, "depth {depth}: the fold adds {} not {bend}", folded - flat);
     }
+}
+
+/// A 400 x 300 panel, 0.7 thick, R 0.7, hem gap 1.2, K 0.5 (so the folded sheet holds its flat
+/// area times the thickness), as in #19706.
+fn hem_panel(s: &mut Session) {
+    run(
+        s,
+        "sheet.manage_rules",
+        json!({"name": "S", "thickness": "0.7 mm", "bend_radius": "0.7 mm", "k_factor": "0.5", "hem_gap": "1.2 mm", "active": true}),
+    );
+    run(s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [400, 300]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"base": "P", "name": "Panel", "body_name": "Panel"}));
+}
+
+/// Where the metal of one flat panel of the sheet lies inside another's, near the points `at`:
+/// sampled `step` apart at five depths through each panel's thickness, within `within` of each
+/// point (in the panel's own chart), each such point tested against every other flat panel. The
+/// volume can't see this: the faces of two panels that pass through each other still bound the
+/// sum of their volumes.
+fn panel_overlaps(s: &Session, at: &[[f64; 3]], within: f64, step: f64) -> Vec<String> {
+    use solidcraft_develop::prelude::*;
+    let sh = &s.model.state().surface_sheets[0];
+    let t = sh.thickness;
+    let places = sh.folded_places().expect("the sheet folds");
+    // Points in a panel's chart as (x, y), so that the test names no kernel type.
+    let inside = |q: (f64, f64), poly: &[(f64, f64)]| {
+        let n = poly.len();
+        let mut odd = false;
+        for k in 0..n {
+            let (a, b) = (poly[k], poly[(k + 1) % n]);
+            let d = (b.0 - a.0, b.1 - a.1);
+            let u = (((q.0 - a.0) * d.0 + (q.1 - a.1) * d.1) / (d.0 * d.0 + d.1 * d.1).max(1e-30)).clamp(0.0, 1.0);
+            if (a.0 + d.0 * u - q.0).hypot(a.1 + d.1 * u - q.1) < 1e-6 {
+                return false;
+            }
+            if (a.1 > q.1) != (b.1 > q.1) && q.0 < a.0 + (q.1 - a.1) / (b.1 - a.1) * (b.0 - a.0) {
+                odd = !odd;
+            }
+        }
+        odd
+    };
+    let flat: Vec<(usize, solidcraft_develop::Rigid3, Vec<(f64, f64)>)> = sh
+        .sheet
+        .panels
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| matches!(p.surface, solidcraft_develop::Surface::Plane))
+        .filter_map(|(i, p)| {
+            let poly = p.region.outer.segs.iter().map(|g| g.start()).map(|v| (v.x, v.y)).collect();
+            Some((i, places.get(i).copied().flatten()?, poly))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (i, pi, poly) in &flat {
+        for c in at {
+            let o = pi.inverse().point((*c).into());
+            let n = (within / step).ceil() as i64;
+            for (u, v) in (-n..=n).flat_map(|u| (-n..=n).map(move |v| (u, v))) {
+                let q = (o.x + (u as f64 + 0.5) * step, o.y + (v as f64 + 0.5) * step);
+                if !inside(q, poly) {
+                    continue;
+                }
+                for depth in [0.05, 0.25, 0.5, 0.75, 0.95] {
+                    let w = pi.point([q.0, q.1, t * depth].into());
+                    for (k, pk, other) in &flat {
+                        let l = pk.inverse().point(w);
+                        if k != i && l.z > 1e-6 && l.z < t - 1e-6 && inside((l.x, l.y), other) {
+                            out.push(format!("panel {i} at ({:.3}, {:.3}, {:.3}) is inside panel {k}", w.x, w.y, w.z));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The base's four corners, for [`panel_overlaps`].
+const HEM_PANEL_CORNERS: [[f64; 3]; 4] = [[0.0, 0.0, 0.0], [400.0, 0.0, 0.0], [0.0, 300.0, 0.0], [400.0, 300.0, 0.0]];
+
+/// Hems on edges that meet at a corner (#19706) build: each is the sheet carried on over its
+/// edge, and two of them close the corner where they meet, mitred on the line halving it, the
+/// rule's corner gap apart, as two flanges' returns do. Before, each was a strip the length of its
+/// edge, the two legs lay on each other in the corner, and the sew refused them ("ambiguous edge
+/// contact"). That holds for hems in one feature or two, on two, three or four edges, and for
+/// hems whose legs overlap in height without lying in one plane (gaps 1.2 and 1.4 or 1.6, less
+/// than a thickness apart). The folded sheet holds its flat area times the thickness (K 0.5), no
+/// panel's metal lies in another's at any corner, and it unfolds and refolds.
+#[test]
+fn hems_on_edges_that_meet_at_a_corner_build_mitred_at_the_corner() {
+    let (left, top, right, bottom) = (json!([0, 150, 0.7]), json!([200, 300, 0.7]), json!([400, 150, 0.7]), json!([200, 0, 0.7]));
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        ("two edges, one feature", vec![json!({"edges": [left, top], "length": 12})]),
+        ("two edges, two features", vec![json!({"edges": [left], "length": 12}), json!({"edges": [top], "length": 12})]),
+        ("three edges", vec![json!({"edges": [left, top, right], "length": 12})]),
+        ("four edges", vec![json!({"edges": [left, top, right, bottom], "length": 12})]),
+        ("gaps 1.2 and 1.4", vec![json!({"edges": [left], "length": 12}), json!({"edges": [top], "length": 12, "gap": 1.4})]),
+        ("gaps 1.2 and 1.6", vec![json!({"edges": [left], "length": 12}), json!({"edges": [top], "length": 12, "gap": 1.6})]),
+        ("lengths 12 and 20", vec![json!({"edges": [left], "length": 12}), json!({"edges": [top], "length": 20})]),
+    ];
+    for (name, hems) in cases {
+        let mut s = Session::default();
+        hem_panel(&mut s);
+        for hem in hems {
+            run(&mut s, "sheet.hem", hem);
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
+        assert!(one_valid_shell(&s), "{name}: one valid shell");
+        let overlaps = panel_overlaps(&s, &HEM_PANEL_CORNERS, 15.0, 0.25);
+        assert!(overlaps.is_empty(), "{name}: {} points, first {:?}", overlaps.len(), overlaps.first());
+        let folded = volume(&mut s);
+        run(&mut s, "sheet.unfold", json!({}));
+        let area: f64 = s.model.state().surface_sheets[0].shown().regions.iter().map(|r| r.area()).sum();
+        assert!(rel(folded, area * 0.7) < 1e-9, "{name}: folded {folded} vs flat {}", area * 0.7);
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((volume(&mut s) - folded).abs() < 1e-6 * folded, "{name}: refolds");
+    }
+}
+
+/// Hems at a corner whose metal can't meet keep their square ends, each the length of its edge:
+/// one folded under and one over, or their gaps (1.2 and 3) more than a thickness apart. By hand
+/// (T 0.7, length 12, R = gap / 2): each mm of hem holds the half ring π/2·((R + T)² − R²) and
+/// the leg (12 − R − T)·T, on edges 300 and 400 long, beside the 400 x 300 x 0.7 base.
+#[test]
+fn hems_at_a_corner_whose_metal_cant_meet_keep_their_square_ends() {
+    let per_mm = |gap: f64| {
+        let r = gap / 2.0;
+        PI / 2.0 * ((r + 0.7f64).powi(2) - r * r) + (12.0 - r - 0.7) * 0.7
+    };
+    let cases = [("one under, one over", json!({"flip": true}), 1.2), ("gaps 1.2 and 3", json!({"gap": 3}), 3.0)];
+    for (name, extra, gap) in cases {
+        let mut s = Session::default();
+        hem_panel(&mut s);
+        run(&mut s, "sheet.hem", json!({"edges": [[0, 150, 0.7]], "length": 12}));
+        let mut top = json!({"edges": [[200, 300, 0.7]], "length": 12});
+        for (k, v) in extra.as_object().unwrap() {
+            top[k] = v.clone();
+        }
+        run(&mut s, "sheet.hem", top);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
+        assert_eq!(panel_overlaps(&s, &HEM_PANEL_CORNERS, 15.0, 0.25), Vec::<String>::new(), "{name}");
+        let want = 400.0 * 300.0 * 0.7 + 300.0 * per_mm(1.2) + 400.0 * per_mm(gap);
+        assert!(rel(volume(&mut s), want) < 1e-9, "{name}: {} vs {want}", volume(&mut s));
+    }
+}
+
+/// A hem beside an edge flange at a corner, made before the flange or after it: corners close
+/// only between two hems, so the two keep their ends as they are, and the order they are made in
+/// doesn't change the part. Both orders build one valid shell, with no panel's metal in another's,
+/// and hold the same volume.
+#[test]
+fn a_hem_beside_an_edge_flange_builds_alike_in_either_order() {
+    let flange = ("sheet.flange", json!({"edges": [[200, 0, 0.7]], "height": 20}));
+    let hem = ("sheet.hem", json!({"edges": [[0, 150, 0.7]], "length": 12}));
+    let mut volumes = Vec::new();
+    for (name, steps) in [("flange, then hem", [&flange, &hem]), ("hem, then flange", [&hem, &flange])] {
+        let mut s = Session::default();
+        hem_panel(&mut s);
+        for (id, p) in steps {
+            run(&mut s, id, p.clone());
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
+        assert!(one_valid_shell(&s), "{name}: one valid shell");
+        assert_eq!(panel_overlaps(&s, &HEM_PANEL_CORNERS, 15.0, 0.25), Vec::<String>::new(), "{name}");
+        volumes.push(volume(&mut s));
+    }
+    assert!(rel(volumes[0], volumes[1]) < 1e-9, "{volumes:?}");
+}
+
+/// solidcore#3455, as reported: on the default rule (T 2.5, R = T, K 0.44, hem gap 0.01, so each
+/// hem's bend has an inside radius of 0.005), a 100 x 60 base with 10 long hems on its bottom and
+/// right edges, which meet at the corner (50, -30). Before, the sew refused them ("ambiguous edge
+/// contact"). They build as one valid shell with one inside and one outside cylinder per hem, no
+/// panel's metal lies in another's at the corner, and the sheet unfolds and refolds.
+///
+/// By hand, each mm of a square-ended hem holds the half ring π/2·((R + T)² − R²) and the leg
+/// (10 − R − T)·T. Mitred at the corner, the two hems hold less than square-ended hems the length
+/// of their edges (100 and 60), which would both fill the corner, and each gives up at most the
+/// other's length plus a thickness of its run.
+#[test]
+fn two_hems_on_the_default_rule_build_at_the_corner_they_share() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -30], "p1": [50, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": 1}));
+    run(&mut s, "sheet.hem", json!({"flip": false, "edges": [[0, -30, 1], [50, 0, 1]], "length": "10"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(one_valid_shell(&s), "one valid shell");
+    assert_eq!(faces(&mut s).1, 4, "an inside and an outside cylinder for each hem");
+    let overlaps = panel_overlaps(&s, &[[50.0, -30.0, 0.0]], 15.0, 0.25);
+    assert!(overlaps.is_empty(), "{} points, first {:?}", overlaps.len(), overlaps.first());
+    let (t, r) = (2.5f64, 0.005f64);
+    let per_mm = PI / 2.0 * ((r + t).powi(2) - r * r) + (10.0 - r - t) * t;
+    let (base, square) = (100.0 * 60.0 * t, 160.0 * per_mm);
+    let folded = volume(&mut s);
+    assert!(folded < base + square, "{folded} vs square ends {}", base + square);
+    assert!(folded > base + square - 2.0 * (10.0 + t) * per_mm, "{folded}: a hem lost more than the corner");
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((volume(&mut s) - folded).abs() < 1e-6 * folded, "refolds");
 }
 
 /// #20417: a sheet metal sheet in a moved component folds where its sketch line lies in the

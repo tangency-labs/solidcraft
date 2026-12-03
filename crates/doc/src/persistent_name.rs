@@ -379,7 +379,10 @@ impl FaceName {
             suffixes.push(match s {
                 Suffix::Copy { feature, instance } => Suffix::Copy { feature: f(*feature, place)?, instance: *instance },
                 Suffix::Piece(q) => {
-                    let around = q.around.iter().map(|a| a.map_in(Place::Qualifier, f, body)).collect::<Option<Vec<_>>>()?;
+                    let mut around = q.around.iter().map(|a| a.map_in(Place::Qualifier, f, body)).collect::<Option<Vec<_>>>()?;
+                    if around.len() > 1 {
+                        around.sort_by_cached_key(ToString::to_string);
+                    }
                     Suffix::Piece(Qualifier { around, tie: q.tie })
                 }
                 Suffix::Numbered(k) => Suffix::Numbered(*k),
@@ -396,7 +399,10 @@ impl EdgeName {
         f: &mut impl FnMut(FeatureId, Place) -> Option<FeatureId>,
         body: &mut impl FnMut(&str) -> Option<String>,
     ) -> Option<EdgeName> {
-        let faces = self.faces.iter().map(|x| x.map_in(place, f, body)).collect::<Option<Vec<_>>>()?;
+        let mut faces = self.faces.iter().map(|x| x.map_in(place, f, body)).collect::<Option<Vec<_>>>()?;
+        if faces.len() > 1 {
+            faces.sort_by_cached_key(ToString::to_string);
+        }
         Some(EdgeName { faces, tie: self.tie })
     }
 }

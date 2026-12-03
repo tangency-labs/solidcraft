@@ -1012,6 +1012,34 @@ fn a_bead_round_a_rod_on_a_plate_is_sound() {
     }
 }
 
+/// The build is chosen per bead: in one call a straight joint between two planes (a block's
+/// foot on the plate) is the planar bead's while a curved one (the rod's foot) is the foot
+/// blend's, as each is built alone. The body is both beads, flat, legs 6: the block's foot
+/// faces as many as the rod's bead alone has (the planar bead's face is no foot blend's), the
+/// volume the block's triangle along its 20 plus the rod's ring. The part does not change.
+#[test]
+fn a_planar_and_a_curved_bead_in_one_call_are_each_built_as_alone() {
+    let mut k = kernel();
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
+    let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
+    let block = create_box(&mut k, Point3::new(10.0, 10.0, 10.0), 20.0, 20.0, 20.0).unwrap();
+    let part = boolean_union(&mut k, plate, rod).unwrap();
+    let mut part = boolean_union(&mut k, part, block).unwrap();
+    let round = pick(&k, &part, [65.0, 50.0, 10.0]);
+    let straight = pick(&k, &part, [20.0, 10.0, 10.0]);
+    let before = smb(&k, &part);
+    let l = 6.0;
+    let size = ChamferSize::Distances([l; 2]);
+    let alone = weld_bead_body(&mut k, &mut part, &[round], &[size], 0.0, &[], &[], SQUARE).unwrap();
+    let mut both = weld_bead_body(&mut k, &mut part, &[straight, round], &[size; 2], 0.0, &[], &[], SQUARE).unwrap();
+    assert_eq!(foot_faces(&both).len(), foot_faces(&alone).len(), "the straight joint's bead is the planar bead's");
+    assert_sound(&mut k, &mut both, "the two beads");
+    let want = l * l / 2.0 * 20.0 + l * l / 2.0 * 2.0 * PI * (15.0 + l / 3.0);
+    let got = volume_to(&k, &mut both, 1e-5);
+    assert!((got - want).abs() < 1e-3 * want, "{got} {want}");
+    assert!(smb(&k, &part) == before, "the part changed");
+}
+
 /// On a joint that is not straight between two planes a convex bead's sagitta is bounded by
 /// the overhang bound, below which the arc does not lean back over a face past its toe. Round
 /// the rod on its plate with legs 4 both toes stand at 45 degrees and the bound is `(c / 2)
@@ -2847,15 +2875,14 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
 }
 
 /// A leg is named only where that side's feet are proved at it, by the proof the build runs
-/// on the same segments. Round the tee (a branch of diameter 20 on a main tube of 40) a leg
-/// of 45 has no toe on one of the joint's faces and is refused as `NoToeAtLeg`, naming that
-/// face and a leg below 45. A bead at the leg named builds: it is not refused for that side
-/// again. (The largest leg that finds its toes there, 17.314, is not one the feet are proved
-/// at; while that leg was named, the bead at it was refused.) Along the joint's other face
-/// the foot's solve does not converge and the bead is refused as `StationDidNotConverge`
-/// with no size: the defect of #23874, recorded here as it is today. When #23874 is fixed
-/// that face is to be refused as `NoToeAtLeg` with a proved leg too, and this test is to be
-/// rewritten. The tubes' file is unchanged.
+/// on the same segments, and "no toe at the leg" only where the face's section is proved not
+/// to reach the leg (#23874). Round the tee (a branch of diameter 20 on a main tube of 40) no
+/// point of either face in some station's plane is 45 from the root (the main tube's section
+/// across the joint's side is a circle whose far side is 40 from it; the branch ends 40 from
+/// the root on top), so a leg of 45 is refused as `NoToeAtLeg` along each face, naming that
+/// face and a leg below 45, and a bead at the leg named builds. (Before #23874 one face's
+/// foot solve did not converge and the bead was refused as `StationDidNotConverge` with no
+/// size.) The tubes' file is unchanged.
 #[test]
 fn a_leg_too_large_on_a_tee_names_a_leg_whose_feet_are_proved() {
     use solidcore::blend::fillet_executive::NoRoomReason;
@@ -2868,12 +2895,7 @@ fn a_leg_too_large_on_a_tee_names_a_leg_whose_feet_are_proved() {
         let along = [Some(pair_first(&part, joint, face))];
         let size = ChamferSize::Distances([45.0, 4.0]);
         let err = weld_bead_body(&mut k, &mut part, &[joint], &[size], 0.0, &along, &[], SQUARE).err().unwrap();
-        if !matches!(err.blend_failure(), Some(BlendFailure::NoRoom(NoRoomReason::NoToeAtLeg))) {
-            assert!(matches!(err.blend_failure(), Some(BlendFailure::StationDidNotConverge { .. })), "{err:?}");
-            assert!(err.fit().is_none(), "{err:?}");
-            println!("a leg of 45 along {face:?}: {err}");
-            continue;
-        }
+        assert!(matches!(err.blend_failure(), Some(BlendFailure::NoRoom(NoRoomReason::NoToeAtLeg))), "along {face:?}: {err:?}");
         refused += 1;
         assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
         let named = err.site().and_then(|s| s.face).map(solidcore::error::TargetFace::id);
@@ -2887,7 +2909,29 @@ fn a_leg_too_large_on_a_tee_names_a_leg_whose_feet_are_proved() {
             panic!("the bead at the leg named, {}: {e:?}", fit.size);
         }
     }
-    assert_eq!(refused, 1, "one face of the tee has no toe at a leg of 45");
+    assert_eq!(refused, 2, "neither face of the tee has a toe at a leg of 45");
+    assert!(smb(&k, &part) == before, "the tubes changed");
+}
+
+/// A leg the face reaches is never refused for having no toe (#23874): round the tee every
+/// station's section of each face reaches at least 40 from the root, so a leg of 22 has a
+/// toe on both faces all along the joint. Whatever refuses it (the feet's proof, today), it
+/// is not `NoToeAtLeg`. The tubes' file is unchanged.
+#[test]
+fn a_leg_both_faces_of_a_tee_reach_is_not_refused_for_no_toe() {
+    let mut k = kernel();
+    let (mut part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    let joint = joints[0];
+    let before = smb(&k, &part);
+    for face in edge::faces(&part, joint, None).unwrap() {
+        let along = [Some(pair_first(&part, joint, face))];
+        let size = ChamferSize::Distances([22.0, 4.0]);
+        let got = weld_bead_body(&mut k, &mut part, &[joint], &[size], 0.0, &along, &[], SQUARE);
+        println!("a leg of 22 along {face:?}: {:?}", got.as_ref().err().map(|e| e.blend_failure()));
+        if let Err(e) = got {
+            assert!(!format!("{:?}", e.blend_failure()).contains("NoToeAtLeg"), "along {face:?}: {e:?}");
+        }
+    }
     assert!(smb(&k, &part) == before, "the tubes changed");
 }
 
