@@ -4,8 +4,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::Mesh;
 use solidcraft_kernel::{DISPLAY_ANGLE, FaceSurface, face_surface};
 
@@ -207,4 +208,18 @@ fn a_torus_exports_a_closed_oriented_mesh_at_both_seams() {
     let expected = 1579.1367041742972;
     let volume = mesh.measure().volume;
     assert!((volume - expected).abs() < 0.01 * expected, "{volume} vs {expected}");
+}
+
+#[test]
+fn a_small_round_on_a_large_part_is_not_reported_as_a_chord() {
+    // #25524: the R 1 quarter circles of a 190 mm box came out as one straight segment.
+    let mut s = crate::Session::default();
+    s.execute("solid.box", &solidcraft_derive::json!({"length": 190, "width": 100, "height": 20})).expect("box");
+    s.execute("solid.fillet", &solidcraft_derive::json!({"edges": [[190, 100, 10]], "radius": 1})).expect("fillet");
+    let edges = s.execute("model.edges", &solidcraft_derive::json!({"body": "Body1"})).expect("edges");
+    let arcs: Vec<f64> = edges["edges"].as_array().into_iter().flatten().filter_map(|e| e["length"].as_f64()).filter(|l| *l < 2.0).collect();
+    assert_eq!(arcs.len(), 2, "{edges}");
+    for length in arcs {
+        assert!((length - std::f64::consts::FRAC_PI_2).abs() < 0.01, "{length}");
+    }
 }

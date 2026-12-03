@@ -200,9 +200,16 @@ expression stops working out (say a parameter becomes an angle), the joint is le
 solve and `joint.solve` gives the reason, instead of placing the part from old numbers. Typing a
 plain number, or driving the value, drops that expression.
 
-**Edit Joint → Position** shows **Offset X**, **Offset Y** and **Offset Z**. X and Y move along
-the saved first attachment's axes, and expressions typed for them follow their parameters just as
-Offset Z does; scripts use `offset_x` and `offset_y`. Older designs keep their saved attachment
+**Edit Joint → Position** shows **Offset X**, **Offset Y** and **Offset Z**. In the dialog, X and Y
+are where Component 1's origin sits from Component 2's, along world X and Y laid onto the joint's
+plane (world Z takes the place of the one the plane faces, as the two arrows at Component 2's
+origin show); on a top or bottom face they are exactly world X and Y. Offset Z goes along the
+joint's axis. The joint keeps X and Y along its first attachment's own axes, which is what
+scripts give as `offset_x` and `offset_y`; the dialog turns one into the other, so designs saved
+before keep their parts where they were. Expressions typed for X and Y follow their parameters
+just as Offset Z does. Where the joint's axes don't line up with world X and Y (a part turned
+45 degrees, say), the joint keeps them as a mix such as `0.7071067811865476 * (gap)`, and Edit
+Joint shows their values. Older designs keep their saved attachment
 positions, with X and Y initially zero for additional shifts from those positions. Assembly
 constraints keep their existing controls and reference geometry until changed to a plain joint.
 
@@ -253,7 +260,9 @@ not checked.
 
 Mesh bodies (STL, 3MF and OBJ imports) are not checked by either command: each is listed in
 `unchecked` as `{a: name, b: null, reason: "mesh body: not checked"}`, so `count: 0` or an empty
-`overlaps` is not mistaken for "no overlap" when a mesh body was in the design.
+`overlaps` is not mistaken for "no overlap" when a mesh body was in the design. A pair with an
+open body (a surface body or an open shell) that touches or lies inside the other body is listed
+the same way, with the reason `open body: not checked`, since an open body encloses no volume.
 
 **Gear**, **Rack and Pinion** and **Screw** (on the **ASSEMBLE** panel) are motion links whose
 ratio comes from the parts rather than a typed number:
@@ -622,6 +631,17 @@ the assembly last read them (`changed`). When a file can't be reached it also gi
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
 the part's bodies only: its timeline, parameters and sheet-metal data (flat pattern, bend
 table) stay in the part's own design.
+
+To send a design with everything it links, use **File → Package…** (`file.package`, `path`). It
+saves a copy as one plain `.sc`: every linked design, and every design those link, comes in as a
+component with its own history, as **Break Link** brings it, the links are cut and the rebuild
+cache is left out (the file rebuilds when it opens), so the file is small. Imported bodies stay,
+since they are the source. The open design, its file and its linked files are not changed, and
+Package refuses to write over the design's own file or a file it links. A linked design that
+can't be read keeps the bodies it last read, without history, and the reply's `not_included`
+(the status line in the app) names it. With **Keep history** off (`keep_history: false`) the
+package holds the bodies only, with no timeline, each as exact B-rep or, named in `as_mesh`, as a
+mesh.
 
 When a part changes, the designs that link it, and the ones that link those, are out of date.
 `inspect.where_used` (`path`, `root`, `max_depth?`) lists them: it reads the link information of

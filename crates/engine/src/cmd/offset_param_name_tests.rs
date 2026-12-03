@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 

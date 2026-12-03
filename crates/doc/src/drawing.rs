@@ -110,7 +110,7 @@ use centre_mark::CentreMark;
 use dimension::Dimension;
 use image::{ImageFile, SheetImage};
 use note::{Anchor, Note};
-use symbol::Symbol;
+use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
 use view::{View, ViewLetters};
 
@@ -217,6 +217,9 @@ pub struct Drawing {
     /// The symbols of its own it places: each made once, however many places it sits.
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub symbols: ById<Symbol>,
+    /// Where its symbols sit: each on a sheet, a view or a view's model, as a note is.
+    #[serde(default, skip_serializing_if = "ById::is_empty")]
+    pub placed_symbols: ById<PlacedSymbol>,
     /// Behind an `Arc` as the sheets are, so an undo step shares it while it doesn't change.
     #[serde(default, skip_serializing_if = "no_revisions")]
     pub revisions: Arc<RevisionRecord>,
@@ -266,6 +269,7 @@ const RECORD_FIELDS: &[&str] = &[
     "centre_marks",
     "centre_lines",
     "symbols",
+    "placed_symbols",
     "revisions",
     // Where image files, placements and logos are set aside (`image::set_aside`).
     "image_files",
@@ -424,6 +428,8 @@ pub struct OnSheet {
     /// sheet's own, model millimetres in the view's plane for a view's.
     pub sketches: Vec<u64>,
     pub fills: Vec<u64>,
+    /// The symbols placed on it and in its views.
+    pub placed_symbols: Vec<u64>,
 }
 
 impl OnSheet {
@@ -440,6 +446,7 @@ impl OnSheet {
             && self.centre_lines.is_empty()
             && self.sketches.is_empty()
             && self.fills.is_empty()
+            && self.placed_symbols.is_empty()
     }
 }
 
@@ -499,6 +506,7 @@ impl Drawing {
             centre_marks: ById::default(),
             centre_lines: ById::default(),
             symbols: ById::default(),
+            placed_symbols: ById::default(),
             revisions: Arc::default(),
             newer_file: None,
             load_warnings: Vec::new(),
@@ -670,6 +678,7 @@ impl Drawing {
         d.fills.sort_by_key(|record| record.id);
         d.patterns.sort_by_key(|record| record.id);
         d.symbols.put_in_order();
+        d.placed_symbols.put_in_order();
         d.validate().map_err(damaged)?;
         for index in 0..d.sketches.len() {
             let sheet = d.sketch_sheet(&d.sketches[index]).and_then(|id| d.sheets.iter().find(|sheet| sheet.id == id));
@@ -755,6 +764,8 @@ impl Drawing {
             || self.centre_mark(id).is_some()
             || self.centre_line(id).is_some()
             || self.notes.by_id(id).is_some()
+            || self.placed_symbols.by_id(id).is_some()
+            || self.sheet_images.by_id(id).is_some()
     }
 
     /// What is on sheet `id`: its views and their annotations, and its images, sketches and fills.
@@ -766,8 +777,8 @@ impl Drawing {
         on.images = self.sheet_images.iter().filter(|i| i.sheet == id).map(|i| i.id).collect();
         on.tags = self.revisions.tags().iter().filter(|t| t.sheet == id).map(|t| t.id).collect();
         on.tables = self.tables.iter().filter(|t| t.sheet == id).map(|t| t.id).collect();
-        let in_views = |n: &Note| n.anchor.view().is_some_and(|v| on.views.binary_search(&v).is_ok());
-        on.notes = self.notes.iter().filter(|n| n.anchor == Anchor::Sheet(id) || in_views(n)).map(|n| n.id).collect();
+        on.notes = self.notes.iter().filter(|n| n.anchor.within(Some(id), &on.views)).map(|n| n.id).collect();
+        on.placed_symbols = self.placed_symbols.iter().filter(|p| p.anchor.within(Some(id), &on.views)).map(|p| p.id).collect();
         on.sketches = self.sketches.iter().filter(|record| self.sketch_sheet(record) == Some(id)).map(|record| record.id).collect();
         on.sketches.sort_unstable();
         on.fills = self.fills.iter().filter(|fill| on.sketches.binary_search(&fill.sketch).is_ok()).map(|fill| fill.id).collect();
@@ -781,7 +792,8 @@ impl Drawing {
     pub fn with_contents(&self, views: Vec<u64>) -> OnSheet {
         let dimensions = self.dimensions.iter().filter(|d| views.binary_search(&d.view).is_ok()).map(|d| d.id).collect();
         let balloons = self.balloons.iter().filter(|b| views.binary_search(&b.view).is_ok()).map(|b| b.id).collect();
-        let notes = self.notes.iter().filter(|n| n.anchor.view().is_some_and(|v| views.binary_search(&v).is_ok())).map(|n| n.id).collect();
+        let notes = self.notes.iter().filter(|n| n.anchor.within(None, &views)).map(|n| n.id).collect();
+        let placed_symbols = self.placed_symbols.iter().filter(|p| p.anchor.within(None, &views)).map(|p| p.id).collect();
         let centre_marks = self.centre_marks.iter().filter(|m| views.binary_search(&m.view).is_ok()).map(|m| m.id).collect();
         let centre_lines = self.centre_lines.iter().filter(|line| views.binary_search(&line.view).is_ok()).map(|line| line.id).collect();
         let in_views = |record: &&Arc<SheetSketch>| record.owner.view().is_some_and(|view| views.binary_search(&view).is_ok());
@@ -801,6 +813,7 @@ impl Drawing {
             notes,
             sketches,
             fills,
+            placed_symbols,
         }
     }
 
@@ -827,6 +840,7 @@ impl Drawing {
         self.drop_unused_images();
         self.tables.retain(|t| objects.tables.binary_search(&t.id).is_err());
         self.notes.retain(|n| objects.notes.binary_search(&n.id).is_err());
+        self.placed_symbols.retain(|p| objects.placed_symbols.binary_search(&p.id).is_err());
         // A balloon outlives the list it named, and goes back to the lists it could read.
         for balloon in self.balloons.iter_mut() {
             if balloon.parts_list.is_some_and(|list| objects.tables.binary_search(&list).is_ok()) {
@@ -873,6 +887,7 @@ impl Drawing {
             .chain(self.centre_marks.iter().map(|m| m.id))
             .chain(self.centre_lines.iter().map(|line| line.id))
             .chain(self.symbols.iter().map(|s| s.id))
+            .chain(self.placed_symbols.iter().map(|p| p.id))
             .chain(self.revisions.ids())
             .chain(self.sketches.iter().map(|s| s.id))
             .chain(self.fills.iter().map(|fill| fill.id))
@@ -929,6 +944,7 @@ impl Drawing {
         self.check_images()?;
         self.check_notes()?;
         self.check_symbols()?;
+        self.check_placed_symbols()?;
         fill::check_drawing(self)
     }
 
@@ -1229,6 +1245,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     symbols: ById<Symbol>,
     #[serde(default)]
+    placed_symbols: ById<PlacedSymbol>,
+    #[serde(default)]
     revisions: Arc<RevisionRecord>,
     #[serde(default)]
     sketches: Vec<Arc<SheetSketch>>,
@@ -1271,6 +1289,7 @@ impl DrawingWire<'_> {
             centre_marks: self.centre_marks,
             centre_lines: self.centre_lines,
             symbols: self.symbols,
+            placed_symbols: self.placed_symbols,
             revisions: self.revisions,
             sketches: self.sketches,
             fills: self.fills,

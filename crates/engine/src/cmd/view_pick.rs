@@ -152,7 +152,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                 let shown_from = if s.section.is_empty() {
                     Some(h.depth)
                 } else {
-                    match kept_material_from(&b.body, o, d, h.depth, &s.section) {
+                    match kept_material_from(&b.body, o, d, h.depth, &s.section_cuts()) {
                         Ok(t) => t,
                         Err(e) => {
                             if warned.insert(b.name.as_str()) {
@@ -174,7 +174,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
         // The nearest cloud point no kept body stands in front of.
         let mut front_cloud: Option<(f64, Value)> = None;
         for (c, index) in clouds.iter().zip(&cloud_indexes) {
-            let Some(h) = crate::point_cloud_pick::pick_cloud_ray(c, index.as_ref(), o, d, cloud_radius, 0.0, max_depth, &s.section) else {
+            let Some(h) = crate::point_cloud_pick::pick_cloud_ray(c, index.as_ref(), o, d, cloud_radius, 0.0, max_depth, &s.section_cuts()) else {
                 continue;
             };
             let j = json!({
@@ -324,7 +324,7 @@ fn component_names(s: &Session) -> BTreeMap<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use crate::Session;
@@ -612,7 +612,7 @@ mod tests {
 
     /// Build a body at `[0..10, 0..10, 15..25]` whose portable B-rep record is structurally valid
     /// but refused by `solidcore-ops`, so `Body::fire_ray` surfaces that conversion refusal.
-    fn body_without_solidcore_form() -> solidcraft_kernel::Body {
+    pub(crate) fn body_without_solidcore_form() -> solidcraft_kernel::Body {
         use solidcore_record::Vec3;
 
         let base = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 10.0, 25.0)).unwrap();
