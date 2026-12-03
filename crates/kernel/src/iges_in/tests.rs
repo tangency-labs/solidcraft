@@ -200,7 +200,7 @@ fn an_arc_revolved_about_its_centre_is_a_cap_not_a_ball() {
 fn assembly_file(form: i64, scale: f64) -> String {
     let body = box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
     let text = iges_export_bodies(&[ExportBody { name: "Body1".into(), body: &body, color: None }], &StepHeader::default()).unwrap();
-    let f = parse(&text).unwrap();
+    let f = parse(text.as_bytes(), &utf8_field).unwrap();
     let mut ids: Vec<_> = f.des.keys().copied().collect();
     ids.sort_unstable();
     let solid = *ids.iter().find(|&&s| f.des[&s].typ == 186).unwrap();
@@ -248,6 +248,24 @@ fn assembly_file(form: i64, scale: f64) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn subfigure_name_split_inside_a_multibyte_character_keeps_its_member() {
+    // The placeholder's two bytes straddle columns 64 and 1 on successive parameter cards.
+    let prefix = "a".repeat(54);
+    let params = format!("0,59H{prefix}XX,;z,1,1");
+    let text = iges_file(&[(116, 0, "0.,0.,0.,0".into()), (308, 0, params)]);
+    let mut bytes = text.into_bytes();
+    let mut cards = bytes.split_mut(|b| *b == b'\n').filter(|line| line.get(64..73) == Some(b"       3P"));
+    let first = cards.next().unwrap();
+    assert_eq!(first[63], b'X');
+    first[63] = 0xc3;
+    let second = cards.next().unwrap();
+    assert_eq!(second[0], b'X');
+    second[0] = 0xa9;
+    let file = parse(&bytes, &utf8_field).unwrap();
+    assert_eq!(file.params[&3], ["308", "0", &format!("{prefix}é,;z"), "1", "1"]);
 }
 
 #[test]
@@ -672,4 +690,15 @@ fn a_trim_without_a_parameter_curve_whose_first_piece_is_reversed_keeps_its_face
 fn the_global_sections_native_system_becomes_the_originating_system() {
     let imp = round_trip(&box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap());
     assert_eq!(imp.system, "SolidCraft");
+}
+
+#[test]
+fn iges_max_bytes_follows_set_max_bytes() {
+    let initial = max_bytes();
+    assert_eq!(initial, MAX_IGES_BYTES);
+    set_max_bytes(1 << 30);
+    assert_eq!(max_bytes(), 1 << 30);
+    set_max_bytes(100);
+    assert_eq!(max_bytes(), MAX_IGES_BYTES);
+    set_max_bytes(initial);
 }

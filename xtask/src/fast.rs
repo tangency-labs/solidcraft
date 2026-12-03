@@ -268,7 +268,7 @@ fn units_hint() -> String {
 
 /// The changed files, relative to the repository root: the commits since the merge base with
 /// `base`, uncommitted changes and untracked files.
-fn changed_paths(root: &Path, base: Option<&str>) -> Result<Vec<String>, String> {
+pub(crate) fn changed_paths(root: &Path, base: Option<&str>) -> Result<Vec<String>, String> {
     let git = |args: &[&str]| -> Result<Vec<u8>, String> {
         let out = Command::new("git").args(args).current_dir(root).output().map_err(|e| format!("git: {e}"))?;
         if out.status.success() { Ok(out.stdout) } else { Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())) }
@@ -319,11 +319,7 @@ fn parse_owners(out: &str) -> Result<(bool, BTreeSet<String>), String> {
 /// solidcore/ files that no build, test or goldens run reads (solidcore/scripts/ci/changes.sh's
 /// DOCS_ONLY), relative to solidcore/.
 fn solidcore_docs_only(path: &str) -> bool {
-    path.starts_with("plan/findings/")
-        || path.starts_with("plan/upstream-issues/")
-        || path.strip_prefix("plan/").is_some_and(|p| !p.contains('/') && p.ends_with(".md"))
-        || ["site/", "docs/", "assets/"].iter().any(|d| path.starts_with(d))
-        || (!path.contains('/') && path.ends_with(".md"))
+    ["docs/", "assets/"].iter().any(|d| path.starts_with(d)) || (!path.contains('/') && path.ends_with(".md"))
 }
 
 /// The solidcore crates the `solidcore/...` paths change, and whether another code file
@@ -490,11 +486,11 @@ mod tests {
         let paths = |ps: &[&str]| ps.iter().map(|p| p.to_string()).collect::<Vec<_>>();
         let (crates, other) = solidcore_owners(
             &dirs,
-            &paths(&["solidcore/crates/solidcore-ops/src/lib.rs", "solidcore/docs/x.md", "solidcore/plan/findings/y.md", "solidcore/README.md"]),
+            &paths(&["solidcore/crates/solidcore-ops/src/lib.rs", "solidcore/docs/x.md", "solidcore/assets/y.svg", "solidcore/README.md"]),
         );
         assert_eq!(crates, set(&["solidcore-ops"]));
         assert!(!other);
-        let (crates, other) = solidcore_owners(&dirs, &paths(&["solidcore/Cargo.lock", "solidcore/plan/units/z.toml"]));
+        let (crates, other) = solidcore_owners(&dirs, &paths(&["solidcore/Cargo.lock", "solidcore/fixtures/z/cases.json"]));
         assert!(crates.is_empty());
         assert!(other);
     }

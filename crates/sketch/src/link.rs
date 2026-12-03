@@ -9,9 +9,9 @@
 use std::f64::consts::TAU;
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Seg2, Vec2, Vec3};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Seg2, Vec2, Vec3};
 
 use crate::model::{Curve, CurveKind, Result, Sketch, SketchError, in_range, radius_in_range};
 
@@ -86,6 +86,17 @@ pub enum LinkSource {
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),
     /// `v` (along it) or an explicit direction `[x, y, z]` (as text).
     Iso { body: String, at: Vec3, dir: String },
+    /// The curve on the face through `at` lying `distance` mm from `from` measured along the face,
+    /// on the side of `from` that `at` is on: `from` is an `Edge` of that face or a `SketchCurve`
+    /// lying on it. Fitted within `tolerance` mm (none: [`FACE_OFFSET_TOLERANCE`]). 3D curves.
+    FaceOffset {
+        body: String,
+        at: Vec3,
+        from: Box<LinkSource>,
+        distance: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tolerance: Option<f64>,
+    },
     /// The outline of a body spun about an axis (world line), laid into the sketch plane.
     Spun { body: String, origin: Vec3, dir: Vec3 },
     /// Text: baseline start `at` (sketch coordinates), capital height and angle (radians), in
@@ -101,14 +112,15 @@ pub enum LinkSource {
         /// Bold or italic, alignment, spacing and the curve the text follows.
         #[serde(default, skip_serializing_if = "crate::text::TextStyle::is_plain")]
         style: crate::text::TextStyle,
-        /// The expressions behind the numbers above that were typed as expressions.
+        /// The expressions behind the numbers above that were typed as expressions (boxed: most
+        /// texts have none, and the other links stay small).
         #[serde(default, skip_serializing_if = "TextExprs::is_empty")]
-        exprs: TextExprs,
+        exprs: Box<TextExprs>,
     },
 }
 
 /// The expressions behind a text's numbers that were typed as expressions: its place (`x`, `y`),
-/// its height and its angle; and behind its words (`text`), an expression of the design's text
+/// its height, its angle and its spacing (`letter_spacing` in mm, `line_spacing` a factor); and behind its words (`text`), an expression of the design's text
 /// parameters. A number or text without an expression is the one typed. The numbers and words
 /// of `LinkSource::Text` are what the expressions gave last: the document evaluates them against
 /// its parameters before the text's outlines are rebuilt (`Document::apply_text_values`), and
@@ -123,6 +135,10 @@ pub struct TextExprs {
     pub height: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter_spacing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_spacing: Option<String>,
     /// The words: text parameters and quoted texts joined by `+` (`Label + '-L'`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -136,14 +152,24 @@ impl TextExprs {
     /// The expressions of numbers set, each with what it sets (the words' expression is of
     /// texts, not numbers: [`TextExprs::text`]).
     pub fn list(&self) -> Vec<(&'static str, &String)> {
-        [("Text X", &self.x), ("Text Y", &self.y), ("Text height", &self.height), ("Text angle", &self.angle)]
-            .into_iter()
-            .filter_map(|(what, e)| e.as_ref().map(|e| (what, e)))
-            .collect()
+        [
+            ("Text X", &self.x),
+            ("Text Y", &self.y),
+            ("Text height", &self.height),
+            ("Text angle", &self.angle),
+            ("Text letter spacing", &self.letter_spacing),
+            ("Text line spacing", &self.line_spacing),
+        ]
+        .into_iter()
+        .filter_map(|(what, e)| e.as_ref().map(|e| (what, e)))
+        .collect()
     }
 
     pub fn list_mut(&mut self) -> Vec<&mut String> {
-        [&mut self.x, &mut self.y, &mut self.height, &mut self.angle].into_iter().filter_map(Option::as_mut).collect()
+        [&mut self.x, &mut self.y, &mut self.height, &mut self.angle, &mut self.letter_spacing, &mut self.line_spacing]
+            .into_iter()
+            .filter_map(Option::as_mut)
+            .collect()
     }
 }
 
@@ -167,6 +193,7 @@ impl LinkSource {
             LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe(), b.describe()),
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
+            LinkSource::FaceOffset { body, distance, .. } => of_body(&format!("offset curve {distance} mm along a face"), body),
             LinkSource::Text { text, .. } => format!("text \"{}\"", text.chars().take(20).collect::<String>()),
         }
     }
@@ -187,6 +214,11 @@ impl LinkSource {
                 bodies.extend(b.bodies());
                 bodies
             }
+            LinkSource::FaceOffset { body, from, .. } => {
+                let mut bodies = vec![body.as_str()];
+                bodies.extend(from.bodies().into_iter().filter(|b| *b != body.as_str()));
+                bodies
+            }
             LinkSource::SketchCurve { .. }
             | LinkSource::SketchPoint { .. }
             | LinkSource::Origin
@@ -205,6 +237,10 @@ impl LinkSource {
 fn of_body(kind: &str, body: &str) -> String {
     if body.is_empty() { kind.to_string() } else { format!("{kind} of {body}") }
 }
+
+/// How far (mm) a [`LinkSource::FaceOffset`]'s fitted curve may stray from the true offset when
+/// the link names no tolerance.
+pub const FACE_OFFSET_TOLERANCE: f64 = 0.01;
 
 /// Half length of the line a sketch axis link produces.
 pub const SKETCH_AXIS_HALF: f64 = 100.0;
@@ -272,6 +308,114 @@ pub struct Link {
     /// of what it was found on, as an edit of its sketch would, then clears this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub name_dropped: bool,
+    /// For geometry of another component: the exact placement it is read from and the placement
+    /// of the sketch's own component it was made in (see [`LinkPlacement`]). None: the source is
+    /// read where the sketch's component sees it (its own component, or a design without a
+    /// recorded placement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<LinkPlacement>,
+    /// Frozen: the geometry stays as it is and the source is not read until the link is resumed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub frozen: bool,
+    /// Hidden: its curves and points are not drawn or picked. Nothing else changes: they still
+    /// bound profiles, keep their constraints and follow their source.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// Members of a face link that were deleted, by the persistent names of the source edges
+    /// they came from: the next update leaves those edges out (and nothing else) instead of
+    /// bringing them back, wherever the edges went and however their faces were resized. A
+    /// name no edge has any more makes the link lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omit_edges: Vec<String>,
+}
+
+/// Most members one link may leave out.
+pub const MAX_LINK_OMIT: usize = 4096;
+
+/// Most occurrences one placement path may pass through.
+pub const MAX_PLACEMENT_PATH: usize = 64;
+
+/// The two placements a link to another component's geometry is resolved between: `source`,
+/// the occurrence path (from the root; empty for the root) of the placement the geometry is
+/// read from, and `author`, the occurrence path of the placement of the sketch's component it
+/// was made in (empty for the root). The geometry is the source moved by
+/// `inverse(author) · source`, so moving the source placement moves it, moving another
+/// placement of the same part does not, and moving both together leaves it where it is. A
+/// source point the link keeps is in the source body's own frame, so it stays on the body
+/// wherever that placement goes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkPlacement {
+    pub source: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub author: Vec<u64>,
+    /// The transform from the source's frame into the sketch's (column-major 4×4) that the
+    /// link's geometry was read with. When the source has since turned or moved within the
+    /// sketch plane, the new geometry is matched to the old one there, so the link keeps its
+    /// curve ids (and the constraints on them) however far it turned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<[[f64; 4]; 4]>,
+}
+
+impl LinkPlacement {
+    /// Paths a design file or a command may give: at most [`MAX_PLACEMENT_PATH`] ids each, no
+    /// zero and no id twice.
+    pub fn validate(&self) -> Result<()> {
+        let ok = |path: &[u64]| {
+            path.len() <= MAX_PLACEMENT_PATH
+                && path.iter().all(|id| *id != 0)
+                && path.iter().enumerate().all(|(i, id)| !path.get(..i).unwrap_or_default().contains(id))
+        };
+        if !ok(&self.source) || !ok(&self.author) {
+            return Err(SketchError::Invalid("invalid link placement path".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Link {
+    /// A live link with no stored identity yet.
+    pub fn new(id: String, kind: LinkKind, source: LinkSource) -> Self {
+        Link {
+            id,
+            kind,
+            source,
+            sketch_placements: Vec::new(),
+            face_name: None,
+            edge_name: None,
+            vertex_name: None,
+            curve_edges: Vec::new(),
+            profile_boundary: Vec::new(),
+            auto_face: false,
+            lost: false,
+            name_dropped: false,
+            placement: None,
+            frozen: false,
+            hidden: false,
+            omit_edges: Vec::new(),
+        }
+    }
+}
+
+impl LinkGeom {
+    /// A point that stands for the curve when it is matched by place: a line's midpoint, a
+    /// circle's point at angle 0, an arc's middle, a conic's middle, an ellipse's major end, a
+    /// spline's middle point.
+    pub fn spot(&self) -> Vec2 {
+        match self {
+            LinkGeom::Point(p) => *p,
+            LinkGeom::Line(a, b) => (*a + *b) * 0.5,
+            LinkGeom::Circle(c, r) => *c + Vec2::X * *r,
+            LinkGeom::Arc { c, a, b } => {
+                let (a0, sweep) = ((*a - *c).angle(), ((*b - *c).angle() - (*a - *c).angle()).rem_euclid(std::f64::consts::TAU));
+                let t = a0 + sweep * 0.5;
+                *c + Vec2::new(t.cos(), t.sin()) * c.dist(*a)
+            }
+            LinkGeom::Conic { a, apex, b, .. } => (*a + *b) * 0.25 + *apex * 0.5,
+            LinkGeom::Ellipse { major, .. } => *major,
+            LinkGeom::Spline { pts, .. } => pts.get(pts.len() / 2).copied().unwrap_or_default(),
+        }
+    }
 }
 
 /// Geometry a link produces, in sketch coordinates.
@@ -345,7 +489,7 @@ impl LinkGeom {
                     && nurbs.as_ref().is_none_or(|k| *control && !*periodic && k.check(pts.len(), *degree).is_ok())
                     && (2..=crate::curves::MAX_SPLINE_POINTS).contains(&pts.len())
                     && pts.iter().all(ok)
-                    && (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(degree)
+                    && (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8).contains(degree)
             }
         }
     }
@@ -511,10 +655,153 @@ fn near_point(p: Vec2, q: Vec2) -> bool {
 /// How far (relative) a re-read link may move and still be the same geometry.
 const SAME_TOL: f64 = 1e-6;
 
+/// Whether two radii are told apart: by more than [`MERGE_TOL`] times one plus the larger.
+fn radii_apart(r: f64, s: f64) -> bool {
+    (r - s).abs() > MERGE_TOL * (1.0 + r.abs().max(s.abs()))
+}
+
+/// Most concentric circles a side that [`pair_by_radius`] pairs other than by rank.
+const MAX_FAMILY: usize = 512;
+
+/// Concentric circles `old` (an index, a radius and whether the sketch holds it) and `new` (an
+/// index and a radius) paired by radius so that their order by radius is kept, the inner one
+/// stays the inner one: as many of each pair by rank; else by the pairings that leave the fewest
+/// held old circles unpaired, then the fewest circles, then move the radii the least, an old
+/// circle with the new one it has in each of them (none where they differ: a radius halfway
+/// between two). A circle whose radius is not apart from a neighbour's on its side by more than
+/// [`MERGE_TOL`] times one plus the larger radius, or is not a number, is paired with none. None
+/// past [`MAX_FAMILY`] circles a side, unless as many of each pair by rank.
+fn pair_by_radius(old: &[(usize, f64, bool)], new: &[(usize, f64)]) -> Option<Vec<(usize, usize)>> {
+    let (mut a, mut b) = (old.to_vec(), new.to_vec());
+    a.sort_by(|x, y| x.1.total_cmp(&y.1));
+    b.sort_by(|x, y| x.1.total_cmp(&y.1));
+    // A circle whose radius is not a number, or not apart by more than MERGE_TOL from a
+    // neighbour's on its side, cannot be told apart: it is paired with none.
+    let blurred = |rs: Vec<f64>| -> Vec<bool> {
+        let close = |r: f64, s: f64| r.is_finite() && s.is_finite() && !radii_apart(r, s);
+        (0..rs.len())
+            .map(|i| {
+                let at = |k: Option<usize>| k.and_then(|k| rs.get(k)).copied();
+                let r = rs.get(i).copied().unwrap_or(f64::NAN);
+                !r.is_finite() || at(i.checked_sub(1)).is_some_and(|q| close(q, r)) || at(Some(i + 1)).is_some_and(|q| close(r, q))
+            })
+            .collect()
+    };
+    let (blur_a, blur_b) = (blurred(a.iter().map(|x| x.1).collect()), blurred(b.iter().map(|x| x.1).collect()));
+    let clear = !blur_a.contains(&true) && !blur_b.contains(&true);
+    if a.len() == b.len() && clear {
+        return Some(a.iter().zip(&b).map(|(x, y)| (x.0, y.0)).collect());
+    }
+    if a.len().max(b.len()) > MAX_FAMILY {
+        return None;
+    }
+    // A pairing's cost: (held old circles unpaired, circles unpaired, radius moved). Two costs
+    // are as good where the radius moved differs by no more than the radii are told apart by.
+    type Cost = (usize, usize, f64);
+    let largest = a.iter().map(|x| x.1.abs()).chain(b.iter().map(|x| x.1.abs())).fold(0.0, f64::max);
+    let same = |x: Cost, y: Cost| x.0 == y.0 && x.1 == y.1 && (x.2 - y.2).abs() <= MERGE_TOL * (1.0 + largest);
+    let add = |x: Cost, y: Cost| (x.0.saturating_add(y.0), x.1.saturating_add(y.1), x.2 + y.2);
+    let least = |x: Cost, y: Cost| if (x.0, x.1).cmp(&(y.0, y.1)).then(x.2.total_cmp(&y.2)).is_le() { x } else { y };
+    let unpaired = |i: usize| a.get(i).map_or((0, 0, 0.0), |x| (usize::from(x.2), 1, 0.0));
+    // A pair of circles one of which cannot be told apart costs more than any pairing, so none has it.
+    let paired = |i: usize, k: usize| {
+        let told = !blur_a.get(i).copied().unwrap_or(true) && !blur_b.get(k).copied().unwrap_or(true);
+        a.get(i).zip(b.get(k)).filter(|_| told).map_or((usize::MAX, usize::MAX, f64::INFINITY), |(x, y)| (0, 0, (x.1 - y.1).abs()))
+    };
+    // `before[i][k]`: the least cost of the first i old and k new circles; `after[i][k]`, that of
+    // those from old circle i and new circle k on, is the same table over the circles in reverse.
+    let (n, m, w) = (a.len(), b.len(), b.len() + 1);
+    let none: Cost = (usize::MAX, usize::MAX, f64::INFINITY);
+    let at = |v: &[Cost], i: usize, k: usize| v.get(i * w + k).copied().unwrap_or(none);
+    let least_costs = |unpaired: &dyn Fn(usize) -> Cost, paired: &dyn Fn(usize, usize) -> Cost| {
+        let mut table = vec![none; (n + 1) * w];
+        for i in 0..=n {
+            for k in 0..=m {
+                let cost = match (i.checked_sub(1), k.checked_sub(1)) {
+                    (None, _) => (0, 0, 0.0),
+                    (Some(p), None) => add(at(&table, p, k), unpaired(p)),
+                    (Some(p), Some(q)) => least(least(add(at(&table, p, k), unpaired(p)), at(&table, i, q)), add(at(&table, p, q), paired(p, q))),
+                };
+                if let Some(c) = table.get_mut(i * w + k) {
+                    *c = cost;
+                }
+            }
+        }
+        table
+    };
+    let before = least_costs(&unpaired, &paired);
+    let reversed = least_costs(&|i| unpaired(n.saturating_sub(i + 1)), &|i, k| paired(n.saturating_sub(i + 1), m.saturating_sub(k + 1)));
+    let after = |i: usize, k: usize| at(&reversed, n.saturating_sub(i), m.saturating_sub(k));
+    let best = at(&before, n, m);
+    // Old circle i keeps the one new circle it has in every least pairing.
+    let pairs = (0..n).filter_map(|i| {
+        let mut with = (0..m).filter(|&k| same(add(add(at(&before, i, k), paired(i, k)), after(i + 1, k + 1)), best));
+        let alone = (0..=m).any(|k| same(add(add(at(&before, i, k), unpaired(i)), after(i + 1, k)), best));
+        match (with.next(), with.next(), alone) {
+            (Some(k), None, false) => Some((a.get(i)?.0, b.get(k)?.0)),
+            _ => None,
+        }
+    });
+    Some(pairs.collect())
+}
+
 /// Do two curve sets describe the same geometry, regardless of the order the curves come in or
 /// the direction a loop was walked? Lines match with either end first; circles by centre and
 /// radius; arcs by centre and their (start, end) pair; conics by all their points and rho.
 fn same_geometry(a: &[(LCurve, Vec<Vec2>)], b: &[(LCurve, Vec<Vec2>)]) -> bool {
+    same_geometry_map(a, b).is_some()
+}
+
+/// How far, relative to their size, a spline's points, knots and weights read again may lie from
+/// the ones a link holds and still be the same spline. A face's edge is fitted afresh on every
+/// reading, so the numbers move by rounding (#22919: 5.5e-12 mm at 380 mm from the origin, knots
+/// by 1e-11 over a 34 mm span) and by nothing more while the face is unchanged; a spline that
+/// really changed moves by far more than this.
+const SPLINE_SAME_TOL: f64 = 1e-9;
+
+fn close_within(x: f64, y: f64, scale: f64) -> bool {
+    (x - y).abs() <= SPLINE_SAME_TOL * (1.0 + scale)
+}
+
+/// The same knot vector and weights, up to rounding ([`SPLINE_SAME_TOL`]).
+fn same_nurbs(a: Option<&crate::Nurbs>, b: Option<&crate::Nurbs>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            let span = a.knots.iter().chain(&b.knots).fold(0.0f64, |m, k| m.max(k.abs()));
+            a.knots.len() == b.knots.len()
+                && a.weights.len() == b.weights.len()
+                && a.knots.iter().zip(&b.knots).all(|(x, y)| close_within(*x, *y, span))
+                // A weight only means anything relative to the others: compare it to its own size.
+                && a.weights.iter().zip(&b.weights).all(|(x, y)| (x - y).abs() <= SPLINE_SAME_TOL * x.abs().max(y.abs()))
+        }
+        _ => false,
+    }
+}
+
+impl CurveKind {
+    /// Whether two curves of one kind on the same points are the same curve: what the points do
+    /// not say (a circle's or ellipse's radius, a conic's rho, a spline's knots and weights)
+    /// agrees, as [`same_geometry`] reads it. Curves of two kinds are not.
+    pub fn same_values(&self, other: &CurveKind) -> bool {
+        let close = |x: f64, y: f64| (x - y).abs() <= SAME_TOL * (1.0 + x.abs().max(y.abs()));
+        match (self, other) {
+            (CurveKind::Line { .. }, CurveKind::Line { .. }) | (CurveKind::Arc { .. }, CurveKind::Arc { .. }) => true,
+            (CurveKind::Circle { r: a, .. }, CurveKind::Circle { r: b, .. }) | (CurveKind::Ellipse { r: a, .. }, CurveKind::Ellipse { r: b, .. }) => {
+                close(*a, *b)
+            }
+            (CurveKind::Conic { rho: a, .. }, CurveKind::Conic { rho: b, .. }) => close(*a, *b),
+            (
+                CurveKind::Spline { control: ca, degree: da, periodic: pa, nurbs: ka, .. },
+                CurveKind::Spline { control: cb, degree: db, periodic: pb, nurbs: kb, .. },
+            ) => ca == cb && da == db && pa == pb && same_nurbs(ka.as_ref(), kb.as_ref()),
+            _ => false,
+        }
+    }
+}
+
+/// [`same_geometry`], and for each curve of `a` the index of the curve of `b` it is.
+fn same_geometry_map(a: &[(LCurve, Vec<Vec2>)], b: &[(LCurve, Vec<Vec2>)]) -> Option<Vec<usize>> {
     let near = near_point;
     let close = |x: f64, y: f64| (x - y).abs() <= SAME_TOL * (1.0 + x.abs().max(y.abs()));
     let matches = |(ca, pa): &(LCurve, Vec<Vec2>), (cb, pb): &(LCurve, Vec<Vec2>)| -> bool {
@@ -534,33 +821,30 @@ fn same_geometry(a: &[(LCurve, Vec<Vec2>)], b: &[(LCurve, Vec<Vec2>)]) -> bool {
                 ca == cb
                     && da == db
                     && periodic_a == periodic_b
-                    && ka == kb
-                    && pa.iter().zip(pb).all(|(p, q)| p.dist(*q) <= f64::EPSILON * 64. * (1.0 + p.len().max(q.len())))
+                    && same_nurbs(ka.as_ref(), kb.as_ref())
+                    && pa.iter().zip(pb).all(|(p, q)| p.dist(*q) <= SPLINE_SAME_TOL * (1.0 + p.len().max(q.len())))
             }
             _ => false,
         }
     };
     if a.len() != b.len() {
-        return false;
+        return None;
     }
     // Unchanged ordered links are common; avoid a quadratic permutation scan.
     if a.iter().zip(b).all(|(x, y)| matches(x, y)) {
-        return true;
+        return Some((0..a.len()).collect());
     }
     if a.len() > 512 {
-        return false;
+        return None;
     }
     let mut used = vec![false; b.len()];
-    a.iter().all(|x| {
-        let hit = b.iter().enumerate().find(|(j, y)| !used.get(*j).copied().unwrap_or(true) && matches(x, y)).map(|(j, _)| j);
-        match hit.and_then(|j| used.get_mut(j)) {
-            Some(u) => {
-                *u = true;
-                true
-            }
-            None => false,
-        }
-    })
+    a.iter()
+        .map(|x| {
+            let j = b.iter().enumerate().find(|(j, y)| !used.get(*j).copied().unwrap_or(true) && matches(x, y)).map(|(j, _)| j)?;
+            *used.get_mut(j)? = true;
+            Some(j)
+        })
+        .collect()
 }
 
 /// The point indices a layout curve uses, in order.
@@ -660,6 +944,15 @@ fn point_roles(curves: &[LCurve], point_count: usize) -> Vec<[usize; 10]> {
     roles
 }
 
+/// What [`Sketch::update_link_detail`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkUpdate {
+    /// The link changed shape and its entities were made again.
+    pub rebuilt: bool,
+    /// Constraints on geometry the rebuild took away (their ids); they were removed.
+    pub dropped: Vec<String>,
+}
+
 impl Sketch {
     pub fn link(&self, id: &str) -> Option<&Link> {
         self.links.iter().find(|l| l.id == id)
@@ -731,6 +1024,60 @@ impl Sketch {
     /// Curves owned by a link, in creation order.
     pub fn link_curves(&self, id: &str) -> Vec<usize> {
         self.curves.iter().enumerate().filter(|(_, c)| c.link.as_deref() == Some(id)).map(|(i, _)| i).collect()
+    }
+
+    /// Curve `ci` as link geometry (where its points are now), for matching it by place.
+    pub fn curve_link_geom(&self, ci: usize) -> Option<LinkGeom> {
+        let p = |i: &usize| self.point(*i);
+        Some(match &self.curves.get(ci)?.kind {
+            CurveKind::Line { a, b } => LinkGeom::Line(p(a)?, p(b)?),
+            CurveKind::Circle { c, r } => LinkGeom::Circle(p(c)?, *r),
+            CurveKind::Arc { c, a, b } => LinkGeom::Arc { c: p(c)?, a: p(a)?, b: p(b)? },
+            CurveKind::Conic { a, b, apex, rho } => LinkGeom::Conic { a: p(a)?, apex: p(apex)?, b: p(b)?, rho: *rho },
+            CurveKind::Ellipse { c, m, r } => LinkGeom::Ellipse { c: p(c)?, major: p(m)?, minor: *r },
+            CurveKind::Spline { pts, control, degree, periodic, nurbs, .. } => LinkGeom::Spline {
+                pts: pts.iter().map(p).collect::<Option<_>>()?,
+                control: *control,
+                degree: *degree,
+                periodic: *periodic,
+                nurbs: nurbs.clone(),
+            },
+        })
+    }
+
+    /// Curve `ci` as a link layout reads it: its kind with the numbers that are not points, and
+    /// its points where they are now, for comparing two readings of the same curve.
+    fn curve_reading(&self, ci: usize) -> Option<(LCurve, Vec<Vec2>)> {
+        let p = |i: &usize| self.point(*i);
+        Some(match &self.curves.get(ci)?.kind {
+            CurveKind::Line { a, b } => (LCurve::Line(0, 0), vec![p(a)?, p(b)?]),
+            CurveKind::Circle { c, r } => (LCurve::Circle(0, *r), vec![p(c)?]),
+            CurveKind::Arc { c, a, b } => (LCurve::Arc(0, 0, 0), vec![p(c)?, p(a)?, p(b)?]),
+            CurveKind::Conic { a, b, apex, rho } => (LCurve::Conic(0, 0, 0, *rho), vec![p(a)?, p(b)?, p(apex)?]),
+            CurveKind::Ellipse { c, m, r } => (LCurve::Ellipse(0, 0, *r), vec![p(c)?, p(m)?]),
+            CurveKind::Spline { pts, control, degree, periodic, nurbs, .. } => {
+                (LCurve::Spline(0, 0, 0, 0, *control, *degree, *periodic, nurbs.clone()), pts.iter().map(p).collect::<Option<Vec<_>>>()?)
+            }
+        })
+    }
+
+    /// The ids of the curves of link `id` that read differently in `fresh`, the same sketch read
+    /// again (where the link's source is now, say): a curve `fresh` no longer has, or one whose
+    /// geometry differs by more than a link read again tolerates (the tolerance that keeps its
+    /// curves when it is updated). Other links and unlinked geometry are not looked at.
+    pub fn link_curves_differing(&self, fresh: &Sketch, id: &str) -> Vec<String> {
+        self.link_curves(id)
+            .into_iter()
+            .filter_map(|ci| {
+                let held = self.curve_reading(ci)?;
+                let curve = self.curves.get(ci)?;
+                let same = fresh
+                    .curve_index(&curve.id)
+                    .and_then(|fi| fresh.curve_reading(fi))
+                    .is_some_and(|now| same_geometry(std::slice::from_ref(&held), std::slice::from_ref(&now)));
+                (!same).then(|| curve.id.clone())
+            })
+            .collect()
     }
 
     /// Points owned by a link, in creation order.
@@ -840,26 +1187,16 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let id = self.fresh("j")?;
-        self.links.push(Link {
-            sketch_placements: Vec::new(),
-            id: id.clone(),
-            kind,
-            source,
-            face_name: None,
-            edge_name: None,
-            vertex_name: None,
-            curve_edges: Vec::new(),
-            profile_boundary: Vec::new(),
-            auto_face: false,
-            lost: false,
-            name_dropped: false,
-        });
+        self.links.push(Link::new(id.clone(), kind, source));
         self.build_link(&id, &lay)?;
         Ok(id)
     }
 
     /// Make the entities of link `id` for `lay`. Returns the point each layout point became.
     fn build_link(&mut self, id: &str, lay: &Layout) -> Result<Vec<Option<usize>>> {
+        if self.curves.len().saturating_add(lay.curves.len()) > crate::limits::max_curves() {
+            return Err(SketchError::TooLarge);
+        }
         let mut idx: Vec<Option<usize>> = vec![None; lay.pts.len()];
         let mut point = |sk: &mut Sketch, li: usize| -> Result<usize> {
             if let Some(Some(i)) = idx.get(li) {
@@ -903,6 +1240,7 @@ impl Sketch {
                 fixed: false,
                 infinite: false,
                 spline_handle_of: None,
+                spline_control_polygon_of: None,
             });
         }
         for li in &lay.lone {
@@ -1052,7 +1390,12 @@ impl Sketch {
     /// sketch's own curves and constraints on it move to the new entities that match the old
     /// ones (`rebuild_link`). Returns `true` when it was rebuilt.
     pub fn update_link(&mut self, id: &str, geom: &[LinkGeom]) -> Result<bool> {
-        self.update_link_read(id, geom, false, &[]).map(|(rebuilt, _)| rebuilt)
+        self.update_link_detail(id, geom).map(|u| u.rebuilt)
+    }
+
+    /// [`Sketch::update_link`], also reporting constraints removed by a rebuild.
+    pub fn update_link_detail(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
+        self.update_link_read(id, geom, false, &[]).map(|(update, _)| update)
     }
 
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
@@ -1079,6 +1422,19 @@ impl Sketch {
     /// A unique whole edge also keeps its curve id across representation changes,
     /// when its endpoints certify the same extent and an unambiguous direction.
     pub fn update_link_named(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<bool> {
+        self.update_link_named_detail(id, geom, names).map(|u| u.rebuilt)
+    }
+
+    /// [`Sketch::update_link_named`], also reporting constraints removed by a rebuild.
+    pub fn update_link_named_detail(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
+        self.update_link_named_pieces(id, geom, names, &[])
+    }
+
+    /// [`Sketch::update_link_named_detail`], with `pieces` saying which held curve of the link
+    /// each of some pieces of `geom` is (held curve index in [`Sketch::link_curves`] order, piece
+    /// index): the pieces a saved link holds one edge in, given back cut where it held them,
+    /// share that edge's name, which alone cannot tell them apart.
+    pub fn update_link_named_pieces(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)]) -> Result<LinkUpdate> {
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -1112,13 +1468,23 @@ impl Sketch {
             }
             map
         };
-        let identities = if stored.len() == self.link_curves(id).len() && names.len() == geom.len() {
+        let mut identities = if stored.len() == self.link_curves(id).len() && names.len() == geom.len() {
             let (old, fresh) = (indices(&stored), indices(&names));
             old.iter().filter_map(|(name, i)| Some(((*i)?, fresh.get(name).copied().flatten()?))).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
-        let (rebuilt, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities)?;
+        // The cut pieces of one held edge are known by place along it (only when `geom` was not
+        // reordered by name, which keeps the given piece indices).
+        if by_name.is_none() {
+            let held = self.link_curves(id).len();
+            for &(old, fresh) in pieces {
+                if old < held && fresh < geom.len() && !identities.iter().any(|(o, f)| *o == old || *f == fresh) {
+                    identities.push((old, fresh));
+                }
+            }
+        }
+        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities)?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),
@@ -1127,7 +1493,7 @@ impl Sketch {
         if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
             link.curve_edges = if keep { edges } else { Vec::new() };
         }
-        Ok(rebuilt)
+        Ok(update)
     }
 
     /// [`Sketch::update_link`], and for each curve of the link after it (in [`Sketch::link_curves`]
@@ -1140,7 +1506,7 @@ impl Sketch {
         geom: &[LinkGeom],
         in_name_order: bool,
         identities: &[(usize, usize)],
-    ) -> Result<(bool, Option<Vec<usize>>)> {
+    ) -> Result<(LinkUpdate, Option<Vec<usize>>)> {
         let Some(kind) = self.link(id).map(|l| l.kind) else {
             return Err(SketchError::Unknown(id.into()));
         };
@@ -1156,8 +1522,9 @@ impl Sketch {
         let in_order = || read((0..lay.curves.len()).collect());
         // A projected face boundary is a closed loop: crossings and touching points make its
         // identity ambiguous, and the link keeps the geometry it had. A face taken with
-        // `Intersect` is a section: an open chain, which no closed boundary describes.
-        if self.link(id).is_some_and(closed_boundary)
+        // `Intersect` is a section: an open chain, which no closed boundary describes. One with
+        // members deleted on purpose (`omit_edges`) is open, and is matched like any other geometry.
+        if self.link(id).is_some_and(|l| closed_boundary(l) && l.omit_edges.is_empty())
             && lay.lone.is_empty()
             && lay.curves.len() <= 512
             && lay.pts.len() <= 512
@@ -1279,6 +1646,11 @@ impl Sketch {
         if let Some(l) = self.links.iter_mut().find(|l| l.id == id) {
             l.lost = false;
         }
+        // Which fresh curve each held curve is, when the reading is the same geometry curve for
+        // curve: the pieces of a face's edge can be numbered afresh (#22919: 0.49.1 numbers a
+        // cut rim's pieces by their exact centroids), so the names may call the held curves by
+        // each other's names while the curves are where they were. Their places decide then.
+        let mut geometric: Option<Vec<usize>> = None;
         // The same geometry walked in another order or direction (e.g. a face loop re-read after
         // a rollback) is not a change: keep the entities, and the constraints on them.
         if let Some(cur) = &cur {
@@ -1295,10 +1667,15 @@ impl Sketch {
                 .map(|c| curve_points(c).into_iter().map(|li| lay.pts.get(li).copied()).collect::<Option<Vec<_>>>().map(|ps| (c.clone(), ps)))
                 .collect();
             let lone_old: Vec<Vec2> = points.iter().filter_map(|pi| pos(*pi)).collect();
+            if let (Some(old), Some(fresh)) = (&old, &fresh)
+                && lay.lone.is_empty()
+            {
+                geometric = same_geometry_map(old, fresh);
+            }
             if let (Some(old), Some(fresh)) = (old, fresh)
                 && lay.lone.is_empty()
                 && lone_old.len() == points.len()
-                && (points.len() == lay.pts.len() && same_geometry(&old, &fresh) || only_stations_gone(&old, &fresh))
+                && (points.len() == lay.pts.len() && geometric.is_some() || only_stations_gone(&old, &fresh))
             {
                 // Read with the same curves in the same order, each point where it was: the
                 // fresh reading is the same entities where the model puts them now, which a
@@ -1328,12 +1705,15 @@ impl Sketch {
                                 (Some(CurveKind::Circle { r, .. }), LCurve::Circle(_, value))
                                 | (Some(CurveKind::Ellipse { r, .. }), LCurve::Ellipse(.., value)) => *r = *value,
                                 (Some(CurveKind::Conic { rho, .. }), LCurve::Conic(.., value)) => *rho = *value,
+                                // A spline read again takes its fresh knots and weights, as its
+                                // points take their fresh places.
+                                (Some(CurveKind::Spline { nurbs, .. }), LCurve::Spline(.., value)) => nurbs.clone_from(value),
                                 _ => {}
                             }
                         }
                     }
                 }
-                return Ok((false, if same { in_order() } else { None }));
+                return Ok((LinkUpdate { rebuilt: false, dropped: Vec::new() }, if same { in_order() } else { geometric.clone().and_then(read) }));
             }
         }
         // A resized face can enumerate the same boundary in another order. Match the
@@ -1353,9 +1733,9 @@ impl Sketch {
             let old: Option<Vec<Vec2>> = points.iter().map(|i| self.point(*i)).collect();
             let fresh: Option<Vec<Vec2>> = order.iter().map(|i| lay.pts.get(*i).copied()).collect();
             parameters_agree
-                && old.zip(fresh).is_some_and(|(old, fresh)| {
-                    solidcraft_kernel::services::point_identity::ordered_nearby_points(&old, &fresh, 1e-6, 4_000_000).unwrap_or(false)
-                })
+                && old
+                    .zip(fresh)
+                    .is_some_and(|(old, fresh)| solidcraft_kernel::curves::ordered_nearby_points(&old, &fresh, 1e-6, 4_000_000).unwrap_or(false))
         } else {
             false
         };
@@ -1370,167 +1750,169 @@ impl Sketch {
                 let b: Aabb2 = ps.iter().copied().collect();
                 ps.iter().map(|p| b.relative(*p)).collect()
             };
-            let loop_roles_required = self.link(id).is_some_and(closed_boundary)
+            let loop_roles_required = self.link(id).is_some_and(|l| closed_boundary(l) && l.omit_edges.is_empty())
                 && cur.iter().chain(&lay.curves).all(|c| matches!(c, LCurve::Line(..) | LCurve::Arc(..) | LCurve::Circle(..)))
                 && lay.lone.is_empty()
                 && !flat(cur, &old)
                 && !flat(&lay.curves, &lay.pts);
-            let loop_roles = loop_roles_required.then(|| loops::roles(cur, &old, &lay.curves, &lay.pts)).flatten();
+            let loop_roles = loop_roles_required.then(|| loops::roles(cur, &old, &lay.curves, &lay.pts, in_name_order && one_for_one)).flatten();
             if loop_roles_required && loop_roles.is_none() {
                 self.set_link_lost(id, true);
                 return Err(SketchError::Invalid(
                     "projected face boundary identity is ambiguous; last geometry retained: pick the face again to update the projection".into(),
                 ));
             }
-            let (a, b) = match &loop_roles {
-                Some(roles) => (roles.old_normal.clone(), roles.fresh_normal.clone()),
-                None => (normalized(&old), normalized(&lay.pts)),
-            };
-            let (old_roles, fresh_roles) = (point_roles(cur, old.len()), point_roles(&lay.curves, lay.pts.len()));
-            let mut mapping = Vec::new();
-            for (old_i, p) in a.iter().enumerate() {
-                let mut candidates: Vec<(usize, f64)> = b
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| {
-                        old_roles.get(old_i) == fresh_roles.get(*i)
-                            && loop_roles.as_ref().is_none_or(|roles| {
-                                roles.old.get(old_i) == roles.fresh.get(*i)
-                                    && roles.old_lines.get(old_i).zip(roles.fresh_lines.get(*i)).is_some_and(|(a, b)| loops::same_lines(a, b))
-                            })
-                    })
-                    .map(|(i, q)| (i, p.dist(*q)))
-                    .collect();
-                candidates.sort_by(|x, y| x.1.total_cmp(&y.1));
-                if let Some((i, d)) = candidates.first()
-                    && *d < 0.1
-                    && candidates.get(1).is_none_or(|(_, second)| *d < *second * 0.5)
-                    && !mapping.contains(i)
-                {
-                    mapping.push(*i);
-                } else {
-                    break;
-                }
-            }
-            let mut used = Vec::new();
-            let mut curve_map = Vec::new();
-            if mapping.len() == points.len() {
-                for (curve_i, c) in cur.iter().enumerate() {
-                    let mapped: Option<Vec<usize>> = curve_points(c).iter().map(|i| mapping.get(*i).copied()).collect();
-                    let candidates: Vec<usize> = lay
-                        .curves
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, fresh)| {
-                            if !same_shape(c, fresh) {
-                                return None;
-                            }
-                            let fresh_pts = curve_points(fresh);
-                            mapped
-                                .as_ref()
-                                .is_some_and(|p| {
-                                    *p == fresh_pts || matches!(c, LCurve::Line(..)) && p.iter().rev().copied().collect::<Vec<_>>() == fresh_pts
-                                })
-                                .then_some(i)
-                        })
-                        .collect();
-                    let found = if candidates.len() == 1 {
-                        candidates.first().copied()
-                    } else if let LCurve::Circle(center, _) = c {
-                        // Concentric circular boundaries share a point graph. Their radius
-                        // order identifies the inner/outer rings through an upstream resize.
-                        let mut previous: Vec<(usize, f64)> = cur
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, x)| match x {
-                                LCurve::Circle(p, r) if p == center => Some((i, *r)),
-                                _ => None,
-                            })
-                            .collect();
-                        let mut incoming: Vec<(usize, f64)> = candidates
-                            .iter()
-                            .filter_map(|i| match lay.curves.get(*i) {
-                                Some(LCurve::Circle(_, r)) => Some((*i, *r)),
-                                _ => None,
-                            })
-                            .collect();
-                        previous.sort_by(|a, b| a.1.total_cmp(&b.1));
-                        incoming.sort_by(|a, b| a.1.total_cmp(&b.1));
-                        let distinct = |xs: &[(usize, f64)]| {
-                            xs.windows(2).all(|w| matches!(w, [a, b] if b.1 - a.1 > MERGE_TOL * (1.0 + a.1.abs().max(b.1.abs()))))
-                        };
-                        if previous.len() == incoming.len() && distinct(&previous) && distinct(&incoming) {
-                            previous.iter().position(|(i, _)| *i == curve_i).and_then(|rank| incoming.get(rank).map(|(i, _)| *i))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    let found = found.filter(|i| !used.contains(i));
-                    if let Some(i) = found {
-                        used.push(i);
-                        curve_map.push(i);
-                    } else {
-                        break;
-                    }
-                }
-            }
-            if curve_map.len() == cur.len() && mapping.len() == points.len() {
-                for (pi, li) in points.iter().zip(mapping) {
-                    if let (Some(p), Some(q)) = (self.points.get_mut(*pi), lay.pts.get(li)) {
-                        p.pos = *q;
-                    }
-                }
-                let kept = curve_map.clone();
-                for (ci, li) in curves.iter().zip(curve_map) {
-                    if let (Some(Curve { kind: CurveKind::Circle { r, .. }, .. }), Some(LCurve::Circle(_, value))) =
-                        (self.curves.get_mut(*ci), lay.curves.get(li))
-                    {
-                        *r = *value;
-                    }
-                    if let (Some(Curve { kind: CurveKind::Conic { rho, .. }, .. }), Some(LCurve::Conic(.., value))) =
-                        (self.curves.get_mut(*ci), lay.curves.get(li))
-                    {
-                        *rho = *value;
-                    }
-                    if let (Some(Curve { kind: CurveKind::Ellipse { r, .. }, .. }), Some(LCurve::Ellipse(.., value))) =
-                        (self.curves.get_mut(*ci), lay.curves.get(li))
-                    {
-                        *r = *value;
-                    }
-                    if let (
-                        Some(Curve { kind: CurveKind::Spline { control, degree, periodic, nurbs, .. }, .. }),
-                        Some(LCurve::Spline(_, _, _, _, ct, d, closed, value)),
-                    ) = (self.curves.get_mut(*ci), lay.curves.get(li))
-                    {
-                        *control = *ct;
-                        *degree = *d;
-                        *periodic = *closed;
-                        nurbs.clone_from(value);
-                    }
-                }
-                return Ok((false, read(kept)));
-            }
-            // A face resized by more than the match above allows (#9001: an angle's wall made
-            // thicker moves the inner corner by more than a tenth of the face) is still the same
-            // boundary when two witnesses agree: the new boundary was read in the same order
-            // with the same curves, and each point read in that order is, among the points on
-            // the same loop with lines leaving them the same ways, clearly the nearest to where
-            // it was. The two end corners of a thin arm have the same lines; the lines leave them
-            // in opposite senses, which tells them apart when the box the points are compared in
-            // shrinks with the face (#12086).
             // Put in the order of the link's curves by the names of their edges, the same reading
             // is the same edges: each point is where the same edges meet wherever they went, so it
-            // need only be on the same loops (#18711).
+            // need only be on the same loops (#18711). Check this before geometric proximity
+            // matching so a rotated named rectangle cannot map each corner onto its opposite edge.
             let named_order_agrees = in_name_order
+                && one_for_one
                 && same
                 && loop_roles.as_ref().is_some_and(|roles| {
                     (0..points.len())
                         .all(|k| order.get(k).is_some_and(|fresh| roles.old.get(k).is_some_and(|old| roles.fresh.get(*fresh) == Some(old))))
                 });
-            same_order_agrees = named_order_agrees
-                || same
+            if named_order_agrees {
+                same_order_agrees = true;
+            } else {
+                let (a, b) = match &loop_roles {
+                    Some(roles) => (roles.old_normal.clone(), roles.fresh_normal.clone()),
+                    None => (normalized(&old), normalized(&lay.pts)),
+                };
+                let (old_roles, fresh_roles) = (point_roles(cur, old.len()), point_roles(&lay.curves, lay.pts.len()));
+                let mut mapping = Vec::new();
+                for (old_i, p) in a.iter().enumerate() {
+                    let mut candidates: Vec<(usize, f64)> = b
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| {
+                            old_roles.get(old_i) == fresh_roles.get(*i)
+                                && loop_roles.as_ref().is_none_or(|roles| {
+                                    roles.old.get(old_i) == roles.fresh.get(*i)
+                                        && roles.old_lines.get(old_i).zip(roles.fresh_lines.get(*i)).is_some_and(|(a, b)| loops::same_lines(a, b))
+                                })
+                        })
+                        .map(|(i, q)| (i, p.dist(*q)))
+                        .collect();
+                    candidates.sort_by(|x, y| x.1.total_cmp(&y.1));
+                    if let Some((i, d)) = candidates.first()
+                        && *d < 0.1
+                        && candidates.get(1).is_none_or(|(_, second)| *d < *second * 0.5)
+                        && !mapping.contains(i)
+                    {
+                        mapping.push(*i);
+                    } else {
+                        break;
+                    }
+                }
+                let mut used = Vec::new();
+                let mut curve_map = Vec::new();
+                if mapping.len() == points.len() {
+                    for (curve_i, c) in cur.iter().enumerate() {
+                        let mapped: Option<Vec<usize>> = curve_points(c).iter().map(|i| mapping.get(*i).copied()).collect();
+                        let candidates: Vec<usize> = lay
+                            .curves
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, fresh)| {
+                                if !same_shape(c, fresh) {
+                                    return None;
+                                }
+                                let fresh_pts = curve_points(fresh);
+                                mapped
+                                    .as_ref()
+                                    .is_some_and(|p| {
+                                        *p == fresh_pts || matches!(c, LCurve::Line(..)) && p.iter().rev().copied().collect::<Vec<_>>() == fresh_pts
+                                    })
+                                    .then_some(i)
+                            })
+                            .collect();
+                        let found = if candidates.len() == 1 {
+                            candidates.first().copied()
+                        } else if let LCurve::Circle(center, _) = c {
+                            // Concentric circular boundaries share a point graph. Their radius
+                            // order identifies the inner/outer rings through an upstream resize.
+                            let previous: Vec<(usize, f64)> = cur
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, x)| match x {
+                                    LCurve::Circle(p, r) if p == center => Some((i, *r)),
+                                    _ => None,
+                                })
+                                .collect();
+                            let incoming: Vec<(usize, f64)> = candidates
+                                .iter()
+                                .filter_map(|i| match lay.curves.get(*i) {
+                                    Some(LCurve::Circle(_, r)) => Some((*i, *r)),
+                                    _ => None,
+                                })
+                                .collect();
+                            (previous.len() == incoming.len())
+                                .then(|| pair_by_radius(&previous.iter().map(|&(i, r)| (i, r, false)).collect::<Vec<_>>(), &incoming))
+                                .flatten()
+                                .filter(|pairs| pairs.len() == previous.len())
+                                .and_then(|pairs| pairs.into_iter().find(|(i, _)| *i == curve_i).map(|(_, j)| j))
+                        } else {
+                            None
+                        };
+                        let found = found.filter(|i| !used.contains(i));
+                        if let Some(i) = found {
+                            used.push(i);
+                            curve_map.push(i);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if curve_map.len() == cur.len()
+                    && mapping.len() == points.len()
+                    && (!(in_name_order && one_for_one) || curve_map.iter().enumerate().all(|(i, &j)| i == j))
+                {
+                    for (pi, li) in points.iter().zip(mapping) {
+                        if let (Some(p), Some(q)) = (self.points.get_mut(*pi), lay.pts.get(li)) {
+                            p.pos = *q;
+                        }
+                    }
+                    let kept = curve_map.clone();
+                    for (ci, li) in curves.iter().zip(curve_map) {
+                        if let (Some(Curve { kind: CurveKind::Circle { r, .. }, .. }), Some(LCurve::Circle(_, value))) =
+                            (self.curves.get_mut(*ci), lay.curves.get(li))
+                        {
+                            *r = *value;
+                        }
+                        if let (Some(Curve { kind: CurveKind::Conic { rho, .. }, .. }), Some(LCurve::Conic(.., value))) =
+                            (self.curves.get_mut(*ci), lay.curves.get(li))
+                        {
+                            *rho = *value;
+                        }
+                        if let (Some(Curve { kind: CurveKind::Ellipse { r, .. }, .. }), Some(LCurve::Ellipse(.., value))) =
+                            (self.curves.get_mut(*ci), lay.curves.get(li))
+                        {
+                            *r = *value;
+                        }
+                        if let (
+                            Some(Curve { kind: CurveKind::Spline { control, degree, periodic, nurbs, .. }, .. }),
+                            Some(LCurve::Spline(_, _, _, _, ct, d, closed, value)),
+                        ) = (self.curves.get_mut(*ci), lay.curves.get(li))
+                        {
+                            *control = *ct;
+                            *degree = *d;
+                            *periodic = *closed;
+                            nurbs.clone_from(value);
+                        }
+                    }
+                    return Ok((LinkUpdate { rebuilt: false, dropped: Vec::new() }, read(kept)));
+                }
+                // A face resized by more than the match above allows (#9001: an angle's wall made
+                // thicker moves the inner corner by more than a tenth of the face) is still the
+                // same boundary when two witnesses agree: the new boundary was read in the same
+                // order with the same curves, and each point read in that order is, among the
+                // points on the same loop with lines leaving them the same ways, clearly the
+                // nearest to where it was. The two end corners of a thin arm have the same lines;
+                // the lines leave them in opposite senses, which tells them apart when the box the
+                // points are compared in shrinks with the face (#12086).
+                same_order_agrees = same
                     && loop_roles.as_ref().is_some_and(|roles| {
                         (0..points.len()).all(|k| {
                         let (Some(&fresh_i), Some(p)) = (order.get(k), a.get(k)) else { return false };
@@ -1549,11 +1931,12 @@ impl Sketch {
                         matches!(candidates.first(), Some((i, d)) if *i == fresh_i && candidates.get(1).is_none_or(|(_, second)| *d < *second * 0.75))
                     })
                     });
+            }
         }
         // Equal topology alone does not identify a face boundary: an outer rim and a
         // hole can have identical point graphs. Never move saved curve ids between them
         // when the geometric match is ambiguous; the document reports a lost link.
-        if same && !same_order_agrees && self.link(id).is_some_and(closed_boundary) {
+        if same && !same_order_agrees && self.link(id).is_some_and(|l| closed_boundary(l) && l.omit_edges.is_empty()) {
             self.set_link_lost(id, true);
             return Err(SketchError::Invalid(
                 "projected face boundary identity is ambiguous; last geometry retained: pick the face again to update the projection".into(),
@@ -1580,7 +1963,7 @@ impl Sketch {
                     nurbs.clone_from(k);
                 }
             }
-            return Ok((false, in_order()));
+            return Ok((LinkUpdate { rebuilt: false, dropped: Vec::new() }, in_order()));
         }
         // A face seen edge-on was once saved as two lines on the same two points, one each way;
         // it is one line now. Keep the first line (an offset or a constraint may name it) and
@@ -1599,12 +1982,47 @@ impl Sketch {
             if let Some(p) = self.points.get_mut(p1) {
                 p.pos = b;
             }
+            let before: Vec<String> = self.constraints.iter().map(|c| c.id.clone()).collect();
             self.remove_curves(&[second]);
-            return Ok((true, None));
+            // Constraints on the dropped line go with it, and are reported as a rebuild's are.
+            let dropped = before.into_iter().filter(|c| !self.constraints.iter().any(|k| &k.id == c)).collect();
+            return Ok((LinkUpdate { rebuilt: true, dropped }, None));
         }
-        // Rebuild: new entities, and what the sketch held on the old ones moves to them.
+        // Rebuild: new entities, and what the sketch held on the old ones moves to them. A curve
+        // that was switched to construction stays construction: a curve that takes an old one's
+        // id takes its line type, and each other new curve that of the old curve of its kind
+        // nearest it.
+        let was: Vec<(std::mem::Discriminant<CurveKind>, Vec2, bool)> = curves
+            .iter()
+            .filter_map(|ci| {
+                Some((std::mem::discriminant(&self.curves.get(*ci)?.kind), self.curve_link_geom(*ci)?.spot(), self.curves.get(*ci)?.construction))
+            })
+            .collect();
+        let before: std::collections::BTreeSet<String> = self.constraints.iter().map(|c| c.id.clone()).collect();
+        let old_ids: std::collections::BTreeSet<String> = curves.iter().filter_map(|ci| self.curves.get(*ci).map(|c| c.id.clone())).collect();
+        // Curves that are the same geometry as held ones are those (a junction the reading left
+        // open is still made again, #20280), whatever their names say.
+        let by_place: Vec<(usize, usize)> = geometric.iter().flat_map(|map| map.iter().copied().enumerate()).collect();
+        let identities = if geometric.is_some() { by_place.as_slice() } else { identities };
         self.rebuild_link(id, &lay, &points, &curves, cur.as_deref(), if one_for_one { identities } else { &[] })?;
-        Ok((true, in_order()))
+        // What the rebuild could not move to a matching new entity went: those constraints are
+        // reported, so the sketch's warning can name them.
+        let kept: std::collections::BTreeSet<&str> = self.constraints.iter().map(|c| c.id.as_str()).collect();
+        let dropped: Vec<String> = before.into_iter().filter(|c| !kept.contains(c.as_str())).collect();
+        if was.iter().any(|(.., construction)| *construction) && was.len() <= 4096 {
+            // A curve that took an old curve's id took its line type with it; only new ones look.
+            let new: Vec<usize> =
+                self.link_curves(id).into_iter().filter(|ci| self.curves.get(*ci).is_some_and(|c| !old_ids.contains(&c.id))).collect();
+            for ci in new {
+                let Some(spot) = self.curve_link_geom(ci).map(|g| g.spot()) else { continue };
+                let Some(kind) = self.curves.get(ci).map(|c| std::mem::discriminant(&c.kind)) else { continue };
+                let nearest = was.iter().filter(|(k, ..)| *k == kind).min_by(|a, b| a.1.dist(spot).total_cmp(&b.1.dist(spot)));
+                if let (Some((.., construction)), Some(curve)) = (nearest, self.curves.get_mut(ci)) {
+                    curve.construction = *construction;
+                }
+            }
+        }
+        Ok((LinkUpdate { rebuilt: true, dropped }, in_order()))
     }
 
     /// Where this sketch's points were in `stored`, the same sketch before its links were
@@ -1783,6 +2201,13 @@ impl Sketch {
         }
     }
 
+    /// Freeze a link (its geometry stays as it is and its source is not read) or resume it.
+    pub fn set_link_frozen(&mut self, id: &str, frozen: bool) -> Result<()> {
+        let link = self.links.iter_mut().find(|l| l.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
+        link.frozen = frozen;
+        Ok(())
+    }
+
     /// Store an updated reference (e.g. the point on an edge after an upstream edit).
     pub fn set_link_source(&mut self, id: &str, source: LinkSource) {
         if let Some(l) = self.links.iter_mut().find(|l| l.id == id) {
@@ -1810,6 +2235,9 @@ impl Sketch {
         for w in &mut self.wires {
             if w.link.as_deref() == Some(id) {
                 w.link = None;
+                if w.pts.len() == 1 && w.fit.is_empty() {
+                    w.fit = w.pts.clone();
+                }
             }
         }
         self.links.retain(|l| l.id != id);

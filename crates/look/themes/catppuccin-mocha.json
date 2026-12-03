@@ -2,7 +2,7 @@
   "order": 200,
   "provenance": "Original SolidCraft mapping of Catppuccin (MIT palette)",
   "base": "dark",
-  "colors": {
+    "colors": {
     "accent": "#cba6f7",
     "accent_soft": "#302b46",
     "agent_busy": "#cba6f7",
@@ -163,6 +163,7 @@
     "sheet_soft": "#2b3545",
     "sketch": "#477dc8",
     "sketch_accent": "#8eca89",
+    "sketch_group": "#89dceb",
     "sketch_centerline": "#f9e2af",
     "sketch_construction": "#f9e2af",
     "sketch_fixed": "#cdd6f4",

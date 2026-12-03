@@ -18,7 +18,7 @@ cargo run --release -p solidcraft-cli -- snapshot part.sc --out preview.png --to
 cargo run --release -p solidcraft-cli -- render examples/render-studio.json --out product.png
 cargo run --release -p solidcraft -- part.step          # open a STEP file as a new design
 cargo run --release -p solidcraft-cli -- eval part.step # measure an imported STEP file
-cargo xtask ci                                          # fmt, clippy, tests, icons, assets, layers, wasm
+cargo xtask ci                                          # before pushing: runs what your change needs
 ```
 
 UI artwork changes follow the [icon specification](../crates/look/icons/STYLE_GUIDE.md).
@@ -30,6 +30,10 @@ Windows builds: `cargo xwin build --release --target x86_64-pc-windows-msvc -p s
 
 In the browser: `cd apps/solidcraft-web && trunk build --release --public-url ./` (WebGPU, or
 WebGL2 with `?webgl`; `?sample` opens the sample part).
+
+The release web build uses Cargo's `web-release` profile (root `Cargo.toml`), which builds most
+crates for size so that the WebAssembly file is smaller to download. The geometry, sketch solver
+and drawing crates stay built for speed.
 
 To build the documentation, put `mdbook` on `PATH` and run `cargo xtask book`
 from the repository root. This command generates the command reference and

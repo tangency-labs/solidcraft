@@ -8,8 +8,8 @@
 use image::ImageDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::record::Vec3;
 use solidcraft_render::{
     lighting::{DecodedHdr, HdrDecodeTask, HdrSource, HdrTaskPoll},
     texture_input::{
@@ -508,7 +508,7 @@ mod tests {
         for path in ["", "/tmp/x", "../x", "a/../x", "a//x", "a/./x", "C:/x", "C:x", "a\\x", "a/x:stream", "a/", "x\0y"] {
             assert!(relative_path(path).is_err(), "{path:?}");
         }
-        assert!(relative_path("assets/render/starter/materials/exports/SURF-001/base_color.png").is_ok());
+        assert!(relative_path("crates/render/inputs/assets/render/starter/materials/exports/SURF-001/base_color.png").is_ok());
     }
     #[test]
     fn receipts_reject_corruption_wrong_size_and_malformed_hashes() -> Result<()> {
@@ -544,7 +544,7 @@ mod tests {
     }
     #[test]
     fn texture_and_normalization_cancellation_keep_source_reusable() -> Result<()> {
-        let bytes = read_bounded(&root()?, &format!("{PACK}/materials/exports/SURF-001/base_color.png"), LIMIT)?;
+        let bytes = read_bounded(&root()?, &format!("crates/render/inputs/{PACK}/materials/exports/SURF-001/base_color.png"), LIMIT)?;
         let strict = TextureSource::new(bytes.clone(), MapRole::BaseColor)?;
         assert!(strict.decode(|| true).is_err());
         assert_eq!(strict.decode(|| false)?.info().width, 512);

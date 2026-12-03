@@ -19,19 +19,37 @@ Questions, ideas or want to say what you're working on? Join the [Discord](https
 
 ## Kernel work goes in solidcore/
 
-Kernel and geometry work is welcome: booleans, fillets, chamfers, shell, offsets, sweeps and lofts,
-threads and holes, STEP/IGES import and export, tessellation. It goes in `solidcore/`, the vendored
-solidcore kernel, following [`solidcore/docs/layers.md`](solidcore/docs/layers.md) and
+Kernel work is welcome: booleans, fillets, chamfers, shell, offsets, sweeps and lofts, curves and
+surfaces, STEP/IGES import and export, tessellation. It goes in `solidcore/`, the vendored solidcore
+kernel, following [`solidcore/docs/layers.md`](solidcore/docs/layers.md) and
 `.agents/skills/solidcraft-layers/SKILL.md`. SolidCraft's own `crates/kernel`, `crates/smlib` and
 `crates/geom` only shrink toward the seam (ops, tess, record); please don't grow them.
 
-Since 0.40 the kernel operations still in SolidCraft's own crates are migrating to solidcore. The split:
+solidcore is a general kernel, usable by any CAD application the way OCCT is. Only kernel operations
+go in it. The test: **would any CAD app need this operation, or is it one SolidCraft feature?**
 
-- **SolidCraft** is the application: commands, the timeline, sketches, the UI, file handling. A new
-  feature calls the solidcore API and builds on the operations it offers.
-- **solidcore** holds the geometry: evaluators, intersections, booleans, blends, shells, sweeps,
-  tessellation and the rest of the math. If a feature needs kernel functionality solidcore does not
-  have yet, add it in `solidcore/` first, then use it from the app.
+- **Kernel operations go in solidcore:** B-rep, curves and surfaces, evaluation and measurement,
+  intersections, booleans, blends, shells and offsets, sweeps and lofts, sewing and healing,
+  tessellation, import and export. B-spline and NURBS curves and surfaces are kernel too, including
+  the fitting and evaluation of sketch splines: they stay in solidcore.
+- **Feature and product math goes in SolidCraft crates:** a cam profile, dogbone reliefs, weld
+  symbol marks, shaft spline teeth, a sheet-metal flat pattern, gear and thread tables, and the like.
+  It lives in a SolidCraft crate named for the feature (sheet metal in `crates/develop`, for
+  example) and calls the kernel through `kernel-api`, so another kernel behind that interface never
+  has to implement it. Neither solidcore nor `kernel-api` grows a feature's own operation.
+
+The split:
+
+- **SolidCraft** is the application: commands, the timeline, sketches, the UI, file handling, and the
+  feature crates that hold each feature's math. A new feature builds on the operations the kernel
+  offers through `kernel-api`.
+- **solidcore** holds the kernel: evaluators, intersections, booleans, blends, shells, sweeps,
+  tessellation and the rest of the general geometry. If a feature needs an operation any CAD app
+  would need and solidcore does not have it yet, add it in `solidcore/` first, then use it from the
+  feature.
+
+Feature math that landed in `solidcore/` before this rule moves out with `git mv`, one area per
+pull request: a pure-move commit, then a commit with the glue, so every line keeps its history.
 
 Work started before 0.40 was written against the earlier kernel. It is still welcome: port it onto
 today's code, calling solidcore for the geometry, before it can land. Expect a substantial rework
@@ -82,8 +100,7 @@ you also need [`trunk`](https://github.com/trunk-rs/trunk)
 git clone https://github.com/tangency-labs/solidcraft && cd solidcraft
 cargo run --release -p solidcraft -- --sample      # desktop app with a sample part
 cargo xtask test                                   # unit, engine and UI-scenario tests
-cargo xtask fast                                   # before a commit: what your change touches
-cargo xtask ci                                     # everything a PR must pass (see below)
+cargo xtask ci                                     # before pushing: runs what your change needs
 ```
 
 SolidCraft is the product, repository, Cargo package and executable name.
@@ -156,8 +173,9 @@ The [architecture page](docs/architecture.md) has the layer table. The short ver
 Whether a change belongs in SolidCraft or in SolidCore is decided by
 [`solidcore/docs/layers.md`](solidcore/docs/layers.md). Its tests: the **kernel** (`solidcore`)
 computes geometry any client could use; **ops** (`solidcore-ops`) is a recipe of kernel calls for a
-workflow, with no geometric quantity of its own; the **app** (SolidCraft) holds state and maps input
-to commands, with no geometry math.
+workflow any CAD app has, with no geometric quantity of its own; a **feature crate** (SolidCraft)
+holds one feature's math and calls the kernel through `kernel-api`; the **app** (SolidCraft's
+document, engine and UI) holds state and maps input to commands, with no geometry math.
 
 ## Rules that aren't negotiable
 
@@ -369,7 +387,8 @@ and a fresh CI run:
   length. `cargo xtask lists` rejects non-test const/static arrays with more than ten lines
   of entries, except fixed standard or algorithm tables listed with reasons in `xtask/src/lists.rs`.
   Built-in themes need only a JSON file in `crates/look/themes/`, with a unique nonnegative
-  integer `order` (the picker order) and its own `provenance` line; keep existing order values.
+  integer `order` and its own `provenance` line. Keep existing order values. The Theme list
+  shows Light and Dark first, then the theme files by name.
 - **Message catalogs** (`assets/locales/*.json`): one message per line, sorted by id. Add your
   message anywhere and run `cargo xtask lists --fix`; `cargo xtask lists` (in `cargo xtask ci`
   and the Lists workflow) fails on an unsorted catalog or an id that appears twice.
@@ -415,10 +434,9 @@ and a fresh CI run:
      comment on it first, then open your own claim.
    - Mark the PR ready for review when it is done.
 2. Branch from `main` and keep the PR to one topic.
-3. Run `cargo xtask fast` before pushing: it checks what your change touches (for a kernel change
-   in `solidcore/`, add `--units <id,...>` from your PR's `Units:` line to run their goldens). CI
-   runs the rest of `cargo xtask ci` (fmt, the asset, licence and layer checks, clippy
-   `-D warnings`, the tests and the wasm build check), so you need not run that locally. The pull
+3. Run `cargo xtask ci` before pushing: it runs what your change needs, including the i18n and
+   kernel-case coverage checks when your change touches their paths, and prints what it skipped
+   and why (`--all` runs everything). The pull
    request runs the tests of the packages your change affects; the wasm build, the doc tests and
    the heavy tests run in the merge queue, so a green pull request run does not show that they pass.
    Heavy CI runs after review: a pull request gets the formatting and repository checks and a
@@ -516,7 +534,7 @@ comments only when they're about crashes, wrong results, data loss or security.
 
 Two quick checks run on every pull request (`.github/workflows/pr-checks.yml`, not required): it
 fails when a lower-numbered open PR by someone else already closes the same issue (the label
-`not-a-duplicate` skips it), or when the description lacks the `Changes a default: no` / `Changes a default: yes — <what>, old behaviour kept behind preference <name>` line (docs-only and bot PRs are exempt). A default here is a UX default only: a control, setting, preference or tool behaviour a user sees by default; a changed kernel or geometry result is `Changes a default: no`.
+`not-a-duplicate` skips it), or when the description lacks the `Changes a default: no` / `Changes a default: yes — <what>, old behaviour kept behind preference <name>` line (docs-only and bot PRs are exempt). A default here is a UX default only: a control, setting, preference or tool behaviour a user sees by default; a changed kernel or geometry result is `Changes a default: no`. Fixing janky or unintended behaviour is a bug fix, so `no` (a drag that cancelled now floats). Don't add a setting to keep old behaviour nobody would choose. `yes` is only for a deliberate change to established, intentional behaviour users rely on (sketch endpoints now merge instead of getting a coincident constraint).
 
 ## Labels and triage
 
@@ -585,6 +603,6 @@ about 250 KB and a clip under about 1 MB.
 ## Licence
 
 By contributing you agree that your contribution is licensed as MIT OR Apache-2.0, like the rest
-of SolidCraft. A contribution to the brand and interface (`crates/ui-kit`, `crates/look`,
-`crates/theme`, `assets/branding`, `assets/icons/app`) is licensed under
+of SolidCraft. A contribution to the branding or the interface icon artwork (`assets/branding`,
+`assets/icons/app`, the SVG masters in `crates/look/icons/design/svg`) is licensed under
 [LICENSE-BRAND](LICENSE-BRAND), which lets the maintainers also license it as MIT OR Apache-2.0. SolidCraft isn't affiliated with any CAD vendor; product names are trademarks of their owners (see NOTICE).
