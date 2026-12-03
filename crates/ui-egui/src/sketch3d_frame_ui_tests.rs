@@ -1017,9 +1017,44 @@ fn perpendicular_takes_one_preselected_3d_line_then_a_click() {
 
 #[test]
 fn parallel_takes_one_preselected_3d_line_then_a_planar_line() {
-    let (h, sketch, ids, _) = preselected_one_then_click("Par3dMixed", "sketch.constraint.parallel", true);
+    let (h, sketch, ids, planar_before) = preselected_one_then_click("Par3dMixed", "sketch.constraint.parallel", true);
     let state = crate::open_meshing::session_world(&h.app.session);
     let sk = &state.sketch(sketch).unwrap().sketch;
     let n = sk.wire_constraints.iter().filter(|c| matches!(c.kind, solidcraft_engine::sketch::WireConstraintKind::Parallel { .. })).count();
     assert_eq!(n, 1, "one wire Parallel ({ids:?}): {:?} / {:?}", sk.wire_constraints, h.app.status);
+    assert_eq!(sk.constraints.len(), planar_before, "planar constraints unchanged");
+    // The planar line lies in the XY plane from (0,20) to (15,25): the 3D line turns to its direction.
+    let d1 = wire_direction(&h, sketch, &ids[0]);
+    let len = (15.0f64 * 15.0 + 5.0 * 5.0).sqrt();
+    let d2 = Vec3::new(15.0 / len, 5.0 / len, 0.0);
+    let cross = Vec3::new(d1.y * d2.z - d1.z * d2.y, d1.z * d2.x - d1.x * d2.z, d1.x * d2.y - d1.y * d2.x);
+    assert!(cross.dist(Vec3::ZERO) <= 1e-6, "{cross:?}");
+}
+
+/// A tool that cannot take a 3D line does not keep it as a preselected pick (it is dropped, with
+/// the selection, as for any curve the tool refuses).
+#[test]
+fn a_tool_that_refuses_a_3d_line_does_not_keep_it_preselected() {
+    for cmd in ["sketch.constraint.tangent", "sketch.constraint.coincident"] {
+        let (mut h, _sketch, ids) = two_skew_3d_lines("Refuse3d");
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: ids[0].clone(), sketch: None }];
+        h.app.start(cmd);
+        h.frames(3);
+        let picks = h.app.tool.as_ref().map(|t| t.picks.clone()).unwrap_or_default();
+        assert!(!picks.contains(&ids[0]), "{cmd} keeps the 3D line as a pick: {picks:?}");
+    }
+}
+
+/// A 3D line and an origin axis selected for Tangent: the command refuses that pair, so it is not
+/// run behind the user's back with nothing shown; the tool starts as with any other selection.
+#[test]
+fn a_3d_line_and_an_axis_selected_for_tangent_start_the_tool() {
+    let (mut h, sketch, ids) = two_skew_3d_lines("Axis3d");
+    h.app.session.selection =
+        vec![solidcraft_engine::Sel::SketchCurve { id: ids[0].clone(), sketch: None }, solidcraft_engine::Sel::Axis { name: "X".into() }];
+    h.app.start("sketch.constraint.tangent");
+    h.frames(2);
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.tangent"), "the Tangent tool runs: {:?}", h.app.status);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    assert!(state.sketch(sketch).unwrap().sketch.wire_constraints.is_empty());
 }

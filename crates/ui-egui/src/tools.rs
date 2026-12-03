@@ -1089,18 +1089,25 @@ fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -
     sketch.and_then(|sk| sk.curve_index(id).and_then(|ci| sk.shape(ci))).is_some_and(|sh| matches!(sh, solidcraft_engine::sketch::Shape::Line { .. }))
 }
 
+/// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
+/// to another line (`relation_3d`) for Parallel and Perpendicular only.
+pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
+    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+}
+
 pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
+    if sketch.is_some_and(|sk| sk.is_drawn_line(id)) {
+        return takes_drawn_3d_line(cmd);
+    }
     match cmd {
         "sketch.constraint.horizontal"
         | "sketch.constraint.vertical"
         | "sketch.constraint.horizontal_vertical"
+        | "sketch.constraint.parallel"
+        | "sketch.constraint.perpendicular"
         | "sketch.constraint.collinear"
         | "sketch.constraint.midpoint"
         | "sketch.constraint.polygon" => is_line_curve(sketch, id),
-        // The wire solver relates a drawn 3D line to another line (`relation_3d`).
-        "sketch.constraint.parallel" | "sketch.constraint.perpendicular" => {
-            is_line_curve(sketch, id) || sketch.is_some_and(|sk| sk.is_drawn_line(id))
-        }
         "sketch.constraint.concentric" => sketch
             .and_then(|sk| sk.curve_index(id).and_then(|ci| sk.shape(ci)))
             .is_some_and(|sh| !matches!(sh, solidcraft_engine::sketch::Shape::Line { .. })),
