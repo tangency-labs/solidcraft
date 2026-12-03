@@ -1175,9 +1175,10 @@ mod tests {
 
     fn brush_frame(h: &mut Harness, proj: &Proj, events: Vec<Event>) {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(proj.rect), events, ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(proj.rect), events, ..Default::default() }, |ui| {
             input(&mut h.app, ui, proj, true, false);
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]

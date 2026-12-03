@@ -79,6 +79,7 @@ pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
+pub mod dialogs_generator;
 pub mod dialogs_gusset;
 mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
@@ -172,6 +173,7 @@ mod linked_source;
 pub mod links;
 #[cfg(test)]
 mod loft_centerline_dialog_tests;
+pub(crate) mod loft_handles;
 #[cfg(test)]
 mod loft_rails_dialog_tests;
 pub mod log_file;
@@ -397,6 +399,8 @@ mod sketch_drag_ui_tests;
 #[cfg(test)]
 mod sketch_edit_tests;
 mod sketch_families;
+mod sketch_group_canvas;
+mod sketch_group_tree;
 #[cfg(test)]
 mod sketch_guidance_ui_tests;
 pub(crate) mod sketch_line_arc;
@@ -1216,6 +1220,10 @@ pub struct SolveApp {
     /// the view during a tool or a dialog too (`navigation::handle`).
     pub(crate) pen_seen: bool,
     held_pen_release: Option<egui::Pos2>,
+    /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
+    tip_pressing: Option<i64>,
+    /// egui's click distance before a pen press widened it, to put back when the press ends.
+    click_dist_before_pen: Option<f32>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -1541,6 +1549,8 @@ impl SolveApp {
             held_click: Vec::new(),
             control_click: control_click::ControlClick::default(),
             pointers: input_sources::Pointers::default(),
+            tip_pressing: None,
+            click_dist_before_pen: None,
             pen_release: None,
             touch_nav_seen: None,
             pen_seen: false,
@@ -2309,6 +2319,7 @@ impl SolveApp {
                 && solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
             {
                 *self.forms_prototype = Default::default();
+                self.viewport.invalidate_view_uploads();
                 if self.session.forms_prototype.is_some() {
                     forms_prototype::opened(self);
                 }
@@ -3283,8 +3294,12 @@ impl SolveApp {
         // The ribbon moves to the command's tab; a command that starts nothing puts it back, so
         // a refusal is answered on the tab the user started from, as a disabled command above
         // already is (#10540).
-        self.command_tab_before_start = Some(self.ui.tab.clone());
-        workspace::select_command_tab(self, id);
+        // Measure only reads the model, so it opens where the user is, the Sketch tab in a sketch
+        // included, and leaves the ribbon there (#25368).
+        if id != "inspect.measure" {
+            self.command_tab_before_start = Some(self.ui.tab.clone());
+            workspace::select_command_tab(self, id);
+        }
         if id == "occurrence.move" {
             joint_handles::start(self);
             return;
@@ -4445,6 +4460,13 @@ impl SolveApp {
         self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchProject { .. }))
     }
 
+    /// Does the open dialog take origin planes without bringing hidden ones back? Project
+    /// (#10778), and Measure, which can measure to a plane picked in the browser but is often
+    /// started mid-sketch, where the planes only get in the way (#25368).
+    pub fn keeps_hidden_origin_planes(&self) -> bool {
+        self.picking_project_geometry() || self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::Measure { .. }))
+    }
+
     /// The field of view the view is drawn with: the `perspective_fov` preference while the view is
     /// in perspective ([`Self::perspective_view`]), and 0 (parallel) otherwise. The one place the
     /// drawn angle is decided.
@@ -5407,6 +5429,28 @@ impl SolveApp {
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let taps = self.pointers.begin_frame(input, &raw.events);
+        // A bare tip's press gets more room to slide than a mouse click, from the frame it lands in
+        // to the frame it lifts in; then the old distance comes back. egui uses the same distance
+        // for a double click's nearness, so a pen's double tap gets the room too. The distance is
+        // egui's one setting for its one pointer, so while the pen is down a mouse or finger click
+        // gets it too, and so does anything else that reads it (Select Other's hold-still slop).
+        // Judging the tap from the pen contact's own travel would mean holding back its moves until
+        // it went 12 points, which would make every pen drag start late.
+        let (pressing, after) = self.pointers.bare_tip_press(self.tip_pressing);
+        self.tip_pressing = after;
+        match (pressing, self.click_dist_before_pen) {
+            (true, None) => {
+                self.click_dist_before_pen = Some(ctx.options(|o| o.input_options.max_click_dist));
+                ctx.options_mut(|o| o.input_options.max_click_dist = input_sources::PEN_CLICK_DIST);
+            }
+            // A click held back after typing (`hold_click_after_typing`) replays this frame: it keeps
+            // the distance it was pressed with.
+            (false, Some(before)) if self.held_click.is_empty() => {
+                self.click_dist_before_pen = None;
+                ctx.options_mut(|o| o.input_options.max_click_dist = before);
+            }
+            _ => {}
+        }
         self.raw_input_hook_with_taps(ctx, raw, taps);
     }
 

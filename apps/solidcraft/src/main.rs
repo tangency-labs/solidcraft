@@ -1851,6 +1851,9 @@ fn main() -> eframe::Result {
     // `--read-only`: the files named open read-only (Save asks for a new file), here or in the
     // window they are handed to.
     let mut read_only = false;
+    // An option that shapes the window this launch opens (`--theme-file`, `--view`, ...): such a
+    // launch is not a bare launcher click, so it never asks a running window to come forward.
+    let mut per_run = false;
     // `--open-url solidcraft://workshop/…`: a Workshop page's Open in SolidCraft link, which the
     // system hands over (docs/workshop-links.md). Looked up and asked about in the window.
     // The link is the one argument read then: whatever else the command line holds (text a
@@ -1866,12 +1869,27 @@ fn main() -> eframe::Result {
             "--control" => control_port = args.next().and_then(|p| p.parse().ok()),
             "--sample" => sample = true,
             "--new-instance" => new_instance = true,
-            "--read-only" => read_only = true,
-            "--theme-file" => theme_file = args.next(),
-            "--max-file-size" => max_file_size = Some(args.next()),
-            s if s.starts_with("--max-file-size=") => max_file_size = Some(s.strip_prefix("--max-file-size=").map(str::to_string)),
+            "--read-only" => {
+                read_only = true;
+                per_run = true;
+            }
+            "--theme-file" => {
+                theme_file = args.next();
+                per_run = true;
+            }
+            "--max-file-size" => {
+                max_file_size = Some(args.next());
+                per_run = true;
+            }
+            s if s.starts_with("--max-file-size=") => {
+                max_file_size = Some(s.strip_prefix("--max-file-size=").map(str::to_string));
+                per_run = true;
+            }
             "--safe-mode" => safe_mode = true,
-            "--view" => solidcraft_ui_egui::new_window::set_start_view(&args.next().unwrap_or_default()),
+            "--view" => {
+                solidcraft_ui_egui::new_window::set_start_view(&args.next().unwrap_or_default());
+                per_run = true;
+            }
             "--version" | "-V" => {
                 println!("solidcraft {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -1908,28 +1926,41 @@ fn main() -> eframe::Result {
         links.clear();
     }
     // Files given while SolidCraft already runs open in that window, and this launch ends (#18055).
-    // Not with a control port, the sample or safe mode, which want a window of their own; no answer
-    // within a moment starts normally.
+    // A launch with neither a file nor a link, which is what a taskbar or dock icon runs, asks the
+    // running window to come forward and ends the same way (#25693). Not with a control port, the
+    // sample or safe mode, which want a window of their own; no answer within a moment starts
+    // normally.
     // Workshop links go the same way; a window from before them refuses, and this launch opens them.
-    if (!files.is_empty() || !links.is_empty())
-        && !new_instance
+    // A restart after a crash recovers the crashed run's designs (above), so it never asks for a raise.
+    if !new_instance
         && !safe_mode
         && !sample
         && control_port.is_none()
+        && restart.is_none()
         && let Some(endpoint) = settings.as_deref().and_then(single_instance::Endpoint::in_settings)
     {
-        if !links.is_empty() && single_instance::forward_links(&endpoint, &links) {
-            links.clear();
-        }
-        let absolute: Vec<String> = files.iter().map(|f| single_instance::absolute(f)).collect();
-        // A window from before `--read-only` refuses read-only files, and this launch opens them itself.
-        let handed = files.is_empty()
-            || if read_only { single_instance::forward_read_only(&endpoint, &absolute) } else { single_instance::forward(&endpoint, &absolute) };
-        if handed && links.is_empty() {
+        // A window from before the raise request refuses it, and this launch starts a window of its
+        // own, as before. A launch with an option of its own (`--view`, `--theme-file`, ...) wants
+        // the window that option shapes, so it never folds into the raise.
+        if single_instance::is_bare(per_run, &files, &links) && single_instance::forward_raise(&endpoint) {
             return Ok(());
         }
-        if handed {
-            files.clear();
+        // Only files or links travel: a launch with an option and nothing to hand over goes on to
+        // open its own window, never ends here.
+        if single_instance::hands_over(&files, &links) {
+            if !links.is_empty() && single_instance::forward_links(&endpoint, &links) {
+                links.clear();
+            }
+            let absolute: Vec<String> = files.iter().map(|f| single_instance::absolute(f)).collect();
+            // A window from before `--read-only` refuses read-only files, and this launch opens them itself.
+            let handed = files.is_empty()
+                || if read_only { single_instance::forward_read_only(&endpoint, &absolute) } else { single_instance::forward(&endpoint, &absolute) };
+            if handed && links.is_empty() {
+                return Ok(());
+            }
+            if handed {
+                files.clear();
+            }
         }
     }
     // The window looks the links up once it is ready.
@@ -2329,6 +2360,11 @@ fn main() -> eframe::Result {
         // The administrator's policy holds in safe mode too.
         app.policy = solidcraft_ui_egui::policy::load();
         solidcraft_ui_egui::policy::enforce(&mut app);
+        // A person with no saved settings gets the organization's settings profile, once. Safe
+        // mode keeps to the defaults, so it does not import the optional customization.
+        if stored_ui.is_none() && !safe_mode {
+            solidcraft_ui_egui::policy::apply_settings_profile(&mut app);
+        }
         #[cfg(feature = "usage-stats")]
         app.load_usage_stats(cc.storage.and_then(|s| s.get_string(solidcraft_ui_egui::usage_stats::STORAGE_KEY)).as_deref());
         if let Some(path) = &theme_file

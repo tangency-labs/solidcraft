@@ -21,7 +21,7 @@
 //! `has_near_misses` (`intersect/curve_class/p7.rs`, threshold `EFF_ZERO * 1000` =
 //! 1e-09 mm) calls it a near miss, face test 36 fires, and the merge leaves a ninth,
 //! sliver face and a result that is no longer a closed solid
-//! (`plan/findings/boolean.api_brep--2538-tilted-notch-on-a-slant-edge.md`).
+//! (finding `boolean.api_brep--2538-tilted-notch-on-a-slant-edge`).
 //!
 //! The case: the box 198 x 105.5 x 71.5 with its lower left corner at (-99, -6.5, -55),
 //! first cut by the half space that leaves an edge along the line through the issue's

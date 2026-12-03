@@ -107,6 +107,17 @@ fn a_rail_turns_a_loft_into_its_solid_of_revolution_and_stretching_is_an_edit() 
     assert!((stretched.bbox.max.y - 10.0).abs() < 1e-3, "{:?}", stretched.bbox);
 }
 
+/// A loft that follows a rail takes no end angle or strength (#16528): it is refused with the
+/// sentence that says what to change, and nothing is built.
+#[test]
+fn a_railed_loft_refuses_an_end_angle() {
+    let mut s = setup();
+    let rail = json!([{"sketch": "Rail", "curves": ["arc"]}]);
+    let e = loft(&mut s, "Vase", json!({"rails": rail, "leave": [{"angle": 10}, null]})).unwrap_err();
+    assert!(e.contains("takes no end angle or strength: remove the rails"), "{e}");
+    assert!(s.model.state().bodies.is_empty());
+}
+
 /// A sheet lofted between the two lines with the arc rail from one end: the lines between grow
 /// about their middles, 2r long; area 2∫r dz.
 #[test]

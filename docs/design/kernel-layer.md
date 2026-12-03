@@ -433,8 +433,29 @@ Each conversion is counted per call site, so the rig shows what each stage still
   normals, triangles, `tri_face`, edge polylines), and the per-feature data. They are defined once,
   in a crate that belongs to no kernel, and both the app and solidcore depend on it. They are not
   copied into a SolidCraft version, which would be a second implementation of one job.
-- **The rule for new code:** if it needs a body's insides, it goes in the kernel. If it is maths on
-  plain values, it goes in the neutral crate.
+- **A feature's maths is the app's.** Maths on plain values one feature owns (a cell grid's layout
+  in a sketch region, hole spacing, frame member lines, a tube cope's template, a shaft spline's
+  teeth, a flat pattern) lives in that feature's SolidCraft crate (`crates/feature-*`). It is not
+  a kernel job and not a `kernel-api` family, so no second kernel re-implements it; it hands the
+  kernel bodies, curves or surfaces only to build or cut, through `kernel-api`. A feature crate
+  depends on no `solidcore*` crate: its plain values are `cad-values`', and the maths several
+  features share is SolidCraft's own, in `crates/math`, which no kernel depends on either. Each
+  side keeps its own maths, so a kernel behind the interface needs none of ours.
+- **The rule for new code:** if it computes on a body, its curves or its surfaces, it goes in the
+  kernel. If it is one feature's maths on plain values, it goes in that feature's crate. If it is
+  plain-value maths the kernel needs too, it goes in the neutral crate.
+- **Three cases the rule decides, so nobody decides them again (owner, 2026-12-02):**
+  - **A dome is a kernel operation.** It builds a face over a body's own face, on that face's
+    surface and boundary, so it computes on a body. It lives in solidcore behind a general
+    entry, and the plastic feature calls it; the feature keeps what it chooses (which face, how
+    high).
+  - **A weld bead is a blend.** Its face is set by its two legs on two faces of a body, as a
+    round's is by its radius, so its construction is solidcore's blend code, reached through the
+    interface's foot blend entries. The weld feature keeps what is the feature's: weld symbol
+    marks, lengths and spacing, and which edges get a bead.
+  - **Mesh reconstruction is a feature.** Recognising a mechanical part in a mesh and choosing
+    what to rebuild it as is `crates/feature-mesh-fit`'s. It is not a kernel operation and not
+    an interface family; the kernel only builds the bodies it asks for.
 
 #### The neutral crate: `cad-values` (amendment, 2026-12-01)
 
@@ -986,9 +1007,11 @@ takes those faces as built and never refuses them for want of a proof. One query
 same one that checks a body: `HeldBody::check(faces, rigor)` gives the body's `Validity` and, with
 `Rigor::Certified`, each asked face's certainty after its proof (`Proved` within its stated bound,
 `Checked` within a looser one, `Unchecked` not proved). The router's `Body::prove` asks it of a
-held body and runs solidcore's proof for its own; an export, a check of the bodies on request
-(`diagnostics.validation` with `prove`) and a feature that fails fast and is run again certified
-call it. Nothing is refused for an unproved face: it is kept as built, and reported.
+held body and runs solidcore's proof for its own; a check of the bodies on request
+(`diagnostics.validation` with `prove`), a feature that fails fast and is run again certified,
+and a STEP export of a design with the setting on call it. With the setting off, an export
+writes the bodies as built, unproved, as other CAD programs write theirs. Nothing is refused for
+an unproved face: it is kept as built, and reported.
 
 ### The per-feature background check (#21689)
 
@@ -1210,14 +1233,14 @@ item, and how the rule is enforced.
 | `crates/doc` | record, ops, tess |
 | `crates/engine` | record, ops |
 | `crates/sketch` | record, ops |
-| `crates/develop` | record, ops |
+| `crates/feature-sheet-metal` | record, ops |
 | `crates/ui-egui` | record, ops, tess |
 | `crates/gpu`, `crates/render`, `crates/viewport`, `crates/viewport-gpu` | record, tess |
 | `crates/dynamics`, `apps/solidcraft-cli` | record |
 | `tools/bench/tess` (path dependency) | record, ops, tess |
 
 `xtask/solidcore-public.txt` currently lets SolidCraft use `-ops`, `-tess`, `-record`, `-step`
-(until RFC 0003 1.6) and `-cadir` (io only, until 1.6) directly. The seam list has two lines:
+(until RFC 0003 1.6) and `-cadir` (`crates/cadmpeg` only, the cadmpeg boundary of RFC 0021 §3.2) directly. The seam list has two lines:
 `crates/smlib -> solidcore` and `crates/geom -> solidcore`.
 
 ### Inventory below ops, with the plan for each
@@ -1288,7 +1311,7 @@ engine. They are all solidcore-adapter code or tests, so they move with it.
 | kernel `iges_out.rs:mapped_domain`, `shell`, `iges_export_bodies` | `solidcore_step::geom::*`, `write::topology::*` | **add** an IGES write entry point to `solidcore-ops` (or the STEP write op takes a format), then call it |
 | kernel `native.rs:encode_native_body`, `decode_native_body`; tests | `solidcore_record::native::{encode, decode, write_value, read_value, check, check_value}` | adapter code; it stays. The native encoding is the record's own serialisation. |
 | io `native_cad.rs:step_producer`; `native_cad/tests.rs` | `solidcore_record::step::p21::parse` | through `crates/kernel` (a header-read call next to `step_import`) |
-| io `native_cad.rs:traced_records`; `native_cad/cadir_out.rs:brep` | `solidcore_cadir::{read_bodies, write_body, Written}` | **add** a CADIR read and write entry point to `solidcore-ops` (RFC 0003 1.6), and call it through `crates/kernel` |
+| cadmpeg `records.rs:traced_records`; `staged.rs:write_body` | `solidcore_cadir::{read_bodies, write_body, Written}` | the cadmpeg boundary's (RFC 0021 §3.2): `crates/cadmpeg` is `solidcore-cadir`'s one caller, and the kernel carries no CADIR |
 | io `native_cad/convert/step_route.rs:name_unnamed_products` | `solidcore_step::write::string` | through `crates/kernel` (a STEP string-escape helper re-exported by the adapter) |
 | io `limits.rs:memory_short` and its test | `p21::{Error::NeedsMemory, PEAK_PER_BYTE}` | use `solidcraft_kernel::step_check_memory`, which already exists |
 

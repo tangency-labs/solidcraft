@@ -21,8 +21,20 @@ craft-plugin-wasm = { path = "crates/craft-plugin-wasm" }
 # the one embedded script runtime: Rhai in a sandbox (docs/design/scripting.md)
 craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
+solidcraft-math = { path = "crates/math" }
+solidcraft-smlib = { path = "crates/smlib" }
 solidcraft-profile = { path = "crates/profile" }
-solidcraft-develop = { path = "crates/develop" }
+solidcraft-feature-sheet-metal = { path = "crates/feature-sheet-metal" }
+solidcraft-feature-drawing = { path = "crates/feature-drawing" }
+solidcraft-feature-holes = { path = "crates/feature-holes" }
+solidcraft-feature-frames = { path = "crates/feature-frames" }
+solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid" }
+solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit" }
+solidcraft-feature-fabrication = { path = "crates/feature-fabrication" }
+solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline" }
+solidcraft-feature-weld = { path = "crates/feature-weld" }
+solidcraft-feature-plastic = { path = "crates/feature-plastic" }
+solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
@@ -30,7 +42,6 @@ solidcraft-kernel-services = { path = "crates/kernel/services" }
 solidcraft-kernel-api = { path = "crates/kernel-api" }
 # A kernel of its own built against the kernel interface alone (tests of the seam)
 solidcraft-kernel-probe = { path = "crates/kernel-probe" }
-solidcraft-smlib = { path = "crates/smlib" }
 solidcraft-render = { path = "crates/render" }
 solidcraft-dynamics = { path = "crates/dynamics" }
 solidcraft-gpu = { path = "crates/gpu" }
@@ -74,6 +85,8 @@ solidcraft-3dx-client = { path = "crates/threedx-client" }
 # `git subtree` at solidcore: that tree is the source of truth, and
 # .github/workflows/solidcore-mirror.yml pushes changes in it back to its own repository (#13153).
 solidcore = { path = "solidcore/crates/solidcore" }
+# The kernel crates behind the facade (solidcore/layers.toml); only solidcore names them.
+solidcore-kernel = { path = "solidcore/crates/solidcore-kernel" }
 # Plain CAD values no kernel owns (points, planes, profiles): kernel-neutral, kept in the solidcore
 # subtree so its mirror builds on its own (docs/design/kernel-layer.md §3, "The neutral crate").
 cad-values = { path = "solidcore/crates/cad-values" }
@@ -83,6 +96,8 @@ solidcore-record = { path = "solidcore/crates/solidcore-record" }
 # The modelling layer (solidcore's layers §1, "Ops"): the record-level calls SolidCraft makes into the
 # kernel, converting through solidcore-convert.
 solidcore-ops = { path = "solidcore/crates/solidcore-ops" }
+# Records to kernel bodies and back (solidcore's layers §1, "Convert"): stage A, the feature crates' converters name it.
+solidcore-convert = { path = "solidcore/crates/solidcore-convert" }
 # STEP import and export (vendored with solidcore): the Part 21 parser is solidcore-record's.
 solidcore-step = { path = "solidcore/crates/solidcore-step" }
 # CADIR (cadmpeg's neutral CAD model) read into B-rep records, as the STEP reader assembles them.
@@ -279,6 +294,14 @@ debug = false
 
 [profile.web-release.package.solidcore]
 opt-level = 3
+[profile.web-release.package.solidcore-kernel]
+opt-level = 3
+[profile.web-release.package.solidcore-sweep]
+opt-level = 3
+[profile.web-release.package.solidcore-blend]
+opt-level = 3
+[profile.web-release.package.solidcore-offset]
+opt-level = 3
 [profile.web-release.package.solidcore-cadir]
 opt-level = 3
 [profile.web-release.package.solidcore-convert]
@@ -293,7 +316,32 @@ opt-level = 3
 opt-level = 3
 [profile.web-release.package.solidcraft-kernel]
 opt-level = 3
+# The feature crates that hold geometry maths.
+[profile.web-release.package.solidcraft-feature-sheet-metal]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-cam]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-cell-grid]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-drawing]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-fabrication]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-frames]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-holes]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-plastic]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-shaft-spline]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-weld]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-mesh-fit]
+opt-level = 3
 [profile.web-release.package.solidcraft-geom]
+opt-level = 3
+[profile.web-release.package.solidcraft-math]
 opt-level = 3
 [profile.web-release.package.solidcraft-smlib]
 opt-level = 3
