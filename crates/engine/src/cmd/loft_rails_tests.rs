@@ -107,6 +107,17 @@ fn a_rail_turns_a_loft_into_its_solid_of_revolution_and_stretching_is_an_edit() 
     assert!((stretched.bbox.max.y - 10.0).abs() < 1e-3, "{:?}", stretched.bbox);
 }
 
+/// A loft that follows a rail takes no end angle or strength (#16528): it is refused with the
+/// sentence that says what to change, and nothing is built.
+#[test]
+fn a_railed_loft_refuses_an_end_angle() {
+    let mut s = setup();
+    let rail = json!([{"sketch": "Rail", "curves": ["arc"]}]);
+    let e = loft(&mut s, "Vase", json!({"rails": rail, "leave": [{"angle": 10}, null]})).unwrap_err();
+    assert!(e.contains("takes no end angle or strength: remove the rails"), "{e}");
+    assert!(s.model.state().bodies.is_empty());
+}
+
 /// A sheet lofted between the two lines with the arc rail from one end: the lines between grow
 /// about their middles, 2r long; area 2∫r dz.
 #[test]
@@ -488,4 +499,16 @@ fn a_rail_of_pieces_that_do_not_meet_is_refused() {
         assert!(loft(&mut s, "Bad", json!({"rails": rails})).is_err(), "{curves}");
     }
     assert_eq!(s.doc.features.len(), before);
+}
+
+/// The reporter's 10 m hull half (#17014): three sections, one spline each (the bow a control
+/// point spline, the middle and the stern fit point splines), along two rails, as the design was
+/// saved. The app tells the kernel which spans come from one sketch curve, and the surface loft
+/// is one face; it was three, meeting at 10.5° and 16.7°.
+#[test]
+fn a_hull_through_one_spline_a_section_is_one_face() {
+    let script: Value = serde_json::from_str(include_str!("../../../../tests/loft/hull-loft.json")).unwrap();
+    let mut s = Session::default();
+    s.run_script(&script).unwrap();
+    assert_eq!(s.world_state().unwrap().body("Body1").unwrap().body.face_count(), 1);
 }

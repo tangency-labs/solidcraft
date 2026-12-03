@@ -600,7 +600,7 @@ fn weld_symbol_flipped_side_moves_the_weld_to_the_other_side_of_the_line() {
 
 #[test]
 fn weld_symbol_record_maps_size_contour_sides_flags_and_process() {
-    use solidcraft_engine::geom::weld::{Contour, Kind, Size};
+    use solidcraft_feature_weld::symbol_drawing::{Contour, Kind, Size};
     crate::i18n::install();
     let mut state = WeldPanelState {
         size_by_leg: true,
@@ -680,7 +680,7 @@ fn weld_panel_type_defaults_and_filtered_process_tables() {
 
 #[test]
 fn weld_symbol_full_penetration_keeps_contour_side_and_tail() {
-    use solidcraft_engine::geom::weld::{Contour, Kind};
+    use solidcraft_feature_weld::symbol_drawing::{Contour, Kind};
     let mut state = WeldPanelState::default();
     state.pick_type(WeldType::Butt);
     state.side = 1;
@@ -781,7 +781,7 @@ fn weld_symbol_settings_change_painted_geometry_or_labels() {
 
 #[test]
 fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
-    use solidcraft_engine::geom::weld::{Convention, IdentificationLine};
+    use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine};
     let mut state = WeldPanelState::default();
     assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Above });
     state.side = 1;
