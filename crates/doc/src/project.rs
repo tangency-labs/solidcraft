@@ -1352,7 +1352,7 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
     Ok((found, size, offset))
 }
 
-fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<WireCurve> {
+pub(crate) fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<WireCurve> {
     let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
     segs.iter()
         .map(|s| crate::kernel::sketch_record_curve(&ss.plane, s).map(|(curve, interval)| WireCurve { curve, interval }))
@@ -1973,7 +1973,7 @@ fn resolve_anchored_face_omitting(
 ) -> Result<Resolved> {
     let body = doc.anchored_body(st, &anchor.target).ok_or_else(|| lost("anchored projection body"))?;
     // The sketch's plane says when the face was found by fallback; its projection follows it.
-    let (indices, _) = doc.anchored_face_indices(st, body, &anchor.target)?;
+    let (indices, _) = doc.anchored_face_indices_in(st, body, &anchor.target, plane)?;
     let mut resolved = resolve_face_indices(st, plane, kind, &body.name, &indices, skip, None)?;
     // The link keeps the body it was attached on: a face a join split off with a piece of it is
     // found there again, and back on that body once the piece rejoins it.
@@ -2177,9 +2177,6 @@ fn refresh_links_in(
 /// Remove degree-two straight stations introduced by coplanar face subdivision.
 /// The walk uses endpoint incidence; geometric sorting does not imply adjacency.
 fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
-    if geom.len().saturating_mul(geom.len()).saturating_mul(3) > 10_000_000 {
-        return Err(DocError::Invalid("face family straight-boundary work limit exceeded".into()));
-    }
     let ends = |curve: &LinkGeom| match curve {
         LinkGeom::Line(a, b) | LinkGeom::Arc { a, b, .. } | LinkGeom::Conic { a, b, .. } => Some((*a, *b)),
         LinkGeom::Spline { pts, periodic: false, .. } => pts.first().zip(pts.last()).map(|(a, b)| (*a, *b)),
@@ -2187,6 +2184,10 @@ fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
     };
     let scale = geom.iter().filter_map(&ends).flat_map(|(a, b)| [a.len(), b.len()]).fold(1., f64::max);
     let tol = scale * f64::EPSILON * 512.;
+    let stations = solidcraft_kernel::endpoint_incidence::EndpointIncidence2::new(
+        geom.iter().enumerate().filter_map(|(index, curve)| ends(curve).map(|(a, b)| (index, [a, b]))),
+        tol,
+    );
     let mut used = vec![false; geom.len()];
     let mut result = Vec::new();
     for (index, curve) in geom.iter().enumerate() {
@@ -2205,11 +2206,7 @@ fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
             let mut current = index;
             for _ in 0..geom.len() {
                 let Some(point) = endpoints.get(side).copied() else { break };
-                let mut incidence = geom
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(other, curve)| ends(curve).filter(|(a, b)| a.dist(point) <= tol || b.dist(point) <= tol).map(|_| other));
-                let (Some(one), Some(two), None) = (incidence.next(), incidence.next(), incidence.next()) else { break };
+                let Some([one, two]) = stations.degree_two(point) else { break };
                 let other = if one == current {
                     two
                 } else if two == current {
@@ -2554,7 +2551,7 @@ pub fn face_link_edges(
         return Err(DocError::Invalid("a mesh body's edges have no names to keep deleted members by".into()));
     }
     let indices = match anchor.filter(|_| link.auto_face) {
-        Some(anchor) => doc.anchored_face_indices(st, target, &anchor.target)?.0,
+        Some(anchor) => doc.anchored_face_indices_in(st, target, &anchor.target, &plane)?.0,
         None => vec![
             match &link.face_name {
                 Some(name) => crate::naming::face_on_body(target, name, *at).map(|(i, ..)| i),
@@ -3013,7 +3010,7 @@ pub fn pick_planar_face(st: &ModelState, body: Option<&str>, at: Vec3) -> std::r
     let mut found: Vec<(String, usize, Plane, &crate::ModelBody)> = Vec::new();
     for b in st.bodies.iter().filter(|b| body.is_none_or(|n| b.name == n) && !b.body.is_mesh()) {
         let tol = (b.body.size() * 1e-9).max(1e-6);
-        let query = solidcraft_kernel::query::Query::new(b.body.record());
+        let query = solidcraft_kernel::query::Query::of(&b.body);
         for (_, i) in query.faces_at(at, tol) {
             if let Some(p) = b.body.planar_face(i) {
                 found.push((b.name.clone(), i, p, b));
@@ -3922,10 +3919,10 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     if body.body.is_mesh() {
         return None;
     }
-    let rec = body.body.record();
+    let q = solidcraft_kernel::query::Query::of(&body.body);
+    let rec = q.record();
     let n = plane.normal();
     let size = body.body.size().max(1e-9);
-    let q = solidcraft_kernel::query::Query::new(rec);
     let mut edges = Vec::new();
     // The stretches of the edges on the outline, each projected as an edge link projects it.
     for stretch in q.outline_stretches(n, size).ok()? {
@@ -5425,6 +5422,7 @@ mod projection_cache_tests {
             height: height.into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         }
     }
 

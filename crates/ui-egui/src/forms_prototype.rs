@@ -3,10 +3,10 @@ use crate::gpu::{Frame, GpuScene, SceneSlot};
 use crate::{SolveApp, viewport::Proj};
 use egui::{Pos2, Sense, Stroke};
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::forms_prototype::{FormTargetSpace, FormTransformStamp};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
 use solidcraft_viewport_egui::ViewportCallback;
@@ -3201,8 +3201,11 @@ mod tests {
         let points = [projection.to_screen(first).unwrap(), projection.to_screen(second).unwrap()];
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let _permit = face_press::hold_for_test(&h.app).unwrap();
-        let events = |at, pressed, ctrl| {
-            let mods = egui::Modifiers { ctrl, ..Default::default() };
+        // An additive click as the platform sends it: Command on macOS, where Control with a click
+        // is a secondary click (`control_click`), Control elsewhere.
+        let additive = if cfg!(target_os = "macos") { egui::Modifiers::MAC_CMD } else { egui::Modifiers::CTRL } | egui::Modifiers::COMMAND;
+        let events = |at, pressed, add| {
+            let mods = if add { additive } else { egui::Modifiers::NONE };
             crate::test_support::pointer(at, pressed)
                 .into_iter()
                 .map(|event| match event {

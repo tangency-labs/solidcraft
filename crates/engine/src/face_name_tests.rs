@@ -3,8 +3,9 @@
 
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -1028,4 +1029,42 @@ fn a_fillet_survives_when_a_still_split_face_loses_its_distinguishing_neighbour(
         .collect();
     assert_eq!(top_names.len(), 2, "both top halves should now be numbered pieces: {top_names:?}");
     assert!(volume(&mut s, "Body1") < sharp_volume - 1.0, "the -X rim should still be filleted");
+}
+
+/// A cut that keeps its tool leaves the cut body's new end face lying on the tool's face, both
+/// named after the tool's face (#25379). A Hole placed there finds its face again: the one its
+/// axis enters. Drilled into the cut body, it drills the cut body; placed with no direction, it
+/// drills the one body the direction it was given enters. Neither asks for the face to be picked
+/// again, also when the design is reopened.
+#[test]
+fn a_hole_on_the_face_a_kept_tool_cut_leaves_finds_the_face_it_enters() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, -5, -5], "operation": "new", "body_name": "Clip"}));
+    run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Clip"], "operation": "cut", "keep_tools": true}));
+    let (bar, clip) = (volume(&mut s, "Bar"), volume(&mut s, "Clip"));
+    assert!((bar - 3000.0).abs() < 1e-3 && (clip - 8000.0).abs() < 1e-3, "{bar} {clip}");
+
+    // On the bar's end face at x = 30, which the clip's face at x = 30 lies on: into the bar,
+    // then with no direction.
+    run(&mut s, "solid.hole", json!({"position": [30, 6, 6], "diameter": 4, "depth": 10, "direction": [-1, 0, 0], "name": "IntoBar"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 2, 2], "diameter": 2, "depth": 3, "name": "Default"}));
+    let default_x = match &s.doc.find_feature("Default").unwrap().kind {
+        solidcraft_doc::FeatureKind::Hole { direction, .. } => solidcraft_doc::literal_dir(direction).unwrap().x,
+        _ => f64::NAN,
+    };
+    assert!((default_x.abs() - 1.0).abs() < 1e-9, "the default hole goes square into one of the faces: {default_x}");
+    let (into_bar, small) = (PI * 4.0 * 10.0, PI * 3.0);
+    // The default hole drills the bar when its direction enters the bar's face (-x), else the clip.
+    let (bar_want, clip_want) = if default_x < 0.0 { (3000.0 - into_bar - small, 8000.0) } else { (3000.0 - into_bar, 8000.0 - small) };
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut reopened] {
+        for name in ["IntoBar", "Default"] {
+            let id = s.doc.find_feature(name).unwrap().id;
+            assert_eq!(s.model.result(id).unwrap().error, None, "{name} must find its face");
+        }
+        let (bar, clip) = (volume(s, "Bar"), volume(s, "Clip"));
+        assert!((bar - bar_want).abs() < 0.5, "the bar: {bar} vs {bar_want}");
+        assert!((clip - clip_want).abs() < 0.5, "the clip: {clip} vs {clip_want}");
+    }
 }

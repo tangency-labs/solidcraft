@@ -7,9 +7,9 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::{FeatureKind, Mat, ModelState};
 use solidcraft_geom::Aabb3;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::params::bad;
 use crate::{Result, Session};

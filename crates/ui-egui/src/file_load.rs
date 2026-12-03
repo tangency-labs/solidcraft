@@ -2164,6 +2164,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| match request.new_tab_at {
                             Some(at) => crate::documents::open_tab_at(app, made.session, at).map_err(|e| app.set_status(e, true)).is_ok(),
                             None if request.new_tab => crate::documents::adopt_in_new_tab(app, made.session),
+                            None if app.preferences.agent_shared_session
+                                && request.chat_turn.is_some()
+                                && !crate::agent_chat::is_turn_on_active_tab(app) =>
+                            {
+                                crate::documents::adopt_in_new_tab(app, made.session)
+                            }
                             None => crate::documents::adopt(app, made.session),
                         })
                     };
@@ -2569,6 +2575,8 @@ mod tests {
                 updates: None,
                 themes: Vec::new(),
                 screen: None,
+                screen_shader: None,
+                screen_frames: false,
             }];
             h.app.plugin_menu.loaded = true;
             crate::plugin_menu::open_entry(&mut h.app, 0, 0);
@@ -4096,7 +4104,7 @@ M30
         app.file_load.import_question =
             Some(solidcraft_engine::plugin::import_consent::Question { plugin: "Sample Importer".into(), folder: "/parts".into(), reply });
         let ctx = crate::fonts::test_context();
-        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.viewport.dialog_rect.is_some());
         assert!(app.file_load.import_question.is_some(), "drawing must not approve access");
         let request = Request::new("next.step", Kind::Open);
@@ -4110,7 +4118,7 @@ M30
         let (reply, next_answer) = std::sync::mpsc::channel();
         sender.send(solidcraft_engine::plugin::import_consent::Question { plugin: "Next Importer".into(), folder: "/next".into(), reply }).unwrap();
         app.file_load.import_questions = Some(questions);
-        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert_eq!(app.file_load.import_question.as_ref().unwrap().plugin, "Next Importer");
         assert!(next_answer.try_recv().is_err(), "the next question needs its own answer");
         app.file_load.cancel_running();

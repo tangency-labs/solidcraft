@@ -16,8 +16,8 @@ use solidcraft_engine::kernel::{Construction, Continuity};
 use crate::SolveApp;
 use crate::dialogs::{Kind, OP_LABELS, OPS, combo, form_row, op_index};
 use crate::selection::{
-    AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
-    point_value as pt,
+    AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES,
+    items, point_value as pt,
 };
 use crate::ui_kit;
 
@@ -306,7 +306,13 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
             vec![SelInput::new("Sections", PROFILES | CURVES | EDGES, true).chains(), rail, rail2]
         }
-        Surf::Blend { .. } => vec![SelInput::new("From edges", EDGES, true).chains(), SelInput::new("To edges", EDGES, true).chains()],
+        // The align points are optional: one each end leaves towards, for edges whose faces do not
+        // say which way that is (#24876).
+        Surf::Blend { .. } => vec![
+            SelInput::new("From edges", EDGES, true).chains(),
+            SelInput::new("To edges", EDGES, true).chains(),
+            SelInput::new("Align points", VERTICES | FACES | POINTS, true).places().tip("ui.surface_blend_align_tip"),
+        ],
         Surf::Boundary { .. } => {
             vec![SelInput::new("Curves", CURVES | EDGES, true).chains(), SelInput::new("Cross curves", CURVES | EDGES, true).chains()]
         }
@@ -864,9 +870,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             if sections.len() < 2 {
                 return Err("pick at least two sections".into());
             }
+            let count = sections.len();
             let mut p = json!({ "sections": sections });
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
+            // Connectors and end leaves set with the canvas handles (#16528).
+            crate::loft_handles::shape_params(extra, count, &mut p);
             ("surface.loft", p)
         }
         Surf::Blend { continuity, bulge, stitch } => {
@@ -884,6 +893,15 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             });
             if *stitch {
                 p["stitch"] = json!(true);
+            }
+            // The first align point is where the From end leaves towards, the second the To end.
+            let align = items(inputs, 2);
+            if !align.is_empty() {
+                let points: Vec<Value> = align.iter().filter_map(|x| crate::primitive_placement::world_point(&app.session, x)).map(pt).collect();
+                if points.len() != 2 || align.len() != 2 {
+                    return Err("pick two align points: one the From edges leave towards, then one for the To edges".into());
+                }
+                p["align"] = json!(points);
             }
             ("surface.blend", p)
         }
@@ -1308,9 +1326,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
         }
         FeatureKind::SurfaceBlend { from, to, continuity, bulge, align, seam, stitch } => {
             let k = Surf::Blend { continuity: *continuity, bulge: *bulge, stitch: *stitch };
-            // What the dialog does not show is kept as it was: the leave directions and the seams.
+            // The align points come back as picks where both are still on a face or a vertex.
+            let aligned: Vec<Sel> = align.iter().flatten().filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect();
+            // What the dialog does not show is kept as it was: the seams, and align points that
+            // are not on the model any more.
             let mut extra = Map::new();
-            for (key, points) in [("align", align), ("seam", seam)] {
+            let kept_align = if aligned.len() == 2 { &None } else { align };
+            for (key, points) in [("align", kept_align), ("seam", seam)] {
                 if let Some([p, q]) = points {
                     extra.insert(key.into(), json!([pt(p.0), pt(q.0)]));
                 }
@@ -1318,6 +1340,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             let mut ins = inputs(&k);
             for (inp, side) in ins.iter_mut().zip([from, to]) {
                 inp.items = side.edges.iter().filter_map(edge).collect();
+            }
+            if let (2, Some(inp)) = (aligned.len(), ins.get_mut(2)) {
+                inp.items = aligned;
             }
             return Some((Kind::Surface(k), ins, extra));
         }
@@ -1371,7 +1396,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             }
             (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, connectors, leave, .. } => {
+            // What the dialog does not show is kept as it was: each end's continuity and crown,
+            // and the connectors and end leaves the canvas handles edit (#16528).
+            if *continuity != [Continuity::G0, Continuity::G0] {
+                kept.insert("continuity".into(), json!(continuity.map(Continuity::as_str)));
+            }
+            if *crown != [0.0, 0.0] {
+                kept.insert("crown".into(), json!(crown));
+            }
+            crate::loft_handles::restore(&mut kept, connectors, leave);
             let picked: Vec<Sel> = sections
                 .iter()
                 .flat_map(|sec| {

@@ -577,6 +577,25 @@ pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option
     Extent3d::point_bounds_center(points.into_iter().map(Vec3::from_array)).map(Vec3::to_array)
 }
 
+/// The least-squares plane through `points` within `tol`: a point on it and its normal, `None`
+/// for a set that is a point or a line.
+///
+/// # Errors
+/// The kernel's refusal of the point set.
+pub fn best_fit_plane(points: &[[f64; 3]], tol: f64) -> Result<Option<([f64; 3], [f64; 3])>> {
+    use solidcore::geom::geom_utility::p1::PointSetType;
+    let kernel: Vec<Point3> = points
+        .iter()
+        .map(|p| Point3::new(p[0], p[1], p[2]))
+        .collect();
+    let raw = solidcore::geom::geom_utility::p2::best_fit_plane_to_points(&kernel, tol)
+        .map_err(status)?;
+    Ok(
+        matches!(raw.set_type, PointSetType::Planar | PointSetType::Scattered)
+            .then(|| (raw.point.to_array(), raw.normal.to_array())),
+    )
+}
+
 /// The finite point where the line meets a plane.
 pub fn line_plane_point(
     plane: &solidcore_record::Plane,
@@ -803,6 +822,47 @@ pub fn turn_to_parallel(
 #[must_use]
 pub fn directions_aligned(a: [f64; 3], b: [f64; 3], min_cos: f64, unsigned: bool) -> bool {
     solidcore::query::edge_turn::directions_aligned(Vec3::from(a), Vec3::from(b), min_cos, unsigned)
+}
+
+/// How far two stretches of one line overlap: each of `a` and `b` is an axis (origin, direction)
+/// and a span along it from its origin; 0 unless the axes are one line within `dist_tol` and
+/// `turn_tol` (`query::edge_turn::coaxial_overlap`).
+#[must_use]
+pub fn coaxial_overlap(
+    a: ([f64; 3], [f64; 3], (f64, f64)),
+    b: ([f64; 3], [f64; 3], (f64, f64)),
+    dist_tol: f64,
+    turn_tol: f64,
+) -> f64 {
+    let axis =
+        |(o, d, span): ([f64; 3], [f64; 3], (f64, f64))| (Vec3::from(o), Vec3::from(d), span);
+    solidcore::query::edge_turn::coaxial_overlap(axis(a), axis(b), dist_tol, turn_tol)
+}
+
+/// The angle in degrees, from 0 to 180, between two directions (their lengths do not matter),
+/// exact for the tiny angles a leaning hole's axis makes with its face's normal
+/// (`query::edge_turn::angle_between_deg`).
+#[must_use]
+pub fn angle_between_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::angle_between_deg(Vec3::from(a), Vec3::from(b))
+}
+
+/// How far point `p` lies from the line through `origin` along the direction `dir`
+/// (`query::edge_turn::distance_to_line`).
+#[must_use]
+pub fn distance_to_line(origin: [f64; 3], dir: [f64; 3], p: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::distance_to_line(
+        Vec3::from(origin),
+        Vec3::from(dir),
+        Vec3::from(p),
+    )
+}
+
+/// The radius of a cone of half angle `half_angle` (radians) at `from_apex` along its axis from
+/// the apex (`query::edge_turn::cone_radius`).
+#[must_use]
+pub fn cone_radius(from_apex: f64, half_angle: f64) -> f64 {
+    solidcore::query::edge_turn::cone_radius(from_apex, half_angle)
 }
 
 /// How far a frame's origin and Z axis moved between two column-major 4×4 transforms:
@@ -2618,7 +2678,7 @@ fn face_point_tol(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<f64> {
 /// Membership precedes material-side selection: an unrelated partition has no normal
 /// to request and must not refuse a query on another face. Membership is tested at
 /// [`face_point_tol`], so a point classification puts on `f` is found on `f`.
-fn face_normal_in_body(
+pub(crate) fn face_normal_in_body(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
@@ -3262,6 +3322,21 @@ pub(crate) mod tests {
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    }
+
+    /// Two stretches of one line overlap by their common length, whichever way each axis runs;
+    /// off the line, tilted or apart, by nothing.
+    #[test]
+    fn coaxial_stretches_overlap_by_their_common_length() {
+        let a = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], (-10.0, 0.0));
+        let b = ([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 12.0));
+        assert!((coaxial_overlap(a, b, 1e-6, 1e-9) - 7.0).abs() < 1e-9);
+        let off = ([1.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 12.0));
+        let tilted = ([0.0, 0.0, 5.0], [0.01, 0.0, -1.0], (2.0, 12.0));
+        let apart = ([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 4.0));
+        for other in [off, tilted, apart] {
+            assert_eq!(coaxial_overlap(a, other, 1e-6, 1e-9), 0.0);
+        }
     }
 
     /// The selected walls of nested cylinders are 35 - 20 = 15 apart, even though their

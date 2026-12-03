@@ -1,5 +1,6 @@
 use crate::{Session, doc::Document, product_scene};
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use std::sync::Arc;
 
 fn card() -> Value {
