@@ -55,8 +55,9 @@ commands:
   layers          enforce the crate dependency layering (plan/architecture.md §3)
                   and the per-crate count of paths into solidcore internals (xtask/solidcore-paths.txt);
                   `layers --paths [crate]` lists those paths; also the kernel-coupling ratchet: no app
-                  crate gains a solidcore dependency or reference over the merge base with origin/main
-                  (on main it only warns; with no git history, over xtask/kernel-coupling.txt);
+                  crate gains a solidcore dependency or reference over the merge base with origin/main,
+                  or with REF for `layers --base REF` (on main it only warns; with no git history, over
+                  xtask/kernel-coupling.txt);
                   `layers --kernel-coupling-shrink` lowers that file's lines to today's counts,
                   `layers --kernel-coupling-print` prints today's coupling in its format
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
@@ -227,7 +228,7 @@ fn main() -> ExitCode {
             Some(&"--paths") => cmd_solidcore_paths(rest.get(1).copied()),
             Some(&"--kernel-coupling-shrink") => cmd_kernel_coupling(true),
             Some(&"--kernel-coupling-print") => cmd_kernel_coupling(false),
-            _ => cmd_layers(),
+            _ => kernel_coupling::parse_base(&rest).and_then(cmd_layers),
         },
         Some("shared") => shared::run(&root()),
         Some("ui-containers") => ui_containers::run(&root()),
@@ -402,7 +403,8 @@ fn cmd_action_matrix(bless: bool, results: Option<&str>, from: Option<&str>) -> 
     run(c, "cargo test --profile ci -p solidcraft-cli --test action_matrix action_matrix_all")
 }
 
-fn cmd_layers() -> Result<(), String> {
+/// `cargo xtask layers [--base REF]`; `base` is the ref the kernel-coupling ratchet judges against.
+fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     let meta = metadata()?;
     let crates = layers::from_metadata(&meta, Some(&root()))?;
     println!("Dependency layering (plan/architecture.md §3)\n");
@@ -447,7 +449,7 @@ fn cmd_layers() -> Result<(), String> {
     }
     violations.extend(solidcore_paths::check(&paths, &baseline));
     let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
-    violations.extend(kernel_coupling_verdict(&coupling, &all)?);
+    violations.extend(kernel_coupling_verdict(&coupling, &all, base)?);
     violations.extend(kernel_coupling::renamed(&meta, &root()));
     println!();
     if violations.is_empty() {
@@ -463,11 +465,13 @@ fn cmd_layers() -> Result<(), String> {
 }
 
 /// The kernel-coupling ratchet (xtask/src/kernel_coupling.rs): against the merge base with
-/// origin/main, so main's drift since a branch started never fails it; on main itself it only
-/// warns; with no git history, against the allowlist. Returns the failures.
+/// origin/main, or with `base_ref` (`--base REF`), so main's drift since a branch started never
+/// fails it; on main itself it only warns; with no git history, against the allowlist. Returns the
+/// failures.
 fn kernel_coupling_verdict(
     coupling: &kernel_coupling::Coupling,
     all: &std::collections::BTreeMap<String, Vec<solidcore_paths::Site>>,
+    base_ref: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let root = root();
     println!(
@@ -477,7 +481,7 @@ fn kernel_coupling_verdict(
         coupling.refs.len()
     );
     let on_main = std::env::var("GITHUB_REF").is_ok_and(|r| r == "refs/heads/main");
-    let Some(base) = kernel_coupling::find_base(&root, on_main) else {
+    let Some(base) = kernel_coupling::find_base(&root, on_main, base_ref)? else {
         println!("no git base: judging against {}", kernel_coupling::ALLOWLIST);
         let allowlist = std::fs::read_to_string(root.join(kernel_coupling::ALLOWLIST)).map_err(|e| format!("{}: {e}", kernel_coupling::ALLOWLIST))?;
         let verdict = kernel_coupling::check(coupling, &allowlist);
