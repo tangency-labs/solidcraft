@@ -692,7 +692,7 @@ fn corner_settings_are_taken_and_saved() {
     assert_eq!((*corner, *flip), (CornerType::Butt, true));
     // Saved in the order today's rules lay them (the longer l1 runs through), with no `flip`.
     let members = vec![MemberRef { feature: None, line: l1 }, MemberRef { feature: None, line: l2 }];
-    assert_eq!(*corners, [CornerOverride { members, kind: CornerType::Mitre, gap: None }]);
+    assert_eq!(*corners, [CornerOverride { members, kind: CornerType::Mitre, gap: None, coped: None }]);
 }
 
 #[test]
@@ -1325,6 +1325,53 @@ fn a_coped_box_tube_keeps_slivers_in_the_through_member_radii() {
     assert!((left.2[1] - 14.0).abs() < 1e-3, "{left:?}");
     assert!((left.3[1] - 386.0).abs() < 1e-3, "{left:?}");
     assert_eq!(bodies(&mut s).len(), 4);
+}
+
+/// One corner coped on its own: an override's `coped` copes that butt only, and on a coped frame
+/// an override's `coped: false` leaves that butt plain. The left post meets the bottom rail at its
+/// start: coped there, its slivers fill the rail's outer radius down to y = 14, while its top end
+/// butts square at the top rail's near face (380); and the other way round.
+#[test]
+fn one_corner_is_coped_by_its_override() {
+    for (frame_coped, corner_coped, want) in [(false, true, (14.0, 380.0)), (true, false, (20.0, 386.0))] {
+        let mut s = Session::default();
+        rectangle_frame(&mut s);
+        let (rails, posts) = rails_and_posts(&s);
+        let corners = json!([{"members": [&rails[0], &posts[0]], "kind": "butt", "coped": corner_coped}]);
+        let r =
+            run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": tube(), "corner": "butt", "coped": frame_coped, "corners": corners}));
+        let (_, left) = bottom_and_left(&mut s);
+        assert!((left.2[1] - want.0).abs() < 1e-3 && (left.3[1] - want.1).abs() < 1e-3, "frame coped {frame_coped}: {r} {left:?}");
+        // frame.multi_trim sets the same corner's Coped in place.
+        let fid = r["feature"].clone();
+        run(&mut s, "frame.multi_trim", json!({"feature": fid, "members": [&rails[0], &posts[0]], "kind": "butt", "coped": frame_coped}));
+        let (_, left) = bottom_and_left(&mut s);
+        let back = if frame_coped { 14.0 } else { 20.0 };
+        assert!((left.2[1] - back).abs() < 1e-3, "multi_trim coped {frame_coped}: {left:?}");
+    }
+}
+
+/// Angle iron coped at a rectangle's butts fills each corner: an angle is open on one side, and a cope that stopped
+/// halfway through the through member would leave its upright leg short of the other's. Each post runs on to both
+/// rails' far faces (450 mm of section, 50 × 5 + 45 × 5) less what lies in each rail there: where both bottom legs
+/// are (5 mm high) 50 × 50, above it the two upright legs' 5 × 5, 45 mm high. The rails run through, 650 mm whole.
+#[test]
+fn a_coped_angle_fills_the_corner_without_gaps() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let angle = json!({"kind": "angle", "width": 50, "height": 50, "thickness": 5, "root_radius": 0, "toe_radius": 0});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": angle, "corner": "butt", "coped": true}));
+    let area = 475.0;
+    let corner = 50.0 * 50.0 * 5.0 + 5.0 * 5.0 * 45.0;
+    let b = bodies(&mut s);
+    for rail in [&b[0], &b[2]] {
+        assert!(rel(rail.1, area * 650.0) < 1e-9, "{rail:?}");
+    }
+    for post in [&b[1], &b[3]] {
+        assert!(rel(post.1, area * 450.0 - 2.0 * corner) < 1e-9, "the post fills each corner: {post:?}");
+        // Its upright leg reaches the rails' upright legs (outer faces at y = -25 and 425, 5 mm thick).
+        assert!((post.2[1] + 20.0).abs() < 1e-6 && (post.3[1] - 420.0).abs() < 1e-6, "{post:?}");
+    }
 }
 
 #[test]
@@ -7349,6 +7396,66 @@ fn groups_with_a_corner_type_finish_their_corners_together() {
         let (w, h) = if name.starts_with("Rail") { (got[1], got[2]) } else { (got[0], got[2]) };
         assert!((w - across[0]).abs() < 1e-6 && (h - across[1]).abs() < 1e-6, "{name}: {got:?} {bs:?}");
     }
+}
+
+/// Under Auto, round tubes in two groups, the second turned a half turn, build as the same frame
+/// unturned: a round tube's section is the same at any turn, so only its seam could differ.
+#[test]
+fn auto_corners_of_round_tubes_in_a_half_turned_group_build() {
+    let round = json!({"kind": "round_tube", "diameter": 40, "wall": 3});
+    let build = |posts_angle: &str| {
+        let mut s = Session::default();
+        rectangle_frame(&mut s);
+        let (rails, posts) = rails_and_posts(&s);
+        run(
+            &mut s,
+            "frame.member",
+            json!({"sketch": "Frame", "profile": round, "corner": "auto", "groups": [
+                {"lines": rails, "body_name": "Rail"},
+                {"lines": posts, "angle": posts_angle, "body_name": "Post"},
+            ]}),
+        );
+        let mut got: Vec<(f64, [f64; 3], [f64; 3])> = bodies(&mut s).iter().map(|x| (x.1, x.2, x.3)).collect();
+        got.sort_by(|a, c| (a.1[0] + a.2[0], a.1[1] + a.2[1]).partial_cmp(&(c.1[0] + c.2[0], c.1[1] + c.2[1])).unwrap());
+        got
+    };
+    let plain = build("0 deg");
+    let turned = build("180 deg");
+    assert_eq!(turned.len(), plain.len(), "{turned:?}");
+    for (k, (t, p)) in turned.iter().zip(&plain).enumerate() {
+        assert!(rel(t.0, p.0) < 1e-6 && near3(t.1, p.1) && near3(t.2, p.2), "member {k}: {t:?} vs unturned {p:?}");
+    }
+}
+
+/// Two lines crossing, one in each group, under Auto: the crossing cuts one into two pieces, and
+/// every body made still knows the member it is.
+#[test]
+fn pieces_of_a_grouped_crossing_know_their_member() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cross"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[300, -300], [300, 300]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (along, across) = (line_at_y(&s, "Cross", 0.0), line_at_x(&s, "Cross", 300.0));
+    run(
+        &mut s,
+        "frame.member",
+        json!({"sketch": "Cross", "profile": tube(), "corner": "auto", "groups": [
+            {"lines": [along], "body_name": "Rail"},
+            {"lines": [across], "angle": "90 deg", "body_name": "Post"},
+        ]}),
+    );
+    let saved = s.model.saved(&s.doc).unwrap();
+    let made: Vec<(String, Option<String>)> = saved.records["model_bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (b["name"].as_str().unwrap().to_string(), b["frame_member_line"].as_str().map(str::to_string)))
+        .collect();
+    assert_eq!(made.len(), 3, "the crossing cuts one member in two: {made:?}");
+    assert!(made.iter().all(|(_, line)| line.is_some()), "every body knows its member: {made:?}");
+    let piece = format!("{across}>{along}");
+    assert!(made.iter().any(|(_, line)| line.as_deref() == Some(piece.as_str())), "the later piece is `{piece}`, as ungrouped: {made:?}");
 }
 
 #[test]

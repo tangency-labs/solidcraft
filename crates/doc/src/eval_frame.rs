@@ -781,6 +781,8 @@ fn corner_ends(
     crossing: Option<&Plan>,
     coped: bool,
 ) -> Result<(CornerEnds, Vec<Fit>)> {
+    // The frame's type as chosen, and as it cuts.
+    let plain = finish.0;
     let finish = (finish.0.coped(coped), finish.1, finish.2);
     // A design file is hostile input: the command checks the list, a file may not.
     if overrides.len() > MAX_MEMBERS {
@@ -820,7 +822,9 @@ fn corner_ends(
         let k = at.get(&pair(a, b)).ok_or_else(|| DocError::Invalid("A corner override is not at a corner of the frame".into()))?;
         if let Some(f) = finishes.get_mut(*k) {
             // An Auto override on a frame that isn't Auto is the frame's own type, with its own Flip.
-            *f = (if o.corner == CornerType::Auto { finish.0 } else { o.corner.coped(coped) }, o.flip, o.gap);
+            // Its own Coped, else the frame's.
+            let kind = if o.corner == CornerType::Auto { plain } else { o.corner };
+            *f = (kind.coped(o.coped.unwrap_or(coped)), o.flip, o.gap);
         }
     }
     // Each member's cut ends, and each Coped Butt's (T, U): U loses T's filled shape once every plane cut is made.
@@ -1209,7 +1213,7 @@ fn orders(corner: CornerType, (segments, planes, drawn, sketch_x): Lines, record
         .iter()
         .map(|r| {
             let lines: Vec<String> = r.lines().map(str::to_string).collect();
-            Override { members: if laid_pair { laid(&lines) } else { lines }, corner: r.kind, flip: false, gap: 0.0 }
+            Override { members: if laid_pair { laid(&lines) } else { lines }, corner: r.kind, flip: false, gap: 0.0, coped: r.coped }
         })
         .collect();
     let (plan, matched) = if corner.is_none() {
@@ -1292,7 +1296,7 @@ fn overrides(corner: CornerType, lines: Lines, records: &[CornerOverride], gaps:
                 Some((_, frame)) => frame,
                 None => 0.0,
             };
-            Ok(Override { members, corner: r.kind, flip, gap })
+            Ok(Override { members, corner: r.kind, flip, gap, coped: r.coped })
         })
         .collect()
 }
@@ -1322,6 +1326,7 @@ pub fn default_orders(doc: &Document, st: &ModelState, f: &Feature, sets: &[Vec<
             members: set.iter().map(|l| MemberRef { feature: None, line: l.clone() }).collect(),
             kind: CornerType::Auto,
             gap: None,
+            coped: None,
         })
         .collect();
     Ok(orders(*corner, (&segments, &planes, &drawn, sketch_x), &records, true))
@@ -1735,7 +1740,9 @@ fn auto_ends(
                 add_corner(&mut out, &c, false, (angled, None), segments, regions, placed, g)?;
             }
             (CornerType::Auto, Joint::Mitre) => add_corner(&mut out, &c, false, cuts(CornerType::Mitre)?, segments, regions, placed, g)?,
-            (CornerType::Auto, _) if coped => add_corner(&mut out, &c, true, cuts(CornerType::CopedButt)?, segments, regions, placed, g)?,
+            (CornerType::Auto, _) if ac.coped.unwrap_or(coped) => {
+                add_corner(&mut out, &c, true, cuts(CornerType::CopedButt)?, segments, regions, placed, g)?
+            }
             (CornerType::Auto, _) => {
                 // A butt: the long tube runs through, cut as stage 1's T; the short one is cut to fit against it.
                 let (mut through, _) = cuts(CornerType::Butt)?;
@@ -1743,7 +1750,7 @@ fn auto_ends(
                 add_corner(&mut out, &c, true, (through, None), segments, regions, placed, g)?;
                 fits.push(Fit { member: ac.short.0, at_start: ac.short.1, against: vec![ac.long.0], gap: ac.gap });
             }
-            (kind, _) => add_corner(&mut out, &c, kind.flips(), cuts(kind.coped(coped))?, segments, regions, placed, g)?,
+            (kind, _) => add_corner(&mut out, &c, kind.flips(), cuts(kind.coped(ac.coped.unwrap_or(coped)))?, segments, regions, placed, g)?,
         }
     }
     // Members in no group plane, chained: mitred, or as their override says, by stage 1's rules.
@@ -1752,7 +1759,18 @@ fn auto_ends(
         let (Some(pa), Some(pb)) = (end(ch.a), end(ch.b)) else { continue };
         let c = Corner { point: (pa + pb) * 0.5, ends: [ch.a, ch.b] };
         let g = ch.gap.unwrap_or(gap);
-        let cuts = frame_corners::corner_cuts(ch.kind.coped(coped), ch.flip, g, &c, segments, &length, placed, regions, sketch_x, drawn)?;
+        let cuts = frame_corners::corner_cuts(
+            ch.kind.coped(ch.coped.unwrap_or(coped)),
+            ch.flip,
+            g,
+            &c,
+            segments,
+            &length,
+            placed,
+            regions,
+            sketch_x,
+            drawn,
+        )?;
         add_corner(&mut out, &c, ch.kind.flips(), cuts, segments, regions, placed, g)?;
     }
     let mut place = vec![usize::MAX; segments.len()];
@@ -2827,7 +2845,29 @@ pub(super) fn members_at(doc: &Document, st: &ModelState, f: &Feature, bodies: &
             Some(b) => group_member_names(b, &ids, &bases, names),
             None => group_names_with(&|n| st.body(n).is_some_and(|b| b.feature != f.id), st.bodies.len(), &ids, &bases, names),
         };
-        return Ok(bodies.iter().map(|b| named.iter().position(|n| n == b).and_then(|k| ids.get(k)).cloned()).collect());
+        // A later piece of a crossing the joined build cut, with no pin of its own, is named
+        // `<L's name> · <X's name>`, numbered or not: its member is `L>X`, as an ungrouped frame names it.
+        let unnumbered = |x: &str| -> String {
+            match x.rsplit_once(" (") {
+                Some((head, n)) if n.strip_suffix(')').is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) => head.to_string(),
+                _ => x.to_string(),
+            }
+        };
+        let piece = |body: &str| {
+            let mut best: Option<(usize, String)> = None;
+            for (l, n) in named.iter().enumerate() {
+                let Some(rest) = body.strip_prefix(n.as_str()).and_then(|r| r.strip_prefix(" · ")) else { continue };
+                if best.as_ref().is_some_and(|(len, _)| *len >= n.len()) {
+                    continue;
+                }
+                let x = [rest.to_string(), unnumbered(rest)].into_iter().find_map(|x| named.iter().enumerate().find(|(k, m)| *k != l && **m == x).map(|(k, _)| k));
+                if let (Some(id), Some(xid)) = (ids.get(l), x.and_then(|k| ids.get(k))) {
+                    best = Some((n.len(), format!("{id}>{xid}")));
+                }
+            }
+            best.map(|b| b.1)
+        };
+        return Ok(bodies.iter().map(|b| named.iter().position(|n| n == b).and_then(|k| ids.get(k)).cloned().or_else(|| piece(b))).collect());
     }
     // The names evaluation gives (`built`): against the bodies of everything but this feature.
     let base = match body_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
