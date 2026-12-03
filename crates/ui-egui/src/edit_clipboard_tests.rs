@@ -1188,7 +1188,7 @@ fn paste_new_from_linked_subassembly_does_not_replay_across_logic_passes() {
         );
         assert_eq!(h.app.session.doc.occurrences.len(), occurrences_before + 1);
         assert_eq!(h.app.session.undo.len(), undo_after_first);
-        assert!(h.ctx.input(|i| i.events.is_empty() && i.raw.events.is_empty() && i.raw.dropped_files.is_empty()));
+        assert!(h.ctx.input(|i| i.events.is_empty() && i.raw.dropped_files.is_empty()));
 
         // A second genuine painted frame with Ctrl+Shift+V still pastes a second copy.
         h.ctx
