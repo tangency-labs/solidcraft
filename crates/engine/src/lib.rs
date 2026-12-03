@@ -3977,16 +3977,14 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
-        let before_state = self.model.state();
-        let previous_copies = if outermost
+        let track_copy_appearances = outermost
             && live.is_none()
             && spec.effect == craft_plugin::Effect::Edit
-            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
-        {
-            self.snapshot_copy_bodies()
-        } else {
-            std::collections::HashMap::new()
-        };
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as");
+        // Only hold a strong handle when tracking copy appearances on non-live edits: live drag
+        // frames rely on `Arc::make_mut` updating `ModelState` in place (strong=1, weak=0).
+        let before_state = track_copy_appearances.then(|| self.model.state());
+        let previous_copies = if track_copy_appearances { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match live {
             Some(run) => run(self, params),
             None => (spec.run)(self, params).map(|v| (v, None)),
@@ -4174,7 +4172,7 @@ impl Session {
                         if !display_only
                             && self.replacements == replacements
                             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
-                            && !Arc::ptr_eq(&before_state, &self.model.state())
+                            && before_state.is_some_and(|prev| !Arc::ptr_eq(&prev, &self.model.state()))
                         {
                             self.inherit_new_copy_appearances(&previous_copies);
                         }
