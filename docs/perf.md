@@ -1525,3 +1525,24 @@ Nothing changed in what is drawn: the sheet exported as SVG from both builds has
 
 Painting was measured too and left alone: with the views drawn, a frame of the sheet page took
 about 3 ms at any zoom.
+
+## A command that reads a drawn sheet draws nothing again (2026-12-03, #25781)
+
+`drawing.export`, `drawing.print`, `drawing.scene` and `drawing.scene.hit` read a sheet by building
+it: every view was drawn again, although the window had just drawn the same views from the same
+model and kept them. On the design above, each export of the sheet the window showed took 5 s. The
+build now takes a view from the provider cache when the cache holds it as it draws now (the same
+model state, or one that shows the same, and the same view settings), and draws only the others.
+A view's job draws as the build does, so the lines are the same.
+
+The sheet with four views, drawn in the window, then read by command (Apple M2 Max, `profiling`
+builds, 2 rounds of each build in turn):
+
+| | Before | After |
+|---|---:|---:|
+| `drawing.export` to SVG (6 runs) | 5.0 s (5.0 to 5.4) | 0.05 s (0.03 to 0.06) |
+| `drawing.export` to PDF (2 runs) | 5.0 s | 0.05 s |
+| `drawing.scene` (2 runs) | 5.0 s (4.9 to 5.1) | 0.05 s |
+
+The SVG has the same paths from both builds (object ids left out, as each run makes new ones). A
+sheet no window has drawn is built as before.
