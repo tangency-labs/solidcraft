@@ -90,7 +90,7 @@ pub struct Report {
     pub shadows: bool,
     /// Whether the thin-wall pass ran to the end (false: too many planar faces; none reported).
     pub thin_walls_checked: bool,
-    /// Whether the gap pass ran to the end (false: too many planar faces; none reported).
+    /// Whether the gap pass ran to the end without an untested surface blocking proof of clear air.
     pub gaps_checked: bool,
     /// The inside corners cut by a round.
     pub rounds: Vec<Round>,

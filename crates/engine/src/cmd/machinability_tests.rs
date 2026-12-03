@@ -345,4 +345,15 @@ fn narrow_gaps_cover_boss_channels_and_ignore_rib_separated_grooves() {
     assert_eq!(widths.len(), 2, "{r}");
     assert!((widths[0] - 3.0).abs() < 1e-6 && (widths[1] - 4.0).abs() < 1e-6, "{widths:?}");
     assert_eq!(r["tool_rationalization"]["required_tools_mm"], json!([6.0]), "{r}");
+
+    // An untested blend surface whose enclosing box cannot rule out a candidate gap segment is
+    // never treated as clear air: no unproven gap is reported and narrow_gaps_checked is false.
+    let mut s = Session::default();
+    plate(&mut s, 120.0, 60.0, 12.0);
+    run(&mut s, "solid.box", json!({"length": 122, "width": 4, "height": 7, "corner": [-1, 10, 6], "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 8, "base": [90, 45, 12], "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[93.535534, 48.535534, 20]], "radius": 1}));
+    let r = run(&mut s, "inspect.machinability", json!({"body": "Plate", "tool_diameters_mm": [6, 12]}));
+    assert_eq!(found(&r, "narrow_gap"), 0, "{r}");
+    assert_eq!(r["narrow_gaps_checked"], false, "{r}");
 }

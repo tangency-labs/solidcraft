@@ -176,7 +176,7 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
     let mut thin_walls_checked = true;
     let mut narrow_gaps_checked = true;
     let smallest_tool = tools.first().copied();
-    let max_gap = if smallest_tool.is_some() { MAX_LIMIT } else { (2.0 * min_radius).min(MAX_LIMIT) };
+    let max_gap = if smallest_tool.is_some() { 2.0 * MAX_LIMIT } else { 2.0 * min_radius };
     for b in picked {
         let found = kernel::analyse(&b.body, &setups, min_wall, max_gap).map_err(|e| bad(cmd, e.to_string()))?;
         if used.is_empty() {

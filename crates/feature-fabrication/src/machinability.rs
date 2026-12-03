@@ -75,6 +75,8 @@ const OFFSET: f64 = 1e-3;
 const CREASE: f64 = 1e-3;
 /// Largest wall limit accepted (mm): far past any real part.
 const MAX_WALL: f64 = 1.0e6;
+/// Largest gap limit accepted (mm): covers twice [`MAX_WALL`] (`2 × min_internal_radius_mm`).
+const MAX_GAP: f64 = 2.0 * MAX_WALL;
 /// Points per side of the grid a wall's overlap is tried on.
 const GRID: usize = 5;
 /// Most boundary points a plane face's inside point is tried from.
@@ -157,7 +159,8 @@ pub struct Report {
     pub shadows: bool,
     /// Whether the thin-wall pass ran to the end (false: too many planar faces; none reported).
     pub thin_walls_checked: bool,
-    /// Whether the gap pass ran to the end (false: too many planar faces; none reported).
+    /// Whether the gap pass ran to the end without an untested surface blocking proof of clear air
+    /// (false: too many planar faces, or an untested face's box crossed a candidate gap segment).
     pub gaps_checked: bool,
     /// The inside corners cut by a round.
     pub rounds: Vec<Round>,
@@ -233,8 +236,8 @@ pub fn analyse(query: &Query, setups: &[Vec3], min_wall: f64, max_gap: f64) -> R
     if !(min_wall.is_finite() && (0.0..=MAX_WALL).contains(&min_wall)) {
         return Err(invalid("the wall limit must be from 0 to 10⁶ mm"));
     }
-    if !(max_gap.is_finite() && (0.0..=MAX_WALL).contains(&max_gap)) {
-        return Err(invalid("the gap limit must be from 0 to 10⁶ mm"));
+    if !(max_gap.is_finite() && (0.0..=MAX_GAP).contains(&max_gap)) {
+        return Err(invalid("the gap limit must be from 0 to 2×10⁶ mm"));
     }
     let record = query.record();
     let forward = label_forward(record);
@@ -674,6 +677,7 @@ fn gaps(query: &Query, slabs: &[Slab], bounds: &[Vec<Vec3>], setups: &[Vec3], re
         return (Vec::new(), true);
     }
     let mut out = Vec::new();
+    let mut checked = true;
     let (mut pairs, mut checks) = (0usize, 0usize);
     for (i, a) in slabs.iter().enumerate() {
         for b in slabs.iter().skip(i + 1) {
@@ -708,24 +712,39 @@ fn gaps(query: &Query, slabs: &[Slab], bounds: &[Vec<Vec3>], setups: &[Vec3], re
                 continue;
             }
             let grid = Grid { axes: [u, v], lo, hi, thickness: width };
-            let Ok(found) = gap_overlap(query, a, b, &grid, &mut checks) else {
+            let Ok(sample) = gap_overlap(query, a, b, &grid, &mut checks) else {
                 return (Vec::new(), false);
             };
-            if let Some(at) = found {
-                out.push(Gap { faces: [a.face, b.face], setup, width, at });
+            match sample {
+                GapSample::Clear(at) => out.push(Gap { faces: [a.face, b.face], setup, width, at }),
+                GapSample::Uncertain => checked = false,
+                GapSample::Blocked => {}
             }
         }
     }
-    (out, true)
+    (out, checked)
 }
 
 /// Center-out sampling order over `0..GRID` so rectangular gaps report their geometric middle.
 const CENTER_OUT: [usize; GRID] = [2, 1, 3, 0, 4];
 
+/// What [`gap_overlap`] established across the overlap grid between two facing walls.
+enum GapSample {
+    /// At least one grid point lies on both walls with proven clear air between them.
+    Clear(Vec3),
+    /// Every overlapping grid point was blocked by an intervening face (or did not overlap).
+    Blocked,
+    /// No grid point was proven clear, and at least one ray encountered an untested surface whose
+    /// enclosing box reached the gap segment.
+    Uncertain,
+}
+
 /// A point in the middle of the air gap between walls `a` and `b`, where a grid over the overlap
-/// has a point on both faces with no other face blocking the line of sight between them.
-fn gap_overlap(query: &Query, a: &Slab, b: &Slab, grid: &Grid, checks: &mut usize) -> std::result::Result<Option<Vec3>, ()> {
+/// has a point on both faces with no other face (tested or untested) blocking the line of sight
+/// between them.
+fn gap_overlap(query: &Query, a: &Slab, b: &Slab, grid: &Grid, checks: &mut usize) -> std::result::Result<GapSample, ()> {
     let [u, v] = grid.axes;
+    let mut saw_untested = false;
     for i in CENTER_OUT {
         for j in CENTER_OUT {
             *checks += 1;
@@ -739,15 +758,21 @@ fn gap_overlap(query: &Query, a: &Slab, b: &Slab, grid: &Grid, checks: &mut usiz
             if !(query.face_contains(a.face, on_a, ACCEPT) && query.face_contains(b.face, on_b, ACCEPT)) {
                 continue;
             }
-            // Reject pairs separated by solid material (e.g. a rib between two grooves).
-            let (hits, _) = query.ray_known(on_a, a.normal, ACCEPT, grid.thickness);
+            // Reject pairs separated by solid material (e.g. a rib between two grooves), and do
+            // not treat an untested surface whose box reaches the segment as clear air.
+            let (hits, untested) = query.ray_known(on_a, a.normal, ACCEPT, grid.thickness);
             let blocked = hits.iter().any(|(dist, face, _)| *face != a.face && *face != b.face && *dist > ACCEPT && *dist < grid.thickness - ACCEPT);
-            if !blocked {
-                return Ok(Some(on_a + a.normal * (grid.thickness * 0.5)));
+            if blocked {
+                continue;
             }
+            if untested.is_some() {
+                saw_untested = true;
+                continue;
+            }
+            return Ok(GapSample::Clear(on_a + a.normal * (grid.thickness * 0.5)));
         }
     }
-    Ok(None)
+    Ok(if saw_untested { GapSample::Uncertain } else { GapSample::Blocked })
 }
 
 /// The overlap of two slabs: unit vectors across their normal, the corners of the overlap along
