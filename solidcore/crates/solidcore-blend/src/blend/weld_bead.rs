@@ -55,24 +55,26 @@
 
 use crate::blend::blend_refusal::setback_below_resolution;
 use crate::blend::fillet_exact::ClassInputs;
-use crate::blend::fillet_executive::NoRoomReason;
 use crate::blend::fillet_executive::p1::is_radius_supported;
+use crate::blend::fillet_executive::NoRoomReason;
 pub use crate::blend::foot_blend::bead_end::BeadEnd;
-use crate::blend::foot_blend::bead_end::{OP, bead_pair, dropped, face_holds};
+use crate::blend::foot_blend::bead_end::{bead_pair, dropped, face_holds, OP};
 use crate::boolean::api_brep::boolean_difference;
-use crate::curve::curve::Curve;
 use crate::curve::curve::p2::CurveKind;
+use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, WeldGap};
-use crate::error::{Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge, TargetFace, TargetVertex};
+use crate::error::{
+    Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge, TargetFace, TargetVertex,
+};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::EFF_ZERO_RAD;
-use crate::math::Vec2;
 use crate::math::det;
+use crate::math::Vec2;
+use crate::math::EFF_ZERO_RAD;
 use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
@@ -81,8 +83,8 @@ use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadSpan};
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::procedural_blend::exact::ExactRound;
-use crate::surface::surface::Surface;
 use crate::surface::surface::p2::SurfaceKind;
+use crate::surface::surface::Surface;
 use crate::sweep::api_brep::create_linear_sweep;
 use crate::topology::edge;
 use crate::topology::{Brep, EdgeId, FaceId, VertexId};
@@ -90,7 +92,9 @@ use crate::topology::{Brep, EdgeId, FaceId, VertexId};
 /// The refusal of a bead the kernel does not build yet, for `gap`, at `site`.
 #[track_caller]
 fn not_built(gap: WeldGap, site: Site) -> SolidError {
-    Failure::new(OP, BlendFailure::WeldNotBuilt(gap)).or_at(site).into_error()
+    Failure::new(OP, BlendFailure::WeldNotBuilt(gap))
+        .or_at(site)
+        .into_error()
 }
 
 /// How many pieces [`toes_on_faces`] cuts the edge into: it checks the toes at their ends.
@@ -122,7 +126,14 @@ fn resolution(k: &Kernel, target: &Brep) -> f64 {
 /// `1e-7 * 2^64`, past which the 64 halvings end first), or 0 where that leg is below the
 /// smallest the body builds ([`is_radius_supported`]: eight times its tolerance), as no leg
 /// on that side builds; those of the drop and of the classification.
-fn toes_on_faces(k: &Kernel, target: &mut Brep, edge_id: EdgeId, sides: [(FaceId, &Surface, Vec3, f64); 2], start: Point3, run: Vec3) -> Result<()> {
+fn toes_on_faces(
+    k: &Kernel,
+    target: &mut Brep,
+    edge_id: EdgeId,
+    sides: [(FaceId, &Surface, Vec3, f64); 2],
+    start: Point3,
+    run: Vec3,
+) -> Result<()> {
     for (face, surface, u, d) in sides {
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let holds = |target: &mut Brep, leg: f64| -> Result<bool> {
@@ -158,17 +169,23 @@ fn toes_on_faces(k: &Kernel, target: &mut Brep, edge_id: EdgeId, sides: [(FaceId
         let fit = (lo - target.face(face)?.tolerance).max(0.0);
         // a leg below the body's resolution is refused before the toes are read
         // (`setback_below_resolution`), so a retry at it would not build: no leg fits
-        let fit = if is_radius_supported(fit, resolution(k, target)) { fit } else { 0.0 };
+        let fit = if is_radius_supported(fit, resolution(k, target)) {
+            fit
+        } else {
+            0.0
+        };
         let edge = Some(TargetEdge::of_target(edge_id));
         // `Site` is the kernel's and not exhaustive: filled field by field from outside it
         let mut site = Site::default();
         site.edge = edge;
         site.face = Some(TargetFace::of_target(face));
         site.at = Some(start + u * fit);
-        return Err(Failure::new(OP, BlendFailure::NoRoom(NoRoomReason::LegPastFace))
-            .or_at(site)
-            .with_fit(Fit::new(fit, FitMeasure::Leg, edge))
-            .into_error());
+        return Err(
+            Failure::new(OP, BlendFailure::NoRoom(NoRoomReason::LegPastFace))
+                .or_at(site)
+                .with_fit(Fit::new(fit, FitMeasure::Leg, edge))
+                .into_error(),
+        );
     }
     Ok(())
 }
@@ -182,16 +199,33 @@ fn toes_on_faces(k: &Kernel, target: &mut Brep, edge_id: EdgeId, sides: [(FaceId
 ///
 /// A defect where `p` does not drop onto the surface or the surface gives no point there;
 /// those of [`face_holds`].
-fn toe_on_face(k: &Kernel, target: &mut Brep, face: FaceId, surface: &Surface, domain: &Extent2d, p: Point3) -> Result<bool> {
+fn toe_on_face(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    surface: &Surface,
+    domain: &Extent2d,
+    p: Point3,
+) -> Result<bool> {
     let uv = dropped(k, surface, domain, p, None)?.ok_or_else(|| {
         SolidError::blend(
             OP,
             BlendFailure::Defect { why: "dropping a toe onto its face's plane found no parameter, though the toe was built in that plane" },
         )
     })?;
-    let on = surface.evaluate(k, uv, 0, 0, EvaluateFlags::default())?.first().and_then(|r| r.first()).copied().ok_or_else(|| {
-        SolidError::blend(OP, BlendFailure::Defect { why: "evaluating a face's plane at a parameter of its domain returned no point" })
-    })?;
+    let on = surface
+        .evaluate(k, uv, 0, 0, EvaluateFlags::default())?
+        .first()
+        .and_then(|r| r.first())
+        .copied()
+        .ok_or_else(|| {
+            SolidError::blend(
+                OP,
+                BlendFailure::Defect {
+                    why: "evaluating a face's plane at a parameter of its domain returned no point",
+                },
+            )
+        })?;
     if on.distance(p) > target.face(face)?.tolerance {
         return Ok(false);
     }
@@ -243,7 +277,11 @@ fn frame(
     pair: Option<[FaceId; 2]>,
     within: &[BeadSpan],
 ) -> Result<Frame> {
-    let curve = target.edge(edge_id)?.curve.clone().ok_or_else(|| SolidError::invalid_input(OP, "an edge with no curve"))?;
+    let curve = target
+        .edge(edge_id)?
+        .curve
+        .clone()
+        .ok_or_else(|| SolidError::invalid_input(OP, "an edge with no curve"))?;
     let at_edge = Site::edge(TargetEdge::of_target(edge_id));
     if !matches!(curve.kind(), CurveKind::Line(_) | CurveKind::BSpline(_)) {
         return Err(not_built(WeldGap::CurvedJoint, at_edge));
@@ -275,7 +313,10 @@ fn frame(
         if pair.is_some_and(|p| !p.contains(&face)) {
             continue;
         }
-        let planar = target.face(face)?.surface.as_ref().is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_) | SurfaceKind::BSpline(_)));
+        let planar =
+            target.face(face)?.surface.as_ref().is_some_and(|s| {
+                matches!(s.kind(), SurfaceKind::Plane(_) | SurfaceKind::BSpline(_))
+            });
         if !planar {
             return Err(not_built(WeldGap::CurvedJoint, at_edge));
         }
@@ -283,7 +324,11 @@ fn frame(
     let mut sides: Vec<(FaceId, Vec3, Surface, Surface, Point2)> = Vec::with_capacity(2);
     for side in bead_pair(k, target, edge_id, pair, middle)? {
         let face = side.face;
-        let surface = target.face(face)?.surface.clone().ok_or_else(|| SolidError::invalid_input(OP, "a face with no surface"))?;
+        let surface = target
+            .face(face)?
+            .surface
+            .clone()
+            .ok_or_else(|| SolidError::invalid_input(OP, "a face with no surface"))?;
         // into the face square to the line the bead runs along (the section's plane, as
         // `BeadArc::new` reads it): a B-spline edge's tangent may lean off that line, so the
         // edge use's direction into the face gives only the side
@@ -296,12 +341,20 @@ fn frame(
             (surface.clone(), side.uv)
         } else {
             let tol = target.face(face)?.tolerance.max(target.tolerance());
-            flat_plane(&surface, start, dir, normal, start + run * 0.5, tol)?.ok_or_else(|| not_built(WeldGap::CurvedJoint, at_edge))?
+            flat_plane(&surface, start, dir, normal, start + run * 0.5, tol)?
+                .ok_or_else(|| not_built(WeldGap::CurvedJoint, at_edge))?
         };
         sides.push((face, binormal.unitize()?, surface, support, uv));
     }
-    let [(face1, u1, f1, s1, uv1), (face2, u2, f2, s2, uv2)] = <[_; 2]>::try_from(sides)
-        .map_err(|_| SolidError::blend(OP, BlendFailure::Defect { why: "the bead's pair gave other than its two faces" }))?;
+    let [(face1, u1, f1, s1, uv1), (face2, u2, f2, s2, uv2)] =
+        <[_; 2]>::try_from(sides).map_err(|_| {
+            SolidError::blend(
+                OP,
+                BlendFailure::Defect {
+                    why: "the bead's pair gave other than its two faces",
+                },
+            )
+        })?;
     let wedge = det::atan2(u1.cross(u2).length(), u1.dot(u2));
     let chamfer = ChamferDefinition::new(size, wedge)?;
     let [d1, d2] = chamfer.setbacks();
@@ -311,7 +364,8 @@ fn frame(
     // on the edge within tolerance, a sliver, refused as the chamfer refuses it (#21138).
     // Checked before the sagitta's bound: the sliver's tiny chord would otherwise be
     // reported as a sagitta too large, hiding the leg that is wrong
-    setback_below_resolution(OP, edge_id, [d1, d2], resolution(k, target)).map_err(|e| e.or_at(at_edge))?;
+    setback_below_resolution(OP, edge_id, [d1, d2], resolution(k, target))
+        .map_err(|e| e.or_at(at_edge))?;
     // the legs before the sagitta: an obtuse toe and a toe past its face do not depend on the
     // sagitta, so a retry at the sagitta that fits is not refused for a leg. Legs with an
     // obtuse toe fold the chamfer's ball (its offsets are not both positive), and the
@@ -325,7 +379,14 @@ fn frame(
     let whole = [BeadSpan::WHOLE];
     let covered: &[BeadSpan] = if within.is_empty() { &whole } else { within };
     for span in covered {
-        toes_on_faces(k, target, edge_id, [(face1, &f1, u1, d1), (face2, &f2, u2, d2)], start + run * span.from, run * (span.to - span.from))?;
+        toes_on_faces(
+            k,
+            target,
+            edge_id,
+            [(face1, &f1, u1, d1), (face2, &f2, u2, d2)],
+            start + run * span.from,
+            run * (span.to - span.from),
+        )?;
     }
     // a sagitta past its bound: refused with the bound, the size that builds
     if let Err(refused) = (BeadDefinition { chamfer, sagitta }).check() {
@@ -334,15 +395,23 @@ fn frame(
     let bead = BeadDefinition::new(chamfer, sagitta)?;
     let feet = [u1 * d1, u2 * d2];
     let up_raw = (feet[0] + feet[1]) * 0.5;
-    let arc = (sagitta != 0.0).then(|| BeadArc::new(start + feet[0], start + feet[1], dir, up_raw, sagitta)).transpose()?;
+    let arc = (sagitta != 0.0)
+        .then(|| BeadArc::new(start + feet[0], start + feet[1], dir, up_raw, sagitta))
+        .transpose()?;
     // the ball's centre at the edge's start: its offsets from the planes along the normals
     // into the wedge, its feet the bead's (the chamfer's offsets, positive)
     let into = (u2 - u1 * u1.dot(u2)).unitize()?;
     let centre = start + feet[0] + into * offsets[0];
     // signed along each plane's own normal, as the blend reads them
     let mut signed = [0.0; 2];
-    for ((o, (surface, uv)), (foot, r)) in signed.iter_mut().zip([(&s1, uv1), (&s2, uv2)]).zip(feet.iter().zip(offsets)) {
-        let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?.unitize()?;
+    for ((o, (surface, uv)), (foot, r)) in signed
+        .iter_mut()
+        .zip([(&s1, uv1), (&s2, uv2)])
+        .zip(feet.iter().zip(offsets))
+    {
+        let normal = surface
+            .evaluate_normal(k, uv, Side::Left, Side::Left)?
+            .unitize()?;
         *o = (centre - (start + *foot)).dot(normal).signum() * r;
     }
     let inputs = ClassInputs {
@@ -355,7 +424,16 @@ fn frame(
         ball_on_collapsed: false,
         radii_can_change: false,
     };
-    Ok(Frame { start, dir, length, feet, arc, bead, supports: [s1, s2], inputs })
+    Ok(Frame {
+        start,
+        dir,
+        length,
+        feet,
+        arc,
+        bead,
+        supports: [s1, s2],
+        inputs,
+    })
 }
 
 /// The refusal of a bead whose sagitta is past `bound` along `edge`: the bound is open, so the
@@ -365,7 +443,11 @@ fn sagitta_refusal(edge: EdgeId, bound: f64) -> SolidError {
     use crate::error::{Fit, FitMeasure};
     let edge = TargetEdge::of_target(edge);
     // bits, not next_down, for the 1.85 MSRV
-    let fit = if bound > 0.0 { f64::from_bits(bound.to_bits() - 1) } else { 0.0 };
+    let fit = if bound > 0.0 {
+        f64::from_bits(bound.to_bits() - 1)
+    } else {
+        0.0
+    };
     Failure::new(OP, BlendFailure::NoRoom(NoRoomReason::BeadCutsFace))
         .or_at(Site::edge(edge))
         .with_fit(Fit::new(fit, FitMeasure::Sagitta, Some(edge)))
@@ -381,7 +463,14 @@ fn sagitta_refusal(edge: EdgeId, bound: f64) -> SolidError {
 /// # Errors
 ///
 /// Those of reading the control net.
-fn flat_plane(surface: &Surface, start: Point3, dir: Vec3, normal: Vec3, middle: Point3, tol: f64) -> Result<Option<(Surface, Point2)>> {
+fn flat_plane(
+    surface: &Surface,
+    start: Point3,
+    dir: Vec3,
+    normal: Vec3,
+    middle: Point3,
+    tol: f64,
+) -> Result<Option<(Surface, Point2)>> {
     let SurfaceKind::BSpline(s) = surface.kind() else {
         return Ok(None);
     };
@@ -390,12 +479,27 @@ fn flat_plane(surface: &Surface, start: Point3, dir: Vec3, normal: Vec3, middle:
     // the support's normal: the part of `normal` square to `dir`, the normal of the plane
     // `Plane::new(start, dir, y, ..)` builds, so the net is tested against that very plane
     let normal = dir.cross(y).unitize()?;
-    if !net.weights.iter().all(|&w| w > 0.0) || !net.points.iter().all(|&p| (p - start).dot(normal).abs() <= tol) {
+    if !net.weights.iter().all(|&w| w > 0.0)
+        || !net
+            .points
+            .iter()
+            .all(|&p| (p - start).dot(normal).abs() <= tol)
+    {
         return Ok(None);
     }
     // the domain reaches every control point, so every toe on the face lies inside it
-    let reach = net.points.iter().map(|&p| p.distance(start)).fold(1.0, f64::max);
-    let plane = Surface::from(Plane::new(start, dir, y, Vec2::new(1.0, 1.0), &Extent2d::from_bounds(-reach, -reach, reach, reach)));
+    let reach = net
+        .points
+        .iter()
+        .map(|&p| p.distance(start))
+        .fold(1.0, f64::max);
+    let plane = Surface::from(Plane::new(
+        start,
+        dir,
+        y,
+        Vec2::new(1.0, 1.0),
+        &Extent2d::from_bounds(-reach, -reach, reach, reach),
+    ));
     let m = middle - start;
     Ok(Some((plane, Point2::new(m.dot(dir), m.dot(y)))))
 }
@@ -440,11 +544,22 @@ impl Frame {
             Some(arc) => {
                 let mut placement = Axis2Placement::default();
                 placement.set_canonical(arc.centre + shift, arc.x, arc.y)?;
-                Curve::from(BSplineCurve::create_circle_segment(3, &placement, arc.radius, 0.0, arc.turn.to_degrees(), NurbCircleParam::Quadratic)?)
+                Curve::from(BSplineCurve::create_circle_segment(
+                    3,
+                    &placement,
+                    arc.radius,
+                    0.0,
+                    arc.turn.to_degrees(),
+                    NurbCircleParam::Quadratic,
+                )?)
             }
             None => Curve::from(create_line_segment(f1, f2)?),
         };
-        let curves = [Curve::from(create_line_segment(edge, f1)?), face, Curve::from(create_line_segment(f2, edge)?)];
+        let curves = [
+            Curve::from(create_line_segment(edge, f1)?),
+            face,
+            Curve::from(create_line_segment(f2, edge)?),
+        ];
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
         let mut body = create_linear_sweep(k, &refs, way, t1 - t0, true)?;
         self.define_bead_face(k, &mut body)?;
@@ -473,7 +588,12 @@ impl Frame {
                 // hold the edge or are square to it)
                 None => {
                     is_plane
-                        && surface.evaluate_normal(k, Point2::new(0.5, 0.5), Side::Left, Side::Left)?.unitize()?.dot(chord_normal).abs() > 1.0 - 1e-9
+                        && surface
+                            .evaluate_normal(k, Point2::new(0.5, 0.5), Side::Left, Side::Left)?
+                            .unitize()?
+                            .dot(chord_normal)
+                            .abs()
+                            > 1.0 - 1e-9
                 }
             };
             if bead_face {
@@ -481,11 +601,19 @@ impl Frame {
             }
         }
         let [face] = picked.as_slice() else {
-            return Err(SolidError::invalid_input(OP, "a bead body has one bead face beside its planes"));
+            return Err(SolidError::invalid_input(
+                OP,
+                "a bead body has one bead face beside its planes",
+            ));
         };
         let [a, b] = &self.supports;
-        let round = ExactRound::chord(k, [a, b], self.bead.chamfer, None, self.inputs)?.with_sagitta(self.bead.sagitta)?;
-        let surface = body.face_mut(*face)?.surface.as_mut().ok_or_else(|| SolidError::invalid_input(OP, "a bead face with no surface"))?;
+        let round = ExactRound::chord(k, [a, b], self.bead.chamfer, None, self.inputs)?
+            .with_sagitta(self.bead.sagitta)?;
+        let surface = body
+            .face_mut(*face)?
+            .surface
+            .as_mut()
+            .ok_or_else(|| SolidError::invalid_input(OP, "a bead face with no surface"))?;
         round.recertify(k, surface)?;
         surface.set_exact_round(Some(round));
         Ok(())
@@ -505,7 +633,12 @@ impl Frame {
 /// # Errors
 ///
 /// Those named; those of the edges' vertices and faces.
-fn refuse_repeats_and_corners(target: &Brep, edges: &[EdgeId], pairs: &[Option<[FaceId; 2]>], run_on: bool) -> Result<()> {
+fn refuse_repeats_and_corners(
+    target: &Brep,
+    edges: &[EdgeId],
+    pairs: &[Option<[FaceId; 2]>],
+    run_on: bool,
+) -> Result<()> {
     // an edge listed twice would be two beads in one place
     for (i, e) in edges.iter().enumerate() {
         if edges.get(..i).is_some_and(|before| before.contains(e)) {
@@ -522,14 +655,21 @@ fn refuse_repeats_and_corners(target: &Brep, edges: &[EdgeId], pairs: &[Option<[
             };
             if run_on {
                 let mine = bead_faces(target, e, pairs.get(i).copied().flatten())?;
-                let theirs = edges.get(j).map(|&other| bead_faces(target, other, pairs.get(j).copied().flatten())).transpose()?.flatten();
-                if let (Some(mine), Some(theirs)) = (mine, theirs)
-                    && mine.iter().all(|f| theirs.contains(f))
-                {
-                    continue;
+                let theirs = edges
+                    .get(j)
+                    .map(|&other| bead_faces(target, other, pairs.get(j).copied().flatten()))
+                    .transpose()?
+                    .flatten();
+                if let (Some(mine), Some(theirs)) = (mine, theirs) {
+                    if mine.iter().all(|f| theirs.contains(f)) {
+                        continue;
+                    }
                 }
             }
-            return Err(not_built(WeldGap::BeadsMeetAtVertex, Site::vertex(TargetVertex::of_target(v))));
+            return Err(not_built(
+                WeldGap::BeadsMeetAtVertex,
+                Site::vertex(TargetVertex::of_target(v)),
+            ));
         }
     }
     Ok(())
@@ -586,7 +726,10 @@ pub fn beads_apart(
         return Err(SolidError::invalid_input(OP, "one size per edge"));
     }
     if !pairs.is_empty() && pairs.len() != edges.len() {
-        return Err(SolidError::invalid_input(OP, "one face pair per edge, or none"));
+        return Err(SolidError::invalid_input(
+            OP,
+            "one face pair per edge, or none",
+        ));
     }
     refuse_repeats_and_corners(target, edges, pairs, true)?;
     // every frame first, so a refused edge leaves nothing built; a sagitta too large is
@@ -614,7 +757,10 @@ pub fn beads_apart(
 
 /// The sagitta that fits, where `refused` is a refusal with one.
 fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
-    refused.fit().filter(|f| matches!(f.measure, FitMeasure::Sagitta)).map(|f| f.size)
+    refused
+        .fit()
+        .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
+        .map(|f| f.size)
 }
 
 /// The weld bead along `edges` of `target` as one body of its own, built on the foot blend
@@ -696,10 +842,16 @@ pub fn bead_body(
     ends: [BeadEnd; 2],
 ) -> Result<Brep> {
     if edges.is_empty() || sizes.len() != edges.len() {
-        return Err(SolidError::invalid_input(OP, "a weld bead takes edges and one size per edge"));
+        return Err(SolidError::invalid_input(
+            OP,
+            "a weld bead takes edges and one size per edge",
+        ));
     }
     if !pairs.is_empty() && pairs.len() != edges.len() {
-        return Err(SolidError::invalid_input(OP, "one face pair per edge, or none"));
+        return Err(SolidError::invalid_input(
+            OP,
+            "one face pair per edge, or none",
+        ));
     }
     // An edge listed twice would be two beads in one place. Check this before collecting
     // corners: a closed edge has the same vertex at both ends, but is still one bead.
@@ -709,7 +861,8 @@ pub fn bead_body(
         }
     }
     // beads meeting at a vertex: built one by one and joined at their corners
-    let mut seen: std::collections::BTreeMap<VertexId, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut seen: std::collections::BTreeMap<VertexId, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for (i, &e) in edges.iter().enumerate() {
         let (start, end) = edge::start_end_vertices(target, e)?;
         let mut ends_of = vec![start, end];
@@ -726,8 +879,15 @@ pub fn bead_body(
     if seen.is_empty() && spans.is_empty() && ends == [BeadEnd::Square; 2] {
         return planar_and_foot(k, target, edges, sizes, sagitta, pairs);
     }
-    let joints: Vec<BeadJoint> =
-        edges.iter().enumerate().map(|(i, &edge)| BeadJoint::Edge { body: 0, edge, pair: pairs.get(i).copied().flatten() }).collect();
+    let joints: Vec<BeadJoint> = edges
+        .iter()
+        .enumerate()
+        .map(|(i, &edge)| BeadJoint::Edge {
+            body: 0,
+            edge,
+            pair: pairs.get(i).copied().flatten(),
+        })
+        .collect();
     let mut corners = Vec::new();
     for (&v, at) in &seen {
         let site = Site::vertex(TargetVertex::of_target(v));
@@ -753,11 +913,17 @@ pub fn bead_body(
             };
             ends_at.push((i, at_start));
         }
-        corners.push(Corner { at: target.vertex(v)?.point, ends: ends_at, site });
+        corners.push(Corner {
+            at: target.vertex(v)?.point,
+            ends: ends_at,
+            site,
+        });
     }
     let mut parts = [target];
     if !corners.is_empty() {
-        return corner_beads(k, &mut parts, &joints, sizes, sagitta, spans, ends, &corners);
+        return corner_beads(
+            k, &mut parts, &joints, sizes, sagitta, spans, ends, &corners,
+        );
     }
     beads_together(k, &mut parts, &joints, sizes, sagitta, spans, ends, &[])
 }
@@ -804,12 +970,27 @@ impl BeadJoint {
     /// Those of [`crate::blend::foot_blend::FootBlend::of_edge`] and
     /// [`crate::blend::foot_blend::FootBlend::of_faces`]; native invalid input for a part not
     /// given.
-    fn blend(&self, k: &Kernel, parts: &[&mut Brep]) -> Result<crate::blend::foot_blend::FootBlend> {
+    fn blend(
+        &self,
+        k: &Kernel,
+        parts: &[&mut Brep],
+    ) -> Result<crate::blend::foot_blend::FootBlend> {
         match self {
-            Self::Edge { body, edge, pair } => crate::blend::foot_blend::FootBlend::of_edge(k, part(parts, *body)?, *edge, *pair),
-            Self::Faces { bodies: [a, b], faces: [fa, fb], joint } => {
-                crate::blend::foot_blend::FootBlend::of_faces(k, part(parts, *a)?, *fa, part(parts, *b)?, *fb, joint)
+            Self::Edge { body, edge, pair } => {
+                crate::blend::foot_blend::FootBlend::of_edge(k, part(parts, *body)?, *edge, *pair)
             }
+            Self::Faces {
+                bodies: [a, b],
+                faces: [fa, fb],
+                joint,
+            } => crate::blend::foot_blend::FootBlend::of_faces(
+                k,
+                part(parts, *a)?,
+                *fa,
+                part(parts, *b)?,
+                *fb,
+                joint,
+            ),
         }
     }
 
@@ -823,7 +1004,11 @@ impl BeadJoint {
         match self {
             Self::Edge { body, edge, .. } => {
                 let target = part(parts, *body)?;
-                let curve = target.edge(*edge)?.curve.clone().ok_or_else(|| SolidError::invalid_input(OP, "an edge with no curve"))?;
+                let curve = target
+                    .edge(*edge)?
+                    .curve
+                    .clone()
+                    .ok_or_else(|| SolidError::invalid_input(OP, "an edge with no curve"))?;
                 Ok((curve, edge::interval(target, *edge)?))
             }
             Self::Faces { joint, .. } => Ok(((**joint).clone(), joint.natural_interval())),
@@ -848,7 +1033,10 @@ impl BeadJoint {
 ///
 /// Native invalid input for a part not given.
 fn part<'a>(parts: &'a [&mut Brep], i: usize) -> Result<&'a Brep> {
-    parts.get(i).map(|p| &**p).ok_or_else(|| SolidError::invalid_input(OP, "a joint names a part that is not given"))
+    parts
+        .get(i)
+        .map(|p| &**p)
+        .ok_or_else(|| SolidError::invalid_input(OP, "a joint names a part that is not given"))
 }
 
 /// Part `i` of `parts`, for a classification that leaves it as it came in.
@@ -857,7 +1045,10 @@ fn part<'a>(parts: &'a [&mut Brep], i: usize) -> Result<&'a Brep> {
 ///
 /// Native invalid input for a part not given.
 fn part_mut<'a>(parts: &'a mut [&mut Brep], i: usize) -> Result<&'a mut Brep> {
-    parts.get_mut(i).map(|p| &mut **p).ok_or_else(|| SolidError::invalid_input(OP, "a joint names a part that is not given"))
+    parts
+        .get_mut(i)
+        .map(|p| &mut **p)
+        .ok_or_else(|| SolidError::invalid_input(OP, "a joint names a part that is not given"))
 }
 
 /// Bead ends that meet ([`corner_beads`]): the point, each end as its joint's index and
@@ -907,7 +1098,10 @@ pub fn beads_among(
 ) -> Result<Brep> {
     use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
     if joints.is_empty() || sizes.len() != joints.len() {
-        return Err(SolidError::invalid_input(OP, "beads take joints and one size per joint"));
+        return Err(SolidError::invalid_input(
+            OP,
+            "beads take joints and one size per joint",
+        ));
     }
     for (i, joint) in joints.iter().enumerate() {
         for b in joint.bodies() {
@@ -960,19 +1154,35 @@ pub fn beads_among(
     numbers.dedup();
     let mut found: Vec<Corner> = Vec::new();
     for n in numbers {
-        let members: Vec<(usize, bool, Point3)> = found_ends.iter().zip(&group).filter(|&(_, &g)| g == n).map(|(&e, _)| e).collect();
+        let members: Vec<(usize, bool, Point3)> = found_ends
+            .iter()
+            .zip(&group)
+            .filter(|&(_, &g)| g == n)
+            .map(|(&e, _)| e)
+            .collect();
         // the corner's point: the least of its ends by x, then y, then z, whatever their order
-        let Some(at) = members.iter().map(|e| e.2).min_by(|p, q| (p.x, p.y, p.z).partial_cmp(&(q.x, q.y, q.z)).unwrap_or(core::cmp::Ordering::Equal))
-        else {
+        let Some(at) = members.iter().map(|e| e.2).min_by(|p, q| {
+            (p.x, p.y, p.z)
+                .partial_cmp(&(q.x, q.y, q.z))
+                .unwrap_or(core::cmp::Ordering::Equal)
+        }) else {
             continue;
         };
         let site = Site::point(at);
         // ends linked through others but not all within the tolerance of each other: refused,
         // not joined as one corner or split by the joints' order
-        if members.iter().any(|a| members.iter().any(|b| a.2.distance(b.2) > WELD_FIT_TOLERANCE)) {
+        if members.iter().any(|a| {
+            members
+                .iter()
+                .any(|b| a.2.distance(b.2) > WELD_FIT_TOLERANCE)
+        }) {
             return Err(not_built_at(site));
         }
-        found.push(Corner { at, ends: members.iter().map(|e| (e.0, e.1)).collect(), site });
+        found.push(Corner {
+            at,
+            ends: members.iter().map(|e| (e.0, e.1)).collect(),
+            site,
+        });
     }
     let mut corners = Vec::new();
     for c in found {
@@ -1002,9 +1212,18 @@ pub fn beads_among(
 ///
 /// [`BlendFailure::SizeBelowResolution`] for the first such leg.
 fn below_resolution(legs: [f64; 2], resolution: f64) -> Result<()> {
-    match legs.into_iter().find(|&s| !is_radius_supported(s, resolution)) {
+    match legs
+        .into_iter()
+        .find(|&s| !is_radius_supported(s, resolution))
+    {
         None => Ok(()),
-        Some(size) => Err(SolidError::blend(OP, BlendFailure::SizeBelowResolution { size, tolerance: resolution })),
+        Some(size) => Err(SolidError::blend(
+            OP,
+            BlendFailure::SizeBelowResolution {
+                size,
+                tolerance: resolution,
+            },
+        )),
     }
 }
 
@@ -1034,7 +1253,8 @@ fn planar_and_foot(
     let pair_of = |i: usize| pairs.get(i).copied().flatten();
     let (mut planar, mut foot) = (Vec::new(), Vec::new());
     for (i, (&e, size)) in edges.iter().zip(sizes).enumerate() {
-        let exact = matches!(size, ChamferSize::Distances(_)) && FootBlend::of_edge(k, target, e, pair_of(i))?.is_planar();
+        let exact = matches!(size, ChamferSize::Distances(_))
+            && FootBlend::of_edge(k, target, e, pair_of(i))?.is_planar();
         if exact {
             planar.push(i);
         } else {
@@ -1049,7 +1269,11 @@ fn planar_and_foot(
                 picked.0.push(e);
                 picked.1.push(size);
                 picked.2.push(pair_of(i));
-                picked.3.push(BeadJoint::Edge { body: 0, edge: e, pair: pair_of(i) });
+                picked.3.push(BeadJoint::Edge {
+                    body: 0,
+                    edge: e,
+                    pair: pair_of(i),
+                });
             }
         }
         picked
@@ -1059,7 +1283,14 @@ fn planar_and_foot(
         let (pe, ps, pp, _) = pick(&planar);
         match beads_apart(k, target, &pe, &ps, sagitta, &pp) {
             Ok(beads) => bodies.extend(beads),
-            Err(refused) if matches!(refused.failure().map(|f| &f.reason), Some(Reason::Blend(BlendFailure::WeldNotBuilt(WeldGap::ObtuseToe)))) => {
+            Err(refused)
+                if matches!(
+                    refused.failure().map(|f| &f.reason),
+                    Some(Reason::Blend(BlendFailure::WeldNotBuilt(
+                        WeldGap::ObtuseToe
+                    )))
+                ) =>
+            {
                 foot.append(&mut planar);
                 foot.sort_unstable();
             }
@@ -1070,14 +1301,32 @@ fn planar_and_foot(
                 let mut all = planar.clone();
                 all.extend_from_slice(&foot);
                 let (_, asz, _, aj) = pick(&all);
-                return Err(smallest_sagitta_fit(k, &[&mut *target], &aj, &asz, last, &[BeadSpan::WHOLE], sagitta, refused));
+                return Err(smallest_sagitta_fit(
+                    k,
+                    &[&mut *target],
+                    &aj,
+                    &asz,
+                    last,
+                    &[BeadSpan::WHOLE],
+                    sagitta,
+                    refused,
+                ));
             }
         }
     }
     if !foot.is_empty() {
         let (_, fs, _, fj) = pick(&foot);
         let square = [BeadEnd::Square; 2];
-        bodies.push(beads_together(k, &mut [&mut *target], &fj, &fs, sagitta, &[], square, &[])?);
+        bodies.push(beads_together(
+            k,
+            &mut [&mut *target],
+            &fj,
+            &fs,
+            sagitta,
+            &[],
+            square,
+            &[],
+        )?);
     }
     let mut body: Option<Brep> = None;
     for bead in bodies {
@@ -1086,7 +1335,9 @@ fn planar_and_foot(
             Some(joined) => crate::boolean::api_brep::boolean_union(k, joined, bead)?,
         });
     }
-    body.ok_or_else(|| SolidError::invalid_input(OP, "a weld bead takes edges and one size per edge"))
+    body.ok_or_else(|| {
+        SolidError::invalid_input(OP, "a weld bead takes edges and one size per edge")
+    })
 }
 
 /// The beads along `joints` in one body, none of them meeting at a corner ([`bead_body`],
@@ -1108,9 +1359,12 @@ fn beads_together(
     ends: [BeadEnd; 2],
     behind: &[Vec<WallCut>],
 ) -> Result<Brep> {
-    use crate::blend::foot_blend::{BeadWeld, WELD_FIT_TOLERANCE, close_bead_body};
-    let spans =
-        if spans.is_empty() { vec![BeadSpan::new(0.0, 1.0)?] } else { BeadSpan::along(&spans.iter().map(|s| (s.from, s.to)).collect::<Vec<_>>())? };
+    use crate::blend::foot_blend::{close_bead_body, BeadWeld, WELD_FIT_TOLERANCE};
+    let spans = if spans.is_empty() {
+        vec![BeadSpan::new(0.0, 1.0)?]
+    } else {
+        BeadSpan::along(&spans.iter().map(|s| (s.from, s.to)).collect::<Vec<_>>())?
+    };
     let tol = WELD_FIT_TOLERANCE;
     let mut body = Brep::new_with_infinite_region()?;
     body.set_editing_enabled(true);
@@ -1123,13 +1377,17 @@ fn beads_together(
     let mut resolutions = Vec::new();
     for (i, (joint, size)) in joints.iter().zip(sizes).enumerate() {
         let ChamferSize::Distances(legs) = *size else {
-            return Err(SolidError::invalid_input(OP, "a weld bead's size is its two legs"));
+            return Err(SolidError::invalid_input(
+                OP,
+                "a weld bead's size is its two legs",
+            ));
         };
         let blend = joint.blend(k, parts)?;
         let resolution = joint.resolution(parts)?;
         match joint {
             BeadJoint::Edge { edge: e, .. } => {
-                setback_below_resolution(OP, *e, legs, resolution).map_err(|refused| refused.or_at(Site::edge(TargetEdge::of_target(*e))))?;
+                setback_below_resolution(OP, *e, legs, resolution)
+                    .map_err(|refused| refused.or_at(Site::edge(TargetEdge::of_target(*e))))?;
             }
             BeadJoint::Faces { .. } => below_resolution(legs, resolution)?,
         }
@@ -1139,10 +1397,22 @@ fn beads_together(
         let params = span_parameters(k, &blend, &spans)?;
         let excused = |p: Point3| cuts.iter().any(|c| c.holds(p, slack));
         match joint {
-            BeadJoint::Edge { body, .. } => blend.toes_on_faces_except(k, part_mut(parts, *body)?, legs, &params, ends, &excused)?,
-            BeadJoint::Faces { bodies: [a, b], .. } => {
-                blend.toes_on_bodies_except(k, [part(parts, *a)?, part(parts, *b)?], legs, &params, ends, &excused)?
-            }
+            BeadJoint::Edge { body, .. } => blend.toes_on_faces_except(
+                k,
+                part_mut(parts, *body)?,
+                legs,
+                &params,
+                ends,
+                &excused,
+            )?,
+            BeadJoint::Faces { bodies: [a, b], .. } => blend.toes_on_bodies_except(
+                k,
+                [part(parts, *a)?, part(parts, *b)?],
+                legs,
+                &params,
+                ends,
+                &excused,
+            )?,
         }
         // an arc only on supports where its bound is proved: refused here, before any
         // joint's sagitta is read against its size (a convex arc straight between two
@@ -1171,7 +1441,10 @@ fn beads_together(
         for (j, &p) in params.iter().enumerate() {
             let caps = [!(across && j == 0), !(across && j + 1 == params.len())];
             let [start, end] = ends;
-            let shapes = [if caps[0] { start } else { BeadEnd::Square }, if caps[1] { end } else { BeadEnd::Square }];
+            let shapes = [
+                if caps[0] { start } else { BeadEnd::Square },
+                if caps[1] { end } else { BeadEnd::Square },
+            ];
             match blend.add_span_capped(k, &mut body, legs, sagitta, tol, p, shapes, caps) {
                 Ok(faces) => made.extend(faces),
                 // a refusal's size over all of the joint's spans, not the failed one's alone,
@@ -1179,12 +1452,19 @@ fn beads_together(
                 Err(refused) => {
                     let refused = blend.fit_over(k, legs, sagitta, params, refused)?;
                     let refused = no_leg_below_resolution(resolution, refused);
-                    let refused = smallest_sagitta_fit(k, parts, joints, sizes, i, &spans, sagitta, refused);
+                    let refused =
+                        smallest_sagitta_fit(k, parts, joints, sizes, i, &spans, sagitta, refused);
                     return Err(ends_at_sagitta_fit(k, &built, sagitta, ends, refused));
                 }
             }
         }
-        let weld = BeadWeld { legs, sagitta, spans: params.clone(), ends, tol };
+        let weld = BeadWeld {
+            legs,
+            sagitta,
+            spans: params.clone(),
+            ends,
+            tol,
+        };
         defined.push((made, weld));
     }
     close_bead_body(k, &mut body, tol)?;
@@ -1204,11 +1484,20 @@ type JointBlend = ([f64; 2], crate::blend::foot_blend::FootBlend, Vec<[f64; 2]>)
 /// its place (#23931). An end's zone is the bead's height (a taper) or reach (a rounded end),
 /// which the sagitta changes, so a fit that builds no span is not named. Every joint is
 /// checked: a retry builds them all at the fit.
-fn ends_at_sagitta_fit(k: &Kernel, joints: &[JointBlend], sagitta: f64, ends: [BeadEnd; 2], refused: SolidError) -> SolidError {
+fn ends_at_sagitta_fit(
+    k: &Kernel,
+    joints: &[JointBlend],
+    sagitta: f64,
+    ends: [BeadEnd; 2],
+    refused: SolidError,
+) -> SolidError {
     if ends == [BeadEnd::Square; 2] {
         return refused;
     }
-    let Some(fit) = refused.fit().filter(|f| matches!(f.measure, FitMeasure::Sagitta)) else {
+    let Some(fit) = refused
+        .fit()
+        .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
+    else {
         return refused;
     };
     let at = fit.size.copysign(sagitta);
@@ -1231,11 +1520,10 @@ fn no_leg_below_resolution(tolerance: f64, refused: SolidError) -> SolidError {
         SolidError::Failed(failure) => failure,
         other => return other,
     };
-    if let Some(fit) = failure.fit
-        && matches!(fit.measure, FitMeasure::Leg)
-        && !is_radius_supported(fit.size, tolerance)
-    {
-        failure.fit = None;
+    if let Some(fit) = failure.fit {
+        if matches!(fit.measure, FitMeasure::Leg) && !is_radius_supported(fit.size, tolerance) {
+            failure.fit = None;
+        }
     }
     SolidError::Failed(failure)
 }
@@ -1265,7 +1553,10 @@ fn smallest_sagitta_fit(
         SolidError::Failed(failure) => failure,
         other => return other,
     };
-    let Some(mut fit) = failure.fit.filter(|f| matches!(f.measure, FitMeasure::Sagitta)) else {
+    let Some(mut fit) = failure
+        .fit
+        .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
+    else {
         return SolidError::Failed(failure);
     };
     for (joint, size) in joints.iter().zip(sizes).skip(at + 1) {
@@ -1301,7 +1592,11 @@ fn smallest_sagitta_fit(
 /// # Errors
 ///
 /// A failure where a parameter at a length is not found; those of the lengths.
-fn span_parameters(k: &Kernel, blend: &crate::blend::foot_blend::FootBlend, spans: &[BeadSpan]) -> Result<Vec<[f64; 2]>> {
+fn span_parameters(
+    k: &Kernel,
+    blend: &crate::blend::foot_blend::FootBlend,
+    spans: &[BeadSpan],
+) -> Result<Vec<[f64; 2]>> {
     let (lo, hi) = (blend.interval().min(), blend.interval().max());
     let curve = Curve::from(blend.leader().clone());
     let length = curve.length(k, blend.interval(), LENGTH_ACCURACY)?;
@@ -1332,7 +1627,11 @@ fn span_parameters(k: &Kernel, blend: &crate::blend::foot_blend::FootBlend, span
 /// # Errors
 ///
 /// Those of the edge uses.
-fn bead_faces(target: &Brep, edge_id: EdgeId, pair: Option<[FaceId; 2]>) -> Result<Option<[FaceId; 2]>> {
+fn bead_faces(
+    target: &Brep,
+    edge_id: EdgeId,
+    pair: Option<[FaceId; 2]>,
+) -> Result<Option<[FaceId; 2]>> {
     if pair.is_some() {
         return Ok(pair);
     }
@@ -1347,10 +1646,10 @@ fn bead_faces(target: &Brep, edge_id: EdgeId, pair: Option<[FaceId; 2]>) -> Resu
 fn edge_faces(target: &Brep, edge_id: EdgeId) -> Result<Vec<FaceId>> {
     let mut faces = Vec::new();
     for eu in edge::edgeuses(target, edge_id, None, None)? {
-        if let Some(f) = crate::topology::edgeuse::p1::face(target, eu)?
-            && !faces.contains(&f)
-        {
-            faces.push(f);
+        if let Some(f) = crate::topology::edgeuse::p1::face(target, eu)? {
+            if !faces.contains(&f) {
+                faces.push(f);
+            }
         }
     }
     Ok(faces)
@@ -1379,9 +1678,18 @@ fn square_to(dir: Vec3) -> Result<[Vec3; 2]> {
 ///
 /// Native invalid input for spans out of order or overlapping ([`BeadSpan`]) or an edge with
 /// no curve; those of the edge's arc length.
-pub fn span_lengths(k: &Kernel, target: &Brep, edge_id: EdgeId, spans: &[BeadSpan]) -> Result<Vec<f64>> {
+pub fn span_lengths(
+    k: &Kernel,
+    target: &Brep,
+    edge_id: EdgeId,
+    spans: &[BeadSpan],
+) -> Result<Vec<f64>> {
     let spans = BeadSpan::along(&spans.iter().map(|s| (s.from, s.to)).collect::<Vec<_>>())?;
-    let curve = target.edge(edge_id)?.curve.as_ref().ok_or_else(|| SolidError::invalid_input(OP, "an edge with no curve"))?;
+    let curve = target
+        .edge(edge_id)?
+        .curve
+        .as_ref()
+        .ok_or_else(|| SolidError::invalid_input(OP, "an edge with no curve"))?;
     let length = curve.length(k, &edge::interval(target, edge_id)?, LENGTH_ACCURACY)?;
     Ok(spans.iter().map(|s| length * s.share()).collect())
 }
@@ -1403,12 +1711,21 @@ struct CornerEnd {
 impl CornerEnd {
     /// Its supports' faces, each with the part it is on.
     fn faces(&self) -> Vec<(usize, FaceId)> {
-        self.blend.sides().iter().zip(self.bodies).filter_map(|(s, b)| s.face.map(|f| (b, f))).collect()
+        self.blend
+            .sides()
+            .iter()
+            .zip(self.bodies)
+            .filter_map(|(s, b)| s.face.map(|f| (b, f)))
+            .collect()
     }
 
     /// Which support of this bead is on `face` (a part and its face).
     fn side_on(&self, face: (usize, FaceId)) -> Option<usize> {
-        self.blend.sides().iter().zip(self.bodies).position(|(s, b)| b == face.0 && s.face == Some(face.1))
+        self.blend
+            .sides()
+            .iter()
+            .zip(self.bodies)
+            .position(|(s, b)| b == face.0 && s.face == Some(face.1))
     }
 
     /// The unit direction from the root to the foot on support `i`.
@@ -1424,7 +1741,10 @@ impl CornerEnd {
 
     /// Whether support `i` is a plane.
     fn planar(&self, i: usize) -> bool {
-        self.blend.sides().get(i).is_some_and(|s| matches!(s.surface.kind(), SurfaceKind::Plane(_)))
+        self.blend
+            .sides()
+            .get(i)
+            .is_some_and(|s| matches!(s.surface.kind(), SurfaceKind::Plane(_)))
     }
 }
 
@@ -1463,7 +1783,10 @@ impl WallCut {
     fn holds(&self, p: Point3, slack: f64) -> bool {
         let d = p - self.o;
         let (depth, side) = (d.dot(self.n), 2.0 * self.reach + slack);
-        depth > -slack && depth <= self.reach + slack && d.dot(self.x).abs() <= side && d.dot(self.y).abs() <= side
+        depth > -slack
+            && depth <= self.reach + slack
+            && d.dot(self.x).abs() <= side
+            && d.dot(self.y).abs() <= side
     }
 }
 
@@ -1485,12 +1808,20 @@ impl Profile {
             let v = p - at;
             at + v * cos + axis.cross(v) * sin + axis * (axis.dot(v) * (1.0 - cos))
         };
-        Self { root: turn(self.root), points: self.points.iter().map(|&p| turn(p)).collect(), weights: self.weights.clone() }
+        Self {
+            root: turn(self.root),
+            points: self.points.iter().map(|&p| turn(p)).collect(),
+            weights: self.weights.clone(),
+        }
     }
 
     /// Point `i`'s weight: 1 for a chord (no weights) and for a weight not stored.
     fn weight(&self, i: usize) -> f64 {
-        self.weights.get(i).copied().filter(|w| *w > 0.0).unwrap_or(1.0)
+        self.weights
+            .get(i)
+            .copied()
+            .filter(|w| *w > 0.0)
+            .unwrap_or(1.0)
     }
 }
 
@@ -1557,7 +1888,7 @@ fn corner_beads(
     ends: [BeadEnd; 2],
     corners: &[Corner],
 ) -> Result<Brep> {
-    use crate::blend::foot_blend::{WELD_FIT_TOLERANCE, normal_at};
+    use crate::blend::foot_blend::{normal_at, WELD_FIT_TOLERANCE};
     let mut cuts: Vec<Vec<WallCut>> = vec![Vec::new(); joints.len()];
     let mut pieces: Vec<Brep> = Vec::new();
     for c in corners {
@@ -1573,23 +1904,51 @@ fn corner_beads(
                 return Err(defect("a corner listed a joint index with no joint or no size, though its indices come from the joints given"));
             };
             let ChamferSize::Distances(legs) = *size else {
-                return Err(SolidError::invalid_input(OP, "a weld bead's size is its two legs"));
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a weld bead's size is its two legs",
+                ));
             };
             let blend = joint.blend(k, parts)?;
             // a square end only: ends[0] at the start of the span, ends[1] at its end
             if !matches!(if at_start { ends[0] } else { ends[1] }, BeadEnd::Square) {
                 return Err(refuse());
             }
-            let length = Curve::from(blend.leader().clone()).length(k, blend.interval(), LENGTH_ACCURACY)?;
-            let t = if at_start { blend.interval().min() } else { blend.interval().max() };
+            let length =
+                Curve::from(blend.leader().clone()).length(k, blend.interval(), LENGTH_ACCURACY)?;
+            let t = if at_start {
+                blend.interval().min()
+            } else {
+                blend.interval().max()
+            };
             let station = blend.station(k, t, legs, None)?;
-            let away = if at_start { station.tangent } else { -station.tangent };
-            corner.push((CornerEnd { blend, bodies: joint.bodies(), t, station, away }, legs, length));
+            let away = if at_start {
+                station.tangent
+            } else {
+                -station.tangent
+            };
+            corner.push((
+                CornerEnd {
+                    blend,
+                    bodies: joint.bodies(),
+                    t,
+                    station,
+                    away,
+                },
+                legs,
+                length,
+            ));
         }
         // the unit normal of support `i` of a corner's bead end at `uv`
         let normal = |k: &Kernel, e: &CornerEnd, i: usize, uv: Point2| -> Result<Vec3> {
-            let side = e.blend.sides().get(i).ok_or_else(|| defect("a corner's bead end had no support of an index its own faces gave"))?;
-            normal_at(k, &side.surface, uv)?.ok_or_else(|| defect("a support's surface had no normal at a foot just solved on it"))?.unitize()
+            let side = e.blend.sides().get(i).ok_or_else(|| {
+                defect("a corner's bead end had no support of an index its own faces gave")
+            })?;
+            normal_at(k, &side.surface, uv)?
+                .ok_or_else(|| {
+                    defect("a support's surface had no normal at a foot just solved on it")
+                })?
+                .unitize()
         };
         // how far the foot on support `w` of a corner's bead end stands off the normal of its
         // support `j` (the floor) through the root: `leg sin(delta)` for a wall `delta` off
@@ -1613,9 +1972,12 @@ fn corner_beads(
             let rise = foot - e.station.root;
             Ok((rise - axis * rise.dot(axis)).length())
         };
-        let pairs: Vec<(usize, usize)> = (0..corner.len()).flat_map(|a| ((a + 1)..corner.len()).map(move |b| (a, b))).collect();
+        let pairs: Vec<(usize, usize)> = (0..corner.len())
+            .flat_map(|a| ((a + 1)..corner.len()).map(move |b| (a, b)))
+            .collect();
         for (a, b) in pairs {
-            let (Some((ea, legs_a, _)), Some((eb, legs_b, _))) = (corner.get(a), corner.get(b)) else {
+            let (Some((ea, legs_a, _)), Some((eb, legs_b, _))) = (corner.get(a), corner.get(b))
+            else {
                 return Err(defect("a pair of a corner's beads named an end the corner does not hold, though the pairs are built from its ends"));
             };
             // Two edges running on smoothly (a tangent line and arc, or two collinear pieces)
@@ -1631,7 +1993,11 @@ fn corner_beads(
             }
             // the face both beads lie on (the floor), and each bead's other face (its wall)
             let faces_a = ea.faces();
-            let common: Vec<(usize, FaceId)> = eb.faces().into_iter().filter(|f| faces_a.contains(f)).collect();
+            let common: Vec<(usize, FaceId)> = eb
+                .faces()
+                .into_iter()
+                .filter(|f| faces_a.contains(f))
+                .collect();
             let [face] = common[..] else {
                 return Err(refuse());
             };
@@ -1670,7 +2036,10 @@ fn corner_beads(
                     }
                     // each bead is cut by a block sized from its own legs: its part behind
                     // the other's wall runs at most `lead / sine` along it from the vertex
-                    for (me, cut_end, wall_end, w, u) in [(ia, (legs_a, a), eb, wb_dir, ub), (ib, (legs_b, b), ea, wa_dir, ua)] {
+                    for (me, cut_end, wall_end, w, u) in [
+                        (ia, (legs_a, a), eb, wb_dir, ub),
+                        (ib, (legs_b, b), ea, wa_dir, ua),
+                    ] {
                         let (legs, own) = cut_end;
                         let length = corner.get(own).map_or(0.0, |c| c.2);
                         let lead = legs[0].max(legs[1]) + sagitta.abs();
@@ -1703,7 +2072,11 @@ fn corner_beads(
                     .copied()
                     .ok_or_else(|| defect("a corner's bead end had no root parameters on its floor, though every station is built with both"))?;
                 let axis = normal(k, ea, ja, root_uv)?;
-                let ax = if ua.cross(ub).dot(axis) >= 0.0 { axis } else { -axis };
+                let ax = if ua.cross(ub).dot(axis) >= 0.0 {
+                    axis
+                } else {
+                    -axis
+                };
                 // each wall's foot over the root along the floor's normal, the two feet's
                 // offsets from it together within the weld's fit tolerance: the wall's rung
                 // sweeps a cone about the axis, which stays within that of the walls' corner
@@ -1721,13 +2094,20 @@ fn corner_beads(
                 // the axis also stands lower)
                 let angle = det::acos(ua.dot(ub).clamp(-1.0, 1.0));
                 let profile = |e: &CornerEnd, legs: [f64; 2], floor: usize| -> Result<Profile> {
-                    let (mut points, mut weights) = e.blend.end_section(k, e.t, legs, sagitta)?.control_polygon()?;
+                    let (mut points, mut weights) = e
+                        .blend
+                        .end_section(k, e.t, legs, sagitta)?
+                        .control_polygon()?;
                     // from the floor's foot to the wall's
                     if floor != 0 {
                         points.reverse();
                         weights.reverse();
                     }
-                    Ok(Profile { root: e.station.root, points, weights })
+                    Ok(Profile {
+                        root: e.station.root,
+                        points,
+                        weights,
+                    })
                 };
                 let turned = profile(ea, *legs_a, ja)?.turned(ea.station.root, ax, angle);
                 let receiving = profile(eb, *legs_b, jb)?;
@@ -1759,7 +2139,10 @@ fn corner_beads(
         }
     }
     // the beads that meet no other in one body, as without corners
-    let at_corner: Vec<usize> = corners.iter().flat_map(|c| c.ends.iter().map(|e| e.0)).collect();
+    let at_corner: Vec<usize> = corners
+        .iter()
+        .flat_map(|c| c.ends.iter().map(|e| e.0))
+        .collect();
     let (mut free_joints, mut free_sizes) = (Vec::new(), Vec::new());
     for (i, (joint, &size)) in joints.iter().zip(sizes).enumerate() {
         if !at_corner.contains(&i) {
@@ -1767,16 +2150,36 @@ fn corner_beads(
             free_sizes.push(size);
         }
     }
-    let mut joined: Option<Brep> =
-        if free_joints.is_empty() { None } else { Some(beads_together(k, parts, &free_joints, &free_sizes, sagitta, &[], ends, &[])?) };
+    let mut joined: Option<Brep> = if free_joints.is_empty() {
+        None
+    } else {
+        Some(beads_together(
+            k,
+            parts,
+            &free_joints,
+            &free_sizes,
+            sagitta,
+            &[],
+            ends,
+            &[],
+        )?)
+    };
     // each bead at a corner alone, cut at the walls it runs into, then all joined
     for (i, (joint, size)) in joints.iter().zip(sizes).enumerate() {
         if !at_corner.contains(&i) {
             continue;
         }
         let mine = cuts.get(i).cloned().unwrap_or_default();
-        let mut bead =
-            beads_together(k, parts, core::slice::from_ref(joint), core::slice::from_ref(size), sagitta, &[], ends, core::slice::from_ref(&mine))?;
+        let mut bead = beads_together(
+            k,
+            parts,
+            core::slice::from_ref(joint),
+            core::slice::from_ref(size),
+            sagitta,
+            &[],
+            ends,
+            core::slice::from_ref(&mine),
+        )?;
         for cut in &mine {
             let block = wall_block(k, cut)?;
             bead = boolean_difference(k, bead, block)?;
@@ -1786,7 +2189,9 @@ fn corner_beads(
             Some(body) => crate::boolean::api_brep::boolean_union(k, body, bead)?,
         });
     }
-    let mut body = joined.ok_or_else(|| defect("a corner joined no bead, though it is built only for two or more ends"))?;
+    let mut body = joined.ok_or_else(|| {
+        defect("a corner joined no bead, though it is built only for two or more ends")
+    })?;
     for piece in pieces {
         body = crate::boolean::api_brep::boolean_union(k, body, piece)?;
     }
@@ -1801,10 +2206,17 @@ fn corner_beads(
 fn wall_block(k: &mut Kernel, cut: &WallCut) -> Result<Brep> {
     let (o, x, y) = (cut.o, cut.x, cut.y);
     let h = 2.0 * cut.reach;
-    let corners = [o - x * h - y * h, o + x * h - y * h, o + x * h + y * h, o - x * h + y * h];
+    let corners = [
+        o - x * h - y * h,
+        o + x * h - y * h,
+        o + x * h + y * h,
+        o - x * h + y * h,
+    ];
     let mut sides = Vec::with_capacity(4);
     for (i, &p) in corners.iter().enumerate() {
-        let q = corners.get((i + 1) % 4).copied().ok_or_else(|| defect("a wall block's square lost a corner while its sides were walked"))?;
+        let q = corners.get((i + 1) % 4).copied().ok_or_else(|| {
+            defect("a wall block's square lost a corner while its sides were walked")
+        })?;
         sides.push(Curve::from(create_line_segment(p, q)?));
     }
     let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
@@ -1813,12 +2225,16 @@ fn wall_block(k: &mut Kernel, cut: &WallCut) -> Result<Brep> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Profile, turned_gap};
+    use super::{turned_gap, Profile};
     use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
     use crate::geom::vector3d::{Point3, Vec3};
 
     fn profile(points: &[Point3], weights: &[f64]) -> Profile {
-        Profile { root: Point3::new(0.0, 0.0, 0.0), points: points.to_vec(), weights: weights.to_vec() }
+        Profile {
+            root: Point3::new(0.0, 0.0, 0.0),
+            points: points.to_vec(),
+            weights: weights.to_vec(),
+        }
     }
 
     /// A square wrap: the floor `z = 0`, the first bead's floor foot along `x` turned a quarter
@@ -1827,9 +2243,27 @@ mod tests {
     #[test]
     fn a_profile_turned_onto_its_twin_meets_it() {
         let w = [1.0, 0.8, 1.0];
-        let first = profile(&[Point3::new(5.0, 0.0, 0.0), Point3::new(3.0, 0.0, 3.0), Point3::new(0.0, 0.0, 5.0)], &w);
-        let second = profile(&[Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, 3.0, 3.0), Point3::new(0.0, 0.0, 5.0)], &w);
-        let turned = first.turned(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), core::f64::consts::FRAC_PI_2);
+        let first = profile(
+            &[
+                Point3::new(5.0, 0.0, 0.0),
+                Point3::new(3.0, 0.0, 3.0),
+                Point3::new(0.0, 0.0, 5.0),
+            ],
+            &w,
+        );
+        let second = profile(
+            &[
+                Point3::new(0.0, 5.0, 0.0),
+                Point3::new(0.0, 3.0, 3.0),
+                Point3::new(0.0, 0.0, 5.0),
+            ],
+            &w,
+        );
+        let turned = first.turned(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            core::f64::consts::FRAC_PI_2,
+        );
         let gap = turned_gap(&turned, &second);
         assert!(gap.is_some_and(|g| g < 1e-9), "{gap:?}");
         // the same points with other weights: the weights' spread over the reach
@@ -1846,8 +2280,14 @@ mod tests {
     #[test]
     fn a_wall_foot_off_the_axis_and_low_is_caught_by_the_gap() {
         let low = (0.01_f64 * 0.01 - 0.0099 * 0.0099).sqrt();
-        let turned = profile(&[Point3::new(0.01, 0.0, 0.0), Point3::new(-0.0099, 0.0, low)], &[]);
-        let receiving = profile(&[Point3::new(0.01, 0.0, 0.0), Point3::new(0.0, 0.0, 0.01)], &[]);
+        let turned = profile(
+            &[Point3::new(0.01, 0.0, 0.0), Point3::new(-0.0099, 0.0, low)],
+            &[],
+        );
+        let receiving = profile(
+            &[Point3::new(0.01, 0.0, 0.0), Point3::new(0.0, 0.0, 0.01)],
+            &[],
+        );
         let gap = turned_gap(&turned, &receiving).unwrap_or(0.0);
         assert!(gap > WELD_FIT_TOLERANCE, "{gap}");
         assert!((gap - 0.0131).abs() < 1e-4, "{gap}");

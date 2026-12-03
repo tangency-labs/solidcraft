@@ -12019,7 +12019,6 @@ fn hem_panel(s: &mut Session) {
 /// volume can't see this: the faces of two panels that pass through each other still bound the
 /// sum of their volumes.
 fn panel_overlaps(s: &Session, at: &[[f64; 3]], within: f64, step: f64) -> Vec<String> {
-    use solidcraft_develop::prelude::*;
     let sh = &s.model.state().surface_sheets[0];
     let t = sh.thickness;
     let places = sh.folded_places().expect("the sheet folds");
@@ -12040,12 +12039,12 @@ fn panel_overlaps(s: &Session, at: &[[f64; 3]], within: f64, step: f64) -> Vec<S
         }
         odd
     };
-    let flat: Vec<(usize, solidcraft_develop::Rigid3, Vec<(f64, f64)>)> = sh
+    let flat: Vec<(usize, solidcraft_feature_sheet_metal::Rigid3, Vec<(f64, f64)>)> = sh
         .sheet
         .panels
         .iter()
         .enumerate()
-        .filter(|(_, p)| matches!(p.surface, solidcraft_develop::Surface::Plane))
+        .filter(|(_, p)| matches!(p.surface, solidcraft_feature_sheet_metal::Surface::Plane))
         .filter_map(|(i, p)| {
             let poly = p.region.outer.segs.iter().map(|g| g.start()).map(|v| (v.x, v.y)).collect();
             Some((i, places.get(i).copied().flatten()?, poly))
