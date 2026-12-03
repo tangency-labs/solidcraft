@@ -8321,29 +8321,30 @@ fn revolved_spline_adapter_outside_shell_and_wall_offset() {
 
     // Independent mathematical volume oracle: exact cylinders + fine frustum integral of the
     // exact parallel curve `(r(t), z(t)) + d * n(t)` along the cubic Bézier transition.
+    let sqrt_approx = |s: f64| -> f64 {
+        let mut x = s;
+        for _ in 0..32 {
+            x = 0.5 * (x + s / x);
+        }
+        x
+    };
     let expected_volume = |d: f64| -> f64 {
-        let v_cyl = PI * ((25.0 + d).powi(2) * 20.0 + (15.0 + d).powi(2) * 20.0);
+        let r_bot = 25.0 + d;
+        let r_top = 15.0 + d;
+        let v_cyl = PI * (r_bot * r_bot * 20.0 + r_top * r_top * 20.0);
         let steps = 4000_usize;
         let eval_off = |i: usize| -> (f64, f64) {
             let t = i as f64 / steps as f64;
             let u = 1.0 - t;
-            let r = u.powi(3) * p0[0]
-                + 3.0 * u.powi(2) * t * p1[0]
-                + 3.0 * u * t.powi(2) * p2[0]
-                + t.powi(3) * p3[0];
-            let z = u.powi(3) * p0[1]
-                + 3.0 * u.powi(2) * t * p1[1]
-                + 3.0 * u * t.powi(2) * p2[1]
-                + t.powi(3) * p3[1];
-            let dr = 3.0
-                * (u.powi(2) * (p1[0] - p0[0])
-                    + 2.0 * u * t * (p2[0] - p1[0])
-                    + t.powi(2) * (p3[0] - p2[0]));
-            let dz = 3.0
-                * (u.powi(2) * (p1[1] - p0[1])
-                    + 2.0 * u * t * (p2[1] - p1[1])
-                    + t.powi(2) * (p3[1] - p2[1]));
-            let ds = dr.hypot(dz);
+            let u2 = u * u;
+            let t2 = t * t;
+            let r = u2 * u * p0[0] + 3.0 * u2 * t * p1[0] + 3.0 * u * t2 * p2[0] + t2 * t * p3[0];
+            let z = u2 * u * p0[1] + 3.0 * u2 * t * p1[1] + 3.0 * u * t2 * p2[1] + t2 * t * p3[1];
+            let dr =
+                3.0 * (u2 * (p1[0] - p0[0]) + 2.0 * u * t * (p2[0] - p1[0]) + t2 * (p3[0] - p2[0]));
+            let dz =
+                3.0 * (u2 * (p1[1] - p0[1]) + 2.0 * u * t * (p2[1] - p1[1]) + t2 * (p3[1] - p2[1]));
+            let ds = sqrt_approx(dr * dr + dz * dz);
             (r + d * (dz / ds), z - d * (dr / ds))
         };
         let mut v_spline = 0.0;

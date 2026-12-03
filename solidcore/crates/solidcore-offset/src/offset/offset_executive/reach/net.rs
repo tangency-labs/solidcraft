@@ -2355,23 +2355,22 @@ fn section_quadric_boundary_meets(
     guess: &Cell<Option<[f64; 2]>>,
     boundary_sides: &Cell<Option<[bool; 4]>>,
 ) -> Result<Option<(f64, f64)>> {
-    let sides = match boundary_sides.get() {
-        Some(cached) => cached,
-        None => {
-            let d = net.offset.unwrap_or(0.0);
-            let mut flags = [false; 4];
-            for (slot, side) in flags.iter_mut().zip(BoxSide::ALL) {
-                *slot = crate::offset::construction::sheets::boundary_lies_on_quadric(
-                    &net.nurb,
-                    side,
-                    d,
-                    q,
-                    net.tolerance,
-                )?;
-            }
-            boundary_sides.set(Some(flags));
-            flags
+    let sides = if let Some(cached) = boundary_sides.get() {
+        cached
+    } else {
+        let d = net.offset.unwrap_or(0.0);
+        let mut flags = [false; 4];
+        for (slot, side) in flags.iter_mut().zip(BoxSide::ALL) {
+            *slot = crate::offset::construction::sheets::boundary_lies_on_quadric(
+                &net.nurb,
+                side,
+                d,
+                q,
+                net.tolerance,
+            )?;
         }
+        boundary_sides.set(Some(flags));
+        flags
     };
     if !sides.iter().any(|&ok| ok) {
         return Ok(None);

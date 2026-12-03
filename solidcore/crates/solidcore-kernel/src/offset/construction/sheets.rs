@@ -1122,7 +1122,7 @@ pub fn boundary_lies_on_quadric(
             let ew = patch
                 .w
                 .as_ref()
-                .map_or_else(|| Bernstein2::constant(1.0), &restrict2);
+                .map_or_else(|| Bernstein2::constant(1.0), restrict2);
             (ep, ew, patch)
         })
         .collect();
