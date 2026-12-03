@@ -49,7 +49,8 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
         both_sides: state.both_sides,
         all_around: state.all_around,
         field_weld: state.field_weld,
-        process: (!state.process.is_empty()).then(|| state.process.clone()),
+        process: (!state.process.is_empty() && !state.easter_egg()).then(|| state.process.clone()),
+        easter_egg: state.easter_egg(),
         ..Default::default()
     }
     .symbol()

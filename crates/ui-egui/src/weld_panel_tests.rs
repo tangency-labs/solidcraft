@@ -636,6 +636,22 @@ fn weld_symbol_record_maps_size_contour_sides_flags_and_process() {
 }
 
 #[test]
+fn i_know_a_guy_in_the_process_search_gives_the_easter_egg_on_line_welds_only() {
+    crate::i18n::install();
+    let mut state = WeldPanelState { process_search: " I know a GUY".into(), ..Default::default() };
+    assert!(state.easter_egg());
+    assert_eq!(symbol::record(&state).expect("fillet").tail.as_deref(), Some("I know a guy"));
+    state.weld_type = WeldType::Spot;
+    assert!(!state.easter_egg(), "spot, stud, plug, seam and surfacing ignore it");
+    state.pick_type(WeldType::Butt);
+    assert!(!state.easter_egg(), "a new type clears the search, and the egg with it");
+    state.process_search = "i know a guy".into();
+    assert!(state.easter_egg());
+    state.process_search.clear();
+    assert!(!state.easter_egg(), "clearing the field ends it");
+}
+
+#[test]
 fn weld_symbol_strip_has_iso_a_identification_line_and_arrow() {
     let (defined, _, shapes, _) = symbol_frame(&WeldPanelState::default(), false);
     assert!(defined);
