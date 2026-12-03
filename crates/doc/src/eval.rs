@@ -21886,10 +21886,14 @@ fn off_its_face(st: &ModelState, bi: usize, face: usize, at: Vec3, n: Vec3, off:
 /// Each of `edges`' first face for chamfer `kind` on `body`, named by its outward normal at the
 /// edge's middle: the picked `first_face` where the edge borders it, else the face facing up
 /// most; Flip takes each edge's other face. None for an equal chamfer (it has no first face).
+/// A Surface Chamfer has no pick: its seams' faces facing up most, or the others with Flip.
 fn chamfer_first(body: &kernel::Body, edges: &[Vec3], kind: &FeatureKind) -> Result<Vec<Vec3>> {
     match kind {
         FeatureKind::Chamfer { distance2, angle, flip, first_face, .. } if distance2.is_some() || angle.is_some() => {
             Ok(kernel::chamfer_first_faces(body, edges, first_face.map(Vec3::from), *flip)?)
+        }
+        FeatureKind::SurfaceChamfer { distance2, angle, flip, .. } if distance2.is_some() || angle.is_some() => {
+            Ok(kernel::chamfer_first_faces(body, edges, None, *flip)?)
         }
         _ => Ok(Vec::new()),
     }

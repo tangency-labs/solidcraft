@@ -816,6 +816,7 @@ mod tests {
                         distance2: None,
                         angle: None,
                         flip: false,
+                        first_face: None,
                         body: Some(BodyName(body_name)),
                         tangent_chain: false,
                     },
