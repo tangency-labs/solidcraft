@@ -107,6 +107,14 @@ fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
         let a = curve(sk, p.get("a"), cmd)?;
         let b = curve(sk, p.get("b"), cmd)?;
         before = Some(dof_now(sk));
+        // When a curve meets a projected curve at coinciding endpoints (different point indices),
+        // tie the endpoints with Coincident so the joint stays attached while solving G2.
+        if let Some((pa, pb)) = sk.smooth_ends(a, b)
+            && pa != pb
+            && !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == pa && q == pb) || (p == pb && q == pa)))
+        {
+            add_c(sk, ConstraintKind::Coincident { p: pa, q: pb })?;
+        }
         let id = add_c(sk, ConstraintKind::Smooth { a, b })?;
         residual = residual_of(sk, &id);
         Ok(id)
@@ -691,7 +699,8 @@ fn anchor(sk: &Sketch, k: &ConstraintKind) -> Option<Vec2> {
         Horizontal { l } | Vertical { l } => mid(l),
         SymmetricLines { a, b, .. } => Some((mid(a)? + mid(b)?) * 0.5),
         Parallel { a, .. } | Perpendicular { a, .. } | Collinear { a, .. } | Equal { a, .. } | Concentric { a, .. } | Angle { a, .. } => mid(a),
-        Tangent { a, b } | Smooth { a, b } => {
+        Smooth { a, b } => sk.smooth_ends(a, b).and_then(|(pa, _)| pt(pa)).or_else(|| mid(a)),
+        Tangent { a, b } => {
             // At the shared end when there is one.
             let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends());
             match (ends(a), ends(b)) {

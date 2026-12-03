@@ -287,4 +287,29 @@ fn external_edge_and_vertex_preselection_applies_and_undoes_once() {
     let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
     let p1 = sk.point(sk.resolve_point("p1").unwrap()).unwrap();
     assert!((p1.y - 30.0).abs() < 1e-6, "p1 should align horizontally with corner y=30: {p1:?}");
+
+    // An incompatible external sketch curve (e.g. a circle for Parallel) is not seeded; and if an
+    // incompatible model edge (e.g. a cylinder rim) is seeded into Parallel and rejected on the
+    // next click, the bad seed is cleared so the user is not stuck.
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "name": "Cyl"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 20})).unwrap();
+    let earlier = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [25, 0], "radius": 5, "ids": ["ext_c"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 20})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [10, 4]], "ids": ["l1"], "infer": false, "connect": false})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+
+    h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch: earlier, id: "ext_c".into() }];
+    h.step(&json!({"start": "sketch.constraint.parallel"})).unwrap();
+    assert!(h.app.tool.as_ref().unwrap().picks.is_empty(), "non-line external sketch curve must not seed Parallel");
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    h.app.session.selection = vec![Sel::Edge { body: "Cyl".into(), index: 0, point: Vec3::new(10.0, 0.0, 20.0) }];
+    h.step(&json!({"start": "sketch.constraint.parallel"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().picks.len(), 1);
+    h.step(&json!({"click": {"sketch": [5, 2]}})).unwrap();
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+    assert!(h.app.tool.as_ref().unwrap().picks.is_empty(), "failed external model edge seed must clear instead of staying trapped");
 }

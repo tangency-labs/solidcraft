@@ -135,12 +135,19 @@ fn params_with_axes(
         }
         ("sketch.constraint.horizontal_vertical", [a]) => own_curve(a, active).map(|id| json!({"line": id})),
         // A point and a straight line (a circle's centre and a square's edge, #617): align the
-        // point with the line, in the mode the line's own axis suggests.
+        // point with the line, in the mode the line's own axis suggests. When the line is external,
+        // align with its projected midpoint (Horizontal/Vertical picks the nearer axis after
+        // projection).
         ("sketch.constraint.horizontal_vertical", [a, b]) => {
             if let Some((pt, line)) =
                 point_operand(a, active).zip(own_curve(b, active)).or_else(|| point_operand(b, active).zip(own_curve(a, active)))
             {
                 point_line_alignment(sketch?, &pt, line)
+            } else if let Some((pt, ext_line)) = point_operand(a, active)
+                .zip(external_ref(b, active).and_then(|(v, is_curve)| is_curve.then_some(v)))
+                .or_else(|| point_operand(b, active).zip(external_ref(a, active).and_then(|(v, is_curve)| is_curve.then_some(v))))
+            {
+                Some(json!({"points": [pt, {"midpoint": ext_line}]}))
             } else {
                 alignment_points_in(selection, active).map(|points| json!({"points": points}))
             }

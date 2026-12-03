@@ -4030,6 +4030,9 @@ fn constraints_project_preselected_external_edges_and_vertices() {
         ("sketch.constraint.horizontal_vertical", vec![point("p1"), vertex.clone()]),
         ("sketch.constraint.horizontal", vec![point("p1"), vertex.clone()]),
         ("sketch.constraint.vertical", vec![point("p1"), ext_point.clone()]),
+        ("sketch.constraint.horizontal", vec![point("p1"), ext_curve.clone()]),
+        ("sketch.constraint.vertical", vec![point("p1"), edge.clone()]),
+        ("sketch.constraint.horizontal_vertical", vec![point("p1"), ext_curve.clone()]),
         ("sketch.constraint.symmetry", vec![point("p1"), point("p2"), edge.clone()]),
         ("sketch.constraint.symmetry", vec![point("p1"), edge.clone(), point("p2")]),
         ("sketch.constraint.symmetry", vec![edge.clone(), point("p1"), point("p2")]),
@@ -4056,4 +4059,26 @@ fn constraints_project_preselected_external_edges_and_vertices() {
     run(&mut s, "sketch.constraint.concentric", params);
     let centre = at(&s, "c1.center");
     assert!(centre.dist(Vec2::ZERO) < 1e-6, "circle moved onto cylinder axis: {centre:?}");
+
+    // Curvature (G2) between an active spline and an external edge meeting at an endpoint:
+    // projection creates a distinct point index, so Smooth ties the endpoints and solves cleanly.
+    let (mut s, edge, _, _, _, _) = setup();
+    let sp = ids(&run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 30], [-5, 32], [-10, 36], [-15, 45]]}))["curves"])[0].clone();
+    s.selection = vec![curve(&sp), edge];
+    let params = crate::find_command("sketch.constraint.curvature").unwrap().for_selection(&s).unwrap();
+    let res = run(&mut s, "sketch.constraint.curvature", params);
+    assert_eq!(res["sketch"]["solved"], true, "{res}");
+    let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Smooth { .. })));
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { .. })));
+    // G2 to the horizontal edge y = 30 brings the spline's first two interior control points onto y = 30.
+    let c = sk.curves.iter().find(|c| c.id == sp).unwrap();
+    if let solidcraft_sketch::CurveKind::Spline { pts, .. } = &c.kind {
+        for &pi in &pts[..3] {
+            let pt = sk.point(pi).unwrap();
+            assert!((pt.y - 30.0).abs() < 1e-4, "G2 should flatten spline onto y=30: {pt:?}");
+        }
+    } else {
+        panic!("expected spline");
+    }
 }
