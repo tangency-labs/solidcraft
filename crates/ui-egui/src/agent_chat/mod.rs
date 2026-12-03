@@ -1173,7 +1173,10 @@ impl AgentChat {
         // A plan approved with its "allow once" answer, the one that promises the user approves
         // each change: SolidCraft asks before each from now on ([`ManualEdits`]). Another yes
         // (auto-accept, auto mode) leaves it to the permission setting again.
+        // Only the plan of the message in progress: a card left from an earlier message can't
+        // approve the next plan.
         if plan.is_some()
+            && self.turn.is_some()
             && let Some(chosen) = chosen
             && chosen.kind.starts_with("allow")
         {
@@ -1205,7 +1208,9 @@ impl AgentChat {
             self.plan_approved = false;
         }
         let Some(manual) = self.manual_edits.as_mut() else { return };
-        if self.mode == manual.from {
+        // Still in the mode it was answered in (plan), until the agent makes the switch; a
+        // return to it afterwards is moving on.
+        if manual.to.is_none() && self.mode == manual.from {
             return;
         }
         match &manual.to {
@@ -3072,6 +3077,12 @@ fn interrupt_on(chat: &mut AgentChat) {
     if let Some(b) = chat.backend.as_mut() {
         b.cancel();
     }
+    retire_permission_cards(chat);
+}
+
+/// The agent's own questions still unanswered when their message ends or stops can't be
+/// answered any more (a plan in one of them stays unapproved).
+fn retire_permission_cards(chat: &mut AgentChat) {
     for i in &mut chat.items {
         if let Item::Permission { answer: a @ None, .. } = i {
             *a = Some(tr!("ui.agent_chat_cancel").to_string());
@@ -3099,6 +3110,12 @@ fn decline_all_on(chat: &mut AgentChat, why: &str) {
 
 /// Allow or deny a held request.
 pub fn approve(app: &mut SolveApp, id: u64, allow: bool) {
+    // Held before the agent went into plan mode: allowing it now would change the design.
+    if allow && app.agent_chat.plans_only() {
+        app.agent_chat.gate_refused(PLAN_MODE_REFUSAL);
+        approve_with(app, id, false, PLAN_MODE_REFUSAL);
+        return;
+    }
     if allow && app.agent_chat.held.iter().any(|held| held.id == id && held.review.is_some()) {
         apply_hole_review(app, id);
         return;
@@ -3350,6 +3367,7 @@ fn end_turn(app: &mut SolveApp) {
 
 fn end_turn_on(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
     decline_all_on(chat, "the message ended");
+    retire_permission_cards(chat);
     finish_turn(chat, session);
 }
 

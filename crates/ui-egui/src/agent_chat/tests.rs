@@ -1662,6 +1662,22 @@ fn plan_mode_changes_nothing_in_the_design() {
         assert!(app.agent_chat.held.is_empty(), "{mode:?}: remembered, so it doesn't ask");
         assert_eq!(get(after)["ok"], true, "{mode:?}: out of plan mode it runs");
     }
+
+    // A change held before the agent went into plan mode isn't run by Allow while it plans.
+    let (mut app, tx) = app_in_a_turn();
+    app.preferences.ai_permissions = agents::Mode::Ask;
+    app.agent_chat.mode = "default".into();
+    let undo = app.session.undo.len();
+    let held = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(app.agent_chat.held.len(), 1, "Ask holds it");
+    app.agent_chat.on_event(Event::Modes { current: "plan".into(), available: Vec::new() });
+    let id = app.agent_chat.held[0].id;
+    approve(&mut app, id, true);
+    frame(&mut app);
+    assert!(get(held)["error"].as_str().is_some_and(|e| e.contains("plan mode")), "refused, with the reason");
+    assert_eq!(app.session.undo.len(), undo, "nothing changed");
+    assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Approval { answer: Some(false), .. })), "the card shows it wasn't run");
 }
 
 /// A plan approved with "Yes, manually approve edits" makes each design change ask, even under
@@ -1670,7 +1686,7 @@ fn plan_mode_changes_nothing_in_the_design() {
 #[test]
 fn manually_approving_a_plan_asks_before_each_change() {
     let get = |r: Receiver<Value>| r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
-    let answer_plan = |app: &mut SolveApp, option: &str| {
+    let plan_card = |app: &mut SolveApp| {
         app.agent_chat.mode = "plan".into();
         app.agent_chat.items.push(Item::Permission {
             key: 1,
@@ -1683,7 +1699,10 @@ fn manually_approving_a_plan_asks_before_each_change() {
             answer: None,
             plan: Some("# Plan\n\n1. Two boxes.".into()),
         });
-        let index = app.agent_chat.items.len() - 1;
+        app.agent_chat.items.len() - 1
+    };
+    let answer_plan = |app: &mut SolveApp, option: &str| {
+        let index = plan_card(app);
         app.agent_chat.answer(index, Some(option));
     };
     let (mut app, tx) = app_in_a_turn();
@@ -1710,9 +1729,30 @@ fn manually_approving_a_plan_asks_before_each_change() {
     frame(&mut app);
     assert_eq!(get(moved_on)["ok"], true, "the mode moved on: the permission setting decides again");
 
+    // Back to plan mode after the switch is moving on too: the next default mode, reached
+    // without a plan answered, goes by the permission setting.
+    answer_plan(&mut app, "exit-plan-default");
+    for mode in ["default", "plan", "default"] {
+        app.agent_chat.on_event(Event::Modes { current: mode.into(), available: Vec::new() });
+    }
+    let after_replan = ask(&tx, "engine.execute", boxed(60.0));
+    frame(&mut app);
+    assert_eq!(get(after_replan)["ok"], true, "a return to plan mode ended manual approval");
+
     answer_plan(&mut app, "exit-plan-default");
     new_chat(&mut app);
     assert!(app.agent_chat.manual_edits.is_none(), "New chat ends it");
+
+    // A plan's question left open when its message ended can't approve a later plan, and one
+    // answered outside a message approves nothing.
+    let (mut app, _tx) = app_in_a_turn();
+    let stale = plan_card(&mut app);
+    end_turn(&mut app);
+    app.agent_chat.answer(stale, Some("exit-plan-default"));
+    assert!(matches!(&app.agent_chat.items[stale], Item::Permission { answer: Some(_), .. }), "retired when the message ended");
+    let late = plan_card(&mut app);
+    app.agent_chat.answer(late, Some("exit-plan-default"));
+    assert!(!app.agent_chat.plan_approved && app.agent_chat.manual_edits.is_none(), "no plan approved");
 
     let (mut app, tx) = app_in_a_turn();
     answer_plan(&mut app, "exit-plan-auto");
