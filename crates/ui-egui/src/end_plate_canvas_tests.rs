@@ -437,6 +437,10 @@ fn end_plate_edit_plate_window_edits_the_same_plate() {
     assert!(window.height() > dialog.height() * 0.5 || window.height() > 400.0, "{window:?}");
     assert!(window.width() <= window.height(), "no wider than it is high: {window:?}");
     let (rect, cam) = (c.big.rect.unwrap(), c.big.cam.unwrap());
+    // The sketch takes the window's spare height: the caption, summary and edge profile sit at
+    // its bottom.
+    let spare = window.bottom() - rect.bottom() - c.below.unwrap();
+    assert!((0.0..24.0).contains(&spare), "{spare} spare under the edge profile: {window:?} {rect:?}");
     let view = View::of(&cam, rect);
     let preview = c.preview.unwrap();
     assert!(view.scale > View::of(&fitted(preview, &p, &s, &none()), preview).scale, "the large sketch is larger");

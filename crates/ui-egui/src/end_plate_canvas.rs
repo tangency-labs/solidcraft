@@ -108,6 +108,9 @@ pub struct Canvas {
     /// The Edit Plate window is open, and where it was drawn.
     pub window: bool,
     window_rect: Option<Rect>,
+    /// How high the window's caption, summary and edge profile were last frame, with the gap
+    /// above them: the sketch takes the rest of the window's height.
+    below: Option<f32>,
     /// The selected hole.
     sel: Option<usize>,
     /// The Hole tool is on (else Select).
@@ -788,14 +791,15 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
                 k.canvas.big.cam = None;
             }
         });
-        // The sketch takes what the caption, the summary and the edge profile leave.
-        let below = PROFILE_HEIGHT + 6.0 * t.control_height;
+        // The sketch takes what the caption, the summary and the edge profile leave (as high as
+        // they were last frame; until they are drawn, a guess).
+        let below = k.canvas.below.unwrap_or(PROFILE_HEIGHT + 6.0 * t.control_height);
         let room = vec2(ui.available_width() - 2.0 * t.space_8, (ui.available_height() - below).max(200.0));
         ui.horizontal(|ui| {
             ui.add_space(t.space_8);
             sketch(app, ui, k, room);
         });
-        ui.horizontal(|ui| {
+        let bottom = ui.horizontal(|ui| {
             ui.add_space(t.space_8);
             ui.vertical(|ui| {
                 ui.set_width(room.x);
@@ -808,7 +812,9 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
                 edge_profile(app, ui, k, &vals);
             });
         });
-        // The window is as high as it was given, so the width it took from that height holds.
+        k.canvas.below = Some(bottom.response.rect.height() + ui.spacing().item_spacing.y);
+        // The window is as high as it was given, so the width it took from that height holds
+        // (nothing left once the sketch has taken the rest).
         ui.add_space(ui.available_height().max(0.0));
     });
     if close {
