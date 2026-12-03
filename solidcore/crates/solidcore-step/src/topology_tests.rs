@@ -2752,6 +2752,8 @@ fn a_solid_with_a_void_and_a_face_left_out_keeps_its_cavity() {
     let s = read_solid_without(&ex, solid, units::Context::default(), &NoTrims, &skip).unwrap();
     solidcore_ops::record_check::validate(&s.brep).unwrap();
     assert!(s.sheet);
+    // A face left out opens the outer shell: no enclosing shell is declared.
+    assert!(!s.enclosing_shell_first);
     assert_eq!(counts(&s.brep)[..3], [2, 2, 11]);
     assert_eq!(s.brep.regions[0], Region { shells: vec![0, 1], void: false });
     assert_eq!(s.brep.regions[1], Region { shells: vec![1], void: true });
@@ -2771,6 +2773,8 @@ fn a_solid_with_a_void() {
     assert_eq!(s.brep.regions[0], Region { shells: vec![0], void: false });
     assert_eq!(s.brep.regions[1], Region { shells: vec![0, 1], void: false });
     assert_eq!(s.brep.regions[2], Region { shells: vec![1], void: true });
+    // Both shells' sides certified: the region lists the enclosing shell first, as declared.
+    assert!(s.enclosing_shell_first);
     faces_away(&s.brep, 0, |_| [5.0; 3]);
     // The void's faces face into the cavity, out of the material around it.
     for (shell, p, n) in sides(&s.brep) {

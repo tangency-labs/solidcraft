@@ -3159,6 +3159,19 @@ impl<'target> FilletSession<'target> {
                     }
                     }
                 }
+                if corner.is_adjacent_four_edge_step_corner() {
+                    let location = crate::topology::vertex::point(target, vertex).ok();
+                    return Ok(CornerCreation::Refused {
+                        location,
+                        error: crate::blend::fillet_geom::p1::FilletErrorType::CornerUnsupported,
+                        comment:
+                            crate::blend::fillet_corner::p3::ADJACENT_FOUR_EDGES_STEP_CORNER
+                                .to_owned(),
+                        fit_edge: None,
+                        fit: None,
+                        refusal: None,
+                    });
+                }
                 let id = FilletCornerId(
                     u32::try_from(corners.len()).map_err(|_| invalid("too many corners"))?,
                 );
@@ -4342,7 +4355,16 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                     e,
                 )?)
             }
-            built => built,
+            built => {
+                if built.is_ok() {
+                    if let Some(corner) = corners.get_mut(id.0 as usize) {
+                        if corner.end_cap.is_some() {
+                            corner.split_smooth_end_at_step_face(k, target, pseudo, id)?;
+                        }
+                    }
+                }
+                built
+            }
         }
     }
 }
@@ -4871,6 +4893,41 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                 FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge)),
             )
         }))
+    }
+
+    fn creation_end_short_of_its_face(
+        &mut self,
+        k: &Kernel,
+        corner: FilletObject,
+        executive: &FilletExecutive<FilletObject>,
+    ) -> Result<Option<(f64, FilletObject)>> {
+        let FilletObject::Corner(id) = corner else {
+            return Err(invalid("object is not a corner"));
+        };
+        let SessionObjects {
+            target,
+            pseudo,
+            solvers,
+            corners,
+            ..
+        } = self;
+        let corner = corners
+            .get(id.0 as usize)
+            .ok_or_else(|| invalid("corner is not live"))?;
+        let lookup = SweptSessionSolvers {
+            solvers: solvers.as_slice(),
+            executive: Some(executive),
+        };
+        Ok(
+            fit_size::end_short_of_its_face(k, target, pseudo, corner, &lookup)?.map(
+                |(fit, edge)| {
+                    (
+                        fit,
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge)),
+                    )
+                },
+            ),
+        )
     }
 
     fn creation_solver_fit(
@@ -5580,6 +5637,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                                 &mut other,
                                 ka,
                                 kb,
+                                &blended,
                             )?;
                             Ok(meet.map(|size| BandFit {
                                 size,

@@ -723,12 +723,8 @@ pub fn bead_body(
     // edges (no span named: the planar bead has none), each straight between two planes,
     // are the planar bead's, exact ([`beads_apart`], no net, no ε); every other bead is the
     // foot blend's
-    if seen.is_empty()
-        && spans.is_empty()
-        && ends == [BeadEnd::Square; 2]
-        && let Some(body) = planar_beads(k, target, edges, sizes, sagitta, pairs)?
-    {
-        return Ok(body);
+    if seen.is_empty() && spans.is_empty() && ends == [BeadEnd::Square; 2] {
+        return planar_and_foot(k, target, edges, sizes, sagitta, pairs);
     }
     let joints: Vec<BeadJoint> =
         edges.iter().enumerate().map(|(i, &edge)| BeadJoint::Edge { body: 0, edge, pair: pairs.get(i).copied().flatten() }).collect();
@@ -1012,51 +1008,85 @@ fn below_resolution(legs: [f64; 2], resolution: f64) -> Result<()> {
     }
 }
 
-/// The beads along `edges` as the planar bead's ([`beads_apart`]) in one body (the beads
-/// joined by a union, a lump each), where each edge is straight between two planes
-/// ([`solidcore::blend::foot_blend::FootBlend::is_planar`]) and each size is two legs ([`bead_body`]'s
-/// first choice); `None` where one is not, and where the planar bead refuses legs with an
-/// obtuse toe ([`WeldGap::ObtuseToe`]), which the foot blend builds. The planar bead's other
-/// refusals are the bead's: they come before any bead is built, with the sizes that build.
+/// The beads along `edges` (none meeting another, square at both ends along their whole
+/// edges) in one body, each built as its own joint requires ([`bead_body`]'s choice, made per
+/// bead): the planar bead's ([`beads_apart`]) for an edge straight between two planes
+/// ([`solidcore::blend::foot_blend::FootBlend::is_planar`]) sized by two legs, the foot blend's
+/// for every other; the two groups joined by a union, a lump each. Where the planar bead
+/// refuses legs with an obtuse toe ([`WeldGap::ObtuseToe`]), which the foot blend builds, its
+/// whole group is the foot blend's. A sagitta the planar group refuses names the smallest fit
+/// over the foot blend's joints too, so a retry at it is not refused for its sagitta by them.
 ///
 /// # Errors
 ///
-/// Those of [`beads_apart`] but the obtuse toe, of the edges' readings
-/// ([`solidcore::blend::foot_blend::FootBlend::of_edge`]) and of the union.
-fn planar_beads(
+/// Those of [`beads_apart`] but the obtuse toe, of the foot blend's beads, of the edges'
+/// readings ([`solidcore::blend::foot_blend::FootBlend::of_edge`]) and of the union.
+fn planar_and_foot(
     k: &mut Kernel,
     target: &mut Brep,
     edges: &[EdgeId],
     sizes: &[ChamferSize],
     sagitta: f64,
     pairs: &[Option<[FaceId; 2]>],
-) -> Result<Option<Brep>> {
+) -> Result<Brep> {
     use solidcore::blend::foot_blend::FootBlend;
     use solidcore::error::Reason;
+    let pair_of = |i: usize| pairs.get(i).copied().flatten();
+    let (mut planar, mut foot) = (Vec::new(), Vec::new());
     for (i, (&e, size)) in edges.iter().zip(sizes).enumerate() {
-        if !matches!(size, ChamferSize::Distances(_)) {
-            return Ok(None);
-        }
-        let pair = pairs.get(i).copied().flatten();
-        if !FootBlend::of_edge(k, target, e, pair)?.is_planar() {
-            return Ok(None);
+        let exact = matches!(size, ChamferSize::Distances(_)) && FootBlend::of_edge(k, target, e, pair_of(i))?.is_planar();
+        if exact {
+            planar.push(i);
+        } else {
+            foot.push(i);
         }
     }
-    let beads = match beads_apart(k, target, edges, sizes, sagitta, pairs) {
-        Ok(beads) => beads,
-        Err(refused) if matches!(refused.failure().map(|f| &f.reason), Some(Reason::Blend(BlendFailure::WeldNotBuilt(WeldGap::ObtuseToe)))) => {
-            return Ok(None);
+    // the edges, sizes and face pairs of the joints `at`, in that order, and those joints
+    let pick = |at: &[usize]| {
+        let mut picked = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for &i in at {
+            if let (Some(&e), Some(&size)) = (edges.get(i), sizes.get(i)) {
+                picked.0.push(e);
+                picked.1.push(size);
+                picked.2.push(pair_of(i));
+                picked.3.push(BeadJoint::Edge { body: 0, edge: e, pair: pair_of(i) });
+            }
         }
-        Err(refused) => return Err(refused),
+        picked
     };
+    let mut bodies = Vec::new();
+    if !planar.is_empty() {
+        let (pe, ps, pp, _) = pick(&planar);
+        match beads_apart(k, target, &pe, &ps, sagitta, &pp) {
+            Ok(beads) => bodies.extend(beads),
+            Err(refused) if matches!(refused.failure().map(|f| &f.reason), Some(Reason::Blend(BlendFailure::WeldNotBuilt(WeldGap::ObtuseToe)))) => {
+                foot.append(&mut planar);
+                foot.sort_unstable();
+            }
+            Err(refused) => {
+                // the planar joints first, then the foot blend's: the fit over those after
+                // the last planar one
+                let last = planar.len().saturating_sub(1);
+                let mut all = planar.clone();
+                all.extend_from_slice(&foot);
+                let (_, asz, _, aj) = pick(&all);
+                return Err(smallest_sagitta_fit(k, &[&mut *target], &aj, &asz, last, &[BeadSpan::WHOLE], sagitta, refused));
+            }
+        }
+    }
+    if !foot.is_empty() {
+        let (_, fs, _, fj) = pick(&foot);
+        let square = [BeadEnd::Square; 2];
+        bodies.push(beads_together(k, &mut [&mut *target], &fj, &fs, sagitta, &[], square, &[])?);
+    }
     let mut body: Option<Brep> = None;
-    for bead in beads {
+    for bead in bodies {
         body = Some(match body {
             None => bead,
             Some(joined) => solidcore::boolean::api_brep::boolean_union(k, joined, bead)?,
         });
     }
-    Ok(body)
+    body.ok_or_else(|| SolidError::invalid_input(OP, "a weld bead takes edges and one size per edge"))
 }
 
 /// The beads along `joints` in one body, none of them meeting at a corner ([`bead_body`],
