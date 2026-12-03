@@ -36,6 +36,7 @@ mod mouse3d;
 mod navbar;
 pub(crate) mod navigation;
 mod panel_layout;
+mod pen;
 mod platform;
 mod privacy;
 mod security;
@@ -573,6 +574,7 @@ pub const PAGES: &[&str] = &[
     "Tools",
     "Navigation",
     "3D mouse",
+    "Pen & Touch",
     "Shortcuts",
     "Assistant",
     "Plugins",
@@ -588,10 +590,11 @@ pub const PAGE_SKETCH: usize = 6;
 pub const PAGE_TOOLS: usize = 7;
 pub const PAGE_NAVIGATION: usize = 8;
 pub const PAGE_MOUSE3D: usize = 9;
-pub const PAGE_SHORTCUTS: usize = 10;
-pub const PAGE_ASSISTANT: usize = 11;
-pub const PAGE_PLUGINS: usize = 12;
-pub const PAGE_PRIVACY: usize = 13;
+pub const PAGE_PEN: usize = 10;
+pub const PAGE_SHORTCUTS: usize = 11;
+pub const PAGE_ASSISTANT: usize = 12;
+pub const PAGE_PLUGINS: usize = 13;
+pub const PAGE_PRIVACY: usize = 14;
 /// What Preferences accepts for `parameter_list_rows`: `parameters.complete` answers at most 200.
 pub const PARAMETER_LIST_ROWS: std::ops::RangeInclusive<u16> = 5..=200;
 const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
@@ -685,6 +688,15 @@ const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
         scroll: true,
         draw: page_draw::<PAGE_MOUSE3D>,
         defaults: page_defaults::<PAGE_MOUSE3D>,
+    }),
+    prefs_window::Page::Host(prefs_window::HostPage {
+        icon: ui_kit::Icon::Kit("prefs_pen"),
+        label: "prefs.structure.pen",
+        group: None,
+        handle: "prefs:page:Pen & Touch",
+        scroll: true,
+        draw: page_draw::<PAGE_PEN>,
+        defaults: page_defaults::<PAGE_PEN>,
     }),
     prefs_window::Page::Host(prefs_window::HostPage {
         icon: ui_kit::Icon::Kit("prefs_shortcuts"),
@@ -1066,6 +1078,55 @@ impl StandUpUnknown {
             Self::Ask => "prefs.stand_up_unknown.ask",
             Self::Note => "prefs.stand_up_unknown.note",
             Self::Off => "prefs.stand_up_unknown.off",
+        }
+    }
+}
+
+/// How hard a save compresses the saved model, the part of a design file that lets it open
+/// without rebuilding (Preferences, General, Files: "Saved model compression", #19988). Only the
+/// file's size and the time a save takes change; every choice opens the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedModelCompression {
+    /// Deflate level 1: the quickest save and the largest file.
+    Fastest,
+    /// Deflate level 9: the smallest file and the slowest save.
+    Smallest,
+    /// Deflate level 6 (the default). A saved value this version doesn't know reads as this, so
+    /// it is the last variant; [`Self::ALL`] has the order the dropdown shows.
+    #[default]
+    #[serde(other)]
+    Balanced,
+}
+
+impl SavedModelCompression {
+    pub const ALL: [Self; 3] = [Self::Fastest, Self::Balanced, Self::Smallest];
+
+    /// The choice as `ui.prefs`, the saved preferences and the `SavedModelCompression` policy
+    /// spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Fastest => "fastest",
+            Self::Balanced => "balanced",
+            Self::Smallest => "smallest",
+        }
+    }
+
+    /// The message id of the choice's label.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::Fastest => "prefs.saved_model_compression.fastest",
+            Self::Balanced => "prefs.saved_model_compression.balanced",
+            Self::Smallest => "prefs.saved_model_compression.smallest",
+        }
+    }
+
+    /// The level `file.save` takes as `cache_level`.
+    pub fn level(self) -> u8 {
+        match self {
+            Self::Fastest => 1,
+            Self::Balanced => 6,
+            Self::Smallest => 9,
         }
     }
 }
@@ -2996,6 +3057,7 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
         PAGE_MOUSE3D => {
             space_mouse_section(app, ui);
         }
+        PAGE_PEN => pen::show(app, ui),
         PAGE_DESIGN => design::show(app, ui),
         PAGE_SECURITY => security::show(app, ui),
         PAGE_PRIVACY => privacy::show(app, ui),
@@ -4619,6 +4681,11 @@ fn prepare_preferences(
         && !StandUpUnknown::ALL.iter().any(|c| v.as_str() == Some(c.id()))
     {
         return Err("`stand_up_unknown` must be ask, note or off".into());
+    }
+    if let Some(v) = p.get("saved_model_compression")
+        && !SavedModelCompression::ALL.iter().any(|c| v.as_str() == Some(c.id()))
+    {
+        return Err("`saved_model_compression` must be fastest, balanced or smallest".into());
     }
     if let Some(v) = p.get("extrude_start")
         && !ExtrudeStart::ALL.iter().any(|c| v.as_str() == Some(c.id()))
@@ -7641,6 +7708,39 @@ mod tests {
         }
     }
 
+    /// #19988: "Saved model compression" is a row of General, Files, Balanced by default; the
+    /// dropdown and `ui.prefs` set it, a word that is none of the three is refused, and
+    /// Restore Defaults on the page puts Balanced back.
+    #[test]
+    fn saved_model_compression_is_a_files_preference_balanced_by_default() {
+        use super::SavedModelCompression as Compression;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert_eq!(Compression::ALL.map(Compression::level), [1, 6, 9]);
+        h.call("ui.prefs", json!({"language":"en","open":"General"}));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Balanced);
+        h.app.prefs_window.shell.filter = "Saved model compression".into();
+        h.frames(5);
+        super::reveal_preference(&mut h, "prefs:saved_model_compression");
+        h.step(&json!({"click":{"handle":"prefs:saved_model_compression"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:list:prefs.saved_model_compression.smallest"}})).unwrap();
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Smallest);
+        assert_eq!(h.call("ui.prefs", json!({}))["result"]["saved_model_compression"], json!("smallest"));
+        assert_eq!(h.call("ui.prefs", json!({"saved_model_compression": "fastest"}))["ok"], json!(true));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Fastest);
+        for refused in [json!("best"), json!(9), json!(null)] {
+            let reply = h.call("ui.prefs", json!({"saved_model_compression": refused}));
+            assert_eq!(reply["ok"], json!(false), "{reply}");
+            assert!(reply["error"].as_str().unwrap_or_default().contains("fastest, balanced or smallest"), "{reply}");
+        }
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Fastest);
+        // A value a newer version saved reads as the default instead of losing the preferences.
+        assert_eq!(super::lenient(&json!({"saved_model_compression": "extreme"})).saved_model_compression, Compression::Balanced);
+        super::reset_preferences(&mut h.app.preferences, super::PAGE_GENERAL);
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Balanced);
+    }
+
     #[test]
     fn design_unknown_program_dropdown_keeps_note_default_and_stand_up_dependency() {
         let mut h = crate::scenario::Harness::new();
@@ -7846,6 +7946,8 @@ mod tests {
             ("construct_menu_groups", json!(false), PAGE_LAYOUT),
             ("ribbon_menus_follow_hover", json!(true), PAGE_LAYOUT),
             ("ribbon_menus_skip_pinned", json!(true), PAGE_LAYOUT),
+            ("ribbon_small_icons", json!(true), PAGE_LAYOUT),
+            ("ribbon_help", json!(false), PAGE_LAYOUT),
             ("history_sketches", json!("under_feature"), PAGE_LAYOUT),
             ("history_play_button", json!(false), PAGE_LAYOUT),
             ("history_folder_kind_icon", json!(true), PAGE_LAYOUT),
@@ -7965,6 +8067,72 @@ mod tests {
         assert!(!app.session.project_construction, "off by default (#13142)");
     }
 
+    /// The desktop app reads no pens yet, so its Pen & Touch card says so instead of asking for
+    /// a pen touch that could never arrive; once a pen has been heard, the card shows it.
+    /// The readout shows the pen's raw button bits, a 0.5 pressure as maybe a stand-in, and the
+    /// fingers down; until a pen touches with an eraser, the card says how the eraser button
+    /// shows up.
+    #[test]
+    fn pen_readout_shows_what_the_pen_reports() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"language": "en"}));
+        h.call("ui.resize", json!({"width": 1600, "height": 2000}));
+        open_at(&mut h.app, PAGE_PEN);
+        let mut frame = PointerFrame::default();
+        let mut barrel =
+            PointerEvent { buttons: 1 | 4, on_canvas: true, ..PointerEvent::new(Source::Pen, 2, Phase::Move, egui::pos2(9.0, 9.0), 0.0) };
+        barrel.sample.pressure = Some(0.5);
+        frame.push(barrel);
+        frame.push(PointerEvent::new(Source::Touch, 8, Phase::Down, egui::pos2(20.0, 20.0), 0.0));
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("5 = 1 + 4").is_some(), "the raw bits");
+        assert!(h.widget("0.50, exactly 0.5: maybe a stand-in, not a reading").is_some());
+        assert!(h.widget("Touching").is_some());
+        assert!(h.widget("A button that turns the tip into an eraser shows up once you touch the screen with it held.").is_some());
+        let mut frame = PointerFrame::default();
+        frame.push(PointerEvent {
+            buttons: 32,
+            button: Some(5),
+            on_canvas: true,
+            ..PointerEvent::new(Source::Eraser, 3, Phase::Down, egui::pos2(9.0, 9.0), 0.0)
+        });
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("Eraser (end or button)").is_some(), "the eraser shows once it touches");
+        assert!(h.widget("A button that turns the tip into an eraser shows up once you touch the screen with it held.").is_none());
+    }
+
+    #[test]
+    fn pen_card_says_the_desktop_reads_no_pens_until_one_is_heard() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"language": "en"}));
+        open_at(&mut h.app, PAGE_PEN);
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_some());
+        assert!(h.widget("Touch the view with a pen to see what it can do.").is_none());
+        let mut frame = crate::input_sources::PointerFrame::default();
+        frame.push(crate::input_sources::PointerEvent {
+            buttons: 1,
+            button: Some(0),
+            on_canvas: true,
+            ..crate::input_sources::PointerEvent::new(
+                crate::input_sources::Source::Pen,
+                1,
+                crate::input_sources::Phase::Down,
+                egui::pos2(9.0, 9.0),
+                0.0,
+            )
+        });
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
+        assert!(h.widget("In use").is_some());
+    }
+
     #[test]
     fn preferences_structure_order_groups_and_unique_field_homes() {
         crate::i18n::install();
@@ -7981,6 +8149,7 @@ mod tests {
                 "Tools",
                 "Navigation",
                 "3D mouse",
+                "Pen & Touch",
                 "Shortcuts",
                 "Assistant",
                 "Plugins",
@@ -12926,10 +13095,12 @@ mod tests {
         // The row is drawn where the preference exists only.
         let mut h = crate::scenario::Harness::new();
         for available in [false, true] {
-            let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
-                crate::scenario::clear_handles();
-                super::interface::windows_smooth_window_drag_row(&mut h.app, ui, available);
-            });
+            h.ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    crate::scenario::clear_handles();
+                    super::interface::windows_smooth_window_drag_row(&mut h.app, ui, available);
+                })
+                .drop_without_applying_deltas();
             assert_eq!(crate::scenario::handle_at("prefs:windows_smooth_window_drag").is_some(), available, "available: {available}");
         }
     }
