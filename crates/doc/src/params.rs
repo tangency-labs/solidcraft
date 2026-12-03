@@ -640,15 +640,12 @@ impl Document {
             if next.is_driven_param(name) {
                 return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
             }
-            if next.text_param(name).is_some() {
-                let (text, built) = next.typed_text(name, expression)?;
-                if let Some(p) = next.text_params.iter_mut().find(|p| p.name == *name) {
-                    if p.text != text || p.expression != built {
-                        changed.insert(name.clone());
-                    }
-                    p.text = text;
-                    p.expression = built;
+            if let Some(p) = next.text_params.iter_mut().find(|p| p.name == *name) {
+                let text = crate::text_params::unquote(expression);
+                if p.text != text {
+                    changed.insert(name.clone());
                 }
+                p.text = text;
                 continue;
             }
             if let Some(p) = next.params.iter_mut().find(|p| p.name == *name) {
@@ -804,10 +801,9 @@ impl Document {
             }
         }
         for p in &self.text_params {
-            // A text built from an expression (#26038) lists that expression, and what it reads.
             rows.push(ParamRow {
                 name: p.name.clone(),
-                expression: p.expression.clone().unwrap_or_else(|| p.text.clone()),
+                expression: p.text.clone(),
                 unit: crate::text_params::TEXT_UNIT.into(),
                 value: None,
                 display_value: None,
@@ -817,9 +813,9 @@ impl Document {
                 feature: None,
                 input: None,
                 favorite: self.favorites.contains(&p.name),
-                uses: p.expression.as_deref().map(crate::text_params::references).unwrap_or_default(),
+                uses: Vec::new(),
                 used_by: text_readers.get(&p.name).cloned().unwrap_or_default(),
-                text: Some(self.text_param_value(p, &vals).unwrap_or_else(|_| p.text.clone())),
+                text: Some(p.text.clone()),
                 read_only: false,
             });
         }
@@ -1436,20 +1432,15 @@ impl Document {
                 out.push(ParamUser::Quantity { component: c.id, name: c.name.clone() });
             }
         }
-        // Texts and part numbers built from an expression (#26038).
-        let words_use = |e: &str| crate::text_params::references(e).iter().any(|r| r == name);
-        for p in &self.text_params {
-            if p.expression.as_deref().is_some_and(words_use) {
-                out.push(ParamUser::Parameter { name: p.name.clone() });
-            }
-        }
-        if self.metadata.text(crate::metadata::PART_NUMBER_EXPRESSION).is_some_and(words_use) {
+        // Part numbers built from an expression (#26038).
+        let part_number_uses = |m: &crate::Metadata| {
+            m.text(crate::metadata::PART_NUMBER_EXPRESSION).is_some_and(|e| crate::text_params::references(e).iter().any(|r| r == name))
+        };
+        if part_number_uses(&self.metadata) {
             out.push(ParamUser::PartNumber { component: 0, name: "the design".into() });
         }
-        for c in &self.components {
-            if c.metadata.text(crate::metadata::PART_NUMBER_EXPRESSION).is_some_and(words_use) {
-                out.push(ParamUser::PartNumber { component: c.id, name: c.name.clone() });
-            }
+        for c in self.components.iter().filter(|c| part_number_uses(&c.metadata)) {
+            out.push(ParamUser::PartNumber { component: c.id, name: c.name.clone() });
         }
         let uses = |e: &str| expr::references(e).iter().any(|r| r == name);
         let rule_uses = |field: &str, e: &str| rule_references(field, e).iter().any(|r| r == name);
@@ -1710,15 +1701,7 @@ impl Document {
                 n += 1;
             }
         }
-        // Texts and part numbers built from an expression (#26038).
-        for p in &mut self.text_params {
-            let Some(e) = &mut p.expression else { continue };
-            let r = crate::text_params::rename_reference(e, old, new);
-            if r != *e {
-                *e = r;
-                n += 1;
-            }
-        }
+        // Part numbers built from an expression (#26038).
         let owners = std::iter::once((crate::metadata::Owner::Design, &mut self.metadata))
             .chain(self.components.iter_mut().map(|c| (crate::metadata::Owner::Component, &mut c.metadata)));
         for (owner, m) in owners {
@@ -2411,7 +2394,7 @@ pub(crate) mod param_rows_tests {
         for i in 0..n {
             let (expr, unit) = (pick.from(&exprs).into(), pick.from(&["mm", "in", "", "deg"]).into());
             doc.params.push(Param { name: name(&mut pick, "p", i), expr, unit, comment: format!("c{i}"), model: pick.of(4) == 0 });
-            doc.text_params.push(TextParam { name: name(&mut pick, "t", i), text: format!("T{i}"), expression: None, comment: String::new() });
+            doc.text_params.push(TextParam { name: name(&mut pick, "t", i), text: format!("T{i}"), comment: String::new() });
         }
         let template = template();
         let words = ["t0", "t1 + '-' + t0", "'A' + t2", "nobody", "'x'", "t0 + number(a)", "t3 + t3", "'open"];
@@ -2500,8 +2483,7 @@ pub(crate) mod param_rows_tests {
         doc.params = (0..params)
             .map(|i| Param { name: format!("p{i}"), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: false })
             .collect();
-        doc.text_params =
-            (0..texts).map(|i| TextParam { name: format!("t{i}"), text: String::new(), expression: None, comment: String::new() }).collect();
+        doc.text_params = (0..texts).map(|i| TextParam { name: format!("t{i}"), text: String::new(), comment: String::new() }).collect();
         let template = template();
         doc.features =
             (0..sketches).map(|i| feature(&template, i as u64 + 1, &format!("S{i}"), sketch(vec![text_link(0, "t0", "5")]), Vec::new())).collect();

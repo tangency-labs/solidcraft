@@ -97,7 +97,7 @@ pub(super) fn setting(cmd: &str, m: &Metadata, p: &Value) -> Result<(Metadata, V
 /// A part number built from an expression (#26038): when a call changed `part_number_expression`,
 /// the part number in `next` is worked out from it now (refused when it can't be, with the design's
 /// parameters as they are); a part number set as text without one ends the expression. Later
-/// parameter changes keep it up to date ([`solidcraft_doc::Document::refreshed_texts`]).
+/// parameter changes keep it up to date ([`solidcraft_doc::Document::refreshed_part_numbers`]).
 pub(super) fn built_part_number(
     cmd: &str,
     doc: &solidcraft_doc::Document,

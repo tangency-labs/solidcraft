@@ -3912,13 +3912,13 @@ impl Session {
             }
             value => value,
         };
-        // Texts and part numbers built from parameters follow them, in the same undo step (#26038).
+        // Part numbers built from parameters follow them, in the same undo step (#26038).
         if r.is_ok()
             && outermost
             && spec.undoable
             && self.replacements == replacements
             && !Arc::ptr_eq(&self.doc, &before.doc)
-            && let Some(next) = self.doc.refreshed_texts()
+            && let Some(next) = self.doc.refreshed_part_numbers()
         {
             self.doc = Arc::new(next);
         }

@@ -54,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ComponentMetadataSetResult>)
         .params(
             "component: id or name (not the root: use document.metadata.set, which takes material and finish too); part_number?, description?, revision?: text (empty or null \
-         removes); part_number_expression?: a text expression the part number follows as parameters change, as a text parameter's \
+         removes); part_number_expression?: a text expression the part number follows as parameters change, as a sketch text's words \
          (\"'STRIP-' + number(k, 0)\", or a text parameter's name; empty or null removes it and keeps the part number; a part_number \
          given as text ends it); finish?: text, the part's finish, free (\"powder coat, RAL 9005, matt\", \"zinc plate, clear\", \"#4 brushed\"; empty or null removes it); bom_type?: normal|phantom|reference|purchased|inseparable (empty or null: normal); material?: text, a static \
          material: what its bill of materials rows say it is made of, in place of its bodies' materials (it doesn't change the \

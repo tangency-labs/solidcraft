@@ -123,7 +123,7 @@ pub const BOM_QUANTITY: &str = "bom_quantity";
 /// A part number built from parameters (#26038): a words expression, as a sketch text's
 /// (`'STRIP-' + number(k, 0)`, or a text parameter's name), that the part number
 /// ([`PART_NUMBER`]) follows. Whenever a parameter changes, the part number is worked out from it
-/// again ([`crate::Document::refreshed_texts`]), so a bill of materials, a drawing and an export
+/// again ([`crate::Document::refreshed_part_numbers`]), so a bill of materials, a drawing and an export
 /// read it as any part number. A design and a component each take it; it is no row of [`KEYS`].
 pub const PART_NUMBER_EXPRESSION: &str = "part_number_expression";
 
@@ -423,6 +423,35 @@ fn check(owner: Owner, key: &str, value: Value) -> Result<Option<Value>> {
         owner.names().0,
         key_list(owner)
     )))
+}
+
+impl crate::Document {
+    /// This design with every part number built from an expression ([`PART_NUMBER_EXPRESSION`])
+    /// worked out as the parameters make it now (#26038); `None` when none changes. An expression
+    /// that can't be worked out keeps the part number it had. A design without one costs nothing.
+    pub fn refreshed_part_numbers(&self) -> Option<crate::Document> {
+        let built = |m: &Metadata| m.text(PART_NUMBER_EXPRESSION).is_some();
+        if !built(&self.metadata) && !self.components.iter().any(|c| built(&c.metadata)) {
+            return None;
+        }
+        let (vals, _) = self.param_values();
+        let number = |m: &Metadata| -> Option<String> {
+            let text = self.eval_words(m.text(PART_NUMBER_EXPRESSION)?, &vals).ok()?;
+            (m.part_number() != Some(text.as_str())).then_some(text)
+        };
+        let mut next: Option<crate::Document> = None;
+        if let Some(text) = number(&self.metadata) {
+            let _ = next.get_or_insert_with(|| self.clone()).metadata.set(Owner::Design, PART_NUMBER, text.into());
+        }
+        for (i, c) in self.components.iter().enumerate() {
+            if let Some(text) = number(&c.metadata)
+                && let Some(c) = next.get_or_insert_with(|| self.clone()).components.get_mut(i)
+            {
+                let _ = c.metadata.set(Owner::Component, PART_NUMBER, text.into());
+            }
+        }
+        next
+    }
 }
 
 #[cfg(test)]

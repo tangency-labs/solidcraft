@@ -243,7 +243,7 @@ pub struct ComponentMetadataSetParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_or_null_schema")]
     pub part_number: Option<Value>,
-    /// A text expression the part number follows as parameters change, as a text parameter's
+    /// A text expression the part number follows as parameters change, as a sketch text's words
     /// (`'STRIP-' + number(k, 0)`, or a text parameter's name). Empty text or null removes it and
     /// keeps the part number; a `part_number` given as text ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
