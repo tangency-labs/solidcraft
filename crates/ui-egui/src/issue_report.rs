@@ -615,8 +615,9 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
         ""
     };
     let command = report.get("command").and_then(|c| c.get("command")).and_then(serde_json::Value::as_str);
-    let frames: Vec<&str> =
-        report.get("backtrace").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str).take(25).collect();
+    let shared = solidcraft_engine::crash_share::for_draft(report);
+    let command_text = json_context(&shared.command, 4000);
+    let command_text = if shared.replaced.is_empty() { command_text } else { format!("{command_text}\n{}", shared.replaced) };
     let recent: Vec<String> = report
         .get("recent_commands")
         .and_then(serde_json::Value::as_array)
@@ -633,13 +634,13 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
     let mut body = format!(
         "## What happened\n{what}{}.{detection}\n\nMessage: {}\nLocation: {}\nThread: {}\nRecorded {} time(s), first recorded {}\n\n## Backtrace\n{}\n## Command\n{}\n## Recent commands\n{}\n\n## Reproduction\nCrash report `{}` on the reporter's computer holds {}. Replay it with `solidcraft-cli crashes replay {}`.\nOnly attach the design if it can be shared publicly.\n\n## Environment\n{}\n",
         command.map(|c| format!(" while running `{c}`")).unwrap_or_default(),
-        limited(&s("message"), 2000),
-        s("location"),
+        limited(&shared.message, 2000),
+        if report.get("location").is_some() { shared.location.as_str() } else { "?" },
         s("thread"),
         report.get("count").and_then(serde_json::Value::as_u64).unwrap_or(1),
         s("first_seen"),
-        block(&frames.join("\n")),
-        block(&json_context(&report.get("command"), 4000)),
+        block(&shared.backtrace.join("\n")),
+        block(&command_text),
         if recent.is_empty() { "(none recorded)".to_string() } else { recent.join(", ") },
         s("id"),
         match (report.get("design_path").is_some(), report.get("replay_path").is_some()) {
@@ -662,7 +663,7 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
         truncate(&mut body, MAX_BODY - 32);
         body.push_str("\n[report context truncated]\n");
     }
-    let title = ticket::readable(&format!("Crash: {}", s("message").lines().next().unwrap_or_default()), 160);
+    let title = ticket::readable(&format!("Crash: {}", shared.message.lines().next().unwrap_or_default()), 160);
     let mut draft = Draft::new(title, body, 0);
     draft.origin = Origin::Crash;
     draft.description =
@@ -1680,6 +1681,37 @@ mod tests {
             assert!(draft.body.contains(expected), "missing {expected}: {}", draft.body);
         }
         assert!(!draft.body.contains("Happened 2 time(s)"));
+    }
+
+    #[test]
+    fn public_crash_draft_does_not_print_private_paths_or_names() {
+        let marker = "Batch21PrivatePart";
+        let path = format!("/Users/Example/Design Work/{marker}.sc");
+        let report = json!({
+            "id": "crash-1", "kind": "command_panic",
+            "message": format!("could not read \"{path}\" while opening {marker}"),
+            "location": "/home/example/dev/private_project/src/crash.rs:12",
+            "backtrace": [format!("at {}", r"C:\Users\Example\AppData\driver.dll+0x1234")],
+            "command": {"command":"solid.box","params":{"length":20,"name":marker,"path":path}}
+        });
+        let draft = crash_draft(&report);
+        for text in [&draft.title, &draft.body] {
+            for private in [marker, "Example", "example", "Design Work", "private_project"] {
+                assert!(!text.contains(private), "{private} appeared in {text}");
+            }
+        }
+        for retained in ["solid.box", "\"length\": 20", "driver.dll (user folder)+0x1234"] {
+            assert!(draft.body.contains(retained), "{retained} is missing from {}", draft.body);
+        }
+        assert_eq!(report["command"]["params"]["path"], path);
+
+        let ctx = crate::fonts::test_context();
+        let (mut app, _, _, _) = ticket_app(true, None);
+        begin_crash(&mut app, &ctx, &report);
+        let draft = app.issue_report.draft.take().unwrap();
+        let ticket = ticket::new_ticket(&mut app, &draft, None);
+        let failed = ticket.evidence.failing.unwrap();
+        assert_eq!(failed.params.unwrap()["path"], path);
     }
 
     #[test]
