@@ -1674,8 +1674,18 @@ impl Context {
     ///
     /// If you try to read a [`Ui`]'s response, while still inside, this will return the [`Rect`] from the previous frame.
     pub fn read_response(&self, id: Id) -> Option<Response> {
-        self.write(|ctx| {
-            let viewport = ctx.viewport();
+        self.read_widget_rect(id)
+            .map(|widget_rect| self.get_response(widget_rect))
+    }
+
+    /// Read a widget's geometry without processing input or changing keyboard focus.
+    ///
+    /// Uses the current pass when available, otherwise the previous pass. An unfinished
+    /// `Ui` keeps its previous rectangle, as with [`Self::read_response`].
+    // SolidCraft: backdrop decoration must not replay click-away focus handling (#25160).
+    pub fn read_widget_rect(&self, id: Id) -> Option<WidgetRect> {
+        self.read(|ctx| {
+            let viewport = ctx.viewports.get(&ctx.viewport_id())?;
             let widget_rect = viewport
                 .this_pass
                 .widgets
@@ -1683,8 +1693,6 @@ impl Context {
                 .or_else(|| viewport.prev_pass.widgets.get(id))
                 .copied();
             widget_rect.map(|mut rect| {
-                // If the Rect is invalid the Ui hasn't registered its final Rect yet.
-                // We return the Rect from last frame instead.
                 if !(rect.rect.is_positive() && rect.rect.is_finite())
                     && let Some(prev_rect) = viewport.prev_pass.widgets.get(id)
                 {
@@ -1693,7 +1701,6 @@ impl Context {
                 rect
             })
         })
-        .map(|widget_rect| self.get_response(widget_rect))
     }
 
     /// Rectangles that could receive pointer input in the last completed pass.

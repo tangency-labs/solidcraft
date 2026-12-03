@@ -57,6 +57,11 @@ crates to this tree the same way, with
 `[patch.crates-io] egui-wgpu = { path = ".../vendor/egui/crates/egui-wgpu" }` and the same for the others.
 
 SolidCraft changes to egui and eframe:
+- `crates/egui/src/context.rs`: `Context::read_widget_rect(id)` reads widget geometry
+  without processing input. Blurred panel decoration uses it so a viewport click cannot
+  clear newly requested sketch dimension focus (#25160). The existing response query
+  shares its rectangle lookup. Regression: the UI kit's
+  `blurred_backdrop_keeps_focus_requested_during_a_viewport_click`.
 - `crates/egui/src/context.rs`, `crates/epaint/src/mutex.rs`: a `Context` read taken on a thread
   that already holds a read of the same context goes ahead of a waiting writer
   (`RwLock::read_recursive`). parking_lot holds new readers back behind a waiting writer, so a
