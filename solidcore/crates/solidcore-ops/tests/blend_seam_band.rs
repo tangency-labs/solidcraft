@@ -3,6 +3,7 @@
 //! with the seam turned elsewhere is the reference. A seam is the surface's parameterisation, so
 //! the two blends are one result: the same volume and the same faces. A pin that is a true cone,
 //! and a ball, keep main's refusal: the seam is turned on cylinders only.
+//! A round of a bore's rim that builds with the seam where it is keeps that result (#20532).
 #![allow(
     clippy::disallowed_methods, // closed-form placements, not ops geometry
     clippy::unwrap_used,
@@ -630,6 +631,32 @@ fn a_swept_cut_rounds_at_the_cylinder_seam() {
         }
         assert!(stock_seams > 0, "stock seam at {seam}°");
     }
+}
+
+/// A block 40 x 40 x 30 with a bore r 10 along Z, a keyway 3 wide and 3 deep running out from
+/// the bore in the top face to a half circle r 1.5 at (20, 33), and a hole r 1.19 through the
+/// block at (20, 33.3), 0.01 from the keyway's end. The keyway floor's edge on the bore,
+/// rounded 0.3, builds where the bore's seam is: 0.05816 comes off the part, and the bore stays
+/// a bore (#20532).
+#[test]
+fn a_bore_rim_round_that_builds_beside_the_seam_keeps_the_bore() {
+    all_fixes();
+    let sub = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let mut part = make_box([0.0; 3], [40.0, 40.0, 30.0]).unwrap();
+    part = sub(part, make_cylinder([20.0, 20.0, 0.0], 10.0, 30.0).unwrap());
+    part = sub(
+        part,
+        make_box([18.5, 18.0, 27.0], [3.0, 15.0, 3.0]).unwrap(),
+    );
+    part = sub(part, make_cylinder([20.0, 33.0, 27.0], 1.5, 3.0).unwrap());
+    part = sub(part, make_cylinder([20.0, 33.3, 0.0], 1.19, 30.0).unwrap());
+    let before = part.volume(1e-8).unwrap();
+    assert!((before - 38_417.162_663).abs() < 1e-5, "{before}");
+    let edge = edge_at(&part, [20.0, 30.0, 27.0]);
+    blend(&part, Blend::Round, &[edge], &[0.3], &[], Corners::Filled).unwrap();
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+    let after = part.volume(1e-8).unwrap();
+    assert!((after - 38_417.104_504).abs() < 1e-5, "{after}");
 }
 
 /// A cylinder r 15 along X (x -30 to 30), its seam at `xseam` degrees about X from +Y toward
