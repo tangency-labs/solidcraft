@@ -16,12 +16,14 @@ mod scene;
 
 pub(crate) use coincide::sketch_off_lines;
 pub(crate) use meshes::Ask;
+pub(crate) use meshes::EdgeClip;
 pub(crate) use meshes::Placed;
 pub(crate) use meshes::Scene;
 pub(crate) use meshes::WORKERS;
 pub(crate) use meshes::drawn_edges;
 pub(crate) use meshes::placed;
 pub(crate) use meshes::prepare;
+pub(crate) use meshes::prepare_placed;
 pub(crate) use progress::Stage;
 pub(crate) use projection::Origin;
 pub(crate) use projection::Owner;

@@ -1,4 +1,5 @@
 use super::*;
+use solidcraft_derive::json;
 fn subject() -> Session {
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":20,"width":15,"height":10,"body_name":"Subject"})).unwrap();

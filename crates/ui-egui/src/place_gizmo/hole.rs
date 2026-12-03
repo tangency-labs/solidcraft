@@ -12,9 +12,9 @@
 //! With Create Hole › Several holes on one face (#12480), each hole on a face has its own marker:
 //! a drag moves that hole only (onto a face with other holes too) and a click takes that one out.
 
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick, len, vec3_of};
 use crate::SolveApp;
@@ -107,7 +107,7 @@ fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
     let mouth = match kind {
         1 => len(app, cb_diameter),
         2 => len(app, cs_diameter),
-        _ => crate::dialogs_hole::bore_diameter(diameter, opts, &|e, k| app.session.doc.eval(e, k).ok()).unwrap_or(0.0),
+        _ => crate::dialogs_hole::bore_diameter(&app.session.doc, diameter, opts, &|e, k| app.session.doc.eval(e, k).ok()).unwrap_or(0.0),
     };
     circle(base, n, mouth * 0.5)
 }

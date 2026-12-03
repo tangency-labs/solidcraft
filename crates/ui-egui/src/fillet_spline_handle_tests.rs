@@ -198,3 +198,58 @@ fn a_taper_over_several_edges_keeps_the_radius_arrow() {
     assert!(crate::scenario::handles("fillet_").is_empty(), "{:?}", crate::scenario::handles("fillet_"));
     assert!(h.at(&json!({"handle": "arrow"})).is_ok());
 }
+
+// Ctrl+Z after a radius handle drag puts the fillet's own radii back too: they are kept beside
+// the window's other values (#22838 review).
+#[test]
+fn undo_takes_back_a_radius_handle_drag() {
+    let mut h = fixture();
+    open(&mut h);
+    let (_, taper) = h.app.preview.tapered.first().cloned().expect("the preview's taper");
+    let law = if taper.start.dist(solidcore_record::Vec3::new(0.0, 0.0, 15.0)) < 1e-9 { taper.spline.clone() } else { taper.spline.reversed() };
+    let into = solidcore_record::Vec3::new(0.0, 1.0, -1.0) * std::f64::consts::FRAC_1_SQRT_2;
+    let g = law.greville();
+    let mid = g.len() / 2;
+    let k = if taper.spline == law { mid } else { g.len() - 1 - mid };
+    let p = solidcore_record::Vec3::new(40.0 * g[mid], 0.0, 15.0) + into * 4.0;
+    let before = h.app.dialog.as_ref().map(|d| d.extra.clone()).unwrap();
+    h.step(&json!({"drag": [{"handle": format!("fillet_r{k}")}, {"world": [p.x, p.y, p.z]}], "ctrl": true})).unwrap();
+    h.frames(2);
+    let dragged = h.app.dialog.as_ref().map(|d| d.extra.clone()).unwrap();
+    assert_eq!(dragged.get("type").and_then(Value::as_str), Some("spline"));
+    h.ctx.memory_mut(|m| m.stop_text_input());
+    h.frames(1);
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().map(|d| d.extra.clone()), Some(before), "the radii are put back");
+    h.step(&json!({"key": "Y", "cmd": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().map(|d| d.extra.clone()), Some(dragged), "Redo drags them again");
+}
+
+/// #13449: variable and spline fillets keep their radius controls in the dialog
+/// instead of offering a misleading single-radius editor on the canvas.
+#[test]
+fn multiple_radii_have_no_single_canvas_radius_editor() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.fillet").unwrap();
+    assert_eq!(d.primary().map(|(label, _, _)| label), Some("Radius"));
+    for style in ["variable", "spline"] {
+        d.extra.insert("type".into(), json!(style));
+        assert!(d.primary().is_none(), "{style}");
+    }
+    d.extra.insert("type".into(), json!("curvature"));
+    assert_eq!(d.primary().map(|(label, _, _)| label), Some("Equivalent Radius"));
+    let mut chamfer = crate::dialogs::Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+    assert!(chamfer.primary().is_some(), "chamfer distances are unaffected");
+}
+
+#[test]
+fn a_spline_fillet_keeps_its_individual_handles_without_a_radius_arrow() {
+    let mut h = spline_fixture();
+    assert!(h.app.dialog.as_mut().unwrap().primary().is_none());
+    assert!(h.at(&json!({"handle":"arrow"})).is_err());
+    assert!(h.at(&json!({"handle":"fillet_r0"})).is_ok());
+    assert!(h.at(&json!({"handle":"fillet_r2"})).is_ok());
+}

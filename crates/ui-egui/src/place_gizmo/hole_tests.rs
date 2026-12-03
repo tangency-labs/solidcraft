@@ -2,9 +2,9 @@
 //! its grab offset; a click on one takes the hole out; the depth arrow stands clear of them.
 
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::scenario::{Harness, handle_at};
 

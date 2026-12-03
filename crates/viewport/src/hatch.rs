@@ -8,7 +8,7 @@
 use crate::vec::{Vec2Ops, Vec3Ops};
 use std::collections::{HashMap, HashSet};
 
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 
 /// The colours a cut is hatched in: the section cap's own, then the others of its family.
 pub const HATCH_COLOURS: usize = 3;

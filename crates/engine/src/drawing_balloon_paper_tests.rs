@@ -8,7 +8,14 @@ use super::*;
 const LINE_MM: f64 = 0.25;
 
 fn balloon(at: [f64; 2]) -> Balloon {
-    Balloon { id: 7, view: 8, edge: ModelEdge { body: "B".into(), origin_feature: 1, name: "e".into(), path: vec![1] }, at, parts_list: None }
+    Balloon {
+        id: 7,
+        view: 8,
+        edge: ModelEdge { body: "B".into(), origin_feature: 1, name: "e".into(), path: vec![1] },
+        at,
+        parts_list: None,
+        along: None,
+    }
 }
 
 /// `balloon` showing `item`, in the built-in font, in English.
@@ -40,7 +47,7 @@ fn parts(group: &Group) -> (Vec<&Item>, Vec<Vec2>, Option<Vec2>, Option<&TextRun
     (circles, line, tip, run)
 }
 
-fn circle_of(group: &Group) -> Vec<solidcore_record::Seg2> {
+fn circle_of(group: &Group) -> Vec<solidcraft_kernel::api::record::Seg2> {
     let (circles, ..) = parts(group);
     assert_eq!(circles.len(), 1, "one circle: {group:?}");
     let Item::Stroke { path, width_mm, .. } = circles[0] else { panic!("a circle") };

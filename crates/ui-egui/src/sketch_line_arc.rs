@@ -5,9 +5,9 @@
 
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::Sketch;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::SolveApp;
 use crate::tools::Tool;
@@ -178,7 +178,7 @@ fn switch(app: &mut SolveApp) {
     next.hover = old.hover.clone();
     next.chain = LineChain { curve: old.chain.curve.clone(), back_to_lines: !to_arc, back: old.chain.back.clone(), ..LineChain::default() };
     app.tool = Some(next);
-    let hint = if to_arc { app.tr("ui.line_arc_hint").to_string() } else { crate::tools::hint(LINE) };
+    let hint = if to_arc { tr!(app, "ui.line_arc_hint").to_string() } else { crate::tools::hint(LINE) };
     app.set_tool_hint(hint);
 }
 

@@ -1,8 +1,10 @@
 //! Press-in sheet metal hardware: what a sheet needs for a self-clinching nut, flush nut, stud or
 //! standoff (#17752). A finite table of metric sizes, in millimetres. Sources, and how a value
-//! was chosen where makers differ, are in docs/hardware-catalogue.md.
+//! was chosen where makers differ, are in docs/hardware-catalogue.md. A size's thread is read by
+//! the kernel's thread service ([`crate::read_thread`]), as every thread in a design is.
 
-use crate::{TappedThreadFamily, parse_tapped_thread};
+use crate::read_thread;
+use crate::thread_forms::ThreadItem;
 
 /// The kinds of press-in hardware, in table order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
@@ -56,7 +58,7 @@ pub const HOLE_TOLERANCE: f64 = 0.08;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HardwareSize {
     pub kind: HardwareKind,
-    /// ISO metric coarse designation, as `parse_tapped_thread` writes it (`M3`).
+    /// ISO metric coarse designation, as the thread service writes it (`M3`).
     pub thread: &'static str,
     /// The mounting hole's diameter (mm); the hole may be up to [`HOLE_TOLERANCE`] over it.
     pub hole: f64,
@@ -113,14 +115,11 @@ pub fn hardware_sizes_of(kind: HardwareKind) -> Vec<HardwareSize> {
     TABLE.iter().filter(|s| s.kind == kind).copied().collect()
 }
 
-/// The row for a kind and a thread written as the Hole command reads it (`M3`, `m3`, `M3x0.5`).
+/// The row for a kind and a thread written as the thread service reads it (`M3`, `m3`, `M3x0.5`).
 /// None: the thread is not an ISO metric coarse size, or the table has no row for it.
 pub fn hardware_size(kind: HardwareKind, thread: &str) -> Option<HardwareSize> {
-    let parsed = parse_tapped_thread(thread)?;
-    if parsed.family != TappedThreadFamily::Metric {
-        return None;
-    }
-    TABLE.iter().find(|s| s.kind == kind && s.thread == parsed.designation).copied()
+    let read = read_thread(thread).ok().filter(|t| t.series == ThreadItem::IsoMetricCoarse)?;
+    TABLE.iter().find(|s| s.kind == kind && s.thread == read.designation).copied()
 }
 
 #[cfg(test)]
@@ -135,13 +134,13 @@ mod tests {
         let t = hardware_sizes();
         assert!(!t.is_empty());
         for w in t.windows(2) {
-            let key = |s: &HardwareSize| (s.kind, parse_tapped_thread(s.thread).map(|p| p.major_diameter).unwrap_or(f64::NAN));
+            let key = |s: &HardwareSize| (s.kind, read_thread(s.thread).map(|p| p.major_diameter).unwrap_or(f64::NAN));
             assert!(key(&w[0]) < key(&w[1]), "{:?} before {:?}", w[0], w[1]);
         }
         for s in t {
-            let thread = parse_tapped_thread(s.thread).unwrap_or_else(|| panic!("{} is not a thread", s.thread));
+            let thread = read_thread(s.thread).unwrap_or_else(|_| panic!("{} is not a thread", s.thread));
             assert_eq!(thread.designation, s.thread);
-            assert_eq!(thread.family, TappedThreadFamily::Metric);
+            assert_eq!(thread.series, ThreadItem::IsoMetricCoarse);
             assert!(s.hole >= thread.major_diameter - 1e-9, "{s:?}");
             assert!(s.min_sheet > 0.0 && s.min_sheet < 10.0, "{s:?}");
             assert!(s.edge > s.hole / 2.0, "{s:?}");

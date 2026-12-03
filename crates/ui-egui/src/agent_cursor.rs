@@ -139,6 +139,7 @@ pub struct Job {
     /// together even when several commands share a panel.
     stops: VecDeque<(Pos2, &'static str, Option<Vec3>)>,
     chat_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    app_only: bool,
     /// Seconds per glide and per click for this request (within [`TIME_BUDGET`] in all).
     glide: f64,
     click: f64,
@@ -152,6 +153,16 @@ pub struct Job {
     ahead: Option<crate::control_job::Ahead>,
     /// Its client may cancel it until it runs (`control.cancel`).
     ticket: Arc<Ticket>,
+    /// Original request serial, preserved if handed back to a background tab on tab switch.
+    serial: u64,
+}
+
+/// An in-flight cursor job extracted when its owning tab moves to the background.
+pub(crate) enum ExtractedChatJob {
+    /// Already evaluating off-thread ahead of commit: moves into the tab's `chat_jobs.job`.
+    Job(Box<crate::control_job::ControlJob>),
+    /// Not yet evaluating off-thread: re-queued at the front of the tab's `chat_jobs.held`.
+    Held(crate::control::ControlRequest),
 }
 
 /// The pointer's state.
@@ -204,6 +215,48 @@ impl AgentCursor {
         let job = self.job.take()?;
         job.ticket.stop();
         Some((job.reply, job.ahead.map(|a| a.label).unwrap_or_default()))
+    }
+
+    /// Extract an in-flight cursor job belonging to `turn` when its tab moves to the background,
+    /// cancelling the visual glide so it never animates over the incoming tab while allowing the
+    /// command itself to finish on the outgoing tab's session.
+    pub(crate) fn take_chat_job(&mut self, turn: &Arc<std::sync::atomic::AtomicBool>) -> Option<ExtractedChatJob> {
+        let matches = self.job.as_ref().and_then(|j| j.chat_turn.as_ref()).is_some_and(|t| Arc::ptr_eq(t, turn));
+        if !matches {
+            return None;
+        }
+        let job = self.job.take()?;
+        self.anchor = None;
+        self.saved_view = None;
+        let mut params = job.params;
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("animate".into(), json!(false));
+        }
+        let req = crate::control::ControlRequest {
+            method: job.method,
+            params,
+            reply: job.reply,
+            started: Arc::new(std::sync::atomic::AtomicBool::new(job.ahead.is_some())),
+            chat_turn: job.chat_turn,
+            design_guard: None,
+            app_only: job.app_only,
+            connection: None,
+            ticket: job.ticket,
+            serial: job.serial,
+        };
+        if let Some(ahead) = job.ahead {
+            return Some(ExtractedChatJob::Job(Box::new(crate::control_job::ControlJob::from_ahead(req, ahead))));
+        }
+        if req.ticket.wait_again() {
+            Some(ExtractedChatJob::Held(req))
+        } else {
+            let label = crate::agent_label::name(req.params.get("command").or(req.params.get("id")).and_then(Value::as_str).unwrap_or(&req.method))
+                .chars()
+                .take(128)
+                .collect::<String>();
+            let _ = req.reply.send(crate::control_job::stopped_reply(&label, false));
+            None
+        }
     }
 }
 
@@ -353,7 +406,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     let (method, params, reply) = (req.method.as_str(), &req.params, &req.reply);
     let ticket = &req.ticket;
     let s = app.ui.agent_cursor;
-    if !s.show || params.get("animate").and_then(Value::as_bool) == Some(false) {
+    if !s.show || req.design_guard.is_some() || params.get("animate").and_then(Value::as_bool) == Some(false) {
         return false;
     }
     let stops: VecDeque<_> = match method {
@@ -398,6 +451,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
         params: params.clone(),
         reply: reply.clone(),
         chat_turn: req.chat_turn.clone(),
+        app_only: req.app_only,
         stops,
         glide,
         click,
@@ -406,6 +460,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
         clicked: false,
         ahead,
         ticket: ticket.clone(),
+        serial: req.serial,
     });
     true
 }
@@ -554,10 +609,11 @@ fn finish(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let (mut req, _rx) = crate::control::ControlRequest::new(job.method, params);
     req.chat_turn = job.chat_turn;
+    req.app_only = job.app_only;
     // What was computed ahead while the pointer glided is found rather than computed again here.
     let out = app.run_with_kept(job.ahead.map(|a| a.kept), |app| match crate::control::handle(app, ctx, &req) {
         crate::control::Outcome::Done(v) => v,
-        crate::control::Outcome::Screenshot { .. } => json!({"ok": false, "error": "not a command"}),
+        crate::control::Outcome::Screenshot { .. } | crate::control::Outcome::Deferred => json!({"ok": false, "error": "not a command"}),
     });
     let ran = out.get("ok").and_then(Value::as_bool).unwrap_or(false);
     if follow && ran {

@@ -46,6 +46,8 @@ way, the error names the files already written and the one that failed.
 | `images` | false | Also write each picture shown on the model as a textured visual; see [Decals](#decals). |
 | `mimic` | false | Write `<mimic>` for motion links. `false` leaves each joint free, as older versions did. The desktop dialog's **Couple motion links** (`urdf_mimic`). |
 | `place_meshes` | false | Write the meshes where `mesh_prefix` points, making the folder. `false` writes them next to the URDF whatever the prefix says, as older versions did; copy them where the prefix points yourself. The desktop dialog's **Write meshes where the prefix points** (`urdf_place_meshes`). |
+| `expand_linked` | false | Expand linked sub-assemblies: read each linked child `.sc` document and put its links, joints, motion limits, motion links, joint dynamics and mass overrides in the tree; see [Linked sub-assemblies](#linked-sub-assemblies). `false` keeps a linked component as one block, as older versions did. |
+| `pose` | current | `current` or `reference` (every joint at its zero, moved into its limits, motion links applied). Accepted for all three robot formats; a URDF always puts its joint origins at zero, so it makes no difference here (it matters for [MJCF](mjcf.md) and [SDF](sdf.md)). |
 | `quality` | standard | How closely the link meshes follow curved faces, as for an STL export: a chord tolerance of 2e-4 (`standard`), 5e-5 (`fine`) or 1e-5 (`finest`) of each body's size. |
 | `chord` | none | Instead of `quality`: one chord tolerance for every body, in mm, from 0.001 to 1000. A coarser chord gives fewer triangles: a Ø3 × 14 mm screw with a Ø5.5 mm head gets about 1 000 triangles at `chord: 0.05`, instead of about 15 000 at `standard`. MuJoCo refuses an STL of more than 200 000 triangles. |
 
@@ -85,10 +87,10 @@ set. In a chain, each step uses the values of the joint value it follows.
   already taken gets `_2`, `_3` and so on. Joint names are taken first, so a joint keeps the
   name you gave it. Mesh file names are compared without case, since Windows and macOS ignore
   it.
-- **Mass and inertia** come from each body's mesh and material density: the mass in kg, the
-  centre of mass and the inertia tensor about it in the link frame, in kg m². Bodies of the
-  same link combine with the parallel-axis theorem. Changing `quality` or `chord` can change the
-  computed mass, centre of mass and inertia.
+- **Mass and inertia** use the measured volume, centroid and material density of each solid.
+  The inertia uses the standard inertia mesh, scaled to the measured mass. Bodies of the same
+  link combine with the parallel-axis theorem (kg, mm and kg m²). Changing `quality` or `chord`
+  only changes the exported meshes, not these physical properties.
 - **Mass override:** `component.physical_override {component, mass?, com?, inertia?}` replaces the
   values of a component's own bodies, for a bought motor modelled as a solid block. With only `mass`,
   the centre of mass stays and the inertia is scaled. Nested components are links of their own and keep
@@ -203,6 +205,50 @@ the copies move together, which a URDF could only express with `<mimic>`.) The e
 
 The bounding box is the kernel's exact one, in the part's frame. An open surface collides only with a
 shape that gives it a volume. It still adds no mass.
+
+## Linked sub-assemblies
+
+A component linked to another document (`component.link`) is one block by default. With
+`expand_linked: true` the export reads the child document through the same linked-document loader
+and folder scope as the rest of the app, and puts the child's links and joints in the tree. The
+child is joined to the placement link by a fixed joint, and every child element is named
+`<occurrence_path>/<name>`. An occurrence's name carries its number, so the path of a component
+`Arm` placed once is `Arm:1`, and its joint `Shoulder` is `Arm:1/Shoulder`, written
+`Arm_1_Shoulder`; one level deeper it is `Arm:1/Tool:1/J0`, written `Arm_1_Tool_1_J0`. The
+placement's own link keeps the component's name (`Arm`). Names are sanitized for the format (every
+character but letters, digits and `_` becomes `_`) and kept unique, so two names that sanitize
+alike get a numbered suffix (`_2`). The child's motion limits, motion links
+(`<mimic>`), `joint.dynamics` and `component.physical_override` mass, centre of mass and inertia
+come with it. The parent component's own override is ignored, with a warning, when it is expanded.
+
+A child that is missing, outside the folder scope, links back to a document already in the chain,
+nests deeper than 8 levels, or comes after the first 64 linked designs (or the first 4096
+placements of them) stays one welded block, with a warning and its reason in the report. A child
+whose design holds a single part has no sub-assembly to expand and stays one block too.
+
+A link that keeps its design's components (a linked subassembly, `structure: true` on
+`component.insert_design`) already has them in the design, with the joints of its flexible
+occurrences: the export takes them as the design holds them and does not read the child again,
+with a warning when `expand_linked` is on. A flexible occurrence's joints are written between its
+own copies of the occurrences inside it, in its pose, as moving joints. The robot has links for
+a subassembly's first placement only: a further placement of it, and a flexible unit inside a
+subassembly that is placed more than once, is held as a fixed copy of the first, and the joints
+on such a copy are skipped, each with the reason "it is on a flexible copy of a further
+placement". A rigid occurrence is written with its parts fixed on its own link, as the design
+moves it as one.
+
+The reply carries a `report`:
+
+| Field | Meaning |
+|---|---|
+| `expanded` | Each joint written: `name`, `joint`, `occurrence_path`, `kind` |
+| `skipped` | Each joint not written, with its `reason` (loop closure, suppressed, ...) |
+| `welded` | Each component fixed to its parent, with the `reason` |
+
+Without `expand_linked` the file is byte for byte what older versions wrote. The reply carries
+`report` only when `expand_linked` or `pose` is given (with `false` or `current` too); a plain
+export replies as it always did. A relation with no joint in a robot file is written fixed and is
+listed as skipped, not as expanded.
 
 ## Warnings about implausible values
 

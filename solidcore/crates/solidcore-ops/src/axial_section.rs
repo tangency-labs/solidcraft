@@ -2,8 +2,12 @@
 //! form: the kernel's [`solidcore::geom::axial_section::axial_section`] on records' numbers
 //! (#17496, #17498, #17499, #17500). Ops converts.
 
-use solidcore::geom::axial_section::{self as k, AxialPiece as KPiece, Revolved as KRevolved};
+pub use solidcore::geom::axial_section::AxisSpread;
+use solidcore::geom::axial_section::{
+    self as k, AxialPiece as KPiece, CommonAxis as KCommonAxis, Revolved as KRevolved,
+};
 use solidcore::geom::vector3d::Vec3;
+use solidcore_record::brep::Surface;
 
 /// A surface of revolution ([`k::Revolved`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +36,13 @@ pub enum Revolved {
         centre: [f64; 3],
         /// The radius.
         radius: f64,
+    },
+    /// A plane: revolved about any axis along its normal.
+    Plane {
+        /// A point on the plane.
+        point: [f64; 3],
+        /// Its normal (any length).
+        normal: [f64; 3],
     },
     /// A torus: its centre, axis, ring (major) and tube (minor) radii.
     Torus {
@@ -102,6 +113,10 @@ fn surface(s: &Revolved) -> KRevolved {
             centre: vec(centre),
             radius,
         },
+        Revolved::Plane { point, normal } => KRevolved::Plane {
+            point: vec(point),
+            normal: vec(normal),
+        },
         Revolved::Torus {
             centre,
             axis,
@@ -134,6 +149,84 @@ fn piece(p: KPiece) -> AxialPiece {
     }
 }
 
+/// How far a line leaves the plane through `plane_origin` spanned by `plane_x` and `plane_y`:
+/// `(tilt, offset)`, the line's unit direction's component along the plane's unit normal, and the height of `line_point` above the plane (the kernel's
+/// [`k::line_plane_deviation`]). `None` for a number that is not finite, axes that do not span a
+/// plane or a direction of no length.
+#[must_use]
+pub fn line_plane_deviation(
+    plane_origin: [f64; 3],
+    plane_x: [f64; 3],
+    plane_y: [f64; 3],
+    line_point: [f64; 3],
+    line_dir: [f64; 3],
+) -> Option<(f64, f64)> {
+    k::line_plane_deviation(
+        vec(plane_origin),
+        vec(plane_x),
+        vec(plane_y),
+        vec(line_point),
+        vec(line_dir),
+    )
+}
+
+/// The range `(lowest, highest)` of the speed across the plane spanned by `plane_x` and
+/// `plane_y` of `points` on it, under the screw motion about the line through `axis_point` along
+/// `axis_dir` rising `pitch` per turn (the kernel's [`k::screw_speed_range`]): a section on the
+/// plane sweeps without passing back over itself while the speed keeps one sign over it. `None`
+/// for a number that is not finite, axes that do not span a plane, a direction of no length or
+/// no points.
+#[must_use]
+pub fn screw_speed_range(
+    plane_x: [f64; 3],
+    plane_y: [f64; 3],
+    axis_point: [f64; 3],
+    axis_dir: [f64; 3],
+    pitch: f64,
+    points: &[[f64; 3]],
+) -> Option<(f64, f64)> {
+    let points: Vec<Vec3> = points.iter().map(|&p| vec(p)).collect();
+    k::screw_speed_range(
+        vec(plane_x),
+        vec(plane_y),
+        vec(axis_point),
+        vec(axis_dir),
+        pitch,
+        &points,
+    )
+}
+
+/// How `points` lie about the line through `axis_point` along `axis_dir`, with `normals` of the
+/// surfaces they lie on (the kernel's [`k::spread_about_axis`]): their least and greatest
+/// distance from it, the widest turn about it with none of them in it, and the most a normal
+/// leans along it. `None` for a number that is not finite, a direction of no length or no points.
+#[must_use]
+pub fn spread_about_axis(
+    axis_point: [f64; 3],
+    axis_dir: [f64; 3],
+    points: &[[f64; 3]],
+    normals: &[[f64; 3]],
+) -> Option<AxisSpread> {
+    let points: Vec<Vec3> = points.iter().map(|&p| vec(p)).collect();
+    let normals: Vec<Vec3> = normals.iter().map(|&n| vec(n)).collect();
+    k::spread_about_axis(vec(axis_point), vec(axis_dir), &points, &normals)
+}
+
+/// `count` points `radius` from the line through `axis_point` along `axis_dir`, at `level` along
+/// it, evenly round it (the kernel's [`k::points_round_axis`]). `None` for a number that is not
+/// finite or a direction of no length.
+#[must_use]
+pub fn points_round_axis(
+    axis_point: [f64; 3],
+    axis_dir: [f64; 3],
+    level: f64,
+    radius: f64,
+    count: usize,
+) -> Option<Vec<[f64; 3]>> {
+    let points = k::points_round_axis(vec(axis_point), vec(axis_dir), level, radius, count)?;
+    Some(points.into_iter().map(|p| [p.x, p.y, p.z]).collect())
+}
+
 /// Whether the plane through `plane_point` square to `plane_normal` holds the axis of `on`
 /// within `tol` (the model's tolerance) wherever it passes `extent` (a box around the face), or
 /// a sphere's centre (the kernel's [`k::holds_axis`]): whether [`axial_section`] sections the
@@ -154,6 +247,25 @@ pub fn holds_axis(
         &extent,
         tol,
     )
+}
+
+/// Whether the record surface `surface` is one of revolution about the line through `origin`
+/// along `axis` (any length): a cylinder, cone, sphere or torus whose frame's z, or a placed
+/// revolution whose axis mapped by its matrix, is that line (the axis its seam is a profile
+/// about) within `tol` over `reach` either side of the origins (the kernel's
+/// [`solidcore::eval::surface::turns_about`]). `false` for any other surface, one the kernel
+/// does not take, and an axis of no length.
+#[must_use]
+pub fn turns_about(
+    surface: &Surface,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    tol: f64,
+    reach: f64,
+) -> bool {
+    solidcore_convert::surface(surface).is_ok_and(|surface| {
+        solidcore::eval::surface::turns_about(&surface, vec(origin), vec(axis), tol, reach)
+    })
 }
 
 /// The section of a face on `surface` by the plane through `plane_point` square to
@@ -187,4 +299,56 @@ pub fn axial_section<E>(
         |p| on_face(p.to_array()),
     )?;
     Ok(made.map(|pieces| pieces.into_iter().map(piece).collect()))
+}
+
+/// The axis a set of faces share ([`k::CommonAxis`] in records' numbers), as [`common_axis`]
+/// finds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CommonAxis {
+    /// Every face is revolved about the line through `origin` along the unit `axis`; `by` is the
+    /// face whose axis it is (an index into the faces passed).
+    About {
+        /// A point on the axis.
+        origin: [f64; 3],
+        /// The unit axis.
+        axis: [f64; 3],
+        /// The face that gave it.
+        by: usize,
+    },
+    /// No face gives an axis: only planes and spheres.
+    Undetermined,
+    /// Face `face` is not revolved about the first axis tried, and no other face's axis holds
+    /// every face.
+    NotAbout {
+        /// The face, as an index into the faces passed.
+        face: usize,
+    },
+    /// Face `face` is no surface of revolution or plane (`None` passed for it).
+    Unproved {
+        /// The face, as an index into the faces passed.
+        face: usize,
+    },
+}
+
+/// The axis every face is revolved about within `tol` (the kernel's [`k::common_axis`]), each
+/// face given by its surface (`None` for one that is no surface of revolution or plane) and the
+/// corners of a box around it.
+#[must_use]
+pub fn common_axis(faces: &[(Option<Revolved>, Vec<[f64; 3]>)], tol: f64) -> CommonAxis {
+    let mut surfaces = Vec::with_capacity(faces.len());
+    for (face, (on, extent)) in faces.iter().enumerate() {
+        let Some(on) = on else {
+            return CommonAxis::Unproved { face };
+        };
+        surfaces.push((surface(on), extent.iter().map(|p| vec(*p)).collect()));
+    }
+    match k::common_axis(&surfaces, tol) {
+        KCommonAxis::About { origin, axis, by } => CommonAxis::About {
+            origin: origin.to_array(),
+            axis: axis.to_array(),
+            by,
+        },
+        KCommonAxis::Undetermined => CommonAxis::Undetermined,
+        KCommonAxis::NotAbout { surface } => CommonAxis::NotAbout { face: surface },
+    }
 }

@@ -1,4 +1,4 @@
-//! Reproduction for plan/findings/surface.torus--adjust-step-uv-domain-negative-v-start-fails-in-rust.md:
+//! Reproduction for finding `surface.torus--adjust-step-uv-domain-negative-v-start-fails-in-rust`:
 //! `AdjustSTEPUVDomain` on a torus over several STEP domains (Rust side only).
 #![allow(clippy::unwrap_used)]
 use solidcore::geom::axis2_placement::Axis2Placement;

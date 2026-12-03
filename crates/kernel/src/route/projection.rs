@@ -170,6 +170,14 @@ pub fn drop_coincident(geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece> {
     }
 }
 
+/// `spline` cut exactly, in order along it, at its interior knot nearest each of `at` within
+/// `tol` times (1 + its size); `None` when none of them cuts it.
+pub fn split_spline_at(spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<Option<Vec<PlanarSpline>>, ProjectionRefused> {
+    match which(OpKind::Projection) {
+        Which::Solidcore => Solidcore.split_spline_at(spline, at, tol),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

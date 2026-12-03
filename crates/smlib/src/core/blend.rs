@@ -12,32 +12,20 @@
 //! The blend executive splits variable-radius faces at corners in their law. An unported kernel
 //! operation maps to [`Error::Unsupported`].
 //!
-//! The picks by point, the statuses and the result contract below ([`pick_edges`], [`status`],
-//! [`finish`], [`on_copy`]) are what the operation families still on the kernel crate share
-//! (tangency-labs/solidcore#3304).
+//! The statuses below ([`status`]) are what the operation families still on the kernel crate
+//! share (tangency-labs/solidcore#3304).
 
 use solidcore::SolidError;
 use solidcore::blend::fillet_corner::p3::MIXED_CORNER_RAILS_CROSS;
 use solidcore::error::nurbs::NurbsFailure;
-use solidcore::geom::vector3d::{Point3, Vec3};
-use solidcore::kernel::Kernel;
-use solidcore::query::api_queries::edge_closest_point;
-use solidcore::topology::brep::p1 as brep_p1;
-use solidcore::topology::brep::p2 as brep_p2;
-use solidcore::topology::brep::p3::brep_copy;
-use solidcore::topology::brep::validation::{CheckLevel, validate_and_update_tolerances};
-use solidcore::topology::{Brep, EdgeId};
 
-use super::{Body, answer};
+use super::Body;
 use crate::{Blend, ChamferSecond, Error, Hole, HoleEdge, MAX_POINTS, Result, Turn};
 
 /// Why solidcore refuses the 3x2 mixed-convexity corner whose rails cross
 /// ([`MIXED_CORNER_RAILS_CROSS`]): it builds no corner for it yet.
 pub(crate) const MIXED_CORNER_UNSUPPORTED: &str = "a fillet corner where a convex and a concave round leave the vertex along one \
 tangent, so that their contact lines cross before the corner (https://github.com/tangency-labs/solidcore/issues/2256)";
-/// The capi's statuses as SolidCraft errors: an operation's own result.
-type Out<T> = std::result::Result<T, Error>;
-
 /// An SMLib status as the capi passes it on (`status`, smlib_shim.h): solidcore's upstream
 /// status codes as they are; its refusals of code it has not ported as not supported; a refusal
 /// or a blend failure solidcore-ops types as that ([`Error::Refused`]: an offset refused with
@@ -118,69 +106,11 @@ pub(super) fn points_ok(points: &[[f64; 3]], allow_none: bool) -> bool {
     points.len() <= MAX_POINTS && (allow_none || !points.is_empty()) && points.iter().flatten().all(|x| x.is_finite())
 }
 
-pub(super) fn p3(p: [f64; 3]) -> Point3 {
-    Vec3::new(p[0], p[1], p[2])
-}
-
 /// Why a pick failed: `SMLIB_ERR_PICK_NONE` or `SMLIB_ERR_PICK_AMBIGUOUS`, and the point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Miss {
     None(usize),
     Ambiguous(usize),
-}
-
-/// `smlib_pick::pick`: the entity nearest each point, each once, with the index of the point that
-/// first picked it. A point picks none when the nearest is farther than `tol`, and is ambiguous
-/// when the second nearest is within `tol` too and nearer than the first by at most `model_tol`.
-/// An entity whose distance query returns a status other than success is skipped, as the capi
-/// skips it ([`answer`]); any other solidcore error fails the pick.
-pub(super) fn pick<T: Copy + PartialEq>(
-    all: &[T],
-    points: &[[f64; 3]],
-    tol: f64,
-    model_tol: f64,
-    mut dist: impl FnMut(T, Point3) -> solidcore::Result<Option<f64>>,
-) -> solidcore::Result<std::result::Result<(Vec<T>, Vec<usize>), Miss>> {
-    let (mut picked, mut first) = (Vec::new(), Vec::new());
-    for (i, p) in points.iter().enumerate() {
-        let p = p3(*p);
-        let (mut best, mut d0, mut d1) = (None, f64::INFINITY, f64::INFINITY);
-        for &x in all {
-            let Some(d) = dist(x, p)? else { continue };
-            if !d.is_finite() {
-                continue;
-            }
-            if d < d0 {
-                d1 = d0;
-                d0 = d;
-                best = Some(x);
-            } else if d < d1 {
-                d1 = d;
-            }
-        }
-        let Some(best) = best.filter(|_| d0 <= tol) else {
-            return Ok(Err(Miss::None(i)));
-        };
-        if d1 <= tol && d1 - d0 <= model_tol {
-            return Ok(Err(Miss::Ambiguous(i)));
-        }
-        if !picked.contains(&best) {
-            picked.push(best);
-            first.push(i);
-        }
-    }
-    Ok(Ok((picked, first)))
-}
-
-/// `pick_edges` (`edge_distance`: `SmApiEdgeClosestPoint`).
-pub(super) fn pick_edges(
-    k: &Kernel,
-    b: &Brep,
-    points: &[[f64; 3]],
-    tol: f64,
-) -> solidcore::Result<std::result::Result<(Vec<EdgeId>, Vec<usize>), Miss>> {
-    let all = brep_p1::edges(b, None)?;
-    pick(&all, points, tol, b.tolerance(), |e, p| Ok(answer(edge_closest_point(k, b, e, p))?.map(|c| c.closest.distance)))
 }
 
 /// An edge pick's failure as `pick_error` (ops.rs) reads it.
@@ -207,9 +137,19 @@ const ERR_PICK_AMBIGUOUS: i32 = -1102;
 /// Runs `f`, a step of the entry point `call` on solidcore-ops, for `body`, the entry point's
 /// input ([`super::call::ops_as`]: the session's fixes, the stop token, the profiler span, the
 /// call running now, and `body` left in the dump folder should it fail), its refusal as
-/// SolidCraft's error ([`refused`]).
+/// SolidCraft's error ([`blend_refused`]).
 fn ops<T>(call: &'static str, body: &Body, f: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
-    super::call::ops_as(call, &[("brep", body)], refused, f)
+    super::call::ops_as(call, &[("brep", body)], blend_refused, f)
+}
+
+/// A refusal of a blend's own step as [`refused`] words it, except that what the kernel cannot
+/// build yet keeps the kernel's reason ([`Error::Unported`]) instead of the bare
+/// [`Error::Unsupported`], which the other callers of [`refused`] word in their own terms.
+fn blend_refused(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
+    match e {
+        solidcore_ops::Error::Unsupported(why) if why != MIXED_CORNER_RAILS_CROSS => Error::Unported(why),
+        e => refused(call, e, detail),
+    }
 }
 
 /// `e`, a refusal of the entry point `call` on `body` that is this crate's own (a pick that
@@ -235,6 +175,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         Ops::TooLarge { size, kind, at, face, why } => Error::TooLarge { size, kind, at, face, why },
         Ops::SetbackTooShort { least, at, builds, .. } => Error::SetbackTooShort { least, at, builds },
         Ops::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
+        Ops::FaceClosesToPoint { at } => Error::FaceClosesToPoint { at },
         Ops::CornerRefused { corner } => Error::CornerRefused { corner },
         Ops::TurnRefused { room, why, at, .. } => Error::TurnRefused { room, why, at },
         Ops::NoEffect => Error::NoEffect,
@@ -297,35 +238,6 @@ fn picked_edges(call: &'static str, body: &Body, points: &[[f64; 3]], tolerance:
 /// change the body they are given.
 fn copy(call: &'static str, body: &Body) -> Result<Body> {
     ops(call, body, || body.copy())
-}
-
-/// `finish`: the result must have faces, and a solid input must give a closed manifold solid.
-/// Before refusing a non-manifold result, grows tolerances to cover marginal gaps (SolidCraft
-/// issue #10: fuzzer seeds 178 and others). Tolerances only grow.
-pub(super) fn finish(k: &mut Kernel, mut b: Brep, solid_in: bool) -> solidcore::Result<Out<Brep>> {
-    if b.face_list().is_empty() {
-        return Ok(Err(Error::Empty));
-    }
-    // Always try growing tolerances first: covers marginal edge/vertex gaps where the gap
-    // exceeds the recorded tolerance. Tolerances only grow: a body that already passes is
-    // unchanged; a marginal failure becomes sound.
-    let _ = validate_and_update_tolerances(k, &mut b, false, None, CheckLevel::Level2 as u8);
-    if solid_in && !brep_p2::is_manifold_solid(&b)? {
-        return Ok(Err(Error::NotSolid));
-    }
-    Ok(Ok(b))
-}
-
-/// Runs `f` on a copy of `body` (`brep_copy`).
-pub(super) fn on_copy(call: &'static str, body: &Body, f: impl FnOnce(&mut Kernel, Brep) -> solidcore::Result<Out<Brep>>) -> Result<Body> {
-    if body.kernel_left_unfinished() {
-        return Err(Error::Internal(format!("{call}: the body was left unfinished by an earlier panic")));
-    }
-    super::run_on(call, &[("brep", body)], |k| {
-        let c = brep_copy(k, &body.kernel())?;
-        f(k, c)
-    })?
-    .map(Body::from_kernel)
 }
 
 /// What [`blend`] does with the picked corners' patches.
@@ -582,6 +494,31 @@ pub(crate) fn fillet_variable(
     Ok(w)
 }
 
+/// The edges nearest `points`, one tangent chain, rounded with one radius law of `degree`,
+/// `knots` and `radii` along the whole chain, 0 at the chain's end nearest `start`
+/// ([`solidcore_ops::fillet_variable_chain_from`], on a copy of the body).
+pub(crate) fn fillet_variable_chain(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<Body> {
+    if !points_ok(points, false) || !start.iter().all(|x| x.is_finite()) || !tolerance_ok(tolerance) || !law_ok(degree, knots, radii) {
+        return Err(Error::Argument);
+    }
+    if law_pinches(degree, knots, radii) {
+        return Err(Error::Unsupported);
+    }
+    const CALL: &str = "smlib_fillet_variable_chain";
+    let w = copy(CALL, body)?;
+    let picked = picked_edges(CALL, &w, points, tolerance)?;
+    ops(CALL, &w, || solidcore_ops::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii))?;
+    Ok(w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,17 +578,6 @@ mod tests {
         assert!(!law_ok(4, &[0.0; 7], &[1.0, 2.0]));
         assert!(law_pinches(1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 0.0, 1.0]));
         assert!(!law_pinches(1, &[0.0, 0.0, 1.0, 1.0], &[0.0, 1.0]));
-    }
-
-    #[test]
-    fn picks_follow_the_capis_rule() {
-        let all = [0.0f64, 1.0, 3.0];
-        let d = |x: f64, p: Point3| Ok(Some((x - p.x).abs()));
-        assert_eq!(pick(&all, &[[0.9, 0.0, 0.0]], 0.5, 1e-6, d).unwrap(), Ok((vec![1.0], vec![0])));
-        assert_eq!(pick(&all, &[[2.0, 0.0, 0.0]], 0.5, 1e-6, d).unwrap(), Err(Miss::None(0)));
-        assert_eq!(pick(&all, &[[1.0, 0.0, 0.0], [0.5, 0.0, 0.0]], 1.0, 1e-6, d).unwrap(), Err(Miss::Ambiguous(1)));
-        // The same entity twice is picked once, by its first point.
-        assert_eq!(pick(&all, &[[3.1, 0.0, 0.0], [2.9, 0.0, 0.0]], 0.5, 1e-6, d).unwrap(), Ok((vec![3.0], vec![0])));
     }
 
     /// A query's failure passes on as the status it replaced, as the `Upstream` it replaced did.

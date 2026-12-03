@@ -39,6 +39,40 @@ A sample opens as an ordinary design you can change; a click on its tile is enou
 From there, [A tour of the window](ui-tour.md) shows what's where, and
 [Sketching step by step](sketching.md#step-by-step) starts a part of your own.
 
+### Installing on Windows
+
+The installer (`solidcraft-windows-x64.msi`, also for ARM64 and 32-bit PCs) asks who SolidCraft
+is for:
+
+- **Install for all users (needs admin)**, the default: into `C:\Program Files\SolidCraft`, with
+  the Start menu entry, `.sc` files and `solidcraft://` links set up for everyone on the computer.
+  Windows asks for an administrator's permission.
+- **Install just for me**: into `%LocalAppData%\Programs\SolidCraft`, with the Start menu entry,
+  `.sc` files, `solidcraft://` links and `solidcraft-cli` on the PATH set up for your account
+  only. No administrator is needed.
+
+An update keeps the choice: the installer, and SolidCraft's own **Install** button, update an
+install for all users for all users and an install just for you just for you. Both can be on one
+computer; each is updated and uninstalled on its own, and while both are there your own
+`.sc` files and `solidcraft://` links open the copy installed just for you.
+
+Silent installs, for scripts and deployment tools:
+
+```bat
+:: For all users (run as administrator), as before
+msiexec /i solidcraft-windows-x64.msi /qn
+:: Just for me, no administrator
+msiexec /i solidcraft-windows-x64.msi ALLUSERS=2 MSIINSTALLPERUSER=1 /qn
+:: Uninstall an install just for me
+msiexec /x solidcraft-windows-x64.msi ALLUSERS=2 MSIINSTALLPERUSER=1 /qn
+```
+
+A silent update of an install just for you needs the same two properties. Without them a silent
+install is for all users, as it always was. One version can be installed only one way for a
+given person: to switch, uninstall it first, or install a newer version the other way. Windows
+Server lets only administrators run installers unless the `DisableMsi` policy allows it, so there
+"just for me" needs that policy set to 0.
+
 ### macOS
 
 Open the release `.dmg` and drag `SolidCraft.app` onto Applications.
@@ -317,9 +351,9 @@ The gestures this blocks in Firefox, and what to use instead:
 
 - **Shift+right drag** to snap to the nearest standard or diagonal view (every preset): click an
   axis on the axis view, or drag the axis view with Shift held, which snaps the same way.
-- **Shift+right drag** to pan in the Tinkercad preset: middle drag pans too.
-- **Shift+right drag** to zoom in the OpenSCAD preset: Shift+middle drag or the wheel zooms too.
-- **Shift+Alt+right drag** to zoom in the Alias preset: the wheel zooms too.
+- **Shift+right drag** to pan with **Tinkercad (Right orbit, Shift pan)**: middle drag pans too.
+- **Shift+right drag** to zoom with **OpenSCAD (Left-drag orbit)**: Shift+middle drag or the wheel zooms too.
+- **Shift+Alt+right drag** to zoom with **Alias (Shift+Alt mouse navigation)**: the wheel zooms too.
 
 To have Firefox pass Shift+right-click to the page, open `about:config`, search for
 `dom.event.contextmenu.shift_suppresses_event` and set it to `false`. It takes effect at once,

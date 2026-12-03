@@ -20,6 +20,9 @@ __pycache__/
 /plan/
 /dist/
 
+# pixi environments (pixi.toml; the lock file is committed)
+/.pixi/
+
 # OS files
 *~
 .DS_Store
@@ -35,3 +38,12 @@ mutants.out*/
 /corpus/
 
 # Separately compiled original plugin example.
+
+# Generated only when staging crates for publishing.
+/crates/develop/embedded/
+/crates/doc/embedded/assets/sheet-metal/
+/crates/engine/embedded/
+/crates/io/embedded/
+/crates/kernel/embedded/
+/crates/mcp/embedded/
+/crates/ui-egui/embedded/

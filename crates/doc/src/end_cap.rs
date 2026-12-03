@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, PlaneRef, Result};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2, Vec2};
 use solidcraft_kernel::{self as kernel, BoolOp};
 
 /// Most end faces one end cap feature closes.
@@ -57,7 +57,7 @@ pub fn member(doc: &Document, st: &ModelState, plane: &PlaneRef) -> Result<Membe
 }
 
 /// The direction of `member`'s line, start to end.
-pub fn member_axis(doc: &Document, st: &ModelState, member: &Member) -> Result<solidcore_record::Vec3> {
+pub fn member_axis(doc: &Document, st: &ModelState, member: &Member) -> Result<solidcraft_kernel::api::record::Vec3> {
     let source = doc.feature(member.feature.0).ok_or_else(|| invalid("the member's feature no longer exists"))?;
     let (section, ..) = crate::eval::frame_member::member_section(doc, &doc.evaluation_values(), source, st, &member.line)?;
     Ok(section.normal())
@@ -65,7 +65,7 @@ pub fn member_axis(doc: &Document, st: &ModelState, member: &Member) -> Result<s
 
 /// The point `member` turns about, halfway along its line (the centre of its profile's bounding
 /// box), in its component's frame as [`member_axis`] is.
-pub fn member_pivot(doc: &Document, st: &ModelState, member: &Member) -> Result<solidcore_record::Vec3> {
+pub fn member_pivot(doc: &Document, st: &ModelState, member: &Member) -> Result<solidcraft_kernel::api::record::Vec3> {
     let source = doc.feature(member.feature.0).ok_or_else(|| invalid("the member's feature no longer exists"))?;
     crate::eval::frame_member::member_pivot(doc, &doc.evaluation_values(), source, st, &member.line)
 }

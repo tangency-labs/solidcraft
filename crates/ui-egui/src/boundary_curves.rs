@@ -1,0 +1,401 @@
+//! The curves of a Boundary Surface network as the dialog lists them (#24168). An open list of
+//! Curves or Cross curves shows one row per curve, not per pick, named as the command's messages
+//! name it (U1, U2, … and V1, V2, …). A curve on a body's edges has its own continuity and tangent
+//! strength on the line under its row, and while a list is open each curve shows its name as a tag
+//! at its middle in the view.
+//!
+//! What a curve's row sets is kept for each of its picks (its input, its body and the pick's
+//! point), and a curve reads the setting of its earliest pick (in the order picked) that has
+//! one. A pick that joins a curve is given the setting the curve reads ([`spread`]). So a curve
+//! keeps its values when another edge joins it or one of its edges is taken out, the edge it
+//! read them from too, and both halves of a curve split by a removed edge keep them. Two curves joined by a new
+//! edge take the setting of the one picked first; when that one has none, the other's. Curves
+//! are numbered in the order first picked too, so the merged curve takes the setting of the
+//! lower-numbered curve that had one.
+//!
+//! While a list is open its picks are grouped into curves once per frame ([`grouped_once`]).
+//! Picks that make no curves (the command says why) list as picks, as every dialog lists them,
+//! so each can still be removed.
+
+use crate::SolveApp;
+use crate::dialogs::{Dialog, Kind};
+use crate::dialogs_surface::{Chain, Surf, Vec3};
+use crate::selection::{SelInput, items};
+use crate::ui_kit;
+use crate::ui_kit::BackingTooltipExt as _;
+use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::kernel::Continuity;
+use solidcraft_engine::{Sel, Session};
+use solidcraft_theme::Tokens;
+
+/// What a curve's row set, kept on one pick of a curve on a body's edges: `input` (0 Curves, 1
+/// Cross curves), and the pick's `body` and `point` find the pick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurveSetting {
+    pub input: usize,
+    pub body: String,
+    pub point: Vec3,
+    /// The curve's own continuity; none: the Continuity row's.
+    pub continuity: Option<Continuity>,
+    /// The tangent strength as typed; empty: 1.
+    pub strength: String,
+}
+
+impl CurveSetting {
+    fn holds(&self, input: usize, sel: &Sel) -> bool {
+        matches!(sel, Sel::Edge { body, point, .. } if self.input == input && *body == self.body && *point == self.point)
+    }
+
+    /// Nothing set: the Continuity row's continuity and an empty strength. A typed 1 stays as
+    /// typed (the field would lose it while it is typed on towards 1.5), and is not sent.
+    fn plain(&self) -> bool {
+        self.continuity.is_none() && self.strength.is_empty()
+    }
+}
+
+/// Whether a typed strength is the plain 1 (or nothing), which the command is not sent.
+fn is_one(strength: &str) -> bool {
+    let t = strength.trim();
+    t.is_empty() || t.parse::<f64>() == Ok(1.0)
+}
+
+/// One curve of an input as the list shows it: its name, its chain and its picks (indices into
+/// the input's items).
+pub(crate) struct Listed {
+    pub name: String,
+    pub chain: Chain,
+    pub picks: Vec<usize>,
+}
+
+/// Input `i`'s picks grouped into curves ([`crate::dialogs_surface::grouped`]), worked out once
+/// per frame for a session and its picks: the list, the generic list's check and the tags all
+/// read it.
+fn grouped_once(ctx: &egui::Context, s: &Session, inputs: &[SelInput], i: usize) -> Result<Vec<(Chain, Vec<usize>)>, String> {
+    type Memo = (u64, u64, Vec<Sel>, Result<Vec<(Chain, Vec<usize>)>, String>);
+    let picks = items(inputs, i);
+    let (pass, id) = (ctx.cumulative_pass_nr(), egui::Id::unique(("boundary_grouped", i)));
+    if let Some((p, uid, held, r)) = ctx.data(|d| d.get_temp::<Memo>(id))
+        && p == pass
+        && uid == s.uid
+        && held == picks
+    {
+        return r;
+    }
+    let r = crate::dialogs_surface::grouped(s, picks);
+    ctx.data_mut(|d| d.insert_temp::<Memo>(id, (pass, s.uid, picks.to_vec(), r.clone())));
+    r
+}
+
+/// Whether input `i` lists its curves (a Boundary Surface's network) instead of its picks. A loop
+/// patch lists its picks as every dialog does: the command names its curves by their ids. Picks
+/// that make no curves list as picks too, so each can be removed.
+pub(crate) fn lists_curves(ctx: &egui::Context, s: &Session, kind: &Kind, inputs: &[SelInput], i: usize) -> bool {
+    match kind {
+        Kind::Surface(Surf::Boundary { join, .. }) => {
+            i < 2 && crate::dialogs_surface::boundary_loop(s, *join, inputs).is_none() && grouped_once(ctx, s, inputs, i).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// The curves of input `i`, in the order the command numbers them: none while its picks make no
+/// curves (the command says why).
+pub(crate) fn curves(ctx: &egui::Context, s: &Session, inputs: &[SelInput], i: usize) -> Vec<Listed> {
+    let prefix = if i == 0 { "U" } else { "V" };
+    grouped_once(ctx, s, inputs, i)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(k, (chain, picks))| Listed { name: format!("{prefix}{}", k + 1), chain, picks })
+        .collect()
+}
+
+/// The setting a curve made of `picks` (of input `input`) reads: its first pick's that has one.
+fn setting<'a>(settings: &'a [CurveSetting], input: usize, picks: &[&Sel]) -> Option<&'a CurveSetting> {
+    picks.iter().find_map(|x| settings.iter().find(|s| s.holds(input, x)))
+}
+
+/// What the command is sent for a curve on a body's edges: its continuity, and its tangent
+/// strength while it is tangent or curvature and not 1.
+pub(crate) fn sent(settings: &[CurveSetting], global: Continuity, input: usize, picks: &[&Sel]) -> (Continuity, Option<String>) {
+    let own = setting(settings, input, picks);
+    let g = own.and_then(|s| s.continuity).unwrap_or(global);
+    let strength = own.map(|s| s.strength.trim()).filter(|t| g != Continuity::G0 && !is_one(t)).map(str::to_string);
+    (g, strength)
+}
+
+/// The continuity a curve keeps when `g` is chosen in its row: none (the Continuity row's again)
+/// when `g` is the Continuity row's value, else `g`.
+pub(crate) fn chosen(g: Continuity, global: Continuity) -> Option<Continuity> {
+    (g != global).then_some(g)
+}
+
+/// Set what a curve made of `picks` keeps: on each of its picks, or on none when it is plain.
+pub(crate) fn set(settings: &mut Vec<CurveSetting>, input: usize, picks: &[&Sel], continuity: Option<Continuity>, strength: String) {
+    settings.retain(|s| !picks.iter().any(|x| s.holds(input, x)));
+    let kept = CurveSetting { input, body: String::new(), point: Vec3::ZERO, continuity, strength };
+    if kept.plain() {
+        return;
+    }
+    for x in picks {
+        if let Sel::Edge { body, point, .. } = x {
+            settings.push(CurveSetting { body: body.clone(), point: *point, ..kept.clone() });
+        }
+    }
+}
+
+/// A saved curve on a body's edges as the dialog keeps it (Edit Feature): on each of its edges,
+/// its continuity where it differs from the Continuity row's `global`, and its tangent strength.
+pub(crate) fn restored(input: usize, edges: &[Sel], continuity: Continuity, global: Continuity, strength: Option<String>) -> Vec<CurveSetting> {
+    let mut out = Vec::new();
+    set(&mut out, input, &edges.iter().collect::<Vec<_>>(), chosen(continuity, global), strength.unwrap_or_default());
+    out
+}
+
+/// The selection inputs of a Boundary Surface, each with its list of curves under it while it is
+/// open. Whether Enter was pressed in a strength.
+pub(crate) fn input_rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> bool {
+    let mut enter = false;
+    for i in 0..d.inputs.len() {
+        crate::dialogs::input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, i..i + 1);
+        enter |= rows(app, d, ui, i);
+    }
+    // A pick that joins a curve takes the setting the curve reads, so the curve keeps it when
+    // the pick it was read from is taken out. Then a pick that is gone takes what was set on it
+    // along.
+    let ctx = ui.ctx().clone();
+    let s = &app.session;
+    let has_settings = matches!(&d.kind, Kind::Surface(Surf::Boundary { curves, .. }) if !curves.is_empty());
+    let joined: Vec<(usize, Vec<Sel>)> = if has_settings {
+        (0..d.inputs.len().min(2))
+            .filter(|&i| lists_curves(&ctx, s, &d.kind, &d.inputs, i))
+            .flat_map(|i| {
+                let picks = items(&d.inputs, i);
+                curves(&ctx, s, &d.inputs, i)
+                    .into_iter()
+                    .map(|c| (i, c.picks.iter().filter_map(|k| picks.get(*k).cloned()).collect()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let inputs = &d.inputs;
+    if let Kind::Surface(Surf::Boundary { curves, .. }) = &mut d.kind {
+        for (i, picks) in &joined {
+            spread(curves, *i, &picks.iter().collect::<Vec<_>>());
+        }
+        curves.retain(|s| items(inputs, s.input).iter().any(|x| s.holds(s.input, x)));
+    }
+    enter
+}
+
+/// The setting a curve made of `picks` (of input `input`) reads, put on each of its edge picks
+/// that has none: a pick that joined it keeps it when the others are taken out. A curve with no
+/// setting, and every pick that has one, is left as it is, so what the curve reads does not
+/// change.
+pub(crate) fn spread(settings: &mut Vec<CurveSetting>, input: usize, picks: &[&Sel]) {
+    let Some(own) = setting(settings, input, picks).cloned() else { return };
+    for x in picks {
+        if let Sel::Edge { body, point, .. } = x
+            && !settings.iter().any(|s| s.holds(input, x))
+        {
+            settings.push(CurveSetting { body: body.clone(), point: *point, ..own.clone() });
+        }
+    }
+}
+
+/// Input `i`'s open list: a row per curve with its remove button and, under a curve on a body's
+/// edges, its continuity and (tangent or curvature) its tangent strength. Whether Enter was
+/// pressed in a strength.
+fn rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui, i: usize) -> bool {
+    let s = &app.session;
+    let ctx = ui.ctx().clone();
+    if d.listed != Some(i) || !lists_curves(&ctx, s, &d.kind, &d.inputs, i) {
+        return false;
+    }
+    let listed = curves(&ctx, s, &d.inputs, i);
+    let picks: Vec<Sel> = items(&d.inputs, i).to_vec();
+    let label = d.inputs.get(i).map_or("", |inp| inp.label);
+    let Kind::Surface(Surf::Boundary { continuity: global, curves: settings, .. }) = &mut d.kind else { return false };
+    let t = Tokens::get();
+    let mut enter = false;
+    let mut hovered: Option<Sel> = None;
+    let mut remove: Option<Vec<Sel>> = None;
+    egui::ScrollArea::vertical().id_salt(("boundary_curves", i)).max_height(t.control_height * 9.5).show(ui, |ui| {
+        for c in &listed {
+            let sels: Vec<&Sel> = c.picks.iter().filter_map(|k| picks.get(*k)).collect();
+            let row = ui_kit::list_row(ui, &format!("{label}:{}", c.name), &format!("{}  {}", c.name, describe(s, &c.chain)));
+            if row.hovered() {
+                hovered = sels.first().map(|x| (*x).clone());
+            }
+            if row.clicked() {
+                remove = Some(sels.iter().map(|x| (*x).clone()).collect());
+            }
+            if matches!(c.chain, Chain::Edges { .. }) {
+                enter |= controls(s, ui, settings, *global, i, &c.name, &sels);
+            }
+        }
+    });
+    // The row under the pointer lights its curve's first pick in the view, as an item row does.
+    if hovered.is_some() || d.list_hover.as_ref().is_some_and(|(j, _)| *j == i) {
+        let hover = hovered.map(|x| (i, x));
+        if d.list_hover != hover {
+            ui.ctx().request_repaint();
+        }
+        d.list_hover = hover;
+    }
+    // A curve's remove button takes all its picks out.
+    for x in remove.unwrap_or_default() {
+        d.remove_listed(s, i, 0, &x);
+    }
+    enter
+}
+
+/// What a curve's row says after its name: its body and how many edges, or its sketch and curves.
+fn describe(s: &Session, chain: &Chain) -> String {
+    match chain {
+        Chain::Edges { body, points } if points.len() == 1 => tr!("ui.boundary_curve_edges_one", body = body, count = "1"),
+        Chain::Edges { body, points } => tr!("ui.boundary_curve_edges_other", body = body, count = &points.len().to_string()),
+        Chain::Sketch { sketch, ids } => {
+            let name = s.doc.feature(*sketch).map(|f| f.name.clone()).unwrap_or_default();
+            format!("{name} {}", ids.join(" "))
+        }
+    }
+}
+
+/// The line under a curve on a body's edges: its continuity, and its tangent strength while it is
+/// tangent or curvature. Whether Enter was pressed in the strength.
+fn controls(s: &Session, ui: &mut egui::Ui, settings: &mut Vec<CurveSetting>, global: Continuity, input: usize, name: &str, picks: &[&Sel]) -> bool {
+    let t = Tokens::get();
+    let own = setting(settings, input, picks).cloned();
+    let before = own.as_ref().and_then(|s| s.continuity).unwrap_or(global);
+    let typed = own.as_ref().map(|s| s.strength.clone()).unwrap_or_default();
+    let (mut g, mut strength) = (before, typed.clone());
+    let orders = crate::dialogs_surface::boundary_orders();
+    let tip = crate::dialogs_surface::continuity_tip(&orders);
+    let (min, max) = (solidcraft_engine::kernel::MIN_TANGENT_STRENGTH, solidcraft_engine::kernel::MAX_TANGENT_STRENGTH);
+    let strength_tip = tr!("ui.boundary_strength_tip", min = &min.to_string(), max = &max.to_string());
+    let continuity_name = tr!("ui.boundary_curve_continuity", curve = name);
+    let strength_name = tr!("ui.boundary_curve_strength", curve = name);
+    let mut enter = false;
+    // A strength the command would refuse: text that is not a value, or a value out of range
+    // (empty is 1).
+    let refused = |text: &str| !text.trim().is_empty() && !s.doc.eval(text, ValueKind::Unitless).is_ok_and(|v| (min..=max).contains(&v));
+    ui_kit::row(ui, "", |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let width = ui.available_width();
+        let shows = g != Continuity::G0;
+        let gap = if shows { t.space_8 } else { 0.0 };
+        let field = if shows { (width * 0.4).max(0.0) } else { 0.0 };
+        ui.allocate_ui(egui::vec2((width - field - gap).max(0.0), t.control_height), |ui| {
+            ui_kit::named_control(ui, &continuity_name, |ui| {
+                crate::dialogs_surface::continuity_dropdown(ui, &format!("bo_cont_{name}"), &mut g, &orders, &tip)
+            });
+        });
+        if shows {
+            ui.add_space(gap);
+            ui.allocate_ui(egui::vec2(field, t.control_height), |ui| {
+                ui_kit::named_control(ui, &strength_name, |ui| {
+                    // Outlined while the command would refuse it; the caption under the row says why.
+                    let flagged = refused(&strength);
+                    let (pressed, response) = ui_kit::checked_field(ui, &mut strength, "1", flagged);
+                    response.backing_on_hover_text(strength_tip.as_str());
+                    enter |= pressed;
+                });
+            });
+        }
+    });
+    if g != Continuity::G0 && refused(&strength) {
+        ui_kit::warning_caption(ui, "", &tr!("ui.boundary_strength_out_of_range", curve = name, min = &min.to_string(), max = &max.to_string()));
+    }
+    if g != before || strength != typed {
+        let continuity = if g == before { own.and_then(|s| s.continuity) } else { chosen(g, global) };
+        set(settings, input, picks, continuity, strength);
+    }
+    enter
+}
+
+/// While a list of a network's curves is open, each curve's name as a tag at its middle in the
+/// view, so a row (and a message that names a curve) can be told on the model. Tags follow the
+/// camera through `proj`; the snap badges' look.
+pub(crate) fn draw_tags(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+    let Some(d) = app.dialog.as_ref() else { return };
+    let s = &app.session;
+    let ctx = painter.ctx();
+    if !d.listed.is_some_and(|i| lists_curves(ctx, s, &d.kind, &d.inputs, i)) {
+        return;
+    }
+    let t = Tokens::get();
+    let font = egui::FontId::proportional(t.font_small);
+    for i in 0..d.inputs.len().min(2) {
+        let picks = items(&d.inputs, i);
+        for c in curves(ctx, s, &d.inputs, i) {
+            let sels: Vec<&Sel> = c.picks.iter().filter_map(|k| picks.get(*k)).collect();
+            let Some(at) = middle(s, &sels).and_then(|p| proj.to_screen(p)) else { continue };
+            let galley = painter.layout_no_wrap(c.name.clone(), font.clone(), t.accent);
+            let rect = egui::Rect::from_center_size(at, galley.size() + egui::vec2(t.space_8, t.space_4));
+            painter.rect_filled(rect, t.radius_sm, t.glyph_bg);
+            painter.rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+            painter.galley(rect.center() - galley.size() / 2.0, galley, t.accent);
+            crate::scenario::publish_rect(&format!("viewport:curve_tag:{}", c.name), rect);
+        }
+    }
+}
+
+/// The point halfway along a curve made of `picks`, on the lines the view draws (where its tag
+/// goes): its pieces joined end to end, then the middle by length.
+pub(crate) fn middle(s: &Session, picks: &[&Sel]) -> Option<Vec3> {
+    let st = crate::open_meshing::session_world(s);
+    let mut pieces: Vec<Vec<Vec3>> = Vec::with_capacity(picks.len());
+    for x in picks {
+        match x {
+            Sel::Edge { body, index, .. } => pieces.push(st.body(body)?.mesh().edges.get(*index)?.clone()),
+            Sel::SketchCurve { id, .. } => {
+                let ss = st.sketch(crate::dialogs::picks_sketch_in(s, std::slice::from_ref(*x), None)?)?;
+                match ss.sketch.curve_index(id) {
+                    Some(ci) => {
+                        let steps = 8;
+                        let segs = ss.sketch.segs(ci);
+                        let pts = segs.iter().flat_map(|g| (0..=steps).map(move |k| g.point_at(f64::from(k) / f64::from(steps))));
+                        pieces.push(pts.map(|p| ss.plane.to_world(p)).collect());
+                    }
+                    None => pieces.push(ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi))?.pts.clone()),
+                }
+            }
+            _ => {}
+        }
+    }
+    let line = joined(pieces);
+    (!line.is_empty()).then(|| crate::selection::polyline_mid(&line))
+}
+
+/// Polylines that meet end to end as one, each turned as it runs on; one that meets none of the
+/// others is left out.
+pub(crate) fn joined(mut pieces: Vec<Vec<Vec3>>) -> Vec<Vec3> {
+    if pieces.is_empty() {
+        return Vec::new();
+    }
+    let mut line = pieces.remove(0);
+    let near = |p: Vec3, q: Vec3| p.dist(q) <= 1e-6 * (1.0 + p.len());
+    let ends = |p: &[Vec3]| p.first().copied().zip(p.last().copied());
+    while let Some((a, z)) = ends(&line) {
+        let Some(k) = pieces.iter().position(|p| ends(p).is_some_and(|(s, e)| near(s, z) || near(e, z) || near(s, a) || near(e, a))) else { break };
+        let mut p = pieces.remove(k);
+        let Some((s, e)) = ends(&p) else { continue };
+        if near(s, z) {
+            line.extend(p);
+        } else if near(e, z) {
+            p.reverse();
+            line.extend(p);
+        } else {
+            if near(s, a) {
+                p.reverse();
+            }
+            p.extend(line);
+            line = p;
+        }
+    }
+    line
+}

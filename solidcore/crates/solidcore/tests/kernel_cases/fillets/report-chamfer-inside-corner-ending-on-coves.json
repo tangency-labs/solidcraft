@@ -438,8 +438,8 @@
   "outcome": {
     "ran": true,
     "raw_counts": {
-      "edges": 39,
-      "faces": 15,
+      "edges": 41,
+      "faces": 17,
       "vertices": 26
     }
   },

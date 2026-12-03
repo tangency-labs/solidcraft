@@ -1,4 +1,6 @@
 [package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
 name = "solidcraft-develop"
 description = "SolidCraft sheet development: solidcore's, with SolidCraft's wording of its refusals"
 version.workspace = true
@@ -10,5 +12,9 @@ workspace = true
 
 [dependencies]
 solidcore-record = { workspace = true }
+solidcore-convert = { workspace = true }
+solidcore = { workspace = true }
 solidcraft-kernel = { workspace = true }
+solidcraft-kernel-api = { workspace = true }
+cad-values = { workspace = true }
 thiserror = { workspace = true }

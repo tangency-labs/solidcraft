@@ -255,14 +255,19 @@ pub struct ImporterInfo {
     pub extensions: Vec<String>,
     /// Its options, as a JSON schema.
     pub input_schema: Value,
+    /// Export only: a single file or a zip of relative paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<craft_plugin::ExportOutput>,
 }
 
 /// What an exporter plugin wrote: `file.export` with a format an exporter plugin writes.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ExportedFile {
-    /// The file written.
+    /// Every file written: the zip target itself, or the paths inside the destination folder.
+    pub files: Vec<String>,
+    /// The file or destination folder written.
     pub path: String,
-    /// Its size in bytes.
+    /// The returned buffer size in bytes (the zip size for multiple files).
     pub bytes: usize,
     /// The exporter that wrote it, as `plugin_id.entry`.
     pub format: String,
@@ -317,12 +322,19 @@ pub struct ImportedDesign {
     pub param_warnings: Vec<String>,
 }
 
-/// Install a plugin from a `.zip`: `plugin.json` and its component at the top or in one folder.
+/// Install a plugin from a local `.zip` or a release package of a GitHub repository.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InstallParams {
     /// The `.zip` to install; subject to the caller's file scope.
-    pub path: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    /// `owner/repo[@ref]`, or an HTTPS repository or release URL on github.com. Exactly one of path and url is required.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Preserve the reviewed GitHub owner/repo when installing an update from a local archive.
+    #[serde(default)]
+    pub repository: Option<String>,
     /// Exact manifest-and-component hash from a reviewed dry run; a mismatch refuses installation.
     #[serde(default)]
     pub approval: Option<String>,
@@ -344,6 +356,16 @@ pub struct InstallResult {
     /// Host-drawn panels declared by the plugin, shown during permission review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub panels: Vec<crate::plugin::ui::PanelSpec>,
+    /// Repository recorded for updates when installed from a URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    /// Where a URL install came from, as `github.com/owner/repo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Workspaces declared by the plugin, shown during permission review. They are inert data;
+    /// any enter or exit hook is a read-only entry listed in `entry_points`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<crate::plugin::ui::WorkspaceSpec>,
     /// SHA-256 of the exact manifest and component. Send it as `approval` after reviewing this reply.
     pub approval: String,
     /// SHA-256 of the whole `.zip`. Send it as `archive` after reviewing this reply.
@@ -598,6 +620,121 @@ pub struct CheckResult {
     pub entries: Vec<craft_plugin::Entry>,
     /// Every problem found, errors first.
     pub problems: Vec<CheckProblem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrecompileParams {
+    pub plugin: String,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheStatus {
+    Already,
+    Written,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PrecompileResult {
+    pub plugin: String,
+    pub version: String,
+    pub cached: CacheStatus,
+    pub seconds: f64,
+}
+
+/// Mark the face a live-screen plugin (`screen@0.1`) draws on, or clear it. The face is kept with
+/// the design by its persistent name, so it is found again after edits; the app shows the
+/// plugin's frames on it while the screen runs.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenParams {
+    /// The plugin, by id.
+    pub plugin: String,
+    /// The body the face is on, by name. Omit with `point` to clear the plugin's screen.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// A point on the face, in mm.
+    #[serde(default)]
+    pub point: Option<super::types::Point3>,
+}
+
+/// What `plugin.screen` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScreenResult {
+    pub plugin: String,
+    /// The body the screen is on. Absent when it was cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// The persistent name of the face now marked. Absent when it was cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// List the faces live-screen plugins draw on (`plugin.screen`). Read-only.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScreensParams {}
+
+/// Whether a screen's face can still be found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenStatus {
+    /// The face is there: the screen draws on it.
+    Set,
+    /// The face was cut away or its body removed: mark a new one.
+    Lost,
+}
+
+/// One plugin's screen.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScreenFace {
+    pub plugin: String,
+    /// The body, as the design last named it.
+    pub body: String,
+    /// The face's persistent name.
+    pub face: String,
+    pub status: ScreenStatus,
+    /// For `lost` only: why the face can't be found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// What `plugin.screens` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScreensResult {
+    pub screens: Vec<ScreenFace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Start, pause or stop a live-screen plugin's screen in the app.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenRunParams {
+    /// The plugin, by id.
+    pub plugin: String,
+    /// `play`: run it on the face `plugin.screen` marked and give it the keys (it goes on where it
+    /// was paused); `pause`: take the keys back and pause it; `stop`: stop it and forget its face.
+    pub action: ScreenAction,
+}
+
+/// What `plugin.screen_run` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenAction {
+    Play,
+    Pause,
+    Stop,
+}
+
+/// What `plugin.screen_run` returns: the request, which the app carries out.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScreenRunResult {
+    pub plugin: String,
+    pub action: ScreenAction,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

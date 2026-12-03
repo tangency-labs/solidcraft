@@ -1,0 +1,201 @@
+//! Undo and Redo of a dialog's handle drags (#22838) and picks (#24385). A drag on a canvas
+//! handle (Extrude's distance arrow or taper handle, a hole's depth, a fillet's radius, …) or a
+//! click that picks into one of its inputs (Combine's bodies, Move's points, …) changes only the
+//! open dialog, not the design. So Ctrl+Z takes back the last drag or pick first, the way it takes
+//! back a spline's last point; with none left to take back it undoes the design as before.
+//!
+//! Only drags and picks made one after another go back: typing, or a click that drags no handle
+//! and picks nothing, forgets them, so Undo never throws away a value typed or chosen after them.
+
+use crate::SolveApp;
+use crate::dialogs::{Dialog, Kind};
+use crate::selection::SelInput;
+use solidcraft_engine::Sel;
+
+/// At most this many drags and picks of one dialog are kept.
+const KEPT: usize = 64;
+
+/// A dialog's values that a handle drag or a pick can change: its kind's fields, the parameters it
+/// keeps beside them (a spline fillet's radii and knots), and its picks.
+#[derive(Clone, Debug)]
+struct Values {
+    kind: Kind,
+    extra: serde_json::Map<String, serde_json::Value>,
+    inputs: Vec<SelInput>,
+    active: usize,
+    picked_edges: Vec<Sel>,
+    chain_applied: bool,
+    /// Profiles picked by hand: an edited Extrude on all of a sketch's profiles keeps "all" until
+    /// they are, so taking that pick back takes this back too.
+    profile_selection_changed: bool,
+    /// Plane, Axis and Point: the tool's picks, which choose the method the window is.
+    auto: Option<crate::dialogs::Auto>,
+}
+
+impl Values {
+    fn of(d: &Dialog) -> Self {
+        Values {
+            kind: d.kind.clone(),
+            extra: d.extra.clone(),
+            inputs: d.inputs.clone(),
+            active: d.active,
+            picked_edges: d.picked_edges.clone(),
+            chain_applied: d.chain_applied,
+            profile_selection_changed: d.profile_selection_changed,
+            auto: d.auto.clone(),
+        }
+    }
+
+    /// Put these values in the dialog, and give back the ones they replace.
+    fn swap(self, d: &mut Dialog) -> Self {
+        Values {
+            kind: std::mem::replace(&mut d.kind, self.kind),
+            extra: std::mem::replace(&mut d.extra, self.extra),
+            inputs: std::mem::replace(&mut d.inputs, self.inputs),
+            active: std::mem::replace(&mut d.active, self.active),
+            picked_edges: std::mem::replace(&mut d.picked_edges, self.picked_edges),
+            chain_applied: std::mem::replace(&mut d.chain_applied, self.chain_applied),
+            profile_selection_changed: std::mem::replace(&mut d.profile_selection_changed, self.profile_selection_changed),
+            auto: std::mem::replace(&mut d.auto, self.auto),
+        }
+    }
+}
+
+/// A dialog's handle drags and picks: its values on the far side of each. UI state only, never
+/// saved or sent with a command.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DragUndo {
+    /// The values when the primary button went down, while that press lasts.
+    pressed: Option<Values>,
+    /// A handle was dragged since that press.
+    dragged: bool,
+    /// The values before a press that ended without a handle drag, until it is known whether the
+    /// click picked something (the pick lands later in the frame the button comes up in).
+    clicked: Option<Values>,
+    /// Something was picked into the dialog since the last press ([`DragUndo::picked`]).
+    picked: bool,
+    undo: Vec<Values>,
+    redo: Vec<Values>,
+}
+
+impl DragUndo {
+    /// Forget every drag and pick, the one under a press that still lasts too.
+    fn forget(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.pressed = None;
+        self.dragged = false;
+        self.clicked = None;
+        self.picked = false;
+    }
+
+    /// Something is picked into the dialog's inputs (a click in the view, the Browser or the
+    /// History, or a box): the click it ends goes back with Undo.
+    pub(crate) fn picked(&mut self) {
+        self.picked = true;
+    }
+
+    fn keep(&mut self, before: Values) {
+        if self.undo.len() == KEPT {
+            self.undo.remove(0);
+        }
+        self.undo.push(before);
+        self.redo.clear();
+    }
+}
+
+/// Decide what the last click without a handle drag was: one that picked something goes back with
+/// Undo; one that picked nothing (a choice in the dialog, a click on empty space) forgets the drags
+/// and picks. A pick outside any click forgets them too, as the values before it are not known.
+fn settle(d: &mut Dialog) {
+    let track = &mut d.drag_undo;
+    match track.clicked.take() {
+        Some(before) if std::mem::take(&mut track.picked) => {
+            if before.inputs != d.inputs || before.auto != d.auto {
+                track.keep(before);
+            }
+        }
+        Some(_) => track.forget(),
+        None if track.picked && track.pressed.is_none() => track.forget(),
+        None => {}
+    }
+}
+
+/// Once a frame, before the canvas handles draw: `pressed` is a primary press this frame, `down`
+/// whether the primary button is held, and `dragging` whether a handle was dragged in the
+/// previous frame. A press that ends after a drag keeps the values from before it for Undo.
+pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down: bool, dragging: bool) {
+    let Some(d) = app.dialog.as_mut() else { return };
+    let typed = ctx.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(e, egui::Event::Text(_) | egui::Event::Paste(_))
+                || matches!(e, egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })
+        })
+    });
+    if typed {
+        d.drag_undo.forget();
+    }
+    settle(d);
+    if pressed {
+        let before = Values::of(d);
+        let track = &mut d.drag_undo;
+        track.pressed = Some(before);
+        track.dragged = false;
+        track.picked = false;
+        return;
+    }
+    let track = &mut d.drag_undo;
+    track.dragged |= dragging;
+    if down || dragging {
+        return;
+    }
+    let Some(before) = track.pressed.take() else { return };
+    if std::mem::take(&mut track.dragged) {
+        track.keep(before);
+    } else {
+        track.clicked = Some(before);
+    }
+}
+
+/// Undo's or Redo's key, pressed while a dialog is open and the keyboard is free or in that
+/// dialog's value box: the last handle drag or pick goes back (or again), and the key is used up,
+/// so the design's history and the value box's own text undo are left alone. False when nothing
+/// went back or again: the key then works as before.
+pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    let Some(d) = app.dialog.as_ref() else { return false };
+    let focus = ctx.memory(|memory| memory.focused());
+    if focus.is_some() && focus != d.value_focus() {
+        return false;
+    }
+    // Any key: Undo and Redo may be bound to other keys than Z and Y.
+    let presses: Vec<crate::keymap::ChordKey> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
+    for press in presses {
+        // In the value box AltGr types (AltGr+Z is `ż` on a Polish keyboard); elsewhere AltGr
+        // is Ctrl+Alt on Windows (#23867).
+        let mods = if focus.is_some() { press.raw } else { press.modifiers };
+        let commands = crate::keymap::commands_for(app, &crate::keymap::key_name(press.key, mods));
+        let done = (commands.contains(&"edit.undo") && step(app, true)) || (commands.contains(&"edit.redo") && step(app, false));
+        if done {
+            ctx.input_mut(|i| i.consume_key(press.raw, press.key));
+            return true;
+        }
+    }
+    false
+}
+
+/// Put the open dialog's values back to before its last handle drag or pick (`back`), or to after
+/// the last one taken back. False when there is none, or while the primary button is held.
+fn step(app: &mut SolveApp, back: bool) -> bool {
+    let Some(d) = app.dialog.as_mut() else { return false };
+    settle(d);
+    let track = &mut d.drag_undo;
+    if track.pressed.is_some() {
+        return false;
+    }
+    let from = if back { &mut track.undo } else { &mut track.redo };
+    let Some(values) = from.pop() else { return false };
+    let now = values.swap(d);
+    let track = &mut d.drag_undo;
+    if back { &mut track.redo } else { &mut track.undo }.push(now);
+    true
+}

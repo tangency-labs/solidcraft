@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.view_timeline": "History Timeline",
+    "help.view.timeline": "Shows or hides the History timeline bar with the design's features. Use it to bring the timeline back after closing it from its own menu.",
+    "prefs.layout_page.timeline": "History timeline",
+    "prefs.layout_page.timeline_note": "Show the History timeline bar with the design's features."
+  },
+  "ar": {
+    "cmd.view_timeline": "الخط الزمني للسجل",
+    "help.view.timeline": "يعرض شريط الخط الزمني للسجل أو يخفيه، وفيه معالم التصميم. استخدمه لإرجاع الخط الزمني بعد إغلاقه من قائمته.",
+    "prefs.layout_page.timeline": "الخط الزمني للسجل",
+    "prefs.layout_page.timeline_note": "إظهار شريط الخط الزمني للسجل مع معالم التصميم."
+  },
+  "he": {
+    "cmd.view_timeline": "ציר הזמן של ההיסטוריה",
+    "help.view.timeline": "מציג או מסתיר את סרגל ציר הזמן של ההיסטוריה עם פעולות התכן. משתמשים בו כדי להחזיר את ציר הזמן לאחר סגירתו מהתפריט שלו.",
+    "prefs.layout_page.timeline": "ציר הזמן של ההיסטוריה",
+    "prefs.layout_page.timeline_note": "הצגת סרגל ציר הזמן של ההיסטוריה עם פעולות התכן."
+  },
+  "ja": {
+    "cmd.view_timeline": "履歴タイムライン",
+    "help.view.timeline": "設計のフィーチャーを並べる履歴タイムラインバーを表示または非表示にします。パネルのメニューから閉じた後にタイムラインを戻すときに使います。",
+    "prefs.layout_page.timeline": "履歴タイムライン",
+    "prefs.layout_page.timeline_note": "設計のフィーチャーを並べる履歴タイムラインバーを表示します。"
+  },
+  "vi": {
+    "cmd.view_timeline": "Thanh thời gian lịch sử",
+    "help.view.timeline": "Hiện hoặc ẩn thanh thời gian lịch sử chứa các đặc trưng của thiết kế. Dùng nó để mở lại thanh thời gian sau khi đóng từ menu của chính nó.",
+    "prefs.layout_page.timeline": "Thanh thời gian lịch sử",
+    "prefs.layout_page.timeline_note": "Hiện thanh thời gian lịch sử với các đặc trưng của thiết kế."
+  },
+  "zh": {
+    "cmd.view_timeline": "历史时间线",
+    "help.view.timeline": "显示或隐藏包含设计特征的历史时间线栏。从面板自己的菜单关闭后，用它重新打开时间线。",
+    "prefs.layout_page.timeline": "历史时间线",
+    "prefs.layout_page.timeline_note": "显示包含设计特征的历史时间线栏。"
+  },
+  "de": {
+    "cmd.view_timeline": "Verlaufs-Zeitleiste",
+    "help.view.timeline": "Zeigt die Verlaufs-Zeitleiste mit den Konstruktionselementen des Modells an oder blendet sie aus. Damit holen Sie die Zeitleiste zurück, nachdem Sie sie über ihr eigenes Menü geschlossen haben.",
+    "prefs.layout_page.timeline": "Verlaufs-Zeitleiste",
+    "prefs.layout_page.timeline_note": "Zeigt die Verlaufs-Zeitleiste mit den Konstruktionselementen des Modells an."
+  },
+  "ko": {
+    "cmd.view_timeline": "히스토리 타임라인",
+    "help.view.timeline": "설계의 피처가 담긴 히스토리 타임라인 막대를 표시하거나 숨깁니다. 자체 메뉴에서 닫은 뒤 타임라인을 되살릴 때 사용합니다.",
+    "prefs.layout_page.timeline": "히스토리 타임라인",
+    "prefs.layout_page.timeline_note": "설계의 피처가 담긴 히스토리 타임라인 막대를 표시합니다."
+  }
+}

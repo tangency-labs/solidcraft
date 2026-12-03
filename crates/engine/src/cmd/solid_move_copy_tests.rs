@@ -1,6 +1,7 @@
 //! `solid.move`: with `copy: true` the original body stays where it was, a new body is
 //! pushed at the transform, and an older design file (no `copy` key at all) still loads.
 use super::*;
+use solidcraft_derive::json;
 
 fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap()

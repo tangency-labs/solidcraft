@@ -4,8 +4,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::Mesh;
 use solidcraft_kernel::{DISPLAY_ANGLE, FaceSurface, face_surface};
 

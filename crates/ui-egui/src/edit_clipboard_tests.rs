@@ -93,6 +93,29 @@ fn middle_button_release_and_single_frame_click_do_not_paste() {
     }
 }
 
+/// #24684: the web runner paints a frame on pointerup, so the browser's PRIMARY paste that
+/// follows a middle click in the canvas arrives one frame after the release.
+#[test]
+fn paste_in_the_frame_after_a_middle_release_does_not_paste() {
+    let (mut h, _) = rectangle();
+    assert!(super::copy(&mut h.app));
+    let before = curves(&h);
+    let undo = h.app.session.undo.len();
+    let ctx = egui::Context::default();
+    clipboard_frame(&mut h, &ctx, vec![middle_button(true)]);
+    clipboard_frame(&mut h, &ctx, vec![middle_button(false)]);
+    clipboard_frame(&mut h, &ctx, vec![egui::Event::Paste("primary selection".into())]);
+    assert_eq!(curves(&h), before, "a middle click in the canvas must only navigate");
+    assert_eq!(h.app.session.undo.len(), undo);
+    // Only that one paste is navigation's: a later paste, and Ctrl+V straight away, still paste.
+    clipboard_frame(&mut h, &ctx, vec![egui::Event::Paste("keyboard clipboard".into())]);
+    assert_eq!(curves(&h).len(), before.len() + 4, "the next paste works");
+    clipboard_frame(&mut h, &ctx, vec![middle_button(true), middle_button(false)]);
+    let command = egui::Event::ModifiersChanged(egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+    clipboard_frame(&mut h, &ctx, vec![command, egui::Event::Paste("keyboard clipboard".into())]);
+    assert_eq!(curves(&h).len(), before.len() + 8, "Ctrl+V right after a middle click works");
+}
+
 #[test]
 fn keyboard_paste_still_works_with_and_without_middle_button() {
     for modifiers in [egui::Modifiers::CTRL | egui::Modifiers::COMMAND, egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND] {
@@ -107,7 +130,8 @@ fn keyboard_paste_still_works_with_and_without_middle_button() {
         );
         assert_eq!(curves(&h).len(), before + 4, "explicit keyboard paste works while navigating");
         clipboard_frame(&mut h, &ctx, vec![middle_button(false)]);
-        clipboard_frame(&mut h, &ctx, vec![egui::Event::Paste("keyboard clipboard".into())]);
+        // The window system's paste for Ctrl/Cmd+V arrives with the modifier held (#24684).
+        clipboard_frame(&mut h, &ctx, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Paste("keyboard clipboard".into())]);
         assert_eq!(curves(&h).len(), before + 8, "keyboard paste events work after navigation ends");
     }
 }
@@ -862,6 +886,33 @@ fn components_copied_in_another_design_paste_as_independent_copies() {
     assert!(matches!(app.session.selection.as_slice(), [Sel::Occurrence { .. }]));
     crate::documents::switch(&mut app, 0);
     assert_eq!(app.session.doc.components.len(), 1, "the original stays as it was");
+}
+
+/// The status of a copied component names its paste keys the way the platform names them:
+/// Cmd on a Mac, Ctrl elsewhere (the shared chord label, not a literal Ctrl).
+#[test]
+fn copied_component_status_names_paste_keys_as_the_platform_names_them() {
+    let mut app = plain_app();
+    let at = app.run("component.create", json!({"name": "Part", "activate": false})).unwrap()["occurrence"].as_u64().unwrap();
+    select(&mut app, json!({"type": "occurrence", "path": [at]}));
+    assert!(super::copy(&mut app));
+    let said = app.status.as_ref().expect("copy reports what happened").0.clone();
+    let (paste, paste_new) = (crate::ui_kit::chord_label("Ctrl+V"), crate::ui_kit::chord_label("Ctrl+Shift+V"));
+    assert_eq!(said, format!("Copied Part:1 ({paste} pastes an instance, {paste_new} a new copy)"));
+}
+
+/// Why a copy, cut or paste can't be done is told in the interface language (#22114).
+#[test]
+fn clipboard_refusals_are_translated() {
+    let mut app = plain_app();
+    app.preferences.language = "es".into();
+    let said = |app: &crate::SolveApp| app.status.as_ref().expect("it says why").0.clone();
+    assert!(!super::copy(&mut app));
+    assert_eq!(said(&app), "Seleccione geometría de boceto, cuerpos u operaciones de la cronología para copiar");
+    assert!(!super::cut(&mut app));
+    assert_eq!(said(&app), "Seleccione componentes, cuerpos, bocetos u operaciones de la cronología para cortar");
+    assert!(!super::paste(&mut app, None));
+    assert_eq!(said(&app), "No hay nada que pegar: copie antes cuerpos u operaciones de la cronología");
 }
 
 /// Whatever was copied last is what pastes: a component copied after a body replaces it, and a

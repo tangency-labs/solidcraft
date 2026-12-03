@@ -25,6 +25,14 @@ pub struct LocalLibrary {
     pub restored: bool,
 }
 
+/// Hand the kept local library (`Prefs::appearance_library`) to `session`, so
+/// `appearance.assign` finds its looks by name (#23643).
+pub(crate) fn sync(session: &mut solidcraft_engine::Session, prefs: &crate::prefs::Prefs) {
+    if session.appearance_library.as_deref().unwrap_or_default() != prefs.appearance_library {
+        session.appearance_library = (!prefs.appearance_library.is_empty()).then(|| prefs.appearance_library.clone());
+    }
+}
+
 fn display_order(mut catalog: Catalog) -> Catalog {
     catalog.entries.sort_by(|a, b| a.definition.name().cmp(b.definition.name()).then_with(|| a.id.cmp(&b.id)));
     catalog
@@ -215,7 +223,7 @@ fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelI
         }
     });
     let mut keep = !k.local.path.is_empty() && app.preferences.appearance_library == k.local.path;
-    let label = app.tr("appearance.keep_library").to_owned();
+    let label = tr!(app, "appearance.keep_library").to_owned();
     let keep_box = ui.add_enabled_ui(k.local.catalog.is_some() || keep, |ui| ui_kit::checkbox(ui, &label, &mut keep)).inner;
     crate::scenario::publish_handle("library:keep", keep_box.rect.center());
     if keep_box.changed() {
@@ -315,7 +323,7 @@ fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelI
         {
             ui_kit::text(
                 ui,
-                &format!("{}: {} g/cm³", solidcraft_ui_text::tr("material.editor.assigned_density"), material.density_g_cm3),
+                &format!("{}: {} g/cm³", tr!("material.editor.assigned_density"), material.density_g_cm3),
                 ui_kit::Text::Report("library_material_density", false),
             );
             if let Some(card) = &material.physical_card {

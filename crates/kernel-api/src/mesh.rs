@@ -2,7 +2,7 @@
 //! tolerance, as certified planes and cylinders where the kernel can prove them, else as the
 //! mesh's own facets. Positions and triangles in, the record out.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcore_record::brep::Brep;
 
 use crate::Backend;

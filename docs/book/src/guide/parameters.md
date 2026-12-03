@@ -145,6 +145,24 @@ to clear an appearance override. Custom looks retain their colour and opacity ac
 activation, undo and save/reopen. See
 [configuration commands and examples](https://github.com/tangency-labs/solidcraft/blob/main/docs/configurations.md).
 
+## Using what a driven dimension measures
+
+A driven (reference) dimension only shows what the sketch measures. Give it a name
+(`sketch.toggle_driven` with `name`, or `name` when you place it with `sketch.dimension`) and that
+name is a read-only parameter: other expressions can use it, such as `width / 2`, and its value
+is what the dimension measures each time the sketch is solved. Nothing can set it.
+
+Later sketches and features can use it. So can the other dimensions of the same sketch, when
+they don't change what it measures: a slot's length set to half the measured span of the plate
+it sits in, for example. The sketch is solved again with the value it measures until that
+settles. A dimension that would change what it uses (the plate's own width set from its
+diagonal) would depend on itself, and is refused as a circular reference. Points placed by
+expressions, patterns, texts and equation curves of the sketch can't use its own driven
+dimensions.
+
+While a dimension's value is typed, clicking a named driven dimension inserts its name, as it
+does for a driving one.
+
 ## Checking a design across a parameter's range
 
 **Parameter Sweep** (`inspect.parameter_sweep`) rebuilds a copy of the design at each of a

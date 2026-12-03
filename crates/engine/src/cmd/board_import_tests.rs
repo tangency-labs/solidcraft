@@ -1,8 +1,9 @@
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::{DrillArc, DrillHit, DrillSlot, Drills, Geom2};
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 use super::{Board, Finish, Origin, build_board, trace_steps};
 use crate::Session;

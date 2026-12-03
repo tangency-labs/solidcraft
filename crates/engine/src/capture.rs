@@ -35,7 +35,21 @@ pub fn warning(renderer: &str) -> Option<&'static str> {
 /// or says why it could not.
 pub type Renderer = dyn Fn(&Scene, &Camera, u32, u32) -> Result<Picture, String> + Send + Sync;
 
+/// A rigid motion for one GPU motion-table slot (`slot`, row-major 3×4 affine matrix).
+pub type SlotMotion = (u32, [[f32; 4]; 3]);
+
+/// An active multi-frame render sequence reusing uploaded GPU scene buffers across frames.
+pub trait Sequence: Send {
+    /// Renders one frame at camera `cam` applying per-slot rigid `motions` and returns a straight-RGBA picture.
+    fn render(&mut self, cam: &Camera, motions: &[SlotMotion]) -> Result<Picture, String>;
+}
+
+/// Starts a multi-frame [`Sequence`] for `scene` at `width` × `height`, or returns `Ok(None)` when
+/// only single-frame rendering (such as the CPU rasterizer) is available.
+pub type SequenceRenderer = dyn Fn(&Scene, u32, u32) -> Result<Option<Box<dyn Sequence>>, String> + Send + Sync;
+
 static RENDERER: RwLock<Option<Arc<Renderer>>> = RwLock::new(None);
+static SEQUENCE_RENDERER: RwLock<Option<Arc<SequenceRenderer>>> = RwLock::new(None);
 
 /// Make `renderer` draw this process's headless pictures (replacing any installed before).
 pub fn install(renderer: Arc<Renderer>) {
@@ -43,6 +57,25 @@ pub fn install(renderer: Arc<Renderer>) {
         *r = Some(renderer);
     }
     coming(false);
+}
+
+/// Install a multi-frame GPU sequence renderer alongside the single-frame [`Renderer`].
+pub fn install_sequence(renderer: Arc<SequenceRenderer>) {
+    if let Ok(mut r) = SEQUENCE_RENDERER.write() {
+        *r = Some(renderer);
+    }
+}
+
+/// Remove any installed sequence renderer (used when falling back to the CPU rasterizer).
+pub fn clear_sequence() {
+    if let Ok(mut r) = SEQUENCE_RENDERER.write() {
+        *r = None;
+    }
+}
+
+/// The installed sequence renderer, if any.
+pub fn installed_sequence() -> Option<Arc<SequenceRenderer>> {
+    SEQUENCE_RENDERER.read().ok().and_then(|r| r.clone())
 }
 
 /// Whether a renderer is being set up, and the waiters for it ([`wait_for_renderer`]).
@@ -160,6 +193,18 @@ pub fn rgba_with(renderer: Option<&Renderer>, scene: &Scene, cam: &Camera, width
     let drawing = GATE.enter()?;
     let picture = renderer(scene, cam, width, height)?;
     drop(drawing);
+    validate_picture(picture, width, height)
+}
+
+/// Render one frame of an active [`Sequence`] with gate tracking and size validation.
+pub fn render_sequence_frame(seq: &mut dyn Sequence, cam: &Camera, motions: &[SlotMotion], width: u32, height: u32) -> Result<Picture, String> {
+    let drawing = GATE.enter()?;
+    let picture = seq.render(cam, motions)?;
+    drop(drawing);
+    validate_picture(picture, width, height)
+}
+
+fn validate_picture(picture: Picture, width: u32, height: u32) -> Result<Picture, String> {
     if picture.rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
         return Err(format!("the renderer returned {} bytes for {width} × {height} pixels", picture.rgba.len()));
     }

@@ -1,7 +1,7 @@
 //! Pixel-bounded display paths. CAD segments remain untouched; positive homogeneous
 //! control hulls bound perspective projection, including looping and rational curves.
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::record::{Plane, Seg2, Vec2, Vec3};
 
 use solidcraft_viewport::Mat4;
 
@@ -58,7 +58,7 @@ fn mix(a: H, b: H, t: f64) -> H {
 }
 
 /// The most control points of one span: a Bézier of the highest degree.
-const MAX_CONTROLS: usize = solidcore_record::MAX_BEZIER_DEGREE + 1;
+const MAX_CONTROLS: usize = solidcraft_kernel_api::record::MAX_BEZIER_DEGREE + 1;
 
 /// One span's homogeneous control points, kept inline: the sampler splits and projects
 /// thousands of them per curve and view, and a `Vec` each was most of its allocations.
@@ -142,7 +142,7 @@ fn controls(segment: &Seg2, plane: &Plane) -> Option<(Vec<Hull>, H)> {
         Seg2::Line { a, b } => vec![Hull::new(&[h(a, 1.0), h(b, 1.0)])?],
         Seg2::Cubic { p0, p1, p2, p3 } => vec![Hull::new(&[h(p0, 1.0), h(p1, 1.0), h(p2, 1.0), h(p3, 1.0)])?],
         Seg2::Conic { a, apex, b, w } if w > 0.0 => vec![Hull::new(&[h(a, 1.0), h(apex, w), h(b, 1.0)])?],
-        Seg2::Bezier { n, p } if (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(&n) => {
+        Seg2::Bezier { n, p } if (1..=solidcraft_kernel_api::record::MAX_BEZIER_DEGREE as u8).contains(&n) => {
             let mut hull = Hull { len: n as usize + 1, p: [[0.0; 4]; MAX_CONTROLS] };
             for (out, p) in hull.p.iter_mut().zip(&p[..=n as usize]) {
                 *out = h(*p, 1.0);
@@ -167,6 +167,15 @@ fn controls(segment: &Seg2, plane: &Plane) -> Option<(Vec<Hull>, H)> {
         _ => return None,
     };
     spans.iter().flat_map(Hull::points).all(|p| p.iter().all(|x| x.is_finite()) && p[3] > 0.0).then_some((spans, terms))
+}
+
+/// Where a dash pattern stands at the first point of `piece`, a drawn piece of `segment`: for a
+/// straight segment, the signed distance along the piece from the segment's start, so a line cut
+/// to the view keeps its dashes in place on the line as the view pans; 0 for a curved one, which
+/// starts its dashes where its piece starts.
+pub fn dash_phase(segment: &Seg2, plane: &Plane, piece: &[Vec3]) -> f64 {
+    let (Seg2::Line { a, .. }, [first, second, ..]) = (segment, piece) else { return 0.0 };
+    (*second - *first).normalized().map_or(0.0, |dir| (*first - plane.to_world(*a)).dot(dir))
 }
 
 /// Samples one exact segment to a conservative 0.5 physical-pixel control-hull

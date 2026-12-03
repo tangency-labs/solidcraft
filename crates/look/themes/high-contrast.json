@@ -2,6 +2,19 @@
   "order": 170,
   "provenance": "Original SolidCraft theme",
   "base": "dark",
+  "requires": 3,
+  "options": [
+    {
+      "id": "accent",
+      "type": "accent",
+      "swatches": ["own","#ffff00","#00ffff","#66ff66"],
+      "custom": false,
+      "floors": {
+        "text": 7,
+        "mark": 4.5
+      }
+    }
+  ],
   "colors": {
     "accent": "#00bfff",
     "accent_soft": "#002c45",

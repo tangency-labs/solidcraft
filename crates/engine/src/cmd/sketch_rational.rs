@@ -1,7 +1,7 @@
 //! Sketch intervals of weighted splines that have no exact Bézier or conic representation.
 
-use solidcore_record::{Vec2, brep::Curve};
 use solidcraft_geom::bspline::{HPoint, segment};
+use solidcraft_kernel::api::record::{Vec2, brep::Curve};
 use solidcraft_sketch::{CurveKind, Nurbs, Sketch};
 
 use crate::Result;

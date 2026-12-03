@@ -61,7 +61,7 @@ const MAX_VOLUMES: usize = 16;
 const MAX_BOOLEANS: usize = 256;
 
 /// How many samples `p` asks for (`min`…`MAX_SAMPLES`, default the study's steps + 1).
-fn samples(p: &Value, m: &MotionStudy, min: usize, cmd: &str) -> Result<usize> {
+pub(in crate::cmd) fn samples(p: &Value, m: &MotionStudy, min: usize, cmd: &str) -> Result<usize> {
     if m.steps == 0 {
         return Err(bad(cmd, "the study has no steps"));
     }
@@ -84,18 +84,35 @@ fn step_of(m: &MotionStudy, k: usize, n: usize) -> f64 {
 /// closed loops follow on their branch, as `motion.play` places them; contact sets stop it only
 /// when `contact`). `each` sees the copy at every sample and answers whether to go on. Returns
 /// where the motion stopped short (all `None` when it did not).
-fn play(s: &Session, m: &MotionStudy, n: usize, contact: bool, mut each: impl FnMut(&Session, usize) -> Result<bool>) -> Result<Stopped> {
+pub(in crate::cmd) fn play(
+    s: &Session,
+    raw: &MotionStudy,
+    n: usize,
+    contact: bool,
+    cmd: &str,
+    mut each: impl FnMut(&Session, usize, bool) -> Result<bool>,
+) -> Result<Stopped> {
     let mut t = s.scratch();
     // Played from where the parts are placed: moves only shown are not where joints are solved.
     t.clear_pending_moves();
     if !contact {
         t.doc_mut().assembly.contact_enabled = false;
     }
-    let given = keyed(m);
+    let mut applier = super::StudyModelApplier::new(&t);
+    let mut m = if raw.has_model_keys() { raw.clone() } else { super::resolve_study(&t, raw, cmd)? };
+    let given = keyed(raw);
     for k in 0..n {
-        let want = values_at(&t, m, step_of(m, k, n));
-        let (r, _) = drive_with_contact(&mut t, &want, &given)?;
-        let go = each(&t, k)?;
+        let step = step_of(raw, k, n);
+        let rebuilt = applier.apply(&mut t, raw, step, cmd)?;
+        if rebuilt && !contact {
+            t.doc_mut().assembly.contact_enabled = false;
+        }
+        if raw.has_model_keys() && (k == 0 || rebuilt) {
+            m = super::resolve_study(&t, raw, cmd)?;
+        }
+        let want = values_at(&t, &m, step, cmd)?;
+        let r = if want.is_empty() { Value::Null } else { drive_with_contact(&mut t, &want, &given)?.0 };
+        let go = each(&t, k, rebuilt)?;
         let (by_loop, by_contact) = (r["stopped_by_loop"].as_object(), r["stopped_by_contact"].as_object());
         if by_loop.is_some() || by_contact.is_some() {
             return Ok(Stopped { stop: StudyStop { stopped_at: Some(k), stopped_by_loop: by_loop.cloned() }, by_contact: by_contact.cloned() });
@@ -109,9 +126,9 @@ fn play(s: &Session, m: &MotionStudy, n: usize, contact: bool, mut each: impl Fn
 
 /// Where [`play`] stopped short: the replies' `stopped_at` and `stopped_by_loop`, and the
 /// contact that stopped it (which only a plot reports: interference plays without contact).
-struct Stopped {
-    stop: StudyStop,
-    by_contact: Option<Map<String, Value>>,
+pub(in crate::cmd) struct Stopped {
+    pub(in crate::cmd) stop: StudyStop,
+    pub(in crate::cmd) by_contact: Option<Map<String, Value>>,
 }
 
 /// The derivative of samples `v` spaced `h` apart: central differences inside, second-order
@@ -191,6 +208,7 @@ fn plotted(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(u64, usize)>> {
 pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.plot";
     let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = if m.has_model_keys() { m } else { super::resolve_study(s, &m, cmd)? };
     let n = samples(p, &m, 3, cmd)?;
     let duration = match p.get("duration") {
         None | Some(Value::Null) => None,
@@ -205,7 +223,7 @@ pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
     let mut values: Vec<Vec<f64>> = vec![Vec::new(); series.len()];
     let mut path: Vec<Vec3> = Vec::new();
     let mut taken = 0;
-    let stop = play(s, &m, n, true, |t, _| {
+    let stop = play(s, &m, n, true, cmd, |t, _, _| {
         taken += 1;
         let now = active_joint_values(&t.doc);
         for ((id, i), out) in series.iter().zip(values.iter_mut()) {
@@ -481,15 +499,19 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
     let deadline = seconds.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
     let budget = if deadline.is_some() { usize::MAX } else { budget };
     let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = if m.has_model_keys() { m } else { super::resolve_study(s, &m, cmd)? };
     let n = samples(p, &m, 2, cmd)?;
-    let geometry = checked_pairs(s, p, cmd)?;
+    let mut geometry = checked_pairs(s, p, cmd)?;
     let mut found: BTreeMap<(u64, u64), Collision> = BTreeMap::new();
     let (mut work, mut checked, mut truncated) = (0usize, 0usize, false);
     let mut booleans = MAX_BOOLEANS;
-    let stop = play(s, &m, n, false, |t, k| {
+    let stop = play(s, &m, n, false, cmd, |t, k, rebuilt| {
         if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
             truncated = true;
             return Ok(false);
+        }
+        if rebuilt || (k == 0 && m.has_model_keys()) {
+            geometry = checked_pairs(t, p, cmd)?;
         }
         // Placing the meshes is work too, also where nothing comes near.
         work = work.saturating_add(geometry.vertex_count());
@@ -527,7 +549,7 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
             c.samples.push(k);
             c.depth = c.depth.max(depth);
             if c.most_volume.is_ok() {
-                c.take_volume(k, shared_volume(s, &t.doc, a, b, &mut booleans));
+                c.take_volume(k, shared_volume(t, &t.doc, a, b, &mut booleans));
             }
         }
         Ok(true)

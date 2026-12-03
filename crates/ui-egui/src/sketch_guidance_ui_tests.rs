@@ -124,8 +124,12 @@ fn sketch_dialog_mirror_refuses_external_and_curved_references() {
     h.app.start("sketch.mirror");
     let d = h.app.dialog.as_mut().unwrap();
     d.active = 1;
-    assert!(candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 2, id: "l1".into(), straight: true, point: Vec3::ZERO }).is_none());
-    assert!(candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 1, id: "c1".into(), straight: false, point: Vec3::ZERO }).is_none());
+    assert!(
+        candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 2, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None }).is_none()
+    );
+    assert!(
+        candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 1, id: "c1".into(), straight: false, point: Vec3::ZERO, ink_frame: None }).is_none()
+    );
 }
 
 #[test]
@@ -164,7 +168,10 @@ fn sketch_modify_inputs_refuse_other_sketches_without_changing_hole_points() {
     for command in ["sketch.mirror", "sketch.pattern.rectangular", "sketch.pattern.circular", "sketch.offset", "sketch.move", "sketch.scale"] {
         h.app.start(command);
         let d = h.app.dialog.as_ref().unwrap();
-        assert!(candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 2, id: "l1".into(), straight: true, point: Vec3::ZERO }).is_none());
+        assert!(
+            candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 2, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None })
+                .is_none()
+        );
         assert!(candidate(d, &h.app.session, &Hit::SketchPoint { sketch: 2, id: "p1".into(), at: solidcore_record::Vec2::ZERO }).is_none());
         if command != "sketch.offset" {
             assert!(d.inputs[0].accept & crate::selection::SKETCH_POINTS != 0);
@@ -412,6 +419,43 @@ fn two_recent_midpoints_snap_where_their_guides_meet() {
     h.frames(2);
     let (at, _) = crate::viewport::sketch_point_at(&h.app, &proj, pos).unwrap();
     assert!(at.dist(cross) > 0.2, "the preference keeps the old cursor: {at:?}");
+}
+
+#[test]
+fn a_single_guide_pulls_the_cursor_onto_its_axis_25163() {
+    let mut h = tracking_fixture();
+    // An end off the grid, so only the guide can place a point exactly in line with it.
+    let end = Vec2::new(6.52, -5.37);
+    h.app.run("sketch.line", json!({"points":[[6.52,-5.37],[14,-5.37]]})).unwrap();
+    h.app.start("sketch.line");
+    let point_held = |h: &mut Harness, at: [f64; 2], shift: bool| {
+        let [x, y] = h.at(&json!({ "sketch": at })).unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("viewport"));
+        crate::tool_modifiers::set_target_midpoint(shift);
+        let point = crate::viewport::sketch_point_at(&h.app, &proj, egui::pos2(x as f32, y as f32));
+        crate::tool_modifiers::set_target_midpoint(false);
+        point.unwrap().0
+    };
+    let point_at = |h: &mut Harness, at: [f64; 2]| point_held(h, at, false);
+    step(&mut h, json!({"move":{"sketch":[6.52,-5.37]}}));
+    step(&mut h, json!({"move":{"sketch":[6.6,10]}}));
+    let (from, _) = h.app.viewport.tracking.guide.expect("the vertical guide shows");
+    assert!(from.dist(end) < 1e-12);
+    assert_eq!(point_at(&mut h, [6.6, 10.0]).x, end.x, "on the vertical guide");
+    step(&mut h, json!({"move":{"sketch":[-2,-5.3]}}));
+    assert_eq!(point_at(&mut h, [-2.0, -5.3]).y, end.y, "on the horizontal guide");
+    step(&mut h, json!({"move":{"sketch":[6.6,10]}}));
+    assert_ne!(point_held(&mut h, [6.6, 10.0], true).x, end.x, "Shift midpoint mode skips the guide");
+    h.app.run("sketch.options", json!({"snap": false})).unwrap();
+    assert_ne!(point_at(&mut h, [6.6, 10.0]).x, end.x, "Snap off leaves the cursor where it is");
+    h.app.run("sketch.options", json!({"snap": true})).unwrap();
+    // A changed document lets the references go: the end is hovered again.
+    step(&mut h, json!({"move":{"sketch":[6.52,-5.37]}}));
+    step(&mut h, json!({"move":{"sketch":[20,20]}}));
+    assert_ne!(point_at(&mut h, [20.0, 20.0]).x, end.x, "no guide, no pull");
+    step(&mut h, json!({"move":{"sketch":[6.6,10]}}));
+    step(&mut h, json!({"click":{"sketch":[6.6,10]}}));
+    assert_eq!(h.app.tool.as_ref().unwrap().pts[0].0.x, end.x, "the click lands on the guide");
 }
 
 #[test]

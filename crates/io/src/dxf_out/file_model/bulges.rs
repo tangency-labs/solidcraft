@@ -5,7 +5,7 @@ use super::super::path::MAX_PATH_ITEMS;
 use super::DxfGeometryBounds;
 use crate::Result;
 #[cfg(test)]
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 #[cfg(test)]
 const MAX_WORK: usize = 64 << 20;
 pub(super) fn bounds(vertices: &[DxfVertex], closed: bool, max_vertices: usize, max_work: usize) -> Result<DxfGeometryBounds> {

@@ -55,6 +55,20 @@ impl Form {
     }
 }
 
+/// #24656: the app's logic, run alone for a control request, keeps the input method on while a
+/// text box has the focus, so a word being composed is not dropped; with none focused it stays off.
+#[test]
+fn logic_alone_keeps_the_input_method_of_a_focused_text_box() {
+    let logic_alone = |ctx: &egui::Context| ctx.run_logic(&egui::RawInput::default(), install_keyboard_focus).platform_output.ime;
+    let mut f = Form::new();
+    assert_eq!(logic_alone(&f.ctx), None, "no box focused: the input method stays off");
+    f.frame(key(egui::Key::Tab, false));
+    assert!(logic_alone(&f.ctx).is_some(), "the focused text box keeps the input method on");
+    assert!(logic_alone(&f.ctx).is_some(), "and through every control request");
+    f.frame(key(egui::Key::Escape, false));
+    assert_eq!(logic_alone(&f.ctx), None, "the box let go: the input method is off again");
+}
+
 /// Tab and Shift+Tab into a text box, a value box, a number box and a table cell select their
 /// text, so typing replaces it; a click puts the caret where it lands, as before.
 #[test]
