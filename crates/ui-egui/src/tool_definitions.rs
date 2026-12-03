@@ -9,7 +9,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
             Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
-            Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
+            Field::options("feature_options", vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
         ],
         Kind::VertexChamfer { distance, distance2, distance3 } => vec![
             Field::expr("distance", "Distance", distance, "").with_quantity(Quantity::Length),

@@ -77,6 +77,27 @@ Kind::Dome { height, spherical, reverse } => vec![
 
 Flange selects its branch from the geometry roles. Each edge and corner uses a stable reference card key. The controller acts on a split, segment removal, or swap only after the host visits the fields. Headless regression tests exercise the shared body and production command builder, including Flange reorder, segment removal, corner swap, and editing a captured joint independently of an occurrence move. Insert Part declares a model preview by resource ID. The desktop host resolves that ID to the shared object view with its grid and hover motion.
 
+#### Nested settings in Flange
+
+The edge owns its angle override, height override and authored segments. A segment owns its endpoints, bend angle, height and turn direction. The producer uses the selected rim's identity for the edge and the saved draft ID for the segment. Display ordinals such as “Segment 2” can change when a neighbour is removed. A host can traverse the same parent and child IDs after that edit.
+
+```rust
+let range = Field::control("range", Control::TextPair {
+    label: "sheet.flange.segment_range",
+    values: [&mut row.from, &mut row.to],
+    captions: ["From", "To"],
+    names: [from_name, to_name],
+    hints: ["0", "1"],
+});
+let segment = Field::subgroup(&segment_key, &segment_title, vec![range, angle, height, way])
+    .with_card_delete(remove_segment);
+let edge = Field::reference(edge_key, edge_title, vec![angle_override, height_override, split, segment])
+    .with_reference_attention(has_authored_values);
+```
+
+The desktop host presents a reference as a disclosure. An edited reference initially opens. A reference marked for review initially opens when its group has at most four entries. An ordinary reference initially opens when it is the sole entry. The user's disclosure choice then persists for that reference. A subgroup keeps its children together and exposes its optional removal action in its heading. `Field::advanced` declares secondary settings whose standard desktop disclosure starts closed.
+
+The range's available editor width is the row width less its label column and the label-to-editor gap. When this leaves room for two editors each as wide as the control-height and 24-point spacing tokens combined, plus an eight-point gap, the host puts the endpoints side by side. Below that threshold it places them on successive rows with their individual captions. Both layouts bind the same two strings in the same order. Each endpoint keeps its keyboard identity within the range.
 
 ## Renderer cost
 

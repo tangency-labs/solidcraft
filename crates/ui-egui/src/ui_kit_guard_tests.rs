@@ -2049,10 +2049,11 @@ impl<'ast> Visit<'ast> for ReferenceEditors {
             {
                 self.at_output |= method.ident == "render";
                 if self.at_output && p.path.segments.iter().rev().nth(1).is_some_and(|s| s.ident == "Field") {
-                    if method.ident == "reference_card" {
+                    if named("reference reference_card", &method.ident) {
                         return;
                     }
-                    self.violations += usize::from(named("expr positive step text choice segments binary numeric control toggle", &method.ident));
+                    self.violations +=
+                        usize::from(named("expr length angle positive step text choice segments binary numeric control toggle", &method.ident));
                 }
             }
             _ => {}
@@ -2069,7 +2070,7 @@ fn editable_selection_references_require_cards() {
     });
     let naked = syn::parse_quote!(overrides.iter_mut().map(|o| Field::choice("type", "Type", &mut o.kind, kinds)));
     let read_only = syn::parse_quote!(picks.iter().map(|p| Field::value(&p.key, "Body", &p.name)));
-    let card = syn::parse_quote!(picks.iter_mut().map(|p| Field::reference_card(id, title, icon, true, children)));
+    let card = syn::parse_quote!(picks.iter_mut().map(|p| Field::reference(id, title, children)));
     let host = syn::parse_quote!(for pick in &input.items {
         host.show([Field::toggle("flip", "Flip", &mut pick.flip)]);
     });

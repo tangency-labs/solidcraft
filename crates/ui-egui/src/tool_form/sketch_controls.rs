@@ -234,7 +234,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             return ui_kit::count_row(ui, label, value, &ui_kit::Count { min: *range.start(), max: *range.end(), eval: evaluate });
         }
         Control::Pair { label, values, axes, names } => return ui_kit::value_pair(ui, label, values, axes, names),
-        Control::TextPair { label, values, names, hints } => return ui_kit::text_pair(ui, label, values, names, hints),
+        Control::TextPair { label, values, captions, names, hints } => return ui_kit::text_pair(ui, label, values, captions, names, hints),
         Control::Icons { label, selected, labels, icons, leading } => {
             let segments = labels
                 .iter()

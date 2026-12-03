@@ -497,6 +497,13 @@ regions and pointer handling belong to the renderer. Specialized graphics have
 named semantic inputs, such as a weld section and its editable dimensions. Another
 frontend can implement the same operation with its own interaction model.
 
+Reference fields declare ownership of settings and actions. Groups within them
+keep authored items, such as a flange segment, together under a stable ID.
+Advanced settings declare their priority. The builder chooses the reference
+card, heading and disclosure defaults. A range declares both endpoint roles.
+When a row cannot fit both editors, the builder gives each endpoint a labelled
+row with the same editor identity and bound value.
+
 Plugin commands project their input schemas into the same field vocabulary. The plugin
 controller owns defaults, conditions, validation and the command payload. The tool host
 renders the resulting fields and completion actions, including when a plugin form opens in
