@@ -5244,6 +5244,7 @@ impl SolveApp {
 
     /// Per-frame logic before layout.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         pattern_skip::update(self, ctx);
         params_dialog::install_expressions(ctx);
@@ -5260,9 +5261,11 @@ impl SolveApp {
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         panel_runtime::tick_app(self, ctx);
         // A plugin screen with the keys takes them before any shortcut sees them.
-        plugin_screens::tick(self, ctx);
-        render_ui::focus_shortcut(self, ctx);
-        sketch_modify_ui::tab_between_picks(self, ctx);
+        plugin_screens::tick(self, ctx, fresh_input);
+        if fresh_input {
+            render_ui::focus_shortcut(self, ctx);
+            sketch_modify_ui::tab_between_picks(self, ctx);
+        }
         // Sleep/wake often skips frames without a device-lost signal; refresh egui GPU textures
         // when the frame clock jumps so the chrome is not stuck blank (#8749).
         let frame_time = ctx.input(|i| i.time);
@@ -5286,10 +5289,12 @@ impl SolveApp {
         timeline::tick_import_checks(self, ctx);
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
-        browser_links::refresh(self, ctx);
-        let typing = ctx.egui_wants_keyboard_input();
-        if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1) || (i.key_pressed(egui::Key::BrowserBack) && !typing)) {
-            edit_in_place::back(self);
+        browser_links::refresh(self, ctx, fresh_input);
+        if fresh_input {
+            let typing = ctx.egui_wants_keyboard_input();
+            if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1) || (i.key_pressed(egui::Key::BrowserBack) && !typing)) {
+                edit_in_place::back(self);
+            }
         }
         if self.saving.is_some() || self.verifying.is_some() || self.edit_in_place.refreshing() || self.insert_read.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -5299,15 +5304,17 @@ impl SolveApp {
         open_meshing::refresh(self, ctx.input(|i| i.time));
         // Routing survives a layout re-pass, but never the next input frame. The legacy
         // policy retains its original per-pass cancellation flag behavior.
-        let first_pass = ctx.current_pass_index() == 0;
-        if first_pass {
-            self.escape_owner = None;
-        }
-        if first_pass || !crate::viewport_status::enabled(self) {
-            self.esc_handled = false;
-        }
-        if parts_library::takes_esc(ctx) {
-            self.esc_handled = true;
+        if fresh_input {
+            let first_pass = ctx.current_pass_index() == 0;
+            if first_pass {
+                self.escape_owner = None;
+            }
+            if first_pass || !crate::viewport_status::enabled(self) {
+                self.esc_handled = false;
+            }
+            if parts_library::takes_esc(ctx) {
+                self.esc_handled = true;
+            }
         }
         prefs::apply(self, ctx);
         control_switch::tick(self, ctx.input(|i| i.time), Some(ctx));
@@ -5331,7 +5338,11 @@ impl SolveApp {
         self.return_from_extrude_view();
         self.return_from_feature_edit();
         agent_cursor::step(self, ctx);
-        browser::eye_drag_frame(self, ctx);
+        if fresh_input {
+            browser::eye_drag_frame(self, ctx);
+        } else {
+            semantic_content::ensure_session(self, ctx);
+        }
         if !self.synthetic.is_empty() || !self.held_click.is_empty() {
             ctx.request_repaint();
         }
@@ -5339,7 +5350,7 @@ impl SolveApp {
         tickets::tick(self, ctx);
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);
-        if self.issue_report.draft.is_none() && self.file_picker.is_none() && !self.toolbar_custom.app_bar_customizing {
+        if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() && !self.toolbar_custom.app_bar_customizing {
             // Completion owns its keys before either CAD shortcuts or text editors see them.
             panel_runtime::reserve_host_input(self, ctx);
             if !keymap::capturing(self) {
@@ -5353,6 +5364,10 @@ impl SolveApp {
             if !self.embedded {
                 toolbar::shortcuts(self, ctx);
             }
+        } else if !fresh_input {
+            // A logic-only pass reads no UI input, yet clipboard text left by a menu or control
+            // command still reaches the system clipboard.
+            edit_clipboard::flush(self, ctx);
         }
         if let Some(delay) = recovery_ui::tick(self, ctx) {
             ctx.request_repaint_after(delay);
@@ -5363,7 +5378,7 @@ impl SolveApp {
         usage_stats::tick(self, ctx);
         plugin_updates::tick(self, ctx);
         workshop::tick(self, ctx);
-        if self.issue_report.draft.is_none() && self.file_picker.is_none() {
+        if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() {
             // Files dropped on the theme Import tile are themes (#8226).
             prefs::take_theme_drops(self, ctx);
             // Files dropped on the agent chat attach to its next message instead.
@@ -5371,7 +5386,7 @@ impl SolveApp {
             // Files dropped on the tab bar open in tabs of their own there.
             #[cfg(not(target_arch = "wasm32"))]
             documents::take_file_drops(self, ctx);
-            for f in ctx.input(|i| i.raw.dropped_files.clone()) {
+            for f in ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)) {
                 let p = f.path().to_string_lossy().to_string();
                 if !p.is_empty() {
                     self.drop_path(&p);
@@ -5384,13 +5399,16 @@ impl SolveApp {
 
     /// Input for another viewport of the same app. Shared jobs are serviced by the root window.
     pub(crate) fn view_window_logic(&mut self, ctx: &egui::Context) {
+        let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);
-        self.escape_owner = None;
-        self.esc_handled = false;
+        if fresh_input {
+            self.escape_owner = None;
+            self.esc_handled = false;
+        }
         self.step_view_animation(ctx);
         ui_kit::install_keyboard_focus(ctx);
-        if self.issue_report.draft.is_none() && self.file_picker.is_none() {
+        if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() {
             panel_runtime::reserve_host_input(self, ctx);
             if !keymap::capturing(self) {
                 expression_complete::begin_frame(ctx);
@@ -6218,6 +6236,58 @@ pub fn now_ms() -> f64 {
     #[cfg(test)]
     let ms = ms + test_support::wall_clock_skipped_ms();
     ms
+}
+
+/// Tracks which viewports have freshly begun UI passes whose input `logic` has not read yet (#26078).
+///
+/// `egui::Context::run_logic` runs between painted frames without calling `begin_pass`, leaving
+/// the last painted pass's `InputState` (keyboard events, clicks, dropped files) in place. This
+/// plugin marks a viewport fresh on `begin_pass`, clears it and drops stale events/dropped files
+/// once the pass ends, and lets `SolveApp::logic` read each pass's input at most once.
+#[derive(Default)]
+struct LogicPassInput {
+    stack: Vec<egui::ViewportId>,
+    fresh: std::collections::HashSet<egui::ViewportId>,
+}
+
+impl egui::Plugin for LogicPassInput {
+    fn debug_name(&self) -> &'static str {
+        "solidcraft_logic_pass_input"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.stack.push(input.viewport_id);
+        self.fresh.insert(input.viewport_id);
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        self.fresh.remove(&ui.ctx().viewport_id());
+    }
+
+    fn output_hook(&mut self, ctx: &egui::Context, _output: &mut egui::FullOutput) {
+        let id = self.stack.pop().unwrap_or_else(|| ctx.viewport_id());
+        self.fresh.remove(&id);
+        ctx.input_mut_for(id, |i| {
+            i.events.clear();
+            i.raw.events.clear();
+            i.raw.dropped_files.clear();
+        });
+    }
+}
+
+/// Install the pass-input guard on `ctx` before its first pass so logic-only passes between
+/// painted frames never replay stale keyboard shortcuts, clicks or file drops (#26078).
+pub fn install_logic_input_guard(ctx: &egui::Context) {
+    ctx.add_plugin(LogicPassInput::default());
+}
+
+fn take_fresh_pass_input(ctx: &egui::Context) -> bool {
+    let id = ctx.viewport_id();
+    if let Some(fresh) = ctx.with_plugin::<LogicPassInput, _>(|p| p.fresh.remove(&id)) {
+        return fresh;
+    }
+    ctx.add_plugin(LogicPassInput::default());
+    true
 }
 
 #[cfg(test)]

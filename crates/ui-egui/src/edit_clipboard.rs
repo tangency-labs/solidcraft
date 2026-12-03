@@ -828,7 +828,7 @@ const MIDDLE_PASTE_WINDOW: f64 = 0.3;
 pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
     let release_id = egui::Id::unique("edit_clipboard_middle_release");
     let last_release = ctx.data(|d| d.get_temp::<f64>(release_id));
-    let (copies, cuts, pastes, shift, pointer, release) = ctx.input(|i| {
+    let (copies, cuts, pastes, shift, pointer, release) = ctx.input_mut(|i| {
         let mut copies = 0;
         let mut cuts = 0;
         let mut pastes = 0;
@@ -851,6 +851,17 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
         } else {
             last_release
         };
+        let keep = |e: &egui::Event| match e {
+            egui::Event::Copy | egui::Event::Cut => false,
+            egui::Event::Paste(_) if !middle_navigation => false,
+            egui::Event::Key { key: egui::Key::C | egui::Key::X, pressed: true, modifiers, .. }
+                if modifiers.command && !modifiers.shift && !modifiers.alt =>
+            {
+                false
+            }
+            egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command && !modifiers.alt => false,
+            _ => true,
+        };
         for e in &i.events {
             match e {
                 egui::Event::Copy => copies += 1,
@@ -865,6 +876,10 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
                 egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command && !modifiers.alt => pastes += 1,
                 _ => {}
             }
+        }
+        if copies > 0 || cuts > 0 || pastes > 0 {
+            i.events.retain(keep);
+            i.raw.events.retain(keep);
         }
         // The window system's paste event carries no keys: Shift held makes it Ctrl+Shift+V.
         (copies, cuts, pastes, i.modifiers.shift, i.pointer.latest_pos(), release)
