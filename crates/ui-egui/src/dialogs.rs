@@ -2006,6 +2006,20 @@ impl Dialog {
         }
     }
 
+    /// Is a required pick still missing after others were made? Then the next input asked for is a
+    /// pick, so no value field (the optional Offset, say) takes the keyboard yet (#25925). Combine
+    /// needs both its Target Body and its Tool Bodies.
+    pub(crate) fn awaits_required_pick(&self) -> bool {
+        match &self.kind {
+            Kind::Combine { .. } => {
+                // The first two inputs; Offset Faces and the placement references come after.
+                let required = &self.inputs[..self.inputs.len().min(2)];
+                required.iter().any(|i| i.items.is_empty()) && required.iter().any(|i| !i.items.is_empty())
+            }
+            _ => false,
+        }
+    }
+
     /// Does this dialog make a feature that can be previewed live?
     pub fn previews(&self) -> bool {
         match &self.kind {
@@ -6166,7 +6180,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives
     // the box goes to the form's value field, once the form has drawn one.
-    if d.focus && !crate::canvas::boxes_shown(ctx) && !value_fields.is_empty() {
+    if d.focus && !crate::canvas::boxes_shown(ctx) && !value_fields.is_empty() && !d.awaits_required_pick() {
         d.focus = false;
         d.restore_value_focus = true;
     }
