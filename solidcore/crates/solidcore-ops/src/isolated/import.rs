@@ -79,7 +79,11 @@ fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -112,7 +116,9 @@ pub fn arrays_touching(brep: &b::Brep, trusted: bool) -> R<Option<Arrays>> {
     }
     crate::record_check::validate_built(brep).map_err(|e| Unsupported::Invalid(e.0))?;
     let brep = analytic::analytic(brep)?;
-    let Some(glued) = touching::shared(brep.as_ref())? else { return Ok(None) };
+    let Some(glued) = touching::shared(brep.as_ref())? else {
+        return Ok(None);
+    };
     laid_out(&glued.brep, trusted, true, &HashSet::new(), &glued.joined).map(Some)
 }
 
@@ -141,8 +147,15 @@ fn runtime_shells(shells: &[u32], material: bool, joined: &[(u32, u32)]) -> Vec<
     let mut label: Vec<usize> = (0..shells.len()).collect();
     if !material {
         for &(s, t) in joined {
-            let (Some(p), Some(q)) = (shells.iter().position(|&x| x == s), shells.iter().position(|&x| x == t)) else { continue };
-            let (Some(&lp), Some(&lq)) = (label.get(p), label.get(q)) else { continue };
+            let (Some(p), Some(q)) = (
+                shells.iter().position(|&x| x == s),
+                shells.iter().position(|&x| x == t),
+            ) else {
+                continue;
+            };
+            let (Some(&lp), Some(&lq)) = (label.get(p), label.get(q)) else {
+                continue;
+            };
             let (keep, gone) = (lp.min(lq), lp.max(lq));
             for l in &mut label {
                 if *l == gone {
@@ -164,22 +177,46 @@ fn runtime_shells(shells: &[u32], material: bool, joined: &[(u32, u32)]) -> Vec<
 /// The flat arrays; `analytic`: a plane on any axes goes as SMLib's plane (else, off unit
 /// orthogonal axes, as the bilinear patch it is). The uses in `bare` go without UV trims. The
 /// shells `joined` pairs are one runtime shell on their empty side ([`runtime_shells`]).
-fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, u32, u32)>, joined: &[(u32, u32)]) -> R<Arrays> {
-    let mut a = Arrays { backward: crate::backward_sheet_faces(brep), ..Arrays::default() };
+fn laid_out(
+    brep: &b::Brep,
+    trusted: bool,
+    analytic: bool,
+    bare: &HashSet<(u32, u32, u32)>,
+    joined: &[(u32, u32)],
+) -> R<Arrays> {
+    let mut a = Arrays {
+        backward: crate::backward_sheet_faces(brep),
+        ..Arrays::default()
+    };
 
     // Regions and shells. Each region gets its own copy of each shell it lists.
-    let enclosed_by: HashMap<u32, usize> =
-        brep.regions.iter().enumerate().skip(1).filter_map(|(r, region)| region.shells.first().map(|&s| (s, r))).collect();
-    let listed = |s: u32| brep.regions.iter().filter(|r| r.shells.contains(&s)).count();
+    let enclosed_by: HashMap<u32, usize> = brep
+        .regions
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(r, region)| region.shells.first().map(|&s| (s, r)))
+        .collect();
+    let listed = |s: u32| {
+        brep.regions
+            .iter()
+            .filter(|r| r.shells.contains(&s))
+            .count()
+    };
     for (r, region) in brep.regions.iter().enumerate() {
         let runtime = runtime_shells(&region.shells, r > 0 && !region.void, joined);
         a.i(flat::REGION_SHELL_COUNT).push(int(runtime.len())?);
         // SMLib marks the infinite region as a void.
-        a.i(flat::REGION_TYPE).push(i64::from(r == 0 || region.void));
+        a.i(flat::REGION_TYPE)
+            .push(i64::from(r == 0 || region.void));
         for members in runtime {
             let mut uses: Vec<(u32, bool)> = Vec::new();
             for k in members {
-                let s = region.shells.get(k).copied().ok_or(Unsupported::Invalid("region shell"))?;
+                let s = region
+                    .shells
+                    .get(k)
+                    .copied()
+                    .ok_or(Unsupported::Invalid("region shell"))?;
                 let Some(b::Shell::Faces { faces, wires }) = brep.shells.get(s as usize) else {
                     return Err(Unsupported::NotYet("wire and vertex shells"));
                 };
@@ -190,10 +227,21 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
                     // A closed shell: the outward normals (out of the material) point into the
                     // region that is not material. As the outer shell of region r (k == 0) the
                     // shell encloses r; as an inner shell r lies outside it.
-                    let inside = enclosed_by.get(&s).copied().ok_or(Unsupported::Invalid("closed shell encloses no region"))?;
+                    let inside = enclosed_by
+                        .get(&s)
+                        .copied()
+                        .ok_or(Unsupported::Invalid("closed shell encloses no region"))?;
                     let inside_is_void = brep.regions.get(inside).is_some_and(|e| e.void);
-                    let normals_into_this = if k == 0 && r > 0 { inside_is_void } else { !inside_is_void };
-                    uses.extend(faces.iter().map(|f| (f.face, f.forward == normals_into_this)));
+                    let normals_into_this = if k == 0 && r > 0 {
+                        inside_is_void
+                    } else {
+                        !inside_is_void
+                    };
+                    uses.extend(
+                        faces
+                            .iter()
+                            .map(|f| (f.face, f.forward == normals_into_this)),
+                    );
                 } else {
                     // An open shell lies in one region and holds both sides of each face; a face
                     // it uses backward is turned over once the body is built (`Arrays::backward`).
@@ -226,24 +274,48 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
     let mut next = vec![-1i64; usize::try_from(n).unwrap_or(0)];
     let mut entry = vec![0i64; next.len()];
     for e in &brep.edges {
-        let at = |u: &b::EdgeUseRef| eu_index.get(&(u.face, u.r#loop, u.position)).copied().ok_or(Unsupported::Invalid("edge use"));
+        let at = |u: &b::EdgeUseRef| {
+            eu_index
+                .get(&(u.face, u.r#loop, u.position))
+                .copied()
+                .ok_or(Unsupported::Invalid("edge use"))
+        };
         for (k, u) in e.uses.iter().enumerate() {
             let here = at(u)?;
-            let after = e.uses.get((k + 1) % e.uses.len()).ok_or(Unsupported::Invalid("edge use"))?;
+            let after = e
+                .uses
+                .get((k + 1) % e.uses.len())
+                .ok_or(Unsupported::Invalid("edge use"))?;
             let slot = usize::try_from(here).map_err(|_| Unsupported::Invalid("edge use"))?;
             *next.get_mut(slot).ok_or(Unsupported::Invalid("edge use"))? = at(after)?;
-            *entry.get_mut(slot).ok_or(Unsupported::Invalid("edge use"))? = i64::from(u.upper);
+            *entry
+                .get_mut(slot)
+                .ok_or(Unsupported::Invalid("edge use"))? = i64::from(u.upper);
         }
     }
 
     // Each edge's interval as SMLib takes it, and how far it moved (see `turned`).
     // An edge on its NURBS form keeps that NURBS's interval.
-    let intervals: Vec<([f64; 2], f64)> =
-        brep.edges.iter().map(|e| if e.nurbs.is_some() { (e.interval, 0.0) } else { turned(&e.curve, e.interval) }).collect();
+    let intervals: Vec<([f64; 2], f64)> = brep
+        .edges
+        .iter()
+        .map(|e| {
+            if e.nurbs.is_some() {
+                (e.interval, 0.0)
+            } else {
+                turned(&e.curve, e.interval)
+            }
+        })
+        .collect();
 
     // Faces, loops and edgeuses, with the surfaces and, on B-spline faces, the trims.
-    let any_spline_face =
-        brep.faces.iter().any(|f| f.nurbs.is_some() || matches!(f.surface, b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }));
+    let any_spline_face = brep.faces.iter().any(|f| {
+        f.nurbs.is_some()
+            || matches!(
+                f.surface,
+                b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }
+            )
+    });
     let any_form = brep.faces.iter().any(|f| f.nurbs.is_some());
     for (fi, f) in brep.faces.iter().enumerate() {
         a.i(flat::FACE_LOOP_COUNT).push(int(f.loops.len())?);
@@ -255,10 +327,15 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
         let form_is_face = f.nurbs.is_some()
             && matches!(
                 f.surface,
-                b::Surface::PlacedRevolution { .. } | b::Surface::BallPatch { .. } | b::Surface::Blend { .. } | b::Surface::Sweep { .. }
+                b::Surface::PlacedRevolution { .. }
+                    | b::Surface::BallPatch { .. }
+                    | b::Surface::Blend { .. }
+                    | b::Surface::Sweep { .. }
             );
         let spline = match (&f.nurbs, &f.surface) {
-            (Some(n), b::Surface::BallPatch { center, radius }) => ball_patch(&mut a, n, *center, *radius, f.domain)?,
+            (Some(n), b::Surface::BallPatch { center, radius }) => {
+                ball_patch(&mut a, n, *center, *radius, f.domain)?
+            }
             (Some(n), _) if form_is_face => surface(&mut a, n, f.domain, analytic)?,
             (Some(n), _) => {
                 surface(&mut a, &f.surface, f.domain, analytic)?;
@@ -275,7 +352,8 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
             },
         };
         if any_form {
-            a.i(flat::FACE_NURBS_FORM).push(i64::from(f.nurbs.is_some() && !form_is_face));
+            a.i(flat::FACE_NURBS_FORM)
+                .push(i64::from(f.nurbs.is_some() && !form_is_face));
         }
         for (li, l) in f.loops.iter().enumerate() {
             match l {
@@ -329,7 +407,8 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
         if any_edge_form {
             a.i(flat::EDGE_NURBS_FORM).push(i64::from(form));
         }
-        a.i(flat::EDGE_VERTICES).extend([i64::from(e.vertices[0]), i64::from(e.vertices[1])]);
+        a.i(flat::EDGE_VERTICES)
+            .extend([i64::from(e.vertices[0]), i64::from(e.vertices[1])]);
         a.r(flat::EDGE_RANGE).extend(*interval);
         // Each edge's own tolerance, never below the body's, and never past what SMLib takes.
         let tolerance = e.tolerance.max(brep.tolerance);
@@ -375,17 +454,25 @@ fn net(a: &mut Arrays, rows: impl Iterator<Item = ([f64; 3], f64)>) {
 }
 
 fn nurbs_face(a: &mut Arrays, u_knots: &[f64], v_knots: &[f64], nu: usize, nv: usize) -> R<()> {
-    a.i(flat::FACE_SURFACE_TYPE).push(i64::from(flat::SURFACE_NURBS));
+    a.i(flat::FACE_SURFACE_TYPE)
+        .push(i64::from(flat::SURFACE_NURBS));
     nurbs_sizes(a, u_knots, v_knots, nu, nv)
 }
 
 /// A NURBS block's sizes, orders and knots.
 fn nurbs_sizes(a: &mut Arrays, u_knots: &[f64], v_knots: &[f64], nu: usize, nv: usize) -> R<()> {
-    let order = |k: &[f64], n: usize| k.len().checked_sub(n).filter(|o| *o >= 2).ok_or(Unsupported::Invalid("spline order"));
+    let order = |k: &[f64], n: usize| {
+        k.len()
+            .checked_sub(n)
+            .filter(|o| *o >= 2)
+            .ok_or(Unsupported::Invalid("spline order"))
+    };
     a.i(flat::FACE_NURBS_U_VERTEX_COUNT).push(int(nu)?);
     a.i(flat::FACE_NURBS_V_VERTEX_COUNT).push(int(nv)?);
-    a.i(flat::FACE_NURBS_U_ORDER).push(int(order(u_knots, nu)?)?);
-    a.i(flat::FACE_NURBS_V_ORDER).push(int(order(v_knots, nv)?)?);
+    a.i(flat::FACE_NURBS_U_ORDER)
+        .push(int(order(u_knots, nu)?)?);
+    a.i(flat::FACE_NURBS_V_ORDER)
+        .push(int(order(v_knots, nv)?)?);
     a.r(flat::FACE_NURBS_U_KNOTS).extend_from_slice(u_knots);
     a.r(flat::FACE_NURBS_V_KNOTS).extend_from_slice(v_knots);
     Ok(())
@@ -394,13 +481,39 @@ fn nurbs_sizes(a: &mut Arrays, u_knots: &[f64], v_knots: &[f64], nu: usize, nv: 
 /// The NURBS block of a face's NURBS form, with no surface kind or range of its own.
 fn nurbs_block(a: &mut Arrays, s: &b::Surface) -> R<()> {
     match s {
-        b::Surface::Spline { u_knots, v_knots, points } => {
-            nurbs_sizes(a, u_knots, v_knots, points.len(), points.first().map_or(0, Vec::len))?;
+        b::Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => {
+            nurbs_sizes(
+                a,
+                u_knots,
+                v_knots,
+                points.len(),
+                points.first().map_or(0, Vec::len),
+            )?;
             net(a, points.iter().flatten().map(|p| (*p, 1.0)));
         }
-        b::Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
-            nurbs_sizes(a, u_knots, v_knots, homogeneous.len(), homogeneous.first().map_or(0, Vec::len))?;
-            net(a, homogeneous.iter().flatten().map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])));
+        b::Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => {
+            nurbs_sizes(
+                a,
+                u_knots,
+                v_knots,
+                homogeneous.len(),
+                homogeneous.first().map_or(0, Vec::len),
+            )?;
+            net(
+                a,
+                homogeneous
+                    .iter()
+                    .flatten()
+                    .map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])),
+            );
         }
         _ => return Err(Unsupported::Invalid("NURBS form is not a NURBS")),
     }
@@ -409,9 +522,16 @@ fn nurbs_block(a: &mut Arrays, s: &b::Surface) -> R<()> {
 
 /// A ball patch's face: its net `n` as a NURBS face's block and range under the ball patch's kind,
 /// and its sphere as its definition (SMLib checks the net is on it). True: it carries trims.
-fn ball_patch(a: &mut Arrays, n: &b::Surface, center: [f64; 3], radius: f64, domain: [[f64; 2]; 2]) -> R<bool> {
+fn ball_patch(
+    a: &mut Arrays,
+    n: &b::Surface,
+    center: [f64; 3],
+    radius: f64,
+    domain: [[f64; 2]; 2],
+) -> R<bool> {
     let [[u0, u1], [v0, v1]] = domain;
-    a.i(flat::FACE_SURFACE_TYPE).push(i64::from(flat::SURFACE_BALL_PATCH));
+    a.i(flat::FACE_SURFACE_TYPE)
+        .push(i64::from(flat::SURFACE_BALL_PATCH));
     nurbs_block(a, n)?;
     a.r(flat::FACE_RANGE).extend([u0, v0, u1, v1]);
     a.i(flat::FACE_DEFINITION_REAL_COUNT).push(4);
@@ -421,7 +541,12 @@ fn ball_patch(a: &mut Arrays, n: &b::Surface, center: [f64; 3], radius: f64, dom
 }
 
 /// The face's surface and range; true for a B-spline surface (which carries trims).
-fn surface(a: &mut Arrays, s: &b::Surface, domain: [[f64; 2]; 2], analytic_planes: bool) -> R<bool> {
+fn surface(
+    a: &mut Arrays,
+    s: &b::Surface,
+    domain: [[f64; 2]; 2],
+    analytic_planes: bool,
+) -> R<bool> {
     let [[u0, u1], [v0, v1]] = domain;
     let analytic = |a: &mut Arrays, kind: u8, ids: [i32; 3], f: &b::Frame| {
         a.i(flat::FACE_SURFACE_TYPE).push(i64::from(kind));
@@ -431,46 +556,130 @@ fn surface(a: &mut Arrays, s: &b::Surface, domain: [[f64; 2]; 2], analytic_plane
         a.r(flat::FACE_RANGE).extend([u0, v0, u1, v1]);
     };
     match s {
-        b::Surface::Plane { origin, u_axis, v_axis } => plane(a, *origin, *u_axis, *v_axis, domain, analytic_planes)?,
-        b::Surface::PlaneThrough { origin, u_point, v_point } => {
-            plane(a, *origin, sub(*u_point, *origin), sub(*v_point, *origin), domain, analytic_planes)?
-        }
+        b::Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } => plane(a, *origin, *u_axis, *v_axis, domain, analytic_planes)?,
+        b::Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => plane(
+            a,
+            *origin,
+            sub(*u_point, *origin),
+            sub(*v_point, *origin),
+            domain,
+            analytic_planes,
+        )?,
         b::Surface::Cylinder { frame, radius } => {
-            analytic(a, flat::SURFACE_CYLINDER, [flat::FACE_CYLINDER_ORIGIN, flat::FACE_CYLINDER_AXIS, flat::FACE_CYLINDER_REF_DIRECTION], frame);
+            analytic(
+                a,
+                flat::SURFACE_CYLINDER,
+                [
+                    flat::FACE_CYLINDER_ORIGIN,
+                    flat::FACE_CYLINDER_AXIS,
+                    flat::FACE_CYLINDER_REF_DIRECTION,
+                ],
+                frame,
+            );
             a.r(flat::FACE_CYLINDER_RADIUS).push(*radius);
         }
-        b::Surface::Cone { frame, radius_at_origin, half_angle } => {
-            analytic(a, flat::SURFACE_CONE, [flat::FACE_CONE_ORIGIN, flat::FACE_CONE_AXIS, flat::FACE_CONE_REF_DIRECTION], frame);
+        b::Surface::Cone {
+            frame,
+            radius_at_origin,
+            half_angle,
+        } => {
+            analytic(
+                a,
+                flat::SURFACE_CONE,
+                [
+                    flat::FACE_CONE_ORIGIN,
+                    flat::FACE_CONE_AXIS,
+                    flat::FACE_CONE_REF_DIRECTION,
+                ],
+                frame,
+            );
             a.r(flat::FACE_CONE_RADIUS).push(*radius_at_origin);
             a.r(flat::FACE_CONE_SEMI_ANGLE).push(*half_angle);
         }
         b::Surface::Sphere { frame, radius } => {
-            analytic(a, flat::SURFACE_SPHERE, [flat::FACE_SPHERE_CENTER, flat::FACE_SPHERE_AXIS, flat::FACE_SPHERE_REF_DIRECTION], frame);
+            analytic(
+                a,
+                flat::SURFACE_SPHERE,
+                [
+                    flat::FACE_SPHERE_CENTER,
+                    flat::FACE_SPHERE_AXIS,
+                    flat::FACE_SPHERE_REF_DIRECTION,
+                ],
+                frame,
+            );
             a.r(flat::FACE_SPHERE_RADIUS).push(*radius);
         }
-        b::Surface::Torus { frame, major_radius, minor_radius, .. } => {
-            analytic(a, flat::SURFACE_TORUS, [flat::FACE_TORUS_ORIGIN, flat::FACE_TORUS_AXIS, flat::FACE_TORUS_REF_DIRECTION], frame);
+        b::Surface::Torus {
+            frame,
+            major_radius,
+            minor_radius,
+            ..
+        } => {
+            analytic(
+                a,
+                flat::SURFACE_TORUS,
+                [
+                    flat::FACE_TORUS_ORIGIN,
+                    flat::FACE_TORUS_AXIS,
+                    flat::FACE_TORUS_REF_DIRECTION,
+                ],
+                frame,
+            );
             a.r(flat::FACE_TORUS_MAJOR_RADIUS).push(*major_radius);
             a.r(flat::FACE_TORUS_MINOR_RADIUS).push(*minor_radius);
         }
-        b::Surface::Spline { u_knots, v_knots, points } => {
+        b::Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => {
             let nv = points.first().map_or(0, Vec::len);
             nurbs_face(a, u_knots, v_knots, points.len(), nv)?;
             net(a, points.iter().flatten().map(|p| (*p, 1.0)));
             a.r(flat::FACE_RANGE).extend([u0, v0, u1, v1]);
             return Ok(true);
         }
-        b::Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
+        b::Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => {
             let nv = homogeneous.first().map_or(0, Vec::len);
             nurbs_face(a, u_knots, v_knots, homogeneous.len(), nv)?;
-            net(a, homogeneous.iter().flatten().map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])));
+            net(
+                a,
+                homogeneous
+                    .iter()
+                    .flatten()
+                    .map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])),
+            );
             a.r(flat::FACE_RANGE).extend([u0, v0, u1, v1]);
             return Ok(true);
         }
-        b::Surface::PlacedRevolution { profile, origin, axis, matrix, forward } => revolution(a, profile, *origin, *axis, matrix, *forward, domain)?,
-        b::Surface::BallPatch { .. } => return Err(Unsupported::Invalid("a ball patch without its NURBS form")),
-        b::Surface::Blend { .. } => return Err(Unsupported::Invalid("a blend without its NURBS form")),
-        b::Surface::Sweep { .. } => return Err(Unsupported::Invalid("a sweep without its NURBS form")),
+        b::Surface::PlacedRevolution {
+            profile,
+            origin,
+            axis,
+            matrix,
+            forward,
+        } => revolution(a, profile, *origin, *axis, matrix, *forward, domain)?,
+        b::Surface::BallPatch { .. } => {
+            return Err(Unsupported::Invalid("a ball patch without its NURBS form"))
+        }
+        b::Surface::Blend { .. } => {
+            return Err(Unsupported::Invalid("a blend without its NURBS form"))
+        }
+        b::Surface::Sweep { .. } => {
+            return Err(Unsupported::Invalid("a sweep without its NURBS form"))
+        }
     }
     Ok(false)
 }
@@ -519,12 +728,24 @@ fn revolution(
     domain: [[f64; 2]; 2],
 ) -> R<()> {
     let (knots, pts): (Vec<f64>, Vec<([f64; 3], f64)>) = match profile {
-        b::Curve::Line { start, end } => (vec![0.0, 0.0, 1.0, 1.0], vec![(*start, 1.0), (*end, 1.0)]),
-        b::Curve::Spline { knots, points } => (knots.clone(), points.iter().map(|p| (*p, 1.0)).collect()),
-        b::Curve::RationalSpline { knots, homogeneous } => {
-            (knots.clone(), homogeneous.iter().map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])).collect())
+        b::Curve::Line { start, end } => {
+            (vec![0.0, 0.0, 1.0, 1.0], vec![(*start, 1.0), (*end, 1.0)])
         }
-        _ => return Err(Unsupported::NotYet("revolutions of conic, polyline or intersection profiles")),
+        b::Curve::Spline { knots, points } => {
+            (knots.clone(), points.iter().map(|p| (*p, 1.0)).collect())
+        }
+        b::Curve::RationalSpline { knots, homogeneous } => (
+            knots.clone(),
+            homogeneous
+                .iter()
+                .map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3]))
+                .collect(),
+        ),
+        _ => {
+            return Err(Unsupported::NotYet(
+                "revolutions of conic, polyline or intersection profiles",
+            ))
+        }
     };
     let len = dot(axis, axis).sqrt();
     if !(len > 0.0) {
@@ -532,10 +753,15 @@ fn revolution(
     }
     let z = scale(axis, 1.0 / len);
     // The record's u and v: the profile's parameter and the angle, or the other way round.
-    let ([p0, p1], [a0, a1]) = if forward { (domain[0], domain[1]) } else { (domain[1], domain[0]) };
+    let ([p0, p1], [a0, a1]) = if forward {
+        (domain[0], domain[1])
+    } else {
+        (domain[1], domain[0])
+    };
     let t1 = circle_param(a1 - a0);
     // Column-major placement: point' = M · (p, 1).
-    let place = |p: [f64; 3]| [0, 1, 2].map(|r| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r]);
+    let place =
+        |p: [f64; 3]| [0, 1, 2].map(|r| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r]);
     let det = {
         let col = |c: usize| [m[c][0], m[c][1], m[c][2]];
         dot(cross(col(0), col(1)), col(2))
@@ -550,12 +776,18 @@ fn revolution(
         let y0 = cross(z, x0);
         // Start at the face's first angle.
         let (s0, c0) = det::sin_cos(a0);
-        let (x, y) = (add(scale(x0, c0), scale(y0, s0)), sub(scale(y0, c0), scale(x0, s0)));
+        let (x, y) = (
+            add(scale(x0, c0), scale(y0, s0)),
+            sub(scale(y0, c0), scale(x0, s0)),
+        );
         let row = (0..9)
             .map(|k| {
                 let (sk, ck) = det::sin_cos(k as f64 * std::f64::consts::FRAC_PI_4);
                 let (f, wk) = if k % 2 == 1 { (1.0 / c, c) } else { (1.0, 1.0) };
-                (place(add(centre, scale(add(scale(x, ck), scale(y, sk)), f))), w * wk)
+                (
+                    place(add(centre, scale(add(scale(x, ck), scale(y, sk)), f))),
+                    w * wk,
+                )
             })
             .collect();
         net.push(row);
@@ -570,7 +802,10 @@ fn revolution(
         a.r(flat::FACE_RANGE).extend([p0, 0.0, p1, t1]);
     } else {
         nurbs_face(a, &circle_knots, &knots, 9, pts.len())?;
-        net_rows(a, (0..9).flat_map(|k| net.iter().filter_map(move |row| row.get(k).copied())));
+        net_rows(
+            a,
+            (0..9).flat_map(|k| net.iter().filter_map(move |row| row.get(k).copied())),
+        );
         a.r(flat::FACE_RANGE).extend([0.0, p0, t1, p1]);
     }
     Ok(())
@@ -587,13 +822,25 @@ fn net_rows(a: &mut Arrays, cps: impl Iterator<Item = ([f64; 3], f64)>) {
 /// edges). Truck's planes run through three points, their axes the face's own sides.
 /// Off unit orthogonal axes and not `analytic`, it goes as the exact bilinear patch over the
 /// domain instead.
-fn plane(a: &mut Arrays, origin: [f64; 3], u: [f64; 3], v: [f64; 3], domain: [[f64; 2]; 2], analytic: bool) -> R<()> {
+fn plane(
+    a: &mut Arrays,
+    origin: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    domain: [[f64; 2]; 2],
+    analytic: bool,
+) -> R<()> {
     let [[u0, u1], [v0, v1]] = domain;
     let unit = |x: [f64; 3]| (dot(x, x).sqrt() - 1.0).abs() <= 1e-12;
     if !analytic && !(unit(u) && unit(v) && dot(u, v).abs() <= 1e-12) {
         nurbs_face(a, &[u0, u0, u1, u1], &[v0, v0, v1, v1], 2, 2)?;
         let at = |s: f64, t: f64| add(origin, add(scale(u, s), scale(v, t)));
-        net(a, [at(u0, v0), at(u0, v1), at(u1, v0), at(u1, v1)].into_iter().map(|p| (p, 1.0)));
+        net(
+            a,
+            [at(u0, v0), at(u0, v1), at(u1, v0), at(u1, v1)]
+                .into_iter()
+                .map(|p| (p, 1.0)),
+        );
         a.r(flat::FACE_RANGE).extend([u0, v0, u1, v1]);
         return Ok(());
     }
@@ -614,10 +861,16 @@ fn plane(a: &mut Arrays, origin: [f64; 3], u: [f64; 3], v: [f64; 3], domain: [[f
             [dot(d, x), dot(d, y)]
         });
         let lo = |k: usize| corners.iter().map(|c| c[k]).fold(f64::INFINITY, f64::min);
-        let hi = |k: usize| corners.iter().map(|c| c[k]).fold(f64::NEG_INFINITY, f64::max);
+        let hi = |k: usize| {
+            corners
+                .iter()
+                .map(|c| c[k])
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
         [lo(0), lo(1), hi(0), hi(1)]
     };
-    a.i(flat::FACE_SURFACE_TYPE).push(i64::from(flat::SURFACE_PLANE));
+    a.i(flat::FACE_SURFACE_TYPE)
+        .push(i64::from(flat::SURFACE_PLANE));
     a.r3(flat::FACE_PLANE_ORIGIN, origin);
     a.r3(flat::FACE_PLANE_AXIS, z);
     a.r3(flat::FACE_PLANE_REF_DIRECTION, x);
@@ -650,9 +903,19 @@ fn turned(c: &b::Curve, interval: [f64; 2]) -> ([f64; 2], f64) {
 fn trim(a: &mut Arrays, c: &b::Curve2, forward: bool, shift: f64) -> R<()> {
     let (knots, mut pts): (&[f64], Vec<([f64; 2], f64)>) = match c {
         b::Curve2::Spline { knots, points } => (knots, points.iter().map(|p| (*p, 1.0)).collect()),
-        b::Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.iter().map(|h| ([h[0] / h[2], h[1] / h[2]], h[2])).collect()),
+        b::Curve2::RationalSpline { knots, homogeneous } => (
+            knots,
+            homogeneous
+                .iter()
+                .map(|h| ([h[0] / h[2], h[1] / h[2]], h[2]))
+                .collect(),
+        ),
     };
-    let order = knots.len().checked_sub(pts.len()).filter(|o| *o >= 2).ok_or(Unsupported::Invalid("pcurve order"))?;
+    let order = knots
+        .len()
+        .checked_sub(pts.len())
+        .filter(|o| *o >= 2)
+        .ok_or(Unsupported::Invalid("pcurve order"))?;
     let mut k: Vec<f64> = knots.iter().map(|t| t + shift).collect();
     if !forward {
         pts.reverse();
@@ -668,15 +931,28 @@ fn trim(a: &mut Arrays, c: &b::Curve2, forward: bool, shift: f64) -> R<()> {
     Ok(())
 }
 
-fn nurbs_curve(a: &mut Arrays, knots: &[f64], pts: impl ExactSizeIterator<Item = ([f64; 3], f64)>) -> R<()> {
-    a.i(flat::EDGE_CURVE_TYPE).push(i64::from(flat::CURVE_NURBS));
+fn nurbs_curve(
+    a: &mut Arrays,
+    knots: &[f64],
+    pts: impl ExactSizeIterator<Item = ([f64; 3], f64)>,
+) -> R<()> {
+    a.i(flat::EDGE_CURVE_TYPE)
+        .push(i64::from(flat::CURVE_NURBS));
     nurbs_curve_block(a, knots, pts)
 }
 
 /// An edge NURBS block (counts, points, weights, knots) with no curve kind of its own.
-fn nurbs_curve_block(a: &mut Arrays, knots: &[f64], pts: impl ExactSizeIterator<Item = ([f64; 3], f64)>) -> R<()> {
+fn nurbs_curve_block(
+    a: &mut Arrays,
+    knots: &[f64],
+    pts: impl ExactSizeIterator<Item = ([f64; 3], f64)>,
+) -> R<()> {
     let n = pts.len();
-    let order = knots.len().checked_sub(n).filter(|o| *o >= 2).ok_or(Unsupported::Invalid("spline order"))?;
+    let order = knots
+        .len()
+        .checked_sub(n)
+        .filter(|o| *o >= 2)
+        .ok_or(Unsupported::Invalid("spline order"))?;
     a.i(flat::EDGE_NURBS_VERTEX_COUNT).push(int(n)?);
     a.i(flat::EDGE_NURBS_ORDER).push(int(order)?);
     for (p, w) in pts {
@@ -690,10 +966,16 @@ fn nurbs_curve_block(a: &mut Arrays, knots: &[f64], pts: impl ExactSizeIterator<
 /// The NURBS block of an edge's NURBS form.
 fn edge_nurbs_block(a: &mut Arrays, c: &b::Curve) -> R<()> {
     match c {
-        b::Curve::Spline { knots, points } => nurbs_curve_block(a, knots, points.iter().map(|p| (*p, 1.0))),
-        b::Curve::RationalSpline { knots, homogeneous } => {
-            nurbs_curve_block(a, knots, homogeneous.iter().map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])))
+        b::Curve::Spline { knots, points } => {
+            nurbs_curve_block(a, knots, points.iter().map(|p| (*p, 1.0)))
         }
+        b::Curve::RationalSpline { knots, homogeneous } => nurbs_curve_block(
+            a,
+            knots,
+            homogeneous
+                .iter()
+                .map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])),
+        ),
         _ => Err(Unsupported::Invalid("NURBS form is not a NURBS")),
     }
 }
@@ -706,14 +988,16 @@ fn curve(a: &mut Arrays, c: &b::Curve) -> R<()> {
             a.r3(flat::EDGE_LINE_DIRECTION, sub(*end, *start));
         }
         b::Curve::Circle { frame, radius } => {
-            a.i(flat::EDGE_CURVE_TYPE).push(i64::from(flat::CURVE_CIRCLE));
+            a.i(flat::EDGE_CURVE_TYPE)
+                .push(i64::from(flat::CURVE_CIRCLE));
             a.r3(flat::EDGE_CIRCLE_CENTER, frame.origin);
             a.r3(flat::EDGE_CIRCLE_AXIS, z_axis(frame));
             a.r3(flat::EDGE_CIRCLE_REF_DIRECTION, frame.x_axis);
             a.r(flat::EDGE_CIRCLE_RADIUS).push(*radius);
         }
         b::Curve::Ellipse { frame, radii } => {
-            a.i(flat::EDGE_CURVE_TYPE).push(i64::from(flat::CURVE_ELLIPSE));
+            a.i(flat::EDGE_CURVE_TYPE)
+                .push(i64::from(flat::CURVE_ELLIPSE));
             a.r3(flat::EDGE_ELLIPSE_CENTER, frame.origin);
             a.r3(flat::EDGE_ELLIPSE_AXIS, z_axis(frame));
             a.r3(flat::EDGE_ELLIPSE_REF_DIRECTION, frame.x_axis);
@@ -728,11 +1012,19 @@ fn curve(a: &mut Arrays, c: &b::Curve) -> R<()> {
             k.push(n.saturating_sub(1) as f64);
             nurbs_curve(a, &k, points.iter().map(|p| (*p, 1.0)))?;
         }
-        b::Curve::Spline { knots, points } => nurbs_curve(a, knots, points.iter().map(|p| (*p, 1.0)))?,
-        b::Curve::RationalSpline { knots, homogeneous } => {
-            nurbs_curve(a, knots, homogeneous.iter().map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])))?
+        b::Curve::Spline { knots, points } => {
+            nurbs_curve(a, knots, points.iter().map(|p| (*p, 1.0)))?
         }
-        b::Curve::SurfaceIntersection { .. } => return Err(Unsupported::NotYet("traced intersection curves")),
+        b::Curve::RationalSpline { knots, homogeneous } => nurbs_curve(
+            a,
+            knots,
+            homogeneous
+                .iter()
+                .map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])),
+        )?,
+        b::Curve::SurfaceIntersection { .. } => {
+            return Err(Unsupported::NotYet("traced intersection curves"))
+        }
     }
     Ok(())
 }
@@ -755,7 +1047,11 @@ impl crate::isolated::Brep {
 
     /// [`Self::adopt`], the blend faces `unchecked` names (record indices, sorted) taken as built
     /// with "Certify geometry" off: unproved and marked ([`crate::isolated::core::definition::adopt_unchecked`]).
-    fn adopt_unchecked(self, record: &b::Brep, unchecked: &[usize]) -> crate::isolated::Result<crate::isolated::Brep> {
+    fn adopt_unchecked(
+        self,
+        record: &b::Brep,
+        unchecked: &[usize],
+    ) -> crate::isolated::Result<crate::isolated::Brep> {
         let all: Vec<(usize, &solidcore_record::brep::blend::BlendDefinition)> = record
             .faces
             .iter()
@@ -774,7 +1070,9 @@ impl crate::isolated::Brep {
                 _ => None,
             })
             .collect();
-        let (marked, faces): (Vec<_>, Vec<_>) = all.into_iter().partition(|(i, _)| unchecked.binary_search(i).is_ok());
+        let (marked, faces): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|(i, _)| unchecked.binary_search(i).is_ok());
         if faces.is_empty() && marked.is_empty() && sweeps.is_empty() {
             return Ok(self);
         }
@@ -784,7 +1082,9 @@ impl crate::isolated::Brep {
             if faces.is_empty() && marked.is_empty() {
                 return Ok(self);
             }
-            return Err(crate::isolated::Error::Record(Unsupported::Invalid("the body built has another number of faces than its record")));
+            return Err(crate::isolated::Error::Record(Unsupported::Invalid(
+                "the body built has another number of faces than its record",
+            )));
         }
         if !faces.is_empty() {
             crate::isolated::core::definition::adopt(self.core(), &faces)?;
@@ -810,9 +1110,13 @@ impl crate::isolated::Brep {
         }
         let faces = a.i_len(flat::FACE_LOOP_COUNT);
         if crate::isolated::core::counts(self.core())?[0] != faces {
-            return Err(crate::isolated::Error::Record(Unsupported::NotYet("a healed sheet with faces its record uses backward")));
+            return Err(crate::isolated::Error::Record(Unsupported::NotYet(
+                "a healed sheet with faces its record uses backward",
+            )));
         }
-        self.core().turn_over_listed(&a.backward).map_err(|e| crate::isolated::Error::Solidcore(e.to_string()))?;
+        self.core()
+            .turn_over_listed(&a.backward)
+            .map_err(|e| crate::isolated::Error::Solidcore(e.to_string()))?;
         Ok(self)
     }
 
@@ -820,32 +1124,55 @@ impl crate::isolated::Brep {
         Self::from_arrays_with_shell_order(a, false)
     }
 
-    fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> crate::isolated::Result<crate::isolated::Brep> {
-        let (body, proven) = crate::isolated::core::from_arrays_with_shell_order(a, shell_order_proven)?;
-        Ok(Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) })
+    fn from_arrays_with_shell_order(
+        a: &Arrays,
+        shell_order_proven: bool,
+    ) -> crate::isolated::Result<crate::isolated::Brep> {
+        let (body, proven) =
+            crate::isolated::core::from_arrays_with_shell_order(a, shell_order_proven)?;
+        Ok(Self {
+            enclosing_shell_order_proven: proven,
+            ..Self::made_core(body)
+        })
     }
 
     /// Rebuild only the canonical record of a body whose enclosing shells were checked.
     pub(crate) fn from_proven_shell_order(record: &b::Brep) -> crate::isolated::Result<Self> {
         let arrays = arrays(record, true).map_err(crate::isolated::Error::Record)?;
         let (body, proven) = crate::isolated::core::from_arrays_with_shell_order(&arrays, true)?;
-        let rebuilt = Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) }.adopt(record).and_then(|b| b.sided(&arrays));
+        let rebuilt = Self {
+            enclosing_shell_order_proven: proven,
+            ..Self::made_core(body)
+        }
+        .adopt(record)
+        .and_then(|b| b.sided(&arrays));
         crate::isolated::trace::imported(&rebuilt, record, true, false);
         rebuilt
     }
 
     /// The SMLib B-rep of a schema 4 record. `trusted` as in [`arrays`].
-    pub fn from_record(brep: &b::Brep, trusted: bool) -> crate::isolated::Result<crate::isolated::Brep> {
+    pub fn from_record(
+        brep: &b::Brep,
+        trusted: bool,
+    ) -> crate::isolated::Result<crate::isolated::Brep> {
         crate::isolated::Brep::from_record_unchecked(brep, trusted, &[])
     }
 
     /// [`crate::isolated::Brep::from_record`] of a record whose blend faces `unchecked` (record face
     /// indices, sorted) were built with "Certify geometry" off: they are taken with their stated
     /// bounds and marked, never refused for want of a proof ([`crate::isolated::Brep::unchecked_faces`]).
-    pub fn from_record_unchecked(brep: &b::Brep, trusted: bool, unchecked: &[usize]) -> crate::isolated::Result<crate::isolated::Brep> {
+    pub fn from_record_unchecked(
+        brep: &b::Brep,
+        trusted: bool,
+        unchecked: &[usize],
+    ) -> crate::isolated::Result<crate::isolated::Brep> {
         let r = arrays(brep, trusted)
             .map_err(crate::isolated::Error::Record)
-            .and_then(|a| crate::isolated::Brep::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a)));
+            .and_then(|a| {
+                crate::isolated::Brep::from_arrays(&a)
+                    .and_then(|body| body.adopt_unchecked(brep, unchecked))
+                    .and_then(|body| body.sided(&a))
+            });
         crate::isolated::trace::imported(&r, brep, trusted, false);
         r
     }
@@ -855,10 +1182,17 @@ impl crate::isolated::Brep {
     /// its cavity; or a moved copy of a body whose order was proven): the order is kept as given,
     /// not proven again by casting rays (`PutEnclosingShellsFirst`), and the body says it is
     /// proven. The modelling check still tests that every void lies inside its outer shell.
-    pub fn from_record_enclosing_first(brep: &b::Brep, trusted: bool) -> crate::isolated::Result<crate::isolated::Brep> {
+    pub fn from_record_enclosing_first(
+        brep: &b::Brep,
+        trusted: bool,
+    ) -> crate::isolated::Result<crate::isolated::Brep> {
         let r = arrays(brep, trusted)
             .map_err(crate::isolated::Error::Record)
-            .and_then(|a| Self::from_arrays_with_shell_order(&a, true).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
+            .and_then(|a| {
+                Self::from_arrays_with_shell_order(&a, true)
+                    .and_then(|body| body.adopt(brep))
+                    .and_then(|body| body.sided(&a))
+            });
         crate::isolated::trace::imported(&r, brep, trusted, false);
         r
     }
@@ -873,18 +1207,33 @@ impl crate::isolated::Brep {
     /// the record keeps apart where they touch each other go to SMLib sharing what they touch
     /// along, as SMLib's own boolean makes them. `None` where the record has nothing to share:
     /// [`crate::isolated::Brep::from_record`] is the operand.
-    pub fn from_record_touching(brep: &b::Brep, trusted: bool) -> crate::isolated::Result<Option<crate::isolated::Brep>> {
-        let Some(a) = arrays_touching(brep, trusted).map_err(crate::isolated::Error::Record)? else { return Ok(None) };
-        let r = crate::isolated::Brep::from_arrays(&a).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a));
+    pub fn from_record_touching(
+        brep: &b::Brep,
+        trusted: bool,
+    ) -> crate::isolated::Result<Option<crate::isolated::Brep>> {
+        let Some(a) = arrays_touching(brep, trusted).map_err(crate::isolated::Error::Record)?
+        else {
+            return Ok(None);
+        };
+        let r = crate::isolated::Brep::from_arrays(&a)
+            .and_then(|body| body.adopt(brep))
+            .and_then(|body| body.sided(&a));
         crate::isolated::trace::imported(&r, brep, trusted, false);
         r.map(Some)
     }
 
     /// [`crate::isolated::Brep::from_record`] through [`arrays_keeping_splines`].
-    pub fn from_record_keeping_splines(brep: &b::Brep, trusted: bool) -> crate::isolated::Result<crate::isolated::Brep> {
+    pub fn from_record_keeping_splines(
+        brep: &b::Brep,
+        trusted: bool,
+    ) -> crate::isolated::Result<crate::isolated::Brep> {
         let r = arrays_keeping_splines(brep, trusted)
             .map_err(crate::isolated::Error::Record)
-            .and_then(|a| crate::isolated::Brep::from_arrays(&a).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
+            .and_then(|a| {
+                crate::isolated::Brep::from_arrays(&a)
+                    .and_then(|body| body.adopt(brep))
+                    .and_then(|body| body.sided(&a))
+            });
         crate::isolated::trace::imported(&r, brep, trusted, true);
         r
     }
@@ -894,9 +1243,21 @@ impl crate::isolated::Brep {
     /// The faces, in the record order `order` gives (empty: SMLib's own order is the record's),
     /// that are blends built with "Certify geometry" off: their bounds sampled, not proved.
     /// Sorted.
-    pub fn unchecked_faces(&self, order: &crate::isolated::history::Order) -> crate::isolated::Result<Vec<usize>> {
-        let own = self.core().unchecked_faces().map_err(|e| crate::isolated::Error::Solidcore(e.to_string()))?;
-        let mut out: Vec<usize> = if order.faces.is_empty() { own } else { own.iter().filter_map(|i| order.faces.get(*i).copied()).collect() };
+    pub fn unchecked_faces(
+        &self,
+        order: &crate::isolated::history::Order,
+    ) -> crate::isolated::Result<Vec<usize>> {
+        let own = self
+            .core()
+            .unchecked_faces()
+            .map_err(|e| crate::isolated::Error::Solidcore(e.to_string()))?;
+        let mut out: Vec<usize> = if order.faces.is_empty() {
+            own
+        } else {
+            own.iter()
+                .filter_map(|i| order.faces.get(*i).copied())
+                .collect()
+        };
         out.sort_unstable();
         Ok(out)
     }
@@ -904,7 +1265,12 @@ impl crate::isolated::Brep {
     /// Proves the blends built with "Certify geometry" off of this body as imported from its
     /// record (whose face order it keeps), `faces` of them or every one: each face looked at,
     /// with what its proof gave (`crate::Body::prove_unchecked`). Nothing is refused.
-    pub fn prove_unchecked(&self, faces: Option<&[usize]>) -> crate::isolated::Result<Vec<(usize, crate::blend_definition::FaceProof)>> {
-        self.core().prove_unchecked(faces).map_err(|e| crate::isolated::Error::Solidcore(e.to_string()))
+    pub fn prove_unchecked(
+        &self,
+        faces: Option<&[usize]>,
+    ) -> crate::isolated::Result<Vec<(usize, crate::blend_definition::FaceProof)>> {
+        self.core()
+            .prove_unchecked(faces)
+            .map_err(|e| crate::isolated::Error::Solidcore(e.to_string()))
     }
 }

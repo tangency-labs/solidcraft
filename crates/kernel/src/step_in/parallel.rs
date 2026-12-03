@@ -402,7 +402,7 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     let proven = body.smlib.get().is_some_and(|b| b.enclosing_shell_order_proven());
     if proven && moved.record().regions.iter().any(|r| r.shells.len() > 1) {
         let _span = solidcraft_profile::span("import", "step.place_form");
-        if let Ok(form) = solidcraft_smlib::Brep::from_record_enclosing_first(moved.record(), true) {
+        if let Ok(form) = solidcore_ops::isolated::Brep::from_record_enclosing_first(moved.record(), true) {
             moved.smlib.keep(form, moved.smlib.releases());
         }
     }

@@ -3775,8 +3775,8 @@ fn faces_with_too_many_bounds_are_refused() {
 
 /// Independent boxes as one STEP file (about 3 KB a box).
 /// Times making SMLib's body of a block with nine cavities read from STEP, keeping the file's
-/// order of its shells ([`solidcraft_smlib::Brep::from_record_enclosing_first`]) and, alternating,
-/// proving it again by casting rays ([`solidcraft_smlib::Brep::from_record`]). Run by hand, without
+/// order of its shells ([`solidcore_ops::isolated::Brep::from_record_enclosing_first`]) and, alternating,
+/// proving it again by casting rays ([`solidcore_ops::isolated::Brep::from_record`]). Run by hand, without
 /// other builds running:
 /// `cargo test -p solidcraft-kernel --profile ci benchmark_declared_void_order -- --ignored --nocapture`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -3787,15 +3787,15 @@ fn benchmark_declared_void_order() {
     let block = w.voided_block([0.0, 0.0], 10, [200, 8], [4, 0]);
     let text = w.file(&[block]);
     let ex = p21::parse(&text).unwrap();
-    let solid = solidcore_step::topology::read_solid_with(&ex, block, Units::default(), &solidcraft_smlib::pcurves::SmlibImportTrims).unwrap();
+    let solid = solidcore_step::topology::read_solid_with(&ex, block, Units::default(), &solidcore_ops::isolated::pcurves::SmlibImportTrims).unwrap();
     assert!(solid.enclosing_shell_first);
     for run in 0..5 {
         for keep in if run % 2 == 0 { [true, false] } else { [false, true] } {
             let start = std::time::Instant::now();
             let body = if keep {
-                solidcraft_smlib::Brep::from_record_enclosing_first(&solid.brep, true)
+                solidcore_ops::isolated::Brep::from_record_enclosing_first(&solid.brep, true)
             } else {
-                solidcraft_smlib::Brep::from_record(&solid.brep, true)
+                solidcore_ops::isolated::Brep::from_record(&solid.brep, true)
             }
             .unwrap();
             let elapsed = start.elapsed();
