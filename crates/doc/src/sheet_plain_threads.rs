@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use solidcraft_feature_sheet_metal::Query;
+use solidcraft_develop::Query;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::history::{Change, FaceOrigin, FaceProv, History};
 use solidcraft_kernel::{Body, BoolOp, CommonAxis, FaceSurface, PointClass, face_surface};

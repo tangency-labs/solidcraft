@@ -274,7 +274,7 @@ for harness errors; verdicts never fail the run.
   * `rust` (`src/ssi/engine.rs`): the case's surfaces with solidcore's types and
     `Surface::global_surface_intersect`, after the input contract ported from the
     reference's corpus wrapper. Any `SolidError::Unported` makes the case `DEFERRED`.
-  * `ssi` (`src/ssi/ssi_engine.rs`): the `ssi` crate (`solidcore-ssi`'s `patches` module, a method of its own,
+  * `ssi` (`src/ssi/ssi_engine.rs`): the `ssi` crate (`crates/solidcore-ssi-core`, a method of its own,
     not a port; see its README), as its own corpus runner runs it.
   * `solidcore-ssi` (`src/ssi/solidcore_ssi_engine.rs`): the `ssi` crate on solidcore's
     own surfaces, into the port's output form.

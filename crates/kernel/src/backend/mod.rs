@@ -11,12 +11,14 @@ use solidcore_record::brep::Brep;
 use solidcraft_kernel_api::{Backend, BackendError, BackendId, ExactBody, ExactExported, Exported, OpKind, Support};
 
 mod affine;
+mod cell_grid;
 mod curves;
-mod developables;
 mod dxf;
 pub(crate) mod exchange;
 mod foot_blend;
+mod frames;
 mod hatch;
+mod hole_stacks;
 mod lines;
 mod mesh;
 mod modelling;
@@ -31,9 +33,11 @@ mod query;
 mod regions;
 mod runtime;
 mod sections;
+mod shaft_spline;
 mod tessellate;
 mod threads;
 mod topology;
+mod tube_cope;
 
 use crate::body::Body;
 use crate::{KernelError, Result};

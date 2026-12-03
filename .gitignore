@@ -40,7 +40,7 @@ mutants.out*/
 # Separately compiled original plugin example.
 
 # Generated only when staging crates for publishing.
-/crates/feature-sheet-metal/embedded/
+/crates/develop/embedded/
 /crates/doc/embedded/assets/sheet-metal/
 /crates/engine/embedded/
 /crates/io/embedded/

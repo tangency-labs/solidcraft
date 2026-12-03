@@ -446,7 +446,7 @@ fn cmd_layers() -> Result<(), String> {
         println!("  {c:<26} {n}");
     }
     violations.extend(solidcore_paths::check(&paths, &baseline));
-    let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&kernel_coupling::without_boundary(&all)));
+    let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
     violations.extend(kernel_coupling_verdict(&coupling, &all)?);
     violations.extend(kernel_coupling::renamed(&meta, &root()));
     println!();
@@ -518,7 +518,7 @@ fn cmd_kernel_coupling(write: bool) -> Result<(), String> {
     let meta = metadata()?;
     let crates = layers::from_metadata(&meta, Some(&root()))?;
     let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
-    let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&kernel_coupling::without_boundary(&all)));
+    let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
     if !write {
         print!("{}", kernel_coupling::render(&now));
         return Ok(());
