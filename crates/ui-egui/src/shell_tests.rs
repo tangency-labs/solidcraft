@@ -318,6 +318,7 @@ fn host_retains_the_existing_popped_assistant_window_path() {
             image: false,
             context: Default::default(),
             files: Vec::new(),
+            quotes: Vec::new(),
         });
         h.frames(2);
         let pending = h.app.agent_chat.pending.clone();
@@ -465,7 +466,7 @@ fn actual_tabs_preset_raw_widget_drag_retains_the_inactive_editor_identity_and_d
         let source_id = SectionId::new("specimen-section-0").unwrap();
         let destination_id = SectionId::new("specimen-section-1").unwrap();
         let body = h.app.universal_panel_frame().unwrap().layout.sections.iter().find(|section| section.instance == editor).unwrap().body.unwrap();
-        let draft_label = h.app.tr("ui.panel_fixture.draft").to_string();
+        let draft_label = h.app.tr_by_id("ui.panel_fixture.draft").to_string();
         let mut edit_at = None;
         for _ in 0..8 {
             let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
@@ -1714,7 +1715,10 @@ fn a_host_keeps_the_design_and_gives_it_back_with_its_timeline() {
     assert_eq!(kept["ok"], true, "{kept}");
     let kept = &kept["result"];
     assert_eq!((kept["format"].as_str(), kept["dirty"].as_bool()), (Some("json"), Some(true)));
-    assert_eq!(kept["revision"], h.call("document.revision", json!({}))["result"]["revision"], "the revision that follows the design");
+    let now = h.call("document.revision", json!({}))["result"].clone();
+    assert_eq!(kept["revision"], now["revision"], "the revision that follows the design");
+    // Which design was read (#25218): the id `document.revision` gives for it.
+    assert!(kept["document_id"].is_string() && kept["document_id"] == now["document_id"], "{} {now}", kept["document_id"]);
     let text = kept["text"].as_str().unwrap().to_string();
     let timeline = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
     let before = timeline(&h);
@@ -2087,8 +2091,8 @@ fn status_bar_mouse_mapping_opens_the_mappings_and_picks_one_as_the_preferences_
     let button = rect_of("status:navigation").unwrap();
     assert!(rect_of("status:bar").unwrap().contains_rect(button));
     assert!(button.right() < rect_of("status:units").unwrap().left(), "the mapping sits left of the units");
-    assert_eq!(crate::status_bar::contents(&h.app).navigation, "Fusion");
-    assert!(painted_texts(&h).iter().any(|t| t == "Fusion"));
+    assert_eq!(crate::status_bar::contents(&h.app).navigation, "Fusion (Middle pan, Shift orbit)");
+    assert!(painted_texts(&h).iter().any(|t| t == "Fusion (Middle pan, Shift orbit)"));
     h.step(&json!({"click":{"handle":"status:navigation"}})).unwrap();
     h.settle();
     assert_eq!(h.app.menu.target, Target::Navigation);
@@ -2096,7 +2100,11 @@ fn status_bar_mouse_mapping_opens_the_mappings_and_picks_one_as_the_preferences_
     let menu = crate::context_menu::items(&h.app, &Target::Navigation);
     let labels: Vec<_> = menu.iter().map(|item| item.label.as_str()).collect();
     assert_eq!(labels, crate::prefs::NAV_PRESETS.iter().map(|preset| preset.translated_label()).collect::<Vec<_>>());
-    assert_eq!(menu.iter().filter(|item| item.shortcut == "current").map(|item| item.label.as_str()).collect::<Vec<_>>(), ["Fusion"]);
+    assert!(labels.contains(&"Onshape (Right-drag orbit)"));
+    assert_eq!(
+        menu.iter().filter(|item| item.shortcut == "current").map(|item| item.label.as_str()).collect::<Vec<_>>(),
+        ["Fusion (Middle pan, Shift orbit)"]
+    );
     let list = crate::ui_kit::Menu::level_rect(&h.ctx, egui::Id::unique("sc_context_menu"), 0).unwrap();
     assert!(list.bottom() <= button.top() + 0.5 && list.top() >= 0.0, "{list:?} {button:?}");
     // Each mapping, picked from the menu, sets what Preferences › Navigation sets for it.

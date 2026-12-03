@@ -74,15 +74,23 @@ pub fn run(app: &mut SolveApp, f: &UrdfExport) -> Result<(), String> {
 /// The export's status. What the URDF leaves out (a free coupled joint, a body without
 /// collision) is said, each warning in the output.
 fn report(app: &mut SolveApp, path: &str, r: &Value) {
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let shown = crate::display_user_path(path);
     let warnings: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     match warnings.first() {
-        None => app.set_status(format!("Exported {shown}"), false),
+        None => app.set_localized_status(format!("Exported {shown}"), false),
         Some(first) => {
             for w in &warnings {
                 app.session.echo(format!("URDF: {w}"));
             }
-            app.set_status(format!("Exported {shown} with {} warning(s): {first}", warnings.len()), true);
+            let status = tr!(
+                solidcraft_ui_text::Locale::for_language(&app.preferences.language),
+                "ui.exported_with_warnings",
+                path = &shown,
+                count = &warnings.len().to_string(),
+                warning = &crate::i18n::tr_diagnostic(first)
+            );
+            app.set_localized_status(status, true);
         }
     }
 }
@@ -120,6 +128,33 @@ mod tests {
         assert!(app.session.log.iter().any(|l| l.contains("body `B` has no collision")));
         report(&mut app, "s.urdf", &json!({"warnings": []}));
         assert!(app.messages.iter().any(|m| m.text == "Exported s.urdf"));
+    }
+
+    /// A robot file named like an English engine sentence keeps its name in the German status.
+    #[cfg(unix)]
+    #[test]
+    fn german_urdf_export_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let path = format!("/work/{sentence}urdf");
+        report(&mut app, &path, &json!({"warnings": []}));
+        let line = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(line, format!("Exported {path}"));
+        report(&mut app, &path, &json!({"warnings": [sentence]}));
+        let line = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(
+            line,
+            tr!(
+                solidcraft_ui_text::Locale::for_language(&app.preferences.language),
+                "ui.exported_with_warnings",
+                path = &path,
+                count = "1",
+                warning = &crate::i18n::tr_diagnostic(sentence)
+            )
+        );
     }
 
     #[test]

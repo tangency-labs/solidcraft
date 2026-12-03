@@ -1549,8 +1549,18 @@ fn page_list_sized<S>(
     // The search strip, the gap under it, and the following item spacing sit above the page.
     // They must not eat the rows the page already had, or the graphics checkboxes fall out of view.
     let header_band = if header.is_some() { t.control_height + t.form_gap_y + t.space_8 } else { 0.0 };
+    // The window grows to show its whole page list when the screen has room, so opening a page low
+    // in the list never scrolls the ones at the top out of reach. Each row and group heading is as
+    // the list below allocates it, with the item gap after it.
+    let list_needs = pages
+        .iter()
+        .map(|page| t.control_height + t.space_4 + t.space_2 + if page.group.is_some() { t.space_8 + t.space_24 + t.space_2 } else { 0.0 })
+        .sum::<f32>()
+        + t.space_6
+        + if sidebar_footer.is_some() { t.space_10 } else { t.space_6 }
+        + sidebar_footer.map_or(0.0, |(height, _)| dimension(height));
     let height = (dimension(ui.ctx().content_rect().height()) - t.form_header_height - t.form_footer_height - t.space_24 * 3.0)
-        .clamp(0.0, t.control_height * rows + header_band);
+        .clamp(0.0, (t.control_height * rows + header_band).max(list_needs));
     let (body, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), height), egui::Sense::hover());
     let width = if body.width() + 2.0 * super::NAV_BORDER < WINDOW_PAGES_NARROW_AT {
         WINDOW_PAGES_NARROW_WIDTH
@@ -1585,9 +1595,16 @@ fn page_list_sized<S>(
                     ui.add_space(t.space_8);
                     let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.space_24), egui::Sense::hover());
                     let rect = rect.shrink2(vec2(t.space_10, 0.0));
-                    paint_text(ui, rect, &solidcraft_ui_text::tr(group).to_uppercase(), crate::type_face::semibold(t.font_small), t.form_dim, true);
+                    paint_text(
+                        ui,
+                        rect,
+                        &solidcraft_ui_text::tr_by_id(group).to_uppercase(),
+                        crate::type_face::semibold(t.font_small),
+                        t.form_dim,
+                        true,
+                    );
                 }
-                let label = solidcraft_ui_text::tr(page.label);
+                let label = solidcraft_ui_text::tr_by_id(page.label);
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.control_height + t.space_4), egui::Sense::click());
                 if response.clicked() {
@@ -1603,7 +1620,8 @@ fn page_list_sized<S>(
                 if on || response.hovered() || response.has_focus() {
                     ui.painter().rect_filled(rect, t.control_radius, if on { t.selected_bg } else { t.hover });
                 }
-                let ink = if on { t.form_primary } else { t.form_ink };
+                // On SolidCraft 95 and CGA the primary colour is the selected fill: the selection ink reads instead.
+                let ink = if on { super::layout::selection_ink(&t) } else { t.form_ink };
                 let icon =
                     egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_10 + t.space_8, rect.center().y), vec2(t.space_16, t.space_16));
                 match page.icon {

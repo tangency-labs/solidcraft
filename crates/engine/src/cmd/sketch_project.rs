@@ -12,7 +12,7 @@ use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Ske
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, str_, vec3};
+use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
     IsoCurveParams, LinkMade, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink, SketchBreakLinkParams,
@@ -45,39 +45,39 @@ const BREAK_LINK_CONTRACT: TypedContract<SketchBreakLinkParams> = TypedContract:
 const AUTO_PROJECT_CONTRACT: TypedContract<AutoProjectParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("sketch.project", "Project", crate::checked!("sketch.project", project_cmd)).at("SKETCH", "CREATE").icon("project").key("P").enabled(in_sketch).contract(&PROJECT_CONTRACT).output(output_schema_for::<ProjectResult>).params(
+    CommandSpec::new("sketch.project", "Project", crate::checked!("sketch.project", project_cmd)).at("SKETCH", "REFERENCE").icon("project").key("P").enabled(in_sketch).contract(&PROJECT_CONTRACT).output(output_schema_for::<ProjectResult>).params(
         concat!(refs_doc!(), "; projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!()),
     ),
-    CommandSpec::new("sketch.intersect", "Intersect", crate::checked!("sketch.intersect", intersect_cmd)).at("SKETCH", "CREATE").icon("intersect").enabled(in_sketch).contract(&INTERSECT_CONTRACT).output(output_schema_for::<ProjectResult>).params(
+    CommandSpec::new("sketch.intersect", "Intersect", crate::checked!("sketch.intersect", intersect_cmd)).at("SKETCH", "REFERENCE").icon("intersect").enabled(in_sketch).contract(&INTERSECT_CONTRACT).output(output_schema_for::<ProjectResult>).params(
         concat!("refs: [{body}, {face: [x,y,z], body?}, {edge: [x,y,z], body?}, {sketch, curve}]: section curves (or points) with the sketch plane; projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!()),
     ),
     CommandSpec::new("sketch.include_3d", "Include 3D Geometry", crate::checked!("sketch.include_3d", include_cmd))
-        .at("SKETCH", "CREATE")
+        .at("SKETCH", "REFERENCE")
         .icon("include")
         .enabled(in_sketch)
-        .contract(&INCLUDE_3D_CONTRACT).output(output_schema_for::<ProjectResult>).params(concat!("refs: like Project (edges, vertices, sketch curves and points); curves out of the sketch plane are flattened onto it; construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!())),
+        .contract(&INCLUDE_3D_CONTRACT).output(output_schema_for::<ProjectResult>).params(concat!("refs: like Project (edges, faces, vertices, sketch curves and points); references off the sketch plane stay in 3D space as linked 3D geometry; construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!())),
     CommandSpec::new("sketch.project_to_surface", "Project To Surface", crate::checked!("sketch.project_to_surface", project_to_surface))
-        .at("SKETCH", "CREATE")
+        .at("SKETCH", "REFERENCE")
         .icon("project_surface")
         .enabled(in_sketch)
         .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches), face: [x,y,z] point on the target face, body?: projected along the active sketch's normal onto the face, as linked 3D curves", created_doc!())),
     CommandSpec::new("sketch.intersection_curve", "Intersection Curve", crate::checked!("sketch.intersection_curve", intersection_curve))
-        .at("SKETCH", "CREATE")
+        .at("SKETCH", "REFERENCE")
         .icon("intersection_curve")
         .enabled(in_sketch)
         .contract(&INTERSECTION_CURVE_CONTRACT).output(output_schema_for::<SketchLinkResult>).params(concat!("a, b: {body} | {face: [x,y,z], body?} | {sketch, curve} (a curve of another sketch, standing in for its extrusion along that sketch's normal): where they meet, as linked 3D curves", created_doc!())),
     CommandSpec::new("sketch.spun_profile", "Spun Profile", crate::checked!("sketch.spun_profile", spun_profile))
-        .at("SKETCH", "CREATE")
+        .at("SKETCH", "REFERENCE")
         .icon("spun")
         .enabled(in_sketch)
         .contract(&SPUN_PROFILE_CONTRACT).output(output_schema_for::<SketchLinkResult>).params(concat!("body: name, axis: a line of the active sketch (curve id) | X|Y|Z: the body's outline revolved about the axis, in the sketch plane", created_doc!())),
     CommandSpec::new("sketch.isoparametric_curve", "Isoparametric Curve", crate::checked!("sketch.isoparametric_curve", iso_curve))
-        .at("SKETCH", "CREATE")
+        .at("SKETCH", "REFERENCE")
         .icon("iso_curve")
         .enabled(in_sketch)
         .contract(&ISO_CURVE_CONTRACT).output(output_schema_for::<SketchLinkResult>).params(concat!("face: [x,y,z] point on the face (the curve passes through it), body?, direction?: u|v|[x,y,z] (default u): linked 3D curve", created_doc!())),
     CommandSpec::new("sketch.fit_curves_to_section", "Fit Curves to Mesh Section", crate::checked!("sketch.fit_curves_to_section", fit_section))
-        .at("SKETCH", "CREATE")
+        .at("SKETCH", "REFERENCE")
         .icon("fit_section")
         .enabled(in_sketch)
         .contract(&FIT_SECTION_CONTRACT).output(output_schema_for::<FitSectionResult>).params(concat!("body: name (a mesh or solid body): its section with the sketch plane, fitted with lines and arcs, as normal (unlinked) geometry", created_doc!())),
@@ -646,9 +646,18 @@ fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft
 /// edit's solve the other side to keep. A sketch that does not solve that way keeps its stored
 /// geometry, with the links moved.
 pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> Vec<String> {
+    refresh_detail(s, doc, id, sk, &mut Vec::new())
+}
+
+/// [`refresh`], also saying in `lost` which links the sketch fails for because the name of their
+/// face, edge or vertex finds nothing any more (the sketch is then not solved further, and the
+/// warning says so).
+pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, lost: &mut Vec<solidcraft_doc::LostProjection>) -> Vec<String> {
     // A 3D sketch's curves may be held to its 2D geometry and to model planes (#10616): their
     // places are refreshed with the links.
-    if sk.links.is_empty() && sk.wires.is_empty() {
+    // So are the curves its Pierce constraints read.
+    let pierces = sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Pierce { .. }));
+    if sk.links.is_empty() && sk.wires.is_empty() && !pierces {
         return Vec::new();
     }
     #[cfg(test)]
@@ -675,7 +684,12 @@ pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> 
     // edited, that is what the refresh says.
     let warnings = match refreshed {
         Ok(warnings) => warnings,
-        Err(e) => return vec![e.in_feature(&doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()).to_string()],
+        Err(e) => {
+            if let solidcraft_doc::DocError::LostProjections { links, .. } = &e {
+                lost.extend(links.iter().cloned());
+            }
+            return vec![e.in_feature(&doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()).to_string()];
+        }
     };
     if let Ok(stored) = sketch_store::read(&doc, id)
         && sk.positions_in(stored).is_some()
@@ -1033,8 +1047,11 @@ pub(super) fn project_3d_coincident_operands(s: &mut Session, p: &Value, cmd: &s
     project_operands_with(s, p, cmd, &["a", "b"], LinkKind::Include)
 }
 
+fn middle_of(v: &Value) -> Option<Value> {
+    v.get("midpoint").filter(|m| (m.get("edge").is_some() || m.get("curve").is_some()) && model_ref(m)).cloned()
+}
+
 fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], edge_kind: LinkKind) -> Result<Value> {
-    let middle_of = |v: &Value| v.get("midpoint").filter(|m| m.get("edge").is_some() && model_ref(m)).cloned();
     if !keys.iter().any(|k| p.get(*k).is_some_and(|v| model_ref(v) || middle_of(v).is_some())) {
         return Ok(p.clone());
     }
@@ -1060,11 +1077,15 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
     Ok(out)
 }
 
-/// A model's reference among a command's operands (#6348): an `{edge: [x,y,z], body?}` or a
-/// `{vertex: [x,y,z], body?}`, or an origin axis `{axis: X|Y|Z}`.
+/// A model's or other sketch's reference among a command's operands (#6348, #25898): an
+/// `{edge: [x,y,z], body?}`, `{vertex: [x,y,z], body?}`, another sketch's `{sketch, curve}` or
+/// `{sketch, point}`, or an origin axis `{axis: X|Y|Z}`.
 pub(crate) fn model_ref(v: &Value) -> bool {
     // Either case, as `source` takes it.
-    v.get("edge").is_some() || v.get("vertex").is_some() || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+    v.get("edge").is_some()
+        || v.get("vertex").is_some()
+        || (v.get("sketch").is_some() && (v.get("curve").is_some() || v.get("point").is_some()))
+        || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
 }
 
 /// Link a model reference and return its included wire, projected curve, or projected point.
@@ -1078,8 +1099,9 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     {
         return Ok(wire.id.clone());
     }
-    // An edge or axis stands for its curve (a point when it is seen end on), a vertex for its point.
-    let curve = if v.get("edge").is_some() || v.get("axis").is_some() {
+    // An edge, another sketch's curve, or an axis stands for its curve (a point when it is seen end
+    // on), a vertex or another sketch's point for its point.
+    let curve = if v.get("edge").is_some() || v.get("axis").is_some() || v.get("curve").is_some() {
         sk.link_curves(&link).first().and_then(|c| sk.curves.get(*c)).map(|c| c.id.clone())
     } else {
         None
@@ -1093,16 +1115,23 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
 /// so the count is capped before any of them is projected.
 pub(crate) const MAX_PROJECTED_ENTITIES: usize = 1_000;
 
-/// A dimension's entities may be model geometry (#7912): an `{edge: [x,y,z], body?}` or
-/// `{vertex: [x,y,z], body?}` among them is projected into the sketch first, as Project does,
-/// and stands for the projected curve (or point) in the entities returned.
-pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
-    let Some(Value::Array(entities)) = p.get("entities") else { return Ok(p.clone()) };
+/// An external point reference among a command's point operands: `{vertex: [x,y,z], body?}` or
+/// another sketch's `{sketch, point}`.
+pub(crate) fn model_point_ref(v: &Value) -> bool {
+    v.get("vertex").is_some() || (v.get("sketch").is_some() && v.get("point").is_some())
+}
+
+/// Project any external references matching `matches` inside array parameter `key` into the sketch
+/// first, replacing each with the projected curve or point id (or `{midpoint: <curve>}` for an
+/// edge midpoint).
+pub(super) fn project_operand_array(s: &mut Session, p: &Value, cmd: &str, key: &str, points_only: bool) -> Result<Value> {
+    let Some(Value::Array(entities)) = p.get(key) else { return Ok(p.clone()) };
     // A long list is refused before anything is projected, so it costs nothing.
     if entities.len() > MAX_PROJECTED_ENTITIES {
-        return Err(bad(cmd, format!("`entities` may list at most {MAX_PROJECTED_ENTITIES} entities")));
+        return Err(bad(cmd, format!("`{key}` may list at most {MAX_PROJECTED_ENTITIES} entities")));
     }
-    if !entities.iter().any(model_ref) {
+    let is_ref = |v: &Value| if points_only { model_point_ref(v) } else { model_ref(v) };
+    if !entities.iter().any(|v| is_ref(v) || middle_of(v).is_some()) {
         return Ok(p.clone());
     }
     if s.sheet_sketching() {
@@ -1114,18 +1143,26 @@ pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<
     refresh(s, &doc, id, &mut sk);
     let mut out = entities.clone();
     for entity in out.iter_mut().take(MAX_PROJECTED_ENTITIES) {
-        if !model_ref(entity) {
-            continue;
+        if let Some(m) = middle_of(entity) {
+            *entity = json!({"midpoint": project_ref(s, &doc, id, &mut sk, &m, cmd, LinkKind::Project)?});
+        } else if is_ref(entity) {
+            *entity = json!(project_ref(s, &doc, id, &mut sk, entity, cmd, LinkKind::Project)?);
         }
-        *entity = json!(project_ref(s, &doc, id, &mut sk, entity, cmd, LinkKind::Project)?);
     }
     let mut params = p.clone();
     if let Some(o) = params.as_object_mut() {
-        o.insert("entities".into(), Value::Array(out));
+        o.insert(key.into(), Value::Array(out));
     }
     sketch_store::write(&mut doc, id, sk)?;
     *s.doc_mut() = doc;
     Ok(params)
+}
+
+/// A dimension's entities may be model geometry (#7912): an `{edge: [x,y,z], body?}` or
+/// `{vertex: [x,y,z], body?}` among them is projected into the sketch first, as Project does,
+/// and stands for the projected curve (or point) in the entities returned.
+pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
+    project_operand_array(s, p, cmd, "entities", false)
 }
 
 /// Add one link from `src` to the active sketch and report it.
@@ -1203,7 +1240,7 @@ fn iso_curve(s: &mut Session, p: &Value) -> Result<Value> {
         None => "u".to_string(),
         Some(Value::String(d)) if d.eq_ignore_ascii_case("u") || d.eq_ignore_ascii_case("v") => d.to_ascii_lowercase(),
         Some(v) => {
-            let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be u, v or [x,y,z]"))?;
+            let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be u, v or [x,y,z]"))?;
             format!("{},{},{}", d.x, d.y, d.z)
         }
     };
@@ -1230,7 +1267,7 @@ fn fit_section(s: &mut Session, p: &Value) -> Result<Value> {
 fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.break_link";
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
-    let links = sketch_store::update(s, id, |_, _, sk| {
+    let links = sketch_store::update(s, id, |s, doc, sk| {
         let mut links: Vec<String> = Vec::new();
         if let Some(l) = str_(p, "link") {
             if sk.link(l).is_none() {
@@ -1245,6 +1282,7 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
                 .find(|c| c.id == e)
                 .and_then(|c| c.link.clone())
                 .or_else(|| sk.points.iter().find(|q| q.id == e).and_then(|q| q.link.clone()))
+                .or_else(|| sk.wires.iter().find(|w| w.id == e).and_then(|w| w.link.clone()))
                 .ok_or_else(|| bad(cmd, format!("`{e}` is not linked geometry")))?;
             if !links.contains(&l) {
                 links.push(l);
@@ -1253,6 +1291,7 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
         if links.is_empty() {
             return Err(bad(cmd, "give `link` or `entities`"));
         }
+        refresh(s, doc, id, sk);
         for l in &links {
             sk.break_link(l)?;
         }

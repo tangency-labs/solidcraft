@@ -63,7 +63,7 @@ impl Protocol for SolidCraft {
             effect: control_pending::effect(method, p),
             command,
             steps,
-            long: method == "engine.batch",
+            long: method == "engine.batch" || method == "assistant.wait",
         }
     }
 
@@ -84,7 +84,7 @@ impl Protocol for SolidCraft {
     }
 
     fn stop_on_disconnect(&self, method: &str) -> bool {
-        method == "control.joint_drive"
+        method == "control.joint_drive" || method == "assistant.wait"
     }
 
     /// A plugin package job holds `plugin.install` and `plugin.remove` for every connection.
@@ -92,13 +92,16 @@ impl Protocol for SolidCraft {
         solidcraft_ui_egui::plugin_install::running_jobs()
     }
 
-    /// Advertise parameter checks, installed plugin tools and interactive desktop joint drive.
+    /// Advertise the app's version, parameter checks, installed plugin tools and interactive
+    /// desktop joint drive.
     fn capabilities(&self) -> Value {
         json!({
+            "version": env!("CARGO_PKG_VERSION"),
             "param_check": solidcraft_engine::schema::ParamCheck::ALL.map(|l| l.name()),
             "plugin_tools": true,
             "joint_drive": true,
             "joint_pose": true,
+            "assistant_bridge": true,
         })
     }
 }
@@ -335,6 +338,10 @@ mod tests {
         // What the app's control channel does beyond the methods every version has (#9184).
         let r = watcher(json!({"id": 0, "method": "control.capabilities", "token": token}));
         assert_eq!((&r["ok"], &r["result"]["param_check"]), (&json!(true), &json!(["off", "warn", "strict"])), "{r}");
+        // The Assistant bridge's methods (#23624) are advertised, so a client need not probe them.
+        assert_eq!(r["result"]["assistant_bridge"], true, "{r}");
+        // The app's version (#25220), so a client can check it before it changes anything.
+        assert_eq!(r["result"]["version"], env!("CARGO_PKG_VERSION"), "{r}");
 
         let mut export = open();
         let path = "/private/part.step";

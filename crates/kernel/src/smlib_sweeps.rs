@@ -78,18 +78,19 @@ pub(crate) struct Draft {
     pub corner: crate::DraftCorner,
 }
 
-#[cfg(test)]
-pub(crate) use imp::loft_piece_by_piece;
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_many_rails,
-    loft_to_point, loft_to_point_with_rails, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_radial, skin_sections,
-    sphere, sweep, sweep_controlled, torus,
+    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft, loft_centerline,
+    loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
+    nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, skin_sections, sphere,
+    sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
     cylinder_circle, extrusion_curves, loft_curves_of, name_cylinder, name_extrusion, name_loft, name_loft_to_point, name_revolution,
     name_revolved_primitive, revolution_curves, section_curves,
 };
+#[cfg(test)]
+pub(crate) use imp::{loft_joined_turns_back, loft_piece_by_piece};
 
 /// `parts` joined in order in a balanced tree: each part with its neighbour, then each pair with
 /// the next pair, and so on, a part left over at the end of a level carried up as it is. Every
@@ -312,52 +313,22 @@ mod imp {
     }
 
     /// Bézier curves of one degree, each starting where the one before ends, as the one B-spline
-    /// they are, exactly: their control points in a row (each joint once) on knots repeated the
-    /// degree times at each joint. A rational piece's weights are scaled (which leaves it the same
-    /// curve) to meet the weight the piece before ends with. Each piece's knot span is as long as
-    /// keeps the speed through the joint the same on both sides, so pieces meeting tangentially
-    /// (the pieces of one ellipse or spline) join with a continuous first derivative: SMLib makes
-    /// one wall over a curve that is, and splits it where the derivative jumps.
+    /// they are, exactly, by solidcore (`solidcore_ops::sweep::join_profile_pieces`): their control
+    /// points in a row on knots repeated the degree times at each joint, each piece's knot span as
+    /// long as keeps the speed through the joint the same on both sides, so pieces meeting
+    /// tangentially (the pieces of one ellipse or spline) join with a continuous first derivative:
+    /// SMLib makes one wall over a curve that is, and splits it where the derivative jumps.
     fn joined(run: Vec<Curve>) -> Result<Curve> {
         if run.len() == 1 {
             return run.into_iter().next().ok_or_else(|| KernelError::Invalid("an empty run of curves".into()));
         }
-        let not_one = || KernelError::Invalid("the pieces of one curve are not Béziers of one degree".into());
-        let xyz = |q: &[f64; 4]| Vec3::new(q[0], q[1], q[2]);
-        let mut degree = None;
-        let mut points: Vec<[f64; 4]> = Vec::new();
-        let mut knots = Vec::new();
-        // The knot at the last joint, and the length of the span before it.
-        let (mut at, mut span) = (0.0, 1.0);
-        for c in &run {
-            let Curve::Nurbs { degree: d, points: ps, .. } = c else { return Err(not_one()) };
-            if degree.is_some_and(|p| p != *d) || ps.len() != d + 1 || *d == 0 {
-                return Err(not_one());
-            }
-            degree = Some(*d);
-            let (Some(first), Some(second)) = (ps.first(), ps.get(1)) else { return Err(not_one()) };
-            let (Some(last), Some(before)) = (points.last(), points.len().checked_sub(2).and_then(|i| points.get(i))) else {
-                points.extend(ps.iter().copied());
-                knots.extend(std::iter::repeat_n(0.0, d + 1));
-                continue;
-            };
-            let scale = last[3] / first[3];
-            if !(scale.is_finite() && scale > 0.0) {
-                return Err(not_one());
-            }
-            // The derivative of a rational Bézier on a span of length h at its end is
-            // d (w[d-1] / w[d]) (P[d] - P[d-1]) / h, at its start d (w[1] / w[0]) (P[1] - P[0]) / h.
-            let ending = (xyz(last) - xyz(before)) * (before[3] / last[3]) * (1.0 / span);
-            let starting = (xyz(second) - xyz(first)) * (second[3] / first[3]);
-            let next = starting.len() / ending.len();
-            at += span;
-            span = if next.is_finite() && next > 0.0 { next } else { 1.0 };
-            points.extend(ps.iter().skip(1).map(|q| [q[0], q[1], q[2], q[3] * scale]));
-            knots.extend(std::iter::repeat_n(at, *d));
-        }
-        let degree = degree.ok_or_else(not_one)?;
-        knots.extend(std::iter::repeat_n(at + span, degree + 1));
-        Ok(Curve::Nurbs { degree, points, knots })
+        solidcore_ops::sweep::join_profile_pieces(&run)
+            .map_err(|_| KernelError::Invalid("the pieces of one curve are not Béziers of one degree".into()))
+    }
+
+    /// A solidcore loft curve (homogeneous points) as SMLib's curve (points with their weights).
+    fn ops_nurbs(c: solidcore_ops::sweep::LoftCurve) -> Curve {
+        Curve::Nurbs { degree: c.degree, points: c.points.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3], h[3]]).collect(), knots: c.knots }
     }
 
     /// A chain of sketch segments on `plane` as SMLib's curves, one each, exactly (lines, arcs,
@@ -490,7 +461,7 @@ mod imp {
         let distance = hi - lo;
         let base = plane.offset(lo);
         let top = plane.offset(hi);
-        let r = body.record();
+        let r = body.kernel_record();
         let size = body.size().max(1e-9);
         let tol = (size * 1e-5 + 1e-9).min(0.25 * distance);
         let seg = region.outer.segs.first().copied().ok_or_else(|| KernelError::Failed("cylinder profile segment".into()))?;
@@ -589,7 +560,7 @@ mod imp {
     fn roles(body: &Body, start: &Plane, end: Option<&Plane>, edges: &[Seed], inside: &[Seed], rest_is_end: bool) -> Result<Vec<Role>> {
         use solidcore_record::brep::{Curve as RecordCurve, Surface};
         use solidcraft_geom::brep::eval::CurveEval;
-        let r = body.record();
+        let r = body.kernel_record();
         let size = body.size().max(1e-9);
         // A cap lies on its plane to the evaluation's precision. Sized to the body, that can exceed
         // the gap between parallel start and end planes (a box 0.1 µm thick in a 14 mm body), which
@@ -745,6 +716,42 @@ mod imp {
             .collect())
     }
 
+    /// The pieces each profile curve of [`curves`] is made of: a piece that joins the one before
+    /// it continues that curve.
+    fn curve_pieces(pieces: &[Piece]) -> Vec<BTreeSet<usize>> {
+        let mut out: Vec<BTreeSet<usize>> = Vec::new();
+        for (i, x) in pieces.iter().enumerate() {
+            match out.last_mut() {
+                Some(run) if x.joins_previous => {
+                    run.insert(i);
+                }
+                _ => out.push(BTreeSet::from([i])),
+            }
+        }
+        out
+    }
+
+    /// The roles with each wall named by the pieces of the profile curve it comes from: `faces[i]`
+    /// is that curve's index for face `i` of the body, `None` for a cap (its role stays).
+    fn named_by_curve(roles: Vec<Role>, faces: &[Option<usize>], pieces: &[Piece]) -> Result<Vec<Role>> {
+        if roles.len() != faces.len() {
+            return Err(KernelError::Failed(format!("sweep history: {} faces, {} profile curves", roles.len(), faces.len())));
+        }
+        let curves = curve_pieces(pieces);
+        roles
+            .into_iter()
+            .zip(faces)
+            .map(|(role, face)| match face {
+                None => Ok(role),
+                Some(k) => curves
+                    .get(*k)
+                    .cloned()
+                    .map(Role::Wall)
+                    .ok_or_else(|| KernelError::Failed(format!("sweep history: profile curve {k} is no piece"))),
+            })
+            .collect()
+    }
+
     /// The history the roles give: caps, and walls from their pieces' profile segments.
     fn history(roles: &[Role], pieces: &[Piece]) -> Vec<FaceProv> {
         roles
@@ -854,6 +861,49 @@ mod imp {
     /// The unit normal of a profile's plane.
     fn profile_normal(plane: &Plane) -> Result<Vec3> {
         plane.x.cross(plane.y).normalized().ok_or_else(|| KernelError::Invalid("profile plane".into()))
+    }
+
+    /// The construction sources [`extrude`] gives its own faces, for another kernel's straight
+    /// extrusion of `pieces` (as [`crate::build::extrusion_plans`] plans it) from `from` by
+    /// `distance`, read from the history that kernel gives, renumbered (each wall's profile
+    /// segments, each cap's end) instead of from the faces' geometry: a face whose history is
+    /// none of those has none.
+    pub(crate) fn extrusion_sources(
+        history: &crate::history::History,
+        plane: &Plane,
+        pieces: &[Piece],
+        region: &Region2,
+        from: f64,
+        distance: f64,
+    ) -> Result<Vec<Option<crate::FaceSource>>> {
+        use crate::history::FaceOrigin;
+        let base = plane.offset(from);
+        let pieces = &broken_at_seams(&base, pieces)?;
+        let top = plane.offset(from + distance);
+        let roles: Vec<Role> = history
+            .faces
+            .iter()
+            .map(|f| match f.origins[..] {
+                [FaceOrigin::Cap { end: false }] => Role::Start,
+                [FaceOrigin::Cap { end: true }] => Role::End,
+                ref origins => {
+                    let segments: BTreeSet<usize> =
+                        origins.iter().map_while(|o| if let FaceOrigin::Profile { segment } = o { Some(*segment) } else { None }).collect();
+                    if segments.is_empty() || segments.len() != origins.len() {
+                        return Role::Unknown;
+                    }
+                    // The pieces swept from those segments, and from no other.
+                    let set: BTreeSet<usize> = pieces
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, x)| !x.numbers.is_empty() && x.numbers.iter().all(|n| segments.contains(n)))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if set.is_empty() { Role::Unknown } else { Role::Wall(set) }
+                }
+            })
+            .collect();
+        Ok(extrude_sources(&roles, pieces, Some(region), plane, &base, &top))
     }
 
     /// `body`, another kernel's extrusion of [`extrusion_curves`] by `distance`, with the roles,
@@ -1100,7 +1150,7 @@ mod imp {
         if runs.len() > 1 {
             return cornered(plane, pieces, path, &runs, translate);
         }
-        let (brep, [_, middle, last]) = swept_run(plane, pieces, path, translate)?;
+        let (brep, [_, middle, last]) = swept_open(plane, pieces, path, translate)?;
         let body = body_of(brep, "sweep")?;
         // The walls known by the profile carried half way (past the start's edges: a wall the
         // start touches by no edge, as round a closed path), and half way along each segment of
@@ -1606,6 +1656,53 @@ mod imp {
         Ok((brep, [IDENTITY, middle, total]))
     }
 
+    /// [`swept_run`] of a route that may end back to back on its own start: a route that comes
+    /// back onto the plane it left, heading the way it set out, less than the profile's width
+    /// from where it started. Swept in one piece its two caps lie in one plane, facing opposite
+    /// ways, and over the area they share the solid goes on through both: two faces that bound
+    /// nothing, on which the next boolean finds two edges of the body at one place (and which a
+    /// path of more segments does not even stitch). Whether the ends stand so is the kernel's
+    /// answer ([`solidcore_ops::sweep::ends_back_to_back`]) from the profile and the motion to
+    /// the route's end: the route's own where it gives one ([`carried_along`], along lines and
+    /// arcs), else the one the sweep in one piece reports. Where they do, or the kernel leaves
+    /// it undecided, the route is swept in two stretches, cut at the joint in its middle, and
+    /// the stretches are joined: the union drops what the caps share, with the section the
+    /// stretches meet in. A closed route has no caps, and a route of one segment no joint: both
+    /// are swept as they are, and so is a profile only moved along the route (`translate`), which
+    /// never comes back onto its plane (a smooth route that did would run along the plane
+    /// somewhere between, which [`crate::sweep_path::crossing_check`] refuses).
+    fn swept_open(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
+        let closed = match (route.first(), route.last()) {
+            (Some(f), Some(l)) => l.end().dist(f.start()) <= 1e-6,
+            _ => false,
+        };
+        let (head, tail) = route.split_at_checked(route.len() / 2).unwrap_or((route, &[]));
+        if translate || closed || head.is_empty() || tail.is_empty() {
+            return swept_run(plane, pieces, route, translate);
+        }
+        let section: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
+        let apart = |to_end: &Affine| {
+            solidcore_ops::sweep::ends_back_to_back(&section, plane, &placed(plane, to_end))
+                .map(|shared| shared == Some(false))
+                .map_err(|e| KernelError::Failed(format!("sweep: {e}")))
+        };
+        match carried_along(route, route.iter().map(seg_len).sum()) {
+            Some(to_end) if apart(&to_end)? => return swept_run(plane, pieces, route, translate),
+            Some(_) => {}
+            None => {
+                let whole = swept_run(plane, pieces, route, translate)?;
+                let [_, _, to_end] = whole.1;
+                if apart(&to_end)? {
+                    return Ok(whole);
+                }
+            }
+        }
+        let (first, [_, middle, to_joint]) = swept_open(plane, pieces, head, translate)?;
+        let (second, [_, _, onward]) = swept_open(&placed(plane, &to_joint), pieces, tail, translate)?;
+        let joined = combined(&first, &second, solidcraft_smlib::BooleanOp::Union, "sweep ends")?;
+        Ok((joined, [IDENTITY, middle, affine_after(&onward, &to_joint)]))
+    }
+
     /// A sweep along a path with corners: each smooth run of it swept on its own, and the runs
     /// joined at each corner. Turning with the path, the profile turns at a corner about the
     /// line square to both directions, and the runs meet in a mitre: each run is swept on
@@ -1840,11 +1937,24 @@ mod imp {
     }
 
     /// The point of `path` (its segments `lens` long) nearest `q`, and the length along the path
-    /// to it: the nearest of points read along each segment, then narrowed between its neighbours.
+    /// to it.
     fn nearest_on_path(path: &[crate::PathSeg], lens: &[f64], q: Vec3) -> Option<(Vec3, f64)> {
-        let mut best: Option<(Vec3, f64, f64)> = None;
+        nearest_piece(path, lens, q).map(|(p, _, _, along)| (p, along))
+    }
+
+    /// Which segment of `path` holds the point nearest `q`, and how far (0…1) along it.
+    pub(crate) fn nearest_on_chain(path: &[crate::PathSeg], q: Vec3) -> Option<(usize, f64)> {
+        let lens: Vec<f64> = path.iter().map(seg_len).collect();
+        nearest_piece(path, &lens, q).map(|(_, i, f, _)| (i, f))
+    }
+
+    /// The point of `path` (its segments `lens` long) nearest `q`, the segment and share of it
+    /// that holds it, and the length along the path to it: the nearest of points read along each
+    /// segment, then narrowed between its neighbours.
+    fn nearest_piece(path: &[crate::PathSeg], lens: &[f64], q: Vec3) -> Option<(Vec3, usize, f64, f64)> {
+        let mut best: Option<(Vec3, usize, f64, f64, f64)> = None;
         let mut before = 0.0;
-        for (s, len) in path.iter().zip(lens) {
+        for (k, (s, len)) in path.iter().zip(lens).enumerate() {
             let dist = |f: f64| seg_at(s, f).map_or(f64::INFINITY, |(p, _)| p.dist(q));
             let n = CROSSING_SAMPLES as f64;
             let Some(i) = (0..=CROSSING_SAMPLES).min_by(|a, b| dist(*a as f64 / n).total_cmp(&dist(*b as f64 / n))) else { continue };
@@ -1859,13 +1969,13 @@ mod imp {
             }
             let f = 0.5 * (lo + hi);
             if let Some((p, _)) = seg_at(s, f)
-                && best.is_none_or(|(_, _, d)| p.dist(q) < d)
+                && best.is_none_or(|(_, _, _, _, d)| p.dist(q) < d)
             {
-                best = Some((p, before + f * len, p.dist(q)));
+                best = Some((p, k, f, before + f * len, p.dist(q)));
             }
             before += len;
         }
-        best.map(|(p, along, _)| (p, along))
+        best.map(|(p, k, f, along, _)| (p, k, f, along))
     }
 
     /// The rigid motion carrying a section from the start of `path` to `along` (clamped to the
@@ -2545,26 +2655,14 @@ mod imp {
     }
 
     /// Which pieces of a loft's `sections` go to the skin joined to the piece before them, as
-    /// one B-spline ([`Piece::joins_previous`]); the same for every section.
-    ///
-    /// The skin gives each curve of a section one unit of a wall's parameter, whatever its
-    /// length. Where two pieces of a section meet tangentially at different speeds (two spans of
-    /// one spline of different lengths), the wall's first derivative along the section jumps
-    /// there, though the wall is smooth, and a curve drawn across the wall (a cut's edge) has to
-    /// turn a corner in the wall's parameters on that knot line (#22319). The kernel says which
-    /// pieces one parameter can take that jump from (`solidcore_ops::sweep::loft_one_curve_runs`):
-    /// those that in every section carry on the piece before them with one first derivative on
-    /// the spans that keep the first section's speed, in a run with a joint where the speeds
-    /// differ. Sections of one outline at different sizes agree so, and sections of different
-    /// shapes where their pieces divide their curves alike. Where the sections do not agree, and
-    /// where the pieces already meet at one speed, the pieces go in as they are.
+    /// one B-spline: the pieces' own [`Piece::joins_previous`] (the sections' matched runs of one
+    /// drawn curve, #17014), the same in every section.
     ///
     /// What is SMLib's stays here: a piece that goes in as its halves ([`unfolded`]) joins
     /// nothing, and a closed run that in any section turns back on itself where it meets its own
     /// start is broken half-way round, as an extrusion's is ([`broken_at_seams`]).
     fn loft_joins(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<bool>> {
-        let segs: Vec<Vec<Seg2>> = sections.iter().map(|(_, ps)| ps.iter().map(|x| x.seg).collect()).collect();
-        let mut joins = solidcore_ops::sweep::loft_one_curve_runs(&segs);
+        let mut joins: Vec<bool> = sections.first().map(|(_, ps)| ps.iter().map(|x| x.joins_previous).collect()).unwrap_or_default();
         if !joins.contains(&true) {
             return Ok(joins);
         }
@@ -2584,46 +2682,95 @@ mod imp {
         Ok(joins)
     }
 
-    /// The curves of a loft's `sections` for the skin: one for each piece, and one B-spline for
-    /// each run of joined pieces ([`loft_joins`]), every section's on the first section's knots
-    /// for the run. The sections' own knots for a run agree to the measure they were joined by;
-    /// a skin through knots a breath apart would take both of each pair. A curve that is no
-    /// such run is as [`curves`] makes it.
-    fn loft_section_curves(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<Vec<Curve>>> {
+    /// The curves of a loft's `sections` for the skin. Given as raw pieces (`runs` false), one
+    /// curve for each piece. Given as matched runs (`runs`), one B-spline for each run of joined
+    /// pieces ([`loft_joins`]) by solidcore's runs (`solidcore_ops::sweep::loft_runs`): every
+    /// section's run joined at the speed its pieces meet with, the tangent joints between runs
+    /// made tangent across the sections, and the runs of a column on one knot vector, knots that
+    /// nearly agree shared. A run of one piece left as given is as [`curves`] makes it.
+    ///
+    /// What is SMLib's stays here too: a column of single pieces made tangent at a joint (its
+    /// pieces at twice their degree) whose control polygon in any section still turns back by
+    /// more than [`UNFOLD_TURN`] goes in as given, each piece as [`curves`] makes it (in halves,
+    /// [`unfolded`]), and its joint stays as the pieces meet. A piece that goes in as its halves
+    /// is a column of its own ([`loft_joins`]), and recomposed with one end free it is one Bézier
+    /// at twice its degree, whose control polygon can turn back past SMLib's 170°.
+    fn loft_section_curves(sections: &[(Plane, Vec<Piece>)], runs: bool) -> Result<Vec<Vec<Curve>>> {
+        let alone = |ps: &[Piece]| -> Vec<Piece> { ps.iter().map(|x| Piece { joins_previous: false, ..x.clone() }).collect() };
+        if !runs {
+            return sections.iter().map(|(pl, ps)| curves(pl, &alone(ps))).collect();
+        }
+        let runs = section_runs(sections)?;
+        let folds = |r: &solidcore_ops::sweep::LoftRun| {
+            r.given.is_none() && matches!(ops_nurbs(r.curve.clone()), Curve::Nurbs { points, .. } if turns_back(&points))
+        };
+        let columns = runs.first().map_or(0, Vec::len);
+        let as_given: Vec<bool> = (0..columns)
+            .map(|k| {
+                let column: Vec<&solidcore_ops::sweep::LoftRun> = runs.iter().filter_map(|s| s.get(k)).collect();
+                column.iter().all(|r| r.pieces.len() == 1) && column.iter().any(|r| folds(r))
+            })
+            .collect();
+        sections
+            .iter()
+            .zip(runs)
+            .map(|((pl, ps), runs)| {
+                let mut out = Vec::with_capacity(runs.len());
+                for (k, r) in runs.into_iter().enumerate() {
+                    let given = r.given.or_else(|| r.pieces.first().copied().filter(|_| as_given.get(k).copied().unwrap_or(false)));
+                    match given.and_then(|i| ps.get(i)) {
+                        Some(x) => out.extend(curves(pl, &alone(std::slice::from_ref(x)))?),
+                        None => out.push(ops_nurbs(r.curve)),
+                    }
+                }
+                Ok(out)
+            })
+            .collect()
+    }
+
+    /// The runs of a loft's `sections` (matched, their pieces' [`Piece::joins_previous`] saying
+    /// which come from one drawn curve), by solidcore (`solidcore_ops::sweep::loft_runs`).
+    fn section_runs(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<Vec<solidcore_ops::sweep::LoftRun>>> {
         let joins = loft_joins(sections)?;
-        if !joins.contains(&true) {
-            return sections.iter().map(|(pl, ps)| curves(pl, ps)).collect();
-        }
-        // Whether each curve of a section is a run: `curves` makes one curve of each piece that
-        // does not join the one before it, with the pieces that join it.
-        let mut runs: Vec<bool> = Vec::new();
-        for joined in &joins {
-            match runs.last_mut() {
-                Some(run) if *joined => *run = true,
-                _ => runs.push(false),
-            }
-        }
-        let mut all: Vec<Vec<Curve>> = sections
+        let given = sections
             .iter()
             .map(|(pl, ps)| {
-                let flagged: Vec<Piece> = ps.iter().zip(&joins).map(|(x, joined)| Piece { joins_previous: *joined, ..x.clone() }).collect();
-                curves(pl, &flagged)
+                let pieces = ps
+                    .iter()
+                    .map(|x| Ok(crate::loft_rails::loft_curve(&crate::loft_rails::nurbs(&crate::freeform::segment(pl, &x.seg)?.0)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(solidcore_ops::sweep::LoftRunSection { pieces, joins: joins.clone() })
             })
-            .collect::<Result<_>>()?;
-        let lead: Vec<Option<Vec<f64>>> = all
-            .first()
-            .map(|section| section.iter().map(|c| if let Curve::Nurbs { knots, .. } = c { Some(knots.clone()) } else { None }).collect())
-            .unwrap_or_default();
-        for section in all.iter_mut().skip(1) {
-            for ((c, from), run) in section.iter_mut().zip(&lead).zip(&runs) {
-                if let (true, Curve::Nurbs { knots, .. }, Some(lead_knots)) = (*run, c, from)
-                    && knots.len() == lead_knots.len()
-                {
-                    knots.clone_from(lead_knots);
-                }
-            }
+            .collect::<Result<Vec<_>>>()?;
+        solidcore_ops::sweep::loft_runs(&given, true, true).map_err(|e| KernelError::Failed(format!("loft: the sections' curves: {e}")))
+    }
+
+    /// The sections as the rails' loft takes them: with `runs`, each run of one drawn curve one
+    /// curve ([`section_runs`]); otherwise each piece a curve of its own ([`matched`]).
+    fn rail_sections(sections: &[(Plane, Vec<Piece>)], runs: bool) -> Result<Vec<crate::loft_rails::Section>> {
+        if !runs {
+            return matched(sections);
         }
-        Ok(all)
+        sections
+            .iter()
+            .zip(section_runs(sections)?)
+            .map(|((pl, ps), runs)| {
+                let numbers = runs
+                    .iter()
+                    .map(|r| {
+                        r.pieces
+                            .iter()
+                            .filter_map(|i| ps.get(*i))
+                            .flat_map(|x| x.numbers.iter().copied())
+                            .collect::<BTreeSet<usize>>()
+                            .into_iter()
+                            .collect()
+                    })
+                    .collect();
+                let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
+                Ok(crate::loft_rails::Section { plane: Some(*pl), curves, numbers, segs: ps.iter().map(|x| x.seg).collect() })
+            })
+            .collect()
     }
 
     /// Ruled between two sections, else smooth through them (cubic from four).
@@ -2636,34 +2783,95 @@ mod imp {
     }
 
     /// A loft through `sections` (each a closed loop of pieces, all re-split to the same count
-    /// and lined up), `first` the index of the section given first (its cap is the start cap).
-    /// A run of pieces that every section agrees is one curve goes to the skin as one curve
-    /// ([`loft_joins`]): the same wall, each piece still paired with its partner on its own
-    /// parameter, without a jump of its first derivative where pieces of different speeds meet.
+    /// and lined up), `first` the index of the section given first (its cap is the start cap),
+    /// every piece a curve of its own: the loft of pieces given without their drawn curves.
     pub(crate) fn loft(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections)?, loft_degree(sections.len()))
+        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false)
     }
 
-    /// [`loft`] with every piece a curve of its own, whatever the sections agree on: what a loft
-    /// through joined pieces is measured against.
+    /// [`loft`] where the pieces' [`Piece::joins_previous`] are the sections' matched runs of one
+    /// drawn curve (#17014): each run goes to the skin as one curve, joined at the speed its
+    /// pieces meet with, so the walls are as smooth as the sections. `leaves` say how it leaves
+    /// its first section and arrives at its last, in the order the sections are given here
+    /// (#16528); both at their default, it is the loft without them. `connected` says the
+    /// sections' starts are a connector's points: the skin keeps them ([`loft_through`]).
+    pub(crate) fn loft_joined(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        leaves: [solidcore_ops::sweep::LoftLeave; 2],
+        connected: bool,
+    ) -> Result<Body> {
+        let (curves, degree) = joined_skin(sections)?;
+        loft_through(sections, first, &curves, degree, leaves, connected)
+    }
+
+    /// The curves [`loft_joined`] skins `sections` through, and the degree across them.
+    fn joined_skin(sections: &[(Plane, Vec<Piece>)]) -> Result<(Vec<Vec<Curve>>, u32)> {
+        Ok((loft_section_curves(sections, true)?, loft_degree(sections.len())))
+    }
+
+    /// What the loft [`loft_joined`] builds through `sections` does where it leaves its first
+    /// section and arrives at its last, with no end condition (#16528): solidcore's frames
+    /// (`solidcore_ops::sweep::loft_end_frames`) at the middle of each end section's first curve
+    /// as the skin takes it, in the order of `sections`.
+    pub(crate) fn loft_joined_end_frames(sections: &[(Plane, Vec<Piece>)]) -> Result<[crate::LoftEndFrame; 2]> {
+        let (curves, degree) = joined_skin(sections)?;
+        let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
+        let frames = solidcore_ops::sweep::loft_end_frames(&curves, degree, true, [middle; 2])
+            .map_err(|e| KernelError::Failed(format!("loft end frames: {e}")))?;
+        Ok(frames.map(crate::LoftEndFrame::of))
+    }
+
+    /// Both ends of a loft as the skin without conditions leaves them.
+    const PLAIN_ENDS: [solidcore_ops::sweep::LoftLeave; 2] =
+        [solidcore_ops::sweep::LoftLeave { angle: 0.0, strength: 1.0 }, solidcore_ops::sweep::LoftLeave { angle: 0.0, strength: 1.0 }];
+
+    /// [`loft`] with every piece a curve of its own, whatever its [`Piece::joins_previous`] says:
+    /// what a loft through joined pieces is measured against.
     #[cfg(test)]
     pub(crate) fn loft_piece_by_piece(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        let curves: Vec<Vec<Curve>> = sections.iter().map(|(pl, ps)| curves(pl, ps)).collect::<Result<_>>()?;
-        loft_through(sections, first, &curves, loft_degree(sections.len()))
+        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false)
+    }
+
+    /// Whether a curve [`loft_joined`] gives the skin for `sections` has a control polygon that
+    /// turns back by more than [`UNFOLD_TURN`].
+    #[cfg(test)]
+    pub(crate) fn loft_joined_turns_back(sections: &[(Plane, Vec<Piece>)]) -> Result<bool> {
+        Ok(loft_section_curves(sections, true)?.iter().flatten().any(|c| matches!(c, Curve::Nurbs { points, .. } if turns_back(points))))
     }
 
     /// The loft skinned through `curves` (the sections', or with stations between them), `degree`
-    /// across them; `sections` and `first` as [`loft`] takes them name the faces.
-    fn loft_through(sections: &[(Plane, Vec<Piece>)], first: usize, curves: &[Vec<Curve>], degree: u32) -> Result<Body> {
-        let brep = Brep::loft(curves, degree, true).map_err(|e| failed("loft", e))?;
-        loft_roles(body_of(brep, "loft")?, sections, first)
+    /// across them; `sections` and `first` as [`loft`] takes them name the faces. With `leaves`
+    /// not both at their default (in the order of `curves`), solidcore conditions both ends
+    /// against the skin without them (`solidcore_ops::sweep::loft_leaving`, #16528); its refusal
+    /// of an end names the end as the app gave it (`first` says whether the loft runs last
+    /// section first). With `connected` (the sections' pairing pinned by connectors) the skin
+    /// keeps each section's start where a section's plane turns from the one before, as with
+    /// `leaves`; without, it moves that start to the one nearest the section before, as it
+    /// always did.
+    fn loft_through(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        curves: &[Vec<Curve>],
+        degree: u32,
+        leaves: [solidcore_ops::sweep::LoftLeave; 2],
+        connected: bool,
+    ) -> Result<Body> {
+        if !connected && leaves.iter().all(solidcore_ops::sweep::LoftLeave::is_default) {
+            let brep = Brep::loft(curves, degree, true).map_err(|e| failed("loft", e))?;
+            return loft_roles(body_of(brep, "loft")?, sections, first);
+        }
+        let made = solidcore_ops::sweep::loft_leaving(curves, degree, true, leaves)
+            .map_err(|e| crate::loft_shape::leave_refused(&e, first != 0).unwrap_or_else(|| KernelError::Failed(format!("loft: {e}"))))?;
+        let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
+        loft_roles(body_from_record(&record, "loft")?, sections, first)
     }
 
-    /// The section curves [`loft`] skins (runs of one curve joined where every section agrees),
-    /// section by section: what another kernel lofts.
+    /// The section curves [`loft`] skins (each piece a curve of its own), section by section:
+    /// what another kernel lofts.
     #[cfg(feature = "backend-occt")]
     pub(crate) fn loft_curves_of(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<Vec<Curve>>> {
-        loft_section_curves(sections)
+        loft_section_curves(sections, false)
     }
 
     /// `body`, another kernel's loft of [`loft_curves_of`], with the roles and history [`loft`]
@@ -2704,11 +2912,11 @@ mod imp {
     /// law [`crate::loft_rails::railed`] gives a loft's rails: between each two sections they are
     /// the plain loft there moved so that the points the rails guide land on the rails. The
     /// sections' curves are brought to one form there, so a line pairs with an arc (#12512).
-    pub(crate) fn rail_curves(sections: &[(Plane, Vec<Piece>)], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Vec<Vec<Curve>>> {
+    pub(crate) fn rail_curves(sections: &[(Plane, Vec<Piece>)], rails: &[Vec<Vec3>], fit: crate::RailFit, runs: bool) -> Result<Vec<Vec<Curve>>> {
         if rails.is_empty() || rails.len() > 2 {
             return Err(KernelError::Invalid("a loft takes one or two guide rails".into()));
         }
-        let secs = matched(sections)?;
+        let secs = rail_sections(sections, runs)?;
         let all: Vec<Vec<Curve>> =
             crate::loft_rails::railed(&secs, true, rails, fit)?.iter().map(|section| section.iter().map(rows_curve).collect()).collect();
         Ok(all)
@@ -2722,15 +2930,37 @@ mod imp {
     }
 
     /// The railed loft through `sections` (as [`loft`] takes them) skinned through `all`
-    /// ([`rail_curves`]), cubic across them: the railed loft.
-    pub(crate) fn loft_curves(sections: &[(Plane, Vec<Piece>)], first: usize, all: &[Vec<Curve>]) -> Result<Body> {
-        loft_through(sections, first, all, 3)
+    /// ([`rail_curves`]), cubic across them: the railed loft. `connected` as [`loft_joined`]
+    /// takes it.
+    pub(crate) fn loft_curves(sections: &[(Plane, Vec<Piece>)], first: usize, all: &[Vec<Curve>], connected: bool) -> Result<Body> {
+        loft_through(sections, first, all, 3, PLAIN_ENDS, connected)
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
     /// ([`railed_skin`]), capped into a solid.
     pub(crate) fn loft_many_rails(sections: &[(Plane, Vec<Piece>)], first: usize, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
         loft_roles(body_from_record(&railed_skin(&skin_sections(&matched(sections)?)?, rails, fit, true)?, "loft")?, sections, first)
+    }
+
+    /// The loft through `sections` (as [`loft`] takes them, each on the plane it was drawn on)
+    /// that follows `centerline`: solidcore's
+    /// ([`solidcore_ops::sweep::centerline::loft_centerline`]), capped into a solid. The
+    /// sections' curves are brought to one form first, as a loft along rails brings them.
+    pub(crate) fn loft_centerline(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        centerline: &[solidcore_ops::sweep::controlled::Piece],
+    ) -> Result<Body> {
+        let planar = skin_sections(&matched(sections)?)?
+            .into_iter()
+            .map(|s| {
+                let (origin, normal) = s.plane.ok_or_else(|| KernelError::Invalid("a loft section without a plane".into()))?;
+                Ok(solidcore_ops::sweep::railed::RailSection { origin, normal, curves: s.curves })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let skin = solidcore_ops::sweep::centerline::loft_centerline(&planar, centerline, true).map_err(|e| KernelError::Invalid(e.to_string()))?;
+        let (record, _) = skin.to_record().map_err(|e| KernelError::Invalid(e.to_string()))?;
+        loft_roles(body_from_record(&record, "loft")?, sections, first)
     }
 
     /// Refused unless a loft has 1…[`crate::MAX_LOFT_RAILS`] guide rails.
@@ -2809,6 +3039,14 @@ mod imp {
         name_loft_to_point(body_of(brep, "loft to a point")?, plane, pieces)
     }
 
+    /// [`loft_to_point`] with a tangent tip: a dome, the base the start cap, each curved wall
+    /// from the segment it stands on.
+    pub(crate) fn loft_to_point_tangent(plane: &Plane, pieces: &[Piece], apex: Vec3) -> Result<Body> {
+        let c = curves(plane, pieces)?;
+        let brep = Brep::loft_to_point_tangent(&c, p(apex)).map_err(|e| failed("loft to a point", e))?;
+        name_loft_to_point(body_of(brep, "loft to a point")?, plane, pieces)
+    }
+
     /// `body`, a loft of `pieces` on `plane` to a point, with the roles and history
     /// [`loft_to_point`] gives its own: the base is the start cap, each wall comes from the
     /// segment it stands on.
@@ -2840,16 +3078,22 @@ mod imp {
         with_history(body, &roles, pieces)
     }
 
+    /// Whether the section's pieces lie in one half-plane through the axis: [`screw`]'s own test.
+    pub(crate) fn screw_holds_axis(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3) -> Result<bool> {
+        let c = curves(plane, pieces)?;
+        Brep::screw_section_holds_axis(&c, p(origin), p(axis)).map_err(|e| failed("screw sweep", e))
+    }
+
     /// The profile `pieces` on `plane` carried by a screw motion about the axis through `origin`
     /// along `axis`: `turns` right-handed turns, rising `pitch` per turn.
     pub(crate) fn screw(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
         let c = curves(plane, pieces)?;
         // Walls within a ten-thousandth of the pitch of the true screw surfaces.
         let tolerance = (pitch.abs() * 1e-4).clamp(1e-6, 1e-2);
-        let brep = Brep::screw_sweep(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
+        let (brep, faces) = Brep::screw_sweep_faces(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
         let body = body_of(brep, "screw sweep")?;
         let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], true)?;
-        with_history(body, &roles, pieces)
+        with_history(body, &named_by_curve(roles, &faces, pieces)?, pieces)
     }
 
     /// [`screw`] with the profile moved `offset(t)` mm off the axis at turn t (negative: towards

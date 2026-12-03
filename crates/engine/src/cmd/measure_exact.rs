@@ -9,10 +9,10 @@
 //! less its holes'. The display mesh's polygon for a round hole runs inside the circle, so
 //! the mesh's holes are too small and the face reads too big.
 
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Curve, Loop};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::{Body, FaceSurface};
 
 /// The area of the patch of faces `patch` of `body`, worked out on the surface behind
@@ -89,11 +89,10 @@ fn flat_patch(body: &Body, patch: &[usize], normal: UnitVec3, point: Vec3) -> Op
 /// enclose. The outer loop is the one that encloses the most: every hole lies inside it.
 fn flat_face(body: &Body, face: usize, frame: &PlaneFrame, tol: f64) -> Option<f64> {
     let mut loops: Vec<f64> = Vec::new();
-    for l in &body.record().faces.get(face)?.loops {
-        let Loop::Edges { edges } = l else { continue };
+    for edges in body.topology().face_edge_loops(face)? {
         let mut enclosed = 0.0;
-        for used in edges {
-            enclosed += edge_sweep(body, used.edge as usize, used.forward, frame, tol)?;
+        for (edge, forward) in edges {
+            enclosed += edge_sweep(body, edge as usize, forward, frame, tol)?;
         }
         loops.push(enclosed.abs());
     }
@@ -133,12 +132,13 @@ fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: 
         let segment = 0.5 * c.radius * c.radius * (c.angle - c.angle.sin());
         return Some(triangle(a, b) + turn * segment);
     }
-    let e = body.record().edges.get(edge)?;
+    let e = body.edge_exact(edge)?;
+    let e_tolerance = body.edge_tolerance(edge)?;
     if matches!(e.curve, Curve::Line { .. }) {
         let c = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
         let [t0, t1] = e.interval;
         let (a, b) = (c.point(t0)?, c.point(t1)?);
-        let off = |p: Vec3| (p - frame.origin).dot(frame.normal).abs() > tol.max(e.tolerance);
+        let off = |p: Vec3| (p - frame.origin).dot(frame.normal).abs() > tol.max(e_tolerance);
         if off(a) || off(b) {
             return None;
         }
@@ -152,7 +152,7 @@ fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: 
         let start = t0 + h * panel as f64;
         for (x, w) in GAUSS4 {
             let (p, d) = c.derivs(start + 0.5 * h * (x + 1.0))?;
-            if (p - frame.origin).dot(frame.normal).abs() > tol.max(e.tolerance) {
+            if (p - frame.origin).dot(frame.normal).abs() > tol.max(e_tolerance) {
                 return None;
             }
             let ((px, py), (dx, dy)) = (frame.point(p), frame.dir(d));
@@ -252,7 +252,7 @@ fn loop_root(loop_of: &[usize], mut edge: usize) -> usize {
 
 /// Whether edge `edge` is a straight line parallel to `axis`.
 fn straight_along(body: &Body, edge: usize, axis: UnitVec3) -> bool {
-    let Some(e) = body.record().edges.get(edge) else { return false };
+    let Some(e) = body.edge_exact(edge) else { return false };
     if !matches!(e.curve, Curve::Line { .. }) {
         return false;
     }

@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -568,7 +569,7 @@ fn with(mut base: Value, extra: Value) -> Value {
     base
 }
 
-fn cell_grid_clip(s: &Session) -> Option<solidcore_record::cell_grid::Clip> {
+fn cell_grid_clip(s: &Session) -> Option<solidcraft_feature_cell_grid::data::Clip> {
     s.doc.features.iter().find_map(|f| match &f.kind {
         solidcraft_doc::FeatureKind::CellGrid { clip, .. } => Some(*clip),
         _ => None,
@@ -588,7 +589,7 @@ fn a_sketched_l_cell_cut_on_a_staggered_lattice_removes_exactly_its_volume() {
     sketched(&mut s, json!({"depth": 1.5})).unwrap();
     let expect = 100.0 * 100.0 * 3.0 - 25.0 * l_area() * 1.5;
     assert!((volume(&s) - expect).abs() < 1e-3, "{} vs {expect}", volume(&s));
-    assert_eq!(cell_grid_clip(&s), Some(solidcore_record::cell_grid::Clip::Whole), "a sketched cell defaults to whole");
+    assert_eq!(cell_grid_clip(&s), Some(solidcraft_feature_cell_grid::data::Clip::Whole), "a sketched cell defaults to whole");
 }
 
 #[test]
@@ -700,7 +701,7 @@ fn snap_is_refused_for_a_sketched_cell_and_free_is_allowed() {
         assert!(e.contains("snap") && e.contains("whole or free"), "{p}: {e}");
     }
     sketched(&mut s, json!({"depth": 1, "clip": "free"})).unwrap();
-    assert_eq!(cell_grid_clip(&s), Some(solidcore_record::cell_grid::Clip::Free));
+    assert_eq!(cell_grid_clip(&s), Some(solidcraft_feature_cell_grid::data::Clip::Free));
     // No cell of this lattice crosses the field's edge, so free keeps the same 25 whole cells.
     assert!((volume(&s) - (100.0 * 100.0 * 3.0 - 25.0 * l_area())).abs() < 1e-3, "{}", volume(&s));
 }
@@ -782,4 +783,144 @@ fn the_command_help_names_the_sketched_cell() {
     for word in ["sketch", "cell_sketch", "pitch_x", "pitch_y", "stagger", "cell_angle", "flip", "cell_origin", "whole with shape sketch"] {
         assert!(help.contains(word), "{word}: {help}");
     }
+}
+
+#[test]
+fn the_voronoi_parameters_are_refused_with_any_other_shape() {
+    // A typo or a wrong shape gets an error, not a silently different part: each of the three,
+    // with each built-in shape and with a sketched cell.
+    let mut s = plate(62.0, 3.0);
+    for shape in ["hexagon", "square", "triangle", "circle", "polygon", "sketch"] {
+        for (key, value) in [("seed", json!(7)), ("irregularity", json!(0.4)), ("corner_radius", json!("0.5 mm"))] {
+            let e = cut(&mut s, json!({"depth": 1.5, "shape": shape, key: value})).unwrap_err().to_string();
+            assert!(e.contains(&format!("`{key}` is for `shape: voronoi`")), "{shape} {key}: {e}");
+        }
+    }
+    // No shape given is the default hexagon.
+    let p = json!({"sketch": "Field", "size": 10, "web": 2, "depth": 1.5, "seed": 7});
+    let e = s.execute("solid.cell_grid", &p).unwrap_err().to_string();
+    assert!(e.contains("`seed` is for `shape: voronoi`"), "{e}");
+    assert!((volume(&s) - 62.0 * 62.0 * 3.0).abs() < 1e-6, "a refused grid cuts nothing");
+    assert!(s.doc.features.iter().all(|f| !matches!(f.kind, solidcraft_doc::FeatureKind::CellGrid { .. })));
+}
+
+#[test]
+fn the_voronoi_parameters_given_as_null_are_no_parameters() {
+    let mut s = plate(62.0, 3.0);
+    cut(&mut s, json!({"depth": 1.5, "seed": null, "irregularity": null, "corner_radius": null})).unwrap();
+    assert!((volume(&s) - (62.0 * 62.0 * 3.0 - 25.0 * 100.0 * 1.5)).abs() < 1e-6, "{}", volume(&s));
+}
+
+#[test]
+fn voronoi_cells_take_their_three_parameters() {
+    let mut s = plate(62.0, 3.0);
+    cut(&mut s, json!({"depth": 1.5, "shape": "voronoi", "seed": 7, "irregularity": 0.4, "corner_radius": "0.5 mm"})).unwrap();
+    assert!(volume(&s) < 62.0 * 62.0 * 3.0 - 1.0, "{}", volume(&s));
+    let kept = s
+        .doc
+        .features
+        .iter()
+        .any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::CellGrid { seed: Some(_), irregularity: Some(_), corner_radius: Some(_), .. }));
+    assert!(kept, "the feature keeps the three values");
+}
+
+#[test]
+fn a_snap_inset_is_refused_with_voronoi_cells() {
+    // A voronoi grid has no lattice lines to move an edge in along: an inset would be ignored.
+    let mut s = plate(62.0, 3.0);
+    let e = cut(&mut s, json!({"depth": 1.5, "shape": "voronoi", "clip": "snap", "snap_inset": 1})).unwrap_err().to_string();
+    assert!(e.contains("`snap_inset` is not for `shape: voronoi`"), "{e}");
+    assert!((volume(&s) - 62.0 * 62.0 * 3.0).abs() < 1e-6, "a refused grid cuts nothing");
+    // An inset of 0 is no inset.
+    cut(&mut s, json!({"depth": 1.5, "shape": "voronoi", "clip": "snap", "snap_inset": 0})).unwrap();
+}
+
+#[test]
+fn the_help_says_the_voronoi_parameters_are_refused_with_other_shapes() {
+    let help = crate::cmd::find_command("solid.cell_grid").map(|c| c.params).unwrap_or_default();
+    assert!(help.contains("seed, irregularity and corner_radius are refused with any other shape"), "{help}");
+}
+
+#[test]
+fn adding_the_voronoi_parameters_keeps_the_margin_and_depth_names() {
+    // The three voronoi inputs come before Margin and Depth in the input list, so giving them
+    // moves those inputs' slots: each name must stay with its own input, not its old slot.
+    let mut s = plate(62.0, 3.0);
+    cut(&mut s, json!({"depth": 1.5, "margin": 1, "shape": "voronoi"})).unwrap();
+    let names = |s: &Session| -> std::collections::BTreeMap<&'static str, String> {
+        let f = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CellGrid { .. })).unwrap();
+        f.kind.inputs().into_iter().zip(&f.param_names).map(|((label, _, _), name)| (label, name.clone())).collect()
+    };
+    let before = names(&s);
+    let grid = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CellGrid { .. })).unwrap().name.clone();
+    let params = json!({"sketch": "Field", "shape": "voronoi", "size": 10, "web": 2, "clip": "whole", "anchor": [6, 6, 0],
+        "depth": 1.5, "margin": 1, "seed": 7, "irregularity": 0.4, "corner_radius": "0.5 mm"});
+    run(&mut s, "timeline.redefine", json!({"feature": grid, "command": "solid.cell_grid", "params": params}));
+    let after = names(&s);
+    for label in ["Margin", "Depth"] {
+        assert_eq!(after[label], before[label], "{label}: {before:?} -> {after:?}");
+    }
+    for label in ["Seed", "Irregularity", "Corner radius"] {
+        assert!(!after[label].is_empty() && !before.values().any(|n| *n == after[label]), "{label}: {after:?}");
+    }
+}
+
+/// A Cell Grid cut drawn on a plate's top face in the outward (positive) direction touches the
+/// face without removing material and must warn, including with `through_all: true` and alongside
+/// the >100-cell warning (#25112).
+#[test]
+fn a_cell_grid_cut_touching_a_face_without_removing_material_warns() {
+    let make_plate_with_top_sketch = || {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "Plate", "body_name": "Plate", "corner": [0, 0, 0], "length": 200, "width": 120, "height": 4, "operation": "new_body"}),
+        );
+        run(&mut s, "sketch.create", json!({"name": "Field", "plane": "XY", "offset": 4}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0": [10, 10], "p1": [190, 110], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+
+    // Default positive direction cuts upward into air from z = 4: warns and leaves volume intact.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "depth": 4, "clip": "whole", "targets": ["Plate"]}),
+    );
+    let w = r["warning"].as_str().unwrap_or("");
+    assert!(w.contains("the cut removes no material"), "expected no-material warning, got {r}");
+    assert!((volume(&s) - 96_000.0).abs() < 1e-6, "{}", volume(&s));
+
+    // Cutting into the plate (negative direction) removes material with no warning.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "depth": 4, "direction": "negative", "clip": "whole", "targets": ["Plate"]}),
+    );
+    assert!(r["warning"].is_null(), "a cut that removes material must not warn: {r}");
+    assert!(volume(&s) < 96_000.0 - 100.0, "{}", volume(&s));
+
+    // `through_all: true` cutting upward into air also warns.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "through_all": true, "clip": "whole", "targets": ["Plate"]}),
+    );
+    let w = r["warning"].as_str().unwrap_or("");
+    assert!(w.contains("the cut removes no material"), "through_all into air must warn: {r}");
+
+    // Over 100 cells into air keeps both the large-count warning and the no-material warning.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Dense", "sketch": "Field", "size": 10, "web": 2, "depth": 4, "clip": "whole", "targets": ["Plate"]}),
+    );
+    let w = r["warning"].as_str().unwrap_or("");
+    assert!(w.contains("takes a while") && w.contains("the cut removes no material"), "both warnings expected, got {r}");
 }

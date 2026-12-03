@@ -370,9 +370,9 @@ pub(crate) fn export_slots(app: &SolveApp) -> Vec<(String, String)> {
             let label = if entry.label.is_empty() { plugin.name.as_str() } else { entry.label.as_str() };
             let extensions = entry.extensions.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ");
             let label = if entry.output == solidcraft_engine::plugin::ExportOutput::Files {
-                solidcraft_ui_text::format("plugin_export.files_menu", &[("format", label)])
+                tr!("plugin_export.files_menu", format = label)
             } else {
-                solidcraft_ui_text::format("plugin_export.menu", &[("format", label), ("extensions", &extensions)])
+                tr!("plugin_export.menu", format = label, extensions = &extensions)
             };
             rows.push((format!("{}.{}", plugin.id, entry.name), label));
         }
@@ -545,6 +545,9 @@ mod tests {
             swatches: Default::default(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             entries: serde_json::from_value(json!([
                 {"name":"sheets","kind":"exporter","extensions":["dxf"],"output":"files","label":"Cut sheets"},
                 {"name":"list","kind":"exporter","extensions":["csv"]}
@@ -556,6 +559,7 @@ mod tests {
             shader_settings: Default::default(),
             pictures: Vec::new(),
             declarations: Default::default(),
+            panel_entries: Default::default(),
         };
         h.app.plugin_slots.inventory = Some(Inventory { root: None, plugins: vec![plugin], skipped: vec![] });
         let rows = export_slots(&h.app);
@@ -580,11 +584,15 @@ mod tests {
             disabled: false,
             groups: Default::default(),
             ribbon_groups: Vec::new(),
+            panel_entries: Default::default(),
             images: Default::default(),
             declarations: Default::default(),
             swatches: Default::default(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             entries: serde_json::from_value(json!([
                 {"name":"report","effect":"read","slots":[
                     {"kind":"menu","name":"Manufacturing"}, {"kind":"menu","name":"Plugins"},

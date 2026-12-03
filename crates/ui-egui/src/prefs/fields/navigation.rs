@@ -48,7 +48,7 @@ macro_rules! navigation_preferences {
             /// as before.
             mark_orbit_point: bool = true, PAGE_NAVIGATION => check_tr("nav.mark_orbit_point.label");
             /// Maya Alt+right drag uses horizontal motion; off restores the former vertical zoom.
-            maya_horizontal_zoom: bool = true, PAGE_NAVIGATION => check_id("nav.maya_horizontal_zoom.label");
+            maya_horizontal_zoom: bool = true, PAGE_NAVIGATION => check_id("nav.zoom_drag_horizontal.label");
             /// What a middle-button double-click in the view does: `home`, `fit` or `off`.
             middle_double_click: String = "home".into(), PAGE_NAVIGATION;
             /// Mouse gestures: a ring of tools on the right button.
@@ -112,8 +112,6 @@ macro_rules! navigation_preferences {
             roll_key: String = "none".into(), PAGE_NAVIGATION;
             /// Spread discrete wheel input across frames (off: apply each event immediately).
             smooth_wheel_zoom: bool = true, PAGE_NAVIGATION => check("Smooth wheel zoom", "Turn off to apply each wheel event immediately, without a smoothing tail");
-            /// Touchscreen drags orbit/pan; off preserves the mouse mapping's selection behavior.
-            touchscreen_navigation: bool = false, PAGE_NAVIGATION => check_tr("nav.touchscreen.label");
             /// Two-finger trackpad scroll pans (off: it zooms like the wheel); pinch always zooms.
             trackpad_pan: bool = true, PAGE_NAVIGATION;
             /// With the two-finger twist on, it rolls the view about the line of sight through the

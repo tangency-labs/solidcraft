@@ -1,4 +1,4 @@
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::{DogboneParams, DogboneResult};
 use crate::Session;

@@ -85,7 +85,8 @@ pub struct Build {
 pub struct Summary {
     /// The report's id, which `diagnostics.crash_report` reads.
     pub id: String,
-    /// `command_panic`, `panic`, `kernel_panic_recovered`, `unclean_exit` or `device_lost`.
+    /// `command_panic`, `panic`, `kernel_panic_recovered`, `unclean_exit`, `device_lost` or
+    /// `device_lost_recovered`.
     pub kind: String,
     /// When the report was first recorded (UTC). Unclean exits are recorded at a later launch,
     /// which may be days after the session ended, rather than at the exact exit time.
@@ -319,8 +320,12 @@ fn frames(bt: &str) -> Vec<String> {
             out.push(sym.to_string());
         }
     }
-    // Drop the hook and the panic machinery on top (everything up to where the panic began),
-    // everything below the thread's start, and the standard library's own frames between.
+    clean(out)
+}
+
+/// Drops the hook and the panic machinery on top (everything up to where the panic began),
+/// everything below the thread's start, and the standard library's own frames between.
+fn clean(out: Vec<String>) -> Vec<String> {
     let entry = ["panicking::begin_panic", "panic::panic_any", "rust_begin_unwind", "core::panicking::", "__rust_end_short_backtrace"];
     let skip = out.iter().take(40).rposition(|f| entry.iter().any(|e| f.contains(e))).map_or(0, |i| i + 1);
     let mut v: Vec<String> = out.into_iter().skip(skip).collect();
@@ -330,6 +335,17 @@ fn frames(bt: &str) -> Vec<String> {
     v.retain(|f| !f.contains("(rustc/"));
     v.truncate(MAX_FRAMES);
     v
+}
+
+/// This run's backtrace as frames: named from the app bundle's symbol index when it carries one
+/// ([`crate::crash_symbols`], the stripped release app), else from the running binary's own
+/// symbol table, as a development build has.
+fn backtrace_frames() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(frames) = crate::crash_symbols::frames() {
+        return clean(frames);
+    }
+    frames(&Backtrace::force_capture().to_string())
 }
 
 /// Install the panic hook and start this run's journal; reports the runs that crashed without a
@@ -484,17 +500,39 @@ pub fn end_session() {
 /// again (its signature: the driver's reason, digits ignored) is counted, not written again.
 /// Returns the report's id when one was written.
 pub fn device_lost(reason: &str) -> Option<String> {
+    device_lost_report(reason, false)
+}
+
+/// A lost graphics device that was replaced in the same session (our window runner's in-place
+/// recovery): nothing closed, so it is no crash, but it is kept as a report of its own kind,
+/// `device_lost_recovered`, with the run's renderer (API, adapter, driver: [`set_environment`]),
+/// so how often drivers reset can be counted (`diagnostics.crash_reports`). Like recovered kernel
+/// panics it is not announced and is dropped first when reports are pruned.
+pub fn device_lost_recovered(reason: &str) -> Option<String> {
+    device_lost_report(reason, true)
+}
+
+fn device_lost_report(reason: &str, recovered: bool) -> Option<String> {
     let state = STATE.get()?;
     let reason = limited(reason.trim(), MAX_MESSAGE);
     let said = if reason.is_empty() { "no reason given".to_string() } else { reason.clone() };
+    let (message, location, kind) = if recovered {
+        (
+            format!("The graphics device was lost and SolidCraft made a new one; the session went on: {said}"),
+            "graphics device lost, replaced",
+            "device_lost_recovered",
+        )
+    } else {
+        (format!("The graphics device was lost (the graphics driver stopped responding or was reset): {said}"), "graphics device lost", "device_lost")
+    };
     let p = Panic {
-        message: format!("The graphics device was lost (the graphics driver stopped responding or was reset): {said}"),
-        location: "graphics device lost".into(),
+        message,
+        location: location.into(),
         thread: std::thread::current().name().unwrap_or("(unnamed)").to_string(),
         backtrace: Vec::new(),
-        recovered: false,
+        recovered,
         on_pool: false,
-        signature: signature("graphics device lost", &said),
+        signature: signature(location, &said),
     };
     let known = state.known.lock().ok().and_then(|k| k.get(&p.signature).map(|e| e.1.clone()));
     let (written, on_file) = match known {
@@ -503,19 +541,24 @@ pub fn device_lost(reason: &str) -> Option<String> {
             (None, Some(id))
         }
         None => {
-            let id = write_from_journal(state, "device_lost", Some(&p));
+            let id = write_from_journal(state, kind, Some(&p));
             (id.clone(), id)
         }
     };
     // Reported (or counted): the journal left behind, should the process end before its clean
     // exit, is not an unclean exit at the next start.
-    if let Some(id) = &on_file
+    // A replaced device leaves the session running: a later crash in it is still its own report.
+    if let Some(id) = on_file.as_ref().filter(|_| !recovered)
         && let Ok(mut j) = state.journal.try_lock()
     {
         j.record(&json!({ "reported": id }));
     }
     if let Some(id) = &written {
-        solidcraft_geom::note!("SolidCraft graphics: device lost; crash report {}", state.dir.join(id).display());
+        if recovered {
+            solidcraft_geom::note!("SolidCraft graphics: device lost and replaced; recorded in {}", state.dir.join(id).display());
+        } else {
+            solidcraft_geom::note!("SolidCraft graphics: device lost; crash report {}", state.dir.join(id).display());
+        }
     }
     written
 }
@@ -581,7 +624,7 @@ const GRAPHICS_MODULES: &[&str] = &[
 /// ([`GRAPHICS_MODULES`]).
 pub fn graphics_failure(report: &Value) -> bool {
     let kind = report.get("kind").and_then(Value::as_str).unwrap_or_default();
-    if kind == "device_lost" {
+    if kind == "device_lost" || kind == "device_lost_recovered" {
         return true;
     }
     if kind != "unclean_exit" {
@@ -719,7 +762,7 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
         return quiet;
     }
     let thread = std::thread::current().name().unwrap_or("(unnamed)").to_string();
-    let backtrace = frames(&Backtrace::force_capture().to_string());
+    let backtrace = backtrace_frames();
     let p = Panic { message, location, thread, backtrace, recovered, on_pool, signature: sig };
     let suppress = if in_command {
         // Reported with the design and the command when the outermost command ends.
@@ -1595,7 +1638,7 @@ pub fn prune(dir: &Path, now_secs: u64) {
             continue;
         }
         let recovered = read_report_file(&folder.join("report.json"))
-            .and_then(|v| v.get("kind").and_then(Value::as_str).map(|k| k == "kernel_panic_recovered"))
+            .and_then(|v| v.get("kind").and_then(Value::as_str).map(|k| k == "kernel_panic_recovered" || k == "device_lost_recovered"))
             .unwrap_or(false);
         keep.push((id, recovered, folder_bytes(&folder)));
     }

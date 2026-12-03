@@ -227,6 +227,25 @@ fn a_box_has_no_flat_corners() {
     ));
 }
 
+/// A box's faces are rectangles: no loop crosses itself, and an index past the record's faces is
+/// an argument error. (A bow-tie loop is SolidCraft's Delete Face heal that grows a wall past a
+/// round, tested where the heal is built, T-3331.)
+#[test]
+fn a_box_has_no_crossing_loop() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let all: Vec<usize> = (0..order.faces.len()).collect();
+    assert_eq!(
+        b.faces_with_crossing_loop(&order, &all).unwrap(),
+        Vec::<usize>::new()
+    );
+    assert!(matches!(
+        b.faces_with_crossing_loop(&order, &[order.faces.len()]),
+        Err(Error::Argument)
+    ));
+}
+
 /// The local check runs the tolerance pass on the edges it is given. A box edge whose curve is
 /// moved 0.01 off its two faces (its tolerance is 5e-6) fails it there, with the pass's own
 /// reports (`SmBrep` list 2 about the edge's uses): its vertex/edge gaps (tests 0 and 2) and its

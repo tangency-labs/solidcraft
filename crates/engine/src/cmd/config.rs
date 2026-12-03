@@ -496,13 +496,25 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
     match idx {
         Some(i) => {
             let t = &mut s.doc_mut().configs;
+            let mut renamed_config = None;
             if let Some(r) = t.rows.get_mut(i) {
                 r.cells = cells;
                 if let Some(n) = rename {
-                    if t.active.as_deref() == Some(r.name.as_str()) {
+                    let old_name = r.name.clone();
+                    if t.active.as_deref() == Some(old_name.as_str()) {
                         t.active = Some(n.clone());
                     }
-                    r.name = n;
+                    r.name = n.clone();
+                    renamed_config = Some((old_name, n));
+                }
+            }
+            if let Some((old_name, new_name)) = renamed_config {
+                for study in &mut s.doc_mut().assembly.studies {
+                    for cfg in &mut study.configs {
+                        if cfg.config == old_name {
+                            cfg.config = new_name.clone();
+                        }
+                    }
                 }
             }
         }
@@ -529,7 +541,41 @@ fn validate_rows(s: &Session, cmd: &str) -> Result<()> {
 }
 
 /// Adds `value` as a rule, or replaces the rule with its id.
+/// A rule names a feature by its id; a name (`"Rail cap 1"`) is looked up here, at any depth of the
+/// rule's condition and effect, so a script need not know ids.
+fn resolve_feature_names(s: &Session, value: &mut Value, cmd: &str) -> Result<()> {
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                match (key.as_str(), &*v) {
+                    ("feature", Value::String(name)) => {
+                        let id = s
+                            .doc
+                            .features
+                            .iter()
+                            .find(|f| f.name == *name)
+                            .map(|f| f.id)
+                            .ok_or_else(|| bad(cmd, format!("there is no feature named `{name}`")))?;
+                        *v = Value::from(id);
+                    }
+                    _ => resolve_feature_names(s, v, cmd)?,
+                }
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                resolve_feature_names(s, v, cmd)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn put_rule(s: &mut Session, value: &Value, cmd: &str) -> Result<()> {
+    let mut value = value.clone();
+    resolve_feature_names(s, &mut value, cmd)?;
+    let value = &value;
     solidcraft_doc::config::validate_rules_json(&json!({"configs":{"rules":[value]}})).map_err(|e| bad(cmd, e.to_string()))?;
     let mut rule: solidcraft_doc::config::ConfigRule = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if rule.length_unit.is_none() {
@@ -642,7 +688,7 @@ fn activation(s: &mut Session, p: &Value) -> Result<ConfigActivation> {
         s.row_models.insert(0, left);
         s.row_models.truncate(2);
     }
-    let errors: Vec<String> = s.model.results.iter().filter_map(|x| x.error.clone()).collect();
+    let errors: Vec<String> = s.model.results.iter().filter_map(crate::schema::parameters::FailedFeature::message).collect();
     let trace = put.trace.iter().map(|t| serde_json::to_value(t).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?;
     Ok(ConfigActivation { table: table(s, cmd)?, errors, trace, styles, preview: None, parameters: None, param_warnings: Vec::new() })
 }
@@ -661,7 +707,8 @@ pub(crate) struct PutRow {
 /// `config.activate` and `config.preview` refuse a row whose features fail to build, and a drawing
 /// view draws what it builds, so the failures are returned, not refused.
 pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str) -> Result<PutRow> {
-    let failing: BTreeMap<u64, String> = s.model.results.iter().filter_map(|r| Some((r.id, r.error.clone()?))).collect();
+    let failing: BTreeMap<u64, String> =
+        s.model.results.iter().filter_map(|r| Some((r.id, crate::schema::parameters::FailedFeature::message(r)?))).collect();
     let solved_before = s.solved_sketches();
     let before_doc = s.doc.clone();
     let before_state = s.model.state();
@@ -701,7 +748,10 @@ pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str) -> Result<Put
         .model
         .results
         .iter()
-        .filter_map(|r| r.error.as_ref().filter(|error| failing.get(&r.id) != Some(*error)).map(|error| format!("{}: {error}", r.name)))
+        .filter_map(|r| {
+            let error = crate::schema::parameters::FailedFeature::message(r)?;
+            (failing.get(&r.id) != Some(&error)).then(|| format!("{}: {error}", r.name))
+        })
         .collect();
     Ok(PutRow { trace, new_errors })
 }

@@ -74,13 +74,13 @@ fn color_field_inner(ui: &mut Ui, rgb: &mut [u8; 3], opacity: Option<&mut f64>, 
         t.control_border_stroke(t.control_border),
         egui::StrokeKind::Inside,
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), solidcraft_ui_text::tr("color.edit")));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), solidcraft_ui_text::tr_by_id("color.edit")));
     publish(&format!("dialog:color:{}", label(ui)), &response);
     let mut edited = false;
     let popup = Container::new(ui.ctx(), Surface::Popup)
         .menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .width(t.form_card_width + t.space_24 + t.space_12)
+        .width(t.form_card_width)
         .frame(
             Container::popup_frame(ui.style())
                 .fill(t.control_fill)
@@ -100,7 +100,7 @@ fn color_field_inner(ui: &mut Ui, rgb: &mut [u8; 3], opacity: Option<&mut f64>, 
         response.mark_changed();
     }
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if ui.style().explanation_tooltips { response.backing_on_hover_text(solidcraft_ui_text::tr("color.edit")) } else { response }
+    if ui.style().explanation_tooltips { response.backing_on_hover_text(solidcraft_ui_text::tr_by_id("color.edit")) } else { response }
 }
 
 /// A wheel button for an opaque picker with a single copyable hex field.
@@ -160,10 +160,10 @@ fn compact_color_popover(ui: &mut Ui, rgb: &mut [u8; 3]) {
         hex.set(*rgb, None);
     }
     ui.horizontal(|ui| {
-        let label = ui.label(solidcraft_ui_text::tr("color.hex"));
+        let label = ui.label(solidcraft_ui_text::tr_by_id("color.hex"));
         let response = ui
             .allocate_ui(vec2(t.control_height * 4.0, t.control_height), |ui| {
-                super::cell_editor(ui, id.with("hex"), &mut hex.draft, solidcraft_ui_text::tr("color.hex_hint"), false).labelled_by(label.id)
+                super::cell_editor(ui, id.with("hex"), &mut hex.draft, solidcraft_ui_text::tr_by_id("color.hex_hint"), false).labelled_by(label.id)
             })
             .inner;
         publish("color:hex", &response);
@@ -175,7 +175,7 @@ fn compact_color_popover(ui: &mut Ui, rgb: &mut [u8; 3]) {
             hsv = Color32::from_rgb(rgb[0], rgb[1], rgb[2]).into();
         }
         let (_, rect) = ui.allocate_space(egui::Vec2::splat(t.control_height));
-        let copy = super::icon_button_at(ui, rect, "copy", solidcraft_ui_text::tr("color.copy"));
+        let copy = super::icon_button_at(ui, rect, "copy", solidcraft_ui_text::tr_by_id("color.copy"));
         publish("color:copy", &copy);
         if copy.clicked() {
             ui.ctx().copy_text(hex.accepted.clone());
@@ -217,14 +217,15 @@ fn color_popover_with_opacity(ui: &mut Ui, rgb: &mut [u8; 3], mut opacity: Optio
                 super::segmented(
                     ui,
                     &mut selected,
-                    &["U8", "F", solidcraft_ui_text::tr("color.hex")],
+                    &["U8", "F", solidcraft_ui_text::tr_by_id("color.hex")],
                     super::Segments { compact: true, primary: true, ..Default::default() },
                 );
                 let rect = ui.min_rect();
                 for (index, (key, name)) in [("color.gamma", "U8"), ("color.linear", "F"), ("color.hex_help", "Hex")].iter().enumerate() {
                     let rect =
                         egui::Rect::from_min_size(rect.min + vec2(index as f32 * rect.width() / 3.0, 0.0), vec2(rect.width() / 3.0, rect.height()));
-                    ui.interact(rect, ui.scope_id().with(("format_tip", index)), Sense::hover()).backing_on_hover_text(solidcraft_ui_text::tr(key));
+                    ui.interact(rect, ui.scope_id().with(("format_tip", index)), Sense::hover())
+                        .backing_on_hover_text(solidcraft_ui_text::tr_by_id(key));
                     solidcraft_ui_registry::publish_handle(&format!("color:format:{name}"), rect.center());
                 }
             });
@@ -238,7 +239,7 @@ fn color_popover_with_opacity(ui: &mut Ui, rgb: &mut [u8; 3], mut opacity: Optio
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), Sense::hover());
-                let copy = super::icon_button_at(ui, rect, "copy", solidcraft_ui_text::tr("color.copy"));
+                let copy = super::icon_button_at(ui, rect, "copy", solidcraft_ui_text::tr_by_id("color.copy"));
                 publish("color:copy", &copy);
                 if copy.clicked() {
                     let [r, g, b] = *rgb;
@@ -263,9 +264,9 @@ fn color_popover_with_opacity(ui: &mut Ui, rgb: &mut [u8; 3], mut opacity: Optio
         if hexadecimal {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = t.space_3;
-                ui.add(egui::Label::new(egui::RichText::new(solidcraft_ui_text::tr("color.hex")).size(t.font_small).color(t.form_dim)));
-                let response = super::cell_editor(ui, hex_id.with("input"), &mut hex.draft, solidcraft_ui_text::tr("color.hex_hint"), false)
-                    .backing_on_hover_text(solidcraft_ui_text::tr("color.hex_help"));
+                ui.add(egui::Label::new(egui::RichText::new(solidcraft_ui_text::tr_by_id("color.hex")).size(t.font_small).color(t.form_dim)));
+                let response = super::cell_editor(ui, hex_id.with("input"), &mut hex.draft, solidcraft_ui_text::tr_by_id("color.hex_hint"), false)
+                    .backing_on_hover_text(solidcraft_ui_text::tr_by_id("color.hex_help"));
                 publish("color:hex", &response);
                 if response.changed()
                     && let Some((value, alpha)) = solidcraft_color::hex::parse(&hex.draft)
@@ -290,7 +291,7 @@ fn color_popover_with_opacity(ui: &mut Ui, rgb: &mut [u8; 3], mut opacity: Optio
                 for ((ui, channel), (name, tip)) in
                     columns.iter_mut().zip(channels.iter_mut()).zip([("R", "color.red"), ("G", "color.green"), ("B", "color.blue")])
                 {
-                    edited |= spin_channel(ui, name, Some(solidcraft_ui_text::tr(tip)), channel, spin);
+                    edited |= spin_channel(ui, name, Some(solidcraft_ui_text::tr_by_id(tip)), channel, spin);
                 }
             });
         }
@@ -312,7 +313,7 @@ fn color_popover_with_opacity(ui: &mut Ui, rgb: &mut [u8; 3], mut opacity: Optio
         let mut hsv_edited = false;
         ui.columns(3, |columns| {
             for ((ui, value), (name, tip, spin)) in columns.iter_mut().zip(hsv_fields.iter_mut()).zip(hsv_spins) {
-                hsv_edited |= spin_channel(ui, name, Some(solidcraft_ui_text::tr(tip)), value, spin);
+                hsv_edited |= spin_channel(ui, name, Some(solidcraft_ui_text::tr_by_id(tip)), value, spin);
             }
         });
         if hsv_edited {
@@ -324,7 +325,7 @@ fn color_popover_with_opacity(ui: &mut Ui, rgb: &mut [u8; 3], mut opacity: Optio
             graphical_edit = true;
         }
         let width = dimension(ui.available_width());
-        graphical_edit |= color_gradients(ui, &mut hsv, width, t.control_height * 7.0 + t.space_4);
+        graphical_edit |= color_gradients(ui, &mut hsv, width, t.control_height * 5.0 + t.space_4);
         if graphical_edit {
             let c = Color32::from(hsv);
             *rgb = [c.r(), c.g(), c.b()];
@@ -339,7 +340,7 @@ fn color_popover_with_opacity(ui: &mut Ui, rgb: &mut [u8; 3], mut opacity: Optio
             egui::StrokeKind::Inside,
         );
         publish("color:current", &response);
-        response.backing_on_hover_text(solidcraft_ui_text::tr("color.selected"));
+        response.backing_on_hover_text(solidcraft_ui_text::tr_by_id("color.selected"));
         if let Some(picked) = recent_row(ui, width) {
             *rgb = picked;
             picked_recent = true;
@@ -463,14 +464,10 @@ fn spin_channel(ui: &mut Ui, name: &str, tip: Option<&str>, value: &mut f64, spi
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_2;
             let width = dimension(ui.available_width() - t.space_14 - t.space_2);
-            let response = ui.add_sized(
-                vec2(width, t.control_height),
-                egui::DragValue::new(value)
-                    .range(0.0..=max)
-                    .speed(speed)
-                    .custom_parser(super::parse_number)
-                    .custom_formatter(move |v, _| format!("{v:.decimals$}")),
-            );
+            let response = ui.add_sized(vec2(width, t.control_height), |ui: &mut Ui| {
+                let drag = egui::DragValue::new(&mut *value).range(0.0..=max).speed(speed);
+                super::add_number(ui, drag, move |v, _| format!("{v:.decimals$}"), super::parse_number)
+            });
             response.widget_info(|| {
                 let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), *value);
                 info.label = Some(tip.unwrap_or(name).into());
@@ -510,7 +507,7 @@ fn spin_buttons(ui: &mut Ui, key: &str, height: f32) -> i32 {
         // only stops counting once it outlasts egui's longest click (0.8 s), and the repeat with
         // it, after 8 steps (#10201).
         let response = ui.interact(half, id, Sense::click_and_drag());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr(label)));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_by_id(label)));
         publish(&format!("color:spin:{key}:{end}"), &response);
         let held = response.is_pointer_button_down_on();
         if response.hovered() || held {
@@ -541,7 +538,7 @@ fn spin_buttons(ui: &mut Ui, key: &str, height: f32) -> i32 {
         } else {
             ui.ctx().data_mut(|d| d.remove::<f64>(repeat));
         }
-        response.backing_on_hover_text(solidcraft_ui_text::tr(label));
+        response.backing_on_hover_text(solidcraft_ui_text::tr_by_id(label));
     }
     steps
 }
@@ -565,14 +562,14 @@ fn recent_row(ui: &mut Ui, width: f32) -> Option<[u8; 3]> {
     let mut picked = None;
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = t.space_3;
-        ui.add(egui::Label::new(egui::RichText::new(solidcraft_ui_text::tr("color.recent")).size(t.font_small).color(t.form_dim)));
+        ui.add(egui::Label::new(egui::RichText::new(solidcraft_ui_text::tr_by_id("color.recent")).size(t.font_small).color(t.form_dim)));
         let gap = t.space_4;
         let slots = MAX_RECENT_COLORS as f32;
         let side = ((width - gap * (slots - 1.0)) / slots).max(t.space_8);
         let (row, response) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
         publish("color:recent", &response);
         if colors.is_empty() {
-            response.backing_on_hover_text(solidcraft_ui_text::tr("color.recent_help"));
+            response.backing_on_hover_text(solidcraft_ui_text::tr_by_id("color.recent_help"));
         }
         for slot in 0..MAX_RECENT_COLORS {
             let rect = egui::Rect::from_min_size(row.min + vec2(slot as f32 * (side + gap), 0.0), vec2(side, side));
@@ -614,22 +611,38 @@ fn color_gradients(ui: &mut Ui, hsv: &mut HsvaGamma, width: f32, height: f32) ->
     }
     gradient(ui, square, |x, y| Color32::from(HsvaGamma { h: hsv.h, s: x, v: 1.0 - y, a: 1.0 }));
     marker(ui, pos2(square.left() + hsv.s * square.width(), square.bottom() - hsv.v * square.height()), t.space_6);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, ui.is_enabled(), solidcraft_ui_text::tr("color.saturation_value")));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, ui.is_enabled(), solidcraft_ui_text::tr_by_id("color.saturation_value")));
     publish("color:sv", &response);
-    response.backing_on_hover_text(solidcraft_ui_text::tr("color.saturation_value"));
-    let (hue, response) = ui.allocate_exact_size(vec2(width, t.space_14), Sense::click_and_drag());
+    response.backing_on_hover_text(solidcraft_ui_text::tr_by_id("color.saturation_value"));
+    graphical_edit |= gradient_strip(
+        ui,
+        width,
+        &mut hsv.h,
+        |x| Color32::from(HsvaGamma { h: x, s: 1.0, v: 1.0, a: 1.0 }),
+        solidcraft_ui_text::tr_by_id("color.hue"),
+        "color:hue",
+    );
+    graphical_edit
+}
+
+/// A draggable gradient strip with a marker: `value` is 0..=1 along it and `color` the colour at each position.
+/// The general colour picker's hue strip and the accent popover's strips are this one.
+pub(crate) fn gradient_strip(ui: &mut Ui, width: f32, value: &mut f32, color: impl Fn(f32) -> Color32, name: &str, key: &str) -> bool {
+    let t = Tokens::get();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, t.space_14), Sense::click_and_drag());
+    let mut edited = false;
     if (response.clicked() || response.dragged())
         && let Some(pos) = response.interact_pointer_pos()
     {
-        hsv.h = ((pos.x - hue.left()) / hue.width()).clamp(0.0, 1.0);
-        graphical_edit = true;
+        *value = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        edited = true;
     }
-    gradient(ui, hue, |x, _| Color32::from(HsvaGamma { h: x, s: 1.0, v: 1.0, a: 1.0 }));
-    marker(ui, pos2(hue.left() + hsv.h * hue.width(), hue.center().y), t.space_8);
-    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(hsv.h), solidcraft_ui_text::tr("color.hue")));
-    publish("color:hue", &response);
-    response.backing_on_hover_text(solidcraft_ui_text::tr("color.hue"));
-    graphical_edit
+    gradient(ui, rect, |x, _| color(x));
+    marker(ui, pos2(rect.left() + *value * rect.width(), rect.center().y), t.space_8);
+    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value), name));
+    publish(key, &response);
+    response.backing_on_hover_text(name);
+    edited
 }
 
 fn marker(ui: &Ui, at: egui::Pos2, radius: f32) {
