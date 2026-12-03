@@ -2,7 +2,7 @@
   "order": 140,
   "provenance": "Original SolidCraft mapping of Tokyo Night (MIT palette)",
   "base": "dark",
-  "colors": {
+    "colors": {
     "accent": "#7aa2f7",
     "accent_soft": "#253452",
     "agent_busy": "#7aa2f7",
@@ -163,6 +163,7 @@
     "sheet_soft": "#263140",
     "sketch": "#4775ce",
     "sketch_accent": "#87b552",
+    "sketch_group": "#4f9a90",
     "sketch_centerline": "#e0af68",
     "sketch_construction": "#e0af68",
     "sketch_fixed": "#c0caf5",

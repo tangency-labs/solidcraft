@@ -24,6 +24,7 @@ use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::tol::ZONE_TOL_3D;
 use solidcore::mass::enclosure::enclose_volume;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::Point2;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
@@ -437,7 +438,7 @@ fn the_cylinder(b: &Brep) -> (Axis2Placement, f64) {
 /// where `θ − sin θ` cancels. Used for `θ <= 0.5`, where 12 terms are exact to the last bit.
 fn segment_area(r: f64, theta: f64) -> f64 {
     assert!(theta <= 0.5, "{theta}");
-    let (mut term, mut sum) = (theta.powi(3) / 6.0, 0.0);
+    let (mut term, mut sum) = (det::powi(theta, 3) / 6.0, 0.0);
     for n in 0..12 {
         sum += term;
         term *= -theta * theta / f64::from((2 * n + 4) * (2 * n + 5));
@@ -467,7 +468,7 @@ fn integrated_volume(k: &mut Kernel, b: &mut Brep) -> f64 {
 /// The sagitta `r (1 - cos(θ / 2))` of an arc of radius `r` and sweep `theta`: the width
 /// of the segment between the arc and its chord.
 fn sagitta(r: f64, theta: f64) -> f64 {
-    2.0 * r * (theta / 4.0).sin().powi(2)
+    2.0 * r * det::powi(det::sin(theta / 4.0), 2)
 }
 
 /// A segment whose width is under the zone tolerance is a sliver: its arc and chord are one
@@ -561,7 +562,7 @@ fn issue_17462_a_short_arc_tilted_about_its_chord_stays_on_its_cylinder() {
         let case = format!("r {r} span {span} tilt {tilt:e} distance {distance}");
         let mut k = Kernel::default();
         k.fixes.linear_sweep_arc_is_cylinder = true;
-        let (s, c) = (tilt.sin(), tilt.cos());
+        let (s, c) = (det::sin(tilt), det::cos(tilt));
         let frame = Axis2Placement::new(Vec3::ZERO, Vec3::new(c, 0.0, -s), Vec3::Y);
         let arc = circle(&k, &frame, r, 0.0, span);
         let ends = arc.ends(&k).unwrap();
@@ -584,7 +585,7 @@ fn issue_17462_a_short_arc_tilted_about_its_chord_stays_on_its_cylinder() {
         // they share within the zone).
         let theta = span.to_radians();
         let want = c * distance * segment_area(r, theta)
-            + c * s * r * theta.sin() * distance * distance / 2.0;
+            + c * s * r * det::sin(theta) * distance * distance / 2.0;
         // a sliver is checked last: its check turns the body
         let sliver = sagitta(r, theta) < ZONE_TOL_3D;
         if !sliver {
@@ -603,7 +604,7 @@ fn issue_17462_a_short_arc_tilted_about_its_chord_stays_on_its_cylinder() {
         let axis = placement.z_axis();
         for i in 0..=8 {
             let u = (span * f64::from(i) / 8.0).to_radians();
-            let p = frame.x_axis() * (r * u.cos()) + frame.y_axis() * (r * u.sin());
+            let p = frame.x_axis() * (r * det::cos(u)) + frame.y_axis() * (r * det::sin(u));
             let off = (p - placement.origin()).cross(axis).length() - radius;
             assert!(
                 off.abs() < 1e-9,
@@ -618,7 +619,7 @@ fn issue_17462_a_short_arc_tilted_about_its_chord_stays_on_its_cylinder() {
         if sliver {
             // the chord's normal in the profile's plane: the arc's middle direction
             let normal =
-                frame.x_axis() * (theta / 2.0).cos() + frame.y_axis() * (theta / 2.0).sin();
+                frame.x_axis() * det::cos(theta / 2.0) + frame.y_axis() * det::sin(theta / 2.0);
             assert_sliver(&mut k, b, r, theta, normal, want, &case);
         }
     }
@@ -633,9 +634,9 @@ const SHORT_ARC_START: f64 = -1.4235;
 fn short_arc() -> Curve {
     let (cx, cy, r) = (-8.185_840_780_2, 145.979_194_294, 88.295_980_686);
     let (a0, sweep) = (SHORT_ARC_START, 0.005_f64.to_radians());
-    let on = |a: f64| (cx + r * a.cos(), cy + r * a.sin());
-    let tangent = |a: f64| (-a.sin(), a.cos());
-    let h = 4.0 / 3.0 * (sweep / 4.0).tan() * r;
+    let on = |a: f64| (cx + r * det::cos(a), cy + r * det::sin(a));
+    let tangent = |a: f64| (-det::sin(a), det::cos(a));
+    let h = 4.0 / 3.0 * det::tan(sweep / 4.0) * r;
     let (p0, p3) = (on(a0), on(a0 + sweep));
     let (t0, t3) = (tangent(a0), tangent(a0 + sweep));
     let points = [
@@ -651,17 +652,103 @@ fn short_arc() -> Curve {
     Curve::from(BSplineCurve::from_nurb(nurb, 3, false))
 }
 
+/// The same 0.005 degree arc as [`short_arc`] as the curve that is one: its rational
+/// quadratic, the middle control point where the end tangents meet (`r / cos(sweep / 2)`
+/// from the centre) with the weight `cos(sweep / 2)`, an ulp or two off the plane z = -53
+/// like `short_arc`'s inner points.
+fn short_rational_arc() -> Curve {
+    let (cx, cy, r) = (-8.185_840_780_2, 145.979_194_294, 88.295_980_686);
+    let (a0, sweep) = (SHORT_ARC_START, 0.005_f64.to_radians());
+    let on = |a: f64, r: f64| (cx + r * det::cos(a), cy + r * det::sin(a));
+    let w = det::cos(sweep / 2.0);
+    let (p0, p1, p2) = (on(a0, r), on(a0 + sweep / 2.0, r / w), on(a0 + sweep, r));
+    let points = [
+        (p0.0, p0.1, -53.0, 1.0),
+        (p1.0, p1.1, -53.000_000_000_000_01, w),
+        (p2.0, p2.1, -53.0, 1.0),
+    ]
+    .into_iter()
+    .map(|(x, y, z, w)| CPoint::new(x * w, y * w, z * w, w))
+    .collect();
+    let nurb = NurbCurve::new(points, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    Curve::from(BSplineCurve::from_nurb(nurb, 3, false))
+}
+
+/// SolidCraft #17462: 0.008 mm of a spline, a cubic within rounding of a 0.005 degree arc of
+/// radius 88.3. The sweep took it for that arc and built its cylinder on the arc fit's
+/// normal, 5e-8 rad off the plane's, so the wall leaned across the sweep, its far edge
+/// 2.6e-6 mm off the swept curve. A polynomial curve is no arc (SolidCraft #11394): the
+/// cubic is swept as itself, a surface of extrusion along the sweep direction, which cannot
+/// lean whatever a circle fitted to the curve says. The profile is its base edge and the
+/// profile moved along the sweep its far edge.
+#[test]
+fn issue_17462_a_very_short_cubic_is_swept_as_itself() {
+    let mut k = Kernel::default();
+    k.fixes.linear_sweep_arc_is_cylinder = true;
+    let cubic = short_arc();
+    // The arc test alone takes the cubic for an arc, on a normal off the sweep: the frame
+    // the sweep built its cylinder on.
+    // (the sweep's zero, `1000 SM_EFF_ZERO (1 + the ends' largest coordinate)`)
+    let (frame, ..) = cubic
+        .is_arc(&k, 8, 1e-9 * (1.0 + 146.0))
+        .unwrap()
+        .expect("an arc to the arc test");
+    let normal = frame.z_axis();
+    assert!(
+        normal.x != 0.0 || normal.y != 0.0,
+        "the fitted normal is exact: {normal:?}"
+    );
+
+    let ends = cubic.ends(&k).unwrap();
+    let chord = seg(ends.end, ends.start);
+    let sweep = Vec3::new(0.0, 0.0, 53.0);
+    let b = create_linear_sweep(
+        &mut k,
+        &[Some(&cubic), Some(&chord)],
+        Vec3::new(0.0, 0.0, 1.0),
+        53.0,
+        true,
+    )
+    .unwrap();
+    assert!(is_manifold_solid(&b).unwrap(), "not a manifold solid");
+    assert_eq!(kinds(&b), ["extrusion", "plane"]);
+    // The wall's four corners are the profile's ends and those moved along the sweep.
+    let wall = b.face(b.face_list()[0]).unwrap().surface.as_ref().unwrap();
+    let domain = wall.natural_uv_domain_with_nurb(&k).unwrap();
+    let corners: Vec<Vec3> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .into_iter()
+        .map(|(u, v)| wall.evaluate_point(&k, domain.evaluate(u, v)).unwrap())
+        .collect();
+    for p in [ends.start, ends.end, ends.start + sweep, ends.end + sweep] {
+        let off = corners
+            .iter()
+            .map(|c| (*c - p).length())
+            .fold(f64::INFINITY, f64::min);
+        assert!(off < 1e-9, "{p:?} is {off:e} off the wall's corners");
+    }
+    // The cubic keeps within rounding of the arc, so the body is the segment swept square to
+    // its plane; 8.4e-8 wide, a sliver. Last, as its check turns the body; the chord's
+    // normal is the arc's middle direction (`short_arc`'s start angle plus half its sweep).
+    let (r, theta) = (88.295_980_686, 0.005_f64.to_radians());
+    let want = segment_area(r, theta) * 53.0;
+    let middle = SHORT_ARC_START + theta / 2.0;
+    let chord_normal = Vec3::new(det::cos(middle), det::sin(middle), 0.0);
+    assert_sliver(&mut k, b, r, theta, chord_normal, want, "short cubic");
+}
+
 /// SolidCraft #17462: a very short arc fitted from a planar curve has an ill-conditioned
 /// frame, its normal 5e-8 rad off the plane's. The sweep accepted it (53 mm times that is
 /// under the B-rep tolerance) and built the cylinder on that normal, so the wall leaned
 /// across the sweep, its far edge 2.6e-6 mm off the swept curve. A profile whose control
 /// points lie in a plane square to the sweep now gets a cylinder about the sweep direction,
-/// with the profile on its base edge.
+/// with the profile on its base edge. The profile is the arc's rational quadratic: the
+/// cubic of the same arc is no arc, and is swept as itself
+/// ([`issue_17462_a_very_short_cubic_is_swept_as_itself`]).
 #[test]
 fn issue_17462_a_very_short_arc_swept_square_is_a_cylinder_about_the_sweep_direction() {
     let mut k = Kernel::default();
     k.fixes.linear_sweep_arc_is_cylinder = true;
-    let arc = short_arc();
+    let arc = short_rational_arc();
     // The case needs the fit's normal off the sweep: it is what the sweep corrects.
     // (the sweep's zero, `1000 SM_EFF_ZERO (1 + the ends' largest coordinate)`)
     let (frame, ..) = arc
@@ -673,7 +760,7 @@ fn issue_17462_a_very_short_arc_swept_square_is_a_cylinder_about_the_sweep_direc
         normal.x != 0.0 || normal.y != 0.0,
         "the fitted normal is exact: {normal:?}"
     );
-    assert!(normal.x.hypot(normal.y) < 1e-6, "{normal:?}");
+    assert!(det::hypot(normal.x, normal.y) < 1e-6, "{normal:?}");
 
     let ends = arc.ends(&k).unwrap();
     let chord = seg(ends.end, ends.start);
@@ -711,7 +798,7 @@ fn issue_17462_a_very_short_arc_swept_square_is_a_cylinder_about_the_sweep_direc
     // last, as its check turns the body; the chord's normal is the arc's middle direction
     // (`short_arc`'s start angle plus half its sweep)
     let middle = SHORT_ARC_START + theta / 2.0;
-    let chord_normal = Vec3::new(middle.cos(), middle.sin(), 0.0);
+    let chord_normal = Vec3::new(det::cos(middle), det::sin(middle), 0.0);
     assert_sliver(&mut k, b, r, theta, chord_normal, want, "short arc");
 }
 
@@ -766,7 +853,7 @@ fn issue_17462_a_profile_tilted_across_the_sweep_stays_on_its_cylinder() {
         let axis = placement.z_axis();
         for i in 0..=36 {
             let a = (end * f64::from(i) / 36.0).to_radians();
-            let p = Vec3::new(r * a.cos(), r * a.sin(), 0.0);
+            let p = Vec3::new(r * det::cos(a), r * det::sin(a), 0.0);
             let along = (p - placement.origin()).dot(axis);
             assert!(
                 along.abs() < 1e-9,

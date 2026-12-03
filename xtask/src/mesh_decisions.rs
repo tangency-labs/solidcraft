@@ -25,7 +25,7 @@ use syn::visit::{self, Visit};
 pub const LIST: &str = "xtask/mesh-decisions";
 
 /// The crates whose code decides geometry: the document, the engine and the kernel.
-pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/kernel"];
+pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/features-drawing", "crates/features-plastic", "crates/kernel"];
 
 /// The crates where `ModelBody::mesh()` (no argument) is a display mesh. In the kernel, the
 /// one argument-less `mesh()` is a T-spline's control net (`geom::tspline::TSpline::mesh`),
@@ -42,7 +42,7 @@ pub const SKIPPED_MODULES: &[(&str, &str)] = &[
     ("crates/doc/src/point_cloud.rs", "no mesh: the triangles of a point cloud's own complex"),
     ("crates/doc/src/point_cloud_complex.rs", "no mesh: the triangles of a point cloud's own complex"),
     ("crates/doc/src/point_cloud_distribution.rs", "no mesh: the triangles of a point cloud's own complex"),
-    ("crates/engine/src/cmd/file_thumbnail.rs", "a design's thumbnail picture"),
+    ("crates/engine/src/thumbnail.rs", "a design's thumbnail picture"),
     ("crates/engine/src/cmd/mesh.rs", "mesh bodies: repair, decimate and inspect imported meshes"),
     ("crates/engine/src/cmd/render", "rendered pictures"),
     ("crates/engine/src/cmd/render.rs", "rendered pictures"),
@@ -50,6 +50,10 @@ pub const SKIPPED_MODULES: &[(&str, &str)] = &[
     ("crates/engine/src/cmd/surface_analysis.rs", "view analyses: zebra, draft and curvature shading of the display mesh"),
     ("crates/engine/src/cosmetic_threads.rs", "cosmetic thread hatching drawn on the displayed triangles"),
     ("crates/engine/src/drawing_view_lines.rs", "a drawing's view lines and their counts, from display meshes"),
+    (
+        "crates/engine/src/forms_prototype/extrusion_preview.rs",
+        "display-only extrusion feedback; authored extrusion is computed and accepted separately",
+    ),
     ("crates/engine/src/fuzz.rs", "the fuzz harness, which frames what it built"),
     ("crates/engine/src/mesh_lines/meshes.rs", "a drawing's view lines from display meshes"),
     ("crates/engine/src/mesh_lines/scene.rs", "a drawing's hidden-line occlusion over display meshes"),
@@ -60,7 +64,6 @@ pub const SKIPPED_MODULES: &[(&str, &str)] = &[
     ("crates/engine/src/slicer_files.rs", "the mesh export a 3D-printing slicer opens"),
     ("crates/engine/src/snap.rs", "the pointer's snap preview over the display mesh"),
     ("crates/engine/src/view.rs", "the viewport's meshes, edges and highlights"),
-    ("crates/kernel/src/mesh_convert.rs", "mesh bodies: turning a mesh body into a solid"),
     ("crates/kernel/src/meshbody.rs", "mesh bodies"),
     ("crates/kernel/src/native/preview.rs", "a feature's preview mesh"),
     ("crates/kernel/src/polybool.rs", "mesh bodies: booleans of a body with a closed triangle mesh"),
@@ -93,16 +96,25 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/doc/src/eval.rs:build_import_mesh", "mesh bodies: a mesh import's triangles"),
     ("crates/doc/src/eval.rs:feature_json", "fingerprints feature inputs; triangles are only embedded mesh-body source data"),
     ("crates/doc/src/eval.rs:mesh_content_digest", "mesh-body imports: hashes source arrays without geometric classification"),
+    ("crates/doc/src/forms/profile.rs:Profile::display_with_body", "the fitted CAD surface's display mesh and editable guide drawing"),
+    ("crates/doc/src/forms/profile.rs:Profile::preview", "the editable Surface guide grid's preview mesh and picking index"),
+    ("crates/doc/src/forms/profile/partition.rs:display_mesh", "the Surface display's skin triangles and logical guide drawing"),
     ("crates/doc/src/placement_reuse.rs:same_feature", "mesh bodies: compares imported mesh source-array identities"),
     ("crates/doc/src/project3d.rs:flat_outline", "mesh bodies: the flat patch of an imported mesh's triangles that a face pick on it means"),
     ("crates/engine/src/cmd/component_link.rs:session_bodies", "mesh bodies: copies a linked mesh body's data"),
     ("crates/engine/src/cmd/file.rs:mesh_data", "mesh bodies: copies a linked mesh body's data"),
     ("crates/engine/src/cmd/file.rs:saved_preview", "the preview picture saved in a design"),
+    ("crates/engine/src/cmd/forms_prototype/blend/surface.rs:bodies", "Blender surface export's triangle meshes of evaluated CAD bodies"),
+    (
+        "crates/engine/src/cmd/package_flatten.rs:mesh_base",
+        "mesh bodies: File > Package without history keeps a body the user chose as a mesh, as the mesh exports write it",
+    ),
     ("crates/engine/src/cmd/plugin.rs:mesh", "a plugin's model.mesh export: a bounded copy of a body's display tessellation"),
     ("crates/kernel/src/body.rs:Body::classify_point", "mesh bodies: its mesh-body branch (a B-rep is classified by SMLib)"),
     ("crates/kernel/src/body.rs:Body::mesh_untimed", "the mesher: a body's tessellation"),
     ("crates/kernel/src/body.rs:Body::retained_bytes", "the evaluation cache's memory estimate"),
     ("crates/kernel/src/body.rs:Body::unmeshed_faces", "the mesher's report of faces it left out"),
+    ("crates/kernel/src/loopback.rs:Loopback::tessellate", "the loopback kernel's display tessellation of a body it holds"),
     ("crates/kernel/src/step_in/records.rs:mesh_part", "mesh bodies: an imported part given as triangles, checked and made a mesh body"),
 ];
 
@@ -127,6 +139,7 @@ fn site_uses(call: &Call, model_body: bool) -> Option<&'static str> {
         (Call::Function { .. }, "body_box") => Some("body_box()"),
         (Call::Function { .. }, "reference_mesh") => Some("reference_mesh()"),
         (Call::Function { .. }, "closest_on_triangle") => Some("closest_on_triangle()"),
+        (Call::Method { args: 0, .. }, "triangle_indices") => Some(".triangle_indices()"),
         (Call::Field { .. }, "triangles") => Some(".triangles"),
         _ => None,
     }
@@ -604,6 +617,10 @@ mod tests {
         std::fs::write(src.join("eval/nested.rs"), "fn hit(b: &Body) { b.mesh(&t); }").unwrap();
         std::fs::write(src.join("tests.rs"), "fn fixture(b: &Body) { b.mesh(&t); }").unwrap();
         std::fs::write(root.join("crates/engine/src/lib.rs"), "").unwrap();
+        for feature in ["crates/features-drawing", "crates/features-plastic"] {
+            std::fs::create_dir_all(root.join(feature).join("src")).unwrap();
+            std::fs::write(root.join(feature).join("src/lib.rs"), "").unwrap();
+        }
         std::fs::write(root.join("crates/kernel/src/lib.rs"), "mod tess;").unwrap();
         std::fs::write(root.join("crates/kernel/src/tess/mod.rs"), "fn mesher(b: &Body) { b.mesh_plan(&t); }").unwrap();
         let found = scan_skipping(&root, &[("crates/kernel/src/tess", "the mesher")], &[]).unwrap();
