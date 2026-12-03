@@ -1636,6 +1636,7 @@ mod tests {
     use solidcore::geom::extent2d::Extent2d;
     use solidcore::math::EFF_ZERO_SQRT;
     use std::collections::BTreeMap;
+    use solidcore::math::det;
 
     /// The generator segment's start, its direction, the sweep vector and the plane of
     /// `gen1053`, from its inputs.
@@ -1806,7 +1807,7 @@ mod tests {
             let BuildIn::Canonical { vec } = &surf.build else {
                 panic!("expected the canonical sweep vector");
             };
-            let (sin, cos) = d[usize::from(end)].to_radians().sin_cos();
+            let (sin, cos) = det::sin_cos(d[usize::from(end)].to_radians());
             v3(*c) + v3(*x) * (*r * cos) + v3(*y) * (*r * sin) + v3(*vec) * height
         }
 
@@ -2806,8 +2807,13 @@ mod tests {
     /// component, except in these known rows (tangency-labs/solidcraft#18488):
     /// - `gen0197`, `gen0401`, `gen0467`, `gen0510`: the intersector splits one component
     ///   at a knot line of a degree-1 profile, and the pieces meet end to end on it;
-    /// - `gen0188`, `gen1119`: curves 1 and 2 end inside both domains, with an arc of their
-    ///   component in no curve between them (main leaves the same arc uncovered).
+    /// - `gen0188`: curves 1 and 2 end inside both domains, with an arc of their component
+    ///   in no curve between them (main leaves the same arc uncovered).
+    ///
+    /// `gen1119` had the same gap until #22991: the extrusion's drops along that arc
+    /// settled 3e-3 to 2.3e-2 off it, where a foot within 4e-5 lies on another part of the
+    /// profile. Its curve 1 now runs the whole arc, from the extrusion's `u = 0` edge back
+    /// to it, and is certified as its own component.
     #[test]
     fn moved_count_rows_are_certified_components() {
         let each = |n: usize| -> Vec<Vec<usize>> { (0..n).map(|i| vec![i]).collect() };
@@ -2822,6 +2828,7 @@ mod tests {
             ("gen0874", each(3), vec![]),
             ("gen1055", each(1), vec![]),
             ("gen1107", each(2), vec![]),
+            ("gen1119", each(2), vec![]),
             ("gen1140", each(2), vec![]),
             ("global_cylinder_class", each(2), vec![]),
             ("gen0197", vec![vec![0, 1]], vec![]),
@@ -2829,7 +2836,6 @@ mod tests {
             ("gen0467", vec![vec![0, 1]], vec![]),
             ("gen0510", vec![vec![0, 1]], vec![]),
             ("gen0188", each(1), vec![1, 2]),
-            ("gen1119", each(1), vec![1, 2]),
         ];
         for (name, chains, open) in rows {
             let k = Kernel::default();

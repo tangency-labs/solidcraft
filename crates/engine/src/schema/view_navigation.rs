@@ -318,6 +318,29 @@ pub struct BrowserTreeResult {
     pub param_warnings: Vec<String>,
 }
 
+/// `view.timeline`: show or hide the History timeline bar with the design's features. A window
+/// setting the app keeps: not saved with the design, not an undo step, and it never opens a dialog.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimelinePanelParams {
+    /// True shows the History timeline bar, false hides it; omitted toggles it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub visible: Option<bool>,
+}
+
+/// What `view.timeline` returns: the request echoed. The window applies it to the History timeline
+/// bar and the design is not changed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TimelinePanelResult {
+    /// The requested state; absent when the call asked to toggle it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Validated request and echoed result of `view.render_select`.
 #[derive(Debug, Serialize)]
 pub struct RenderSelect {
@@ -1148,3 +1171,35 @@ fn stage_required(schema: &mut Schema) {
 #[cfg(test)]
 #[path = "view_navigation_tests.rs"]
 mod tests;
+
+/// Select a ground-shadow style, or retain the existing on/off/toggle request.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroundShadowParams {
+    /// A style choice is used instead of the legacy visibility flag.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GroundShadowMode")]
+    pub mode: Option<GroundShadowMode>,
+    /// True shows the stored style, false hides it; omitted toggles visibility.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub on: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GroundShadowMode {
+    Off,
+    Ellipse,
+    Projected,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GroundShadowReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<GroundShadowMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

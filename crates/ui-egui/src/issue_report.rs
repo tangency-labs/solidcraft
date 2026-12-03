@@ -150,6 +150,8 @@ pub struct Draft {
     /// Said with the next screenshot: the technical details were rebuilt for it.
     rebuilt: Option<&'static str>,
     pub note: String,
+    /// What became of saving the design for the report (#6878).
+    design_note: String,
     source_signature: u64,
     /// The description has taken the focus it gets on opening; Continue finding it empty clears
     /// this, so it takes the focus once more (#7190).
@@ -189,6 +191,7 @@ impl Draft {
             built_body: String::new(),
             rebuilt: None,
             note: String::new(),
+            design_note: String::new(),
             source_signature,
             focus_requested: false,
             missing_description: false,
@@ -602,6 +605,7 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
     let what = match kind {
         Some("command_panic") => "An internal error stopped a command (the design was left unchanged)",
         Some("kernel_panic_recovered") => "The geometry kernel hit an internal error (caught; the operation failed)",
+        Some("device_lost_recovered") => "The graphics device was lost and SolidCraft made a new one (nothing closed)",
         Some("unclean_exit") => "An earlier SolidCraft session ended without recording a clean exit",
         _ => "SolidCraft hit an internal error",
     };
@@ -669,7 +673,7 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
 
 /// Open a reviewed draft for a crash report (no screenshot: the view shows nothing of it).
 pub fn begin_crash(app: &mut SolveApp, ctx: &egui::Context, report: &serde_json::Value) {
-    if keep_open_draft(app, true) {
+    if refused(app) || keep_open_draft(app, true) {
         return;
     }
     if app.issue_report.draft.is_none() {
@@ -724,7 +728,7 @@ pub fn draft_url(title: &str, body: &str) -> (String, bool) {
 }
 
 pub fn begin(app: &mut SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::Dialog>, error: Option<&str>) {
-    if keep_open_draft(app, dialog.is_some() || error.is_some()) {
+    if refused(app) || keep_open_draft(app, dialog.is_some() || error.is_some()) {
         return;
     }
     if app.issue_report.draft.is_none() {
@@ -735,12 +739,28 @@ pub fn begin(app: &mut SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::D
     capture(app, ctx, dialog);
 }
 
+/// The organization's policy turns problem reports off (`AllowProblemReports` = 0): no report
+/// opens, to the ticket server or GitHub, and the status bar says where the details are instead.
+pub(crate) fn refused(app: &mut SolveApp) -> bool {
+    if app.policy.allows("problem_reports") {
+        return false;
+    }
+    app.set_status(tr!("policy.reports_off").to_string(), true);
+    true
+}
+
+/// An error toast offers Report… only where a report can open: tickets work here, and the
+/// organization's policy hasn't turned problem reports off.
+pub fn toast_offers_report(app: &SolveApp) -> bool {
+    app.policy.allows("problem_reports") && ticket::enabled(app)
+}
+
 /// Reopening must not replace the reviewed context or the typing waiting for its screenshot.
 fn keep_open_draft(app: &mut SolveApp, new_context: bool) -> bool {
     let state = &mut app.issue_report;
     let Some(draft) = state.draft.as_mut() else { return false };
     if new_context {
-        draft.note = solidcraft_ui_text::tr("ui.report_finish_current").to_string();
+        draft.note = tr!("ui.report_finish_current").to_string();
     }
     true
 }
@@ -1061,6 +1081,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::sketch3d::drag_end();
         crate::drag_snap::clear();
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_move_triad"));
+        crate::gizmo::cancel(ctx, egui::Id::unique("sc_transform_face_triad"));
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_occ_triad"));
         if let Some(focus) = app.issue_report.cad_focus.take() {
             ctx.memory_mut(|m| m.request_focus(focus));
@@ -1082,9 +1103,51 @@ mod tests {
     fn combine(app: &mut SolveApp) {
         app.start("solid.combine");
         let dialog = app.dialog.as_mut().unwrap();
-        dialog.kind = dialogs::Kind::Combine { operation: 2, keep_tools: true };
+        dialog.kind = dialogs::Kind::Combine {
+            operation: 2,
+            keep_tools: true,
+            offset: "0 mm".into(),
+            round_edges: false,
+            picked_faces: false,
+            radius: String::new(),
+            placement: Default::default(),
+        };
         dialog.inputs.get_mut(0).unwrap().items = vec![Sel::Body { name: "Stock".into() }];
         dialog.inputs.get_mut(1).unwrap().items = vec![Sel::Body { name: "Cutter".into() }];
+    }
+
+    /// An organization's policy that turns problem reports off (#10260): no report opens, from the
+    /// app bar, a failed operation, a crash or an agent, and the status bar says where to look.
+    #[test]
+    fn a_policy_that_turns_problem_reports_off_opens_no_report() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = crate::policy::Policy::from_json(r#"{"AllowProblemReports": 0}"#);
+        let ctx = h.ctx.clone();
+        begin(&mut h.app, &ctx, None, Some("Fillet failed"));
+        assert!(h.app.issue_report.draft.is_none(), "no report opens");
+        let (text, _, error) = h.app.status.clone().unwrap_or_default();
+        assert!(error && text.contains("Copy diagnostic information"), "{text}");
+        h.app.status = None;
+        begin_crash(&mut h.app, &ctx, &json!({"id": "crash-1", "message": "boom"}));
+        assert!(h.app.issue_report.draft.is_none(), "no crash report opens either");
+        assert!(h.app.status.is_some());
+        // AllowProblemReports = 1 leaves it as it was.
+        h.app.policy = crate::policy::Policy::from_json(r#"{"AllowProblemReports": 1}"#);
+        begin(&mut h.app, &ctx, None, Some("Fillet failed"));
+        assert!(h.app.issue_report.draft.is_some());
+    }
+
+    /// With problem reports turned off, a failed operation's toast offers no Report… (#10260).
+    #[test]
+    fn an_error_toast_offers_report_only_while_the_policy_allows_reports() {
+        let (mut app, _, _, _) = ticket_app(true, None);
+        assert!(toast_offers_report(&app));
+        app.policy = crate::policy::Policy::from_json(r#"{"AllowProblemReports": 0}"#);
+        assert!(!toast_offers_report(&app), "no Report… while the policy turns reports off");
+        app.policy = crate::policy::Policy::from_json(r#"{"AllowProblemReports": 1}"#);
+        assert!(toast_offers_report(&app));
     }
 
     fn click_commands(h: &mut crate::scenario::Harness, label: &str) -> Vec<egui::OutputCommand> {
@@ -1875,6 +1938,45 @@ mod tests {
         assert!(h.app.issue_report.draft.as_ref().unwrap().image.is_none());
         assert!(h.widget("Screenshot removed from this draft.").is_some());
         assert!(h.widget("Report text copied. Paste it into GitHub and submit your report there.").is_some());
+    }
+
+    /// #6878: Save design… writes the whole design as one `.json` file for the report, a copy:
+    /// the open design keeps its own file and nothing goes on the undo stack.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn issue_report_save_design_writes_a_copy_to_attach() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":10,"width":20,"height":30,"body_name":"Stock"})).unwrap();
+        h.app.session.doc_mut().name = "Bracket: v2".into();
+        let path = h.dir.join("bracket-report.json");
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+            assert_eq!(name, "Bracket_ v2.json", "named after the design, without characters files can't hold");
+            assert_eq!(extensions, &["json"]);
+            Box::pin(std::future::ready(Some(chosen.clone())))
+        }));
+        h.app.issue_report.draft = Some(draft_for(&h.app, None, None));
+        h.frames(16);
+        assert!(h.widget("Design (optional)").is_some());
+        let before = (h.app.session.path.clone(), h.app.session.undo.len());
+        click_commands(&mut h, "Save design…");
+        assert!(h.widget("Design saved. Drag the .json file into the GitHub draft to attach it.").is_some());
+        assert_eq!((h.app.session.path.clone(), h.app.session.undo.len()), before, "a copy: the design keeps its file");
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert!(reopened.model.state().body("Stock").is_some(), "the saved design holds the body");
+        let volume = reopened.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
+    }
+
+    #[test]
+    fn design_file_stems_are_safe_file_names() {
+        assert_eq!(form::design_file_stem("Battery Caddy"), "Battery Caddy");
+        assert_eq!(form::design_file_stem("a/b\\c:d*e?f\"g<h>i|j"), "a_b_c_d_e_f_g_h_i_j");
+        assert_eq!(form::design_file_stem("  ..  "), "solidcraft-design");
+        assert_eq!(form::design_file_stem(""), "solidcraft-design");
+        assert_eq!(form::design_file_stem(&"x".repeat(200)).len(), 80);
     }
 
     #[test]
@@ -2958,6 +3060,32 @@ mod tests {
         assert!(app.session.log.iter().any(|l| l.contains("Problem report: opened in the browser")), "each step is in the log");
     }
 
+    /// The same report sent again within half an hour makes no second draft: the first one's page
+    /// is offered instead (#21201). Another title, or the same report after the half hour, is sent.
+    #[test]
+    fn ticket_report_sent_again_offers_the_earlier_draft() {
+        let (mut app, _, requests, _) = ticket_app(true, None);
+        let ctx = crate::fonts::test_context();
+        let drafts = |requests: &Requests| requests.lock().unwrap().iter().filter(|r| r.url.ends_with("/api/drafts")).count();
+        let report = || payload::build(&form(), payload::Ticks { design: true, ..Default::default() }, &evidence_with_design(), "t");
+        tickets::send(&mut app, report());
+        frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+        assert_eq!((drafts(&requests), app.tickets.outcome.clone()), (1, Some(tickets::Outcome::Opened(draft_page()))));
+        tickets::send(&mut app, report());
+        assert!(app.tickets.sending.is_none(), "nothing is sent");
+        assert_eq!((drafts(&requests), app.tickets.outcome.clone()), (1, Some(tickets::Outcome::AlreadySent(draft_page()))));
+        let other = payload::Form { title: "Shell fails".into(), ..form() };
+        tickets::send(&mut app, payload::build(&other, payload::Ticks::default(), &evidence_with_design(), "t"));
+        frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+        assert_eq!(drafts(&requests), 2, "another report is sent");
+        for sent in &mut app.tickets.sent {
+            sent.at_ms -= tickets::REPEAT_WINDOW_MS;
+        }
+        tickets::send(&mut app, report());
+        frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+        assert_eq!((drafts(&requests), app.tickets.outcome.clone()), (3, Some(tickets::Outcome::Opened(draft_page()))));
+    }
+
     #[test]
     fn ticket_report_made_offline_is_kept_and_sent_on_retry() {
         let dir = temp_dir("queue");
@@ -3068,10 +3196,55 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(drafts[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["title"], "The sketch dimension box covers the value");
         // The dialog is now the Thanks box, with the link.
-        assert!(h.widget(solidcraft_ui_text::tr("report.thanks")).is_some(), "Thanks is shown");
-        assert!(h.widget(solidcraft_ui_text::tr("report.copy_link")).is_some() && h.widget(solidcraft_ui_text::tr("report.open_again")).is_some());
+        assert!(h.widget(solidcraft_ui_text::tr_by_id("report.thanks")).is_some(), "Thanks is shown");
+        assert!(
+            h.widget(solidcraft_ui_text::tr_by_id("report.copy_link")).is_some()
+                && h.widget(solidcraft_ui_text::tr_by_id("report.open_again")).is_some()
+        );
         assert!(crate::scenario::handle_at("dialog:ok").is_none(), "no Send any more");
-        assert_eq!(ticket::title_or_default("", ""), solidcraft_ui_text::tr("report.default_title"));
+        assert_eq!(ticket::title_or_default("", ""), solidcraft_ui_text::tr_by_id("report.default_title"));
+    }
+
+    #[test]
+    fn ticket_report_footer_close_closes_it_on_the_form_and_after_sending() {
+        // The footer Close does what the header X does (#24685): on the form and on Thanks.
+        let close = |h: &mut crate::scenario::Harness| {
+            h.frames(2);
+            let at = crate::scenario::handle_at("dialog:cancel").expect("Close is drawn");
+            click_commands_at(h, [f64::from(at.x), f64::from(at.y)]);
+            h.frames(2);
+        };
+        let (mut h, _) = report_harness();
+        close(&mut h);
+        assert!(h.app.issue_report.draft.is_none(), "Close on the form closes the report");
+
+        let send = |h: &mut crate::scenario::Harness| {
+            h.app.issue_report.draft.as_mut().unwrap().ticket.as_mut().unwrap().form.title = "Fillet fails".into();
+            h.frames(2);
+            let ok = crate::scenario::handle_at("dialog:ok").expect("Send is drawn");
+            click_commands_at(h, [f64::from(ok.x), f64::from(ok.y)]);
+        };
+        // A server that never answers keeps the report sending.
+        let (mut h, _) = report_harness();
+        let waiting: Arc<Mutex<Vec<std::sync::mpsc::Sender<tickets::Reply>>>> = Arc::default();
+        let held = waiting.clone();
+        h.app.services.tickets_http = Some(Arc::new(move |_, done| held.lock().unwrap().push(done)));
+        send(&mut h);
+        assert!(h.app.tickets.sending.is_some(), "still sending");
+        close(&mut h);
+        assert!(h.app.issue_report.draft.is_none(), "Close while sending closes the report");
+
+        let (mut h, _) = report_harness();
+        send(&mut h);
+        for _ in 0..200 {
+            if h.app.tickets.sending.is_none() {
+                break;
+            }
+            h.frame();
+        }
+        assert!(h.widget(solidcraft_ui_text::tr_by_id("report.thanks")).is_some(), "Thanks is shown");
+        close(&mut h);
+        assert!(h.app.issue_report.draft.is_none(), "Close on Thanks closes the report");
     }
 
     #[test]
@@ -3083,8 +3256,11 @@ mod tests {
         click_commands_at(&mut h, [f64::from(ok.x), f64::from(ok.y)]);
         h.frames(10);
         assert!(matches!(h.app.tickets.outcome, Some(tickets::Outcome::Failed(_))));
-        assert!(h.widget(solidcraft_ui_text::tr("report.error_title")).is_some(), "the error is shown");
-        assert!(h.widget(solidcraft_ui_text::tr("report.retry")).is_some() && h.widget(solidcraft_ui_text::tr("report.copy_details")).is_some());
+        assert!(h.widget(solidcraft_ui_text::tr_by_id("report.error_title")).is_some(), "the error is shown");
+        assert!(
+            h.widget(solidcraft_ui_text::tr_by_id("report.retry")).is_some()
+                && h.widget(solidcraft_ui_text::tr_by_id("report.copy_details")).is_some()
+        );
         assert_eq!(requests.lock().unwrap().iter().filter(|r| r.url.ends_with("/api/drafts")).count(), 1);
     }
 
@@ -3097,7 +3273,7 @@ mod tests {
         let ctx = crate::fonts::test_context();
         help::run(&mut app, &ctx, "report");
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.issue_report.draft.as_ref().unwrap().ticket.is_none(), "the GitHub draft, shown");
 
         let (mut app, _, _, _) = ticket_app(true, None);
@@ -3105,7 +3281,7 @@ mod tests {
         assert!(ticket::enabled(&app));
         help::run(&mut app, &ctx, "report");
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         let t = app.issue_report.draft.as_ref().unwrap().ticket.as_ref().unwrap();
         assert!(t.ticks == payload::Ticks::default() && t.form.app == "solidcraft" && !t.from_failure && t.form.title.is_empty());
         app.issue_report.draft = None;
@@ -3119,7 +3295,7 @@ mod tests {
         let t = ticket::new_ticket(&mut app, &draft, None);
         assert!(t.from_failure && t.form.kind == payload::Kind::Bug);
         assert!(t.form.title.contains(error.lines().next().unwrap()), "{}", t.form.title);
-        assert!(t.form.description.contains("**Error:**") && t.form.description.contains(solidcraft_ui_text::tr("report.trying_to_do")));
+        assert!(t.form.description.contains("**Error:**") && t.form.description.contains(solidcraft_ui_text::tr_by_id("report.trying_to_do")));
 
         // The preference brings back the GitHub draft for every report; the link for one.
         app.preferences.report_on_github = true;
@@ -3129,7 +3305,7 @@ mod tests {
         draft.github = true;
         app.issue_report.draft = Some(draft);
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.issue_report.draft.as_ref().unwrap().ticket.is_none(), "the GitHub draft, as before");
     }
 
@@ -3217,7 +3393,7 @@ mod tests {
         let id = reply["report"].as_str().unwrap().to_string();
         frames_until(&mut app, &ctx, |a| a.issue_report.draft.is_some());
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert_eq!(agent_status(&mut app, &id)["status"], "awaiting_user");
         assert!(requests.lock().unwrap().iter().all(|r| !r.url.contains("/api/drafts") && !r.url.contains("/api/uploads")), "nothing sent");
         let ticket = app.issue_report.draft.as_ref().unwrap().ticket.as_ref().unwrap();
@@ -3252,7 +3428,7 @@ mod tests {
     #[test]
     fn ticket_report_review_fixes_hold() {
         use tickets::api::{allowed_url, answer, on_server};
-        // A crash report is offered, never ticked to start with.
+        // A crash report's details are offered ticked; the design is not.
         let (mut app, _, _, _) = ticket_app(true, None);
         let ctx = crate::fonts::test_context();
         begin_crash(
@@ -3262,7 +3438,21 @@ mod tests {
         );
         let draft = app.issue_report.draft.take().unwrap();
         let t = ticket::new_ticket(&mut app, &draft, None);
-        assert!(t.evidence.crash.is_some() && !t.ticks.crash && !t.ticks.design);
+        assert!(t.evidence.crash.is_some() && t.ticks.crash && !t.ticks.design);
+        // Building the report is what Submit does: ticked, the crash report's JSON goes (never a
+        // minidump); unticked, nothing of it, and the consent record says so.
+        let crash_form = payload::Form { title: "Crash".into(), ..Default::default() };
+        let ticked = payload::build(&crash_form, t.ticks, &t.evidence, "test");
+        assert!(ticked.files.iter().any(|f| f.kind == "crash" && f.name == "crash-c1.json"), "{:?}", ticked.files);
+        assert!(ticked.files.iter().all(|f| !f.name.ends_with(".dmp")), "the minidump stays local");
+        assert!(ticked.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("crash")));
+        let unticked = payload::build(&crash_form, payload::Ticks { crash: false, ..t.ticks }, &t.evidence, "test");
+        assert!(unticked.files.iter().all(|f| f.kind != "crash"), "{:?}", unticked.files);
+        assert!(!unticked.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("crash")));
+        // A crash report that names its run gets that run's log or none, never this run's instead.
+        let named = json!({"id": "c2", "kind": "command_panic", "message": "boom", "run": {"pid": 1, "start": "2020-01-01T00:00:00Z"}});
+        let evidence = ticket::evidence(&app, None, None, Some(("c2".into(), named.to_string())));
+        assert!(evidence.log.is_empty(), "{:?}", evidence.log);
         assert_eq!(t.evidence.failing.as_ref().and_then(|f| f.origin.as_deref()), Some("app"), "from the crash's kind");
 
         // Only a refusal of the report itself is final; a busy or broken server is tried again.
@@ -3479,6 +3669,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Each start keeps the last few runs' logs, not one (`log_file::rotate`): two failed starts
+    /// and the safe-mode start after them still leave the first failure's log. The oldest go first,
+    /// past `KEEP` runs or past `MAX_KEPT_BYTES`.
+    #[test]
+    fn ticket_report_logs_of_several_failed_starts_are_kept() {
+        use crate::log_file::{FILE, KEEP, MAX_KEPT_BYTES, previous_name, rotate};
+        let dir = temp_dir("log-rotate");
+        std::fs::create_dir_all(&dir).unwrap();
+        for run in 0..KEEP + 2 {
+            rotate(&dir);
+            std::fs::write(dir.join(FILE), format!("run {run}\n")).unwrap();
+        }
+        let last = KEEP + 1;
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), format!("run {last}\n"));
+        for n in 1..=KEEP {
+            assert_eq!(std::fs::read_to_string(dir.join(previous_name(n))).unwrap(), format!("run {}\n", last - n), "{}", previous_name(n));
+        }
+        assert!(!dir.join(previous_name(KEEP + 1)).exists(), "no more than KEEP earlier runs");
+        // Big older logs: the oldest go until the rest fit.
+        let big = "x".repeat(usize::try_from(MAX_KEPT_BYTES / 3).unwrap());
+        for _ in 0..KEEP {
+            rotate(&dir);
+            std::fs::write(dir.join(FILE), &big).unwrap();
+        }
+        rotate(&dir);
+        let older: u64 = (2..=KEEP).filter_map(|n| std::fs::metadata(dir.join(previous_name(n))).ok()).map(|m| m.len()).sum();
+        assert!(older <= MAX_KEPT_BYTES, "{older} bytes");
+        assert!(dir.join(previous_name(1)).exists() && dir.join(previous_name(2)).exists(), "the newest stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash report's log is the crashed run's own, found by the run it names, even after more
+    /// starts: not this run's, nor the run before's.
+    #[test]
+    fn ticket_report_crash_log_is_the_crashed_runs_own() {
+        use crate::log_file::{FILE, previous_name, run_header, run_tail_in};
+        let dir = temp_dir("log-run");
+        std::fs::create_dir_all(&dir).unwrap();
+        let crashed = format!("{}\ncrashed 1\ncrashed 2\n", run_header(4242, "2026-11-27T10:00:01Z"));
+        std::fs::write(dir.join(previous_name(3)), crashed).unwrap();
+        std::fs::write(dir.join(previous_name(2)), format!("{}\nfailed again\n", run_header(4243, "2026-11-27T10:01:00Z"))).unwrap();
+        std::fs::write(dir.join(previous_name(1)), format!("{}\nsafe mode\n", run_header(4244, "2026-11-27T10:02:00Z"))).unwrap();
+        // Two windows' processes in one file (Windows refused the move): only the run's own lines.
+        let now = format!("{}\nthis run\n{}\nanother window\n", run_header(5000, "2026-11-27T10:03:00Z"), run_header(4242, "2026-11-20T10:00:00Z"));
+        std::fs::write(dir.join(FILE), now).unwrap();
+        // The crash journal starts a moment after the log.
+        assert_eq!(run_tail_in(&dir, 4242, "2026-11-27T10:00:03Z", 500, 1 << 20).unwrap(), ["crashed 1", "crashed 2"]);
+        assert_eq!(run_tail_in(&dir, 5000, "2026-11-27T10:03:00Z", 500, 1 << 20).unwrap(), ["this run"]);
+        assert_eq!(run_tail_in(&dir, 4242, "2026-11-27T10:00:03Z", 1, 1 << 20).unwrap(), ["crashed 2"], "the end of it");
+        assert_eq!(run_tail_in(&dir, 4242, "2026-11-28T10:00:03Z", 500, 1 << 20), None, "same process number, another day");
+        assert_eq!(run_tail_in(&dir, 9, "2026-11-27T10:00:03Z", 500, 1 << 20), None);
+        assert_eq!(run_tail_in(&dir, 4242, "yesterday", 500, 1 << 20), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A report about a crash says which GPU, driver and graphics API the run that crashed had,
+    /// not the safe-mode start that sends it; that start's stay beside it as `reported_from`.
+    #[test]
+    fn ticket_report_about_a_crash_names_the_crashed_runs_graphics() {
+        let report = json!({
+            "app": {"version": "0.50.0"},
+            "system": {"environment": "Renderer: Vulkan Intel(R) UHD Graphics 620 (IntegratedGpu, driver Intel Corporation 31.0.101.2111)"},
+        });
+        let mut fields = serde_json::Map::new();
+        fields.insert("renderer".into(), json!("GPU"));
+        fields.insert("gpu".into(), json!("Microsoft Basic Render Driver (Dx12, Cpu)"));
+        fields.insert("graphics_api".into(), json!("dx12"));
+        let mut text = "SolidCraft 0.51.0\nRenderer: GPU, Microsoft Basic Render Driver (Dx12, Cpu)\nGraphics API: dx12\n".to_string();
+        ticket::crashed_system(&report, &mut fields, &mut text);
+        assert_eq!(fields["gpu"], json!("Intel(R) UHD Graphics 620 (Vulkan, IntegratedGpu)"));
+        assert_eq!(fields["graphics_api"], json!("vulkan"));
+        assert_eq!(fields["renderer"], json!("GPU"));
+        assert_eq!(fields["driver"], json!("Intel Corporation 31.0.101.2111"));
+        assert_eq!(fields["crashed_run"]["version"], json!("0.50.0"));
+        assert_eq!(fields["reported_from"]["gpu"], json!("Microsoft Basic Render Driver (Dx12, Cpu)"));
+        assert_eq!(
+            text,
+            "SolidCraft 0.51.0\n\
+             Renderer: GPU, Intel(R) UHD Graphics 620 (Vulkan, IntegratedGpu), driver Intel Corporation 31.0.101.2111 (the run that crashed)\n\
+             Graphics API: vulkan (the run that crashed)\n\
+             Reported from: GPU, Microsoft Basic Render Driver (Dx12, Cpu), dx12\n",
+            "one set of graphics lines, the crashed run's; this run's only as reported from"
+        );
+        // A crash report without a renderer leaves this start's as they are.
+        let (mut same, mut said) = (fields.clone(), text.clone());
+        ticket::crashed_system(&json!({"system": {"environment": ""}}), &mut same, &mut said);
+        assert_eq!((same, said), (fields, text));
+    }
+
     /// The error in a report's title and description is cut at a word, with "…", never mid-word
     /// ("…Surface Natur"); the whole error stays in the failed operation's details.
     #[test]
@@ -3510,7 +3789,7 @@ mod tests {
     #[test]
     fn ticket_report_drops_the_unanswered_question() {
         crate::i18n::install();
-        let q = solidcraft_ui_text::tr("report.trying_to_do");
+        let q = solidcraft_ui_text::tr_by_id("report.trying_to_do");
         let template = format!("**Failed:** Fillet (`solid.fillet`)\n**Error:** radius too large\n\n{q}\n");
         assert_eq!(ticket::without_unanswered(&template), "**Failed:** Fillet (`solid.fillet`)\n**Error:** radius too large\n");
         assert_eq!(ticket::without_unanswered(&format!("{template}  \n\n")), "**Failed:** Fillet (`solid.fillet`)\n**Error:** radius too large\n");
@@ -3524,7 +3803,7 @@ mod tests {
         let (mut app, _, _, _) = ticket_app(true, None);
         // Read again: making the app loads the message catalogs, which a test run alone in its
         // own process has not loaded before.
-        let q = solidcraft_ui_text::tr("report.trying_to_do");
+        let q = solidcraft_ui_text::tr_by_id("report.trying_to_do");
         let mut draft = draft_for(&app, None, Some("radius too large"));
         draft.title_prefix = "Fillet: ".into();
         let mut t = ticket::new_ticket(&mut app, &draft, None);
@@ -3534,5 +3813,64 @@ mod tests {
         let report = ticket::outgoing(&draft, &t);
         assert!(!report.ticket["body"].as_str().unwrap().contains(q), "{}", report.ticket["body"]);
         assert_ne!(report.ticket["title"].as_str(), Some(q));
+    }
+
+    #[test]
+    fn issue_report_attach_image_sends_the_persons_png_and_jpeg_and_refuses_anything_else() {
+        let (mut app, _, _, _) = ticket_app(true, None);
+        let mut draft = draft_for(&app, None, None);
+        let t = ticket::new_ticket(&mut app, &draft, None);
+        draft.ticket = Some(Box::new(t));
+        app.issue_report.draft = Some(draft);
+        let dir = temp_dir("image");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let png = [&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..], b"annotated"].concat();
+        let jpeg = [&[0xFF, 0xD8, 0xFF, 0xE0][..], b"photo"].concat();
+        ticket::attach_image(&mut app, &file("arrows.png", &png));
+        ticket::attach_image(&mut app, &file("photo.jpg", &jpeg));
+        // Named as a picture but not one, and a picture over the limit: neither is attached.
+        ticket::attach_image(&mut app, &file("notes.png", b"just text"));
+        let ticket = app.issue_report.draft.as_ref().unwrap().ticket.as_ref().unwrap();
+        assert!(ticket.image_refused.as_deref().is_some_and(|w| w.contains("notes.png")), "{:?}", ticket.image_refused);
+        let mut big = png.clone();
+        big.resize(payload::MAX_IMAGE_BYTES + 1, 0);
+        ticket::attach_image(&mut app, &file("huge.png", &big));
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Ok(path) = std::env::var("SOLIDCRAFT_REPORT_IMAGE_EVIDENCE") {
+            let ctx = crate::fonts::test_context();
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 1400.0));
+            let mut textures = Default::default();
+            for frame in 0..6 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| show(&mut app, ui.ctx()));
+                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                if frame == 5 {
+                    crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures).save(&path).unwrap();
+                }
+            }
+        }
+
+        // Sent as they are, as screenshots, with the consent saying so even with the view's own
+        // screenshot unticked.
+        let draft = app.issue_report.draft.as_mut().unwrap();
+        let mut ticket = draft.ticket.take().unwrap();
+        assert!(ticket.image_refused.as_deref().is_some_and(|w| w.contains("huge.png")));
+        ticket.ticks.screenshot = false;
+        let report = ticket::outgoing(draft, &ticket);
+        let sent: Vec<_> =
+            report.files.iter().filter(|f| f.kind == "screenshot").map(|f| (f.name.as_str(), f.content_type.as_str(), f.bytes.clone())).collect();
+        assert_eq!(sent, [("arrows.png", "image/png", png), ("photo.jpg", "image/jpeg", jpeg)]);
+        assert!(report.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("screenshot")));
+
+        // Taken off again: nothing of it is sent.
+        ticket.images.clear();
+        let report = ticket::outgoing(draft, &ticket);
+        assert!(report.files.iter().all(|f| f.kind != "screenshot"));
+        assert!(!report.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("screenshot")));
     }
 }

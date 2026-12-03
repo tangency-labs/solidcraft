@@ -7,6 +7,12 @@
 //! compared with a tolerance, and the tests run on whatever renderer the machine has (a GPU, a
 //! software adapter, or the CPU rasterizer), because they only ever compare two pictures this
 //! same CLI drew.
+//!
+//! The test that needs a PBR finish is drawn by the GPU alone: the CPU rasterizer draws no
+//! finish, so it skips without an adapter (`SOLIDCRAFT_REQUIRE_GPU=1` makes that a failure).
+// Test helpers outside #[test] functions print what they skip or measure; clippy.toml
+// `allow-print-in-tests` covers only #[test] functions and #[cfg(test)] code.
+#![allow(clippy::print_stderr)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -17,6 +23,20 @@ use serde_json::{Value, json};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 const SIZE: (u32, u32) = (200, 140);
+
+/// Whether pictures can be drawn on the GPU here: the CPU rasterizer draws no finish, so the
+/// test that needs one skips without an adapter (`SOLIDCRAFT_REQUIRE_GPU=1` makes that a
+/// failure).
+fn gpu() -> bool {
+    match solidcraft_viewport_gpu::capture::shared(solidcraft_gpu::env::policy().unwrap_or_else(|e| panic!("{e}"))) {
+        Ok(_) => true,
+        Err(e @ solidcraft_viewport_gpu::GpuError::NoAdapter(_)) if std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none() => {
+            eprintln!("skipping: {e}");
+            false
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
 
 /// A PNG's size and RGBA pixels.
 fn decode(png: &[u8]) -> (u32, u32, Vec<u8>) {
@@ -130,6 +150,34 @@ fn a_body_drawn_see_through_is_the_picture_of_the_same_appearance_assigned() {
     assert_same(&by_option, &dir.snapshot(&painted, "painted-script.png", &[]), "the same colour assigned by a script");
 }
 
+/// A finish is part of the appearance: a body with a metallic finish gives a different picture
+/// from the same body without one, as the modelling viewport shows the metal. An appearance
+/// without a finish changes nothing: the same body, in the colour it already has, gives the
+/// same picture.
+#[test]
+fn a_pbr_finish_changes_the_picture_and_an_appearance_without_one_does_not() {
+    if !gpu() {
+        return;
+    }
+    let dir = Scratch::new();
+    let plain = dir.script("plain.json", &[]);
+    // The body's own colour (#b0bac6), so the appearance changes nothing but its presence.
+    let same =
+        dir.script("same.json", &[json!({"command": "appearance.assign", "params": {"bodies": ["Target"], "color": "#b0bac6", "opacity": 1.0}})]);
+    let metal = dir.script(
+        "metal.json",
+        &[json!({
+            "command": "appearance.assign",
+            "params": {"bodies": ["Target"], "color": "#b0bac6", "opacity": 1.0, "pbr": {"metallic": 1.0, "roughness": 0.4, "dielectric_ior": 1.5}}
+        })],
+    );
+    let plain_png = dir.snapshot(&plain, "plain.png", &[]);
+    let same_png = dir.snapshot(&same, "same.png", &[]);
+    let metal_png = dir.snapshot(&metal, "metal.png", &[]);
+    assert_same(&same_png, &plain_png, "an appearance without a finish");
+    assert_differs(&metal_png, &same_png, "the finish was ignored");
+}
+
 #[test]
 fn body_and_tool_options_can_still_be_repeated() {
     let dir = Scratch::new();
@@ -174,6 +222,47 @@ fn a_tool_shows_through_the_bodies_around_it() {
     // A later --body overrides what --tool said.
     let overridden = dir.snapshot(&script, "override.png", &["--view", "front", "--tool", "Tool", "--body", "Tool:color=#2255cc"]);
     assert!(tool_pixels(&overridden) < 50, "--body after --tool decides the tool's colour");
+}
+
+/// `--tool NAME` also takes the name a part was given. `parts.insert` and `file.insert_step`
+/// name a *component*; the bodies inside it answer to names the part library made up, which the
+/// script asking for the picture has no way to know. Naming the part, or one of its placements,
+/// draws what that part draws.
+#[test]
+fn a_tool_named_by_an_inserted_part_draws_the_bodies_inside_it() {
+    let dir = Scratch::new();
+    // The pin in a component of its own, which is how an inserted part is stored: the component
+    // answers to the name it was given, the body inside keeps its own.
+    let in_component = dir.script(
+        "in-component.json",
+        &[
+            json!({"command": "component.from_bodies", "params": {"bodies": ["Tool"]}}),
+            json!({"command": "component.rename", "params": {"component": "Tool", "name": "Pin"}}),
+        ],
+    );
+    let by_body = dir.snapshot(&in_component, "by-body.png", &["--view", "front", "--tool", "Tool"]);
+    let by_part = dir.snapshot(&in_component, "by-part.png", &["--view", "front", "--tool", "Pin"]);
+    assert_same(&by_part, &by_body, "the part's name and the body inside it draw the same picture");
+    assert!(tool_pixels(&by_part) > 200, "the part is drawn solid: {} pixels", tool_pixels(&by_part));
+
+    // A part from the library, named: the case of the report, where no body name is in sight.
+    let step = dir.script(
+        "assembly-step.json",
+        &[json!({"command": "parts.insert", "params": {"family": "socket_head_cap_screw", "size": "M3", "length": 12, "point": [15, 0, 0], "name": "Motor screw"}})],
+    );
+    let plain = dir.snapshot(&step, "plain.png", &["--view", "front"]);
+    let shown = dir.snapshot(&step, "shown.png", &["--view", "front", "--tool", "Motor screw"]);
+    assert_differs(&shown, &plain, "--tool named the part but drew nothing");
+    assert_eq!(tool_pixels(&plain), 0, "nothing is the tool colour before the option");
+    assert!(tool_pixels(&shown) > 50, "the screw shows through the target: {} pixels", tool_pixels(&shown));
+
+    // An unknown name says what the design does have, parts included.
+    let output = dir.run(&step, "nothing.png", &["--tool", "Nowhere"]);
+    assert!(!output.status.success(), "a name the design doesn't have");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("no body `Nowhere`"), "{err}");
+    assert!(err.contains("Motor screw"), "the error names the parts too: {err}");
+    assert!(!dir.0.join("nothing.png").exists(), "a name that cannot be used writes no picture");
 }
 
 /// `--section` cuts the model where `inspect.section` would, and the same spec written as the

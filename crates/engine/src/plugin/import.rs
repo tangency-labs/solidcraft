@@ -22,18 +22,19 @@ pub struct FormatSlot {
     pub input_schema: Value,
     /// Export only: the export would read the design's plugin data (not passed yet).
     pub needs_plugin_data: bool,
+    pub output: ExportOutput,
     /// The installed package's folder.
     pub folder: String,
 }
 /// An import slot.
 pub type Importer = FormatSlot;
 
-/// Reads only `plugin.json` from a package folder, through the caller's file scope.
+/// Reads `plugin.json` and its layout files from a package folder, through the caller's file scope.
 pub(super) fn read_manifest(folder: &str) -> Result<Manifest> {
     let dir = Path::new(folder);
     let id = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let bytes = solidcraft_io::vfs::read(&dir.join("plugin.json").to_string_lossy(), MAX_MANIFEST_BYTES).map_err(|e| error(e.to_string()))?;
-    parse_manifest(&bytes, id)
+    parse_package_manifest(&bytes, id, dir)
 }
 
 /// The installed plugins' folders, by id: the plugins folder, plus packages inspected this session.
@@ -75,6 +76,7 @@ pub fn format_slots(session: &Session, kind: EntryKind) -> Vec<FormatSlot> {
                 extensions: entry.extensions.clone(),
                 input_schema: entry.input_schema.clone(),
                 needs_plugin_data: entry.needs_plugin_data,
+                output: entry.output,
                 folder: folder.clone(),
             });
         }
@@ -86,6 +88,31 @@ pub fn format_slots(session: &Session, kind: EntryKind) -> Vec<FormatSlot> {
 /// Every installed, enabled importer entry, sorted by id. Disabled plugins claim nothing.
 pub fn importers(session: &Session) -> Vec<Importer> {
     format_slots(session, EntryKind::Importer)
+}
+
+/// Whether the importer plugin a link names can read now, and which version of it is installed.
+pub struct ImporterStatus {
+    /// The installed plugin's version, when its manifest can be read.
+    pub installed_version: Option<String>,
+    /// Why it can't read: `not installed`, `turned off`, `unreadable` or `not offering that importer`.
+    pub problem: Option<&'static str>,
+}
+
+/// The state of the importer `format` of plugin `plugin`, from manifests alone: no plugin code runs.
+pub fn importer_status(session: &Session, plugin: &str, format: &str) -> ImporterStatus {
+    let folders = package_folders(session);
+    let Some(folder) = folders.get(plugin) else { return ImporterStatus { installed_version: None, problem: Some("not installed") } };
+    let installed_version = with_installed(session, folder, || read_manifest(folder)).ok().map(|m| m.version);
+    let problem = if session.disabled_plugins.contains(plugin) {
+        Some("turned off")
+    } else if installed_version.is_none() {
+        Some("unreadable")
+    } else if !importers(session).iter().any(|i| i.id == format && i.plugin_id == plugin) {
+        Some("not offering that importer")
+    } else {
+        None
+    };
+    ImporterStatus { installed_version, problem }
 }
 
 /// The slot of `kind` that `format` names, or else the one that claims `path`'s extension. Two
@@ -130,7 +157,7 @@ pub(super) fn checked_package(session: &mut Session, slot: &FormatSlot) -> Resul
         .into());
     }
     let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    host_limits_for(session, &package.manifest.id, &package.approval).check(&runtime.limits)?;
+    host_limits_for(session, &package.manifest.id, &package.approval).check_importer(&runtime.limits)?;
     Ok(package)
 }
 
@@ -158,7 +185,7 @@ pub fn open_filters(session: &Session) -> Vec<(String, Vec<String>)> {
 pub fn describe(session: &Session) -> Vec<ImporterInfo> {
     importers(session)
         .into_iter()
-        .map(|i| ImporterInfo { id: i.id, name: i.name, label: i.label, extensions: i.extensions, input_schema: i.input_schema })
+        .map(|i| ImporterInfo { id: i.id, name: i.name, label: i.label, extensions: i.extensions, input_schema: i.input_schema, output: None })
         .collect()
 }
 
@@ -167,16 +194,51 @@ pub fn describe(session: &Session) -> Vec<ImporterInfo> {
 pub fn import_file(session: &mut Session, importer: &Importer, path: &str, options: &Value) -> Result<ImportedDesign> {
     let consent = session.plugin_state.user.dialog_folders.take();
     let file = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
-    convert(session, importer, path, options, consent.as_ref()).map_err(super::messages::named(&importer.name, Some(&file)))
+    let requested_limits = super::messages::format_limits(session, &importer.folder);
+    convert(session, importer, path, options, consent.as_ref()).map_err(super::messages::named_with_limits(
+        &importer.name,
+        Some(&file),
+        false,
+        requested_limits,
+    ))
 }
 
-fn convert(
+/// All callers receive schema defaults for omitted options. User preferences belong to the
+/// interactive form only; explicit values (including null) stay the caller's own, and the schema checks them.
+fn with_schema_defaults(schema: &Value, options: &Value) -> Value {
+    let mut defaults = options.clone();
+    if let Some(values) = defaults.as_object_mut()
+        && let Some(properties) = schema.get("properties").and_then(Value::as_object)
+    {
+        for (key, property) in properties {
+            if let Some(default) = property.get("default") {
+                values.entry(key.clone()).or_insert_with(|| default.clone());
+            }
+        }
+    }
+    defaults
+}
+
+// What an importer wrote: the design's bytes and, in the desktop app, what it could not carry over.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+use craft_plugin_wasm::Imported;
+#[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[allow(dead_code)]
+struct Imported {
+    design: Vec<u8>,
+}
+
+/// Run `importer` on `path` as the caller's file scope allows, without touching the open design: what
+/// the importer wrote, the version of the plugin that ran, and what `check` made of the output. The
+/// plugin's staged user settings are published only after `check` accepts the output.
+fn run_importer<R>(
     session: &mut Session,
     importer: &Importer,
     path: &str,
     options: &Value,
     consent: Option<&folders::DialogFolders>,
-) -> Result<ImportedDesign> {
+    check: impl FnOnce(&Session, &Imported) -> Result<R>,
+) -> Result<(Imported, String, R)> {
     let package = checked_package(session, importer)?;
     let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
     if !options.is_object() {
@@ -192,9 +254,9 @@ fn convert(
         if let Some(warning) = update.warning {
             session.echo(warning);
         }
-        craft_plugin::prepare_input(&schema, &update.values)?
+        craft_plugin::prepare_input(&schema, &with_schema_defaults(&schema, &update.values))?
     } else {
-        craft_plugin::prepare_input(&schema, options)?
+        craft_plugin::prepare_input(&schema, &with_schema_defaults(&schema, options))?
     };
     let options = &prepared;
     let input_folders = folders::for_entry(session, &package, &importer.entry, options, consent)?;
@@ -211,7 +273,28 @@ fn convert(
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder };
         let user_storage = package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@"));
         let mut scratch = Session::default();
+        scratch.plugin_state.follow_time_limit_clock(&session.plugin_state);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
+        let prompt = session.plugin_state.user.import_prompt.take();
+        if runtime.permissions.input_folder
+            && !input_folder
+            && Path::new(path).parent().is_some_and(|folder| solidcraft_io::vfs::check(&folder.to_string_lossy()).is_ok())
+            && let Some(prompt) = prompt
+            && let Some(root) = session.plugin_state.plugins_dir()
+        {
+            let mut grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
+            grants.input_folder = true;
+            grants.package_hash = Some(package.approval.clone());
+            package::validate_grants(&package.manifest, &grants)?;
+            scratch.plugin_state.user.import_prompt = Some(prompt.for_import(
+                package.manifest.name.clone(),
+                Path::new(path).parent().unwrap_or_else(|| Path::new(".")).display().to_string(),
+                root,
+                package.manifest.id.clone(),
+                grants,
+            ));
+        }
+
         scratch.plugin_state.user.user_storage_caller = user_storage.then(|| package.manifest.id.clone());
         scratch.plugin_state.user.defer_user_settings = session.plugin_state.user.defer_user_settings;
         scratch.plugin_state.user.pending_user_settings = session.plugin_state.user.pending_user_settings.clone();
@@ -227,6 +310,7 @@ fn convert(
             evaluation: None,
             forms: Vec::new(),
             form_source: None,
+            messages: Vec::new(),
             user_data: None,
         };
         // The guest's stack is on this thread's: run it on a thread with room for the stack the
@@ -249,25 +333,17 @@ fn convert(
                 .join()
                 .map_err(|_| HostError::Trap { reason: "the import stopped unexpectedly".into() })
         });
-        // Keep settings staged while the app validates and evaluates the output. Any early
-        // return drops the private host and its pending settings without publishing them.
+        // The importer worker has ended, including on compilation errors or cancellation.
+        solidcraft_doc::progress::importer_stage(None);
+        // Keep settings staged while the caller validates the output. Any early return drops the
+        // private host and its pending settings without publishing them.
         let (mut host, imported) = result?;
         let imported = imported?;
         if solidcraft_doc::progress::cancelled() {
             return Err(HostError::Cancelled.into());
         }
-        let mut doc = solidcraft_io::read_design(&imported.design)
-            .map_err(|e| HostError::InvalidInput { field: "design".into(), reason: format!("it wrote a design SolidCraft can't read: {e}") })?;
-        if let Some(stem) = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned())
-            && doc.name.trim().is_empty()
-        {
-            doc.name = stem;
-        }
-        let mut fresh = Session::opened_at_validating(doc, None, None, session.validation());
-        fresh.undo.clear();
-        fresh.redo.clear();
-        fresh.mark_unsaved();
-        // Cancel pressed while the new design was evaluated leaves the open one alone.
+        let checked = check(session, &imported)?;
+        // Cancel pressed while the caller evaluated the output leaves everything alone.
         if solidcraft_doc::progress::cancelled() {
             return Err(HostError::Cancelled.into());
         }
@@ -276,6 +352,75 @@ fn convert(
             host.publish_committed()?;
             session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings;
         }
+        Ok((imported, package.manifest.version.clone(), checked))
+    }
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = (package, input_folder, options, input_folders, check);
+        Err(error("opening a file with an importer plugin needs the desktop app"))
+    }
+}
+
+/// What an importer wrote for a linked import: the design as file bytes, the version of the plugin
+/// that wrote it, and what it could not carry over, one line each.
+pub struct ImportedBytes {
+    pub design: Vec<u8>,
+    pub version: String,
+    pub notes: Vec<String>,
+}
+
+/// Run `importer` on `path` and give back the design it wrote. The open design is not touched: a
+/// linked import takes its bodies from the result. A failure names the plugin and file.
+pub fn import_design_bytes(session: &mut Session, importer: &Importer, path: &str, options: &Value) -> Result<ImportedBytes> {
+    let consent = session.plugin_state.user.dialog_folders.take();
+    let file = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
+    let requested_limits = super::messages::format_limits(session, &importer.folder);
+    let (imported, version, ()) = run_importer(session, importer, path, options, consent.as_ref(), |_, _| Ok(()))
+        .map_err(super::messages::named_with_limits(&importer.name, Some(&file), false, requested_limits))?;
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let notes = {
+        let report = &imported.report;
+        let items =
+            report.items.iter().take(20).map(|i| if i.subject.is_empty() { i.message.clone() } else { format!("{}: {}", i.subject, i.message) });
+        let lines: Vec<String> = std::iter::once(report.summary.clone()).filter(|s| !s.is_empty()).chain(items).collect();
+        lines.into_iter().map(|l| format!("{}: {l}", importer.name)).collect()
+    };
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let notes = Vec::new();
+    Ok(ImportedBytes { design: imported.design, version, notes })
+}
+
+fn convert(
+    session: &mut Session,
+    importer: &Importer,
+    path: &str,
+    options: &Value,
+    consent: Option<&folders::DialogFolders>,
+) -> Result<ImportedDesign> {
+    let (imported, _, fresh) = run_importer(session, importer, path, options, consent, |session, imported| -> Result<Session> {
+        #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let mut doc = solidcraft_io::read_imported_design(&imported.design)
+                .map_err(|e| HostError::InvalidInput { field: "design".into(), reason: format!("it wrote a design SolidCraft can't read: {e}") })?;
+            if let Some(stem) = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned())
+                && doc.name.trim().is_empty()
+            {
+                doc.name = stem;
+            }
+            let mut fresh = Session::opened_at_validating(doc, None, None, session.validation());
+            fresh.undo.clear();
+            fresh.redo.clear();
+            fresh.mark_unsaved();
+            Ok(fresh)
+        }
+        #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        {
+            let _ = (session, imported);
+            Err(error("opening a file with an importer plugin needs the desktop app"))
+        }
+    })?;
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
         session.replace_design(fresh);
         Ok(ImportedDesign {
             path: path.into(),
@@ -291,7 +436,7 @@ fn convert(
     }
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
-        let _ = (package, input_folder, options, input_folders);
+        let _ = (imported, fresh);
         Err(error("opening a file with an importer plugin needs the desktop app"))
     }
 }
@@ -315,10 +460,8 @@ pub fn file_facts(path: &str, format: &str, generation: u64) -> Result<dialog::F
     if !std::fs::symlink_metadata(path).map_err(|e| error(e.to_string()))?.is_file() {
         return Err(HostError::InvalidInput { field: "path".into(), reason: "choose a regular file, without a link".into() }.into());
     }
+    // No size limit: an importer streams the file the user chose, whatever its size.
     let size = solidcraft_io::vfs::len(path).map_err(|e| error(e.to_string()))?;
-    if size > craft_plugin::MAX_IMPORT_INPUT_BYTES {
-        return Err(HostError::LimitExceeded { limit: "source: the file is larger than 1 GiB".into() }.into());
-    }
     Ok(dialog::FileFacts { name, extension, size, format: format.into(), generation })
 }
 
@@ -352,7 +495,7 @@ pub fn import_dialog(
         return Err(HostError::PermissionDenied { permission: "stored plugin grants need re-approval for this package".into() }.into());
     }
     let runtime = package.manifest.runtime.as_ref().filter(|r| r.is_importer()).ok_or_else(|| error("not an importer"))?;
-    host_limits_for(session, &package.manifest.id, approval).check(&runtime.limits)?;
+    host_limits_for(session, &package.manifest.id, approval).check_importer(&runtime.limits)?;
     let entry = runtime.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown importer entry"))?;
     let file = file_facts(path, &format!("{}.{}", package.manifest.id, entry.name), generation)?;
     let schema = conditions::bind_file_conditions(&entry.input_schema, Some(&file))?;
@@ -366,6 +509,7 @@ pub fn import_dialog(
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut scratch = Session::default();
+        scratch.plugin_state.follow_time_limit_clock(&session.plugin_state);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
@@ -381,6 +525,7 @@ pub fn import_dialog(
             evaluation: None,
             forms: Vec::new(),
             form_source: None,
+            messages: Vec::new(),
             user_data: None,
         };
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder: false };

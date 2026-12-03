@@ -210,10 +210,18 @@ refuses structural app commands. `NO_SPACE` refuses neutral or worsening overflo
 except Close, Collapse (including expansion), Focus, or a strict improvement of one
 extent without increasing the other.
 
-Drags start after six logical points. Invisible card-edge regions select adjacent
-columns or stacked sections; the centre joins tabs and measured tab halves choose
-insertion. Side ordering accounts for both dock side and RTL. Empty space has no
-implicit float fallback. Floating is an explicit menu/command action.
+Drags start after six logical points. Invisible card-edge regions select
+adjacent columns or stacked sections; the centre joins tabs and measured tab
+halves choose insertion. Side ordering accounts for both dock side and RTL. In
+the app, every point inside the app window that no dock target takes, including
+other cards and chrome, is an explicit Float target: the preview carries a
+Floating destination at the pointer, clamped into the workspace (just below the
+toolbar band when the pointer is over it), and the held panel is drawn there at
+full opacity. Release commits the shown float, even a few points off the last
+move. A lone floating panel keeps its grab offset. A rejected target never
+floats, Escape cancels, and outside the app window the Window target applies. A
+fixture host without `set_float_on_empty_drop(true)` keeps no landing on empty
+space, and the drag cancels. Floating is also an explicit menu/command action.
 
 Once a Move crosses that threshold, the current moved instance's full presentation
 title follows the cursor on the existing preview paint layer, including over
@@ -461,3 +469,41 @@ scenarios are the locations for authored regression cases. This source describes
 contracts and review fixtures; it does not claim tests, native screenshots,
 performance budgets or visual acceptance have been verified. Root owns runnable
 milestone builds, screenshots, user visual approval and the final checks.
+
+## Tool form declarations
+
+A tool owns one command draft. Its header declares its translated name and command icon through
+`solidcraft_panel_layout::tool::ToolHeader`. Its footer declares accept, cancel, and optional
+apply-and-continue actions through `ToolActions`. Validation and a pending operation determine
+whether the user can accept. The desktop host uses the same actions for the footer and viewport
+confirmation. Preferences, Parameters and the workspace windows use their own content providers.
+
+Tool controls are described by `solidcraft_panel_layout::form::Field`. The form
+crate has no windowing dependency. A frontend can inspect each element's role,
+identity, available choices, range, units, help, availability and children.
+Fields borrow a controller's draft for one presentation. Actions return intent
+to that controller, which owns previews, validation, undo and command dispatch.
+
+Use a stable semantic ID for each editable value. Translated labels, a field's
+position and the current mode are unsuitable as its identity. If two modes edit
+different quantities, give each quantity its own draft and project only the
+active one into the command. The UI can hide an inactive field or disable it
+when leaving its value visible explains the relationship. Reopening an existing
+feature initializes the active draft from its saved operation.
+
+`crates/ui-egui/src/tool_form.rs` maps the vocabulary to SolidCraft's UI kit.
+Domain code supplies field values and choices. Drawing coordinates, interaction
+regions and pointer handling belong to the renderer. Specialized graphics have
+named semantic inputs, such as a weld section and its editable dimensions. Another
+frontend can implement the same operation with its own interaction model.
+
+Plugin commands project their input schemas into the same field vocabulary. The plugin
+controller owns defaults, conditions, validation and the command payload. The tool host
+renders the resulting fields and completion actions, including when a plugin form opens in
+its own floating window. Docked plugin workspace panels use the workspace panel runtime.
+
+The [tool panel inventory](tool-panel-audit.md) records where each family is
+entered and the behavior it needs. Regression tests exercise declaration
+validation, draft switching and command payloads. The UI architecture guard
+checks pure declarations and detects additional direct layout in audited
+production modules. Its per-function allowances list remaining hand-built UI.

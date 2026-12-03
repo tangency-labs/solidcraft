@@ -18,7 +18,7 @@ use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
-use solidcore_record::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2};
+use solidcraft_kernel::api::record::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2};
 
 use crate::{IoError, Result};
 
@@ -43,9 +43,9 @@ pub use path::{DxfPath, DxfPathStyle, DxfVertex, admit_path, path_shapes};
 pub enum DxfLinetype {
     #[default]
     Continuous,
-    /// AutoCAD's DASHED: a dash of 12.7 mm and a gap of 6.35 mm.
+    /// AutoCAD's DASHED: a 12.7 mm dash and a 6.35 mm gap, written in the file's units.
     Dashed,
-    /// Short 2 mm dashes and 1 mm gaps for hidden edges in millimetre drawings.
+    /// Short 2 mm dashes and 1 mm gaps, written in the file's units, for hidden edges.
     Hidden,
 }
 
@@ -396,6 +396,58 @@ impl DxfShape {
         }
         Ok(())
     }
+
+    /// This shape with every length multiplied by `k`; angles, ratios, parameters, knots,
+    /// weights and bulges are kept.
+    pub fn scaled(&self, k: f64) -> DxfShape {
+        use DxfShape as S;
+        let verts = |verts: &[DxfVertex]| verts.iter().map(|v| DxfVertex { at: v.at * k, bulge: v.bulge }).collect();
+        match self {
+            S::Insert { block, at, scale, angle_deg, columns, rows, column_spacing, row_spacing } => S::Insert {
+                block: block.clone(),
+                at: *at * k,
+                scale: *scale * k,
+                angle_deg: *angle_deg,
+                columns: *columns,
+                rows: *rows,
+                column_spacing: *column_spacing * k,
+                row_spacing: *row_spacing * k,
+            },
+            S::SourceEllipse { c, major, major_radius, ratio, t0, t1 } => {
+                S::SourceEllipse { c: *c * k, major: *major * k, major_radius: *major_radius * k, ratio: *ratio, t0: *t0, t1: *t1 }
+            }
+            S::SourceSpline { degree, flags, knots, ctrl, fit, weights } => S::SourceSpline {
+                degree: *degree,
+                flags: *flags,
+                knots: knots.clone(),
+                ctrl: ctrl.iter().map(|p| *p * k).collect(),
+                fit: fit.iter().map(|p| *p * k).collect(),
+                weights: weights.clone(),
+            },
+            S::SourcePolyline { vertices, closed } => S::SourcePolyline { vertices: verts(vertices), closed: *closed },
+            S::SourceOmitted { kind } => S::SourceOmitted { kind: kind.clone() },
+            S::Point(p) => S::Point(*p * k),
+            S::Line(a, b) => S::Line(*a * k, *b * k),
+            S::Polyline { points } => S::Polyline { points: points.iter().map(|p| *p * k).collect() },
+            S::LwPolyline { verts, closed } => S::LwPolyline { verts: verts.iter().map(|(p, b)| (*p * k, *b)).collect(), closed: *closed },
+            S::BulgedPolyline { vertices, closed } => S::BulgedPolyline { vertices: verts(vertices), closed: *closed },
+            S::Circle { c, r } => S::Circle { c: *c * k, r: *r * k },
+            S::Arc { c, r, a0, a1 } => S::Arc { c: *c * k, r: *r * k, a0: *a0, a1: *a1 },
+            S::Ellipse { c, major, ratio, t0, t1 } => S::Ellipse { c: *c * k, major: *major * k, ratio: *ratio, t0: *t0, t1: *t1 },
+            S::Spline { degree, knots, ctrl, weights } => {
+                S::Spline { degree: *degree, knots: knots.clone(), ctrl: ctrl.iter().map(|p| *p * k).collect(), weights: weights.clone() }
+            }
+            S::Text { at, height, angle_deg, text } => S::Text { at: *at * k, height: *height * k, angle_deg: *angle_deg, text: text.clone() },
+            S::AlignedText { at, height, angle_deg, text, horizontal, vertical } => S::AlignedText {
+                at: *at * k,
+                height: *height * k,
+                angle_deg: *angle_deg,
+                text: text.clone(),
+                horizontal: *horizontal,
+                vertical: *vertical,
+            },
+        }
+    }
 }
 
 // Field-for-field adapter for the existing sketch-export representation.
@@ -407,6 +459,50 @@ fn legacy_vertices(verts: &[(Vec2, f64)]) -> Result<Vec<DxfVertex>> {
     out.try_reserve_exact(verts.len()).map_err(|_| IoError::Invalid("DXF vertex allocation failed".into()))?;
     out.extend(verts.iter().map(|(at, bulge)| DxfVertex { at: *at, bulge: *bulge }));
     Ok(out)
+}
+
+/// Are the first `degree + 1` knots all the domain's start and the last `degree + 1` all its end?
+pub(crate) fn spline_is_clamped(degree: usize, knots: &[f64], controls: usize) -> bool {
+    match (knots.get(degree), knots.get(controls)) {
+        (Some(start), Some(end)) => knots.iter().take(degree + 1).all(|k| k == start) && knots.iter().skip(controls).all(|k| k == end),
+        _ => false,
+    }
+}
+
+/// The clamped knots, control points and (when given) weights of a B-spline on its domain
+/// `[knot[degree], knot[controls]]`: the same curve, exact up to rounding
+/// (`solidcraft_geom::bspline::segment`, Boehm insertion).
+pub(crate) fn clamped_spline(
+    degree: usize,
+    knots: &[f64],
+    ctrl: &[Vec2],
+    weights: Option<&[f64]>,
+) -> Result<(Vec<f64>, Vec<Vec2>, Option<Vec<f64>>)> {
+    use solidcraft_geom::bspline::{self, HPoint};
+    let (Some(&lo), Some(&hi)) = (knots.get(degree), knots.get(ctrl.len())) else {
+        return Err(IoError::Invalid("invalid DXF spline knot count".into()));
+    };
+    if weights.is_some_and(|w| w.len() != ctrl.len()) {
+        return Err(IoError::Invalid("invalid DXF spline weight count".into()));
+    }
+    let homogeneous: Vec<HPoint> =
+        ctrl.iter().enumerate().map(|(i, q)| HPoint::weighted(q.extend(0.0), weights.and_then(|w| w.get(i)).copied().unwrap_or(1.0))).collect();
+    let (knots, points) =
+        bspline::segment(degree, knots, &homogeneous, lo, hi).map_err(|e| IoError::Invalid(format!("unclamped DXF spline: {e}")))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(points.len()).map_err(|_| IoError::Invalid("DXF spline control allocation failed".into()))?;
+    for h in &points {
+        let q = h
+            .project()
+            .filter(|q| q.x.is_finite() && q.y.is_finite())
+            .ok_or_else(|| IoError::Invalid("unclamped DXF spline has a control point at infinity".into()))?;
+        out.push(Vec2::new(q.x, q.y));
+    }
+    let weights = weights.map(|_| points.iter().map(|h| h.w).collect::<Vec<_>>());
+    if weights.as_ref().is_some_and(|w| w.iter().any(|w| !(w.is_finite() && *w > 0.0))) {
+        return Err(IoError::Invalid("DXF spline weights must be positive".into()));
+    }
+    Ok((knots, out, weights))
 }
 
 // Shared admission for the new owned/copy route. Geometry bounds have a
@@ -426,11 +522,7 @@ pub(super) fn admit_bulged(vertices: &[DxfVertex], closed: bool) -> Result<()> {
     }
     let check = |from: DxfVertex, to: Vec2| -> Result<()> {
         if from.bulge != 0.0
-            && solidcraft_kernel::services::dxf::export::bulge_arc(
-                solidcraft_kernel::services::dxf::export::Vertex { at: from.at, bulge: from.bulge },
-                to,
-            )
-            .is_none()
+            && solidcraft_kernel::dxf::export::bulge_arc(solidcraft_kernel::dxf::export::Vertex { at: from.at, bulge: from.bulge }, to).is_none()
         {
             return Err(IoError::Invalid("bulged polyline arc has collapsed or non-finite geometry".into()));
         }
@@ -469,11 +561,8 @@ fn sample_bulged(vertices: &[DxfVertex], closed: bool, out: &mut Vec<Vec2>) -> R
 }
 
 fn sample_bulged_edge(from: DxfVertex, to: Vec2, out: &mut Vec<Vec2>) -> Result<()> {
-    let points = solidcraft_kernel::services::dxf::export::bulged_edge_points(
-        solidcraft_kernel::services::dxf::export::Vertex { at: from.at, bulge: from.bulge },
-        to,
-    )
-    .map_err(|error| IoError::Invalid(error.reason))?;
+    let points = solidcraft_kernel::dxf::export::bulged_edge_points(solidcraft_kernel::dxf::export::Vertex { at: from.at, bulge: from.bulge }, to)
+        .map_err(|error| IoError::Invalid(error.reason))?;
     out.try_reserve(points.len()).map_err(|_| IoError::Invalid("cannot allocate bulged polyline bounds".into()))?;
     out.extend(points);
     Ok(())
@@ -531,11 +620,14 @@ struct Out {
     next: u64,
     limit: Option<usize>,
     failure: Option<std::borrow::Cow<'static, str>>,
+    /// A millimetre length in the file's units (1 for a millimetre file): the file's own
+    /// DASHED and HIDDEN linetype patterns are defined in millimetres.
+    k: f64,
 }
 
 impl Out {
     fn new(next: u64, limit: Option<usize>) -> Self {
-        Self { s: String::new(), next, limit, failure: None }
+        Self { s: String::new(), next, limit, failure: None, k: 1.0 }
     }
     fn check(&self) -> Result<()> {
         match &self.failure {
@@ -947,18 +1039,16 @@ fn shape_preflight(shape: &DxfShape) -> Result<()> {
         DxfShape::Line(a, b) => a.is_finite() && b.is_finite(),
         DxfShape::Polyline { points } => points.len() >= 2 && points.len() <= MAX_DXF_FILE_VALUES && points.iter().all(|p| p.is_finite()),
         DxfShape::Circle { c, r } => c.is_finite() && r.is_finite() && *r > 0.0,
-        DxfShape::Arc { c, r, a0, a1 } => {
-            c.is_finite() && r.is_finite() && *r > 0.0 && solidcraft_kernel::services::dxf::export::arc_fields_finite(*a0, *a1)
-        }
+        DxfShape::Arc { c, r, a0, a1 } => c.is_finite() && r.is_finite() && *r > 0.0 && solidcraft_kernel::dxf::export::arc_fields_finite(*a0, *a1),
         DxfShape::Ellipse { c, major, ratio, t0, t1 } => {
             c.is_finite()
-                && solidcraft_kernel::services::dxf::export::axis_nonzero(*major)
+                && solidcraft_kernel::dxf::export::axis_nonzero(*major)
                 && ratio.is_finite()
                 && *ratio > 0.0
                 && *ratio <= 1.0
                 && t0.is_finite()
                 && t1.is_finite()
-                && solidcraft_kernel::services::dxf::export::finite_span(*t0, *t1)
+                && solidcraft_kernel::dxf::export::finite_span(*t0, *t1)
         }
         DxfShape::Spline { degree, knots, ctrl, weights } => {
             let degree = usize::from(*degree);
@@ -972,19 +1062,19 @@ fn shape_preflight(shape: &DxfShape) -> Result<()> {
             {
                 return Err(invalid());
             }
-            let first = knots.first().copied().ok_or_else(invalid)?;
-            let last = knots.last().copied().ok_or_else(invalid)?;
+            // An unclamped knot vector is written clamped (`clamped_spline`); its domain
+            // [knot[degree], knot[controls]] must be nonempty.
+            let start = knots.get(degree).copied().ok_or_else(invalid)?;
+            let end = knots.get(ctrl.len()).copied().ok_or_else(invalid)?;
             ctrl.iter().all(|p| p.is_finite())
                 && knots.iter().all(|k| k.is_finite())
                 && knots.windows(2).all(|pair| matches!(pair, [a, b] if a <= b))
-                && first < last
-                && knots.iter().take(degree + 1).all(|k| *k == first)
-                && knots.iter().rev().take(degree + 1).all(|k| *k == last)
+                && start < end
                 && weights.as_ref().is_none_or(|w| w.iter().all(|v| v.is_finite() && *v > 0.0))
         }
         DxfShape::Text { at, height, angle_deg, text } | DxfShape::AlignedText { at, height, angle_deg, text, .. } => {
             text_encode::writable(text)?;
-            at.is_finite() && height.is_finite() && *height > 0.0 && solidcraft_kernel::services::dxf::export::finite_degrees(*angle_deg)
+            at.is_finite() && height.is_finite() && *height > 0.0 && solidcraft_kernel::dxf::export::finite_degrees(*angle_deg)
         }
     };
     if !finite {
@@ -992,6 +1082,8 @@ fn shape_preflight(shape: &DxfShape) -> Result<()> {
     }
     Ok(())
 }
+
+const ARC_EXTENT_SAMPLES: usize = 65;
 
 fn shape_work(shape: &DxfShape) -> Result<usize> {
     match shape {
@@ -1017,7 +1109,7 @@ fn shape_work(shape: &DxfShape) -> Result<usize> {
         DxfShape::Point(_) => Ok(1),
         DxfShape::Line(..) | DxfShape::Circle { .. } => Ok(2),
         DxfShape::Polyline { points } => Ok(points.len()),
-        DxfShape::Arc { .. } => Ok(65),
+        DxfShape::Arc { .. } => Ok(ARC_EXTENT_SAMPLES),
         DxfShape::Ellipse { .. } => Ok(129),
         DxfShape::Text { .. } => Ok(4),
         DxfShape::AlignedText { .. } => Ok(2),
@@ -1130,7 +1222,7 @@ fn shape_emission_preflight(shape: &DxfShape) -> Result<()> {
         DxfShape::Circle { r, .. } => positive(emitted_length(*r)?)?,
         DxfShape::Arc { r, a0, a1, .. } => {
             positive(emitted_length(*r)?)?;
-            if !solidcraft_kernel::services::dxf::export::distinct_degrees(emitted_number(*a0)?, emitted_number(*a1)?) {
+            if !solidcraft_kernel::dxf::export::distinct_degrees(emitted_number(*a0)?, emitted_number(*a1)?) {
                 return Err(collapse());
             }
         }
@@ -1173,7 +1265,7 @@ fn shape_emission_preflight(shape: &DxfShape) -> Result<()> {
 
 fn extend_extents(extents: Option<(Vec2, Vec2)>, point: Vec2) -> (Vec2, Vec2) {
     extents.map_or((point, point), |(lo, hi)| {
-        let b = solidcraft_kernel::services::dxf::export::union_bounds(lo, hi, point, point);
+        let b = solidcraft_kernel::dxf::export::union_bounds(lo, hi, point, point);
         (b.min, b.max)
     })
 }
@@ -1244,6 +1336,14 @@ where
 
     // Everything but the header, which needs the handle seed.
     let mut o = Out::new(0x20, limit);
+    // File units per millimetre, the reciprocal of the reader's units_scale.
+    o.k = match insunits {
+        1 => 1.0 / 25.4,
+        2 => 1.0 / 304.8,
+        5 => 1.0 / 10.0,
+        6 => 1.0 / 1000.0,
+        _ => 1.0,
+    };
     let (model, paper) = (o.handle(), o.handle());
     let root = o.handle();
     // The objects the tables point at: the layout dictionary and the layout of each space, the
@@ -1301,7 +1401,8 @@ where
     }
     o.code(0, "ENDTAB");
     // The three linetypes every drawing has, and DASHED, which the dashed layers name: dash and
-    // gap lengths (a gap is negative) after the pattern's total.
+    // gap lengths, defined in millimetres and written in the file's units (a gap is negative),
+    // after the pattern's total.
     let mut linetypes: Vec<(&str, &str, &[f64])> = vec![
         ("ByBlock", "", &[]),
         ("ByLayer", "", &[]),
@@ -1319,9 +1420,9 @@ where
         o.code(3, description);
         o.code(72, 65);
         o.code(73, pattern.len());
-        o.len(40, pattern.iter().map(|d| d.abs()).sum());
+        o.len(40, pattern.iter().map(|d| d.abs()).sum::<f64>() * o.k);
         for d in pattern {
-            o.len(49, *d);
+            o.len(49, *d * o.k);
             o.code(74, 0);
         }
     }
@@ -1524,6 +1625,15 @@ where
                 o.num(42, *t1);
             }
             DxfShape::Spline { degree, knots, ctrl, weights } => {
+                // Unclamped splines are clamped first (the same curve); clamped ones are written
+                // exactly as before.
+                let clamped;
+                let (knots, ctrl, weights) = if spline_is_clamped(usize::from(*degree), knots, ctrl.len()) {
+                    (knots, ctrl, weights)
+                } else {
+                    clamped = clamped_spline(usize::from(*degree), knots, ctrl, weights.as_deref())?;
+                    (&clamped.0, &clamped.1, &clamped.2)
+                };
                 o.code(100, "AcDbSpline");
                 o.num(210, 0.0);
                 o.num(220, 0.0);
@@ -1615,6 +1725,7 @@ where
 
     o.check()?;
     let mut head = Out::new(0, limit);
+    head.k = o.k;
     head.code(0, "SECTION");
     head.code(2, "HEADER");
     head.code(9, "$ACADVER");
@@ -1673,7 +1784,7 @@ mod tests {
 
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
-    use solidcore_record::{Loop2, Seg2};
+    use solidcraft_kernel::api::record::{Loop2, Seg2};
 
     use super::*;
     use crate::dxf::{test_wire_entities as entities, test_wire_pairs as pairs, test_wire_table_records as table_records};
@@ -2186,7 +2297,7 @@ mod tests {
         assert!(degree_2(&conic(2.0), Some(vec![1.0, 2.0, 1.0])));
         assert!(degree_2(&conic(1.0 - 1e-9), Some(vec![1.0, 1.0 - 1e-9, 1.0])));
         // A quintic piece: six control points and twelve knots.
-        let mut q = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i * i) as f64);
         }
@@ -2197,13 +2308,13 @@ mod tests {
 
     #[test]
     fn a_bezier_is_a_spline_of_its_own_degree_over_all_its_control_points() {
-        let mut q = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i * i) as f64);
         }
         // Every degree a Bézier piece can have, up to a G4 blend's 9: n + 1 control points, all of
         // them, and 2(n + 1) clamped knots.
-        for n in 4..=solidcore_record::MAX_BEZIER_DEGREE as u8 {
+        for n in 4..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8 {
             let k = usize::from(n) + 1;
             let DxfShape::Spline { degree, knots, ctrl, weights } = seg_shape(&Seg2::Bezier { n, p: q }) else { panic!("degree {n}") };
             assert_eq!((degree, knots.len(), weights), (n, 2 * k, None), "degree {n}");
@@ -2263,6 +2374,63 @@ mod tests {
     }
 
     #[test]
+    fn an_inches_drawing_writes_inches_and_the_imperial_header() {
+        // The geometry is given in the drawing's units: one of them is 25.4 mm.
+        let ents = vec![
+            DxfEntity { layer: "OUTLINE".into(), shape: DxfShape::Line(Vec2::ZERO, Vec2::new(1.0, 0.0)) },
+            DxfEntity { layer: "CUT".into(), shape: DxfShape::Circle { c: Vec2::new(1.0, 1.0), r: 1.0 } },
+        ];
+        let dxf = write_dxf_drawing_units(&[DxfLayer::new("OUTLINE", 7), DxfLayer::new("CUT", 1)], &ents, 1).unwrap();
+        let p = pairs(&dxf);
+        let after = |var: &str| &p[p.iter().position(|(c, v)| (*c, v.as_str()) == (9, var)).unwrap() + 1..];
+        assert_eq!(after("$INSUNITS")[0], (70, "1".to_string()));
+        assert_eq!(after("$MEASUREMENT")[0], (70, "0".to_string()));
+        // The line's end, the circle's centre and its radius, and the extents read in inches, as
+        // the entities gave them.
+        let file = entities(&dxf);
+        assert!(near(&values(&file[0], 11), &[1.0]) && near(&values(&file[0], 21), &[0.0]));
+        assert!(near(&values(&file[1], 10), &[1.0]) && near(&values(&file[1], 20), &[1.0]) && near(&values(&file[1], 40), &[1.0]));
+        assert_eq!(&after("$EXTMIN")[..2], &[(10, "0.0".to_string()), (20, "0.0".to_string())]);
+        assert_eq!(&after("$EXTMAX")[..2], &[(10, "2.0".to_string()), (20, "2.0".to_string())]);
+        // The file's own DASHED pattern is converted from millimetres to half and quarter inches.
+        let types = table_records(&p, "LTYPE");
+        let dashed = types.iter().find(|r| field(r, 2) == "DASHED").unwrap();
+        let numbers = |code: i32| dashed.iter().filter(|(c, _)| *c == code).map(|(_, v)| v.parse::<f64>().unwrap()).collect::<Vec<_>>();
+        assert!(near(&numbers(49), &[0.5, -0.25]) && near(&numbers(40), &[0.75]));
+        // The reader converts the inches back to millimetres: the geometry comes out as it went in.
+        let back = read_dxf(&dxf).unwrap();
+        assert!(
+            matches!(&back[..], [Geom2::Line(a, b), Geom2::Circle(c, r)] if b.dist(Vec2::new(25.4, 0.0)) < 1e-9 && c.dist(Vec2::new(25.4, 25.4)) < 1e-9 && (r - 25.4).abs() < 1e-9),
+            "{back:?}"
+        );
+    }
+
+    #[test]
+    fn every_file_unit_keeps_the_dashed_pattern_its_millimetre_length() {
+        // $INSUNITS 1 in, 2 ft, 5 cm, 6 m: the DASHED pattern is the 12.7/6.35 mm pattern in the
+        // file's units, and the reader takes it (and the geometry) back to millimetres.
+        for (units, to_mm) in [(1, 25.4), (2, 304.8), (5, 10.0), (6, 1000.0)] {
+            let ents = vec![DxfEntity { layer: "BEND_UP".into(), shape: DxfShape::Line(Vec2::ZERO, Vec2::new(1.0, 0.0)) }];
+            let dxf = write_dxf_drawing_units(&[DxfLayer::new("BEND_UP", 7).dashed()], &ents, units).unwrap();
+            let back = read_dxf(&dxf).unwrap();
+            assert!(matches!(&back[..], [Geom2::Line(a, b)] if a == &Vec2::ZERO && b.dist(Vec2::new(to_mm, 0.0)) < 1e-6), "{units}: {back:?}");
+        }
+    }
+
+    #[test]
+    fn scaled_keeps_angles_ratios_knots_and_weights_and_scales_the_lengths() {
+        let shape = DxfShape::Ellipse { c: Vec2::new(50.0, 40.0), major: Vec2::new(25.0, 0.0), ratio: 0.48, t0: 0.0, t1: FRAC_PI_2 };
+        let twice = shape.scaled(2.0);
+        let DxfShape::Ellipse { c, major, ratio, t0: _, t1 } = twice else { panic!("{twice:?}") };
+        assert!(c.dist(Vec2::new(100.0, 80.0)) < 1e-12 && major.dist(Vec2::new(50.0, 0.0)) < 1e-12);
+        assert!((ratio - 0.48).abs() < 1e-12 && (t1 - FRAC_PI_2).abs() < 1e-12);
+        let text = DxfShape::Text { at: Vec2::new(30.0, 12.0), height: 3.0, angle_deg: 90.0, text: "AB".into() };
+        let third = text.scaled(1.0 / 3.0);
+        let DxfShape::Text { at, height, angle_deg, .. } = third else { panic!("{third:?}") };
+        assert!(at.dist(Vec2::new(10.0, 4.0)) < 1e-12 && (height - 1.0).abs() < 1e-12 && angle_deg == 90.0);
+    }
+
+    #[test]
     fn what_is_written_is_what_the_reader_gets_back() {
         let quarter_one = seg_shape(&oval()[0]);
         let cubic = [Vec2::new(0.0, 0.0), Vec2::new(5.0, 10.0), Vec2::new(15.0, 10.0), Vec2::new(20.0, 0.0)];
@@ -2298,7 +2466,7 @@ mod tests {
         let Geom2::Spline { pts, control: true, degree: 3 } = &back[5] else { panic!("{:?}", back[5]) };
         assert!(pts.iter().zip(&cubic).all(|(a, b)| a.dist(*b) < 1e-9) && pts.len() == 4);
         // A degree-9 Bézier (a G4 blend) comes back at its own degree over all ten points.
-        let mut q = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i % 3) as f64);
         }
@@ -2347,6 +2515,39 @@ mod tests {
         let at = |code: i32| e.1.iter().position(|(c, _)| *c == code).unwrap();
         let last = |code: i32| e.1.iter().rposition(|(c, _)| *c == code).unwrap();
         assert!(last(40) < at(41) && last(41) < at(10), "{:?}", e.1);
+    }
+
+    #[test]
+    fn an_unclamped_spline_is_written_clamped_as_the_same_curve() {
+        // The uniform quadratic over (0,0), (2,2), (4,0), knots 0..5: on its domain [2, 3] the
+        // Bezier arc over (1,1), (2,2), (3,1) (see the reader's test of the same curve).
+        let shape = DxfShape::Spline {
+            degree: 2,
+            knots: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            ctrl: vec![Vec2::ZERO, Vec2::new(2.0, 2.0), Vec2::new(4.0, 0.0)],
+            weights: None,
+        };
+        let dxf = write_dxf_drawing_units(&[], &[DxfEntity { layer: "0".into(), shape }], 4).unwrap();
+        // The file holds the clamped knots (the reader would clamp unclamped ones as well).
+        assert!(near(&values(&entities(&dxf)[0], 40), &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0]), "{dxf}");
+        let file = crate::read_dxf_file(&dxf).unwrap();
+        let DxfShape::Spline { knots, ctrl, weights: None, .. } = file.entities()[0].geometry() else { panic!("{file:?}") };
+        assert!(near(knots, &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0]), "{knots:?}");
+        let want = [Vec2::new(1.0, 1.0), Vec2::new(2.0, 2.0), Vec2::new(3.0, 1.0)];
+        assert!(ctrl.iter().zip(want).all(|(a, b)| a.dist(b) < 1e-9), "{ctrl:?}");
+        // A clamped spline is written as it is.
+        assert!(spline_is_clamped(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 3) && !spline_is_clamped(2, &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 3));
+        // The owned file writer took only clamped splines before; it writes this one clamped too.
+        let mut file = DxfFile::new().unwrap();
+        let shape = DxfShape::Spline {
+            degree: 2,
+            knots: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            ctrl: vec![Vec2::ZERO, Vec2::new(2.0, 2.0), Vec2::new(4.0, 0.0)],
+            weights: None,
+        };
+        file.push(file.default_layer(), shape, None).unwrap();
+        let output = write_dxf_file(&file).unwrap();
+        assert!(near(&values(&entities(&output)[0], 40), &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0]), "{output}");
     }
 
     fn field(record: &[(i32, String)], code: i32) -> &str {
@@ -3247,14 +3448,28 @@ mod tests {
             ("BEND_NOTES", 8, DxfLinetype::Continuous),
             ("PERFORATION", 3, DxfLinetype::Continuous),
             ("ROLL", 3, DxfLinetype::Continuous),
+            ("HARDWARE", 8, DxfLinetype::Continuous),
             ("FORM_UP", 1, DxfLinetype::Dashed),
             ("FORM_DOWN", 5, DxfLinetype::Dashed),
             ("POCKET_TOP_Z0.000000_TO_1.000000_MM", 3, DxfLinetype::Continuous),
         ] {
             every.declare_layer(name, color, linetype, None).unwrap();
         }
-        assert_eq!(every.layers().len(), 13);
+        assert_eq!(every.layers().len(), 14);
         write_dxf_file(&every).unwrap();
+
+        // A hardware note is text on its own layer, grey and continuous: nothing else is admitted there.
+        let mut note = DxfFile::for_flat_pattern_export(0, 1, 0).unwrap();
+        let hardware = note.declare_layer("HARDWARE", 8, DxfLinetype::Continuous, None).unwrap();
+        note.push(hardware, DxfShape::Text { at: Vec2::ZERO, height: 3.0, angle_deg: 0.0, text: "M3 nut".into() }, None).unwrap();
+        let written = write_dxf_file(&note).unwrap();
+        assert_eq!(entities(&written).iter().map(|e| field(&e.1, 8)).collect::<Vec<_>>(), ["HARDWARE"]);
+        let mut circle = DxfFile::for_flat_pattern_export(0, 1, 0).unwrap();
+        let hardware = circle.declare_layer("HARDWARE", 8, DxfLinetype::Continuous, None).unwrap();
+        circle.push(hardware, DxfShape::Circle { c: Vec2::ZERO, r: 1.0 }, None).unwrap();
+        assert!(write_dxf_file(&circle).unwrap_err().to_string().contains("declared producer"));
+        let mut dashed = DxfFile::for_flat_pattern_export(0, 1, 0).unwrap();
+        assert!(dashed.declare_layer("HARDWARE", 8, DxfLinetype::Dashed, None).unwrap_err().to_string().contains("declared producer"));
     }
 
     /// A flat pattern's file with every role's standard layer and one entity of its kind on each,
@@ -3297,7 +3512,7 @@ mod tests {
         let neutral = DxfExportProfile::neutral();
         assert_eq!(DxfExportProfile::read(neutral.to_json().to_string().as_bytes()).unwrap(), neutral);
         // The format page prints the neutral profile in full: its first JSON block is that profile.
-        let page = include_str!("../../../docs/formats/dxf-profiles.md");
+        let page = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/docs/formats/dxf-profiles.md"));
         let example = page.split("```json").nth(1).and_then(|rest| rest.split("```").next()).unwrap();
         assert_eq!(DxfExportProfile::read(example.as_bytes()).unwrap(), neutral);
         // The page's second block is a shop's profile, and reads.
@@ -3474,6 +3689,76 @@ mod tests {
         lines.push(visible, arc, None).unwrap();
         assert!(write_dxf_file(&lines).unwrap_err().to_string().contains("geometry does not belong"));
         assert!(DxfFile::for_current_view_arc_export(1_000_001, 0, 0).is_err());
+    }
+
+    #[test]
+    fn current_view_sketch_arc_plan_reserves_only_the_missing_extent_work() {
+        for source_points in [5, 70] {
+            let make = || DxfFile::for_current_view_arc_export_with_sketch_arcs(0, 1, source_points, &[source_points]).unwrap();
+            let mut file = make();
+            let layer = file.declare_layer("SKETCH", 5, DxfLinetype::Continuous, None).unwrap();
+            file.push(layer, DxfShape::Arc { c: Vec2::ZERO, r: 5., a0: 0., a1: 90. }, None).unwrap();
+            write_dxf_file(&file).unwrap();
+            // An ARC samples65 extent points. A longer original source path keeps its own
+            // allowance. One point beyond that exact producer ceiling must still refuse.
+            let work = source_points.max(65);
+            let mut over = make();
+            let layer = over.declare_layer("SKETCH", 5, DxfLinetype::Continuous, None).unwrap();
+            let points = (0..=work).map(|i| Vec2::new(i as f64, 0.)).collect();
+            over.push(layer, DxfShape::Polyline { points }, None).unwrap();
+            let error = write_dxf_file(&over).unwrap_err().to_string();
+            assert!(error.contains("immutable producer plan"), "source={source_points}: {error}");
+        }
+        let mut circle = DxfFile::for_current_view_arc_export(0, 1, 2).unwrap();
+        let layer = circle.declare_layer("SKETCH", 5, DxfLinetype::Continuous, None).unwrap();
+        circle.push(layer, DxfShape::Circle { c: Vec2::ZERO, r: 8. }, None).unwrap();
+        write_dxf_file(&circle).unwrap();
+    }
+
+    #[test]
+    fn current_view_sketch_arc_plan_checks_source_ledgers_and_arithmetic() {
+        for (lines, paths, points, arcs) in [
+            (0, 0, 0, vec![2]),
+            (0, 1, 2, vec![1]),
+            (0, 2, 6, vec![5]),          // five arc points leave fewer than two for the other path
+            (0, 1, usize::MAX, vec![2]), // original point allowance plus arc top-up overflows
+            (0, 2, usize::MAX, vec![usize::MAX, 2]),
+            (usize::MAX, 1, 2, vec![]),
+        ] {
+            assert!(DxfFile::for_current_view_arc_export_with_sketch_arcs(lines, paths, points, &arcs).is_err());
+        }
+        // Recognition does not reduce source admission. Ordinary paths retain their point
+        // allowance, even above the generic writer's unrelated one-million-value ceiling.
+        assert!(DxfFile::for_current_view_arc_export_with_sketch_arcs(999_999, 1, 2, &[]).is_ok());
+        assert!(DxfFile::for_current_view_arc_export_with_sketch_arcs(1_000_000, 1, 2, &[]).is_err());
+        assert!(DxfFile::for_current_view_arc_export_with_sketch_arcs(0, 500_001, 1_000_002, &[]).is_ok());
+    }
+
+    #[test]
+    fn current_view_sketch_curves_do_not_widen_hidden_or_lines_producers() {
+        for shape in [DxfShape::Circle { c: Vec2::ZERO, r: 8. }, DxfShape::Arc { c: Vec2::ZERO, r: 6., a0: 0., a1: 90. }] {
+            for arcs in [false, true] {
+                let mut file =
+                    if arcs { DxfFile::for_current_view_arc_export(0, 1, 65).unwrap() } else { DxfFile::for_current_view_export(0, 1, 65).unwrap() };
+                let layer = if arcs {
+                    file.declare_layer("HIDDEN", 8, DxfLinetype::Hidden, None).unwrap()
+                } else {
+                    file.declare_layer("SKETCH", 5, DxfLinetype::Continuous, None).unwrap()
+                };
+                file.push(layer, shape.clone(), None).unwrap();
+                let error = write_dxf_file(&file).unwrap_err().to_string();
+                assert!(error.contains("geometry does not belong"), "{error}");
+            }
+        }
+        let build = |mut file: DxfFile<DxfShape>| {
+            let layer = file.declare_layer("SKETCH", 5, DxfLinetype::Continuous, None).unwrap();
+            file.push(layer, DxfShape::Line(Vec2::ZERO, Vec2::X), None).unwrap();
+            write_dxf_file(&file).unwrap()
+        };
+        assert_eq!(
+            build(DxfFile::for_current_view_arc_export(0, 1, 2).unwrap()),
+            build(DxfFile::for_current_view_arc_export_with_sketch_arcs(0, 1, 2, &[]).unwrap())
+        );
     }
 
     #[test]

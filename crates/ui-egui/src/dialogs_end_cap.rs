@@ -1,10 +1,11 @@
 //! End caps on frame members: the faces to close and the plate's sizes. The command checks the
 //! faces and the plate.
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::Field;
 use crate::{
     SolveApp,
-    dialogs::{Kind, check, shown_expr},
+    dialogs::{Kind, shown_expr},
     selection::{PLANAR_FACES, SelInput},
-    ui_kit::{IconSegment, choice_row, expr_row, row, segmented_icons},
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
@@ -48,36 +49,45 @@ pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     (id == "frame.end_cap").then(|| (Kind::EndCap(EndCap::default()), vec![SelInput::new("ui.end_cap.faces", PLANAR_FACES, true)]))
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut EndCap, inputs: &[SelInput]) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, c: &mut EndCap, inputs: &[SelInput]) -> bool {
     if !c.unresolved.is_empty() && crate::selection::items(inputs, 0).is_empty() {
-        crate::ui_kit::text(ui, &unresolved(app, c), crate::ui_kit::Text::Hint("end_cap_unresolved"));
+        host.show([Field::hint("end_cap_unresolved", &unresolved(app, c))]);
     }
-    let mut enter = expr_row(ui, app.tr("ui.thickness"), &mut c.thickness);
+    let mut enter = host.show([Field::expr("c_thickness", tr!(app, "ui.thickness"), &mut c.thickness, "")]);
     // On top of the end, or set into it with the member cut back: the icons show which.
-    row(ui, app.tr("ui.end_cap.direction"), |ui| {
-        let options = [
-            IconSegment { key: "outward", icon: "end_cap_outward", tip: app.tr("ui.end_cap.outward").to_string() },
-            IconSegment { key: "inward", icon: "end_cap_inward", tip: app.tr("ui.end_cap.inward").to_string() },
-        ];
-        segmented_icons(ui, &mut c.direction, &options, &[]);
-    });
+    let mut chosen = None;
+    host.show([Field::control(
+        "end_cap_direction",
+        crate::tool_form::Control::MixedIcons {
+            label: tr!(app, "ui.end_cap.direction"),
+            options: vec![
+                ("outward", "end_cap_outward", tr!(app, "ui.end_cap.outward").into()),
+                ("inward", "end_cap_inward", tr!(app, "ui.end_cap.inward").into()),
+            ],
+            states: &[c.direction == 0, c.direction == 1],
+            caption: "",
+            chosen: &mut chosen,
+        },
+    )]);
+    if let Some(selected) = chosen {
+        c.direction = selected;
+    }
     // Off: the plate is flush with the outside of the profile.
-    row(ui, app.tr("ui.offset"), |ui| check(ui, &mut c.use_offset));
+    host.show([Field::toggle("c_use_offset", tr!(app, "ui.offset"), &mut c.use_offset)]);
     if c.use_offset {
-        choice_row(
-            ui,
-            app.tr("ui.end_cap.inset_kind"),
+        host.show([Field::choice(
             "end_cap_inset_kind",
+            tr!(app, "ui.end_cap.inset_kind"),
             &mut c.inset_kind,
-            &[app.tr("ui.end_cap.ratio"), app.tr("ui.end_cap.length")],
-        );
+            &[tr!(app, "ui.end_cap.ratio"), tr!(app, "ui.end_cap.length")],
+        )]);
         if c.inset_kind == 0 {
-            enter |= expr_row(ui, app.tr("ui.end_cap.inset_ratio"), &mut c.ratio);
+            enter |= host.show([Field::expr("c_ratio", tr!(app, "ui.end_cap.inset_ratio"), &mut c.ratio, "")]);
         } else {
-            enter |= expr_row(ui, app.tr("ui.end_cap.inset"), &mut c.offset);
+            enter |= host.show([Field::expr("c_offset", tr!(app, "ui.end_cap.inset"), &mut c.offset, "")]);
         }
     }
-    enter |= expr_row(ui, app.tr("ui.end_cap.chamfer"), &mut c.chamfer);
+    enter |= host.show([Field::expr("c_chamfer", tr!(app, "ui.end_cap.chamfer"), &mut c.chamfer, "")]);
     enter
 }
 
@@ -90,7 +100,7 @@ pub fn commands(app: &SolveApp, c: &EndCap, inputs: &[SelInput], extra: &Map<Str
         })
         .collect();
     if faces.is_empty() {
-        return Err(if c.unresolved.is_empty() { app.tr("error.end_cap_faces").into() } else { unresolved(app, c) });
+        return Err(if c.unresolved.is_empty() { tr!(app, "error.end_cap_faces").into() } else { unresolved(app, c) });
     }
     let direction = if c.direction == 1 { "inward" } else { "outward" };
     let mut args = json!({"faces": faces, "thickness": c.thickness, "direction": direction, "chamfer": c.chamfer});
@@ -157,5 +167,5 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
 /// Which saved ends could not be found, and what to do about it.
 fn unresolved(app: &SolveApp, c: &EndCap) -> String {
     let ends = c.unresolved.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-    app.tr("error.end_cap_unresolved").replace("{ends}", &ends)
+    tr!(app, "error.end_cap_unresolved", ends = &ends)
 }

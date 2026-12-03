@@ -1,6 +1,7 @@
 //! Rounded Rectangle (#891): a 2-point rectangle whose corners are filleted alike, in one step.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::ConstraintKind;
 
@@ -78,6 +79,34 @@ fn a_rounded_rectangle_is_one_undo_step() {
 }
 
 #[test]
+fn equal_rounded_rectangles_square_before_radius_validation_and_keep_one_size() {
+    let mut s = sketch();
+    // The raw 40 x 10 rectangle cannot take this radius; its square 40 x 40 can.
+    let r = run(&mut s, "sketch.rectangle.rounded", json!({"p0": [1, 2], "p1": [41, 12], "radius": 8, "equal": true, "connect": false}));
+    let area = |s: &mut Session| {
+        let si = run(s, "sketch.inspect", json!({}));
+        assert_ne!(si["status"], "conflict", "{si}");
+        assert_eq!(si["profiles"].as_array().unwrap().len(), 1, "{si}");
+        (si["profiles"][0]["area_mm2"].as_f64().unwrap(), si["dof"].as_i64().unwrap())
+    };
+    let (actual, dof) = area(&mut s);
+    let corner_loss = (4.0 - std::f64::consts::PI) * 64.0;
+    assert!((actual - (1600.0 - corner_loss)).abs() < 1e-6, "{actual}");
+    assert_eq!(dof, 3);
+    // One outer width dimension drives height, while the corner radius stays 8 mm.
+    run(&mut s, "sketch.dimension", json!({"entities": [r["sides"]["left"], r["sides"]["right"]], "value": 30}));
+    let (actual, dof) = area(&mut s);
+    assert!((actual - (900.0 - corner_loss)).abs() < 1e-6, "{actual}");
+    assert_eq!(dof, 2);
+    for radius in radii(&s, &ids(&r["arcs"])) {
+        assert!((radius - 8.0).abs() < 1e-6, "{radius}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(solved(&s).curves.is_empty(), "equal, fillets and centre undo together");
+}
+
+#[test]
 fn the_radius_parameter_drives_all_four_corners() {
     let mut s = sketch();
     let r = run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-10, -5], "p1": [30, 25], "radius": "3 mm"}));
@@ -120,8 +149,13 @@ fn a_rounded_rectangle_completes_from_an_existing_vertex() {
     let end = sk.resolve_point(&format!("{line}.end")).expect("the line's end");
     assert!(at_vertex(end), "the line's end stays at the vertex");
     assert!(
-        sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if at_vertex(p) && at_vertex(q))),
-        "the vertex stays tied to the corner"
+        !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if at_vertex(p) && at_vertex(q))),
+        "the corner merges into the existing vertex instead of adding a Coincident constraint"
+    );
+    assert_eq!(
+        sk.constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::PointOnCurve { p, .. } if p == end)).count(),
+        2,
+        "the existing vertex is the rounded corner's virtual corner on both adjacent sides"
     );
     // The shape is whole: a 20 × 20 rectangle with 2 mm corners.
     let si = run(&mut s, "sketch.inspect", json!({}));

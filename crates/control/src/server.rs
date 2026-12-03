@@ -81,6 +81,8 @@ pub struct Hub {
     watch: &'static DocumentWatch,
     running: Arc<Running>,
     open: Arc<AtomicUsize>,
+    /// Requests whose client hung up before the window answered them (#24359).
+    orphans: Orphans,
 }
 
 impl Hub {
@@ -94,6 +96,7 @@ impl Hub {
             watch: &DOCUMENT_WATCH,
             running: Arc::new(Running::new()),
             open: Arc::new(AtomicUsize::new(0)),
+            orphans: Orphans::default(),
         }
     }
 
@@ -272,23 +275,17 @@ fn read_line(r: &mut impl BufRead, max: usize) -> std::io::Result<Option<Vec<u8>
             if available.is_empty() {
                 return Ok((!line.is_empty()).then_some(line));
             }
-            match available.iter().position(|b| *b == b'\n') {
-                Some(i) => {
-                    line.extend_from_slice(available.get(..i).unwrap_or(&[]));
-                    (true, i + 1)
-                }
-                None => {
-                    line.extend_from_slice(available);
-                    (false, available.len())
-                }
+            let newline = available.iter().position(|b| *b == b'\n');
+            let len = newline.unwrap_or(available.len());
+            if len > max.saturating_sub(line.len()) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request too large"));
             }
+            line.extend_from_slice(&available[..len]);
+            (newline.is_some(), len + usize::from(newline.is_some()))
         };
         r.consume(used);
         if done {
             return Ok(Some(line));
-        }
-        if line.len() > max {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request too large"));
         }
     }
 }
@@ -370,8 +367,10 @@ impl ClientInput {
         self.socket.set_read_timeout(None)
     }
 
-    /// Wait for a connection-owned request's reply. While it is still working, look for EOF
-    /// without consuming the next line. A client's unread pipelined input can mask EOF.
+    /// Wait for a request's reply: `Ok(None)` when `wait` runs out first (or the window drops the
+    /// request), an error once the client hangs up. While the window works on it, look for EOF
+    /// without consuming the next line. A client's unread pipelined input can mask EOF. A client
+    /// that closes only its sending side counts as gone too: it is read for no more requests.
     fn wait_for_reply(&self, reply: &Receiver<Value>, wait: Duration) -> std::io::Result<Option<Value>> {
         const CHECK_INTERVAL: Duration = Duration::from_millis(100);
         const PEEK_WAIT: Duration = Duration::from_millis(1);
@@ -597,6 +596,38 @@ impl Running {
             })
             .collect();
         json!({"running": rows})
+    }
+}
+
+/// Requests whose client hung up while the window still had them (#24359). The connection gives
+/// its seat back at once, as a client that hangs up and connects again would otherwise lock every
+/// client out once [`MAX_CONNECTIONS`] such requests wait (for up to an hour on a patient
+/// listener). The request itself was not cancelled, so it still runs, as a timed-out one does
+/// (#1618), and `control.running` lists it until the window answers. Each one is only its reply's
+/// receiver and its listing: no thread waits for it, so hanging up costs no thread. Requests that
+/// were answered leave when `control.running` is asked, and when another one joins.
+#[derive(Default)]
+struct Orphans(Mutex<Vec<(Receiver<Value>, Listing)>>);
+
+impl Orphans {
+    fn lock(&self) -> MutexGuard<'_, Vec<(Receiver<Value>, Listing)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep `ticket` listed until `reply` arrives.
+    fn keep(&self, reply: Receiver<Value>, ticket: Listing) {
+        let mut orphans = self.lock();
+        orphans.retain(Self::unanswered);
+        orphans.push((reply, ticket));
+    }
+
+    /// Drop the ones the window has answered (or dropped).
+    fn prune(&self) {
+        self.lock().retain(Self::unanswered);
+    }
+
+    fn unanswered((reply, _): &(Receiver<Value>, Listing)) -> bool {
+        matches!(reply.try_recv(), Err(TryRecvError::Empty))
     }
 }
 
@@ -864,6 +895,7 @@ impl Hub {
                         }
                     });
                     let mut r = if method == "control.running" {
+                        self.orphans.prune();
                         json!({"ok": true, "result": with_background(running.result(connection), &*self.protocol)})
                     } else if method == "control.capabilities" {
                         json!({"ok": true, "result": self.protocol.capabilities()})
@@ -920,20 +952,22 @@ impl Hub {
                             break;
                         }
                         (self.wake)();
-                        let reply = if self.protocol.stop_on_disconnect(&method) {
-                            reader.get_ref().wait_for_reply(&rrx, wait)
-                        } else {
-                            Ok(rrx.recv_timeout(wait).ok())
-                        };
-                        match reply {
+                        match reader.get_ref().wait_for_reply(&rrx, wait) {
                             Ok(Some(r)) => r,
                             Ok(None) => {
                                 let r = json!({"ok": false, "running": true, "error": timeout_message(&what, effect, self.protocol.document())});
                                 pending = Some(Pending { id: id.clone(), method, what, reply: watch(rrx, ticket), job });
                                 r
                             }
+                            // The client hung up: the seat goes now, not when the window answers
+                            // (#24359). A request this connection owns stops with it; any other
+                            // still runs, as it would have, and stays listed until it is answered.
                             Err(_) => {
-                                job.stop();
+                                if self.protocol.stop_on_disconnect(&method) {
+                                    job.stop();
+                                } else {
+                                    self.orphans.keep(rrx, ticket);
+                                }
                                 break;
                             }
                         }
@@ -969,6 +1003,12 @@ impl Hub {
                 break;
             }
         }
+        // End what we send before the socket goes: closing one whose input the client has already
+        // half-closed resets it, and on Windows that reset reaches the client as error 10054 in
+        // place of the clean end of stream (`refuse` ends the same way, for the same reason). A
+        // client that hung up while its request ran, and is waiting to see how its connection
+        // ended, reads an end instead of a reset.
+        let _ = out.shutdown(std::net::Shutdown::Write);
         // The window can discard work owned by this connection even with no requests left.
         drop(connection_owner);
         if let Some(pending) = pending.filter(|p| self.protocol.stop_on_disconnect(&p.method)) {
@@ -1613,6 +1653,102 @@ mod tests {
         stop.stop();
     }
 
+    /// #24359: a client that hangs up while the window still has its request gives its seat back at
+    /// once. The Assistant's MCP server hangs up and connects again when a call takes long, and the
+    /// window may hold a request for a long time; its seat used to wait out the hour of the patient
+    /// wait, and the seats are shared by every listener of the app, so after 16 such calls the
+    /// user's own port refused every client. The request still runs (it was not cancelled) and
+    /// `control.running` lists it until the window answers it.
+    #[test]
+    fn a_client_that_hangs_up_gives_its_seat_back_and_its_request_still_runs() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let hub = hub(Waits::default(), &DOCUMENT_WATCH);
+        let (tx, rx) = channel::<ControlRequest>();
+        let (kept_tx, kept) = channel::<ControlRequest>();
+        // The window: answers `test.answer` and keeps every other request without answering it.
+        std::thread::spawn(move || {
+            for req in rx {
+                if req.method == "test.answer" {
+                    let _ = req.reply.send(json!({"ok": true, "result": "answered"}));
+                } else {
+                    let _ = kept_tx.send(req);
+                }
+            }
+        });
+        let agent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let user = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (agent_addr, user_addr) = (agent.local_addr().unwrap(), user.local_addr().unwrap());
+        // As the app: the Assistant's endpoint is patient, the user's port is not; one hub.
+        let agent_stop = hub.listen_stoppable(agent, token.into(), tx.clone(), true).unwrap();
+        let user_stop = hub.listen_stoppable(user, token.into(), tx, false).unwrap();
+        let ask = |method: &str| -> Value {
+            let mut s = TcpStream::connect(user_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            send(&mut s, &json!({"id": 1, "method": method, "token": token})).unwrap();
+            let mut l = String::new();
+            let _ = BufReader::new(s).read_line(&mut l);
+            serde_json::from_str(&l).unwrap_or(json!({"no_reply": l}))
+        };
+
+        // Every seat taken by a call that hangs up once the window has its request, twice over:
+        // each time the seats come back within moments, not after `Waits::long` (an hour).
+        let timeout = Duration::from_secs(10);
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let mut clients = Vec::with_capacity(MAX_CONNECTIONS);
+            for _ in 0..MAX_CONNECTIONS {
+                let mut s = TcpStream::connect(agent_addr).unwrap();
+                send(&mut s, &json!({"id": 1, "method": "engine.batch", "token": token})).unwrap();
+                requests.push(kept.recv_timeout(timeout).unwrap());
+                clients.push(s);
+            }
+            assert_eq!(hub.open.load(Ordering::Relaxed), MAX_CONNECTIONS);
+            drop(clients);
+            let deadline = Instant::now() + timeout;
+            while hub.open.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(hub.open.load(Ordering::Relaxed), 0, "the entire wave released its connection slots");
+        }
+        let r = ask("test.answer");
+        assert_eq!(r["result"], "answered", "{r}");
+
+        // Not cancelled: each still runs, and `control.running` lists it until it is answered.
+        assert!(requests.iter().all(|req| !req.ticket.is_cancelled()));
+        let r = ask("control.running");
+        let rows = r["result"]["running"].as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), MAX_CONNECTIONS * 2, "{r}");
+        assert!(rows.iter().all(|row| row["method"] == "engine.batch"), "{r}");
+        for req in &requests {
+            req.reply.send(json!({"ok": true, "result": "late"})).unwrap();
+        }
+        assert_eq!(ask("control.running")["result"]["running"], json!([]));
+        agent_stop.stop();
+        user_stop.stop();
+    }
+
+    #[test]
+    fn closing_the_write_side_releases_the_connection_while_a_reply_is_pending() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let hub = hub(Waits::default(), &DOCUMENT_WATCH);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        let stop = hub.listen_stoppable(listener, token.into(), tx, true).unwrap();
+        let timeout = Duration::from_secs(10);
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(timeout)).unwrap();
+        send(&mut client, &json!({"id": 1, "method": "ui.inspect", "token": token})).unwrap();
+
+        let request = rx.recv_timeout(timeout).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reader = BufReader::new(client);
+        assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0, "the connection closes before the app replies");
+        assert!(!request.ticket.is_cancelled());
+        request.reply.send(Value::Null).unwrap();
+        stop.stop();
+    }
+
     /// #8315: a closed connection leaves the watch at once. The seat of a subscribed connection
     /// goes when the connection's own thread sees the end of the stream, not only when the
     /// events thread notices: that thread waits for the design to move, so a connection that
@@ -1683,7 +1819,6 @@ mod tests {
     /// need not be repeated on that connection.
     #[test]
     fn requests_run_only_after_the_token() {
-        use std::io::Read;
         let token = "0123456789abcdef0123456789abcdef";
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1706,13 +1841,13 @@ mod tests {
         let session = |lines: &[String]| {
             let mut s = TcpStream::connect(addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            for l in lines {
-                let _ = writeln!(s, "{l}");
-            }
-            let _ = s.shutdown(std::net::Shutdown::Write);
-            let mut text = String::new();
-            let _ = s.read_to_string(&mut text);
-            text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>()
+            writeln!(s, "{}", lines.join("\n")).unwrap();
+            BufReader::new(s)
+        };
+        let read_reply = |reader: &mut BufReader<TcpStream>| {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "expected a reply");
+            serde_json::from_str::<Value>(&line).unwrap()
         };
         for first in [
             json!({"id": 1, "method": "app.quit", "params": {"force": true}}).to_string(),
@@ -1721,16 +1856,17 @@ mod tests {
             json!({"id": 1, "method": "app.quit", "token": 7}).to_string(),
             "not json".to_string(),
         ] {
-            let replies = session(&[first.clone(), json!({"id": 2, "method": "app.quit", "token": token}).to_string()]);
-            assert_eq!(replies.len(), 1, "{first}: closed after refusing: {replies:?}");
-            assert!(replies[0]["error"].as_str().is_some_and(|e| e.starts_with("unauthorized")), "{first}: {replies:?}");
+            let mut reader = session(&[first.clone(), json!({"id": 2, "method": "app.quit", "token": token}).to_string()]);
+            let reply = read_reply(&mut reader);
+            assert!(reply["error"].as_str().is_some_and(|e| e.starts_with("unauthorized")), "{first}: {reply}");
+            assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0, "{first}: closed after refusing");
         }
         assert!(ran.lock().unwrap().is_empty(), "nothing ran without the token");
-        let replies = session(&[
+        let mut reader = session(&[
             json!({"id": 1, "method": "ui.inspect", "token": token}).to_string(),
             json!({"id": 2, "method": "engine.commands"}).to_string(),
         ]);
-        assert_eq!(replies.len(), 2, "{replies:?}");
+        let replies = [read_reply(&mut reader), read_reply(&mut reader)];
         assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
         assert_eq!(*ran.lock().unwrap(), ["ui.inspect", "engine.commands"]);
     }
@@ -1743,6 +1879,22 @@ mod tests {
         let e = read_line(&mut r, MAX_LINE).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         assert!(e.to_string().contains("request too large"), "{e}");
+    }
+
+    #[test]
+    fn newline_terminated_lines_obey_the_cap() {
+        for capacity in [4, 8, 32] {
+            for (line, accepted) in [("12345678", true), ("123456789", false)] {
+                let input = format!("{line}\n");
+                let mut reader = BufReader::with_capacity(capacity, input.as_bytes());
+                let result = read_line(&mut reader, 8);
+                if accepted {
+                    assert_eq!(result.unwrap().unwrap(), line.as_bytes());
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+                }
+            }
+        }
     }
 
     /// Ordinary framing: lines split on newlines, blank lines kept, no trailing newline needed.

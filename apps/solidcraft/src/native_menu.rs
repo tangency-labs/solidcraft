@@ -36,13 +36,14 @@ const INSERTS: [(&str, FileAction); 3] = [
 ];
 
 /// File > Export entries.
-const EXPORTS: [(&str, FileAction); 8] = [
+const EXPORTS: [(&str, FileAction); 9] = [
     ("Export STL\u{2026}", FileAction::ExportMesh("stl")),
     ("Export 3MF\u{2026}", FileAction::ExportMesh("3mf")),
     ("Export STEP\u{2026}", FileAction::Export("step")),
     ("Export Current View as DXF\u{2026}", FileAction::Command("file.export_view_dxf")),
     ("Export OBJ\u{2026}", FileAction::Export("obj")),
     ("Export URDF\u{2026}", FileAction::Export("urdf")),
+    ("Export MJCF\u{2026}", FileAction::Export("mjcf")),
     ("Export SDF Model\u{2026}", FileAction::Export("sdf")),
     ("Export Design as JSON\u{2026}", FileAction::Export("json")),
 ];
@@ -77,7 +78,7 @@ const HELP: [&str; 7] = ["docs", "updates", "shortcuts", "messages", "report", "
 fn help_label<'a>(app: &'a SolveApp, item: &str) -> &'a str {
     match item {
         "docs" => app.tr_label("Documentation"),
-        "updates" => app.tr("update.check_for_updates"),
+        "updates" => solidcraft_ui_egui::tr!(app, "update.check_for_updates"),
         "shortcuts" => app.tr_label("Keyboard Shortcuts"),
         "messages" => app.tr_label("Messages\u{2026}"),
         "report" => app.tr_label("Report an Issue\u{2026}"),
@@ -161,40 +162,45 @@ fn submenu(id: &str, label: &str, children: Vec<Item>) -> Item {
 fn recent_items(app: &SolveApp, paths: &[String]) -> Vec<Item> {
     let mut items: Vec<Item> = paths.iter().map(|path| item(path, &FileAction::OpenRecent(path.clone()))).collect();
     items.push(Item::sep());
-    items.push(item(app.tr("ui.clear_recent"), &FileAction::ClearRecent));
+    items.push(item(solidcraft_ui_egui::tr!(app, "ui.clear_recent"), &FileAction::ClearRecent));
     items
 }
 
 fn menu_bar(app: &SolveApp, recent: &[String]) -> MenuBar {
-    let more = |key: &str| format!("{}\u{2026}", app.tr(key));
-    let mut file = vec![item(app.tr("ui.new_design"), &FileAction::New)];
-    file.push(item(app.tr("ui.new_drawing"), &FileAction::NewDrawing));
-    file.extend([item(&more("ui.open"), &FileAction::Open), submenu(RECENT, app.tr("ui.open_recent"), recent_items(app, recent)), Item::sep()]);
+    let more = |key: &str| format!("{}\u{2026}", app.tr_by_id(key));
+    let mut file = vec![item(solidcraft_ui_egui::tr!(app, "ui.new_design"), &FileAction::New)];
+    file.push(item(solidcraft_ui_egui::tr!(app, "ui.new_drawing"), &FileAction::NewDrawing));
+    file.extend([
+        item(&more("ui.open"), &FileAction::Open),
+        submenu(RECENT, solidcraft_ui_egui::tr!(app, "ui.open_recent"), recent_items(app, recent)),
+        Item::sep(),
+    ]);
     file.extend(INSERTS.iter().map(|(label, action)| item(app.tr_label(label), action)));
     file.extend([
         Item::sep(),
-        item(app.tr("ui.save"), &FileAction::Save),
+        item(solidcraft_ui_egui::tr!(app, "ui.save"), &FileAction::Save),
         item(&more("ui.save_as"), &FileAction::SaveAs),
-        item(app.tr("ui.revert_to_saved"), &FileAction::Revert),
+        item(solidcraft_ui_egui::tr!(app, "ui.revert_to_saved"), &FileAction::Revert),
         item(app.tr_label("Save As JSON\u{2026}"), &FileAction::SaveJson),
-        item(app.tr("cmd.file.verify"), &FileAction::VerifySignature),
+        item(solidcraft_ui_egui::tr!(app, "cmd.file.verify"), &FileAction::VerifySignature),
         Item::sep(),
     ]);
     file.extend(EXPORTS.iter().map(|(label, action)| item(app.tr_label(label), action)));
     file.extend([Item::sep(), item(app.tr_label("Design Properties"), &DESIGN_PROPERTIES)]);
-    let edit = vec![item(app.tr("ui.undo"), &FileAction::Undo), item(app.tr("ui.redo"), &FileAction::Redo)];
+    let edit =
+        vec![item(solidcraft_ui_egui::tr!(app, "ui.undo"), &FileAction::Undo), item(solidcraft_ui_egui::tr!(app, "ui.redo"), &FileAction::Redo)];
     let window = vec![item(app.tr_label("Agent Chat"), &FileAction::AgentChat)];
     let help = HELP.iter().map(|h| Item::action(HELP_ID, help_label(app, h), "").with(json!({ "item": h }))).collect();
     MenuBar {
         title: "SolidCraft".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         app: vec![item(&more("ui.preferences"), &FileAction::Settings), item(&more("ui.keyboard_shortcuts"), &FileAction::Shortcuts)],
-        quit: item(&format!("{} SolidCraft", app.tr("ui.quit")), &FileAction::Quit),
+        quit: item(&format!("{} SolidCraft", solidcraft_ui_egui::tr!(app, "ui.quit")), &FileAction::Quit),
         menus: vec![
-            submenu("menu.file", app.tr("ui.file"), file),
+            submenu("menu.file", solidcraft_ui_egui::tr!(app, "ui.file"), file),
             submenu("menu.edit", app.tr_label("Edit"), edit),
             submenu(native_menu::WINDOW, "Window", window),
-            submenu("menu.help", app.tr("ui.help"), help),
+            submenu("menu.help", solidcraft_ui_egui::tr!(app, "ui.help"), help),
         ],
     }
 }
@@ -350,8 +356,8 @@ mod tests {
         leaves(&bar.menus, &mut entries);
         entries.retain(|i| i.id != "-");
         // App menu 2 + Quit; File: New, New Drawing, Open, 1 recent, Clear, 3 inserts, Save, Save As,
-        // Revert, JSON, Verify Signature, 8 exports, Properties; Edit 2; Window 1; Help 7.
-        assert_eq!(entries.len(), 3 + 5 + 3 + 4 + 1 + 8 + 1 + 2 + 1 + 7, "{:?}", entries.iter().map(|i| &i.id).collect::<Vec<_>>());
+        // Revert, JSON, Verify Signature, 9 exports, Properties; Edit 2; Window 1; Help 7.
+        assert_eq!(entries.len(), 3 + 5 + 3 + 4 + 1 + 9 + 1 + 2 + 1 + 7, "{:?}", entries.iter().map(|i| &i.id).collect::<Vec<_>>());
         for item in &entries {
             assert!(entry_of(&item.id, item.params.as_ref()).is_some(), "`{}` {:?} runs nothing", item.id, item.params);
         }

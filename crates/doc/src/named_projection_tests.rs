@@ -240,6 +240,52 @@ fn a_sketch_whose_projected_faces_are_gone_names_each_projection_as_the_user_see
     }
 }
 
+/// A face projected by a name worked out from geometry when it was saved (an Align that kept no
+/// history guessed it, #20308) finds nothing once the same face has its exact name (#22919). The
+/// face under the saved point projects to exactly the curves the link holds, so it is that face:
+/// the link keeps its curves and says it was found again. A face that changed shape under the
+/// point, a name whose root no face has, and a name saved before format 14, are still lost.
+#[test]
+fn a_projection_saved_by_a_guessed_name_is_found_again_where_its_face_is_unchanged() {
+    let doc = Document::default();
+    let mut initial = ModelState::default();
+    initial.bodies.push(named_box("Source", 20., 10.));
+    let plane = Plane::XY.offset(20.);
+    let source = LinkSource::Face { body: "Source".into(), at: Vec3::new(1., 1., 10.) };
+    let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &initial, &plane, LinkKind::Project, &source).unwrap();
+    let mut sketch = Sketch::default();
+    sketch.add_link(LinkKind::Project, source, &resolved.geom).unwrap();
+    // The top face's name told apart by a move no face has: its root, `shared:top`, is there.
+    let guessed = "shared:top@F9.1";
+    sketch.links[0].face_name = Some(guessed.into());
+    let saved = sketch.clone();
+
+    let warnings = crate::project::refresh_links(&doc, &BTreeMap::new(), &initial, &plane, &mut sketch).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("has a new name; it was found again at its saved point")), "{warnings:?}");
+    assert!(!sketch.links[0].lost);
+    assert_eq!(sketch.curves, saved.curves, "the same curves, ids and all");
+    assert!(sketch.points.iter().zip(&saved.points).all(|(a, b)| a.id == b.id && a.pos.dist(b.pos) < 1e-9));
+
+    // The top face under the point is 30 mm wide now: not the face the link holds.
+    let mut grown = ModelState::default();
+    grown.bodies.push(named_box("Source", 30., 10.));
+    let mut sketch = saved.clone();
+    let error = crate::project::refresh_links(&doc, &BTreeMap::new(), &grown, &plane, &mut sketch).unwrap_err();
+    assert!(lost_one(&error, guessed), "{error}");
+
+    // A name whose root no face has (its sketch curve deleted and drawn again) is lost.
+    let mut sketch = saved.clone();
+    sketch.links[0].face_name = Some("F7:side:l47@F9.1".into());
+    let error = crate::project::refresh_links(&doc, &BTreeMap::new(), &initial, &plane, &mut sketch).unwrap_err();
+    assert!(lost_one(&error, "F7:side:l47@F9.1"), "{error}");
+
+    let legacy = format!("{}{guessed}", crate::naming::LEGACY_MARK);
+    let mut sketch = saved.clone();
+    sketch.links[0].face_name = Some(legacy.clone());
+    let error = crate::project::refresh_links(&doc, &BTreeMap::new(), &initial, &plane, &mut sketch).unwrap_err();
+    assert!(lost_one(&error, &legacy), "{error}");
+}
+
 /// A projection's label names its kind and lists its curves, four of them and then "…", or its
 /// points when it gives no curve; a link of each kind lost by name is named by its kind.
 #[test]
@@ -1033,6 +1079,65 @@ fn numbered_edge_projection_recovers_the_edge_between_whole_faces() {
     assert!(lost_one(&error, numbered), "{error}");
 }
 
+#[test]
+fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
+    let doc = ring();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let mut sketch = Sketch::default();
+    let at = |radius, turn: f64| {
+        let angle = turn * std::f64::consts::TAU;
+        Vec2::new(angle.cos(), angle.sin()) * radius
+    };
+    let mut sources = Vec::new();
+    let mut outputs = Vec::new();
+    for piece in 0..3 {
+        let start = f64::from(piece) / 3.;
+        let end = f64::from(piece + 1) / 3.;
+        let point = at(20., (start + end) * 0.5);
+        let source = LinkSource::Edge { body: "Ring".into(), at: Vec3::new(point.x, point.y, 5.) };
+        let arc = LinkGeom::Arc { c: Vec2::ZERO, a: at(20., start), b: at(20., end) };
+        let id = sketch.add_link(LinkKind::Project, source, &[arc]).unwrap();
+        sketch.links.last_mut().unwrap().edge_name = Some(format!("F2:side:l2#{}|F2:side:l3", piece + 1));
+        sources.push((sketch.curves[sketch.link_curves(&id)[0]].id.clone(), true));
+        let output = sketch.add_arc(Vec2::ZERO, at(19.5, start), at(19.5, end), [None; 3], None).unwrap();
+        outputs.push(sketch.curves[output].id.clone());
+    }
+    sketch.offsets.push(solidcraft_sketch::OffsetChain {
+        sources: sources.clone(),
+        outputs: outputs.clone(),
+        distance: 0.5,
+        closed: true,
+        topology: None,
+    });
+    sketch.refresh_offsets().unwrap();
+    for _ in 0..2 {
+        assert!(crate::project::refresh_links(&doc, &BTreeMap::new(), &state, &Plane::XY, &mut sketch).unwrap().is_empty());
+        for (id, _) in &sources {
+            let curve = sketch.curve_link_geom(sketch.curve_index(id).unwrap()).unwrap();
+            assert!(matches!(curve, LinkGeom::Arc { c, a, .. } if (a.dist(c) - 20.).abs() < 1e-8), "{id}: {curve:?}");
+        }
+        sketch.refresh_offsets().unwrap();
+        for id in &outputs {
+            let curve = sketch.curve_link_geom(sketch.curve_index(id).unwrap()).unwrap();
+            assert!(matches!(curve, LinkGeom::Arc { c, a, .. } if (a.dist(c) - 19.5).abs() < 1e-8), "{id}: {curve:?}");
+        }
+    }
+
+    // A saved arc on a different carrier, or one that did not contain the pick, cannot trim it.
+    for (radius, start, end) in [(19., 0., 0.25), (20., 0.5, 0.75)] {
+        let mut other = Sketch::default();
+        let source = LinkSource::Edge { body: "Ring".into(), at: Vec3::new(0., 20., 5.) };
+        let arc = LinkGeom::Arc { c: Vec2::ZERO, a: at(radius, start), b: at(radius, end) };
+        let id = other.add_link(LinkKind::Project, source, &[arc]).unwrap();
+        other.links[0].edge_name = Some("F2:side:l2#1|F2:side:l3".into());
+        crate::project::refresh_links(&doc, &BTreeMap::new(), &state, &Plane::XY, &mut other).unwrap();
+        let curve = other.curve_link_geom(other.link_curves(&id)[0]).unwrap();
+        assert!(matches!(curve, LinkGeom::Circle(_, radius) if (radius - 20.).abs() < 1e-8), "{curve:?}");
+    }
+}
+
 /// #21739: a 360° revolve saved by 0.45 had its turned seam side faces named after the wrong
 /// profile line (e.g. `l7` instead of `l2`), qualified by adjacent faces (`F2:side:l7#[F2:side:l4,F2:side:l3]|F2:side:l3`).
 /// In 0.48, each side face is named cleanly after its true profile line (`l2`), but the stored 0.45
@@ -1268,6 +1373,7 @@ fn a_projected_plane_of_another_component_lands_where_the_two_planes_meet() {
         parent: 0,
         name: "Part".into(),
         transform: PART_FRAME,
+        base_transform: None,
         grounded: false,
         expressed_moves: Vec::new(),
         bom_type: None,
@@ -1413,6 +1519,7 @@ fn model_plane_resolution_places_both_cached_and_uncached_construction_planes() 
         grounded: false,
         expressed_moves: Vec::new(),
         bom_type: None,
+        base_transform: None,
     });
     let built = Plane::new(Vec3::new(0.0, 0.0, 5.0), Vec3::X, Vec3::Y).unwrap();
     let id = doc.add_feature(crate::FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: built } }, Some("Shelf")).unwrap();
@@ -1454,6 +1561,6 @@ fn a_planar_pick_checks_face_trims_before_testing_plane_ambiguity() {
     assert_eq!(body, "L");
     assert!((plane.origin.z - 10.0).abs() < 1e-9 && plane.normal().z.abs() > 1.0 - 1e-9);
     let (index, _) = crate::naming::face_on_body(&state.bodies[0], &name, pick).unwrap();
-    assert!(solidcraft_kernel::services::query::Query::new(state.bodies[0].body.record()).face_contains(index, pick, 1e-6));
+    assert!(solidcraft_kernel::query::Query::new(state.bodies[0].body.record()).face_contains(index, pick, 1e-6));
     assert!(crate::project::pick_planar_face(&state, Some("L"), Vec3::new(20.0, 15.0, 10.0)).unwrap_err().contains("different planes meet"));
 }
