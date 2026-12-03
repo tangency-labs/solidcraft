@@ -1930,6 +1930,72 @@ fn a_hole_is_mirrored_as_a_feature() {
     assert_eq!(cmds[0].1["features"], json!(["Hole1"]));
 }
 
+/// #25338: selecting a feature and a construction plane together (in either order) before Mirror
+/// puts the plane in Mirror Plane and only the feature in Features; patterns likewise send a
+/// construction axis to Direction/Axis and never dump construction features into Features.
+#[test]
+fn mirror_and_patterns_split_preselected_construction_features_from_features() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 60, "width": 40, "height": 10}},
+        {"command": "solid.hole", "params": {"position": [10, 10, 10], "diameter": 5}},
+        {"command": "construct.plane.midplane", "params": {"a": {"face": [0, 20, 5]}, "b": {"face": [60, 20, 5]}, "name": "MidPlane"}},
+        {"command": "construct.axis.two_points", "params": {"a": {"point": [30, 20, 0]}, "b": {"point": [30, 20, 10]}, "name": "CenterAxis"}}
+    ]));
+    let hole = app.session.doc.find_feature("Hole1").unwrap().id;
+    let plane = app.session.doc.find_feature("MidPlane").unwrap().id;
+    let axis = app.session.doc.find_feature("CenterAxis").unwrap().id;
+
+    // Exact #25338 flow in both selection orders: feature + midplane -> Mirror succeeds.
+    for sel in [vec![Sel::Feature { id: plane }, Sel::Feature { id: hole }], vec![Sel::Feature { id: hole }, Sel::Feature { id: plane }]] {
+        let d = start(&mut app, sel.clone(), "solid.mirror");
+        assert_eq!(d.inputs[0].accept, crate::selection::FEATURES);
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: hole }], "plane must not enter Features: {sel:?}");
+        assert_eq!(d.inputs[1].items, vec![Sel::Plane { name: "MidPlane".into() }], "plane fills Mirror Plane: {sel:?}");
+        let cmds = apply_commands(&app, &d).unwrap();
+        assert_eq!(cmds[0].0, "solid.mirror");
+        assert_eq!(cmds[0].1["plane"], json!("MidPlane"));
+        assert_eq!(cmds[0].1["features"], json!(["Hole1"]));
+        app.session.execute(&cmds[0].0, &cmds[0].1).unwrap();
+        app.session.execute("edit.undo", &json!({})).unwrap();
+    }
+
+    // Body + History-selected construction plane keeps Bodies mode and fills Mirror Plane.
+    let d = start(&mut app, vec![Sel::Body { name: "Body1".into() }, Sel::Feature { id: plane }], "solid.mirror");
+    assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
+    assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Body1".into() }]);
+    assert_eq!(d.inputs[1].items, vec![Sel::Plane { name: "MidPlane".into() }]);
+
+    // Rectangular & circular patterns split a History-selected construction axis to Direction/Axis,
+    // and never put an unused construction plane into Features.
+    for cmd in ["solid.pattern.rectangular", "solid.pattern.circular"] {
+        let d = start(&mut app, vec![Sel::Feature { id: hole }, Sel::Feature { id: axis }], cmd);
+        assert_eq!(d.inputs[0].accept, crate::selection::FEATURES);
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: hole }], "{cmd}: axis must not enter Features");
+        assert_eq!(d.inputs[1].items, vec![Sel::Axis { name: "CenterAxis".into() }], "{cmd}: axis fills Direction/Axis");
+    }
+    let rect_with_plane = start(&mut app, vec![Sel::Feature { id: hole }, Sel::Feature { id: plane }], "solid.pattern.rectangular");
+    assert_eq!(rect_with_plane.inputs[0].items, vec![Sel::Feature { id: hole }]);
+    assert!(rect_with_plane.inputs[1].items.is_empty());
+
+    // Clicking a construction plane in History while Mirror is open never adds it to Features, and
+    // fills Mirror Plane when that input is active.
+    let mut mirror = start(&mut app, vec![Sel::Feature { id: hole }], "solid.mirror");
+    mirror.active = 0;
+    app.dialog = Some(mirror);
+    assert!(crate::timeline::pick_feature_into_dialog(&mut app, plane, egui::Modifiers::NONE));
+    assert_eq!(app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: hole }]);
+    app.dialog.as_mut().unwrap().active = 1;
+    assert!(crate::timeline::pick_feature_into_dialog(&mut app, plane, egui::Modifiers::NONE));
+    assert_eq!(app.dialog.as_ref().unwrap().inputs[1].items, vec![Sel::Plane { name: "MidPlane".into() }]);
+
+    // Clicking a construction plane in History while Extrude's Profiles input is empty starts a
+    // sketch on that plane, matching a viewport click instead of putting a plane into Profiles.
+    let extrude = start(&mut app, vec![], "solid.extrude");
+    app.dialog = Some(extrude);
+    assert!(crate::timeline::pick_feature_into_dialog(&mut app, plane, egui::Modifiers::NONE));
+    assert!(app.session.active_sketch.is_some(), "empty Extrude + History plane click starts a sketch");
+}
+
 /// The canvas names the G2 size correctly and edits the same value when the feature is reopened.
 #[test]
 fn curvature_canvas_value_uses_equivalent_radius_when_created_and_reopened() {
@@ -5567,12 +5633,13 @@ fn a_pipe_is_hollow_when_its_window_says_so() {
     let Kind::Pipe { wall, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     wall.clear();
     assert!(apply_commands(&app, &d).is_err(), "a hollow pipe without a wall");
-    // A thickness the window holds is the pipe's wall, and it is never dropped.
+    // Solid ignores the inactive thickness and keeps the hollow draft.
     let Kind::Pipe { hollow, wall, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     *hollow = 0;
     *wall = "2 mm".into();
     let cmds = apply_commands(&app, &d).unwrap();
-    assert_eq!(cmds[0].1["wall"], "2 mm", "{:?}", cmds[0].1);
+    assert!(cmds[0].1.get("wall").is_none());
+    assert!(matches!(&d.kind, Kind::Pipe { wall, .. } if wall == "2 mm"));
 }
 
 #[test]
@@ -6389,44 +6456,62 @@ fn move_features_to_component_takes_the_selected_features() {
     assert_ne!(component_of(&app, cylinder), part, "an unselected one stays");
 }
 
-/// Vertex Chamfer started from the ribbon cuts the selected corners; with no vertex selected it
-/// says what to select instead of the command's "`vertices` must be a list of 1...1000 points"
-/// (#24590).
+/// #25827: Vertex Chamfer opens its panel with the selected corners and cuts nothing until OK,
+/// by the distance typed there; the finished feature opens in the same panel.
 #[test]
-fn vertex_chamfer_takes_the_selected_vertices() {
-    let mut app = app_with(json!([
-        {"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"V"}}
-    ]));
-    let count = |app: &crate::SolveApp| app.session.doc.features.len();
-    let features = count(&app);
+fn vertex_chamfer_asks_for_its_distance_before_cutting() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "V"})).unwrap();
+    let count = |h: &crate::scenario::Harness| h.app.session.doc.features.len();
+    let features = count(&h);
+    h.app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(10.0, 10.0, 10.0) }];
+    h.app.start("solid.vertex_chamfer");
+    h.frames(3);
+    assert_eq!(count(&h), features, "nothing is cut yet: {:?}", h.app.status);
+    let d = h.app.dialog.as_mut().expect("the panel is open");
+    assert_eq!(d.inputs[0].items.len(), 1, "with the selected corner");
+    let crate::dialogs::Kind::VertexChamfer { distance, .. } = &mut d.kind else { panic!("not its panel") };
+    *distance = "3 mm".into();
+    h.frames(2);
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    assert_eq!(count(&h), features + 1, "OK cuts the corner: {:?} {:?}", h.app.status, h.app.dialog.as_ref().map(|d| &d.error));
+    let feature = h.app.session.doc.features.last().unwrap();
+    let solidcraft_engine::doc::FeatureKind::VertexChamfer { distance, .. } = &feature.kind else { panic!("{:?}", feature.kind) };
+    assert_eq!(distance.to_string(), "3 mm");
 
-    app.session.selection.clear();
-    app.start("solid.vertex_chamfer");
-    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
-    assert!(error && status.contains("Select one or more corner vertices"), "{status}");
-    assert!(!status.contains("must be a list"), "{status}");
-    assert_eq!(count(&app), features, "nothing is added");
+    // Editing opens the same panel with the corner and the distance.
+    let (id, features) = (feature.id, count(&h));
+    h.app.edit_feature(id);
+    h.settle();
+    let d = h.app.dialog.as_ref().expect("the feature's panel");
+    let crate::dialogs::Kind::VertexChamfer { distance, distance2, .. } = &d.kind else { panic!("not its panel") };
+    assert_eq!((distance.as_str(), distance2.as_str(), d.inputs[0].items.len()), ("3 mm", "", 1));
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    assert_eq!(count(&h), features, "the edit adds no feature: {:?}", h.app.status);
+}
 
-    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(10.0, 10.0, 10.0) }];
-    app.start("solid.vertex_chamfer");
-    assert_eq!(count(&app), features + 1, "the selected corner is cut: {:?}", app.status);
-
-    // Cross-body vertex picks and >1000 selected vertices are refused upfront rather than
-    // silently filtering or truncating.
-    app.session.selection = vec![
-        Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) },
-        Sel::Vertex { body: "Other".into(), point: Vec3::new(20.0, 0.0, 0.0) },
-    ];
-    app.start("solid.vertex_chamfer");
-    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
-    assert!(error && status.contains("one body"), "{status}");
-    assert_eq!(count(&app), features + 1, "cross-body selection adds nothing");
-
-    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) }; 1001];
-    app.start("solid.vertex_chamfer");
-    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
-    assert!(error && status.contains("1000"), "{status}");
-    assert_eq!(count(&app), features + 1, ">1000 selection adds nothing");
+/// #25827: a bare number typed in an inch design is inches in all three distances.
+#[test]
+fn vertex_chamfer_distances_are_read_in_the_design_unit() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("solid.box", json!({"length": "1 in", "width": "1 in", "height": "1 in", "body_name": "V"})).unwrap();
+    h.app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(25.4, 25.4, 25.4) }];
+    h.app.start("solid.vertex_chamfer");
+    h.frames(3);
+    let d = h.app.dialog.as_mut().expect("the panel is open");
+    let crate::dialogs::Kind::VertexChamfer { distance, distance2, distance3 } = &mut d.kind else { panic!("not its panel") };
+    (*distance, *distance2, *distance3) = ("0.1".into(), "0.2".into(), "0.3".into());
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    let feature = h.app.session.doc.features.last().unwrap();
+    let solidcraft_engine::doc::FeatureKind::VertexChamfer { distance, distance2, distance3, .. } = &feature.kind else {
+        panic!("{:?} {:?}", feature.kind, h.app.status)
+    };
+    let typed = [Some(distance), distance2.as_ref(), distance3.as_ref()].map(|e| e.map(ToString::to_string));
+    assert_eq!(typed, ["0.1 in", "0.2 in", "0.3 in"].map(|s| Some(s.to_string())));
 }
 
 /// A finished sketch is drawn depth-tested, so a point or curve of one that a body hides is not

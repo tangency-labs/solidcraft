@@ -1,944 +1,1194 @@
-//! Sheet metal development: a sheet metal part's surfaces (the record's
-//! [`solidcore_record::develop::Sheet`]) laid out into its flat pattern ([`develop`]) and folded
-//! back onto the part ([`fold`]), and the rigid motions and bend measures an application places
-//! panels with. Each call converts through `solidcore-convert`'s `develop` and runs the kernel's
-//! ([`solidcore::develop`]); nothing here computes.
+//! Developable faces laid flat: a face's surface mapped onto the plane by a map that keeps lengths,
+//! its loops' edges carried into the flat, and the typed refusal a development gives. The flat
+//! region folds back onto the surface (a one-face sheet, and the sheets of several pieces sewn). The
+//! plane or the cylinder tangent to a piece along a ruling is laid edge to edge with it. A curve a
+//! caller maps itself is followed by cubic pieces each proved within a tolerance ([`smooth_pieces`]).
+//! The kernel computes every number ([`solidcore::develop`]); ops reads the record, converts it,
+//! and calls the kernel. No type here names a use of the development.
 //!
-//! The record's motions and bends take their maths here as methods of extension traits
-//! ([`Rigid2Ops`], [`Rigid3Ops`], [`BendOps`], [`LapOps`]): bring them into scope to call
-//! `motion.point(p)` on a record value. A fold and its bends are this crate's values
-//! ([`Fold`], [`Bent`]), kept in the kernel's form so their points are found without converting
-//! the sheet again.
+//! Upstream: none. SMLib has no development of a face.
 //!
-//! A refusal is the kernel's typed [`Refusal`]: the panel or joint and the cause. An application
-//! words it.
-//!
-//! [`hermite`] follows a record curve carried into the flat by cubic pieces, each proved within a
-//! tolerance of it (the kernel's [`solidcore::develop::hermite`]).
+//! Deviations: no upstream counterpart. No call recurses.
 
-use solidcore::develop as k;
-use solidcore_convert::develop as cv;
-use solidcore_convert::{
-    record_region2, record_seg2, record_vec2, record_vec3, region2, seg2, vec2, vec3,
+use solidcore::develop::chart::Chart;
+use solidcore::develop::face as kf;
+use solidcore::develop::flat as kflat;
+use solidcore::develop::fold as kfold;
+use solidcore::develop::hermite as kh;
+use solidcore::develop::rigid::{Rigid2, Uncertainty};
+use solidcore::develop::tangent as ktan;
+pub use solidcore::develop::tangent::AxisSide;
+pub use solidcore::develop::DevelopFailure;
+use solidcore::eval::form;
+use solidcore::math::Vec2;
+use solidcore_record::brep::{
+    Brep, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface,
+    Vertex, VERSION,
 };
-use solidcore_record::develop::{
-    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch,
-    Rigid2, Rigid3, Sheet, Surface, Zone,
-};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+use solidcore_record::{Region2, Seg2};
 
-pub use solidcore::develop::{
-    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailRefusal, HoleRefusal, JointRefusal,
-    PanelRefusal, Refusal, RuleRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS,
-};
+use crate::label::edge_curve_interval;
+use crate::pcurve::{self, EdgeUse};
+use crate::session::{run, Answer};
+use crate::stitch::Sewn;
+use crate::{Body, Error, Result};
 
-/// Original contour construction indices returned by the kernel.
-pub use solidcore::develop::CornerTailParent;
-
-/// A record contour and its ephemeral original-input parent sets.
-#[derive(Clone, Debug)]
-pub struct CornerTailWithHistory {
-    /// The same edited geometry returned by the geometry-only entrypoint.
-    pub region: Region2,
-    /// Complete original-input parents per output segment; missing or None is unknown.
-    pub outer: Vec<Option<[Option<CornerTailParent>; 3]>>,
-}
-
-/// Sets back a record region's flange side using the kernel's contour edit.
-///
-/// See [`k::set_back_past`] for parameter geometry and when it returns `None`.
-pub fn set_back_past(
-    region: &Region2,
-    from: Vec2,
-    direction: Vec2,
-    rise: f64,
-    height: f64,
-    into: Vec2,
-    by: f64,
-) -> Option<Region2> {
-    k::set_back_past(
-        &region2(region),
-        vec2(from),
-        vec2(direction),
-        rise,
-        height,
-        vec2(into),
-        by,
-    )
-    .map(|region| record_region2(&region))
-}
-
-/// The same edit with exact original-input construction parents.
-///
-/// Returns `None` under the same conditions as [`set_back_past`].
-pub fn set_back_past_with_history(
-    region: &Region2,
-    from: Vec2,
-    direction: Vec2,
-    rise: f64,
-    height: f64,
-    into: Vec2,
-    by: f64,
-) -> Option<CornerTailWithHistory> {
-    k::set_back_past_with_history(
-        &region2(region),
-        vec2(from),
-        vec2(direction),
-        rise,
-        height,
-        vec2(into),
-        by,
-    )
-    .map(|out| CornerTailWithHistory {
-        region: record_region2(&out.region),
-        outer: out.outer,
-    })
-}
-
-/// Replaces a previous corner setback on a record region.
-///
-/// See [`k::retarget_corner_tail`] for the parameter geometry.
-///
-/// # Errors
-/// The kernel could not restore or trim the contour unambiguously.
-pub fn retarget_corner_tail(
-    region: &Region2,
-    edge: [Vec2; 2],
-    anchor_origin: Vec2,
-    anchor_direction: Vec2,
-    bend_length: f64,
-    old_cut: f64,
-    new_cut: f64,
-) -> Result<Region2, CornerTailRefusal> {
-    k::retarget_corner_tail(
-        &region2(region),
-        edge.map(vec2),
-        vec2(anchor_origin),
-        vec2(anchor_direction),
-        bend_length,
-        old_cut,
-        new_cut,
-    )
-    .map(|region| record_region2(&region))
-}
-
-/// The same edit with exact original-input construction parents.
-///
-/// # Errors
-/// The same [`CornerTailRefusal`] as [`retarget_corner_tail`] when the contour
-/// cannot be restored or trimmed unambiguously.
-pub fn retarget_corner_tail_with_history(
-    region: &Region2,
-    edge: [Vec2; 2],
-    anchor_origin: Vec2,
-    anchor_direction: Vec2,
-    bend_length: f64,
-    old_cut: f64,
-    new_cut: f64,
-) -> Result<CornerTailWithHistory, CornerTailRefusal> {
-    k::retarget_corner_tail_with_history(
-        &region2(region),
-        edge.map(vec2),
-        vec2(anchor_origin),
-        vec2(anchor_direction),
-        bend_length,
-        old_cut,
-        new_cut,
-    )
-    .map(|out| CornerTailWithHistory {
-        region: record_region2(&out.region),
-        outer: out.outer,
-    })
-}
-
-/// Lays the sheet out flat ([`solidcore::develop::develop`]): `anchors` says where some panels'
-/// neutral charts lie in the flat frame.
-///
-/// # Errors
-/// The kernel's [`Refusal`]: the panel or joint it cannot lay out, and why.
-pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development, Refusal> {
-    let anchors: Vec<(usize, k::Rigid2)> =
-        anchors.iter().map(|(i, m)| (*i, cv::rigid2(m))).collect();
-    k::develop(&cv::sheet(sheet), &anchors).map(|d| cv::record_development(&d))
-}
-
-/// Folds a developed sheet ([`solidcore::develop::fold`]): `roots` says where the first panel of
-/// each of the development's pieces lies in space.
-///
-/// # Errors
-/// The kernel's [`Refusal`]: a rule no sheet can have, a root for each piece missing, an anchor
-/// with no frame on its panel.
-pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, Refusal> {
-    let roots: Vec<k::Rigid3> = roots.iter().map(cv::rigid3).collect();
-    let inner = k::fold(&cv::sheet(sheet), &cv::development(dev), &roots)?;
-    Ok(Fold {
-        places: inner
-            .places
-            .iter()
-            .map(|p| p.as_ref().map(cv::record_rigid3))
-            .collect(),
-        bends: inner.bends.iter().map(|b| b.map(Bent)).collect(),
-        loops: inner.loops.iter().map(cv::record_mismatch).collect(),
-        inner,
-    })
-}
-
-/// Where the edges of `a` cross those of `b` ([`solidcore::develop::crossings`]): each
-/// crossing's edge and parameter on either, and its point.
-#[must_use]
-pub fn crossings(a: &[Seg2], b: &[Seg2]) -> Vec<(usize, f64, usize, f64, Vec2)> {
-    k::crossings(&cv::segs(a), &cv::segs(b))
-        .into_iter()
-        .map(|(ia, u, ib, v, p)| (ia, u, ib, v, record_vec2(p)))
-        .collect()
-}
-
-/// The surfaces of a contour flange's profile `segs`, `depth` into the material from them
-/// ([`solidcore::develop::offset_contour`]): each line shifted and each arc's radius changed,
-/// meeting again at every corner; the material lies right of the travel, or left when `flip`.
-/// Corners turning less than `smooth` radians meet on the common normal.
-///
-/// # Errors
-/// The kernel's [`ContourRefusal`]: why the shifted profile does not hold together.
-pub fn offset_contour(
-    segs: &[Seg2],
-    depth: f64,
-    thickness: f64,
-    flip: bool,
-    smooth: f64,
-) -> Result<Vec<Seg2>, ContourRefusal> {
-    k::offset_contour(&cv::segs(segs), depth, thickness, flip, smooth).map(|s| cv::record_segs(&s))
-}
-
-/// A closed profile `segs` moved `depth` across its plane ([`solidcore::develop::offset_closed_contour`]),
-/// as [`offset_contour`] moves an open one, the last piece meeting the first at a corner like any
-/// other: a lip's band edge.
-///
-/// # Errors
-/// The kernel's [`ContourRefusal`]: why the shifted profile does not hold together.
-pub fn offset_closed_contour(
-    segs: &[Seg2],
-    depth: f64,
-    thickness: f64,
-    flip: bool,
-    smooth: f64,
-) -> Result<Vec<Seg2>, ContourRefusal> {
-    k::offset_closed_contour(&cv::segs(segs), depth, thickness, flip, smooth)
-        .map(|s| cv::record_segs(&s))
-}
-
-/// A curve through `points` in order ([`solidcore::develop::curve_through`]): a line where they
-/// lie on one, else a clamped cubic spline through every one of them.
-#[must_use]
-pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
-    let points: Vec<solidcore::math::Vec2> = points.iter().copied().map(vec2).collect();
-    cv::record_segs(&k::curve_through(&points))
-}
-
-/// Where the flat is cut at one end of a bend's zone that a tear bend relief parts
-/// ([`solidcore::develop::tear_slit`]): along the zone's end from `from` (on the tangent line of
-/// the panel that runs on past it) toward `to` (on the tangent line of the panel that ends there),
-/// from `depth` back inside the panel that runs on out to the farthest corner of the ending
-/// panel's `outline` on the line square to its anchor `ends` at `at`, that panel laid in the flat
-/// by `place`. `None` when the zone's end has no way or no corner reaches past `from`.
-#[must_use]
-pub fn tear_slit(
-    from: Vec2,
-    to: Vec2,
-    depth: f64,
-    ends: &Anchor,
-    at: f64,
-    outline: &Loop2,
-    place: &Rigid2,
-) -> Option<[Vec2; 2]> {
-    k::tear_slit(
-        vec2(from),
-        vec2(to),
-        depth,
-        &cv::anchor(ends),
-        at,
-        &solidcore_convert::loop2(outline),
-        &cv::rigid2(place),
-    )
-    .map(|s| s.map(record_vec2))
-}
-
-/// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
-/// bend in space, and the tabs the cuts left of the zone, each with the panel it lies flat with.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HoleBend {
-    /// The zone in the flat.
-    pub zone: Zone,
-    /// Its bend in space.
-    pub bent: Bent,
-    /// The tabs, each with its panel.
-    pub tabs: Vec<(Region2, usize)>,
-}
-
-/// What each perforation hole of a sheet laid out flat takes out of the body
-/// ([`solidcore::develop::flat_hole_masses`]): the holes are circles (centre and radius) in the
-/// flat, whose plane lies in space at `flat`, and the sheet is `t` thick.
-///
-/// # Errors
-/// The kernel's [`HoleRefusal`]: a thickness that is not a positive number, and a hole whose
-/// centre or radius is not a number or whose radius is not positive.
-pub fn flat_hole_masses(
-    flat: &Rigid3,
-    holes: &[(Vec2, f64)],
-    t: f64,
-) -> Result<Vec<HoleMass>, HoleRefusal> {
-    let holes: Vec<k::Circle> = holes.iter().map(|&(c, r)| (vec2(c), r)).collect();
-    let masses = k::flat_hole_masses(&cv::rigid3(flat), &holes, t)?;
-    Ok(masses.iter().map(cv::record_hole_mass).collect())
-}
-
-/// What each perforation hole of a folded sheet `t` thick takes out of the body
-/// ([`solidcore::develop::hole_masses`]): the holes are circles (centre and radius) in the
-/// developed flat; `panels` are the sheet's panels by index, `material` each panel's material in
-/// the flat, and `bends` the bends' zones.
-///
-/// # Errors
-/// The kernel's [`HoleRefusal`]: a hole on no panel, a thickness that is not a positive number,
-/// a hole whose centre or radius is not a number or whose radius is not positive, and the holes
-/// not supported yet.
-pub fn hole_masses(
-    panels: &[HolePanel],
-    material: &[(usize, Region2)],
-    bends: &[HoleBend],
-    holes: &[(Vec2, f64)],
-    t: f64,
-) -> Result<Vec<HoleMass>, HoleRefusal> {
-    let (panels, material, bends) = hole_sheet(panels, material, bends);
-    let holes: Vec<k::Circle> = holes.iter().map(|&(c, r)| (vec2(c), r)).collect();
-    let masses = k::hole_masses(&panels, &material, &bends, &holes, t)?;
-    Ok(masses.iter().map(cv::record_hole_mass).collect())
-}
-
-/// The holes of a sheet's perforation fields that go into its solid (`cut: model`), each as the
-/// panel it goes through and its outline in the flat (a cut-out's loop), else `None`
-/// ([`solidcore::develop::cut_holes`]): the holes are circles
-/// (centre and radius) in the developed flat, each with its field and whether that field is cut
-/// into the solid; `panels`, `material` and `bends` as for [`hole_masses`]; `keep_out` regions no
-/// hole in the solid may meet (a bead's footprint).
-///
-/// # Errors
-/// The kernel's [`HoleRefusal`]: a hole whose centre or radius is not a number or whose radius is
-/// not positive, holes of two fields that meet in the solid, and one that meets a keep-out region.
-pub fn cut_holes(
-    panels: &[HolePanel],
-    material: &[(usize, Region2)],
-    bends: &[HoleBend],
-    holes: &[((Vec2, f64), u64, bool)],
-    keep_out: &[Region2],
-) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal> {
-    let (panels, material, bends) = hole_sheet(panels, material, bends);
-    let holes: Vec<(k::Circle, u64, bool)> = holes
-        .iter()
-        .map(|&((c, r), field, cut)| ((vec2(c), r), field, cut))
-        .collect();
-    let keep_out: Vec<_> = keep_out.iter().map(region2).collect();
-    let cut = k::cut_holes(&panels, &material, &bends, &holes, &keep_out)?;
-    Ok(cut
-        .into_iter()
-        .map(|h| h.map(|(i, outline)| (i, solidcore_convert::record_loop2(&outline))))
-        .collect())
-}
-
-/// A sheet's panels, their material and its bends' zones in the kernel's own types, for its
-/// holes ([`hole_masses`], [`cut_holes`]).
-fn hole_sheet(
-    panels: &[HolePanel],
-    material: &[(usize, Region2)],
-    bends: &[HoleBend],
-) -> (
-    Vec<k::HolePanel>,
-    Vec<(usize, solidcore::prism::profile::Region2)>,
-    Vec<k::HoleBend>,
-) {
-    let panels = panels.iter().map(cv::hole_panel).collect();
-    let material = material.iter().map(|(i, g)| (*i, region2(g))).collect();
-    let bends = bends
-        .iter()
-        .map(|b| k::HoleBend {
-            zone: cv::zone(&b.zone),
-            bent: b.bent.0,
-            tabs: b.tabs.iter().map(|(g, i)| (region2(g), *i)).collect(),
-        })
-        .collect();
-    (panels, material, bends)
-}
-
-/// The middle of a bend's zone in the flat ([`solidcore::develop::zone_middle`]).
-#[must_use]
-pub fn zone_middle(zone: &Zone) -> Vec2 {
-    record_vec2(k::zone_middle(&cv::zone(zone)))
-}
-
-/// The exact extent `(min, max)` of `region`'s outer contour along `direction` within `eps`
-/// ([`solidcore::prism::profile::Region2::extent_along`]).
-#[must_use]
-pub fn region_extent_along(region: &Region2, direction: Vec2, eps: f64) -> Option<(f64, f64)> {
-    region2(region).extent_along(vec2(direction), eps)
-}
-
-/// Whether the lines of two bends in the flat cross ([`solidcore::develop::zones_cross`]).
-#[must_use]
-pub fn zones_cross(a: &Zone, b: &Zone) -> bool {
-    k::zones_cross(&cv::zone(a), &cv::zone(b))
-}
-
-/// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs across it into the
-/// part `common` it shares with another piece: its overrun and their overlap
-/// ([`solidcore::develop::overlap_across`]).
-#[must_use]
-pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
-    let common: Vec<_> = common.iter().map(region2).collect();
-    k::overlap_across(&region2(a), &common, &cv::zone(zone))
-}
-
-/// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone
-/// is `zone`, and across it ([`solidcore::develop::shared_edge_ways`]).
-#[must_use]
-pub fn shared_edge_ways(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
-    k::shared_edge_ways(&region2(a), &region2(b), &cv::zone(zone))
-}
-
-/// A developed sheet folded ([`fold`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Fold {
-    /// Where each panel's frame lies in space.
-    pub places: Vec<Option<Rigid3>>,
-    /// Where each joint's bend lies in space (none for a seam or a rip).
-    pub bends: Vec<Option<Bent>>,
-    /// Bends and seams that close a ring, where the fold reached both panels another way: how
-    /// far the joint itself would put its `b` panel from where the ring put it.
-    pub loops: Vec<Mismatch>,
-    inner: k::Fold,
-}
-
-impl Fold {
-    /// Where a point of panel `i`'s flat material goes, `depth` into the material.
-    #[must_use]
-    pub fn panel_point(&self, i: usize, p: Vec2, depth: f64) -> Option<Vec3> {
-        self.inner.panel_point(i, vec2(p), depth).map(record_vec3)
-    }
-
-    /// The point of panel `i`'s surface at the parameters `q`, `depth` into the material.
-    #[must_use]
-    pub fn surface_point(&self, i: usize, q: Vec2, depth: f64) -> Option<Vec3> {
-        self.inner.surface_point(i, vec2(q), depth).map(record_vec3)
-    }
-
-    /// Where panel `i`'s neutral chart lies in the flat.
-    #[must_use]
-    pub fn placement(&self, i: usize) -> Option<Rigid2> {
-        self.inner.placement(i).as_ref().map(cv::record_rigid2)
-    }
-
-    /// Where the point of panel `i`'s surface at the parameters `q` lies in the flat.
-    #[must_use]
-    pub fn flat_point(&self, i: usize, q: Vec2) -> Option<Vec2> {
-        self.inner.flat_point(i, vec2(q)).map(record_vec2)
-    }
-
-    /// The parameters of panel `i`'s surface at a point of its flat material.
-    #[must_use]
-    pub fn param(&self, i: usize, p: Vec2) -> Option<Vec2> {
-        self.inner.param(i, vec2(p)).map(record_vec2)
-    }
-
-    /// The surface panel `i` lies on.
-    #[must_use]
-    pub fn surface(&self, i: usize) -> Option<Surface> {
-        self.inner.surface(i).map(cv::record_surface)
-    }
-
-    /// A roll's axis: a point of it and its direction. `None` for a plane.
-    #[must_use]
-    pub fn axis(&self, i: usize) -> Option<(Vec3, Vec3)> {
-        self.inner
-            .axis(i)
-            .map(|(p, d)| (record_vec3(p), record_vec3(d)))
-    }
-}
-
-/// A bend in space, and its flat zone wrapped onto it ([`Fold::bends`]).
+/// Why a development refuses: the kernel's reason, and the record face it read.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Bent(k::Bent);
+pub struct DevelopRefusal {
+    /// The record face, where a record call read one.
+    pub face: Option<usize>,
+    /// The kernel's reason.
+    pub why: DevelopFailure,
+}
 
-impl Bent {
-    /// Where a point of the bend's flat zone goes, `depth` into the material.
+impl std::fmt::Display for DevelopRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.face {
+            Some(face) => write!(f, "face {face}: {}", self.why),
+            None => write!(f, "{}", self.why),
+        }
+    }
+}
+
+/// A rigid motion of the flat: a turn about the origin, then a shift. It never reflects.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement(Rigid2);
+
+impl Placement {
+    /// The motion that leaves the flat where it is.
+    pub const IDENTITY: Placement = Placement(Rigid2::IDENTITY);
+
+    /// A turn of `angle` radians about the origin.
     #[must_use]
-    pub fn point(&self, p: Vec2, depth: f64) -> Vec3 {
-        record_vec3(self.0.point(vec2(p), depth))
+    pub fn turn(angle: f64) -> Placement {
+        Placement(Rigid2::turn(angle))
     }
 
-    /// The point `along` the joint, turned `phi` round the bend from the `a` panel's tangent
-    /// line, `depth` into the material.
+    /// A shift by `by`.
     #[must_use]
-    pub fn at(&self, along: f64, phi: f64, depth: f64) -> Vec3 {
-        record_vec3(self.0.at(along, phi, depth))
+    pub fn shifted(by: [f64; 2]) -> Placement {
+        let [x, y] = by;
+        Placement(Rigid2::shifted(Vec2::new(x, y)))
     }
 
-    /// A point of the flat zone as its length along the joint and the angle it lies round the
-    /// bend from the `a` panel's tangent line.
+    /// This motion, then `next`.
     #[must_use]
-    pub fn wrapped(&self, p: Vec2) -> (f64, f64) {
-        self.0.wrapped(vec2(p))
+    pub fn then(&self, next: &Placement) -> Placement {
+        Placement(self.0.then(&next.0))
     }
 
-    /// Whether the flat line from `a` to `b` runs straight across the bend, so that it folds to
-    /// an arc round the bend's axis.
+    /// The motion that undoes this one.
     #[must_use]
-    pub fn straight_across(&self, a: Vec2, b: Vec2) -> bool {
-        self.0.straight_across(vec2(a), vec2(b))
+    pub fn inverse(&self) -> Placement {
+        Placement(self.0.inverse())
     }
 
-    /// Where a point of space lies in the bend: the point of the flat zone whose fiber runs
-    /// through it, how deep it lies, and the way deeper. `None` on the bend's axis.
-    #[must_use]
-    pub fn unwrapped(&self, p: Vec3) -> Option<(Vec2, f64, Vec3)> {
-        self.0
-            .unwrapped(vec3(p))
-            .map(|(flat, depth, deeper)| (record_vec2(flat), depth, record_vec3(deeper)))
-    }
-
-    /// A point of the bend's axis and its direction.
-    #[must_use]
-    pub fn axis(&self) -> (Vec3, Vec3) {
-        let (p, d) = self.0.axis();
-        (record_vec3(p), record_vec3(d))
-    }
-
-    /// How far the bend turns, in radians.
+    /// The turn's angle in radians.
     #[must_use]
     pub fn angle(&self) -> f64 {
         self.0.angle()
     }
 
-    /// The joint's way in the flat (from the `a` panel's side).
+    /// The cosine of the turn.
     #[must_use]
-    pub fn flat_way(&self) -> Vec2 {
-        record_vec2(self.0.flat_way())
+    pub fn cos(&self) -> f64 {
+        self.0.cos()
     }
-}
 
-/// The kernel's rigid motions of the plane on the record's [`Rigid2`]
-/// ([`solidcore::develop::Rigid2`]).
-pub trait Rigid2Ops: Sized {
-    /// The turn by `angle` radians about the origin.
-    fn turn(angle: f64) -> Self;
-    /// The motion that puts the point `from` on `to` and turns `from_dir` to `to_dir`; `None`
-    /// when either direction has no length.
-    fn onto(from: Vec2, from_dir: Vec2, to: Vec2, to_dir: Vec2) -> Option<Self>;
-    /// The turn it makes, in radians.
-    fn angle(&self) -> f64;
-    /// A vector turned.
-    fn vector(&self, v: Vec2) -> Vec2;
-    /// A point moved.
-    fn point(&self, p: Vec2) -> Vec2;
-    /// This motion, then `next`.
+    /// The sine of the turn.
     #[must_use]
-    fn then(&self, next: &Self) -> Self;
-    /// The motion undone.
+    pub fn sin(&self) -> f64 {
+        self.0.sin()
+    }
+
+    /// The shift, after the turn.
     #[must_use]
-    fn inverse(&self) -> Self;
-    /// A segment moved, exactly.
-    fn seg(&self, s: &Seg2) -> Seg2;
-    /// A loop moved.
-    fn loop2(&self, l: &Loop2) -> Loop2;
-    /// A region moved.
-    fn region(&self, r: &Region2) -> Region2;
-}
+    pub fn shift(&self) -> [f64; 2] {
+        let s = self.0.shift();
+        [s.x, s.y]
+    }
 
-impl Rigid2Ops for Rigid2 {
-    fn turn(angle: f64) -> Rigid2 {
-        cv::record_rigid2(&k::Rigid2::turn(angle))
-    }
-    fn onto(from: Vec2, from_dir: Vec2, to: Vec2, to_dir: Vec2) -> Option<Rigid2> {
-        k::Rigid2::onto(vec2(from), vec2(from_dir), vec2(to), vec2(to_dir))
-            .map(|m| cv::record_rigid2(&m))
-    }
-    fn angle(&self) -> f64 {
-        cv::rigid2(self).angle()
-    }
-    fn vector(&self, v: Vec2) -> Vec2 {
-        record_vec2(cv::rigid2(self).vector(vec2(v)))
-    }
-    fn point(&self, p: Vec2) -> Vec2 {
-        record_vec2(cv::rigid2(self).point(vec2(p)))
-    }
-    fn then(&self, next: &Rigid2) -> Rigid2 {
-        cv::record_rigid2(&cv::rigid2(self).then(&cv::rigid2(next)))
-    }
-    fn inverse(&self) -> Rigid2 {
-        cv::record_rigid2(&cv::rigid2(self).inverse())
-    }
-    fn seg(&self, s: &Seg2) -> Seg2 {
-        record_seg2(&cv::rigid2(self).seg(&seg2(s)))
-    }
-    fn loop2(&self, l: &Loop2) -> Loop2 {
-        solidcore_convert::record_loop2(&cv::rigid2(self).loop2(&solidcore_convert::loop2(l)))
-    }
-    fn region(&self, r: &Region2) -> Region2 {
-        record_region2(&cv::rigid2(self).region(&region2(r)))
-    }
-}
-
-/// The kernel's rigid motions of space on the record's [`Rigid3`]
-/// ([`solidcore::develop::Rigid3`]).
-pub trait Rigid3Ops: Sized {
-    /// The frame at `origin` whose axes are `x`, `y` and `x × y`; `None` unless `x` and `y` are
-    /// unit vectors square to each other.
-    fn frame(origin: Vec3, x: Vec3, y: Vec3) -> Option<Self>;
-    /// A vector turned.
-    fn vector(&self, v: Vec3) -> Vec3;
-    /// A point moved.
-    fn point(&self, p: Vec3) -> Vec3;
-    /// This motion, then `next`.
+    /// The image of the flat point `p`.
     #[must_use]
-    fn then(&self, next: &Self) -> Self;
-    /// The motion undone.
-    #[must_use]
-    fn inverse(&self) -> Self;
-    /// The angle of the turn from this motion's to `other`'s, in radians.
-    fn angle_to(&self, other: &Self) -> f64;
-}
+    pub fn point(&self, p: [f64; 2]) -> [f64; 2] {
+        let [x, y] = p;
+        let q = self.0.point(Vec2::new(x, y));
+        [q.x, q.y]
+    }
 
-impl Rigid3Ops for Rigid3 {
-    fn frame(origin: Vec3, x: Vec3, y: Vec3) -> Option<Rigid3> {
-        k::Rigid3::frame(vec3(origin), vec3(x), vec3(y)).map(|m| cv::record_rigid3(&m))
-    }
-    fn vector(&self, v: Vec3) -> Vec3 {
-        record_vec3(cv::rigid3(self).vector(vec3(v)))
-    }
-    fn point(&self, p: Vec3) -> Vec3 {
-        record_vec3(cv::rigid3(self).point(vec3(p)))
-    }
-    fn then(&self, next: &Rigid3) -> Rigid3 {
-        cv::record_rigid3(&cv::rigid3(self).then(&cv::rigid3(next)))
-    }
-    fn inverse(&self) -> Rigid3 {
-        cv::record_rigid3(&cv::rigid3(self).inverse())
-    }
-    fn angle_to(&self, other: &Rigid3) -> f64 {
-        cv::rigid3(self).angle_to(&cv::rigid3(other))
+    /// The kernel's motion this placement is.
+    pub(crate) fn kernel(&self) -> &Rigid2 {
+        &self.0
     }
 }
 
-/// The kernel's closed forms of a bend on the record's [`Bend`].
-pub trait BendOps {
-    /// The flat width of the bend zone: its neutral arc's length, `θ (R + K T)`.
-    fn allowance(&self, thickness: f64, k_factor: f64) -> f64;
-    /// How far each anchor lies from its panel's tangent line, toward the other panel.
-    fn setback(&self, thickness: f64) -> f64;
+/// A development: the surface, the depth along its natural normal at which it is laid flat (the
+/// neutral surface), where its chart lies in the flat, and whether the flat is the chart's mirror image.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Development {
+    /// The surface laid flat.
+    pub surface: Surface,
+    /// The depth along the natural normal of the neutral surface.
+    pub depth: f64,
+    /// Where the chart lies in the flat.
+    pub placement: Placement,
+    /// Whether the flat is the chart's mirror image.
+    pub mirrored: bool,
 }
 
-impl BendOps for Bend {
-    fn allowance(&self, thickness: f64, k_factor: f64) -> f64 {
-        cv::bend(self).allowance(thickness, k_factor)
-    }
-    fn setback(&self, thickness: f64) -> f64 {
-        cv::bend(self).setback(thickness)
-    }
+/// One span of a certified flat edge: the cubic over `t`, within `bound` of the developed edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlatSpan {
+    /// The parameter range `[start, end]` of the span.
+    pub t: [f64; 2],
+    /// The span as a cubic Bézier in the flat.
+    pub seg: Seg2,
+    /// The largest distance of the span from the developed curve over `t`.
+    pub bound: f64,
 }
 
-/// The kernel's cut of a rip's lap on the record's [`Lap`].
-pub trait LapOps {
-    /// What each panel `(a, b)` is cut back from the edge, where the sheet turns `turn` across
-    /// it and is `thickness` thick.
-    fn cuts(&self, turn: f64, thickness: f64) -> (f64, f64);
+/// A developed edge: exact (a line or arc, or a pcurve's image by a linear chart, each end within its
+/// `ends` bound of rounding), or certified spans each within its bound, `bound` the largest.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlatEdge {
+    /// A line or an arc, exact to the bound of each end's rounding.
+    Seg {
+        /// The segment in the flat.
+        seg: Seg2,
+        /// The rounding bound of each end, `[start, end]`.
+        ends: [f64; 2],
+    },
+    /// A pcurve's image by a linear chart, exact to the bound of each end's rounding.
+    Curve {
+        /// The image curve in the flat.
+        curve: Curve2,
+        /// The rounding bound of each end, `[start, end]`.
+        ends: [f64; 2],
+    },
+    /// A certified edge as spans, each within its own bound.
+    Spans {
+        /// The spans in order along the edge.
+        spans: Vec<FlatSpan>,
+        /// The largest span bound.
+        bound: f64,
+    },
 }
 
-impl LapOps for Lap {
-    fn cuts(&self, turn: f64, thickness: f64) -> (f64, f64) {
-        cv::lap(*self).cuts(turn, thickness)
-    }
+/// A face laid flat: its development, its loops' edges in the face's order and direction (seen from
+/// the surface's natural normal: outer counter-clockwise), and the largest bound of any edge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Flat {
+    /// The development the flat is of.
+    pub development: Development,
+    /// The loops' edges, in the face's order.
+    pub loops: Vec<Vec<FlatEdge>>,
+    /// The largest bound of any edge.
+    pub bound: f64,
 }
 
-/// Following a record curve carried into the flat by cubic pieces, each proved within a tolerance
-/// of it ([`solidcore::develop::hermite`]): the pieces of its parameter over which it is smooth,
-/// with bounds on its derivatives, the bound on a piece's distance from the curve, the nodes
-/// between which pieces stand within the tolerance, and each piece. Each call converts through
-/// `solidcore-convert` and runs the kernel's; nothing here computes.
-pub mod hermite {
-    use solidcore::develop::hermite as k;
-    use solidcore_convert::{record_pair, record_seg2, vec2};
-    use solidcore_record::brep::Curve;
-    use solidcore_record::{Seg2, Vec2, Vec3};
+impl Answer for Flat {}
 
-    pub use solidcore::develop::hermite::ROUNDING;
-
-    /// A piece of a curve's parameter over which the curve is smooth ([`smooth_pieces`]), kept in
-    /// the kernel's form.
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct Smooth(k::Smooth);
-
-    impl Smooth {
-        /// The piece of the parameter.
-        #[must_use]
-        pub fn span(&self) -> [f64; 2] {
-            self.0.span()
-        }
-
-        /// At least the length of each of the curve's first four derivatives anywhere on the
-        /// piece.
-        #[must_use]
-        pub fn rates(&self) -> [f64; 4] {
-            self.0.rates()
-        }
-
-        /// At most how far a point of the piece, as [`Smooth::at`] reads it, lies from the curve
-        /// the record holds at the same parameter.
-        #[must_use]
-        pub fn slack(&self) -> f64 {
-            self.0.slack()
-        }
-
-        /// The curve's point and first derivative at `t`, from the piece's own form: at an end of
-        /// the piece, the rate from its side.
-        #[must_use]
-        pub fn at(&self, t: f64) -> Option<(Vec3, Vec3)> {
-            self.0.at(t).map(record_pair)
-        }
-    }
-
-    /// The pieces of `curve` from parameter `a` to `b` over which it is smooth, in order, each
-    /// with bounds on its first four derivatives ([`solidcore::develop::hermite::smooth_pieces`]).
-    /// `None` for a traced intersection, a spline whose pieces can't be had, a parameter range
-    /// the curve doesn't cover, and a curve the conversion refuses (geometry too deep).
-    #[must_use]
-    pub fn smooth_pieces(curve: &Curve, span: [f64; 2]) -> Option<Vec<Smooth>> {
-        let curve = solidcore_convert::curve(curve).ok()?;
-        k::smooth_pieces(&curve, span).map(|pieces| pieces.into_iter().map(Smooth).collect())
-    }
-
-    /// A bound on the length of the fourth derivative of a map of a curve, from bounds on the
-    /// curve's first four derivatives and the map's ([`solidcore::develop::hermite::fourth`]).
-    #[must_use]
-    pub fn fourth(c: [f64; 4], g: [f64; 4]) -> f64 {
-        k::fourth(c, g)
-    }
-
-    /// How far a cubic piece over a step `h` lies at most from the carried curve it follows,
-    /// where the curve's fourth derivative is at most `fourth` long over the step
-    /// ([`solidcore::develop::hermite::remainder`]).
-    #[must_use]
-    pub fn remainder(h: f64, fourth: f64) -> f64 {
-        k::remainder(h, fourth)
-    }
-
-    /// The parameters from `a` to `b`, in order, between which cubic pieces stand proved within
-    /// `tol` of the curve they follow, `off(t₀, t₁)` bounding how far the piece from `t₀` to `t₁`
-    /// lies from it ([`solidcore::develop::hermite::nodes`]).
-    pub fn nodes(
-        off: impl Fn(f64, f64) -> Option<f64>,
-        span: [f64; 2],
-        tol: f64,
-    ) -> Option<Vec<f64>> {
-        k::nodes(off, span, tol)
-    }
-
-    /// The cubic from `p0`, leaving it at the rate `d0`, to `p3`, reaching it at the rate `d3`,
-    /// over a step `h` of the parameter ([`solidcore::develop::hermite::cubic`]).
-    #[must_use]
-    pub fn cubic(p0: Vec2, d0: Vec2, p3: Vec2, d3: Vec2, h: f64) -> Seg2 {
-        record_seg2(&k::cubic(vec2(p0), vec2(d0), vec2(p3), vec2(d3), h))
+/// Tags a development refusal with the record face it read; any other error passes unchanged.
+fn at_face(e: Error, face: usize) -> Error {
+    match e {
+        Error::Develop(r) => Error::Develop(DevelopRefusal {
+            face: Some(face),
+            ..r
+        }),
+        other => other,
     }
 }
 
-impl Fold {
-    /// What bead `b` does to the folded solid of a sheet `t` thick
-    /// ([`solidcore::develop::bead_form`]): the footprint its panel's faces leave open, in the
-    /// flat, and its faces in space, each with what it is.
-    ///
-    /// # Errors
-    /// The kernel's [`BeadRefusal`]: a section that does not fit, or a panel with no place.
-    pub fn bead_form(&self, b: &Bead, t: f64) -> Result<BeadForm, BeadRefusal> {
-        k::bead_form(&self.inner, &cv::bead(b), t).map(|f| cv::record_bead_form(&f))
-    }
-
-    /// Bead `b` in the flat of a sheet `t` thick ([`solidcore::develop::bead_outline`]): its
-    /// footprint, its centreline, its crown, and how a note along it is written; with `mirror`,
-    /// in the flat as a flat pattern is read (mirrored across its x axis).
-    ///
-    /// # Errors
-    /// The kernel's [`BeadRefusal`]: a section that does not fit, or a panel with no place.
-    pub fn bead_outline(&self, b: &Bead, t: f64, mirror: bool) -> Result<BeadOutline, BeadRefusal> {
-        k::bead_outline(&self.inner, &cv::bead(b), t, mirror).map(|o| cv::record_bead_outline(&o))
-    }
-
-    /// Where a note `height` high along bead `b` stands in the flat of a sheet `t` thick
-    /// ([`solidcore::develop::bead_note`]): its anchor and its angle (radians); with `mirror`,
-    /// as a flat pattern is read.
-    ///
-    /// # Errors
-    /// The kernel's [`BeadRefusal`]: a section that does not fit, or a panel with no place.
-    pub fn bead_note(
-        &self,
-        b: &Bead,
-        t: f64,
-        mirror: bool,
-        height: f64,
-    ) -> Result<(Vec2, f64), BeadRefusal> {
-        k::bead_note(&self.inner, &cv::bead(b), t, mirror, height).map(|(p, a)| (record_vec2(p), a))
-    }
-
-    /// Where a straight line from `a` to `b`, drawn on the plane through `origin` with unit
-    /// normal `normal`, lies in planar panel `i`'s chart, in a sheet `t` thick
-    /// ([`solidcore::develop::line_in_chart`]): its ends, and whether the plane is the panel's
-    /// far face. None where the plane is neither of its faces, or the panel has no place.
-    #[must_use]
-    pub fn line_in_chart(
-        &self,
-        i: usize,
-        t: f64,
-        origin: Vec3,
-        normal: Vec3,
-        a: Vec3,
-        b: Vec3,
-    ) -> Option<(Vec2, Vec2, bool)> {
-        let place = self.inner.places.get(i).copied().flatten()?;
-        k::line_in_chart(&place, t, vec3(origin), vec3(normal), vec3(a), vec3(b))
-            .map(|(p, q, far)| (record_vec2(p), record_vec2(q), far))
+/// A kernel edge as a record edge of the flat.
+fn flat_edge(e: &kf::FlatEdge) -> FlatEdge {
+    match e {
+        kf::FlatEdge::Seg { seg, ends } => FlatEdge::Seg {
+            seg: solidcore_convert::record_seg2(seg),
+            ends: *ends,
+        },
+        kf::FlatEdge::Curve { curve, ends, .. } => FlatEdge::Curve {
+            curve: solidcore_convert::record_curve2(curve.clone()),
+            ends: *ends,
+        },
+        kf::FlatEdge::Spans { spans, bound } => FlatEdge::Spans {
+            spans: spans
+                .iter()
+                .map(|s| FlatSpan {
+                    t: s.t,
+                    seg: solidcore_convert::record_seg2(&s.seg()),
+                    bound: s.bound,
+                })
+                .collect(),
+            bound: *bound,
+        },
     }
 }
 
-/// Bead `b`'s footprint in its panel's chart, counter-clockwise, on a sheet `t` thick
-/// ([`solidcore::develop::bead_footprint`]).
+/// A kernel's flat face as the record's flat, with its development.
+pub(crate) fn flat(face: &kf::FlatFace, development: Development) -> Flat {
+    Flat {
+        development,
+        loops: face
+            .loops
+            .iter()
+            .map(|l| l.iter().map(flat_edge).collect())
+            .collect(),
+        bound: face.bound(),
+    }
+}
+
+/// Face `face` of `record` laid flat at `depth` along the natural normal of its surface
+/// (`∂S/∂u × ∂S/∂v` of [`Face::surface`](solidcore_record::brep::Face::surface)), in its chart's
+/// own frame ([`Placement::IDENTITY`]); `target` bounds a certified edge. A plane, cylinder or
+/// cone lies flat by its chart; a B-spline surface certified flat over the face's domain by a walk
+/// of its loops, the first loop's first edge from the origin along `+x`.
 ///
 /// # Errors
-/// The kernel's [`BeadRefusal`]: a section that does not fit.
-pub fn bead_footprint(b: &Bead, t: f64) -> Result<[Vec2; 4], BeadRefusal> {
-    k::bead_footprint(&cv::bead(b), t).map(|f| f.map(record_vec2))
+/// [`Error::Argument`] for a number not finite, a target not above 0 or an index past the record;
+/// [`Error::Develop`] with the face for the kernel's refusal (`NotDevelopable` for a sphere or torus,
+/// `NotExactClass` for a surface neither of the exact class nor a B-spline, `CurvatureNotZero` or
+/// `Crease` for a B-spline face not certified flat over its domain, `NoExactImage` for an edge with
+/// no pcurve on the surface, `LoopOpen` for a band round a cylinder or cone); [`Error::Record`] for
+/// a record the conversion refuses; [`Error::Unsupported`] for a vertex loop.
+pub fn flatten(record: &Brep, face: usize, depth: f64, target: f64) -> Result<Flat> {
+    let made = flat_face(record, face, depth, target)?;
+    let f = record.faces.get(face).ok_or(Error::Argument)?;
+    Ok(flat(
+        &made,
+        Development {
+            surface: f.surface.clone(),
+            depth,
+            placement: Placement::IDENTITY,
+            mirrored: false,
+        },
+    ))
 }
 
-/// Where bead `b`'s footprint, on a sheet `t` thick, lies against the outline `l` in its panel's
-/// chart, coming within `near` of it counting as meeting it
-/// ([`solidcore::develop::bead_against`]).
-///
-/// # Errors
-/// The kernel's [`BeadRefusal`]: a section that does not fit, or an outline it cannot place.
-pub fn bead_against(b: &Bead, t: f64, l: &Loop2, near: f64) -> Result<BeadAgainst, BeadRefusal> {
-    let l = solidcore::prism::profile::Loop2 {
-        segs: l.segs.iter().map(seg2).collect(),
+/// Face `face` of `record` developed at `depth` in its chart's frame.
+fn flat_face(record: &Brep, face: usize, depth: f64, target: f64) -> Result<kf::FlatFace> {
+    if !(depth.is_finite() && target.is_finite() && target > 0.0) {
+        return Err(Error::Argument);
+    }
+    let f = record.faces.get(face).ok_or(Error::Argument)?;
+    let surface =
+        solidcore_convert::surface(&f.surface).map_err(|e| Error::Record(e.to_string()))?;
+    // The class is the surface's type: a B-spline is the certified class's, any other the chart's.
+    let certified = match surface {
+        solidcore::eval::Surface::Spline { .. }
+        | solidcore::eval::Surface::RationalSpline { .. } => Some(
+            run("develop::flatten", |k| {
+                kflat::certify_flat(k, &surface, f.domain).map(Some)
+            })
+            .map_err(|e| at_face(e, face))?
+            .ok_or(Error::Exception)?,
+        ),
+        _ => {
+            run("develop::flatten", |_| {
+                Chart::of(&surface, depth).map(|_| ())
+            })
+            .map_err(|e| at_face(e, face))?;
+            None
+        }
     };
-    k::bead_against(&cv::bead(b), t, &l, near)
+
+    let plane = matches!(
+        f.surface,
+        Surface::Plane { .. } | Surface::PlaneThrough { .. }
+    );
+    let mut uses = Vec::new();
+    for l in &f.loops {
+        let edges = match l {
+            Loop::Edges { edges } => edges,
+            Loop::Vertex { .. } => {
+                return Err(Error::Unsupported("a vertex loop on a developed face"))
+            }
+        };
+        let mut row = Vec::new();
+        for u in edges {
+            let e = record
+                .edges
+                .get(usize::try_from(u.edge).map_err(|_| Error::Argument)?)
+                .ok_or(Error::Argument)?;
+            let (curve, interval) = if plane {
+                (e.parameters(), e.interval)
+            } else {
+                (
+                    &e.curve,
+                    edge_curve_interval(e)
+                        .ok_or(Error::Unsupported("an edge's interval on its curve"))?,
+                )
+            };
+            row.push(EdgeUse {
+                edge: u.edge,
+                curve,
+                interval,
+                forward: u.forward,
+                tolerance: e.tolerance,
+                given: None,
+            });
+        }
+        uses.push(row);
+    }
+
+    let pcs =
+        pcurve::pcurves_within(&f.surface, &uses, record.tolerance, None).map_err(|e| match e {
+            pcurve::Error::Failed(_) => Error::Develop(DevelopRefusal {
+                face: Some(face),
+                why: DevelopFailure::NoExactImage,
+            }),
+            pcurve::Error::Invalid(w) | pcurve::Error::TooLarge(w) => Error::Record(w),
+        })?;
+    let loops: Vec<Vec<solidcore::eval::Curve2>> = pcs
+        .iter()
+        .zip(uses.iter())
+        .map(|(row, uses)| {
+            row.iter()
+                .zip(uses.iter())
+                .map(|(c, u)| kf::along(&solidcore_convert::curve2(c), u.forward))
+                .collect()
+        })
+        .collect();
+
+    run("develop::flatten", |k| {
+        if let Some(flat) = &certified {
+            kf::develop_certified_face(k, flat, depth, &loops, target).map(Some)
+        } else {
+            let chart = Chart::of(&surface, depth)?;
+            kf::develop_face(k, &chart, &loops, target).map(Some)
+        }
+    })
+    .map_err(|e| at_face(e, face))?
+    .ok_or(Error::Exception)
 }
 
-/// Whether the segment from `a` to `b` lies wholly in `region`
-/// ([`solidcore::develop::segment_in_region`]). None where it cannot be decided.
-#[must_use]
-pub fn segment_in_region(region: &Region2, a: Vec2, b: Vec2) -> Option<bool> {
-    k::segment_in_region(&region2(region), vec2(a), vec2(b))
+/// Whether the sheet uses `face` on its label's natural-normal side: the first shell entry naming
+/// it, its `forward` against the form's turn.
+fn side(record: &Brep, face: usize) -> Result<bool> {
+    let forward = record
+        .shells
+        .iter()
+        .find_map(|s| match s {
+            Shell::Faces { faces, .. } => faces
+                .iter()
+                .find(|o| usize::try_from(o.face).is_ok_and(|f| f == face))
+                .map(|o| o.forward),
+            _ => None,
+        })
+        .ok_or(Error::Argument)?;
+    let turns = record
+        .faces
+        .get(face)
+        .and_then(crate::label::form_turns)
+        .ok_or(Error::Unsupported(
+            "a face whose form's turn is not certified",
+        ))?;
+    Ok(forward != turns)
 }
 
-/// The flanks' angle (radians) of a bead `depth` deep and `width` wide that leaves a crown
-/// `crown_width` wide ([`solidcore::develop::bead_flank_angle`]).
+/// `depth` on the natural-normal side, its negative on the other.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "a sign choice, no geometric quantity"
+)]
+fn signed(depth: f64, on: bool) -> f64 {
+    if on {
+        depth
+    } else {
+        -depth
+    }
+}
+
+/// The edge `e` of record face `face` carried by `m`; the kernel's refusal names the face.
+fn moved_on(e: &kf::FlatEdge, m: &Rigid2, face: usize) -> Result<kf::FlatEdge> {
+    run("develop::flatten_faces", |_| e.moved(m).map(Some))
+        .map_err(|err| at_face(err, face))?
+        .ok_or(Error::Exception)
+}
+
+/// The slack `Rigid2::onto` allows: the sum of the four end bounds of the two images.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "adds proved rounding bounds the kernel returned"
+)]
+fn total(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0] + a[1] + b[0] + b[1]
+}
+
+/// The faces `faces` of `record` laid flat in one plane: `faces[0]` in its chart's frame, every
+/// other face against a placed face along an edge they share. `depth` is along the sheet side's
+/// normal; a face the sheet uses against its label's normal is developed at `-depth`, mirrored. One
+/// flat per entry, in order, its development carrying the face's own depth, placement and mirror.
 ///
 /// # Errors
-/// The kernel's [`BeadRefusal`]: a crown width not at least 0 and less than the width.
-pub fn bead_flank_angle(depth: f64, width: f64, crown_width: f64) -> Result<f64, BeadRefusal> {
-    k::bead_flank_angle(depth, width, crown_width)
+/// [`Error::Argument`] for no face, an index past the record or given twice, or numbers as
+/// [`flatten`]; [`Error::Unsupported`] for a face no placed face shares an edge with, or one whose
+/// form's turn is not certified; otherwise as [`flatten`], and [`Error::Develop`] where two images
+/// of an edge two of the faces share differ: in length (`EdgesDiffer`), or, every pair of images
+/// compared once all are placed, each face within the uncertainty its placement carries, in where
+/// they lie (`ImagesApart`; a box's corner), or as a pair no comparison proves (`NoExactImage`:
+/// curves on different knots, spans on different nodes, an arc against a curve or spans).
+pub fn flatten_faces(record: &Brep, faces: &[usize], depth: f64, target: f64) -> Result<Vec<Flat>> {
+    if faces.is_empty() {
+        return Err(Error::Argument);
+    }
+    for (i, f) in faces.iter().enumerate() {
+        if faces.iter().take(i).any(|g| g == f) {
+            return Err(Error::Argument);
+        }
+    }
+    let mut sides = Vec::with_capacity(faces.len());
+    let mut flats = Vec::with_capacity(faces.len());
+    for &f in faces {
+        let on = side(record, f)?;
+        let made = flat_face(record, f, signed(depth, on), target)?;
+        flats.push(if on { made } else { made.mirrored() });
+        sides.push(on);
+    }
+    // Each face's motion and how far that motion may lay it from where it truly lies.
+    let mut placed: Vec<Option<(Rigid2, Uncertainty)>> = vec![None; faces.len()];
+    if let Some(first) = placed.first_mut() {
+        *first = Some((Rigid2::IDENTITY, Uncertainty::NONE));
+    }
+    let mut queue = std::collections::VecDeque::from([0usize]);
+    while let Some(a) = queue.pop_front() {
+        let face_a = *faces.get(a).ok_or(Error::Argument)?;
+        let (m_a, u_a) = placed.get(a).copied().flatten().ok_or(Error::Exception)?;
+        let flat_a = flats.get(a).ok_or(Error::Argument)?;
+        let loops = &record.faces.get(face_a).ok_or(Error::Argument)?.loops;
+        for (li, l) in loops.iter().enumerate() {
+            let Loop::Edges { edges } = l else {
+                return Err(Error::Unsupported("a vertex loop on a developed face"));
+            };
+            for (p, u) in edges.iter().enumerate() {
+                let edge = record
+                    .edges
+                    .get(usize::try_from(u.edge).map_err(|_| Error::Argument)?)
+                    .ok_or(Error::Argument)?;
+                for r in &edge.uses {
+                    let face_b = usize::try_from(r.face).map_err(|_| Error::Argument)?;
+                    let Some(b) = faces.iter().position(|&g| g == face_b) else {
+                        continue;
+                    };
+                    if face_b == face_a || placed.get(b).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    let a_img = moved_on(
+                        flat_a
+                            .loops
+                            .get(li)
+                            .and_then(|row| row.get(p))
+                            .ok_or(Error::Argument)?,
+                        &m_a,
+                        face_a,
+                    )?;
+                    let b_img = flats
+                        .get(b)
+                        .and_then(|f| f.loops.get(usize::try_from(r.r#loop).ok()?))
+                        .and_then(|row| row.get(usize::try_from(r.position).ok()?))
+                        .ok_or(Error::Argument)?;
+                    let laid = run("develop::flatten_faces", |_| {
+                        let ([a0, a1], [ea0, ea1]) = a_img.ends()?;
+                        let ([b0, b1], eb) = b_img.ends()?;
+                        let slack = total([ea0, ea1], eb);
+                        let opposite = sides.get(a) == sides.get(b);
+                        let (to, to_bounds) = if opposite {
+                            ([a1, a0], [ea1, ea0])
+                        } else {
+                            ([a0, a1], [ea0, ea1])
+                        };
+                        let m = Rigid2::onto([b0, b1], to, slack)?;
+                        Ok(Some((m, u_a.laid([b0, b1], eb, to, to_bounds)?)))
+                    })
+                    .map_err(|e| at_face(e, face_b))?
+                    .ok_or(Error::Exception)?;
+                    if let Some(slot) = placed.get_mut(b) {
+                        *slot = Some(laid);
+                    }
+                    queue.push_back(b);
+                }
+            }
+        }
+    }
+    let motions: Vec<(Rigid2, Uncertainty)> = placed
+        .iter()
+        .map(|m| {
+            m.ok_or(Error::Unsupported(
+                "a face no placed face shares an edge with",
+            ))
+        })
+        .collect::<Result<_>>()?;
+    for (a, &face_a) in faces.iter().enumerate() {
+        let loops = &record.faces.get(face_a).ok_or(Error::Argument)?.loops;
+        for (li, l) in loops.iter().enumerate() {
+            let Loop::Edges { edges } = l else {
+                return Err(Error::Unsupported("a vertex loop on a developed face"));
+            };
+            for (p, u) in edges.iter().enumerate() {
+                let edge = record
+                    .edges
+                    .get(usize::try_from(u.edge).map_err(|_| Error::Argument)?)
+                    .ok_or(Error::Argument)?;
+                for r in &edge.uses {
+                    let face_b = usize::try_from(r.face).map_err(|_| Error::Argument)?;
+                    let Some(b) = faces.iter().position(|&g| g == face_b) else {
+                        continue;
+                    };
+                    if b <= a {
+                        continue;
+                    }
+                    let image = |i: usize, li: usize, p: usize| {
+                        let (m, u) = motions.get(i).ok_or(Error::Exception)?;
+                        let e = flats
+                            .get(i)
+                            .and_then(|f| f.loops.get(li))
+                            .and_then(|row| row.get(p))
+                            .ok_or(Error::Argument)?;
+                        let face = *faces.get(i).ok_or(Error::Argument)?;
+                        Ok::<_, Error>((moved_on(e, m, face)?, *u))
+                    };
+                    let (a_img, u_a) = image(a, li, p)?;
+                    let (b_img, u_b) = image(
+                        b,
+                        usize::try_from(r.r#loop).map_err(|_| Error::Argument)?,
+                        usize::try_from(r.position).map_err(|_| Error::Argument)?,
+                    )?;
+                    let reversed = sides.get(a) == sides.get(b);
+                    run("develop::flatten_faces", |_| {
+                        kf::same_image(&a_img, &u_a, &b_img, &u_b, reversed).map(Some)
+                    })
+                    .map_err(|e| at_face(e, face_b))?
+                    .ok_or(Error::Exception)?;
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(faces.len());
+    for (i, &f) in faces.iter().enumerate() {
+        let (m, _) = *motions.get(i).ok_or(Error::Exception)?;
+        let on = *sides.get(i).ok_or(Error::Argument)?;
+        let made = run("develop::flatten_faces", |_| {
+            flats.get(i).map(|fl| fl.moved(&m)).transpose()
+        })
+        .map_err(|e| at_face(e, f))?
+        .ok_or(Error::Argument)?;
+        let record_face = record.faces.get(f).ok_or(Error::Argument)?;
+        out.push(flat(
+            &made,
+            Development {
+                surface: record_face.surface.clone(),
+                depth: signed(depth, on),
+                placement: Placement(m),
+                mirrored: !on,
+            },
+        ));
+    }
+    Ok(out)
+}
+
+/// A flat line's two ends as the kernel's points, refused unless finite.
+fn flat_line(line: [[f64; 2]; 2]) -> Result<[Vec2; 2]> {
+    if !line.iter().flatten().all(|c| c.is_finite()) {
+        return Err(Error::Argument);
+    }
+    Ok(line.map(|[x, y]| Vec2::new(x, y)))
+}
+
+/// A kernel surface laid in the flat as the record's development.
+fn laid(l: ktan::Laid) -> Result<Development> {
+    Ok(Development {
+        surface: solidcore_convert::record_surface(l.surface).map_err(invalid)?,
+        depth: l.depth,
+        placement: Placement(l.placement),
+        mirrored: l.mirrored,
+    })
+}
+
+/// The plane tangent to `development`'s surface along the ruling the flat line `line` (its two
+/// ends) folds to, laid edge to edge with it: the flat runs on across the line without a turn.
+/// `slack` is the most `line[1]` may lie off the ruling through `line[0]` (0 for exact ends).
+///
+/// # Errors
+/// [`Error::Argument`] for a number not finite or a slack below 0; [`Error::Develop`] with the
+/// kernel's refusal (`NotRuling` for a line that is no ruling of a cylinder or a cone,
+/// `EdgeNoLength` for a line of no length, `AtApex`, the chart's refusals); [`Error::Record`] for a
+/// surface the conversion refuses.
+pub fn tangent_plane(
+    development: &Development,
+    line: [[f64; 2]; 2],
+    slack: f64,
+) -> Result<Development> {
+    let ends = flat_line(line)?;
+    if !(slack.is_finite() && slack >= 0.0) {
+        return Err(Error::Argument);
+    }
+    let made = chart_at(
+        "develop::tangent_plane",
+        &development.surface,
+        development.depth,
+        |_, chart| {
+            ktan::tangent_plane(
+                chart,
+                development.placement.kernel(),
+                development.mirrored,
+                ends,
+                slack,
+            )
+        },
+    )?;
+    laid(made)
+}
+
+/// The cylinder of `radius` touching `development`'s surface along the ruling the flat line `line`
+/// folds to, its axis on `side` of the flat (`Plus` the side the sheet's positive depth runs to),
+/// laid edge to edge with it. Its depth is the piece's neutral surface's along the cylinder's
+/// outward normal, and it is mirrored where its axis lies on the `Plus` side. `slack` as
+/// [`tangent_plane`].
+///
+/// # Errors
+/// As [`tangent_plane`]; [`Error::Develop`] with `Radius` for a radius not above 0 and
+/// `NeutralRadius` where the depth reaches the axis.
+pub fn tangent_cylinder(
+    development: &Development,
+    line: [[f64; 2]; 2],
+    slack: f64,
+    radius: f64,
+    side: AxisSide,
+) -> Result<Development> {
+    let ends = flat_line(line)?;
+    if !(slack.is_finite() && slack >= 0.0 && radius.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let made = chart_at(
+        "develop::tangent_cylinder",
+        &development.surface,
+        development.depth,
+        |_, chart| {
+            ktan::tangent_cylinder(
+                chart,
+                development.placement.kernel(),
+                development.mirrored,
+                ends,
+                slack,
+                radius,
+                side,
+            )
+        },
+    )?;
+    laid(made)
+}
+
+/// Refuses a number not finite.
+fn finite(xs: &[f64]) -> Result<()> {
+    if xs.iter().all(|x| x.is_finite()) {
+        Ok(())
+    } else {
+        Err(Error::Argument)
+    }
+}
+
+/// The chart of a record surface at `depth`, refused as the kernel refuses it.
+fn chart_at<T>(
+    op: &'static str,
+    surface: &Surface,
+    depth: f64,
+    then: impl FnOnce(&solidcore::Kernel, &Chart) -> solidcore::Result<T>,
+) -> Result<T> {
+    if !depth.is_finite() {
+        return Err(Error::Argument);
+    }
+    let s = solidcore_convert::surface(surface).map_err(invalid)?;
+    run(op, |k| {
+        let chart = Chart::of(&s, depth)?;
+        Ok(Some(then(k, &chart)?))
+    })?
+    .ok_or(Error::Exception)
+}
+
+/// The flat point of `surface`'s parameters `uv`, laid at `depth` along its natural normal.
+///
+/// # Errors
+/// [`Error::Argument`] for a number not finite; [`Error::Develop`] with the chart's refusal;
+/// [`Error::Record`] for a surface the conversion refuses.
+pub fn chart_point(surface: &Surface, depth: f64, uv: [f64; 2]) -> Result<[f64; 2]> {
+    finite(&uv)?;
+    chart_at("develop::chart_point", surface, depth, |_, c| {
+        c.point(uv).map(Vec2::to_array)
+    })
+}
+
+/// The parameters of the flat point `p` of `surface` laid at `depth`; on a cone the angle in the
+/// turn nearest `near_u`.
+///
+/// # Errors
+/// As [`chart_point`].
+pub fn chart_param(surface: &Surface, depth: f64, p: [f64; 2], near_u: f64) -> Result<[f64; 2]> {
+    finite(&[p[0], p[1], near_u])?;
+    chart_at("develop::chart_param", surface, depth, |_, c| {
+        c.param(Vec2::from_array(p), near_u)
+    })
+}
+
+/// The chart's partial derivatives at `uv`, `[∂/∂u, ∂/∂v]`, of `surface` laid at `depth`.
+///
+/// # Errors
+/// As [`chart_point`].
+pub fn chart_jacobian(surface: &Surface, depth: f64, uv: [f64; 2]) -> Result<[[f64; 2]; 2]> {
+    finite(&uv)?;
+    chart_at("develop::chart_jacobian", surface, depth, |_, c| {
+        c.jacobian(uv)
+            .map(|[du, dv]| [du.to_array(), dv.to_array()])
+    })
+}
+
+/// Each curve of `surface`'s parameters laid flat at `depth`, in order: a line or arc where the
+/// chart keeps it, a curve's exact image on a plane or a cylinder, spans within `target` on a cone.
+/// The curves need not meet end to end.
+///
+/// # Errors
+/// [`Error::Argument`] for a depth or target not finite or a target not above 0; [`Error::Develop`]
+/// with the kernel's refusal; [`Error::Record`] for a surface the conversion refuses.
+pub fn flatten_curves(
+    surface: &Surface,
+    depth: f64,
+    curves: &[Curve2],
+    target: f64,
+) -> Result<Vec<FlatEdge>> {
+    if !(target.is_finite() && target > 0.0) {
+        return Err(Error::Argument);
+    }
+    let cs: Vec<solidcore::eval::Curve2> = curves.iter().map(solidcore_convert::curve2).collect();
+    let made = chart_at("develop::flatten_curves", surface, depth, |k, c| {
+        cs.iter()
+            .map(|curve| kf::flat_edge(k, c, curve, target))
+            .collect::<solidcore::Result<Vec<_>>>()
+    })?;
+    Ok(made.iter().map(flat_edge).collect())
+}
+
+/// The kernel surface of a development's record surface.
+fn chart_of(development: &Development) -> Result<solidcore::eval::Surface> {
+    solidcore_convert::surface(&development.surface).map_err(invalid)
+}
+
+/// A record conversion's refusal as the record error it is.
+fn invalid(e: impl std::fmt::Display) -> Error {
+    Error::Record(e.to_string())
+}
+
+/// The record index of a loop or a position.
+fn index(i: usize) -> Result<u32> {
+    u32::try_from(i).map_err(|_| Error::Exception)
+}
+
+/// The trim of a use until its pcurve is fitted on the folded face.
+fn placeholder() -> Curve2 {
+    Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[0.0, 0.0], [1.0, 1.0]],
+    }
+}
+
+/// The point of space a flat point `p` folds to, `at` along the surface's natural normal from it.
+///
+/// # Errors
+/// [`Error::Argument`] unless `p` and `at` are finite; [`Error::Develop`] with the kernel's refusal.
+pub fn fold_point(development: &Development, p: [f64; 2], at: f64) -> Result<[f64; 3]> {
+    let [x, y] = p;
+    if !(x.is_finite() && y.is_finite() && at.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let surface = chart_of(development)?;
+    run("develop::fold_point", |_| {
+        let chart = Chart::of(&surface, development.depth)?;
+        let q = kfold::fold_point(
+            &chart,
+            development.placement.kernel(),
+            development.mirrored,
+            Vec2::new(x, y),
+            at,
+        )?;
+        Ok(Some([q.x, q.y, q.z]))
+    })?
+    .ok_or(Error::Exception)
+}
+
+/// The flat `region` (in the flat frame: outer loop counter-clockwise, holes clockwise) as a one-face
+/// sheet on the development's surface, `at` along its natural normal from it, the sheet's side the
+/// flat's `+z` (against the surface's normal for a mirrored development). `tolerance` is the
+/// sheet's record tolerance: an edge is a line or a circle only where the fold is proved within half of it.
+///
+/// # Errors
+/// [`Error::Argument`] unless `at` is finite, `tolerance` finite and above 0, and the outer loop
+/// is not empty; [`Error::Develop`] with the face of the kernel's refusal; [`Error::Record`] for a
+/// record the conversion or the trims refuse.
+pub fn fold(development: &Development, region: &Region2, at: f64, tolerance: f64) -> Result<Body> {
+    if !(at.is_finite() && tolerance.is_finite() && tolerance > 0.0) || region.outer.segs.is_empty()
+    {
+        return Err(Error::Argument);
+    }
+    let surface = chart_of(development)?;
+    let placement = &development.placement;
+    let mirrored = development.mirrored;
+    match &development.surface {
+        Surface::Plane { .. } | Surface::PlaneThrough { .. } => {
+            let frame = run("develop::fold", |_| {
+                let chart = Chart::of(&surface, development.depth)?;
+                Ok(Some(kfold::flat_frame(
+                    &chart,
+                    placement.kernel(),
+                    mirrored,
+                    at,
+                )?))
+            })?
+            .ok_or(Error::Exception)?;
+            let plane = solidcore_convert::record_plane(&frame);
+            let mut curves = Vec::new();
+            for l in region.loops() {
+                for seg in &l.segs {
+                    curves
+                        .push(crate::sweep::Curve::from_seg2(seg, &plane).ok_or(Error::Argument)?);
+                }
+            }
+            crate::sweep::planar_faces(&curves)
+        }
+        _ => {
+            let loops: Vec<Vec<solidcore::prism::profile::Seg2>> = region
+                .loops()
+                .map(|l| l.segs.iter().map(solidcore_convert::seg2).collect())
+                .collect();
+            let folded = run("develop::fold", |_| {
+                let chart = Chart::of(&surface, development.depth)?;
+                Ok(Some(kfold::fold_face(
+                    &chart,
+                    placement.kernel(),
+                    mirrored,
+                    &loops,
+                    at,
+                    tolerance,
+                )?))
+            })?
+            .ok_or(Error::Exception)?;
+            let rec = sheet_record(folded, tolerance)?;
+            Body::from_record(&rec, false).map(|(body, _)| body)
+        }
+    }
+}
+
+/// The record of a folded face: one face of one shell (used against its surface's normal where
+/// the fold says), its edges and their uses, its NURBS forms, and its trims fitted over its domain.
+fn sheet_record(folded: kfold::FoldedFace, tolerance: f64) -> Result<Brep> {
+    let forward = folded.forward;
+    let folded = canonical(folded)?;
+    let vertices = folded
+        .vertices
+        .iter()
+        .map(|&point| Vertex { point, tolerance })
+        .collect();
+    let forwards: Vec<bool> = folded.edges.iter().map(|e| e.forward).collect();
+    let mut edges: Vec<Edge> = Vec::new();
+    for e in folded.edges {
+        edges.push(Edge {
+            curve: solidcore_convert::record_curve(e.curve).map_err(invalid)?,
+            nurbs: None,
+            interval: e.interval,
+            vertices: e.vertices,
+            tolerance,
+            uses: Vec::new(),
+        });
+    }
+    let mut face_loops = Vec::new();
+    for (li, lp) in folded.loops.iter().enumerate() {
+        let mut oes = Vec::new();
+        for (p, &edge) in lp.iter().enumerate() {
+            let i = usize::try_from(edge).map_err(|_| Error::Exception)?;
+            let forward = *forwards.get(i).ok_or(Error::Exception)?;
+            let at = EdgeUseRef {
+                face: 0,
+                r#loop: index(li)?,
+                position: index(p)?,
+                upper: !forward,
+            };
+            edges.get_mut(i).ok_or(Error::Exception)?.uses.push(at);
+            oes.push(OrientedEdge {
+                edge,
+                forward,
+                pcurve: placeholder(),
+            });
+        }
+        face_loops.push(Loop::Edges { edges: oes });
+    }
+    let mut face = Face {
+        surface: solidcore_convert::record_surface(folded.surface).map_err(invalid)?,
+        nurbs: None,
+        domain: folded.domain,
+        loops: face_loops,
+    };
+
+    let ks = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+    let frames: Vec<solidcore::eval::Frame> = form::frame_of(&ks).into_iter().collect();
+    let (n, d) = form::surface(&ks, face.domain)
+        .ok_or(Error::Unsupported("no NURBS form over the folded face"))?;
+    face.nurbs = Some(solidcore_convert::record_surface(n).map_err(invalid)?);
+    face.domain = d;
+    for e in &mut edges {
+        let curve = solidcore_convert::curve(&e.curve).map_err(invalid)?;
+        if let Some((label, _, Some((n, iv)))) = form::edge(&curve, e.interval, &frames, tolerance)
+        {
+            e.curve = solidcore_convert::record_curve(label).map_err(invalid)?;
+            e.nurbs = Some(solidcore_convert::record_curve(n).map_err(invalid)?);
+            e.interval = iv;
+        }
+    }
+
+    let mut uses: Vec<Vec<EdgeUse<'_>>> = Vec::new();
+    for l in &face.loops {
+        let mut row = Vec::new();
+        if let Loop::Edges { edges: oes } = l {
+            for u in oes {
+                let e = edges
+                    .get(usize::try_from(u.edge).map_err(|_| Error::Exception)?)
+                    .ok_or(Error::Exception)?;
+                row.push(EdgeUse {
+                    edge: u.edge,
+                    curve: e.parameters(),
+                    interval: e.interval,
+                    forward: u.forward,
+                    tolerance: e.tolerance,
+                    given: None,
+                });
+            }
+        }
+        uses.push(row);
+    }
+    let fitted = pcurve::pcurves_within(face.parameters(), &uses, tolerance, Some(face.domain))
+        .map_err(invalid)?;
+    for (l, row) in face.loops.iter_mut().zip(fitted) {
+        if let Loop::Edges { edges: oes } = l {
+            for (u, pc) in oes.iter_mut().zip(row) {
+                u.pcurve = pc;
+            }
+        }
+    }
+
+    Ok(Brep {
+        version: VERSION,
+        tolerance,
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace { face: 0, forward }],
+            wires: vec![],
+        }],
+        faces: vec![face],
+        edges,
+        vertices,
+    })
+}
+
+/// The folded face with its edges and vertices numbered as the record's canonical walk meets them:
+/// each loop in order, backwards for a face used against its normal; vertices by their edges.
+fn canonical(mut folded: kfold::FoldedFace) -> Result<kfold::FoldedFace> {
+    let mut walk: Vec<usize> = Vec::new();
+    for l in &folded.loops {
+        let mut order = l.clone();
+        if !folded.forward {
+            order.reverse();
+        }
+        for e in order {
+            walk.push(usize::try_from(e).map_err(|_| Error::Exception)?);
+        }
+    }
+    let mut edge_at = vec![None; folded.edges.len()];
+    for (new, &old) in walk.iter().enumerate() {
+        let slot = edge_at.get_mut(old).ok_or(Error::Exception)?;
+        // A folded face lists each edge once; a repeat would be written twice.
+        if slot.is_some() {
+            return Err(Error::Exception);
+        }
+        *slot = Some(index(new)?);
+    }
+    let mut edges = Vec::new();
+    let mut vertex_at: Vec<Option<u32>> = vec![None; folded.vertices.len()];
+    let mut vertices = Vec::new();
+    for &old in &walk {
+        let mut e = folded.edges.get(old).ok_or(Error::Exception)?.clone();
+        for v in &mut e.vertices {
+            let i = usize::try_from(*v).map_err(|_| Error::Exception)?;
+            let slot = vertex_at.get_mut(i).ok_or(Error::Exception)?;
+            if let Some(at) = *slot {
+                *v = at;
+            } else {
+                let at = index(vertices.len())?;
+                vertices.push(*folded.vertices.get(i).ok_or(Error::Exception)?);
+                *slot = Some(at);
+                *v = at;
+            }
+        }
+        edges.push(e);
+    }
+    for l in &mut folded.loops {
+        for e in l.iter_mut() {
+            let i = usize::try_from(*e).map_err(|_| Error::Exception)?;
+            *e = edge_at.get(i).copied().flatten().ok_or(Error::Exception)?;
+        }
+    }
+    folded.edges = edges;
+    folded.vertices = vertices;
+    Ok(folded)
+}
+
+/// The pieces, each folded (`fold`), sewn into one sheet at `tolerance`. A piece's refusal names
+/// the piece: its [`DevelopRefusal::face`] is the piece's index here.
+///
+/// # Errors
+/// [`Error::Argument`] for no piece; otherwise as [`fold`] for a piece (its index named), and the
+/// sewing's refusal ([`crate::stitch::sew`]).
+pub fn fold_sew(pieces: &[(Development, Region2)], at: f64, tolerance: f64) -> Result<Sewn> {
+    if pieces.is_empty() {
+        return Err(Error::Argument);
+    }
+    let bodies = pieces
+        .iter()
+        .enumerate()
+        .map(|(i, (development, region))| {
+            fold(development, region, at, tolerance).map_err(|e| at_face(e, i))
+        })
+        .collect::<Result<Vec<Body>>>()?;
+    let refs: Vec<&Body> = bodies.iter().collect();
+    crate::stitch::sew(&refs, tolerance)
+}
+
+// Cubic pieces that follow a curve carried into the flat, each proved within a tolerance of it
+// (`solidcore::develop::hermite`), for a caller that maps the curve itself.
+
+/// The relative rounding a cubic piece's control points carry ([`cubic`]).
+pub const ROUNDING: f64 = kh::ROUNDING;
+
+/// A piece of a curve's parameter over which the curve is smooth ([`smooth_pieces`]), kept in
+/// the kernel's form.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Smooth(kh::Smooth);
+
+impl Smooth {
+    /// The piece of the parameter.
+    #[must_use]
+    pub fn span(&self) -> [f64; 2] {
+        self.0.span()
+    }
+
+    /// At least the length of each of the curve's first four derivatives anywhere on the piece.
+    #[must_use]
+    pub fn rates(&self) -> [f64; 4] {
+        self.0.rates()
+    }
+
+    /// At most how far a point of the piece, as [`Smooth::at`] reads it, lies from the curve the
+    /// record holds at the same parameter.
+    #[must_use]
+    pub fn slack(&self) -> f64 {
+        self.0.slack()
+    }
+
+    /// The curve's point and first derivative at `t`, from the piece's own form: at an end of
+    /// the piece, the rate from its side.
+    #[must_use]
+    pub fn at(&self, t: f64) -> Option<(solidcore_record::Vec3, solidcore_record::Vec3)> {
+        self.0.at(t).map(|(p, d)| {
+            (
+                solidcore_convert::record_vec3(p),
+                solidcore_convert::record_vec3(d),
+            )
+        })
+    }
+}
+
+/// The pieces of `curve` from parameter `a` to `b` over which it is smooth, in order, each with
+/// bounds on its first four derivatives. `None` for a traced intersection, a spline whose pieces
+/// cannot be had, a parameter range the curve does not cover, and a curve the conversion refuses.
+#[must_use]
+pub fn smooth_pieces(curve: &solidcore_record::brep::Curve, span: [f64; 2]) -> Option<Vec<Smooth>> {
+    let curve = solidcore_convert::curve(curve).ok()?;
+    kh::smooth_pieces(&curve, span).map(|pieces| pieces.into_iter().map(Smooth).collect())
+}
+
+/// A bound on the length of the fourth derivative of a map of a curve, from bounds on the
+/// curve's first four derivatives and the map's.
+#[must_use]
+pub fn fourth(c: [f64; 4], g: [f64; 4]) -> f64 {
+    kh::fourth(c, g)
+}
+
+/// How far a cubic piece over a step `h` lies at most from the carried curve it follows, where
+/// the curve's fourth derivative is at most `fourth` long over the step.
+#[must_use]
+pub fn remainder(h: f64, fourth: f64) -> f64 {
+    kh::remainder(h, fourth)
+}
+
+/// The parameters from `a` to `b`, in order, between which cubic pieces stand proved within
+/// `tol` of the curve they follow, `off(t0, t1)` bounding how far the piece from `t0` to `t1`
+/// lies from it.
+pub fn nodes(off: impl Fn(f64, f64) -> Option<f64>, span: [f64; 2], tol: f64) -> Option<Vec<f64>> {
+    kh::nodes(off, span, tol)
+}
+
+/// The cubic from `p0`, leaving it at the rate `d0`, to `p3`, reaching it at the rate `d3`, over
+/// a step `h` of the parameter.
+#[must_use]
+pub fn cubic(
+    p0: solidcore_record::Vec2,
+    d0: solidcore_record::Vec2,
+    p3: solidcore_record::Vec2,
+    d3: solidcore_record::Vec2,
+    h: f64,
+) -> Seg2 {
+    solidcore_convert::record_seg2(&kh::cubic(
+        solidcore_convert::vec2(p0),
+        solidcore_convert::vec2(d0),
+        solidcore_convert::vec2(p3),
+        solidcore_convert::vec2(d3),
+        h,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
+    use solidcore::eval::{Curve, Surface as KSurface};
 
+    /// A folded face that lists an edge twice is refused, not written with the edge twice.
     #[test]
-    fn a_tear_slit_on_record_values_is_the_kernels() {
-        // A flange 30 along its anchor and 20 out, laid in the flat 5 up from the base's tangent
-        // line; the zone's end at the anchor's length, from the base's tangent line to the
-        // flange's, cut 2 deep into the base.
-        let ends = Anchor {
-            panel: 1,
-            origin: Vec2::new(0.0, 0.0),
-            dir: Vec2::new(1.0, 0.0),
+    fn a_folded_face_listing_an_edge_twice_is_refused() {
+        let edge = |a: u32, b: u32| kfold::FoldedEdge {
+            curve: Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [1.0, 0.0, 0.0],
+            },
+            interval: [0.0, 1.0],
+            vertices: [a, b],
+            forward: true,
+            bound: 0.0,
         };
-        let outline = Loop2::polygon(&[
-            Vec2::new(0.0, 0.0),
-            Vec2::new(30.0, 0.0),
-            Vec2::new(30.0, 20.0),
-            Vec2::new(0.0, 20.0),
-        ]);
-        let place = Rigid2 {
-            cos: 1.0,
-            sin: 0.0,
-            shift: Vec2::new(0.0, 5.0),
+        let face = |loops: Vec<Vec<u32>>| kfold::FoldedFace {
+            surface: KSurface::Plane {
+                origin: [0.0, 0.0, 0.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            domain: [[0.0, 1.0], [0.0, 1.0]],
+            vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            edges: vec![edge(0, 1), edge(1, 0)],
+            loops,
+            forward: true,
         };
-        let (from, to) = (Vec2::new(30.0, 0.0), Vec2::new(30.0, 5.0));
+        assert_eq!(canonical(face(vec![vec![0, 1]])).unwrap().edges.len(), 2);
         assert_eq!(
-            tear_slit(from, to, 2.0, &ends, 30.0, &outline, &place),
-            Some([Vec2::new(30.0, -2.0), Vec2::new(30.0, 25.0)])
-        );
-        assert_eq!(
-            tear_slit(from, from, 2.0, &ends, 30.0, &outline, &place),
-            None
-        );
-    }
-
-    /// A contour's surfaces come back as record segments: an L of two lines shifted 1 with the
-    /// material on the right meets at (9, 1); lines that turn back are the kernel's refusal.
-    #[test]
-    fn a_contour_offset_comes_back_as_record_segments() {
-        let at = |x: f64, y: f64| Vec2 { x, y };
-        let ell = [
-            Seg2::Line {
-                a: Vec2::ZERO,
-                b: at(10.0, 0.0),
-            },
-            Seg2::Line {
-                a: at(10.0, 0.0),
-                b: at(10.0, 10.0),
-            },
-        ];
-        let out = offset_contour(&ell, 1.0, 2.0, false, 1e-6);
-        assert_eq!(
-            out,
-            Ok(vec![
-                Seg2::Line {
-                    a: at(0.0, 1.0),
-                    b: at(9.0, 1.0)
-                },
-                Seg2::Line {
-                    a: at(9.0, 1.0),
-                    b: at(9.0, 10.0)
-                },
-            ])
-        );
-        let back = [
-            Seg2::Line {
-                a: Vec2::ZERO,
-                b: at(10.0, 0.0),
-            },
-            Seg2::Line {
-                a: at(10.0, 0.0),
-                b: Vec2::ZERO,
-            },
-        ];
-        assert_eq!(
-            offset_contour(&back, 1.0, 2.0, false, 1e-6),
-            Err(ContourRefusal::TurnsBack)
-        );
-    }
-
-    /// A closed profile comes back as record segments: the square from (0, 0) to (10, 10) run
-    /// counter-clockwise, moved 1 to the left of the travel, is the square from (1, 1) to (9, 9),
-    /// joined at (1, 1) where it closes too.
-    #[test]
-    fn a_closed_contour_offset_comes_back_as_record_segments() {
-        let at = |x: f64, y: f64| Vec2 { x, y };
-        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
-        let corners = [at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)];
-        let moved = [at(1.0, 1.0), at(9.0, 1.0), at(9.0, 9.0), at(1.0, 9.0)];
-        let square: Vec<Seg2> = (0..4)
-            .map(|i| line(corners[i], corners[(i + 1) % 4]))
-            .collect();
-        let inside: Vec<Seg2> = (0..4).map(|i| line(moved[i], moved[(i + 1) % 4])).collect();
-        assert_eq!(
-            offset_closed_contour(&square, 1.0, 0.0, false, 1e-6),
-            Ok(inside)
+            canonical(face(vec![vec![0, 1, 0]])).unwrap_err(),
+            Error::Exception
         );
     }
 }

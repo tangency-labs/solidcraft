@@ -8,8 +8,9 @@
 //! A joint is an edge of one body, sized by its two legs, on a solid or a sheet; one sagitta
 //! gives every bead of a call its profile (one call, one weld).
 
-use solidcore::blend::weld_bead::{bead_body, BeadEnd};
+use solidcore::blend::weld_bead::{bead_body, span_lengths as span_lengths_on, BeadEnd};
 use solidcore::error::{FitMeasure, TargetEdge};
+use solidcore::surface::procedural_blend::bead::BeadSpan;
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::{Brep, Kernel, SolidError};
 
@@ -116,6 +117,24 @@ pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Bod
         return Err(e);
     }
     Ok(made)
+}
+
+/// The length of the bead along edge `edge` (its index in the body's native edge list) of
+/// `body` in each of `spans` (`(from, to)`, fractions of the edge's length from its start), in
+/// their order.
+///
+/// # Errors
+/// [`Error::Argument`] for an edge past the list or spans out of order, overlapping or outside
+/// `0..=1`; the kernel's other errors.
+pub fn span_lengths(body: &Body, edge: usize, spans: &[(f64, f64)]) -> Result<Vec<f64>> {
+    let spans: Vec<BeadSpan> = spans
+        .iter()
+        .map(|&(from, to)| BeadSpan { from, to })
+        .collect();
+    measure_body("span_lengths", body, |k, b| match b.edge_list().get(edge) {
+        Some(&e) => span_lengths_on(k, b, e, &spans).map(Ok),
+        None => Ok(Err(Error::Argument)),
+    })?
 }
 
 /// The beads along `on` (each joint with its place in the call), all on `b`, in one body.

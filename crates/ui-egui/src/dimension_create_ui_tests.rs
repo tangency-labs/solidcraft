@@ -381,6 +381,27 @@ fn a_new_dimension_in_the_window_steps_previews_and_applies_once() {
     crate::dim_view::cancel();
 }
 
+/// #25905: the window keeps its value selected until the person takes the field over, so the
+/// first key replaces the measured number instead of being added to it. A field that misses the
+/// keyboard for a frame collapses its selection to a caret (a WebView2 showed it before the value,
+/// #11204), and the caret sat after the unit, so a typed digit joined the value: `3.93442 mm5`.
+/// Typed without Ctrl+A, as a person does.
+#[test]
+fn the_dimension_window_keeps_its_value_selected_until_the_person_types() {
+    let mut h = windowed([20., 0.]);
+    place(&mut h, &[[10., 0.]], [10., 6.]);
+    h.frames(4);
+    assert_eq!(draft_value(), "20 mm");
+    // The field without the keyboard for a frame: what is selected is now a caret after the unit.
+    caret_without_the_person(&h, 5);
+    h.frames(2);
+    let (a, b) = caret(&h).expect("the field has a caret");
+    assert_eq!((a.min(b), a.max(b)), (0, 5), "the whole value is selected again");
+    keys(&mut h, "5");
+    assert_eq!(draft_value(), "5", "typing replaces the measured value");
+    crate::dim_view::cancel();
+}
+
 /// The cross and Esc drop only the dimension in the window: nothing is added and the Dimension
 /// tool stays on. Esc with no window open then puts the tool down, as before.
 #[test]
@@ -3176,4 +3197,23 @@ fn a_dimension_whose_second_pick_lost_its_line_to_undo_measures_the_first_line()
     let dims = sketch_dimensions(&h);
     assert!(matches!(dims.as_slice(), [ConstraintKind::Length { l, .. }] if sk.curves[*l].id == "l1"), "{dims:?}");
     crate::dim_view::cancel();
+}
+
+/// #25276: hovering a sketch dimension shows its parameter's name and expression beside it, and
+/// moving off it hides the tip.
+#[test]
+fn hovering_a_dimension_names_its_parameter() {
+    let mut h = line([20., 0.]);
+    h.app.run("parameters.add", json!({"name":"width","expression":"20","unit":"mm"})).unwrap();
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"width","text_at":[10,8]})).unwrap();
+    let param = r["param"].as_str().expect("the dimension's parameter").to_owned();
+    let id = r["created"]["dimensions"][0].as_str().expect("the dimension's id").to_owned();
+    h.settle();
+    h.step(&json!({"move":{"dimension":id}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::hover_tip().as_deref(), Some(format!("Parameter {param} = width").as_str()));
+    assert!(crate::scenario::rect_of("sketch:dimension_tip").is_some(), "the tip is drawn");
+    h.step(&json!({"move":{"world":[0,-30,0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::hover_tip(), None, "off the dimension the tip is gone");
 }

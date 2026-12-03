@@ -486,6 +486,7 @@ fn sheet_sketch_strokes_refuse_hostile_geometry_without_a_polyline_fallback() {
             curve: s.sketch.curves[0].id.clone(),
             x: None,
             y: "x".into(),
+            z: None,
             start: "0".into(),
             end: "1".into(),
             tolerance: 0.01,
@@ -4085,6 +4086,25 @@ fn a_job_beside_the_window_draws_as_a_step_does() {
     assert_eq!((s.doc.to_json(), s.undo.len(), s.revision), (doc, undo, revision));
 }
 
+/// A sheet's views drawn beside the window prepare each body for exact lines once between them, as
+/// a built sheet's do (#25781): the front view's job prepares the block and lends it to the top
+/// view's. Once no view waits nothing is kept, and views of a changed model prepare its bodies anew.
+#[test]
+fn views_drawn_beside_the_window_prepare_each_body_once() {
+    let (mut s, sheet, _) = front_and_top();
+    let prepared = |s: &mut Session| -> Vec<usize> {
+        extract(s, sheet).unwrap();
+        while let Some(job) = begin(s) {
+            assert!(finish(s, job.run()));
+        }
+        assert!(s.drawing_scenes.prepared.is_none(), "kept only while a view waits");
+        extract(s, sheet).unwrap().views.iter().filter_map(|view| view.stats).map(|stats| stats.prepared).collect()
+    };
+    assert_eq!(prepared(&mut s), [1, 0]);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "Cube", "operation": "new"}));
+    assert_eq!(prepared(&mut s), [2, 0]);
+}
+
 /// Only the latest request's lines are taken: asking again leaves the earlier result to be
 /// dropped, whichever comes back first.
 #[test]
@@ -7622,7 +7642,7 @@ fn centre_line_gap_follows_measured_dimension_text_and_deferred_publication() {
 
 #[test]
 fn centre_gap_pieces_keep_the_original_dash_phase() {
-    use solidcraft_kernel::drawing_centre_mark::GapObstacles;
+    use solidcraft_feature_drawing::drawing_centre_mark::GapObstacles;
     let original = marks::group(42, Vec2::ZERO, 5.0, 2.0).unwrap();
     let obstacles = GapObstacles { lines: vec![(Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0))], boxes: Vec::new() };
     let cut = marks::cut_gaps(original.clone(), &obstacles).unwrap();
