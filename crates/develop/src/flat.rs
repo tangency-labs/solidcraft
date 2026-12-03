@@ -54,6 +54,8 @@
 //! | [`curve_through`]            | `develop::curve_through`             |
 //! | [`Refusal`]                  | `DevelopError` (typed: no strings)   |
 //! | [`tear_slit`]                | `crates/doc`'s `tear_slits`          |
+//! | [`inside_corner_slit`]       | `crates/doc`'s `slit_inside_corners` |
+//! | [`stretch_through`]          | `crates/doc`'s `slit_edge`           |
 //! | [`hole_masses`]              | `crates/doc`'s `hole_masses`         |
 //! | [`cut_holes`]                | none (`cut: model`, #732)            |
 //! | [`overlap_across`]           | `crates/doc`'s `meeting`             |
@@ -105,7 +107,7 @@ pub use perforation::{HoleBend, HoleMass, HolePanel, HoleRefusal, cut_holes, fla
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use rigid::{Rigid2, Rigid3};
 pub use sheet::{Anchor, Bend, Corner, CornerRelief, Cut, Datum, Joint, JointKind, Lap, Panel, Relief, Rip, Sheet, Surface, Tail, ZoneEnds};
-pub use slit::tear_slit;
+pub use slit::{inside_corner_slit, stretch_through, tear_slit};
 
 /// The most panels one development takes: a work limit, never a truncation.
 pub const MAX_PANELS: usize = 10_000;

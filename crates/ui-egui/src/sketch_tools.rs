@@ -1283,7 +1283,11 @@ pub fn glyph_group(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> Vec<Stri
 /// midpoints together, so it would be left floating).
 pub fn glyph_deletion(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> Vec<solidcraft_engine::Sel> {
     use solidcraft_engine::{Sel, sketch::ConstraintKind::Midpoint};
-    let group = glyph_group(sk, id);
+    // A group's own constraints are not the user's to delete here.
+    let held = crate::sketch_group_canvas::held_set(sk);
+    let all = glyph_group(sk, id);
+    let free: Vec<String> = all.iter().filter(|g| !held.contains(g.as_str())).cloned().collect();
+    let group = if free.is_empty() { all } else { free };
     let shared = match sk.constraints.iter().find(|c| c.id == id).map(|c| &c.kind) {
         Some(Midpoint { p, .. }) if group.len() > 1 => Some(*p),
         _ => None,
@@ -1307,6 +1311,11 @@ pub fn active_glyph_deletion(app: &SolveApp, id: &str) -> Vec<solidcraft_engine:
         Some(ss) => glyph_deletion(&ss.sketch, id),
         None => vec![solidcraft_engine::Sel::SketchConstraint { id: id.to_string() }],
     }
+}
+
+/// The side of the glyphs drawn this frame, in screen pixels.
+pub(crate) fn glyph_px_now() -> f32 {
+    GLYPH_PX.with(Cell::get)
 }
 
 /// The constraint glyph under a screen position (its constraint id).
@@ -1363,9 +1372,11 @@ fn selected_detach_curve(app: &SolveApp, sid: u64, sk: &solidcraft_engine::sketc
     }
     app.session.selection.iter().rev().find_map(|sel| match sel {
         solidcraft_engine::Sel::SketchCurve { id, sketch } if sketch.is_none_or(|s| s == sid) => {
-            sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci)).map(|ci| (id.clone(), ci))
+            sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci) && sk.group_refusal(id).is_none()).map(|ci| (id.clone(), ci))
         }
-        solidcraft_engine::Sel::SketchMidpoint { id } => sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci)).map(|ci| (id.clone(), ci)),
+        solidcraft_engine::Sel::SketchMidpoint { id } => {
+            sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci) && sk.group_refusal(id).is_none()).map(|ci| (id.clone(), ci))
+        }
         _ => None,
     })
 }
@@ -1540,7 +1551,7 @@ pub fn hint(id: &str) -> Option<String> {
             "sketch.project" => "Project: click edges, faces, vertices, other sketches' curves, axes or planes",
             "sketch.repair_link" => "Repair Link: click the edge, face, vertex or sketch curve the projection should follow now",
             "sketch.intersect" => "Intersect: click faces, edges or other sketches' curves to cut with the sketch plane",
-            "sketch.include_3d" => "Include 3D Geometry: click edges or vertices",
+            "sketch.include_3d" => "Include 3D Geometry: click edges, faces, vertices, or other sketches' curves and points",
             "sketch.fit_curves_to_section" => "Fit Curves to Mesh Section: click a body",
             "sketch.isoparametric_curve" => "Isoparametric Curve: click a point on a face (Shift: along)",
             "inspect.curvature_comb" => "Curvature comb: click sketch curves or model edges",
@@ -1705,6 +1716,13 @@ pub(crate) fn model_ref(app: &SolveApp, h: &Hit) -> Option<Value> {
         Hit::Face { body, point, .. } => json!({"face": [point.x, point.y, point.z], "body": body}),
         Hit::SketchCurve { sketch, id, .. } if Some(*sketch) != active => json!({"sketch": sketch, "curve": id}),
         Hit::SketchPoint { sketch, id, .. } if Some(*sketch) != active => json!({"sketch": sketch, "point": id}),
+        Hit::SketchPoint3d { sketch, id, .. } if Some(*sketch) != active => {
+            let wire = id.strip_suffix(":0")?;
+            let st = crate::open_meshing::session_world(&app.session);
+            let ss = st.sketch(*sketch)?;
+            ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)).filter(|w| w.pts.len() == 1)?;
+            json!({"sketch": sketch, "point": wire})
+        }
         Hit::Axis { name } => json!({"axis": name}),
         Hit::Plane { name, .. } => json!({"plane": name}),
         _ => return None,
@@ -2812,12 +2830,14 @@ fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
 
 fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Pos2>) {
     let Some(sid) = active_sketch(app) else {
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     };
     // While a dimension's value is typed, the glyphs sit where that value puts their geometry.
     let st = crate::dim_view::preview_world(app).unwrap_or_else(|| crate::open_meshing::session_world(&app.session));
     let Some(ss) = st.sketch(sid) else {
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     };
@@ -2827,6 +2847,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     GLYPH_PX.with(|g| g.set(glyph));
     if ss.sketch.view.hide_constraints {
         clear_glyphs();
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     }
@@ -2837,6 +2858,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         && !constraint_glyphs_visible_at_scale(scale, app.preferences.hide_constraint_glyphs_zoomed_out, || sketch_span_px(ss, proj))
     {
         clear_glyphs();
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     }
@@ -2850,8 +2872,15 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         let r = egui::Rect::from_center_size(p, egui::vec2(glyph, glyph));
         dim_texts.iter().any(|d| d.intersects(r))
     };
+    let hidden = crate::sketch_group_canvas::hidden_set(&ss.sketch);
+    // A glyph a group hides; only a MidPoint glyph stands for a group of constraints.
+    let hides = |c: &solidcraft_engine::sketch::Constraint| match c.kind {
+        _ if hidden.is_empty() => false,
+        solidcraft_engine::sketch::ConstraintKind::Midpoint { .. } => crate::sketch_group_canvas::held(&hidden, &glyph_group(&ss.sketch, &c.id)),
+        _ => hidden.contains(c.id.as_str()),
+    };
     let mut anchors: Vec<(String, Option<Fixed>, Vec2, Option<Vec2>)> = Vec::new();
-    for c in glyph_constraints(&ss.sketch) {
+    for c in glyph_constraints(&ss.sketch).filter(|c| !hides(c)) {
         if app.ui.constraint_glyphs_selected_only
             && !glyph_group_visible_when_selected(&ss.sketch, &c.id, &app.session.selection, picked.as_deref(), |id| ss.report.failing.contains(id))
         {
@@ -2935,6 +2964,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             }
         }
     }
+    let held = crate::sketch_group_canvas::held_set(&ss.sketch);
     let mut drawn: Vec<(String, Pos2)> = Vec::new();
     let mut drawn_fixed: Vec<(String, Pos2)> = Vec::new();
     for (id, sp, base, fixed) in &placed {
@@ -2965,6 +2995,8 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             tk.accent
         } else if redundant {
             tk.glyph_text.gamma_multiply(0.45)
+        } else if crate::sketch_group_canvas::held(&held, &group) {
+            tk.glyph_text.gamma_multiply(crate::sketch_group_canvas::HELD_FADE)
         } else {
             tk.glyph_text
         };
@@ -2992,6 +3024,8 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         }
         drawn.push((id.clone(), *sp));
     }
+    let taken: Vec<Pos2> = drawn.iter().chain(&drawn_fixed).map(|(_, p)| *p).collect();
+    let group_label = crate::sketch_group_canvas::paint(app, ss, painter, proj, glyph, hover, &taken);
     // Simulated coincident break-off glyph (selected curve + hovered shared endpoint).
     let mut detach_tooltip: Option<(egui::Rect, String)> = None;
     let next_detach = resolve_detach_target(app, sid, &ss.sketch, hover, scale).and_then(|(curve_id, pi, point_id)| {
@@ -3032,27 +3066,24 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     });
     DETACH_PREVIEW.with(|c| *c.borrow_mut() = next_detach);
 
-    if let (Some((anchor_rect, label)), Some(h)) = (detach_tooltip, hover) {
-        let g =
-            painter.layout(label, egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small), tk.text, glyph_label_wrap_width(proj.rect));
-        let chip = glyph_label_rect(h, anchor_rect, g.size() + egui::vec2(6.0, 6.0), proj.rect);
-        crate::scenario::publish_rect("sketch:glyph_label", chip);
-        painter.rect_filled(chip, tk.radius_sm.saturating_sub(1), tk.panel);
-        painter.with_clip_rect(chip.intersect(painter.clip_rect())).galley(chip.min + egui::vec2(3.0, 3.0), g, tk.text);
-    } else if let (Some((id, fixed, at_glyph)), Some(h)) = (hovered_at, hover)
-        && let Some(label) = match fixed {
+    let constraint_label = hovered_at.and_then(|(id, fixed, at_glyph)| {
+        let label = match fixed {
             // Fixed by its own flag: the glyph names the geometry it holds.
-            Some(_) => Some(format!("Fix ({id})")),
-            None => ss.sketch.constraints.iter().find(|c| c.id == id).map(|c| {
+            Some(_) => format!("Fix ({id})"),
+            None => {
+                let c = ss.sketch.constraints.iter().find(|c| c.id == id)?;
                 let ids = glyph_group(&ss.sketch, &id).join(", ");
                 if ss.report.redundant.contains(&id) {
                     format!("{} ({ids}), redundant: already implied by other constraints", c.kind.name())
                 } else {
                     format!("{} ({ids})", c.kind.name())
                 }
-            }),
-        }
-    {
+            }
+        };
+        Some((label, at_glyph))
+    });
+    let detach_label = detach_tooltip.map(|(rect, label)| (label, rect.center()));
+    if let (Some((label, at_glyph)), Some(h)) = (detach_label.or(constraint_label).or(group_label), hover) {
         // Wrapped to the view's width so a narrow view never clips it (#10794).
         let g =
             painter.layout(label, egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small), tk.text, glyph_label_wrap_width(proj.rect));
@@ -3838,10 +3869,11 @@ mod glyph_zoom_tests {
         let default_center = sp + egui::vec2(12.0, -24.0) + egui::vec2(glyph * 0.5, glyph * 0.5);
         super::GLYPHS.with(|g| g.borrow_mut().push((placed[0].0.clone(), default_center)));
         let ctx = crate::fonts::test_context();
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view_rect), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(view_rect), ..Default::default() }, |ui| {
             let painter = ui.ctx().layer_painter(egui::LayerId::background());
             super::paint_snap_badges(&h.app, &painter, view_rect, sp, &["V", "Mid"], true);
-        });
+        })
+        .drop_without_applying_deltas();
         let preview_rect = crate::scenario::rect_of("viewport:snap_hint").expect("snap_hint rect");
         let obstacle = egui::Rect::from_center_size(default_center, egui::vec2(glyph, glyph));
         assert!(!preview_rect.intersects(obstacle), "preview {preview_rect:?} overlaps obstacle glyph {obstacle:?} (orig {glyph_center:?})");

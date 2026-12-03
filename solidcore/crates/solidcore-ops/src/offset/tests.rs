@@ -5551,9 +5551,10 @@ mod drafts {
     /// the round put back ran into the boss: refused ("no room", or a bare status), or built
     /// with the round stopping at the boss's wall, the material under the boss left on
     /// (SolidCraft's cylinder, boss at rho 15: 2.947 too much). The cylinder as
-    /// [`make_cylinder`] builds it is still refused, as with a boss the round never reaches
-    /// ([`a_boss_the_round_never_reaches_stays_on_the_top_as_before`]): the local operation's
-    /// boolean fails at its seam's vertex on the top's rim. The refusal now names the step.
+    /// [`make_cylinder`] builds it (its seams at +x) gives the same body too, as with a boss
+    /// the round never reaches ([`a_boss_the_round_never_reaches_stays_on_the_top_as_before`]):
+    /// it was refused while taking the round off failed at its seam's vertex on the top's rim,
+    /// and the round's removal now goes across that vertex.
     #[test]
     fn a_boss_the_round_reaches_only_once_the_sides_lean_in_stays_on_the_top() {
         all_fixes();
@@ -5623,12 +5624,6 @@ mod drafts {
             // (an older failure's detail is not this call's)
             drop(crate::session::take_failure_detail());
             let r = draft(&b, &o, &sides, [0.0; 3], Z, Z, THREE);
-            if part == "cylinder" {
-                if !matches!(r, Err(Error::BlendsNotFollowed { .. })) {
-                    wrong.push(format!("{part} {at:?}: {r:?}, want a named refusal"));
-                }
-                continue;
-            }
             if let Err(e) = r {
                 wrong.push(format!(
                     "{part} {at:?}: {e:?} ({:?})",
@@ -5655,9 +5650,9 @@ mod drafts {
     /// joined on, as when the boss is reached: [`ROUNDED_DRAFTED_BLOCK`] or
     /// [`ROUNDED_RIM_IN`], and pi 2.4^2 4.8, valid at every check level, as before #25310:
     /// the draft leaves such a boss where it is and never takes it off. The cylinder as
-    /// [`make_cylinder`] builds it (its seams at +x) is refused there, before and after: the
-    /// local operation's boolean fails at the seam's vertex on the top's rim once the round is
-    /// off. The refusal now names the step instead of the kernel's bare status.
+    /// [`make_cylinder`] builds it (its seams at +x) gives the same body, valid at every check
+    /// level: it was refused while taking the round off failed at the seam's vertex on the
+    /// top's rim, and the round's removal now goes across that vertex.
     #[test]
     fn a_boss_the_round_never_reaches_stays_on_the_top_as_before() {
         all_fixes();
@@ -5722,12 +5717,6 @@ mod drafts {
                     .collect()
             };
             let r = draft(&b, &o, &sides, [0.0; 3], Z, Z, THREE);
-            if part == "cylinder" {
-                if !matches!(r, Err(Error::BlendsNotFollowed { .. })) {
-                    wrong.push(format!("{part} {at:?}: {r:?}, want a named refusal"));
-                }
-                continue;
-            }
             if let Err(e) = r {
                 wrong.push(format!("{part} {at:?}: {e:?}"));
                 continue;
@@ -7718,6 +7707,56 @@ fn a_circle_to_rectangle_loft_shells_open_at_both_ends() {
     }
 }
 
+/// #25015: a 0.48 cube on a 1000 x 200 plate turned 45 degrees about its vertical axis, its +X
+/// corner 0.00001 past the plate's +X edge, shelled closed at 0.24, half the cube's width. The
+/// issue's part is a 1000 x 200 x 1 plate split at z = 0.5, the upper part shelled; the same
+/// slab built 0.5 thick is the control. Either way the body is a 1000 x 200 x 0.5 slab with
+/// the cube on it: at that wall the cube holds no cavity (#22783), and the void is the slab
+/// inset by the wall, 999.52 x 199.52 x 0.02 = 3988.484608, so the shell is 100000.110592 -
+/// 3988.484608 = 96011.625984 (the corner past the edge adds about 5e-11). The cube's bottom
+/// corner is the slab's top-edge vertex: the inner offset's source, the slab with the cube cut
+/// off, has no vertex there, and the shell's inset of the slab's top no vertex 0.24 off it.
+/// The shell proves its result a valid solid.
+#[test]
+fn a_slab_with_a_turned_pad_overhanging_its_edge_shells_split_or_not() {
+    use crate::boolean::{boolean, BooleanOp};
+    use crate::split::{split_body, Tool};
+    let slab = |bottom: f64, height: f64| {
+        let plate = make_box([-500.0, -100.0, bottom], [1000.0, 200.0, height]).unwrap();
+        let pad = make_box([499.420_598_745_030_4, -0.24, 1.0], [0.48, 0.48, 0.48]).unwrap();
+        let pivot = [499.660_598_745_030_4, 0.0, 1.0];
+        let (c, s) = (
+            std::f64::consts::FRAC_1_SQRT_2,
+            std::f64::consts::FRAC_1_SQRT_2,
+        );
+        pad.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [pivot[0] - pivot[0] * c, -pivot[0] * s, 0.0, 1.0],
+        ])
+        .unwrap();
+        boolean(plate, pad, BooleanOp::Union).unwrap().unwrap()
+    };
+    let tool = Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0, 0.0, 0.5],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-1000.0, 1000.0], [-1000.0, 1000.0]],
+    };
+    // the issue's: the part in front of the plane, z > 0.5
+    let (_, split) = split_body(&slab(0.0, 1.0), &tool).unwrap().unwrap();
+    let want = 100_000.110_592 - 999.52 * 199.52 * 0.02;
+    for (name, part) in [("split", split), ("unsplit", slab(0.5, 0.5))] {
+        let o = part.own_order();
+        shell(&part, &o, &[], -0.24).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let got = volume(&part);
+        assert!(rel(got, want) < 1e-8, "{name}: {got} vs {want}");
+    }
+}
+
 /// A pipe r 20 along x from -120 to 120 with a branch r 8 up the z axis to z = 75, united,
 /// the junction chord-rounded 3, shelled 2 in open at both pipe ends and the branch's top
 /// (#20446). The round's skin was interpolated as an open strip, so its ring kinked across its
@@ -7807,4 +7846,148 @@ fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
         lo < got && got < hi,
         "volume {got:.4} outside [{lo:.4}, {hi:.4}] (sharp tee shelled {sharp:.4})"
     );
+}
+
+/// #24852: the inset circle no longer reaches the opening. The cavity boundary is
+/// the radius-t circle about the original edge followed by the circle of radius r-t.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+#[test]
+fn a_round_ended_plate_shells_past_its_opening_mitre() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let c: f64 = 2.8125;
+    let r: f64 = 12.8125;
+    let theta = det::atan2(12.5, c);
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [45.0, 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [45.0, 0.0, 0.0],
+            end: [45.0, 25.0, 0.0],
+        },
+        Curve::Line {
+            start: [45.0, 25.0, 0.0],
+            end: [0.0, 25.0, 0.0],
+        },
+        Curve::Arc {
+            center: [c, 12.5, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: PI - theta,
+            end: PI + theta,
+        },
+    ];
+    // sqrt(a²-y²) = a cos(asin(y/a)); all transcendental calls use det.
+    let integral = |a: f64, y: f64| {
+        let angle = det::asin(y / a);
+        (y * a * det::cos(angle) + a * a * angle) / 2.0
+    };
+    // The chord's half-height is 12.5, so sqrt(r²-c²) is exactly 12.5.
+    let section = 45.0 * 25.0 + r * r * det::acos(c / r) - c * 12.5;
+    // Below the loss of the mitre, retain the old result. Above it, both
+    // symmetric openings need the edge tube, including its two end-plane cuts.
+    for opening in [0.0_f64, 25.0] {
+        for t in [0.2, 0.375, 0.75, 1.5, 3.0] {
+            let body = extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                27.5,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let o = order(&body);
+            let open = face(&body, &o, |b| {
+                (b.min().y - opening).abs() < 1e-8 && (b.max().y - opening).abs() < 1e-8
+            });
+            shell(&body, &o, &[open], -t)
+                .unwrap_or_else(|error| panic!("opening {opening}, wall {t}: {error:?}"));
+            assert!(body.is_manifold_solid().unwrap());
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "opening {opening}, wall {t}: {}",
+                report.text
+            );
+            let inner_r = r - t;
+            let cavity = if t < r - 12.5 {
+                (25.0 - t) * (45.0 - t - c) + integral(inner_r, 12.5 - t) - integral(inner_r, -12.5)
+            } else {
+                let join_y = 12.5 * t / r;
+                (45.0 - t) * join_y - integral(t, join_y)
+                    + (25.0 - t - join_y) * (45.0 - t - c)
+                    + integral(inner_r, 12.5 - t)
+                    - integral(inner_r, join_y - 12.5)
+            };
+            let expected = 27.5 * section - (27.5 - 2.0 * t) * cavity;
+            let got = volume(&body);
+            assert!(
+                rel(got, expected) < 1e-8,
+                "opening {opening}, wall {t}: {got} vs {expected}"
+            );
+        }
+    }
+}
+
+/// A radius-5 cylinder cut on y=-4 has a six-wide opening: its generators
+/// start at x=-3 and x=3. Their edge tubes leave width 6-2t, strictly positive
+/// only for t<3, even though the cylinder itself permits an inset up to 5.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+#[test]
+fn opposing_opening_tubes_refuse_when_their_original_rails_meet() {
+    use crate::error::OffsetRefusal;
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let angle = det::atan2(4.0, 3.0);
+    let profile = [
+        Curve::Line {
+            start: [-3.0, -4.0, 0.0],
+            end: [3.0, -4.0, 0.0],
+        },
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: -angle,
+            end: PI + angle,
+        },
+    ];
+    for t in [2.99, 3.0, 3.01] {
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let o = order(&body);
+        let open = face(&body, &o, |b| {
+            (b.min().y + 4.0).abs() < 1e-8 && (b.max().y + 4.0).abs() < 1e-8
+        });
+        let result = shell(&body, &o, &[open], -t);
+        if t < 3.0 {
+            result.unwrap();
+            assert!(body.is_manifold_solid().unwrap());
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{}", report.text);
+        } else {
+            match result {
+                Err(Error::OffsetRefused {
+                    face: Some(f),
+                    why: OffsetRefusal::FaceCloses { largest },
+                }) => {
+                    assert_eq!(f, open);
+                    assert!((largest - 3.0).abs() < 1e-12, "{largest}");
+                }
+                other => panic!("wall {t}: {other:?}"),
+            }
+        }
+    }
 }
