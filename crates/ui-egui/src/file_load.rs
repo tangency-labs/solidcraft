@@ -2283,7 +2283,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
             }
             Err(failure) => {
                 request.answer_failure(&failure);
-                if request.from_home && failure.refusal.is_some() {
+                if request.from_home && failure.refusal.is_some() && running.matches(&app.session) {
                     app.home.open = true;
                 }
                 // Only an interactive Open asks for acknowledgement. Programs get the error, and
