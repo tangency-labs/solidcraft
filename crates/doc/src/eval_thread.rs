@@ -716,7 +716,7 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
     let picked = kernel::FaceSurface::Cylinder { origin: cyl.axis_point, axis: cyl.axis, radius: cyl.radius };
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let host = CylinderFace { axis_point: arr(cyl.axis_point), axis: arr(*cyl.axis), radius: cyl.radius, material_toward_axis: !cyl.internal };
-    let q = solidcraft_develop::Query::of(body);
+    let q = solidcraft_feature_sheet_metal::Query::of(body);
     let (mut count, mut lo, mut hi) = (0usize, f64::INFINITY, f64::NEG_INFINITY);
     for f in 0..body.face_count() {
         let Some(s @ kernel::FaceSurface::Cylinder { origin, axis, radius }) = kernel::face_surface(body, f) else { continue };
@@ -1488,7 +1488,7 @@ fn sized_face(input: Traced, t: &ThreadInfo, cyl: &kernel::CylinderFace, size: F
     let moved = kernel::offset_faces(&input.body, &[size.at], distance).map_err(unmoved)?;
     // The pick, moved out from the axis with the face, lies on the thread's cylinder now.
     let axis = Plane::from_normal(cyl.axis_point, *cyl.axis).ok_or_else(|| DocError::Invalid("thread axis".into()))?;
-    let at = kernel::shaft_spline::moved_out(&axis, size.at, by);
+    let at = solidcraft_feature_shaft_spline::route::moved_out(&axis, size.at, by);
     if let Err(found) = set_to_size(&moved, cyl, size, at, t.pitch, &axis) {
         return Err(refused(format!("the face the kernel moved is not the {place}'s round face (where it was picked the body has {found})")));
     }
@@ -1510,12 +1510,12 @@ fn set_to_size(moved: &Body, cyl: &kernel::CylinderFace, size: FaceSize, at: Vec
     let tol = moved.record().tolerance.max(AT_SIZE);
     // How far the pick lies from the axis, the kernel's: the moved pick lies as far off the
     // thread's cylinder as the pick lay off the face's (a pick on the display mesh lies inside it).
-    let r_pick = kernel::shaft_spline::axis_gap(cyl.axis_point, *cyl.axis, size.at, *cyl.axis).off;
+    let r_pick = solidcraft_feature_shaft_spline::route::axis_gap(cyl.axis_point, *cyl.axis, size.at, *cyl.axis).off;
     let off = (r_pick - cyl.radius).abs();
     let faces = moved.faces_within(at, off + 10.0 * tol).unwrap_or_default();
     let on_cylinder = |face: usize| match kernel::face_surface(moved, face) {
         Some(kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
-            let gap = kernel::shaft_spline::axis_gap(cyl.axis_point, *cyl.axis, origin, *axis);
+            let gap = solidcraft_feature_shaft_spline::route::axis_gap(cyl.axis_point, *cyl.axis, origin, *axis);
             (radius - size.radius).abs() <= AT_SIZE && gap.lean <= 1e-9 && gap.off <= 1e-6 * (1.0 + size.radius)
         }
         _ => false,
@@ -1530,7 +1530,7 @@ fn set_to_size(moved: &Body, cyl: &kernel::CylinderFace, size: FaceSize, at: Vec
     let across = (hair > 2.0 * tol && r_pick > tol).then(|| {
         let (open, solid) = if cyl.internal { (size.radius - hair, size.radius + hair) } else { (size.radius + hair, size.radius - hair) };
         // The point `r` from the axis, straight out through the pick.
-        let class = |r: f64| moved.classify_point(kernel::shaft_spline::moved_out(axis, size.at, r - r_pick)).ok();
+        let class = |r: f64| moved.classify_point(solidcraft_feature_shaft_spline::route::moved_out(axis, size.at, r - r_pick)).ok();
         class(open) == Some(kernel::PointClass::Outside) && class(solid) == Some(kernel::PointClass::Inside)
     });
     if across == Some(true) {

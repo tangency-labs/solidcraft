@@ -95,6 +95,9 @@ const NO_READ_BACK: &[&str] = &[];
 /// whole-turn cone faces that close on their seams beside a quarter line.
 /// `bent_strip_micrometre_cuts.step` is new (#22579): SolidCraft's export of a bent strip with two
 /// cuts, which the reader reads finer than the file states.
+/// `cone-wall-side-edge-bulging-into-its-gap.step` (#25655) and
+/// `cone-wall-starting-at-a-vertex-coarse-tolerance.step` (#25698) are new: a drafted cone wall
+/// whose whole-turn form's seam is turned into its face's gap.
 /// A vertex at the end of an edge that lies off a face now covers its gap from that face at the
 /// check's factor for a vertex, a quarter of its tolerance (solidcore#3508), so the widest such
 /// vertex sets line #8, the uncertainty, and nothing else moves:
@@ -103,6 +106,15 @@ const NO_READ_BACK: &[&str] = &[];
 /// `tube_patch_shorter_than_its_face.step` 0.015000000000002345 -> 0.03000000000000469.
 /// `rounded-cube-conic-corners.step` keeps #431's digest: on top of #431's remeasured edges and
 /// vertices, solidcore#3508 leaves its export byte-identical.
+/// A reversed trim now crosses SMLib's flat arrays as t -> -t, and a trim whose knots already span
+/// its edge is not mapped onto it again (#11615): the remap rounded interior knots. Imported curves
+/// keep their knots as the body carries them, by at most 2.7e-15 from what main wrote; on the
+/// current base this moves four Linux rows: three cubic curves of the fillet,
+/// `ruled-spline-patch-reparametrised.step` and `net_steps_back_within_tolerance.step` (one curve
+/// each) and the assembly's pin circle (one knot, pi, one ulp); `thread_crest_band.step` matches
+/// main. Degrees, multiplicities, end knots and control points are unchanged, and
+/// every export reads back as before. The Windows fixed records' exports are unchanged; the macOS
+/// rows were not measured again.
 /// Entries whose export's bytes differ only on macOS's math functions, beside the pinned values
 /// above: the reader's seam split now lands on the edge's own knot, and the pcurves made beside it
 /// carry macOS libm's rounding for these fixtures (on Linux the split solves within the export's
@@ -146,12 +158,14 @@ fn with_macos_digests(expected: Vec<(String, String)>) -> Vec<(String, String)> 
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "2b7d457b87394f2c"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "ca6fc53bccb81942"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "f69c2c4bb066ee1f"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "299a413ead9e56dc"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "332976baacf66401"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "fc69a5154f525f58"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bc5058ffbe75374e"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "d933f881bf7cd710"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "5289d02cb6b82e50"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "580fd86750a6eb21"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "30a183e14f3b58b3"),
     ("tests/kernel-cases/import/2043-outer-bound-opposing-surface-sense/input.step", "d8c5f6b3ce4ea3cf"),
@@ -190,7 +204,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "8f0205848faca50c"),
     ("tests/step-regressions/cylinder_spline_rims.step", "ed34ee7908eddf1d"),
     ("tests/step-regressions/hole_round_revolved.step", "260e07ac4dec005d"),
-    ("tests/step-regressions/net_steps_back_within_tolerance.step", "8e2dc148e8c3557e"),
+    ("tests/step-regressions/net_steps_back_within_tolerance.step", "f05af8eafaea1448"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "9a0a7306662bdff7"),
     ("tests/step-regressions/rod_doubled_edge.step", "fc69a5154f525f58"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "5dda1e626a95d58c"),
@@ -202,7 +216,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/torus_ring_flat_one_loop.step", "ded747bda316bbb6"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "fb3871bc4126a806"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1f1c703470962d5e"),
-    ("(assembly)", "45b6ef6cf64529e2"),
+    ("(assembly)", "a5c1a20692d65f3e"),
 ];
 
 /// Each body's (face count, volume) as read.
@@ -269,7 +283,7 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     // post-#20422 Linux digest.
     if name == "solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step" {
         assert_eq!(digest(&bytes), "5545d4ee93431803", "{name}: fixed input export changed");
-        return Some("ca6fc53bccb81942".to_string());
+        return Some("332976baacf66401".to_string());
     }
     // `cylinder_rim_off_its_wall.scbrep` is the record read before solidcore#3508 covered its
     // vertices' gaps from their faces: the writer stays byte-identical on it, while `DIGESTS` pins

@@ -198,7 +198,7 @@ fn lines_with(
             let body = owner.placement as usize;
             from_mesh.get(body) == Some(&true) || matches!(owner.origin, Origin::Edge(edge) if split.contains(&(body, edge as usize)))
         };
-        let meshed = meshed(s, shown, frame, request, model_chord_mm, &keep, cmd)?;
+        let meshed = meshed(s, shown, frame, request, model_chord_mm, &keep, prepared, cmd)?;
         out.extend(meshed.lines);
         covered += meshed.covered;
         stats = Stats {
@@ -223,7 +223,9 @@ fn lines_with(
 
 /// The lines the mesh projection draws whose owners `keep` takes, each tested against every shown
 /// body's mesh, with what was covered and what it cost. `model_chord_mm` is the chord the meshes
-/// are asked for.
+/// are asked for; they come from `prepared` when the view before asked for the same ones, and stay
+/// there for the next.
+#[allow(clippy::too_many_arguments)]
 fn meshed(
     s: &Session,
     shown: &ShownSet,
@@ -231,13 +233,19 @@ fn meshed(
     request: &LineRequest,
     model_chord_mm: f64,
     keep: &dyn Fn(Owner) -> bool,
+    prepared: &mut PreparedBodies,
     cmd: &str,
 ) -> Result<Lines> {
     let LineRequest { shows, hidden, reference_hidden, reference_hides_model, tangent_edges, .. } = *request;
     let started = web_time::Instant::now();
     let names: BTreeSet<&str> = shown.bodies.iter().filter_map(|b| shown.body(b)).map(|b| b.name.as_str()).collect();
-    let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
-    let mut scene = mesh_lines::prepare_placed(&placed, cmd, model_chord_mm, Ask { tangent_edges, sources: true, tangent_joins: true }, refused)?;
+    let of = exact::MeshesOf { bodies: shown.bodies.iter().map(|b| b.index).collect(), chord: model_chord_mm.to_bits(), tangent_edges };
+    let (mut scene, index) = prepared.meshes(&shown.state, of, || {
+        let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
+        let scene = mesh_lines::prepare_placed(&placed, cmd, model_chord_mm, Ask { tangent_edges, sources: true, tangent_joins: true }, refused)?;
+        let index = mesh_lines::index(&scene, &[]).map_err(|e| bad(cmd, refused(e)))?;
+        Ok((scene, index))
+    })?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
     if scene.placements.len() != shown.bodies.len() {
         return Err(bad(cmd, ONE_NAME));
@@ -264,7 +272,7 @@ fn meshed(
     scene.reference_hides_model = reference_hides_model;
     let has_model = shown.bodies.iter().any(|b| !b.reference);
     let is_reference = |owner: Owner| shown.bodies.get(owner.placement as usize).is_some_and(|b| b.reference);
-    let drawing = mesh_lines::drawing(&scene, &[], &View::orthographic(&frame.basis())).map_err(|e| bad(cmd, refused(e)))?;
+    let drawing = mesh_lines::drawing_from(&scene, &index, &[], &View::orthographic(&frame.basis())).map_err(|e| bad(cmd, refused(e)))?;
     let mut by_owner: BTreeMap<Owner, Vec<(Vec2, Vec2, bool)>> = BTreeMap::new();
     let mut covered = 0;
     for line in &drawing.lines {
@@ -950,7 +958,7 @@ mod tests {
     fn both_ways(s: &Session, view: solidcraft_geom::drawing_view::NamedView, tangent_edges: bool) -> (Lines, Lines) {
         let (set, frame, request) = asked(s, view, tangent_edges);
         let exact = lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
-        let mesh = meshed(s, &set, &frame, &request, CHORD_MM, &|_| true, "test").unwrap();
+        let mesh = meshed(s, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
         (exact, mesh)
     }
 
@@ -978,7 +986,7 @@ mod tests {
         let refused = lines_with(&s, &set, &frame, &request, &budget, &mut PreparedBodies::default(), "test").unwrap();
         assert_eq!((refused.made.exact, refused.made.provenance()), (0, "mesh_projection"), "{:?}", refused.made);
         assert_eq!(refused.made.from_mesh, BTreeMap::from([(Fallback::Refused, 1)]));
-        let mesh = meshed(&s, &set, &frame, &request, CHORD_MM, &|_| true, "test").unwrap();
+        let mesh = meshed(&s, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
         assert_eq!((refused.lines.len(), edges(&refused, None)), (mesh.lines.len(), edges(&mesh, None)));
     }
 
