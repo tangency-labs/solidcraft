@@ -1429,7 +1429,9 @@ fn balloon_tool_points_a_balloon_at_the_part_clicked_and_stays_in_hand() {
 
 /// The Center Mark tool marks the centre of the circle or arc clicked (#25430): one mark in one undo
 /// step, on that edge of that view, with the automatic marks' overshoot, and the tool stays in hand
-/// for the next. A click on a straight edge adds nothing and says why. Esc leaves the tool.
+/// for the next. A click on a straight edge adds nothing and says why. Its panel ends as
+/// Dimension's and Detail View's do, with Cancel, which leaves the tool (@Nathan-Dane on #25430);
+/// so does Esc.
 #[test]
 fn center_mark_tool_marks_a_clicked_circle_and_stays_in_hand() {
     let (mut h, front) = holed_plate_dimensioning();
@@ -1449,6 +1451,14 @@ fn center_mark_tool_marks_a_clicked_circle_and_stays_in_hand() {
     assert_eq!((made[0].view, made[0].overshoot_mm), (view, solidcraft_engine::drawing_scene::CENTRE_MARK_OVERSHOOT_MM));
     assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
     assert!(crate::drawing_workspace::placing_centre_mark(&h.app), "the tool stays in hand");
+    assert!(h.widget("Finish").is_none(), "no Finish: the panel ends as Dimension's does");
+    let cancel = h.widget("Cancel").expect("the panel's Cancel");
+    h.step(&json!({"click": cancel})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "Cancel leaves the tool");
+    assert_eq!(marks(&h).len(), 1, "and keeps the mark it made");
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
     assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "Esc leaves the tool");
