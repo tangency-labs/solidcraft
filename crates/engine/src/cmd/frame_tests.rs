@@ -8627,6 +8627,43 @@ fn a_piece_split_where_a_beam_crosses_trims_to_that_beam() {
 /// The bottom channel, which crosses it, is trimmed back to it at its end, against the side it
 /// meets; then the piece, trimmed at its end (the bottom) to a plane at y = 100, is cut there, its
 /// top kept where the diagonal split it.
+/// An L of box tube with a mitred corner at the origin: members on x = 0…`along_x` and y = 0…500.
+fn mitred_l(s: &mut Session, along_x: f64, size: f64, wall: f64) -> Vec<String> {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(s, "sketch.line", json!({"points": [[along_x, 0], [0, 0], [0, 500]]}));
+    run(s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "rect_tube", "width": size, "height": size, "wall": wall});
+    made(&run(s, "frame.member", json!({"sketch": "L", "profile": tube, "corner": "mitre", "body_name": "M"})))
+}
+
+/// The free end of a mitred member (square at x = 1000) trimmed to the slanted plane x + y = 1010: it lies past part
+/// of the end (y > 10) and short of the rest, so the end is both cut and extended to it. The section is symmetric
+/// about y = 0, so the member gains 10 mm of its section: 1% of its 1000 mm.
+#[test]
+fn a_jointed_members_end_trimmed_to_a_slanted_plane_is_cut_and_extended_to_it() {
+    let mut s = Session::default();
+    let m = mitred_l(&mut s, 1000.0, 40.0, 3.0);
+    let volume = |s: &mut Session| bodies(s).into_iter().find(|b| b.0 == m[0]).unwrap();
+    let before = volume(&mut s);
+    run(&mut s, "frame.trim", json!({"members": [m[0]], "to": {"plane": {"origin": [1010, 0, 0], "normal": [1, 1, 0]}}}));
+    let after = volume(&mut s);
+    assert!((after.3[0] - 1030.0).abs() < 1e-6, "the end reaches x = 1030 at y = -20: {after:?}");
+    assert!((after.1 - before.1 * 1.01).abs() < 1e-6 * before.1, "{before:?} -> {after:?}");
+}
+
+/// A 60 mm member of 80 mm box tube, mitred at x = 0 (the mitre reaches x = 40, past its middle at x = 30), extended
+/// to x = 200: the stock run out to the new end keeps the mitre, so the member is its section times 200 mm.
+#[test]
+fn a_short_mitred_member_extended_keeps_its_mitre() {
+    let mut s = Session::default();
+    let m = mitred_l(&mut s, 60.0, 80.0, 5.0);
+    let volume = |s: &mut Session| bodies(s).into_iter().find(|b| b.0 == m[0]).unwrap().1;
+    let before = volume(&mut s);
+    run(&mut s, "frame.trim", json!({"members": [m[0]], "to": {"plane": {"origin": [200, 0, 0], "normal": [1, 0, 0]}}}));
+    let after = volume(&mut s);
+    assert!((after - before * 200.0 / 60.0).abs() < 1e-6 * after, "{before} -> {after}");
+}
+
 #[test]
 fn a_piece_split_off_a_line_trims_and_is_trimmed_to() {
     let mut s = Session::default();
@@ -9191,8 +9228,9 @@ fn separate_curves_and_point_pairs_keep_none_member_identity_and_analytic_volume
 
 #[test]
 fn frame_member_refusals_keep_their_geometry_data_and_session_failure_code() {
+    use solidcraft_feature_frames::frames_api::{PathFailure, PathRefusal};
+    use solidcraft_feature_frames::frames_route::{orient_stock, stock_line};
     use solidcraft_kernel::runtime::{ErrorClass, FailureCode, take_failure_code};
-    use solidcraft_kernel::{PathFailure, PathRefusal, orient_stock, stock_line};
 
     let expected_code = FailureCode { call: "frame_member", kind: FailureCode::OPS, operation: "FrameMember", class: ErrorClass::Unclassed };
     let origin = solidcore_record::Vec3::ZERO;
@@ -10925,9 +10963,9 @@ fn a_tube_fitted_at_its_end_keeps_its_piece_past_an_earlier_tube_it_crosses() {
     let bs = bodies(&mut s);
     let tubes: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Tube")).collect();
     assert_eq!(tubes.len(), 2, "{bs:?}");
-    // The piece past the diagonal reaches the post's face (x = 525), 5 mm short of it.
+    // The piece past the diagonal runs on into the post between its flanges, to 5 mm short of its web (x = 547.75).
     let reach = tubes.iter().map(|b| b.3[0]).fold(f64::NEG_INFINITY, f64::max);
-    assert!(reach > 500.0 && reach < 550.0, "{bs:?}");
+    assert!((reach - 542.75).abs() < 1e-6, "{reach}: {bs:?}");
 }
 
 /// The same frame with a 120 mm tube, deeper than the 100 mm channels and I-beams it is fitted to:
@@ -11038,4 +11076,28 @@ fn a_tube_notched_at_its_middle_is_still_fitted_to_by_later_frames() {
     for p in &posts {
         assert!(p.3[1] <= -301.0 || p.2[1] >= -186.0, "{} runs through the rail: {bs:?}", p.0);
     }
+}
+
+#[test]
+fn a_member_trimmed_past_its_middle_is_fitted_to_only_where_it_remains() {
+    // A bar on x = 0…400 trimmed back to x = 250…400 keeps its name and loses its middle: a later member fits to
+    // what is left of it (x = 300), not to the stock the trim took away (x = 100).
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bar"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [400, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let rect = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    let bar = made(&run(&mut s, "frame.member", json!({"sketch": "Bar", "profile": rect, "body_name": "Bar"})));
+    run(&mut s, "frame.trim", json!({"members": bar, "to": {"plane": {"origin": [250, 0, 0], "normal": [1, 0, 0]}}, "end": "start"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cross"}));
+    run(&mut s, "sketch.line", json!({"points": [[100, -200], [100, 200]]}));
+    run(&mut s, "sketch.line", json!({"points": [[300, -200], [300, 200]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Cross", "profile": rect, "corner": "butt", "fit_ends": true, "body_name": "Cross"}));
+    let bs = bodies(&mut s);
+    let bar = bs.iter().find(|b| b.0 == "Bar").unwrap();
+    assert!((bar.2[0] - 250.0).abs() < 1e-6, "the bar is trimmed to x = 250: {bs:?}");
+    let crossing = |x: f64| bs.iter().filter(|b| b.0.starts_with("Cross") && (b.4[0] - x).abs() < 30.0).count();
+    assert_eq!(crossing(100.0), 1, "nothing is left of the bar at x = 100 to split it: {bs:?}");
+    assert_eq!(crossing(300.0), 2, "the bar at x = 300 splits it: {bs:?}");
 }

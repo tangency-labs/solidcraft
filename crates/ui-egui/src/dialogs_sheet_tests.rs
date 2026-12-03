@@ -1255,6 +1255,267 @@ fn edge_flanges_can_have_an_angle_and_a_height_of_their_own() {
     }
 }
 
+#[test]
+fn unnamed_flange_edge_keeps_its_draft_across_another_hit_on_its_topology() {
+    // A reference without a sheet source name still has a topology edge in the evaluated body.
+    let app = SolveApp::new(Default::default(), Default::default());
+    let mut references = FlangeReferences::default();
+    let first = Vec3::new(1.0, 0.0, 0.0);
+    let next = Vec3::new(8.0, 0.0, 0.0);
+    let pick = |body: &str, index, point| Sel::Edge { body: body.into(), index, point };
+    let mut own = vec![(first, "65 deg".into(), "18 mm".into())];
+    let mut segments = vec![(first, Vec::new())];
+    add_segment(&mut segments[0].1);
+    references.refresh(&app, &[pick("Sheet", 7, first)], &mut own, &mut segments);
+    let original = references.keys[0].clone();
+    references.refresh(&app, &[pick("Other", 7, Vec3::ZERO), pick("Sheet", 7, next)], &mut own, &mut segments);
+    assert_eq!(references.keys[1], original);
+    assert_ne!(references.keys[0], original);
+    assert_eq!(own[0], (next, "65 deg".into(), "18 mm".into()));
+    assert_eq!(segments[0].0, next);
+    assert_eq!(segments[0].1.len(), 1);
+}
+
+/// A three-sided tray with a height override and two individually authored corners.
+fn open_tray_with_corner_drafts(app: &mut SolveApp) {
+    app.run("sketch.create", json!({"plane":"XY","name":"Flange blank"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sheet.flange", json!({"sketch":"Flange blank","name":"Sheet blank"})).unwrap();
+    let result = app
+        .run(
+            "sheet.flange",
+            json!({
+                "edges":[{"point":[50,0,0],"height":"22 mm"},[100,30,0],[50,60,0]],"height":"20 mm","name":"Tray flanges"
+            }),
+        )
+        .unwrap();
+    let feature = result["feature"].as_u64().unwrap();
+    let state = app.session.model.state();
+    let sheet = state.surface_sheets.iter().find(|s| (0..s.sheet.joints.len()).any(|j| s.bend_feature(j) == Some(feature))).unwrap();
+    let (a, b) = {
+        let pairs = sheet.corner_join_sources(state.body(&sheet.body).unwrap());
+        (pairs[0].clone(), pairs[1].clone())
+    };
+    app.edit_feature(feature);
+    let dialog = app.dialog.as_mut().unwrap();
+    let Kind::Sheet(Sm::Flange { corners, .. }) = &mut dialog.kind else { panic!("expected edge flange") };
+    *corners = vec![
+        FlangeCorner { sources: a, kind: 0, overlap: String::new(), gap: "0.35 mm".into() },
+        FlangeCorner { sources: b, kind: 1, overlap: "0.8 mm".into(), gap: "0.5 mm".into() },
+    ];
+}
+
+/// Each edge owns both its override fields and split action. Reordering the picks or
+/// selecting a different point on the same rim preserves the edge's authored height.
+#[test]
+fn edge_reference_cards_keep_overrides_with_their_rims_and_corner_actions_in_one_row() {
+    let mut h = crate::scenario::Harness::new();
+    open_tray_with_corner_drafts(&mut h.app);
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":1600,"height":2200}));
+    h.frames(5);
+    let split = crate::scenario::rect_of("dialog:action:split").expect("the edge with its own height is open");
+    let header = crate::scenario::rects("dialog:card_header:").into_iter().map(|(_, r)| r).collect::<Vec<_>>();
+    assert_eq!(header.len(), 5, "three selected edges and their two corner references");
+    assert!(header[0].bottom() < split.center().y && split.center().y < header[1].top(), "split belongs to the first edge");
+    let swap = crate::scenario::rect_of("dialog:corner_swap").unwrap();
+    let chooser = crate::scenario::rect_of("dialog:segments:ui.surface_corner_type").unwrap();
+    assert!(
+        swap.right() <= chooser.left() && (swap.center().y - chooser.center().y).abs() <= 1.0,
+        "direction precedes the corner type in the same row: {swap:?} {chooser:?}"
+    );
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_FLANGE_PANEL_EVIDENCE") {
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+    }
+    let other_pick = edge_sel(&h.app.session, Vec3::new(25., 0., 0.)).unwrap();
+    let next = h.app.dialog.as_mut().unwrap();
+    next.inputs[0].items.remove(0);
+    next.inputs[0].items.push(other_pick);
+    h.frames(5);
+    let d = h.app.dialog.as_ref().unwrap();
+    let cmd = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    let edges = cmd[0].1["params"]["edges"].as_array().unwrap();
+    assert_eq!(edges[2]["height"], "22 mm", "a different pick point on the same rim retains its override");
+    assert_eq!(edges[2]["point"], json!([25., 0., 0.]));
+    assert!(edges[0].is_array() && edges[1].is_array(), "the other two references retain the common height");
+    let source = edge_point_list(&d.inputs)[2];
+    let d = h.app.dialog.as_mut().unwrap();
+    // Split the same edge with the override, giving each half its own bend.
+    let Kind::Sheet(Sm::Flange { segments, .. }) = &mut d.kind else { panic!("expected edge flange") };
+    let slot = segments_slot(segments, source);
+    let list = &mut segments[slot].1;
+    add_segment(list);
+    add_segment(list);
+    list[0].angle = "55 deg".into();
+    list[0].height = "16 mm".into();
+    list[1].angle = "80 deg".into();
+    list[1].height = "22 mm".into();
+    h.frames(5);
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_FLANGE_SEGMENTS_EVIDENCE") {
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+    }
+    h.frames(2);
+    for segment in ["Segment 1", "Segment 2"] {
+        let rect = |name: String| crate::scenario::rect_of(&name).unwrap_or_else(|| panic!("missing {name}"));
+        let heading = rect(format!("dialog:heading:{segment}"));
+        let delete = rect(format!("dialog:button:{segment}:Delete"));
+        let from = rect(format!("dialog:widget:{segment} from"));
+        let to = rect(format!("dialog:widget:{segment} to"));
+        let angle = rect(format!("dialog:widget:{segment} angle"));
+        assert_eq!(heading.center().y, delete.center().y);
+        assert!(heading.right() <= delete.left() && heading.bottom() <= from.top());
+        assert_eq!(from.center().y, to.center().y);
+        assert!(from.right() < to.left() && to.bottom() <= angle.top());
+    }
+}
+
+/// A second host can discover collapsed children, edit a nested action, and reorder picks
+/// without an egui context. Reference keys continue to identify the same authored geometry.
+#[test]
+fn flange_body_exposes_reference_edits_to_a_headless_host() {
+    use crate::dialogs::tool_body::{Picks, ToolBody, describe};
+    use solidcraft_panel_layout::form::{Accessory, Control, Element, Field};
+
+    #[derive(Default)]
+    struct Host {
+        paths: Vec<String>,
+        reference_cards: Vec<(String, String)>,
+        reorder: bool,
+        activate: String,
+        activations: usize,
+        pick_count: usize,
+    }
+
+    impl Host {
+        fn walk(&mut self, parent: &str, fields: Vec<Field<'_>>) {
+            for field in fields {
+                let path = format!("{parent}/{}", field.id);
+                let activate = field.enabled && path == self.activate;
+                self.paths.push(path.clone());
+                match field.element {
+                    Element::Section { children, .. } => self.walk(&path, children),
+                    Element::ReferenceCard { children, .. } => {
+                        self.reference_cards.push((parent.into(), path.clone()));
+                        self.walk(&path, children);
+                    }
+                    Element::Accessory(Accessory::RemovableHeading { removed, .. }) if activate => {
+                        *removed = true;
+                        self.activations += 1;
+                    }
+                    Element::Control(Control::Icons { leading: Some(action), .. }) if activate && action.visible => {
+                        *action.clicked = true;
+                        self.activations += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn inspect(&mut self, app: &mut SolveApp, dialog: &mut Dialog) {
+            self.paths.clear();
+            self.reference_cards.clear();
+            self.pick_count = 0;
+            self.activations = 0;
+            describe(app, dialog, self);
+            assert_eq!(self.pick_count, 1);
+            for key in ["/flange_edges", "/flange_corners", "/name"] {
+                assert_eq!(self.paths.iter().filter(|path| *path == key).count(), 1, "{key}");
+            }
+            assert_eq!(self.activations, usize::from(!self.activate.is_empty()), "{}", self.activate);
+        }
+
+        fn cards(&self, section: &str) -> Vec<String> {
+            let parent = format!("/{section}");
+            self.reference_cards.iter().filter(|(p, _)| p == &parent).map(|(_, key)| key.clone()).collect()
+        }
+    }
+
+    impl ToolBody for Host {
+        fn picks(&mut self, mut picks: Picks<'_>) {
+            self.pick_count += 1;
+            let [source] = picks.inputs() else { panic!("expected a single source input") };
+            assert!(source.multi);
+            assert_eq!(source.accept, PROFILES | EDGES | CURVES);
+            assert_eq!(source.items.len(), 3);
+            if self.reorder {
+                assert!(!picks.reorder(0, 3, 0));
+                assert!(picks.reorder(0, 0, 2));
+                self.reorder = false;
+            }
+        }
+
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            solidcraft_panel_layout::form::validate(&fields).unwrap();
+            self.walk("", fields);
+        }
+    }
+
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    open_tray_with_corner_drafts(&mut app);
+    let mut dialog = app.dialog.take().unwrap();
+    let mut host = Host::default();
+    host.inspect(&mut app, &mut dialog);
+    let edges = host.cards("flange_edges");
+    let corners = host.cards("flange_corners");
+    assert_eq!((edges.len(), corners.len()), (3, 2));
+    assert!(host.paths.contains(&"/flange_advanced/sm_flange_radius".into()));
+    for edge in &edges {
+        assert!(host.paths.contains(&format!("{edge}/override_height")));
+        assert!(host.paths.contains(&format!("{edge}/split")));
+    }
+
+    let params = |app: &SolveApp, dialog: &Dialog| apply_commands(app, dialog).unwrap()[0].1["params"].clone();
+    let before = params(&app, &dialog);
+    host.reorder = true;
+    host.inspect(&mut app, &mut dialog);
+    let mut reordered = edges.clone();
+    reordered.rotate_left(1);
+    assert_eq!(host.cards("flange_edges"), reordered);
+    let after_reorder = params(&app, &dialog);
+    let mut expected_edges = before["edges"].as_array().unwrap().clone();
+    expected_edges.rotate_left(1);
+    assert_eq!(after_reorder["edges"], json!(expected_edges));
+    assert_eq!(before["corners"], after_reorder["corners"]);
+
+    let Kind::Sheet(Sm::Flange { corners: drafts, .. }) = &dialog.kind else { panic!("expected flange") };
+    let mut expected = drafts.clone();
+    let overlap = expected.iter_mut().find(|c| c.kind == 1).unwrap();
+    let mut key = overlap.sources.each_ref().map(ToString::to_string);
+    key.sort();
+    let corner = format!("/flange_corners/corner:{}:{}", key[0], key[1]);
+    assert!(corners.contains(&corner));
+    overlap.sources.swap(0, 1);
+    host.activate = format!("{corner}/sm_corner_type");
+    host.inspect(&mut app, &mut dialog);
+    let Kind::Sheet(Sm::Flange { corners: drafts, segments, .. }) = &mut dialog.kind else { panic!("expected flange") };
+    assert_eq!(drafts, &expected, "only the overlap direction changes");
+
+    let last = *edge_point_list(&dialog.inputs).last().unwrap();
+    let slot = segments_slot(segments, last);
+    let rows = &mut segments[slot].1;
+    for height in ["11 mm", "12 mm", "13 mm"] {
+        add_segment(rows);
+        rows.last_mut().unwrap().height = height.into();
+    }
+    let heading = |id| format!("{}/stretch_{id}_heading", edges[0]);
+    let first = heading(rows[0].id);
+    let middle = heading(rows[1].id);
+    let last = heading(rows[2].id);
+    let before = params(&app, &dialog);
+    host.activate = middle.clone();
+    host.inspect(&mut app, &mut dialog);
+    host.activate.clear();
+    host.inspect(&mut app, &mut dialog);
+    assert!(host.paths.contains(&first) && host.paths.contains(&last) && !host.paths.contains(&middle));
+    let after = params(&app, &dialog);
+    let mut expected = before["edges"].as_array().unwrap().clone();
+    let rows = expected[2]["segments"].as_array_mut().unwrap();
+    rows.remove(1);
+    rows[0]["to"] = rows[1]["from"].clone();
+    assert_eq!(after["edges"], json!(expected), "the previous stretch covers the removed one; the other edges keep every value");
+}
+
 /// The Flange dialog's Further Bends make the command's `then` (#4094): a flap with two bends is
 /// one flange command, one body and one undo step, and a bend with no height is refused.
 #[test]
@@ -2415,6 +2676,7 @@ fn deleting_a_segment_in_the_flange_dialog_keeps_the_partition_whole() {
 #[test]
 fn deleting_the_last_or_only_segment_leaves_the_whole_edge() {
     let mut h = crate::scenario::Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":3200}));
     let id = two_stretch_flange(&mut h);
     let count = h.app.session.doc.features.len();
     // The last stretch: the one before it reaches to the edge's end with its own values.
@@ -2490,6 +2752,7 @@ fn four_stretch_flange(h: &mut crate::scenario::Harness) -> u64 {
 #[test]
 fn deleting_a_segment_with_its_values_intact_keeps_every_other_boundary() {
     let mut h = crate::scenario::Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":3200}));
     let id = four_stretch_flange(&mut h);
     let count = h.app.session.doc.features.len();
     h.app.edit_feature(id);
@@ -2556,7 +2819,15 @@ fn deleting_a_mid_edit_segment_keeps_the_boundaries_it_did_not_touch() {
     h.step(&json!({"key": "A", "cmd": true})).unwrap();
     h.step(&json!({"key": "Delete"})).unwrap();
     h.frames(3);
-    assert_eq!(restored_stretches(&h)[0][1], ("0.1".to_string(), String::new()), "the removed stretch's `to` is empty, as while editing");
+    assert_eq!(
+        restored_stretches(&h)[0][1],
+        ("0.1".to_string(), String::new()),
+        "the edited end should be empty; widget {:?}, editor {:?}, viewport {:?}, focus {:?}",
+        h.widget("Segment 2 to"),
+        crate::scenario::rect_of("dialog:widget:Segment 2 to"),
+        crate::scenario::rect_of("dialog:body:viewport"),
+        h.ctx.memory(|m| m.focused())
+    );
     // Delete that stretch: the gap is bridged from the neighbours.
     h.step(&json!({"click": {"handle": "dialog:button:Segment 2:Delete"}})).unwrap();
     h.frames(3);
@@ -3119,4 +3390,61 @@ fn editing_hardware_refuses_a_selection_that_makes_more_than_one_command() {
     e.inputs[0].items.push(face_sel(&app.session, Vec3::new(70.0, 30.0, 2.5)).expect("a face place"));
     let error = apply_commands(&app, &e).expect_err("two commands in an edit");
     assert!(error.contains("edit changes one feature"), "{error}");
+}
+
+/// #25467: when multiple sheet bodies exist (such as a hidden parent component's sheet and an
+/// active child component's sheet projected from it), picking an edge in the Flange dialog sends
+/// the picked body explicitly and applies the flange to that sheet, never the hidden parent.
+#[test]
+fn flange_dialog_passes_picked_body_when_multiple_sheets_share_an_edge() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.home.open = false;
+    app.run("component.create", json!({"name": "Parent", "activate": true})).unwrap();
+    app.run("sketch.create", json!({"plane": "XY", "name": "ParentSk"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sheet.flange", json!({"type": "base", "sketch": "ParentSk", "body_name": "ParentSheet"})).unwrap();
+
+    app.run("component.create", json!({"name": "Child", "parent": "root", "activate": true})).unwrap();
+    app.run("sketch.create", json!({"plane": "XY", "name": "ChildSk"})).unwrap();
+    app.run("sketch.project", json!({"refs": [{"body": "ParentSheet", "face": [50, 30, 0]}]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sheet.flange", json!({"type": "base", "sketch": "ChildSk", "body_name": "ChildSheet"})).unwrap();
+    app.session.visibility.hidden_bodies.push("ParentSheet".into());
+    app.session.doc_mut().visibility.hidden_bodies.push("ParentSheet".into());
+
+    app.start("sheet.flange");
+    let edge = crate::dialogs::edge_sel_on(&app.session, Some("ChildSheet"), Vec3::new(100.0, 30.0, 0.0)).expect("ChildSheet edge");
+    app.dialog.as_mut().unwrap().inputs[0].items.push(edge);
+    let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "sheet.flange");
+    assert_eq!(cmds[0].1["body"], "ChildSheet", "dialog must pass picked body: {}", cmds[0].1);
+    run_all(&mut app, cmds);
+
+    let st = app.session.model.state();
+    assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "ParentSheet").unwrap().sheet.panels.len(), 1);
+    assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "ChildSheet").unwrap().sheet.panels.len(), 2);
+
+    // A second translated occurrence of Child keeps its qualified world body name so frames.rs
+    // converts its world edge pick through the second placement's transform, not the first's.
+    app.run("occurrence.copy", json!({"component": "Child", "translate": [200, 0, 0]})).unwrap();
+    let world = crate::open_meshing::session_world(&app.session);
+    let second = world
+        .bodies
+        .iter()
+        .find(|b| b.definition_name() == "ChildSheet" && b.name != "ChildSheet")
+        .expect("second placement of ChildSheet")
+        .name
+        .clone();
+    app.start("sheet.flange");
+    let edge2 = crate::dialogs::edge_sel_on(&app.session, Some(&second), Vec3::new(200.0, 30.0, 0.0)).expect("second occurrence edge");
+    app.dialog.as_mut().unwrap().inputs[0].items.push(edge2);
+    let cmds2 = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds2[0].1["body"], second, "must preserve qualified occurrence name: {}", cmds2[0].1);
+    run_all(&mut app, cmds2);
+    assert_eq!(
+        app.session.model.state().surface_sheets.iter().find(|sh| sh.body == "ChildSheet").unwrap().sheet.panels.len(),
+        3,
+        "flange picked on the translated second occurrence must transform into ChildSheet's definition frame"
+    );
 }

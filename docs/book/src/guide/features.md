@@ -271,7 +271,8 @@ start **Cylinder**: it stands where you clicked, and the window has **Reference 
 **Reference 2**. Pick one or two straight edges of that face; each gets a **Distance**, measured
 from where you clicked, which you can also type in the window or in its box on the canvas. The
 cylinder's base centre then follows the edges when the part changes, and the distances are
-parameters like its radius. Edit Feature picks the edges again.
+parameters like its radius. Edit Feature picks the edges again. A **Cone** takes its face and
+reference edges in the same way, and so does its base centre.
 
 A **Hole** with **Single** placement drills where you pick a planar face. A pick on or near a
 point of a shown sketch that lies on that face, such as a circle's centre, places the hole

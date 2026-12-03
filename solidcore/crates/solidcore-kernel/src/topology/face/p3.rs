@@ -205,14 +205,14 @@ fn upward_loopuses(b: &Brep, f: FaceId) -> Result<Vec<LoopuseId>> {
     crate::topology::face::p4::upward_loopuses(b, f, false, None)
 }
 
-/// `GetUpwardEdgeuses(sEdgeuses)` (default arguments).
-fn upward_edgeuses(b: &Brep, f: FaceId) -> Result<Vec<EdgeuseId>> {
-    crate::topology::face::p4::upward_edgeuses(b, f, false, None)
+/// `GetUpwardEdgeuses(sEdgeuses, loops != NULL, loops)`: all with no loops.
+fn upward_edgeuses(b: &Brep, f: FaceId, loops: Option<&[LoopId]>) -> Result<Vec<EdgeuseId>> {
+    crate::topology::face::p4::upward_edgeuses(b, f, loops.is_some(), loops)
 }
 
-/// `GetUpwardVertexuses(sVertexuses)` (default arguments).
-fn upward_vertexuses(b: &Brep, f: FaceId) -> Result<Vec<VertexuseId>> {
-    crate::topology::face::p4::upward_vertexuses(b, f, false, None)
+/// `GetUpwardVertexuses(sVertexuses, loops != NULL, loops)`: all with no loops.
+fn upward_vertexuses(b: &Brep, f: FaceId, loops: Option<&[LoopId]>) -> Result<Vec<VertexuseId>> {
+    crate::topology::face::p4::upward_vertexuses(b, f, loops.is_some(), loops)
 }
 
 /// `GetEdges(sEdges, NULL, TRUE)`: the edges of the outer loop only.
@@ -504,7 +504,31 @@ pub fn notify(
     operation: NotifyOperation,
     data: [Option<ObjectRef>; 3],
 ) -> Result<()> {
+    notify_loops(b, f, env, trim_cache, operation, data, None)
+}
+
+/// [`notify`] with the walk over edge uses and vertex uses limited to the uses of
+/// `loops` that are on the face (`GetUpwardEdgeuses`/`GetUpwardVertexuses` with target
+/// loops); `None` (or no loop) walks the whole face, as [`notify`].
+///
+/// Not upstream (#12063): for an edit that changes only some loops of a face, such as a
+/// loop moved onto or off it, the uses of its other loops keep their vertices, curves
+/// and surface, so their cached UV trims and gaps stay right and need no notice.
+///
+/// # Errors
+///
+/// Those of [`notify`].
+pub fn notify_loops(
+    b: &mut Brep,
+    f: FaceId,
+    env: &mut NotifyEnv<'_>,
+    trim_cache: Option<&mut TrimSrfCache<EntityRef>>,
+    operation: NotifyOperation,
+    data: [Option<ObjectRef>; 3],
+    loops: Option<&[LoopId]>,
+) -> Result<()> {
     use NotifyOperation as N;
+    let loops = loops.filter(|l| !l.is_empty());
     let [d1, d2, d3] = data;
     match operation {
         N::PreEdit => {
@@ -535,9 +559,11 @@ pub fn notify(
             } else {
                 #[cfg(test)]
                 tests::EDGE_USE_WALKS.with(|n| n.set(n.get() + 1));
-                upward_edgeuses(b, f)?
+                upward_edgeuses(b, f, loops)?
             };
-            let vus = upward_vertexuses(b, f)?;
+            let vus = upward_vertexuses(b, f, loops)?;
+            #[cfg(test)]
+            tests::VERTEX_USE_NOTICES.with(|n| n.set(n.get() + vus.len() as u64));
             for eu in eus {
                 let this = (env.key_of)(EntityRef::Edgeuse(eu));
                 eu2::notify(
@@ -866,7 +892,7 @@ impl LoopOrientationSampler<'_> {
 /// holds 0 or a curve has no NURBS form. With `bounds`, it receives the samples of
 /// upstream's `ComputeProjectedLoopOrientation` walk, as before (the box only; its
 /// orientation is not used).
-pub(crate) fn uv_loop_orientation(
+pub fn uv_loop_orientation(
     k: &Kernel,
     uv_curves: &[Curve],
     senses: &[bool],
@@ -1970,19 +1996,19 @@ pub struct FaceIntersection {
 
 /// The classification objects of [`face_intersect`] (also used by
 /// `topology::brep::p7`'s `MergeSelfIntersectionCurves`).
-pub(crate) struct IntersectObjects<'a> {
+pub struct IntersectObjects<'a> {
     /// The B-rep of this face (objects of side `false`).
-    pub(crate) b: &'a Brep,
+    pub b: &'a Brep,
     /// The B-rep of the other face (objects of side `true`; `b` for one B-rep).
-    pub(crate) other: &'a Brep,
+    pub other: &'a Brep,
     /// The side of the objects the classification callbacks name.
-    pub(crate) side: bool,
+    pub side: bool,
     /// The curves behind [`IntersectObject::Curve`].
-    pub(crate) curves_3d: &'a [Curve],
+    pub curves_3d: &'a [Curve],
     /// The curves behind [`IntersectObject::UvCurve`] `(i, false)`.
-    pub(crate) uv1: &'a [Option<Curve>],
+    pub uv1: &'a [Option<Curve>],
     /// The curves behind [`IntersectObject::UvCurve`] `(i, true)`.
-    pub(crate) uv2: &'a [Option<Curve>],
+    pub uv2: &'a [Option<Curve>],
 }
 
 impl qf2::CurveOnClassifyObjects<IntersectObject> for IntersectObjects<'_> {
@@ -3308,6 +3334,8 @@ mod tests {
     thread_local! {
         /// Walks over a face's edge uses for its notifications ([`super::notify`]).
         pub(super) static EDGE_USE_WALKS: Cell<u64> = const { Cell::new(0) };
+        /// Vertex uses a face's notifications pass the notice to ([`super::notify_loops`]).
+        pub(crate) static VERTEX_USE_NOTICES: Cell<u64> = const { Cell::new(0) };
     }
 
     #[derive(Debug)]
@@ -3368,5 +3396,45 @@ mod tests {
         // the face, each of its edge uses and each of its vertex uses
         assert!(heard.load(Ordering::Relaxed) > 2 * n as u64);
         assert_eq!(notify(NotifyOperation::ChangeGeometry, Some(&mut quiet)), 1);
+    }
+
+    /// A loop taken off a face and put back passes the edit's notice to its own vertex
+    /// uses only, however many loops the face holds (#12063). Each move passed it to
+    /// every vertex use of both faces: a cut that moves every hole of a face with N holes
+    /// onto the new face visited O(N²) vertex uses.
+    #[test]
+    fn a_moved_loop_notifies_its_own_vertex_uses_only() {
+        let notices = |n: usize| {
+            let line = |a: (f64, f64), b: (f64, f64)| {
+                Curve::from(
+                    create_line_segment(
+                        crate::math::Vec3::new(a.0, a.1, 0.0),
+                        crate::math::Vec3::new(b.0, b.1, 0.0),
+                    )
+                    .unwrap(),
+                )
+            };
+            let square = |x: f64, y: f64, w: f64| {
+                let c = [(x, y), (x + w, y), (x + w, y + w), (x, y + w), (x, y)];
+                c.windows(2).map(|s| line(s[0], s[1])).collect::<Vec<_>>()
+            };
+            let w = 10.0 * (n + 1) as f64;
+            let mut curves = square(0.0, 0.0, w);
+            for i in 0..n {
+                curves.extend(square(10.0 * (i + 1) as f64 - 2.0, w / 2.0 - 2.0, 4.0));
+            }
+            let mut k = Kernel::default();
+            let mut b = create_planar_faces(&mut k, &curves).unwrap();
+            let face = b.faces().ids().next().unwrap();
+            let loops = crate::topology::face::p2::loops(&b, face, false, None).unwrap();
+            assert_eq!(loops.len(), n + 1);
+            let hole = loops[n];
+            VERTEX_USE_NOTICES.with(|v| v.set(0));
+            crate::topology::face::p1::remove_loop(&mut b, face, hole).unwrap();
+            crate::topology::face::p1::insert_loop(&mut b, face, hole).unwrap();
+            VERTEX_USE_NOTICES.with(Cell::get)
+        };
+        // the hole's four corners, once, as it goes back on
+        assert_eq!([2, 16].map(notices), [4, 4]);
     }
 }
