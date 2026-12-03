@@ -5,8 +5,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::{Seg2, Vec2};
+use solidcraft_derive::json;
 use solidcraft_io::{DxfEntityWeight, DxfShape, DxfTextRecordKind};
 
 use crate::Session;

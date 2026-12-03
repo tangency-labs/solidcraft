@@ -15,8 +15,8 @@
 use crate::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use crate::profile::MAX_BEZIER_DEGREE;
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_math::MAX_BEZIER_DEGREE;
 
 /// Most pieces one segment is fitted with.
 pub const MAX_FIT_PIECES: usize = 2048;

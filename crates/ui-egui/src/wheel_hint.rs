@@ -346,11 +346,12 @@ mod tests {
             raw.events.push(egui::Event::PointerMoved(pos));
         }
         let mut run = Some(run);
-        let _ = ctx.run_ui(raw, |ui| {
+        ctx.run_ui(raw, |ui| {
             if let Some(run) = run.take() {
                 run(ui.ctx());
             }
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]

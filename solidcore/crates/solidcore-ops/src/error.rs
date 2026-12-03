@@ -2,6 +2,8 @@
 //! [`std::fmt::Display`] here is a plain statement of the variant for logs and tests.
 
 use solidcore::error::blend::BlendFailure;
+pub use solidcore::error::dome::{DomeRefusal, DomeShape};
+use solidcore::surface::extend::ExtendRefusal;
 use solidcore::SolidError;
 use std::borrow::Cow;
 
@@ -104,7 +106,7 @@ pub enum Error {
     /// A dome the kernel refuses, and why (a non-planar face, holes, a non-star outline, a
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
     /// reversed dome not supported yet).
-    Dome(solidcore::topology::brep::dome::DomeRefusal),
+    Dome(DomeRefusal),
     /// A swept turn ([`crate::Turn::Swept`]) the kernel does not build at the corner `at`:
     /// `room` where no radius of the rounds builds it (a sharp concave side edge between them),
     /// else where the blend corner does not build one yet (unequal or variable rounds, a corner
@@ -195,9 +197,14 @@ pub enum Error {
     },
     /// A planar profile the kernel refuses, and why (`solidcore::prism::profile::check_regions`).
     Profile(solidcore::prism::profile::ProfileRefusal),
-    /// A frame-stock path or its section the kernel refuses, including the curve index
-    /// when its exact path checks name one.
-    FrameMember(solidcore::sweep::member::Refusal),
+    /// Input the caller's own checks declined, inside a guarded call ([`crate::session::run_declining`]):
+    /// `kind` names the refusal for failure codes, `words` say why.
+    Declined {
+        /// What kind of refusal it is, as failure codes name it.
+        kind: &'static str,
+        /// Why, in the caller's words.
+        words: String,
+    },
     /// The geometry has no value where one is needed (the kernel's `Degenerate`): a normal
     /// at a pole or an apex, a zero-length vector, a collapsed edge.
     Degenerate,
@@ -481,7 +488,8 @@ pub enum Error {
     },
     /// An offset, shell, thicken, sheet offset or draft the kernel refuses with a reason of
     /// its own (its `OffsetFailure`, other than those [`Error::WallsTouch`],
-    /// [`Error::WallFolds`] and [`Error::Unsupported`] carry): why, and the face it names, by
+    /// [`Error::WallFolds`] and [`Error::Unsupported`] carry, or a surface extension it
+    /// refuses, [`OffsetRefusal::NotExtended`]): why, and the face it names, by
     /// its record index where the call takes the body's [`crate::Order`] (else by its index
     /// among the body's faces), when it names one the body holds.
     OffsetRefused {
@@ -621,7 +629,7 @@ impl Error {
             Error::DraftCutsThrough { .. } => "DraftCutsThrough",
             Error::Profile(..) => "Profile",
             Error::Datum(..) => "Datum",
-            Error::FrameMember(..) => "FrameMember",
+            Error::Declined { kind, .. } => kind,
             Error::Degenerate => "Degenerate",
             Error::UnsureRegion { .. } => "UnsureRegion",
             Error::DraftCornerRefused { .. } => "DraftCornerRefused",
@@ -692,7 +700,9 @@ pub enum OpenLoop {
 }
 
 /// Why the kernel refuses an offset or a draft ([`Error::OffsetRefused`]), as its
-/// `OffsetFailure` names it. More reasons get names of their own, so match it with a wildcard.
+/// `OffsetFailure` names it, or its refusal to extend a face's surface
+/// ([`OffsetRefusal::NotExtended`]). More reasons get names of their own, so match it with a
+/// wildcard.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum OffsetRefusal {
@@ -758,7 +768,8 @@ pub enum OffsetRefusal {
     /// In a local operation, the face (a band bounded by two faces, such as a narrow ring
     /// between a countersink's cone and the well below it) closes to nothing as the faces
     /// move: its two sides would pass over each other and turn it inside out. `largest` is
-    /// how far the faces could move before it closes.
+    /// how far the faces could move before it closes. Also names a shell opening
+    /// whose opposing tube rails meet: the wall must be less than half their separation.
     FaceCloses {
         /// How far the faces could move before the face closes.
         largest: f64,
@@ -803,9 +814,30 @@ pub enum OffsetRefusal {
     /// boss) moves an end there, and that end, found where the open face and the round's offset
     /// meet tangentially, lies off the edge's curve.
     TangentGapUncertified,
+    /// A shell opens a face that a feature stands on, and the feature overhangs a face tangent
+    /// to the open face (a boss on a top whose edge is rounded, crossing the round's tangent edge
+    /// onto the round). The shell takes the cavity up to the open face under the feature, which
+    /// would then touch the walls only along the curve where its underside meets the tangent
+    /// face: this shell does not build that. `at` is where the underside, the open face and the
+    /// tangent face meet.
+    FeatureOverhangsOpening {
+        /// Where the feature's underside, the open face and the tangent face meet.
+        at: [f64; 3],
+    },
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
+    /// A face's surface cannot be extended past its edges as far as the faces beside it need
+    /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
+    /// B-spline's weight would not stay positive within the distance, a sphere would run past
+    /// its pole, a cone past its apex, a length was not measured). `largest` is an extension
+    /// the kernel found to work, where it names one; not proved the largest.
+    NotExtended {
+        /// Why the kernel refuses the extension.
+        refusal: ExtendRefusal,
+        /// An extension that works, where the kernel names one.
+        largest: Option<f64>,
+    },
     /// The body built fails what the input did not: what.
     Unsound {
         /// What the built body fails.
@@ -916,10 +948,39 @@ impl std::fmt::Display for OffsetRefusal {
                 "where it is tangent to an open face, an end of its offset edge lies off the edge's \
                  curve by more than tolerance"
             ),
+            OffsetRefusal::FeatureOverhangsOpening { at: [x, y, z] } => write!(
+                f,
+                "a feature standing on the open face overhangs a round tangent to it (at ({}, {},                  {})): this shell takes the hollow up to the open face under the feature, so the                  feature would be held only along the curve where its underside meets the round,                  and that is not built",
+                down_to_4_places(*x),
+                down_to_4_places(*y),
+                down_to_4_places(*z)
+            ),
             OffsetRefusal::EdgeVanishes => write!(
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
             ),
+            OffsetRefusal::NotExtended { refusal, largest } => {
+                let why = match refusal {
+                    ExtendRefusal::WeightVanishes => "a weight of its B-spline would not stay positive",
+                    ExtendRefusal::PastPole => "it would run past a sphere's pole",
+                    ExtendRefusal::PastApex => "it would run past a cone's apex",
+                    ExtendRefusal::OverATurn => "it would run over a full turn",
+                    ExtendRefusal::NotExact => {
+                        "its length across the side could not be measured to the kernel's stop"
+                    }
+                    ExtendRefusal::LengthNotMet => "the extended length is not certified",
+                    _ => "the kernel refuses the extension",
+                };
+                write!(
+                    f,
+                    "a face's surface cannot be extended past its edges as far as the faces \
+                     beside it need to meet it: {why}"
+                )?;
+                match largest {
+                    Some(l) => write!(f, "; an extension of {} works", down_to_4_places(*l)),
+                    None => Ok(()),
+                }
+            }
             OffsetRefusal::Unsound { what } => write!(f, "{what}"),
             OffsetRefusal::Phrase { phrase, .. } => f.write_str(phrase),
         }
@@ -1093,9 +1154,9 @@ pub enum FitKind {
     Scale,
     /// A chord round's width.
     Chord,
-    /// A bead's leg: from its joint to its toe ([`crate::bead`]).
+    /// A bead's leg: from its joint to its toe (`solidcore_ops::bead`).
     Leg,
-    /// A bead's sagitta: how far the middle of its arc stands off the chord ([`crate::bead`]).
+    /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcore_ops::bead`).
     Sagitta,
 }
 
@@ -1285,7 +1346,7 @@ impl std::fmt::Display for Error {
                         "free-form segments must be finite and of some length",
                 }
             ),
-            Error::FrameMember(reason) => reason.fmt(f),
+            Error::Declined { words, .. } => f.write_str(words),
             Error::Degenerate => write!(f, "degenerate geometry where a value is needed"),
             Error::UnsureRegion { region } => {
                 write!(f, "unsure whether region {region} is material")
@@ -1446,7 +1507,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Noted for the call running on this thread ([`crate::session::noted`]), so a refusal of it
 /// keeps the kernel's [`FailureCode`].
 #[must_use]
-pub(crate) fn status(e: SolidError) -> Error {
+pub fn status(e: SolidError) -> Error {
     let (kind, operation, class) = (e.kind(), e.operation(), e.class());
     crate::session::noted_as(kind.code(), operation, class, typed(e))
 }

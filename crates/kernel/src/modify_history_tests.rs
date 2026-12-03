@@ -495,8 +495,14 @@ fn thicken_offsets_the_surface() {
     let m = both.mesh(&crate::MeshTolerance::chord(TOL)).unwrap();
     let (lo, hi) = m.positions.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)));
     assert!((lo + 1.0).abs() < 1e-9 && (hi - 1.0).abs() < 1e-9, "z {lo}..{hi}");
-    let h = verified(&both, &s, reach(1.0));
-    assert_eq!(with(h, &[FaceOrigin::Offset { operand: 0, face: 0 }]).len(), 2, "{h:?}");
+    // Half each way: the skin in front is the face's offset, the one behind the face itself,
+    // moved half the thickness, so the two skins have names of their own (#16784).
+    let h = checked(&both, &[&s], Reach { made: 1.0, moved: 1.0 + 1e-6 }, &|_| false);
+    assert_eq!(with(h, &[FaceOrigin::Offset { operand: 0, face: 0 }]).len(), 1, "{h:?}");
+    assert_eq!(with(h, &[face(0)]).len(), 1, "{h:?}");
+    let front = h.faces.iter().position(|f| f.origins[..] == [FaceOrigin::Offset { operand: 0, face: 0 }]).unwrap();
+    let front_z = m.triangles.iter().zip(&m.tri_face).find(|(_, f)| **f as usize == front).and_then(|(t, _)| m.tri(t)).map(|[a, ..]| a.z).unwrap();
+    assert!((front_z - 1.0).abs() < 1e-9, "the offset skin is the one along the normal: {front_z}");
     assert_eq!(blends(h).len(), 4, "{h:?}");
     let against = crate::thicken(&s, -2.0, false).unwrap();
     assert!((volume(&against) - 200.0).abs() < 1e-6);
@@ -626,6 +632,21 @@ mod smlib {
         // The measure is a mesh volume (within 1e-5 of the true one on this round hole).
         assert!((volume(&r) - want).abs() < want * 1e-5, "{} vs {want}", volume(&r));
         verified(&r, &plate, reach(2.5 * 1.5));
+    }
+
+    #[test]
+    fn a_notched_half_torus_shell_opens_at_the_picked_plane() {
+        let ring = crate::torus(Vec3::ZERO, 500.0, 0.5).unwrap();
+        let lower_half = box_solid(Vec3::new(-501.5, -501.5, -1.5), Vec3::new(501.5, 501.5, 0.0)).unwrap();
+        let half_ring = boolean(&ring, &lower_half, BoolOp::Cut).unwrap().unwrap();
+        let notch = cylinder(Vec3::new(0.0, 500.5, 0.0), Vec3::Z, 0.06, 0.25).unwrap();
+        let part = boolean(&half_ring, &notch, BoolOp::Cut).unwrap().unwrap();
+        let shell = crate::shell(&part, &[Vec3::new(500.0, 0.0, 0.0)], 0.05).unwrap();
+
+        // Opposite the notch, the curved wall occupies tube radii 0.45 to 0.5.
+        // The opening has no material just above the removed flat face.
+        assert_eq!(shell.classify_point(Vec3::new(0.0, -500.0, 0.475)).unwrap(), crate::PointClass::Inside);
+        assert_eq!(shell.classify_point(Vec3::new(0.0, -500.0, 0.025)).unwrap(), crate::PointClass::Outside);
     }
 
     /// A 40 x 40 x 10 plate with an r2 hole 3 from its side, shelled 1.5 open at the top: the

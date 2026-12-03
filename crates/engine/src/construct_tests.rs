@@ -1,8 +1,9 @@
 //! Construction axes, points and planes (SOLID ▸ CONSTRUCT), one test per type, against a
 //! 40 × 30 × 20 box at the origin, a cylinder, a sphere and a torus.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::{Plane, Vec3};
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -524,6 +525,41 @@ fn point_at_edge_and_plane() {
         json!({"edge": {"edge": [20, 0, 0]}, "plane": {"plane": {"origin": [12, 0, 0], "normal": [1, 0, 0]}}, "name": "P"}),
     );
     assert!(near(point(&s, "P"), Vec3::new(12.0, 0.0, 0.0)), "{:?}", point(&s, "P"));
+}
+
+/// #25365: a sketch curve that crosses the plane once gives the point where it does.
+#[test]
+fn point_where_a_sketch_curve_crosses_a_plane() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 8], [20, -3], [30, 5]]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let x = |at: f64| json!({"plane": {"origin": [at, 0, 0], "normal": [1, 0, 0]}});
+    let sketch = s.doc.features.first().unwrap().id;
+    let curve = |id: &str| json!({"sketch": sketch, "curve": id});
+    run(&mut s, "construct.point.edge_plane", json!({"edge": curve("s1"), "plane": x(15.0), "name": "P"}));
+    let p = point(&s, "P");
+    // The spline is the cubic Bézier of its four poles; x runs evenly along it, so x = 15 is
+    // half way, where y is (0 + 3·8 + 3·(-3) + 5) / 8.
+    assert!(near(p, Vec3::new(15.0, 2.5, 0.0)), "{p:?}");
+    let refused = |s: &mut Session, edge: Value, plane: Value| {
+        s.execute("construct.point.edge_plane", &json!({"edge": edge, "plane": plane})).map_or_else(|e| e.to_string(), |v| v.to_string())
+    };
+    let twice = refused(&mut s, curve("c1"), x(50.0));
+    assert!(twice.contains("more than once"), "{twice}");
+    let none = refused(&mut s, curve("s1"), x(100.0));
+    assert!(none.contains("does not cross"), "{none}");
+    // Two of three crossings close together are still counted.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, -2.925], [10, 8.25], [20, -18.7416666666667], [30, 16.1]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let second = s.doc.features.last().unwrap().id;
+    let thrice = refused(&mut s, json!({"sketch": second, "curve": "s1"}), json!({"plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+    assert!(thrice.contains("more than once"), "{thrice}");
+    // A circle touching the plane meets it at one point.
+    run(&mut s, "construct.point.edge_plane", json!({"edge": curve("c1"), "plane": x(55.0), "name": "T"}));
+    assert!(near(point(&s, "T"), Vec3::new(55.0, 0.0, 0.0)), "{:?}", point(&s, "T"));
 }
 
 #[test]
@@ -1902,4 +1938,55 @@ fn spherical_cap_face_centre_snaps_to_sphere_centre_not_circular_rim_edge() {
     let pt = point(&s, "SphereCentre");
     assert!(near(pt, Vec3::new(0.0, 0.0, 0.0)), "expected sphere centre (0, 0, 0), got {:?}", pt);
     assert!((pt.z - 6.0).abs() > 1.0, "incorrectly snapped to rim circle centre (0, 0, 6)");
+}
+
+#[test]
+fn an_axis_of_planes_a_hair_from_parallel_refuses_as_parallel() {
+    let mut s = part();
+    let b = json!({"plane": {"origin": [0, 0, 10], "normal": [0, 2e-9, 1]}});
+    let error = s.execute("construct.axis.two_planes", &json!({"a": "XY", "b": b})).unwrap_err().to_string();
+    assert!(error.contains("the planes are parallel"), "{error}");
+}
+
+/// Two planes a degree apart, facing one way, take the midplane of their normals, the one that
+/// tends to their parallel midplane (not the difference of the normals, which is about -Y).
+#[test]
+fn a_midplane_of_planes_facing_one_way_follows_their_parallel_midplane() {
+    let mut s = Session::default();
+    let (sin, cos) = (1.0_f64.to_radians().sin(), 1.0_f64.to_radians().cos());
+    run(&mut s, "construct.plane.midplane", json!({"a": "XY", "b": {"plane": {"origin": [0, 0, 10], "normal": [0, sin, cos]}}, "name": "M"}));
+    let m = plane(&s, "M");
+    let half = 0.5_f64.to_radians();
+    assert!(parallel(m.normal(), Vec3::new(0.0, half.sin(), half.cos())), "{m:?}");
+}
+
+/// A plane turned about an axis turns its frame with it: a quarter turn about Y takes x to -Z and keeps y.
+#[test]
+fn a_plane_at_an_angle_keeps_turning_its_frame() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "construct.plane.at_angle",
+        json!({"base": "XY", "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "angle": "90 deg", "name": "Turned"}),
+    );
+    let t = plane(&s, "Turned");
+    assert!(near(t.x, Vec3::new(0.0, 0.0, -1.0)) && near(t.y, Vec3::Y), "{t:?}");
+}
+
+/// A spline edge has no centre: the centre is refused as not circular, not fitted to its drawn points.
+#[test]
+fn the_centre_of_a_spline_edge_is_refused_not_fitted() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+    let cubic = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 0], [20, 0], [30, 30]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Curve", "curves": [cubic], "distance": 10, "body_name": "Wall"}));
+    // The bottom edge of the wall is the cubic itself (y = x³/900 at z = 0).
+    let error =
+        s.execute("construct.point.center", &json!({"of": {"edge": [15, 3.75, 0]}, "name": "C"})).expect_err("a spline has no centre").to_string();
+    assert!(error.contains("the edge is not circular"), "{error}");
+    assert!(construction_points(&s).iter().all(|p| p.1 != "C"));
 }

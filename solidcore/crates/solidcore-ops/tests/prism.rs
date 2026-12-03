@@ -15,9 +15,10 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
-    extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
-    planar_regions_boolean, prism_equivalent, prism_section, region_area, Contour, FillFailure,
-    FillOptions, FillSide, PrismSection,
+    extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_distance,
+    loop_holds, planar_faces_on, planar_regions_boolean, plane_section_regions, prism_equivalent,
+    prism_section, region_area, region_place, regions_overlap, segment_crossings, Contour,
+    FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -234,6 +235,63 @@ fn a_ledge_shorter_than_the_tolerance_reads_back_as_one_region() {
         "{top:?}"
     );
     assert!((area(top) - area(&ledged)).abs() < 1e-9, "{}", area(top));
+}
+
+/// A 10 × 1 block with a strip `w` wide standing on one end up to y = 30, the end face of a
+/// widened sheet-metal wall (SolidCraft #24489): the strip's end is an edge no longer than the
+/// tolerance where `w` is no wider than it. The outline intersected or united with itself, from
+/// each of its starts, reads back whole, strip and all.
+#[test]
+fn a_strip_no_wider_than_the_tolerance_reads_back_whole() {
+    all_fixes();
+    for w in [0.0002, 0.0005, 0.001] {
+        for tol in [1e-4, 2.6e-4, 1e-3] {
+            for right in [false, true] {
+                let at = |x: f64, y: f64| if right { v(10.0 - x, y) } else { v(x, y) };
+                let mut corners = vec![
+                    at(0.0, 0.0),
+                    at(10.0, 0.0),
+                    at(10.0, 1.0),
+                    at(w, 1.0),
+                    at(w, 30.0),
+                    at(0.0, 30.0),
+                ];
+                if right {
+                    corners.reverse();
+                }
+                let r = Region2 {
+                    outer: Loop2::polygon(&corners),
+                    holes: vec![],
+                };
+                for s in 0..corners.len() {
+                    let mut turned = corners.clone();
+                    turned.rotate_left(s);
+                    let other = Region2 {
+                        outer: Loop2::polygon(&turned),
+                        holes: vec![],
+                    };
+                    for op in [BooleanOp::Intersect, BooleanOp::Union] {
+                        let out = planar_regions_boolean(
+                            std::slice::from_ref(&r),
+                            std::slice::from_ref(&other),
+                            op,
+                            tol,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!("w {w} tol {tol} right {right} start {s} {op:?}: {e:?}")
+                        });
+                        assert_eq!(out.len(), 1, "w {w} tol {tol} {op:?}: {out:?}");
+                        assert!(closed(&out[0].outer, 1e-12), "{out:?}");
+                        assert!(
+                            (area(&out[0]) - (10.0 + 29.0 * w)).abs() < 1e-9,
+                            "w {w} tol {tol} {op:?}: {}",
+                            area(&out[0])
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A rectangle with a vertex in line with its right edge a hair beside a strip's edge, the
@@ -3155,4 +3213,198 @@ fn circular_readback_pieces_never_claim_the_other_authored_half() {
             }] if *original == segment));
         }
     }
+}
+
+/// A plate of 16 slots, each 6 by 4, in a 4 by 4 grid, `width` wide and 60 high.
+#[cfg(feature = "profile")]
+fn slotted_plate(width: f64) -> Region2 {
+    let slot = |x: f64, y: f64| {
+        Loop2::polygon(&[v(x, y), v(x, y + 4.0), v(x + 6.0, y + 4.0), v(x + 6.0, y)])
+    };
+    Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(width, 0.0), v(width, 60.0), v(0.0, 60.0)]),
+        holes: (0..4)
+            .flat_map(|i| {
+                (0..4).map(move |j| slot(10.0 + 20.0 * f64::from(i), 10.0 + 12.0 * f64::from(j)))
+            })
+            .collect(),
+    }
+}
+
+/// How many times the kernel ran a scope named `name` in `calls`.
+#[cfg(feature = "profile")]
+fn scope_runs(calls: &[session::CallProfile], name: &str) -> u64 {
+    calls
+        .iter()
+        .flat_map(|c| &c.profile.scopes)
+        .filter(|s| s.name == name)
+        .map(|s| s.calls)
+        .sum()
+}
+
+/// Two slotted plates, one a millimetre wider, meet in the narrower plate with all its slots
+/// (the area is the plate's less the slots'). Each plate's slots lie apart from each other and
+/// from its outline, so each plate is made as one face with its slots as holes: the planar
+/// boolean runs one 2D boolean, of the two plates. Uniting each plate's slots and cutting them
+/// out took a 2D boolean a slot, 16 a plate, and the call 33 (a pattern of slots in sheet
+/// metal, tangency-labs/solidcraft: hundreds of slots, each read back with booleans as large).
+#[cfg(feature = "profile")]
+#[test]
+fn a_plates_slots_apart_are_one_face_not_a_boolean_each() {
+    all_fixes();
+    let (narrow, wide) = (slotted_plate(100.0), slotted_plate(101.0));
+    let (out, calls) = session::profiled(|| {
+        planar_regions_boolean(
+            std::slice::from_ref(&narrow),
+            std::slice::from_ref(&wide),
+            BooleanOp::Intersect,
+            1e-7,
+        )
+        .unwrap()
+    });
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].holes.len(), 16);
+    assert!((area(&out[0]) - (100.0 * 60.0 - 16.0 * 24.0)).abs() < 1e-6);
+    assert_eq!(scope_runs(&calls, "primitive::boolean_2d"), 1);
+}
+
+/// The slots of a plate as regions of their own, apart, are made at once (their union, as
+/// the panel's holes are read): one 2D boolean against the plate's outline, where uniting
+/// them took one a slot.
+#[cfg(feature = "profile")]
+#[test]
+fn regions_apart_are_made_at_once_not_united_one_by_one() {
+    all_fixes();
+    let plate = slotted_plate(100.0);
+    let slots: Vec<Region2> = plate
+        .holes
+        .iter()
+        .map(|h| Region2 {
+            outer: h.clone(),
+            holes: vec![],
+        })
+        .collect();
+    let outline = Region2 {
+        outer: plate.outer.clone(),
+        holes: vec![],
+    };
+    let (out, calls) = session::profiled(|| {
+        planar_regions_boolean(
+            &slots,
+            std::slice::from_ref(&outline),
+            BooleanOp::Intersect,
+            1e-7,
+        )
+        .unwrap()
+    });
+    assert_eq!(out.len(), 16, "{out:?}");
+    assert!((out.iter().map(area).sum::<f64>() - 16.0 * 24.0).abs() < 1e-6);
+    assert_eq!(scope_runs(&calls, "primitive::boolean_2d"), 1);
+}
+
+/// A square with a round hole: a point in the material is inside, one in the hole or past the
+/// square outside, one on the square's side or on the hole's rim on the boundary, whichever loop
+/// it lies on; a point that is no number is refused.
+#[test]
+fn region_place_tells_material_hole_outside_and_boundary() {
+    let r = Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]),
+        holes: vec![Loop2::circle(v(5.0, 5.0), 2.0)],
+    };
+    assert_eq!(region_place(&r, v(1.0, 1.0)).unwrap(), RegionPlace::Inside);
+    assert_eq!(region_place(&r, v(5.0, 5.0)).unwrap(), RegionPlace::Outside);
+    assert_eq!(
+        region_place(&r, v(11.0, 5.0)).unwrap(),
+        RegionPlace::Outside
+    );
+    assert_eq!(
+        region_place(&r, v(10.0, 5.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert_eq!(
+        region_place(&r, v(0.0, 0.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert_eq!(
+        region_place(&r, v(7.0, 5.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert!(matches!(
+        region_place(&r, v(f64::NAN, 1.0)),
+        Err(Error::Argument)
+    ));
+}
+
+/// A box's top face is the one planar face on the plane through its top, facing up with the
+/// face's area; a mid-height plane sections it in its footprint; overlap tells apart squares that
+/// share area from squares that only touch.
+#[test]
+fn a_box_is_read_by_the_plane_through_its_top_and_a_plane_through_it() {
+    all_fixes();
+    let body = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 5.0]).unwrap();
+    let order = body.own_order();
+    let at = |z: f64| Plane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..Plane::XY
+    };
+    let top = planar_faces_on(&body, &order, &at(5.0), 1e-6).unwrap();
+    assert_eq!(top.len(), 1);
+    assert!((top[0].outward.z - 1.0).abs() < 1e-12 && top[0].outward.x.abs() < 1e-12);
+    assert!((top[0].regions.iter().map(area).sum::<f64>() - 200.0).abs() < 1e-9);
+    assert!(planar_faces_on(&body, &order, &at(2.0), 1e-6)
+        .unwrap()
+        .is_empty());
+    let cut = plane_section_regions(&body, &at(2.0), 1e-6).unwrap();
+    assert!((cut.iter().map(area).sum::<f64>() - 200.0).abs() < 1e-9);
+    assert!(matches!(
+        planar_faces_on(&body, &order, &at(5.0), 0.0),
+        Err(Error::Argument)
+    ));
+    let (a, b) = (
+        rectangle(v(0.0, 0.0), v(4.0, 4.0)),
+        rectangle(v(2.0, 2.0), v(6.0, 6.0)),
+    );
+    assert_eq!(regions_overlap(&a, &b, 1e-9), Some(true));
+    assert_eq!(
+        regions_overlap(&a, &rectangle(v(4.0, 0.0), v(8.0, 4.0)), 1e-9),
+        Some(false)
+    );
+}
+
+#[test]
+fn segment_crossings_are_where_the_lines_or_circles_meet() {
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let x = segment_crossings(
+        &line(v(0.0, 0.0), v(2.0, 2.0)),
+        &line(v(0.0, 2.0), v(2.0, 0.0)),
+    );
+    assert_eq!(x.len(), 1);
+    assert!(dist(x[0], v(1.0, 1.0)) < 1e-12, "{x:?}");
+    assert!(segment_crossings(
+        &line(v(0.0, 0.0), v(1.0, 0.0)),
+        &line(v(0.0, 1.0), v(1.0, 1.0))
+    )
+    .is_empty());
+    let circle = Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 1.0,
+        start: 0.0,
+        sweep: TAU,
+    };
+    let mut x = segment_crossings(&circle, &line(v(-2.0, 0.0), v(2.0, 0.0)));
+    x.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert_eq!(x.len(), 2);
+    assert!(
+        dist(x[0], v(-1.0, 0.0)) < 1e-12 && dist(x[1], v(1.0, 0.0)) < 1e-12,
+        "{x:?}"
+    );
+}
+
+#[test]
+fn loop_distance_is_the_gap_between_loops_and_zero_where_they_touch() {
+    let square = |x: f64| Loop2::polygon(&[v(x, 0.0), v(x + 1.0, 0.0), v(x + 1.0, 1.0), v(x, 1.0)]);
+    let gap = loop_distance(&square(0.0), &square(3.0), 1e-9).unwrap();
+    assert!((gap - 2.0).abs() < 1e-9, "{gap}");
+    assert_eq!(loop_distance(&square(0.0), &square(1.0), 1e-9), Some(0.0));
+    assert_eq!(loop_distance(&square(0.0), &square(3.0), f64::NAN), None);
 }

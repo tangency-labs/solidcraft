@@ -17,7 +17,8 @@ dxf-legacy-baseline-tests = []
 trust-unknown-source = []
 
 [dependencies]
-solidcore-record = { workspace = true }
+solidcraft-feature-holes = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
@@ -41,6 +42,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 chardetng = { workspace = true }
 encoding_rs = { workspace = true }
+# FreeCAD, Rhino, OpenUSD and IGES import read through crates/cadmpeg (RFC 0021).
+solidcraft-cadmpeg = { workspace = true }
 # FreeCAD and Rhino import (pure Rust, so the browser build has it too).
 cadmpeg-core = { workspace = true }
 cadmpeg-ir = { workspace = true }
