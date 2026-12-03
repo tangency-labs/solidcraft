@@ -1424,9 +1424,13 @@ fn cmd_skill(args: &[String]) -> Result<(), String> {
         [name, file] => solidcraft_mcp::skill_file(name, file).map_err(|e| format!("skill: {e}"))?.to_owned(),
         _ => return Err("skill takes a guide's name and one of its files, at most".into()),
     };
-    // Written, not print!ed: a closed pipe (`| head`) is not a crash.
-    let _ = std::io::stdout().lock().write_all(text.as_bytes());
-    Ok(())
+    // Written, not print!ed: a closed pipe (`| head`) is not a crash, but any other failed write is
+    // reported, as `commands` does.
+    match std::io::stdout().lock().write_all(text.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(format!("stdout: {e}")),
+    }
 }
 
 /// What `skill` prints alone: each guide, the `description` its `SKILL.md` opens with, and its files.
