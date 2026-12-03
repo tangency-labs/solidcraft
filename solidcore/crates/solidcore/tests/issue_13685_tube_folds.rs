@@ -206,9 +206,7 @@ fn napkin_ring_rim_tubes_are_regular() {
     let mut rims = 0;
     for edge in part.edge_list().to_vec() {
         let bx = edge_bounding_box(&k, &part, edge, true).unwrap();
-        if (bx.max().z - bx.min().z).abs() > 1e-6
-            || (bx.max().z.abs() - 4.0).abs() > 1e-6
-        {
+        if (bx.max().z - bx.min().z).abs() > 1e-6 || (bx.max().z.abs() - 4.0).abs() > 1e-6 {
             continue;
         }
         rims += 1;
