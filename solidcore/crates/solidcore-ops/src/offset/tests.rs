@@ -7745,6 +7745,94 @@ fn a_small_hole_into_a_rim_round_off_its_seam_follows_the_top_up() {
     assert!(rel(got, want) < 1e-9, "volume {got:.13}, want {want:.13}");
 }
 
+/// #24675 (stress-corpus S0389): a frustum r 2 to 1, 3 high, its top rim rounded r 0.1, a hole
+/// r 0.12 from z 2 up to the top at x = c, the top moved up 0.8. The cone's wall narrows to
+/// r 0.7333 at z 3.8, inside the hole (from rho c - 0.12): the hole's rim and the top's outer
+/// rim cross. The result is the part modelled 0.8 taller: the rounded frustum 3.8 high less
+/// the hole's column from z 2 up through it, slice by slice: A(z) = pi R(z)^2 - lens(R(z)),
+/// R the section's radius (the cone's 2 - z/3 up to where the round leaves it, then the round's
+/// circle about its centre rho_c = 2 - 3.7/3 - 0.1 sqrt(10)/3), the lens the hole's part of
+/// that disc. Each row's closed form agrees with the same integral taken at 30 digits (mpmath)
+/// to 1e-12. At c = 0.50 the hole stays clear of the round and the move builds as before.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_hole_the_narrowing_cone_passes_through_is_drilled_up_to_the_moved_top() {
+    all_fixes();
+    let (top, r, h) = (3.8_f64, 0.1_f64, 0.12_f64);
+    let k = (10.0_f64 / 9.0).sqrt();
+    let zc = top - r;
+    let rc = 2.0 - zc / 3.0 - r * k;
+    let zt = zc + r / (3.0 * k);
+    let radius = |z: f64| {
+        if z <= zt {
+            2.0 - z / 3.0
+        } else {
+            rc + (r * r - (z - zc) * (z - zc)).max(0.0).sqrt()
+        }
+    };
+    // the height where the section's radius is `want`, on the cone or on the round
+    let at_radius = |want: f64| {
+        if want >= radius(zt) {
+            3.0 * (2.0 - want)
+        } else {
+            zc + (r * r - (want - rc) * (want - rc)).max(0.0).sqrt()
+        }
+    };
+    let rounded = PI / 3.0 * zt * (4.0 + 2.0 * radius(zt) + radius(zt) * radius(zt))
+        + integral(zt, top, |z| PI * radius(z) * radius(z));
+    for (c, hand) in [
+        (0.85_f64, 23.824_138_550_213_3),
+        (0.8799, 23.828_159_087_458),
+        (0.50, 23.807_989_678_072),
+    ] {
+        let lens = |big: f64| {
+            if big >= c + h {
+                return PI * h * h;
+            }
+            if big <= c - h {
+                return 0.0;
+            }
+            let al = det::acos(((c * c + big * big - h * h) / (2.0 * c * big)).clamp(-1.0, 1.0));
+            let be = det::acos(((c * c + h * h - big * big) / (2.0 * c * h)).clamp(-1.0, 1.0));
+            big * big * (al - det::sin(al) * det::cos(al))
+                + h * h * (be - det::sin(be) * det::cos(be))
+        };
+        let mut cuts = vec![2.0, zt, top];
+        for want in [c + h, c - h] {
+            let z = at_radius(want);
+            if z > 2.0 && z < top {
+                cuts.push(z);
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        let hole: f64 = cuts
+            .windows(2)
+            .map(|w| integral(w[0], w[1], |z| lens(radius(z))))
+            .sum();
+        let want = rounded - hole;
+        assert!(rel(want, hand) < 1e-12, "c {c}: the closed form {want}, by hand {hand}");
+
+        let part = crate::make_cone([0.0; 3], 2.0, 1.0, 3.0).unwrap();
+        let rim = edge_at(&part, [0.0, 1.0, 3.0]);
+        blend(&part, Blend::Round, &[rim], &[r], &[], Corners::Filled).unwrap();
+        let drill = seamed_cylinder([c, 0.0, 2.0], h, 1.0);
+        let body = crate::boolean::boolean(part, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let face_top = face(&body, &o, |bx| {
+            (bx.min().z - 3.0).abs() < 1e-9 && (bx.max().z - 3.0).abs() < 1e-9
+        });
+        offset_faces(&body, &o, &[face_top], 0.8)
+            .unwrap_or_else(|e| panic!("c {c}: the top moves up: {e}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "c {c}: {}", report.text);
+        assert!(body.is_manifold_solid().unwrap(), "c {c}");
+        let got = volume(&body);
+        assert!(rel(got, want) < 1e-9, "c {c}: volume {got:.13}, want {want:.13}");
+    }
+}
+
 /// SolidCraft #24317: a 100 mm cube with an R30 fillet on one edge, a through-hole puncturing
 /// the fillet, and a 10 mm chamfer on the hole rim produces a swapped `ProceduralBlend` chamfer
 /// face (`s` along `v`) meeting a plane, fillet cylinder, and cone chamfer at two 4-face corners.
