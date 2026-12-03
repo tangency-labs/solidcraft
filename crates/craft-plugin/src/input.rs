@@ -19,6 +19,27 @@ pub fn font_field(schema: &Value) -> Result<bool> {
     }
 }
 
+/// Dialog hint for a `format: file` field: the extensions its file dialog offers.
+pub const EXTENSIONS_KEY: &str = "x-solidcraft-extensions";
+
+/// The extensions a `format: file` field's dialog offers, lower case and without the dot; empty
+/// offers any file. They only filter the dialog: a value with another extension is not refused.
+pub fn file_extensions(schema: &Value) -> Result<Vec<String>> {
+    let Some(list) = schema.get(EXTENSIONS_KEY) else { return Ok(Vec::new()) };
+    let refusal = || bad(EXTENSIONS_KEY, "must list 1 to 32 extensions, each 1 to 16 letters or digits, on a string property with format file");
+    let file = schema.get("type").and_then(Value::as_str) == Some("string") && schema.get("format").and_then(Value::as_str) == Some("file");
+    let list = list.as_array().filter(|list| file && (1..=32).contains(&list.len())).ok_or_else(refusal)?;
+    list.iter()
+        .map(|extension| {
+            extension
+                .as_str()
+                .filter(|e| (1..=16).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(refusal)
+        })
+        .collect()
+}
+
 /// How deep a schema and value are followed.
 const MAX_DEPTH: usize = 32;
 /// The most schema nodes one check visits (`oneOf` inside `oneOf` multiplies).

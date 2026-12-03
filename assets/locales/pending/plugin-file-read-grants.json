@@ -1,0 +1,13 @@
+{
+  "ar": { "ui.plugin_dialog_file_read_once": "يتيح اختيار ملف أو لصقه لهذا الإدخال قراءة هذا الملف لهذا التشغيل فقط. لحفظ الإذن، وافق على مجلده في التفضيلات › الإضافات." },
+  "de": { "ui.plugin_dialog_file_read_once": "Durch Auswählen oder Einfügen einer Datei darf dieser Eintrag diese Datei nur für diesen Durchlauf lesen. Für dauerhaften Zugriff genehmigen Sie ihren Ordner unter Einstellungen › Plugins." },
+  "en": { "ui.plugin_dialog_file_read_once": "Selecting or pasting a file allows this entry to read that file for this run only. To remember access, approve its folder in Preferences › Plugins." },
+  "en-GB": { "ui.plugin_dialog_file_read_once": "Selecting or pasting a file allows this entry to read that file for this run only. To remember access, approve its folder in Preferences › Plugins." },
+  "es": { "ui.plugin_dialog_file_read_once": "Seleccionar o pegar un archivo permite a esta entrada leer ese archivo solo durante esta ejecución. Para recordar el acceso, aprueba su carpeta en Preferencias › Complementos." },
+  "he": { "ui.plugin_dialog_file_read_once": "בחירה או הדבקה של קובץ מאפשרת לרשומה זו לקרוא את הקובץ הזה בהרצה זו בלבד. כדי לשמור את ההרשאה, יש לאשר את התיקייה שלו בהעדפות › תוספים." },
+  "ja": { "ui.plugin_dialog_file_read_once": "ファイルを選択または貼り付けると、この実行に限り、このエントリーがそのファイルを読み取れます。アクセス許可を保存するには、設定 › プラグインでそのフォルダーを承認してください。" },
+  "ko": { "ui.plugin_dialog_file_read_once": "파일을 선택하거나 붙여 넣으면 이번 실행에 한해 이 항목이 해당 파일을 읽을 수 있습니다. 접근 권한을 저장하려면 환경 설정 › 플러그인에서 그 폴더를 승인하세요." },
+  "uk": { "ui.plugin_dialog_file_read_once": "Вибір або вставлення файлу дозволяє цьому запису читати цей файл лише під час цього запуску. Щоб зберегти дозвіл, схваліть його теку в Налаштуваннях › Плагіни." },
+  "vi": { "ui.plugin_dialog_file_read_once": "Chọn hoặc dán một tệp cho phép mục này đọc tệp đó chỉ trong lần chạy này. Để lưu quyền truy cập, hãy phê duyệt thư mục chứa tệp trong Tùy chọn › Phần bổ trợ." },
+  "zh": { "ui.plugin_dialog_file_read_once": "选择或粘贴文件后，此入口仅在本次运行中可以读取该文件。要记住访问权限，请在“首选项 › 插件”中批准其所在的文件夹。" }
+}

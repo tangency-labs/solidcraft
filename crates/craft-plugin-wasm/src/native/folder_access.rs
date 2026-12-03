@@ -1,7 +1,20 @@
-//! Optional folder reads share the import's file count and never expose ambient paths or writes.
+//! Optional folder and file reads share the import's file count and never expose ambient paths or
+//! writes.
 use super::*;
 
-pub(super) fn open(host: &impl PluginHost, manifest: &Manifest) -> Result<BTreeMap<String, Folder>> {
+/// A read-only grant from an entry's input field: a folder, or one file chosen in it.
+pub(super) struct InputFolder {
+    pub(super) dir: Dir,
+    /// The opened folder.
+    pub(super) path: PathBuf,
+    /// For a file field, the chosen file's name in `dir`: the path `""` names it, and nothing
+    /// else in the folder can be reached.
+    pub(super) file: Option<PathBuf>,
+}
+
+/// Open the entry's granted input fields. Whether a grant names a folder or a file comes from
+/// the entry's schema in the approved manifest, never from the disk.
+pub(super) fn open(host: &impl PluginHost, manifest: &Manifest, input_schema: &Value) -> Result<BTreeMap<String, InputFolder>> {
     let mut folders = BTreeMap::new();
     if !manifest.granted_capabilities().iter().any(|c| c.starts_with("folders@")) {
         return Ok(folders);
@@ -10,13 +23,21 @@ pub(super) fn open(host: &impl PluginHost, manifest: &Manifest) -> Result<BTreeM
     if grants.len() > 32 {
         return Err(limit("at most 32 input folders"));
     }
+    let fields = craft_plugin::directory_read_fields(input_schema)?;
     for grant in grants {
         if !grant.read || grant.write || folders.contains_key(&grant.name) {
             return Err(HostError::PermissionDenied { permission: "input folders must be distinct read-only grants".into() });
         }
-        let dir = Dir::open_ambient_dir(&grant.folder, cap_std::ambient_authority())
-            .map_err(|e| HostError::PermissionDenied { permission: format!("folders:{}: {e}", grant.name) })?;
-        folders.insert(grant.name, Folder { dir, path: grant.folder, read: true, write: false });
+        let refused = |e: &dyn std::fmt::Display| HostError::PermissionDenied { permission: format!("folders:{}: {e}", grant.name) };
+        let (path, file) = match fields.get(&grant.name) {
+            Some(craft_plugin::ReadGrant::File) => match (grant.folder.parent(), grant.folder.file_name()) {
+                (Some(parent), Some(name)) => (parent.to_path_buf(), Some(PathBuf::from(name))),
+                _ => return Err(refused(&"not a file")),
+            },
+            _ => (grant.folder.clone(), None),
+        };
+        let dir = Dir::open_ambient_dir(&path, cap_std::ambient_authority()).map_err(|e| refused(&e))?;
+        folders.insert(grant.name, InputFolder { dir, path, file });
     }
     Ok(folders)
 }
@@ -46,12 +67,18 @@ impl<H: PluginHost> State<H> {
         let Some(folder) = self.input_folders.get(grant) else {
             return Err(HostError::PermissionDenied { permission: format!("folders:{grant}: no approved directory for this entry") });
         };
-        let target: PathBuf = Path::new(path).components().collect();
-        if path.len() > 4096
-            || path.contains(['\\', ':'])
-            || path.chars().any(char::is_control)
-            || target.components().count() > 64
-            || target.components().any(|c| !matches!(c, PathComponent::Normal(name) if plain_name(&name.to_string_lossy())))
+        let target: PathBuf = match &folder.file {
+            // A chosen file is the grant's only path. The host checks its full path below.
+            Some(file) if path.is_empty() => file.clone(),
+            Some(_) => return Err(HostError::PermissionDenied { permission: format!("folders:{grant}: a chosen file is read with the path \"\"") }),
+            None => Path::new(path).components().collect(),
+        };
+        if folder.file.is_none()
+            && (path.len() > 4096
+                || path.contains(['\\', ':'])
+                || path.chars().any(char::is_control)
+                || target.components().count() > 64
+                || target.components().any(|c| !matches!(c, PathComponent::Normal(name) if plain_name(&name.to_string_lossy()))))
         {
             return Err(HostError::PermissionDenied {
                 permission: format!("folders:{grant}: path must stay inside the directory with no hidden names"),

@@ -212,7 +212,8 @@ world importer-plugin-with-storage {
 
 // Optional read-only access to annotated directory fields (capability folders@0.1).
 // The grant is the top-level property key. Paths are relative to its approved root;
-// empty path names that directory only for resolve. There is no write operation.
+// empty path names that directory only for resolve. A `format: file` field's grant is the one
+// file chosen: its only path is empty, which names that file. There is no write operation.
 interface folders {
     use types.{plugin-error};
     read: func(grant: string, path: string, offset: u64, len: u32) -> result<list<u8>, plugin-error>;
