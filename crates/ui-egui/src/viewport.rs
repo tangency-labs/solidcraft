@@ -9448,13 +9448,42 @@ pub(crate) fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + ab * t)
 }
 
+/// The chart (x, y) under `pos` for a sketch on a curved face: the clicked face's point
+/// lowered through the chart. `None` when the click is not on the sketch's face, off the
+/// surface, or at a singular point (a pole or a seam the chart cannot trust) — never fudged.
+fn surface_cursor(app: &SolveApp, proj: &Proj, pos: Pos2, frame: &solidcraft_engine::doc::SketchFrame<'_>) -> Option<Vec2> {
+    let solidcraft_engine::doc::SketchFrame::Surface { face, chart } = frame else { return None };
+    for hit in pick_for_tool(app, proj, pos) {
+        let Hit::Face { index, point, .. } = hit else { continue };
+        if index != *face {
+            continue;
+        }
+        let [x, y] = chart.lower_point([point.x, point.y, point.z]).ok()?;
+        if !chart.in_domain(x, y) || chart.region(x, y) != solidcraft_engine::doc::kernel::surface_chart::Region::OnFace {
+            return None;
+        }
+        // Refuse a point where the metric is singular (a pole): its chart value drifts with the
+        // pointer instead of meaning a point.
+        if chart.metric(x, y).is_none_or(|m| m.det() <= 1e-12) {
+            return None;
+        }
+        return Some(Vec2::new(x, y));
+    }
+    None
+}
+
 /// Raw point on the active sketch plane under screen `pos` without snapping.
 pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Vec2> {
     let sid = app.session.active_sketch?;
     let st = crate::open_meshing::shown_world(app);
-    let ss = st.sketch(sid)?;
-    let (o, d) = proj.ray(pos);
-    crate::sketch_cursor_readout::plane_point(&ss.plane, o, d)
+    let frame = app.session.doc.sketch_frame(&st, sid)?;
+    match frame {
+        solidcraft_engine::doc::SketchFrame::Plane(plane) => {
+            let (o, d) = proj.ray(pos);
+            crate::sketch_cursor_readout::plane_point(&plane, o, d)
+        }
+        solidcraft_engine::doc::SketchFrame::Surface { .. } => surface_cursor(app, proj, pos, &frame),
+    }
 }
 
 /// Point on the active sketch plane under the cursor (sketch coordinates), snapped to sketch
@@ -9463,7 +9492,7 @@ pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Opt
 pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, Option<String>)> {
     let sid = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
-    let ss = st.sketch(sid)?;
+    // Point snap reads the sketch's point ids, not the plane, so it works on a surface too.
     for h in pick_for_tool(app, proj, pos) {
         if let Hit::SketchPoint { sketch, id, at } = h
             && sketch == sid
@@ -9471,14 +9500,21 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
             return Some((at, Some(id)));
         }
     }
+    let frame = app.session.doc.sketch_frame(&st, sid)?;
+    // A sketch on a curved face: the click's chart point, point snap only (no grid or inference).
+    if let solidcraft_engine::doc::SketchFrame::Surface { .. } = frame {
+        return surface_cursor(app, proj, pos, &frame).map(|lp| (lp, None));
+    }
+    let solidcraft_engine::doc::SketchFrame::Plane(plane) = frame else { return None };
+    let ss = st.sketch(sid)?;
     let (o, d) = proj.ray(pos);
-    let w = ss.plane.intersect_ray(o, d)?;
-    let lp = ss.plane.to_local(w);
+    let w = plane.intersect_ray(o, d)?;
+    let lp = plane.to_local(w);
     if crate::drag_snap::suppressed() {
         return Some((lp, None));
     }
     let (minor, fine) = solidcraft_engine::view::sketch_grid_step(app.cam.half_height());
-    if let Some(p) = crate::sketch_tools::refine_snap(app, proj, &ss.sketch, &ss.plane, lp) {
+    if let Some(p) = crate::sketch_tools::refine_snap(app, proj, &ss.sketch, &plane, lp) {
         return Some(p);
     }
     // With Snap off (Sketch Palette) the point is where the cursor is.

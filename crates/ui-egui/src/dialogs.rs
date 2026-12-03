@@ -7330,7 +7330,22 @@ pub fn look_at_sketch_again(app: &mut SolveApp) {
 
 fn look_at_sketch_from(app: &mut SolveApp, again: bool) {
     let st = crate::open_meshing::session_world(&app.session);
-    if let Some(ss) = app.session.active_sketch.and_then(|id| st.sketch(id)) {
+    let Some(id) = app.session.active_sketch else { return };
+    // A sketch on a curved face faces the chart origin's surface normal, squared to the chart's
+    // metric-orthonormal tangents; it has no plane to centre on, so it stays at the origin.
+    if let Some(frame) = app.session.doc.sketch_frame(&st, id)
+        && matches!(frame, solidcraft_engine::doc::SketchFrame::Surface { .. })
+    {
+        let Some(n) = frame.normal() else { return };
+        let Some((x, y)) = frame.axes() else { return };
+        let mut to = square_sketch_axes(app.cam.looking_from(facing(app, n, again)), x, y);
+        if let Some(origin) = frame.origin() {
+            to.target = origin;
+        }
+        app.animate_to(to);
+        return;
+    }
+    if let Some(ss) = st.sketch(id) {
         let n = facing(app, ss.plane.normal(), again);
         let to = square_sketch_axes(app.cam.looking_from(n), ss.plane.x, ss.plane.y);
         if again {

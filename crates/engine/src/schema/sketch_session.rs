@@ -493,6 +493,20 @@ pub struct Activated {
     pub path: Vec<u64>,
 }
 
+/// The chart a sketch on a curved face is drawn in, as `sketch.create` reports it: the surface's
+/// STEP (u, v) origin and axes, and the chart's tolerance in millimetres.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SurfaceChartInfo {
+    /// The chart origin in the surface's (u, v).
+    pub origin: [f64; 2],
+    /// The chart u axis in the surface's (u, v).
+    pub u_axis: [f64; 2],
+    /// The chart v axis in the surface's (u, v).
+    pub v_axis: [f64; 2],
+    /// The chart's tolerance, in millimetres.
+    pub tolerance: f64,
+}
+
 /// What `sketch.create` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CreateResult {
@@ -516,6 +530,9 @@ pub struct CreateResult {
     /// With `activate_part`, when it made another component active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activated: Option<Activated>,
+    /// On a curved face, the chart the sketch is drawn in (its origin, axes and tolerance).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SurfaceChartInfo>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

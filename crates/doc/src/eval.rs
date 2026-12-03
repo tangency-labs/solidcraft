@@ -955,6 +955,84 @@ pub struct SolvedSurfaceSketch {
     pub lines: Vec<Vec<[f64; 3]>>,
 }
 
+/// The frame a sketch is drawn in: the plane of a planar sketch, or the chart of a sketch on a
+/// curved face. The editor routes every Vec2 ↔ 3D conversion through one of these, so a surface
+/// sketch never reads a plane.
+pub enum SketchFrame<'a> {
+    Plane(Plane),
+    Surface {
+        /// The face the sketch follows, as an index in the attached body.
+        face: usize,
+        /// The chart its (x, y) live in, rebuilt from the saved reference. Boxed: the kernel
+        /// chart is large beside a plane, and a frame is thrown away every call.
+        chart: Box<kernel::surface_chart::SurfaceChart<'a>>,
+    },
+}
+
+impl SketchFrame<'_> {
+    /// The chart/plane coordinates of a 3D point on the sketch's surface or plane; `None` when
+    /// the point is off the surface (or the chart is degenerate).
+    #[must_use]
+    pub fn to_local(&self, w: Vec3) -> Option<Vec2> {
+        match self {
+            SketchFrame::Plane(plane) => Some(plane.to_local(w)),
+            SketchFrame::Surface { chart, .. } => chart.lower_point([w.x, w.y, w.z]).ok().map(|[x, y]| Vec2::new(x, y)),
+        }
+    }
+
+    /// The 3D point of chart/plane coordinates; `None` when they leave the surface.
+    #[must_use]
+    pub fn to_world(&self, p: Vec2) -> Option<Vec3> {
+        match self {
+            SketchFrame::Plane(plane) => Some(plane.to_world(p)),
+            SketchFrame::Surface { chart, .. } => chart.point(p.x, p.y).map(|[x, y, z]| Vec3::new(x, y, z)),
+        }
+    }
+
+    /// The 3D origin of the sketch: the plane's, or the chart's origin lifted to the surface.
+    #[must_use]
+    pub fn origin(&self) -> Option<Vec3> {
+        self.to_world(Vec2::new(0.0, 0.0))
+    }
+
+    /// The 3D normal the view faces: the plane's, or the surface normal at the chart origin.
+    #[must_use]
+    pub fn normal(&self) -> Option<Vec3> {
+        match self {
+            SketchFrame::Plane(plane) => Some(plane.normal()),
+            SketchFrame::Surface { chart, .. } => chart.origin_normal().map(|[x, y, z]| Vec3::new(x, y, z)),
+        }
+    }
+
+    /// The sketch's two 3D axis directions for squaring a view: the plane's x and y, or the
+    /// chart's metric-orthonormal tangents at its origin.
+    #[must_use]
+    pub fn axes(&self) -> Option<(Vec3, Vec3)> {
+        match self {
+            SketchFrame::Plane(plane) => Some((plane.x, plane.y)),
+            SketchFrame::Surface { chart, .. } => chart.origin_tangents().map(|(u, v)| (Vec3::new(u[0], u[1], u[2]), Vec3::new(v[0], v[1], v[2]))),
+        }
+    }
+
+    /// Whether a chart/plane point is inside the sketch's domain.
+    #[must_use]
+    pub fn in_domain(&self, p: Vec2) -> bool {
+        match self {
+            SketchFrame::Plane(_) => true,
+            SketchFrame::Surface { chart, .. } => chart.in_domain(p.x, p.y),
+        }
+    }
+
+    /// Where a chart point lies relative to the face and its surface (planes have none).
+    #[must_use]
+    pub fn region(&self, p: Vec2) -> Option<kernel::surface_chart::Region> {
+        match self {
+            SketchFrame::Plane(_) => None,
+            SketchFrame::Surface { chart, .. } => Some(chart.region(p.x, p.y)),
+        }
+    }
+}
+
 /// One more placement of a component's sketch than the one it is drawn and edited at: where the
 /// sketch shows on another copy of its part, and what picks there are made on.
 #[derive(Clone, Debug, PartialEq)]
@@ -2423,6 +2501,11 @@ impl ModelState {
         self.sketches.iter().find(|s| s.feature == feature).map(|s| &**s)
     }
 
+    /// Sketch `feature` on a curved face, if any.
+    pub fn surface_sketch(&self, feature: u64) -> Option<&SolvedSurfaceSketch> {
+        self.surface_sketches.iter().find(|s| s.feature == feature).map(|s| &**s)
+    }
+
     /// Point `id` of sketch `sketch` on the copy of its part at `path` ([`SketchCopy`]), in the
     /// world, and the sketch plane's normal there. A copy's delta is rigid (placements are), so
     /// the moved normal is still a unit vector.
@@ -3233,6 +3316,19 @@ fn adopt_wires(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sketc
 }
 
 impl Document {
+    /// The frame sketch `feature` is drawn in against `state`: its plane, or the chart of a
+    /// surface sketch. `None` for a surface sketch whose face is lost.
+    pub fn sketch_frame<'a>(&self, state: &'a ModelState, feature: u64) -> Option<SketchFrame<'a>> {
+        if let Some(ss) = state.sketch(feature) {
+            return Some(SketchFrame::Plane(ss.plane));
+        }
+        let ss = state.surface_sketch(feature)?;
+        match self.surface_attachment(&ss.surface, state) {
+            crate::surface_sketch::SurfaceAttachment::Healthy { face, chart } => Some(SketchFrame::Surface { face, chart }),
+            crate::surface_sketch::SurfaceAttachment::Lost { .. } => None,
+        }
+    }
+
     /// The values features are evaluated with: the parameters, and the design's length unit.
     pub fn evaluation_values(&self) -> BTreeMap<String, Value> {
         evaluation_values(self).0

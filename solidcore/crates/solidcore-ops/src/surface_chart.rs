@@ -269,4 +269,40 @@ impl<'a> SurfaceChart<'a> {
         )?;
         self.chart.lower(uv)
     }
+
+    /// The chart (x, y) of a 3D point on the face's surface: projected onto the surface and
+    /// lowered to the chart. Refused (`Error::Argument`) when the point is not within the
+    /// chart's tolerance of the surface — off the surface, never clamped to a nearby chart
+    /// point — or the chart axes are degenerate.
+    pub fn lower_point(&self, point: [f64; 3]) -> Result<[f64; 2]> {
+        let uv = self
+            .surface
+            .project(EvalVec3::new(point[0], point[1], point[2]), None, self.tolerance)
+            .ok_or(Error::Argument)?;
+        self.chart.lower(uv).ok_or(Error::Argument)
+    }
+
+    /// The surface normal at the chart origin, in millimetres: the direction a view faces when
+    /// it opens a sketch on this face.
+    #[must_use]
+    pub fn origin_normal(&self) -> Option<[f64; 3]> {
+        let uv = self.face_uv(0.0, 0.0)?;
+        self.on.normal(uv).ok()
+    }
+
+    /// The chart's metric-orthonormal tangents at its origin, in millimetres: u along the
+    /// chart's u axis, v along its v axis. Used to square a view to the chart, as a plane's
+    /// x and y square it to a sketch.
+    #[must_use]
+    pub fn origin_tangents(&self) -> Option<([f64; 3], [f64; 3])> {
+        let [u, v] = self.step_uv(0.0, 0.0);
+        let (_, su, sv) = self.surface.derivs(u, v)?;
+        let c = self.chart();
+        let (a, b) = (c.u_axis[0], c.u_axis[1]);
+        let (p, q) = (c.v_axis[0], c.v_axis[1]);
+        let tu = su * a + sv * b;
+        let tv = su * p + sv * q;
+        let (u, v) = ([tu.x, tu.y, tu.z], [tv.x, tv.y, tv.z]);
+        u.iter().chain(&v).all(|n| n.is_finite()).then_some((u, v))
+    }
 }

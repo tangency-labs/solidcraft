@@ -366,6 +366,76 @@ pub(in crate::cmd) fn capture_positions(s: &mut Session, plane: &PlaneRef) -> Re
     Ok(())
 }
 
+/// The body, face and point (in the body's own coordinates) of a curved face a `{face}` pick
+/// lies on. `None` when the pick is a planar face (or no face at all): a flat face keeps the
+/// planar capture, and only a curved face becomes a surface sketch.
+pub(in crate::cmd) struct SurfacePick {
+    /// The body's name, for `Document::add_surface_sketch`.
+    pub body: String,
+    /// The face, as an index in the body.
+    pub face: usize,
+    /// The pick, in the body's own coordinates (millimetres).
+    pub point: solidcore_record::Vec3,
+}
+
+/// The curved face a `{face}` pick lies on, if any. Mirrors [`capture_impl`]'s search, but stops
+/// at a curved face instead of refusing it: a surface sketch is built at the pick. A flat face,
+/// a face the kernel cannot decide, or a pick on no face returns `None` (the planar path decides).
+pub(in crate::cmd) fn surface_pick(s: &Session, value: &Value, cmd: &str) -> Result<Option<SurfacePick>> {
+    let FacePickForm { point, body: requested_body, index: requested_index, path: requested_path, .. } =
+        face_pick_form(value).map_err(|why| bad(cmd, why))?;
+    let state = s.model.state();
+    let doc = s.placed_document();
+    let selected_path = requested_path
+        .clone()
+        .or_else(|| requested_body.and_then(|name| state.body(name)).map(|body| doc.first_path(doc.model_body_component(body))));
+    let placements = if let Some(path) = selected_path {
+        let component = path.last().and_then(|id| doc.occurrences.iter().find(|o| o.id == *id)).map(|o| o.component).unwrap_or(0);
+        let frame = EmbossFace::component_frame(&doc, component, &path)?;
+        if doc.path_is_posed(&path) {
+            return Err(bad(cmd, POSED));
+        }
+        vec![(component, path, frame)]
+    } else {
+        crate::cmd::component::properties::placements(&doc, cmd)?
+    };
+    let mut by_component: std::collections::BTreeMap<u64, Vec<_>> = std::collections::BTreeMap::new();
+    for body in &state.bodies {
+        by_component.entry(doc.model_body_component(body)).or_default().push(body);
+    }
+    for (component, _path, placement) in placements {
+        let Some(bodies) = by_component.get(&component) else { continue };
+        for body in bodies {
+            if let Some(source) = requested_body.and_then(|name| state.body(name))
+                && source.name != body.name
+            {
+                continue;
+            }
+            let frame = doc.model_body_offset(body).map(|offset| mat_mul(&placement, offset)).unwrap_or(placement);
+            let inverse = mat_inverse(&frame).ok_or_else(|| bad(cmd, "invalid selected face frame"))?;
+            let local_point = apply_point(&inverse, point);
+            let tolerance = (body.body.size() * 1e-4).max(1e-5);
+            let holding = match body.body.faces_within(local_point, tolerance) {
+                Ok(holding) => holding,
+                Err(_) => continue,
+            };
+            for (index, _) in holding {
+                if requested_index.is_some_and(|requested| requested != index) {
+                    continue;
+                }
+                if body.body.planar_face(index).or_else(|| body.body.face_plane(index)).is_some() {
+                    // A flat face: the planar capture path keeps it.
+                    continue;
+                }
+                if matches!(body.body.sketch_plane_of_face(index), SketchPlane::NotFlat) {
+                    return Ok(Some(SurfacePick { body: body.name.clone(), face: index, point: local_point }));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The component and placement (occurrence path, empty for the design) whose body a face pick
 /// `value` lies on: the pick's `path`, else its `body`'s first placement, else the exact
 /// attachment `captured` from it. `None` when none of them names one (a sheet metal panel

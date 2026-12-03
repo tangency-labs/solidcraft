@@ -25,7 +25,7 @@ pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
             _ => return Err(bad(cmd, "`sketch` must be an id or a name")),
         };
         let f = found.ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
-        if !matches!(f.kind, FeatureKind::Sketch { .. }) {
+        if !matches!(f.kind, FeatureKind::Sketch { .. } | FeatureKind::SurfaceSketch { .. }) {
             return Err(bad(cmd, format!("`{key}` is not a sketch")));
         }
         return Ok(f.id);

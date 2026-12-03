@@ -7901,17 +7901,17 @@ impl Document {
         }
     }
 
-    /// Mutable access to a sketch feature's sketch.
+    /// Mutable access to a sketch feature's sketch (a planar or a surface sketch).
     pub fn sketch_mut(&mut self, id: u64) -> Result<&mut Sketch> {
         match self.feature_mut(id).map(|f| &mut f.kind) {
-            Some(FeatureKind::Sketch { sketch, .. }) => Ok(sketch),
+            Some(FeatureKind::Sketch { sketch, .. } | FeatureKind::SurfaceSketch { sketch, .. }) => Ok(sketch),
             Some(_) => Err(DocError::Invalid(format!("feature {id} is not a sketch"))),
             None => Err(DocError::Unknown(format!("sketch {id}"))),
         }
     }
     pub fn sketch(&self, id: u64) -> Result<&Sketch> {
         match self.feature(id).map(|f| &f.kind) {
-            Some(FeatureKind::Sketch { sketch, .. }) => Ok(sketch),
+            Some(FeatureKind::Sketch { sketch, .. } | FeatureKind::SurfaceSketch { sketch, .. }) => Ok(sketch),
             Some(_) => Err(DocError::Invalid(format!("feature {id} is not a sketch"))),
             None => Err(DocError::Unknown(format!("sketch {id}"))),
         }

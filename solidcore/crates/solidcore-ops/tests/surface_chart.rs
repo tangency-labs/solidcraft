@@ -72,6 +72,31 @@ fn sphere_face(record: &Brep) -> usize {
         .expect("a sphere face")
 }
 
+/// `lower_point` round-trips `point` → chart (x, y) for points on the cylinder wall, and
+/// refuses a point that is off the surface rather than clamping it to the nearest chart point.
+#[test]
+fn lower_point_round_trips_on_the_cylinder_and_refuses_off_surface() {
+    let body = make_cylinder([0.0, 0.0, 0.0], 5.0, 10.0).expect("a cylinder");
+    let (record, _) = body.to_record().expect("a record");
+    let face = cylinder_face(&record);
+    let on = FaceSurface::of(&record, face).expect("a face surface");
+    let [[u0, u1], [v0, v1]] = on.domain();
+    let uv = [(u0 + u1) * 0.5, (v0 + v1) * 0.5];
+    let pick = on.point(uv).expect("a pick");
+    let chart = SurfaceChart::build(&record, face, pick, 1e-6).expect("a chart");
+    for (x, y) in [(0.0, 0.0), (0.5, -0.25), (-1.0, 0.4)] {
+        let point = chart.point(x, y).expect("a point on the wall");
+        let lowered = chart.lower_point(point).expect("chart coordinates");
+        assert!(
+            (lowered[0] - x).abs() <= 1e-6 && (lowered[1] - y).abs() <= 1e-6,
+            "{lowered:?} vs ({x}, {y})"
+        );
+    }
+    // A point on the cylinder's axis is 5 mm off the wall: refused, not clamped to it.
+    assert_eq!(chart.lower_point([0.0, 0.0, 5.0]), Err(solidcore_ops::error::Error::Argument));
+    assert_eq!(chart.lower_point([100.0, 100.0, 100.0]), Err(solidcore_ops::error::Error::Argument));
+}
+
 #[test]
 fn a_quarter_of_a_great_circle_is_the_geodesic_distance() {
     let radius = 5.0;

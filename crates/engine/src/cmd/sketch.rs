@@ -23,7 +23,7 @@ use crate::schema::sketch_session::{
     Activated, Attachment, BrokenLink, ChainParams, ChainResult, ConstructionParams, ConstructionResult, CreateParams, CreateResult, CurveGroupKind,
     DeleteParams, DeleteResult, DetachPointParams, DetachPointResult, DimensionTextParams, DimensionTextResult, DragEndParams, DragEndResult,
     DragParams, DragResult, Frame, MovePointParams, MovePointResult, MovePointsParams, MovePointsResult, MovedPoint, OptionsParams, OptionsReply,
-    OptionsResult, SketchOptions, SolveParams, SolveResult, UnlinkCurveGroupParams, UnlinkCurveGroupResult,
+    OptionsResult, SketchOptions, SolveParams, SolveResult, SurfaceChartInfo, UnlinkCurveGroupParams, UnlinkCurveGroupResult,
 };
 use crate::schema::sketch_shapes::{
     ArcCenterPointParams, ArcThreePointParams, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, Created, DrawResult,
@@ -507,8 +507,40 @@ pub(super) fn edit_solve<T>(
         return sketch_store::edit_sheet(s, p, cmd, f);
     }
     let id = sketch_store::target(s, p, cmd)?;
+    if matches!(s.doc.feature(id).map(|f| &f.kind), Some(solidcraft_doc::FeatureKind::SurfaceSketch { .. })) {
+        return surface_edit_solved(s, id, cmd, f).map(|(out, info)| (out, Some(info)));
+    }
     let (out, rep) = edit_solved(s, id, strict, Analysis::Freedom, |sk, doc| Ok((f(sk, doc)?, Left::Unsolved)))?;
     Ok((out, rep.as_ref().map(solve_info)))
+}
+
+/// `edit` of a sketch on a curved face: read it, apply `f`, solve it intrinsically in its chart
+/// and store the solved sketch. Returns the surface solve as the command's solve info. Unlike the
+/// planar [`edit_solved`], no wire, offset or 3D special cases apply.
+pub(super) fn surface_edit_solved<T>(
+    s: &mut Session,
+    id: u64,
+    cmd: &str,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<T>,
+) -> Result<(T, SketchSolve)> {
+    let mut doc = (*s.doc).clone();
+    let surface = match doc.feature(id).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::SurfaceSketch { surface, .. }) => surface.clone(),
+        _ => return Err(bad(cmd, format!("feature {id} is not a surface sketch"))),
+    };
+    let mut sk = sketch_store::read(&doc, id)?.clone();
+    let state = s.model.state();
+    let chart = match doc.surface_attachment(&surface, &state) {
+        solidcraft_doc::surface_sketch::SurfaceAttachment::Healthy { chart, .. } => chart,
+        solidcraft_doc::surface_sketch::SurfaceAttachment::Lost { message } => return Err(EngineError::Other(message)),
+    };
+    let out = f(&mut sk, &mut doc)?;
+    let mut solved = sk.clone();
+    let report = solidcraft_sketch::surface::surface_solve(&mut solved, &*chart).map_err(|refusal| EngineError::Other(refusal.message()))?;
+    sketch_store::checked(&solved)?;
+    sketch_store::write(&mut doc, id, solved)?;
+    s.set_doc(doc);
+    Ok((out, SketchSolve { solved: report.solved(), dof: report.dof, planar_dof: None, wires_solved: None }))
 }
 
 /// A solve's outcome as commands return it: `dof` counts the 3D curves' freedoms too, and a
@@ -561,6 +593,12 @@ pub(super) fn edit_solved<T>(
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
 ) -> Result<(T, Option<SolveReport>)> {
+    // A sketch on a curved face is solved intrinsically in its chart ([`surface_edit_solved`]);
+    // the planar path below must never see one, or its wire/offset/3D special cases would rewrite
+    // the chart-coordinate sketch as a plane.
+    if matches!(s.doc.feature(id).map(|f| &f.kind), Some(solidcraft_doc::FeatureKind::SurfaceSketch { .. })) {
+        return Err(EngineError::Other("a sketch on a curved face is edited through its surface solver, not this planar path".into()));
+    }
     let mut doc = (*s.doc).clone();
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let mut sk = sketch_store::read(&doc, id)?.clone();
@@ -1570,6 +1608,13 @@ fn new_sketch(s: &mut Session, p: &Value) -> Result<CreateResult> {
         Some(_) => return Err(bad(cmd, "`activate_part` must be true or false")),
     };
     let frame = plane_frame(p, cmd)?;
+    // A `{face}` pick on a curved face becomes a sketch on that surface; a flat face keeps the
+    // planar path below.
+    if face::is_face(p)
+        && let Some(pick) = face::surface_pick(s, p, cmd)?
+    {
+        return create_surface_sketch(s, p, pick, cmd);
+    }
     let plane = plane_ref(s, p, cmd)?;
     // On a face of another component's body, `activate_part` activates that component at the
     // picked placement first, as `component.activate` would, and the sketch is made there. It
@@ -1703,6 +1748,51 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
         frame: None,
         note: None,
         activated: None,
+        surface: None,
+        param_warnings: Vec::new(),
+    })
+}
+
+/// A new sketch on a curved face, as `sketch.create` replies when `plane` is a `{face}` pick on
+/// a surface: the chart is built at the pick, the sketch is added as a `SurfaceSketch`, and the
+/// reply carries the chart's origin, axes and tolerance.
+fn create_surface_sketch(s: &mut Session, p: &Value, pick: face::SurfacePick, cmd: &str) -> Result<CreateResult> {
+    let sketching_view = s.requested_sketch_view(p, cmd)?;
+    // The new sketch is inserted at the history marker, after all the evaluated features.
+    let before = entry_point(s, Default::default());
+    let name = str_(p, "name");
+    // The body the pick lies on, cloned so the document can be mutated while it is read.
+    let comp = s.active_component;
+    let body = s.model.state().body(&pick.body).cloned().ok_or_else(|| bad(cmd, format!("no body `{}`", pick.body)))?;
+    let id = s.doc_mut().add_surface_sketch(&body, pick.face, [pick.point.x, pick.point.y, pick.point.z], name)?;
+    if let Some(f) = s.doc_mut().feature_mut(id) {
+        f.component = comp;
+    }
+    s.active_sketch = Some(id);
+    s.sketching_view = Some(sketching_view);
+    s.sketch_entry = Some(SketchEntry { sketch: id, ..before });
+    let (name, surface) = match s.doc.feature(id).map(|f| (&f.name, &f.kind)) {
+        Some((name, solidcraft_doc::FeatureKind::SurfaceSketch { surface, .. })) => (
+            name.clone(),
+            Some(SurfaceChartInfo {
+                origin: surface.chart.origin,
+                u_axis: surface.chart.u_axis,
+                v_axis: surface.chart.v_axis,
+                tolerance: surface.chart.tolerance,
+            }),
+        ),
+        _ => (String::new(), None),
+    };
+    Ok(CreateResult {
+        sketch: id,
+        sketching_view,
+        name,
+        projected: None,
+        attachment: None,
+        frame: None,
+        note: None,
+        activated: None,
+        surface,
         param_warnings: Vec::new(),
     })
 }
