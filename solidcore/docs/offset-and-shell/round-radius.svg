@@ -4,59 +4,60 @@
   <g id="Layer_1" data-name="Layer 1">
     <rect x="0" y="0" width="1100" height="620" fill="#ffffff"/>
     <text transform="matrix(1 0 0 1 30 40)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">Across the edge</tspan></text>
-    <path d="M40 170 L121 170 C236.428 170 330 263.572 330 379 L330 560 L40 560 Z" fill="#f0f0f0"/>
-    <line x1="330" y1="170" x2="81" y2="419" fill="none" stroke="#999999" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 4"/>
+    <path d="M40 170 L231 170 C285.676 170 330 214.324 330 269 L330 560 L40 560 Z" fill="#f0f0f0"/>
+    <line x1="330" y1="170" x2="191" y2="309" fill="none" stroke="#999999" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 4"/>
     <polyline points="40,170 330,170 330,560" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
     <path d="M176 170 C261.052 170 330 238.948 330 324" fill="none" stroke="#555555" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
     <path d="M139.708 118.175 C206.861 106.334 275.568 127.998 323.785 176.215 C372.002 224.432 393.666 293.139 381.825 360.292" fill="none" stroke="#555555" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="8 5"/>
-    <path d="M121 170 C236.428 170 330 263.572 330 379" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M231 170 C285.676 170 330 214.324 330 269" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="176" y1="324" x2="176" y2="170" fill="none" stroke="#999999" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 4"/>
-    <line x1="121" y1="379" x2="330" y2="379" fill="none" stroke="#999999" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 4"/>
+    <line x1="231" y1="269" x2="330" y2="269" fill="none" stroke="#999999" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 4"/>
     <path d="M170 324 L182 324 M176 318 L176 330" fill="none" stroke="#555555" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M115 379 L127 379 M121 373 L121 385" fill="none" stroke="#555555" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M225 269 L237 269 M231 263 L231 275" fill="none" stroke="#555555" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
     <circle cx="284.894" cy="215.106" r="3.5" fill="#555555"/>
-    <circle cx="268.785" cy="231.215" r="3.5" fill="#1f6fb2"/>
+    <circle cx="301.004" cy="198.996" r="3.5" fill="#1f6fb2"/>
     <text transform="matrix(1 0 0 1 338 164)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">C</tspan></text>
     <text transform="matrix(1 0 0 1 60 158)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">top</tspan></text>
     <text transform="matrix(1 0 0 1 342 500)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">side</tspan></text>
     <text transform="matrix(1 0 0 1 184 346)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">axis before</tspan></text>
-    <text transform="matrix(1 0 0 1 11 383)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">axis after</tspan></text>
+    <text transform="matrix(1 0 0 1 241 307)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">axis after</tspan></text>
     <text transform="matrix(1 0 0 1 182 287)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">r</tspan></text>
-    <text transform="matrix(1 0 0 1 245.5 397)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">r + d</tspan></text>
-    <text transform="matrix(1 0 0 1 296.894 211.106)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">M</tspan></text>
-    <text transform="matrix(1 0 0 1 232.785 241.215)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">M&apos;</tspan></text>
+    <text transform="matrix(1 0 0 1 274.5 287)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">r - d</tspan></text>
+    <text transform="matrix(1 0 0 1 258.894 231.106)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">M</tspan></text>
+    <text transform="matrix(1 0 0 1 311.004 190.996)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">M&apos;</tspan></text>
     <text transform="matrix(1 0 0 1 410 300)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">plain offset by d about</tspan></text>
     <text transform="matrix(1 0 0 1 410 316)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">the old axis: crosses</tspan></text>
     <text transform="matrix(1 0 0 1 410 332)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">the top and the side</tspan></text>
     <line x1="407" y1="312" x2="368.418" y2="235.673" fill="none" stroke="#555555" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round"/>
-    <text transform="matrix(1 0 0 1 44 222)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">round of radius r + d,</tspan></text>
+    <text transform="matrix(1 0 0 1 44 222)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">round of radius r - d,</tspan></text>
     <text transform="matrix(1 0 0 1 44 238)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">tangent to both (after)</tspan></text>
-    <line x1="120" y1="210" x2="170.562" y2="179.208" fill="none" stroke="#555555" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="120" y1="210" x2="253.95" y2="175.941" fill="none" stroke="#555555" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round"/>
     <text transform="matrix(1 0 0 1 410 420)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">round of radius r</tspan></text>
     <text transform="matrix(1 0 0 1 410 436)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">(before)</tspan></text>
     <line x1="407" y1="424" x2="322.713" y2="271.329" fill="none" stroke="#555555" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round"/>
-    <text transform="matrix(1 0 0 1 40 590)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">d &gt; 0 on a convex round, drawn five times its size. The axis moves by d sqrt(2) along</tspan></text>
-    <text transform="matrix(1 0 0 1 40 606)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">the bisector; the middle moves from M to M&apos;, (sqrt(2) - 1) d away from C, into the material.</tspan></text>
+    <text transform="matrix(1 0 0 1 40 590)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">d &gt; 0 (out of the body) on a convex round, drawn five times its size. The axis moves by d sqrt(2)</tspan></text>
+    <text transform="matrix(1 0 0 1 40 606)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">along the bisector; the middle moves from M to M&apos;, (sqrt(2) - 1) d towards C, out of the body.</tspan></text>
     <text transform="matrix(1 0 0 1 600 40)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">From above, at one end</tspan></text>
     <polyline points="600,415 975,415 975,100" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-    <rect x="600" y="100" width="165" height="30" fill="#f0f0f0"/>
-    <polyline points="765,130 793,162.64 804.51,176.08 813.28,186.34 820.62,194.95 827.05,202.5 832.81,209.28 838.08,215.49 842.94,221.24 847.48,226.61 851.74,231.67 855.76,236.45 859.57,240.99 863.2,245.32 866.67,249.47 869.98,253.45 873.17,257.28 876.23,260.97 879.18,264.53 882.02,267.98 884.77,271.31 887.42,274.55 889.99,277.69 892.49,280.74 894.9,283.7 897.25,286.59 899.53,289.41 901.75,292.15 903.9,294.83 906,297.44 908.04,300 910.03,302.49 911.97,304.93 913.86,307.31 915.7,309.65 917.5,311.93 919.25,314.17 920.96,316.36 922.63,318.51 924.26,320.61 925.86,322.68 927.41,324.7 928.93,326.69 930.41,328.63 931.86,330.55 933.28,332.42 934.66,334.26 936.02,336.07 937.34,337.85 938.63,339.59 939.89,341.3 941.12,342.98 942.32,344.64 943.5,346.26 944.65,347.86 945.77,349.42 946.87,350.96 947.94,352.48 948.98,353.97 950,355.43 950.99,356.87 951.96,358.28 952.91,359.67 953.84,361.04 954.74,362.38 955.61,363.7 956.47,365 957.3,366.27 958.12,367.53 958.91,368.76 959.68,369.97 960.42,371.16 961.15,372.33 961.86,373.48 962.54,374.61 963.21,375.73 963.86,376.82 964.48,377.89 965.09,378.94 965.68,379.98 966.25,381 966.8,382 967.33,382.98 967.84,383.94 968.33,384.89 968.81,385.82 969.26,386.73 969.7,387.63 970.12,388.51 970.52,389.37 970.91,390.21 971.28,391.04 971.62,391.86 971.96,392.65 972.27,393.44 972.57,394.2 972.85,394.95 973.11,395.69 973.35,396.41 973.58,397.11 973.79,397.8 973.98,398.48 974.16,399.14 974.32,399.79 974.46,400.42 974.59,401.03 974.7,401.64 974.79,402.22 974.87,402.8 974.92,403.36 974.97,403.9 974.99,404.44 975,404.95" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="765" y1="130" x2="600" y2="130" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="600" y="100" width="165" height="180" fill="#f0f0f0"/>
+    <polyline points="765,280 793,302.42 804.51,311.6 813.28,318.56 820.62,324.37 827.05,329.43 832.81,333.95 838.08,338.06 842.94,341.85 847.48,345.36 851.74,348.64 855.76,351.72 859.57,354.62 863.2,357.38 866.67,359.99 869.98,362.48 873.17,364.85 876.23,367.12 879.18,369.29 882.02,371.38 884.77,373.37 887.42,375.29 889.99,377.14 892.49,378.91 894.9,380.62 897.25,382.27 899.53,383.86 901.75,385.38 903.9,386.86 906,388.28 908.04,389.65 910.03,390.97 911.97,392.25 913.86,393.48 915.7,394.67 917.5,395.81 919.25,396.91 920.96,397.98 922.63,399 924.26,399.99 925.86,400.93 927.41,401.85 928.93,402.72 930.41,403.57 931.86,404.37 933.28,405.15 934.66,405.89 936.02,406.6 937.34,407.28 938.63,407.93 939.89,408.54 941.12,409.13 942.32,409.69 943.5,410.21 944.65,410.71 945.77,411.18 946.87,411.62 947.94,412.04 948.98,412.42 950,412.78 950.99,413.11 951.96,413.42 952.91,413.69 953.84,413.94 954.74,414.16 955.61,414.36 956.47,414.53 957.3,414.67 958.12,414.79 958.91,414.88 959.68,414.95 960.42,414.99 961.15,415" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="765" y1="280" x2="600" y2="280" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
     <polyline points="600,205 765,205 975,415" fill="none" stroke="#555555" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="8 5"/>
-    <line x1="765" y1="100" x2="765" y2="130" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="765" y1="100" x2="765" y2="280" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
     <circle cx="765" cy="205" r="3.5" fill="#555555"/>
     <circle cx="975" cy="415" r="3.5" fill="#555555"/>
-    <circle cx="765" cy="130" r="3.5" fill="#1f6fb2"/>
+    <circle cx="765" cy="280" r="3.5" fill="#1f6fb2"/>
     <text transform="matrix(1 0 0 1 622.5 115)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">top</tspan></text>
     <text transform="matrix(1 0 0 1 847.5 130)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">round beside it,</tspan></text>
     <text transform="matrix(1 0 0 1 847.5 145)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">radius r, kept</tspan></text>
     <text transform="matrix(1 0 0 1 622.5 295)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">picked round</tspan></text>
-    <text transform="matrix(1 0 0 1 622.5 310)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">(radius r before, r + d after)</tspan></text>
+    <text transform="matrix(1 0 0 1 622.5 310)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">(radius r before, r - d after)</tspan></text>
     <text transform="matrix(1 0 0 1 675 437)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">side y = -30</tspan></text>
     <text transform="matrix(1 0 0 1 983 355)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">side</tspan></text>
     <text transform="matrix(1 0 0 1 983 370)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">x = 50</tspan></text>
     <text transform="matrix(1 0 0 1 600 520)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Dashed: the top&apos;s edge and the mitre before, one edge</tspan></text>
-    <text transform="matrix(1 0 0 1 600 536)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">of both rounds. Thick: the same edges after; below</tspan></text>
-    <text transform="matrix(1 0 0 1 600 552)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">z = 12 the picked round meets the side x = 50 too.</tspan></text>
+    <text transform="matrix(1 0 0 1 600 536)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">of both rounds. Thick: the same edges after; between</tspan></text>
+    <text transform="matrix(1 0 0 1 600 552)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">z = 12 and z = 40 - (r - d) the side y = -30 meets the</tspan></text>
+    <text transform="matrix(1 0 0 1 600 568)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">round beside it too.</tspan></text>
   </g>
 </svg>

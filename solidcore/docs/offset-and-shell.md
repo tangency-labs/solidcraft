@@ -506,26 +506,31 @@ drop fails or there is no normal at the nearest point, as at a cone's apex).
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
 blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. A named
-face that is itself a round (a fillet of circular section and constant radius between two faces that
-meet at an angle, as `IdentifyFillet` finds it) is not moved: it is taken off and put back at the
-radius of its offset surface, `r + d` where its outward normals point away from its section's centre
-(a round on a convex edge) and `r − d` where they point at it (a fillet in a concave one), so it
-stays tangent to the two faces and its axis moves (`picked_rounds`). Moved onto its offset surface
+face that is itself a clean round (a fillet of circular section and constant radius between two
+faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
+moved: it is taken off and put back at a new radius, `r − d` where its outward normals point away
+from its section's centre (a round on a convex edge) and `r + d` where they point at it (a fillet in
+a concave one), so it stays tangent to the two faces and its axis moves (`picked_rounds`). The face
+moves the way it is dragged: moving it out never takes material off. Moved onto its offset surface
 instead it would keep its axis and reach neither face moved in, and pass through both moved out. The
 rounds that meet it at its ends come off and go back with it at their own sizes, as a mitred group
-does (`with_rounds_at_their_ends`).
+does (`with_rounds_at_their_ends`). Every other named face moves as a face, a blend that is no clean
+round too (of constant chord, a variable radius, a section of higher continuity or no circle, rails
+in pieces, too small to put back, or one `IdentifyFillet` cannot read).
 
-![Left: a section across a convex edge with the sharp corner C. A round of radius r about its axis is tangent to the top and the side; a round of radius r + d about an axis further along the bisector from C is tangent to both too; the offset by d about the old axis, dashed, crosses the top and the side. The middles M and M' of the two rounds lie on the bisector, M' further from C. Right: one end of the round seen from above. The edge where the picked round meets the round beside it, a mitre before, is redrawn after the radius changes, and the top's edge moves back.](offset-and-shell/round-radius.svg)
+![Left: a section across a convex edge with the sharp corner C. A round of radius r about its axis is tangent to the top and the side; the round of radius r − d, for a move d out of the body, about an axis nearer C along the bisector is tangent to both too; the offset by d about the old axis, dashed, crosses the top and the side. The middles M and M' of the two rounds lie on the bisector, M' nearer C, moved out of the body. Right: one end of the round seen from above. The edge where the picked round meets the round beside it, a mitre before, is redrawn after the radius changes, the top's edge moves out towards the side, and between the heights where the two rounds leave their sides the side under the picked round meets the round beside it.](offset-and-shell/round-radius.svg)
 
-*Figure 5. Look at the axis: the round of radius r + d is tangent to the top and the side only
+*Figure 5. Look at the axis: the round of radius r − d is tangent to the top and the side only
 because its axis moves along the bisector; and at the end, the edge both rounds share changes,
 which is why the round beside it comes off and goes back too.*
 
 On a right-angled edge the round of radius `ρ` has its axis `ρ√2` from the sharp corner along the
 bisector and its middle `(√2 − 1) ρ` from it, so the new radius moves the axis by `d√2` and the
-middle by `(√2 − 1) d`. For `d > 0` the middle of a convex round (`ρ = r + d`) moves away from
-the corner and that of a concave one (`ρ = r − d`) towards it: into the material both times,
-against the direction of the move, where the offset surface itself would move it by `d` with it.
+middle by `(√2 − 1) d`. For `d > 0` the middle of a convex round (`ρ = r − d`) moves towards the
+corner and that of a concave one (`ρ = r + d`) away from it: out of the material both times, with
+the direction of the move, as the offset surface would move it, by `(√2 − 1) d` where the offset
+surface moves it by `d`. Where the two faces meet at the angle `α` on the round's side, the middle
+moves `(1 / sin(α/2) − 1) d`.
 
 "Moved no face" is decided face by face against the new surfaces. A new surface is bounded to the
 extent of the face it was offset from, and a face the move grew reaches past it. An analytic one is

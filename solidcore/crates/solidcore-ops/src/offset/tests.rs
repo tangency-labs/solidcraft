@@ -2866,10 +2866,12 @@ fn four_rounds_volume(r: f64) -> f64 {
     integral(0.0, low, section) + integral(low, high, section) + integral(high, 40.0, section)
 }
 
-/// Offset Face on a round changes its radius and keeps it tangent (solidcraft#23043). The
-/// round along y = -30 of [`block_with_four_top_rounds`], radius 28 on a convex edge, moved
-/// by -2 becomes the round of radius 26 between the same top and side, and by +2 the round
-/// of radius 30; its axis moves with the radius. Volumes: [`four_rounds_volume`].
+/// Offset Face on a round changes its radius and keeps it tangent (solidcraft#23043), the
+/// face moving the way it is dragged: a round on a convex edge goes back at r - d. The round
+/// along y = -30 of [`block_with_four_top_rounds`], radius 28, moved by -2 (into the body)
+/// becomes the round of radius 30 between the same top and side, and by +2 (out of it) the
+/// round of radius 26; its axis moves with the radius, and its middle (sqrt 2 - 1) d along
+/// its outward normal, with the move. Volumes: [`four_rounds_volume`].
 ///
 /// The body keeps its 10 faces. With radius 26 the round leaves the side at z = 14, above
 /// the rounds beside it (z = 12), so on each end the side y = -30 meets the round beside
@@ -2878,19 +2880,19 @@ fn four_rounds_volume(r: f64) -> f64 {
 /// that meets the moved round along a short arc: 2 and 2 more again.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle and face pick, not ops geometry
-fn a_picked_round_takes_the_radius_of_its_offset_and_stays_tangent() {
+fn a_picked_round_changes_its_radius_with_the_move_and_stays_tangent() {
     all_fixes();
     let on_round = 28.0 * det::sin(PI / 4.0);
     let at = [0.0, -2.0 - on_round, 12.0 + on_round];
     let b = block_with_four_top_rounds();
     assert!(rel(volume(&b), four_rounds_volume(28.0)) < 1e-9);
     assert_eq!(b.counts().unwrap(), [10, 20, 12]);
-    moved_to(&b, &[at], -2.0, four_rounds_volume(26.0), [10, 22, 14]);
+    moved_to(&b, &[at], -2.0, four_rounds_volume(30.0), [10, 22, 14]);
     let b = block_with_four_top_rounds();
-    moved_to(&b, &[at], 2.0, four_rounds_volume(30.0), [10, 22, 14]);
+    moved_to(&b, &[at], 2.0, four_rounds_volume(26.0), [10, 22, 14]);
 }
 
-/// [`a_picked_round_takes_the_radius_of_its_offset_and_stays_tangent`] on the body read back
+/// [`a_picked_round_changes_its_radius_with_the_move_and_stays_tangent`] on the body read back
 /// from its record, as an application holds it (its straight edges lines by definition, its
 /// tolerance the record's): the same two bodies.
 #[test]
@@ -2900,7 +2902,7 @@ fn a_picked_round_on_a_body_read_from_its_record_changes_its_radius_the_same() {
     let on_round = 28.0 * det::sin(PI / 4.0);
     let at = [0.0, -2.0 - on_round, 12.0 + on_round];
     let (record, _) = block_with_four_top_rounds().to_record().unwrap();
-    for (d, r) in [(-2.0, 26.0), (2.0, 30.0)] {
+    for (d, r) in [(-2.0, 30.0), (2.0, 26.0)] {
         let (b, _) = Body::from_record(&record, true).unwrap();
         moved_to(&b, &[at], d, four_rounds_volume(r), [10, 22, 14]);
     }
@@ -2937,17 +2939,18 @@ fn on_the_concave_fillet() -> [f64; 3] {
     [50.0, 40.0 - s, 30.0 - s]
 }
 
-/// A picked fillet in a concave edge takes the radius of its offset too, `r - d`: its
-/// outward normals point at its axis. [`l_prism_with_a_concave_fillet`] (radius 10) by +2
-/// becomes the fillet of radius 8 between the same two faces, by -2 the fillet of radius 12;
-/// the body keeps its 9 faces, 21 edges and 14 vertices. Volumes: [`l_prism_volume`].
+/// A picked fillet in a concave edge changes its radius with the move too, `r + d`: its
+/// outward normals point at its axis, and its middle moves (sqrt 2 - 1) d along them.
+/// [`l_prism_with_a_concave_fillet`] (radius 10) by +2 (out of the body) becomes the fillet
+/// of radius 12 between the same two faces, by -2 the fillet of radius 8; the body keeps its
+/// 9 faces, 21 edges and 14 vertices. Volumes: [`l_prism_volume`].
 #[test]
-fn a_picked_concave_fillet_takes_the_radius_of_its_offset_and_stays_tangent() {
+fn a_picked_concave_fillet_changes_its_radius_with_the_move_and_stays_tangent() {
     all_fixes();
     let b = l_prism_with_a_concave_fillet();
     assert!(rel(volume(&b), l_prism_volume(100.0, 10.0)) < 1e-9);
     assert_eq!(b.counts().unwrap(), [9, 21, 14]);
-    for (d, r) in [(2.0, 8.0), (-2.0, 12.0)] {
+    for (d, r) in [(2.0, 12.0), (-2.0, 8.0)] {
         let b = l_prism_with_a_concave_fillet();
         moved_to(
             &b,
@@ -2961,7 +2964,7 @@ fn a_picked_concave_fillet_takes_the_radius_of_its_offset_and_stays_tangent() {
 
 /// A pick of a round and a plane: the plane moves and the round changes its radius. The
 /// fillet of [`l_prism_with_a_concave_fillet`] and the end x = 100 it ends on, by +2: the
-/// prism is 102 long and the fillet, which runs on along the moved end, has radius 8. The
+/// prism is 102 long and the fillet, which runs on along the moved end, has radius 12. The
 /// same 9 faces, 21 edges and 14 vertices.
 #[test]
 fn a_picked_fillet_and_the_end_it_ends_on_move_together() {
@@ -2972,28 +2975,28 @@ fn a_picked_fillet_and_the_end_it_ends_on_move_together() {
         &b,
         &[on_the_concave_fillet(), end],
         2.0,
-        l_prism_volume(102.0, 8.0),
+        l_prism_volume(102.0, 12.0),
         [9, 21, 14],
     );
 }
 
 /// A picked round whose new radius would be zero is refused as an offset that collapses,
 /// naming the face, the distance and the radius it reaches: the fillet of
-/// [`l_prism_with_a_concave_fillet`] (radius 10) by +10 has the radius 10 - 10 = 0, and the
-/// body is left as it was.
+/// [`l_prism_with_a_concave_fillet`] (radius 10) by -10 (into the body) has the radius
+/// 10 + (-10) = 0, and the body is left as it was.
 #[test]
 fn a_picked_fillet_moved_by_its_radius_is_refused() {
     all_fixes();
     let b = l_prism_with_a_concave_fillet();
     let o = order(&b);
     let f = through(&b, &o, on_the_concave_fillet());
-    match offset_faces(&b, &o, &[f], 10.0) {
+    match offset_faces(&b, &o, &[f], -10.0) {
         Err(Error::OffsetRefused {
             face: Some(named),
             why: crate::OffsetRefusal::Collapses { distance, radius },
         }) => {
             assert_eq!(named, f);
-            assert_eq!(distance, 10.0);
+            assert_eq!(distance, -10.0);
             assert!((radius - 10.0).abs() < 1e-9, "{radius}");
         }
         other => panic!("{other:?}"),
@@ -3025,8 +3028,8 @@ fn l_prism_with_a_pad_on_its_top_round() -> Body {
 /// top's round follows the top and goes back on after, as without a picked round, and the
 /// picked fillet changes its radius. [`l_prism_with_a_pad_on_its_top_round`], its top and
 /// its fillet (radius 10) by +2: the top at z = 42 with the round of 4 along y = 0, the pad
-/// standing on z = 42 with its top where it was, 3 high, and the fillet of radius 8. Its
-/// section is 60 x 42 less 30 x 22, plus the fillet's (1 - pi/4) 8², less the round's
+/// standing on z = 42 with its top where it was, 3 high, and the fillet of radius 12. Its
+/// section is 60 x 42 less 30 x 22, plus the fillet's (1 - pi/4) 12², less the round's
 /// (1 - pi/4) 4², along 100; the pad adds 20 x 9 x 3. The same 16 faces, 40 edges and 26
 /// vertices.
 #[test]
@@ -3039,13 +3042,45 @@ fn a_picked_fillet_moves_with_a_top_a_pad_stands_on_over_its_round() {
     assert!(rel(volume(&b), before) < 1e-9, "{} vs {before}", volume(&b));
     assert_eq!(b.counts().unwrap(), [16, 40, 26]);
     let after =
-        100.0 * (60.0 * 42.0 - 30.0 * 22.0 + (1.0 - PI / 4.0) * (64.0 - 16.0)) + 20.0 * 9.0 * 3.0;
+        100.0 * (60.0 * 42.0 - 30.0 * 22.0 + (1.0 - PI / 4.0) * (144.0 - 16.0)) + 20.0 * 9.0 * 3.0;
     moved_to(
         &b,
         &[top, on_the_concave_fillet()],
         2.0,
         after,
         [16, 40, 26],
+    );
+}
+
+/// A picked blend that is no clean round moves as a face, as it did before rounds were
+/// recognised (solidcraft#23043): Offset Face refuses no face it moved before. The step
+/// z = 20 of [`l_prism_with_a_concave_fillet`] split by the plane x = 50 leaves the fillet's
+/// contact line on it in two pieces on two faces, so the fillet cannot be taken off and put
+/// back. Picked alone and moved +2, its face goes onto its offset surface, the cylinder of
+/// radius 8 about the same axis y = 40, z = 30, 2 short of the wall y = 30 and of the step,
+/// and walls on the planes z = 30 (y 30 to 32) and y = 40 (z 20 to 22) close the gaps. In
+/// the square y 30 to 40, z 20 to 30 the body then lacks the quarter disc of radius 8 about
+/// the axis, where it lacked the one of 10: the section is the L's 1 800 plus 100 - 16 pi,
+/// along 100. Counts: the split prism has 10 faces, 24 edges (the split's edge on the step
+/// and the two edges it cuts in two) and 16 vertices; the wall's gap is closed by one face,
+/// with an edge to the moved fillet and one on each end (2 vertices), and the step's by one
+/// face for each piece of the contact line, each with an edge to the moved fillet and one on
+/// its end of the prism, and an edge between the two at x = 50 (3 vertices): 13, 32, 21.
+#[test]
+fn a_picked_blend_that_cannot_be_put_back_moves_as_a_face() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    let plane = ([50.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let b = split_by_plane(&b, [50.0, 50.0, 20.0], plane);
+    assert!(rel(volume(&b), l_prism_volume(100.0, 10.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [10, 24, 16]);
+    let section = 60.0 * 40.0 - 30.0 * 20.0 + 100.0 - 16.0 * PI;
+    moved_to(
+        &b,
+        &[on_the_concave_fillet()],
+        2.0,
+        100.0 * section,
+        [13, 32, 21],
     );
 }
 
