@@ -742,7 +742,7 @@ pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool) -> Result<
         return Err(Error::Argument);
     }
     let all: Vec<Profile> = sections.iter().flatten().cloned().collect();
-    making("smlib_loft", |k| {
+    let error = match making("smlib_loft", |k| {
         let curves = match parse(k, &all) {
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
@@ -759,7 +759,30 @@ pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool) -> Result<
             Ok(r) => finish(r.brep, cap),
             Err(e) => Ok(Err(status(e))),
         }
-    })
+    }) {
+        Ok(body) => return Ok(body),
+        Err(error) => error,
+    };
+    // The legacy skin cannot make a wall between exactly matching line segments. Retry
+    // that case through solidcore-ops, which can omit the collapsed wall and stitch the caps.
+    if cap
+        && matches!(error, Error::Status(code) if code == solidcore::error::SM_ERR)
+        && let [first, second] = sections
+        && first.len() == second.len()
+        && first.iter().chain(second).all(|curve| matches!(curve, Profile::Line { .. }))
+        && first
+            .iter()
+            .zip(second)
+            .any(|(a, b)| matches!((a, b), (Profile::Line { start: a0, end: a1 }, Profile::Line { start: b0, end: b1 }) if a0 == b0 && a1 == b1))
+    {
+        let sections = [ops_curves(first), ops_curves(second)];
+        match super::call::ops_as("smlib_loft_shared_edge", &[], sweep_error, || solidcore_ops::sweep::loft(&sections, degree, cap)) {
+            Ok(body) => return Ok(body),
+            Err(e @ Error::Cancelled(_)) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Err(error)
 }
 
 /// `planar_loft`: a loft of two sections of lines in equal number, each running round one loop,

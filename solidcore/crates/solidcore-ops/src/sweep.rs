@@ -2362,11 +2362,10 @@ fn skinned_loft(
 /// whose every side (a line of the first section, its partner in the second and the lines
 /// between their ends) is flat: the sides as planar faces on their lines and, with `cap`, the
 /// sections as the caps, stitched and oriented. A side between parallel lines of different
-/// lengths (a tapered duct) is a planar trapezoid, which the skin would make a bilinear
-/// B-spline surface. `None` for any other loft, or where the kernel does not prove a section
-/// closed, a side's lines apart (more than 1e-9) or its fourth corner on the plane of the other
-/// three (the kernel's [`path::point_off_plane_of`] at 1e-9 of its size), or where the planar
-/// faces do not build or stitch: the skin takes it.
+/// lengths is a planar trapezoid. For a solid whose sections share an edge exactly, omit the
+/// collapsed wall and stitch the caps along that edge. The walls ending there are triangles.
+/// `None` if the sections are open, a nonzero side edge is too short, a quadrilateral fails
+/// the existing planarity test, or the planar faces do not build or stitch: the skin takes it.
 fn planar_sides(
     k: &mut Kernel,
     counts: &[usize],
@@ -2398,6 +2397,9 @@ fn planar_sides(
         top.push(c.ends(k)?.start);
     }
     let corner = |pts: &[Point3], i: usize| pts.get(i % n0).copied();
+    let mut walls = Vec::with_capacity(n0);
+    let mut shared_edge = false;
+    let mut triangular_wall = false;
     for i in 0..n0 {
         let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
             corner(&bottom, i),
@@ -2407,19 +2409,39 @@ fn planar_sides(
         ) else {
             return Ok(None);
         };
-        // each side's lines apart, and its fourth corner on the plane of the other three
-        let (Ok(s0), Ok(s1), Ok(s2), Ok(_)) = (
-            directed::segment_apart(a0, a1, 1e-9),
-            directed::segment_apart(a1, b1, 1e-9),
-            directed::segment_apart(b1, a0, 1e-9),
-            directed::segment_apart(b1, b0, 1e-9),
-        ) else {
-            return Ok(None);
+        let wall = match (a0 == b0, a1 == b1) {
+            (true, true) => {
+                shared_edge = true;
+                continue;
+            }
+            (true, false) => {
+                triangular_wall = true;
+                vec![a0, a1, b1]
+            }
+            (false, true) => {
+                triangular_wall = true;
+                vec![a0, a1, b0]
+            }
+            (false, false) => vec![a0, a1, b1, b0],
         };
-        let triangle = [KCurve::from(s0), KCurve::from(s1), KCurve::from(s2)];
-        if path::point_off_plane_of(k, &triangle, b0, 1e-9).ok() != Some(Verdict::No) {
-            return Ok(None);
+        if let [p, q, r, s] = wall.as_slice() {
+            let (Ok(a), Ok(b), Ok(c), Ok(_)) = (
+                directed::segment_apart(*p, *q, 1e-9),
+                directed::segment_apart(*q, *r, 1e-9),
+                directed::segment_apart(*r, *p, 1e-9),
+                directed::segment_apart(*r, *s, 1e-9),
+            ) else {
+                return Ok(None);
+            };
+            let triangle = [KCurve::from(a), KCurve::from(b), KCurve::from(c)];
+            if path::point_off_plane_of(k, &triangle, *s, 1e-9).ok() != Some(Verdict::No) {
+                return Ok(None);
+            }
         }
+        walls.push(wall);
+    }
+    if walls.is_empty() || (shared_edge && !cap) || (triangular_wall && !shared_edge) {
+        return Ok(None);
     }
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     let region = b.infinite_region();
@@ -2442,16 +2464,8 @@ fn planar_sides(
             face(b, fenv, &bottom)?;
             face(b, fenv, &top)?;
         }
-        for i in 0..n0 {
-            let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
-                corner(&bottom, i),
-                corner(&bottom, i + 1),
-                corner(&top, i),
-                corner(&top, i + 1),
-            ) else {
-                return Err(Error::Argument);
-            };
-            face(b, fenv, &[a0, a1, b1, b0])?;
+        for wall in &walls {
+            face(b, fenv, wall)?;
         }
         Ok(())
     });
@@ -2462,6 +2476,11 @@ fn planar_sides(
         return Ok(None);
     }
     b.refresh_cached_topology();
+    if shared_edge {
+        return Ok(finish_proved(k, b, Expect::SOLID)?
+            .ok()
+            .map(|(body, _)| Ok(body)));
+    }
     finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }).map(Some)
 }
 
