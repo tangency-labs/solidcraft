@@ -12106,10 +12106,7 @@ fn named_body(st: &ModelState, name: &str, p: Vec3) -> Option<usize> {
             hits.push((i, hit.on_point));
         } else if let Some(pieces) = crate::name_lookup::recover_split_edge(b, name, p) {
             let on_point = pieces.iter().any(|hit| {
-                kernel::edge_distance(&b.body, hit.edge, p)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|distance| distance <= crate::name_lookup::pick_reach(b))
+                kernel::edge_distance(&b.body, hit.edge, p).ok().flatten().is_some_and(|distance| distance <= crate::name_lookup::pick_reach(b))
             });
             hits.push((i, on_point));
         }
