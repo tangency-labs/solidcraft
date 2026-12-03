@@ -534,6 +534,7 @@ pub(crate) fn finish_shared(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if !shown(app) || !app.agent_chat.open {
         app.agent_chat.keyboard_owned = false;
+        #[cfg(not(target_arch = "wasm32"))]
         app.agent_chat.quote_anchor.clear();
         app.agent_chat.hover.clear();
         app.agent_chat.model_changes_shown = None;
@@ -541,6 +542,7 @@ pub(crate) fn finish_shared(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if app.agent_chat.panel_rect.is_none() {
         app.agent_chat.keyboard_owned = false;
+        #[cfg(not(target_arch = "wasm32"))]
         app.agent_chat.quote_anchor.clear();
         // Not drawn this frame: nothing in it is under the pointer.
         app.agent_chat.hover.clear();
