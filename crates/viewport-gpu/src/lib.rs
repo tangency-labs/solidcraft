@@ -199,7 +199,7 @@ pub fn buffer_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, con
 
 /// The D3D12 shader compiler every wgpu instance starts with (#6756). `WGPU_DX12_COMPILER` names
 /// one as wgpu reads it; unset, `auto` or a value wgpu does not know leave the choice to this
-/// crate: DXC from the `dxcompiler.dll` beside the program, by its full path, else FXC.
+/// crate: DXC from a complete `dxcompiler.dll`/`dxil.dll` pair beside the program, else FXC.
 /// wgpu's own `auto` loads `dxcompiler.dll` by name, so Windows takes the first one on `PATH`,
 /// whichever program put it there, and DXC 1.8.2505 from such folders (Obsidian's, NVIDIA SDK
 /// Manager's) crashed every start. `WGPU_DX12_COMPILER=dxc` still loads it that way. Looked up
@@ -223,12 +223,19 @@ fn dx12_compiler_for(setting: Option<&str>, beside_program: Option<std::path::Pa
     }
 }
 
-/// The `dxcompiler.dll` in the program's own folder, if there is one.
+/// A bundled DXC needs its signing library too: without dxil.dll, D3D12 rejects the
+/// unsigned shaders during device creation (including WARP in safe mode).
 #[cfg(not(target_arch = "wasm32"))]
 fn dxc_beside_program() -> Option<std::path::PathBuf> {
     let program = std::env::current_exe().ok()?;
-    let dll = program.parent()?.join("dxcompiler.dll");
-    dll.is_file().then_some(dll)
+    bundled_dxc(program.parent()?, |path| path.is_file())
+}
+
+/// Check both files in the same directory; never search PATH for a signing library.
+#[cfg(not(target_arch = "wasm32"))]
+fn bundled_dxc(directory: &std::path::Path, is_file: impl Fn(&std::path::Path) -> bool) -> Option<std::path::PathBuf> {
+    let compiler = directory.join("dxcompiler.dll");
+    (is_file(&compiler) && is_file(&directory.join("dxil.dll"))).then_some(compiler)
 }
 
 /// wgpu's instance settings from the environment, with the D3D12 shader compiler chosen here

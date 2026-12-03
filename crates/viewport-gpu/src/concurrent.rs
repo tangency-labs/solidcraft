@@ -157,6 +157,26 @@ mod tests {
     }
 
     #[test]
+    fn d3d12_requires_the_bundled_dxil_signing_library() {
+        let directory = std::path::Path::new("app");
+        for compiler_present in [false, true] {
+            for validator_present in [false, true] {
+                let bundled = crate::bundled_dxc(directory, |path| {
+                    (compiler_present && path == directory.join("dxcompiler.dll"))
+                        || (validator_present && path == directory.join("dxil.dll"))
+                });
+                assert_eq!(bundled.is_some(), compiler_present && validator_present);
+                let chosen = crate::dx12_compiler_for(None, bundled);
+                if compiler_present && validator_present {
+                    assert!(matches!(chosen, wgpu::Dx12Compiler::DynamicDxc { .. }));
+                } else {
+                    assert!(matches!(chosen, wgpu::Dx12Compiler::Fxc));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn d3d12_never_loads_a_dxcompiler_found_on_path_unless_asked_to() {
         let beside = || Some(std::path::PathBuf::from(r"C:\Program Files\App\dxcompiler.dll"));
         let is_fxc = |c: &wgpu::Dx12Compiler| matches!(c, wgpu::Dx12Compiler::Fxc);

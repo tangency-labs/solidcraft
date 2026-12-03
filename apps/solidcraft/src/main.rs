@@ -2753,6 +2753,9 @@ fn software_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 fn wgpu_options(cpu: bool, preference: Option<&str>) -> eframe::egui_wgpu::WgpuConfiguration {
     let mut options = eframe::egui_wgpu::WgpuConfiguration::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        // Use the same compiler policy as headless devices, including safe-mode WARP.
+        // wgpu's Auto can otherwise load an incomplete DXC installation from PATH.
+        setup.instance_descriptor.backend_options.dx12.shader_compiler = solidcraft_viewport_gpu::dx12_compiler();
         let env_set = std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty());
         if let Some(backends) = startup::window_backends(cfg!(target_os = "windows"), env_set, cpu, preference) {
             solidcraft_engine::note!("SolidCraft graphics: starting {backends:?}");
@@ -3651,6 +3654,17 @@ mod msaa_tests {
     /// choice of API names the backends. The device request is egui-wgpu's with
     /// `window_device_request`'s targeted changes (limits clamping, adapter sample counts, and
     /// 32-bit float depth with stencil where offered; tested in viewport-gpu).
+    #[test]
+    fn window_and_safe_mode_use_the_shared_shader_compiler() {
+        let expected = format!("{:?}", solidcraft_viewport_gpu::dx12_compiler());
+        for cpu in [false, true] {
+            let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = super::wgpu_options(cpu, None).wgpu_setup else {
+                panic!("eframe creates its device")
+            };
+            assert_eq!(format!("{:?}", setup.instance_descriptor.backend_options.dx12.shader_compiler), expected);
+        }
+    }
+
     #[test]
     fn the_window_uses_eframes_own_wgpu_setup() {
         let stock = eframe::egui_wgpu::WgpuConfiguration::default();
