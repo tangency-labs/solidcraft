@@ -1022,6 +1022,25 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     imp::thicken(body, thickness, symmetric)
 }
 
+/// A symmetric thicken, as [`thicken`] makes it, and a history over `[body, body]` that gives
+/// its two skins distinct origins (the skin behind each source face comes from operand 1), for
+/// the document to name them apart. `None` for the history when the skins can't be told apart;
+/// the body's own history then still names everything but the skins.
+pub fn thicken_symmetric_sided(body: &Body, thickness: f64) -> Result<(Body, Option<History>)> {
+    body.require_brep("thicken")?;
+    if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(body.kernel_record()) {
+        return Err(invalid(format!(
+            "not supported yet: thickening a sheet whose faces face different ways (faces {a} and {b}): turn them to one side with Reverse Normal first"
+        )));
+    }
+    let (wall, sided) = crate::offset_backend::thicken_symmetric_sided(body, thickness)?;
+    let sided = sided.filter(|h| {
+        use crate::history::BodyHistory as _;
+        h.check(&wall, &[body, body]).is_ok()
+    });
+    Ok((wall, sided))
+}
+
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
 /// to keep both offset skins whole and remove the common source skin.
 pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, History)> {

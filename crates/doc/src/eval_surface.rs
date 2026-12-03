@@ -252,6 +252,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     Traced { body, lineage, recipe: None }
                 } else if halves {
                     trace_half_walls(&source, t)?
+                } else if *symmetric && !refined_form {
+                    // Both skins of a direct symmetric wall share one origin; the side-aware
+                    // history names them apart, so a sketch or feature can attach to either.
+                    let (wall, sided) = kernel::thicken_symmetric_sided(&source.body, t)?;
+                    let lineage =
+                        sided.and_then(|h| source.lineage.as_ref().and_then(|input| crate::lineage::Lineage::from_history(h, &[input, input])));
+                    match lineage {
+                        Some(lineage) => Traced { body: wall, lineage: Some(lineage), recipe: None },
+                        None => Traced::step(wall, &[&source]),
+                    }
                 } else {
                     let thickened = kernel::thicken(&source.body, t, *symmetric)?;
                     if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {

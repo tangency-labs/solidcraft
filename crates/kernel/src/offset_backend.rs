@@ -385,6 +385,63 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     Ok(r.with_checked_history(h, &record::counts(&[b])))
 }
 
+/// [`thicken`] half each way, with a second history over `[b, b]` that tells the two skins
+/// apart: each skin is the offset of its source face, the one on the face's normal side from
+/// operand 0 and the one behind it from operand 1. The first history gives both skins the
+/// same origin, so neither has a name of its own. `None` when a source face doesn't have one
+/// skin on each side.
+pub(crate) fn thicken_symmetric_sided(b: &Body, thickness: f64) -> Result<(Body, Option<History>)> {
+    let wall = thicken(b, thickness, true)?;
+    let sided = wall.history().cloned().and_then(|h| sided_skins(&wall, b, h, thickness.abs() / 2.0));
+    Ok((wall, sided))
+}
+
+/// `h` (over `[input]`, a symmetric thicken's) over `[input, input]`, with each skin behind
+/// its source face (against the face's normal, `distance` from it) offset from operand 1, and
+/// the edges of those skins named again from their faces.
+fn sided_skins(result: &Body, input: &Body, mut h: History, distance: f64) -> Option<History> {
+    let chord = (input.size().max(result.size()) * 1e-3).min(distance / 8.0).max(1e-6);
+    let source = input.mesh(&crate::MeshTolerance::chord(chord)).ok()?;
+    let made = result.mesh(&crate::MeshTolerance::chord(chord)).ok()?;
+    let at = |mesh: &solidcraft_geom::Mesh, face: usize| -> Vec<[Vec3; 3]> {
+        mesh.triangles.iter().zip(&mesh.tri_face).filter(|(_, t)| **t as usize == face).filter_map(|(t, _)| mesh.tri(t)).collect()
+    };
+    let mut behind = vec![false; h.faces.len()];
+    let mut sides: BTreeMap<usize, [usize; 2]> = BTreeMap::new();
+    for (i, f) in h.faces.iter().enumerate() {
+        let [FaceOrigin::Offset { operand: 0, face }] = f.origins[..] else { continue };
+        let tris = at(&made, i);
+        let p = tris.iter().max_by(|x, y| area(x).total_cmp(&area(y))).map(|[a, b, c]| (*a + *b + *c) * (1.0 / 3.0))?;
+        let (q, [a, b, c]) = at(&source, face)
+            .into_iter()
+            .map(|t| (solidcraft_geom::compare::closest_on_triangle(p, t[0], t[1], t[2]), t))
+            .min_by(|x, y| x.0.dist(p).total_cmp(&y.0.dist(p)))?;
+        let normal = (b - a).cross(c - a).normalized()?;
+        let side = (p - q).dot(normal);
+        if side.abs() < distance / 2.0 {
+            return None;
+        }
+        behind[i] = side < 0.0;
+        sides.entry(face).or_default()[usize::from(behind[i])] += 1;
+    }
+    if sides.is_empty() || sides.values().any(|[front, back]| *front == 0 || *back == 0) {
+        return None;
+    }
+    h.operands = 2;
+    for (f, back) in h.faces.iter_mut().zip(&behind) {
+        if let ([FaceOrigin::Offset { face, .. }], true) = (&f.origins[..], *back) {
+            f.origins = vec![FaceOrigin::Offset { operand: 1, face: *face }];
+        }
+    }
+    let faces = h.faces.clone();
+    for e in &mut h.edges {
+        if e.faces.iter().any(|f| behind.get(*f).copied().unwrap_or(false)) {
+            e.origins = record::meeting(&e.faces, &faces);
+        }
+    }
+    Some(h)
+}
+
 /// [`crate::offset_solid`] through SMLib: the closed solid `b` grown by `distance` along its
 /// faces' outward normals (negative: shrunk), the convex edges extended or (`round`) rounded with
 /// `distance` as the radius. Each moved face is the face itself, moved (Modified); a round SMLib
