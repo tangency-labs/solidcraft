@@ -1769,7 +1769,9 @@ mod tests {
         let refused = h.call("ui.prefs", json!({"send_slicer": "cura"}));
         assert_eq!(refused["ok"], json!(false), "{refused}");
         // Send to Slicer and Open in EasyPrint both start on the organization's slicer, greyed out and
-        // noted; it stays when it is not installed, and sending keeps the person's own choice.
+        // noted; it stays when it is not installed, and sending keeps the person's own choice. On a
+        // machine with installs of it, the dialog starts on one of them (`orca#<install>`).
+        let installed: Vec<String> = solidcraft_engine::slicers::detect().into_iter().filter(|s| s.base_id() == "orca").map(|s| s.id).collect();
         let _language = solidcraft_ui_text::scope("en");
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
         for id in ["file.send_to_slicer", "file.open_in_easyprint"] {
@@ -1777,7 +1779,11 @@ mod tests {
             h.app.start(id);
             h.frames(3);
             let Some(crate::dialogs::Kind::SaveMesh(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("{id}: no dialog") };
-            assert_eq!(k.slicer, "orca", "{id}");
+            if installed.is_empty() {
+                assert_eq!(k.slicer, "orca", "{id}");
+            } else {
+                assert!(installed.contains(&k.slicer), "{id}: {} is not one of {installed:?}", k.slicer);
+            }
             assert!(h.widget("Set by your organization").is_some(), "{id}: the dialog says who set the slicer");
         }
         assert_eq!(saved(&h.app)["send_slicer"], json!("prusa"));
