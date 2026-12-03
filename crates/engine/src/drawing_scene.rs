@@ -2368,8 +2368,9 @@ pub struct Cache {
     shown: Option<(Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>)>,
     /// The bodies the views out of date have prepared for their exact lines, and the meshes they
     /// drew the others from, lent from each view's job to the next while views wait, so a sheet's
-    /// views prepare each body once (#25781). Dropped with the last of them: they are only of use
-    /// to a view still to draw.
+    /// views prepare each body once (#25781). Once no view waits the meshes go
+    /// ([`PreparedBodies::rest`]); the rest serves a view drawn again from the same model state, at
+    /// another scale or in another style, until the model changes.
     prepared: Option<Box<PreparedBodies>>,
     last: Option<Assembled>,
     /// The world state a deferred drawing may draw from: its last [`update`].
@@ -3368,8 +3369,10 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
     if let Some((id, view, _)) = on.iter().find(|(id, view, _)| !s.drawing_scenes.fresh(*id, state, view)) {
         return Some(Next::View(*id, view));
     }
-    // No view left to draw: nothing would borrow the prepared bodies.
-    s.drawing_scenes.prepared = None;
+    // No view left to draw: the meshes go, and what a view drawn again can still use stays.
+    if let Some(prepared) = &mut s.drawing_scenes.prepared {
+        prepared.rest();
+    }
     let stale = s.drawing_scenes.stale_dimensions(d, on, state, &Lettering::of(s, d), s.revision);
     if !stale.is_empty() {
         return Some(Next::Dimensions(stale));
@@ -3596,10 +3599,11 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
             Err(why) => (designed(s), Some(why), None, None),
         }
     };
-    // Bodies prepared for another world state are of no use to any view now. A view of another
-    // state of the design borrows none, and leaves them for the next view that can.
-    let lent = if placed { s.drawing_scenes.prepared.take().filter(|prepared| prepared.is_of(&state)) } else { None };
-    let prepared = lent.unwrap_or_default();
+    // What was prepared of another world state serves this one as far as its bodies are the same
+    // ([`PreparedBodies::carry`]). A view of another state of the design borrows none, and leaves
+    // them for the next view that can.
+    let mut prepared = if placed { s.drawing_scenes.prepared.take() } else { None }.unwrap_or_default();
+    prepared.carry(&state);
     let ticket = Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, lettering };
     ViewJob { copy, refused, later, placed, drawing: d.clone(), ticket, shown, prepared }
 }
