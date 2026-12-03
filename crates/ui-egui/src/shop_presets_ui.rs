@@ -88,7 +88,7 @@ fn select(app: &mut SolveApp, id: &str) {
 
 /// The presets section's state, kept with the Shop Check window.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Panel {
+pub struct Panel {
     /// The name being typed for a new preset, while it is asked for.
     naming: Option<String>,
     confirming_delete: bool,
