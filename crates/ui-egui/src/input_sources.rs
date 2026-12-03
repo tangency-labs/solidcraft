@@ -283,7 +283,29 @@ impl Pointers {
         let finger_cancel = !pen
             && frame.events.iter().any(|e| e.source == Source::Touch && e.is_primary && e.phase == Phase::Cancel)
             && raw.events.iter().any(|e| matches!(e, Event::PointerGone));
-        if !frame.native_touch_pointer || !(frame.lost || pen || finger_cancel) {
+        if !frame.native_touch_pointer {
+            return false;
+        }
+        if !(frame.lost || pen || finger_cancel) {
+            // egui-winit releases at its last cursor move, not the touch's final position.
+            // Match only its Touch End -> Primary Up -> PointerGone mirror. Consume every
+            // typed lift in order, including secondary fingers, since an id can be reused.
+            let mut lifts = std::collections::HashMap::<i64, std::collections::VecDeque<bool>>::new();
+            for event in frame.events.iter().filter(|e| e.source == Source::Touch && e.phase == Phase::Up) {
+                lifts.entry(event.id).or_default().push_back(event.is_primary);
+            }
+            for index in 0..raw.events.len() {
+                let Some(Event::Touch { id, phase: egui::TouchPhase::End, pos, .. }) = raw.events.get(index) else { continue };
+                let id = i64::from_ne_bytes(id.0.to_ne_bytes());
+                let primary = lifts.get_mut(&id).and_then(std::collections::VecDeque::pop_front);
+                let Some(sample) = (Sample { pos: *pos, ..Default::default() }).sanitized() else { continue };
+                if primary == Some(true)
+                    && matches!(raw.events.get(index + 2), Some(Event::PointerGone))
+                    && let Some(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. }) = raw.events.get_mut(index + 1)
+                {
+                    *pos = sample.pos;
+                }
+            }
             return false;
         }
         // egui 0.37 carries modifier changes as events. Preserve the state at each native
@@ -738,6 +760,45 @@ mod tests {
         let _ = ctx.run_ui(raw, |_| {});
         assert!(!pointers.pen_down());
         assert!(!ctx.input(|input| input.pointer.primary_down() || input.pointer.any_click()));
+    }
+
+    #[test]
+    fn native_finger_lifts_correct_only_their_own_pointer_release() {
+        let ctx = egui::Context::default();
+        let pointers = Pointers::default();
+        for native in [false, true] {
+            let mut input = PointerFrame { native_touch_pointer: native, ..Default::default() };
+            let mut raw = egui::RawInput::default();
+            let release = Event::PointerButton { pos: P, button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::SHIFT };
+            // A secondary finger lifts before the id is reused by a primary finger. The last
+            // pair is a real mouse release following a touch, with no native PointerGone.
+            for (primary, at, gone) in [
+                (false, P + vec2(10.0, 0.0), true),
+                (true, P + vec2(20.0, 0.0), true),
+                (true, pos2(f32::NAN, 0.0), true),
+                (true, P + vec2(30.0, 0.0), false),
+            ] {
+                let mut lift = PointerEvent::new(Source::Touch, 7, Phase::Up, P, 0.0);
+                lift.is_primary = primary;
+                input.push(lift);
+                raw.events.push(Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(7),
+                    phase: egui::TouchPhase::End,
+                    pos: at,
+                    force: None,
+                });
+                raw.events.push(release.clone());
+                if gone {
+                    raw.events.push(Event::PointerGone);
+                }
+            }
+            assert!(!pointers.native_pen_pointer(&ctx, &mut raw, &input));
+            let releases: Vec<_> = raw.events.iter().filter(|event| matches!(event, Event::PointerButton { .. })).cloned().collect();
+            let corrected =
+                Event::PointerButton { pos: P + vec2(20.0, 0.0), button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::SHIFT };
+            assert_eq!(releases, vec![release.clone(), if native { corrected } else { release.clone() }, release.clone(), release]);
+        }
     }
 
     /// A flood of moves fills the frame; a contact's start and end still get in, and the frame

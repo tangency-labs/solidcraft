@@ -60,12 +60,16 @@ fn screen(h: &mut Harness, world: [f64; 3]) -> egui::Pos2 {
     egui::pos2(x as f32, y as f32)
 }
 
-fn native_mouse_mirror(events: &mut Vec<egui::Event>, phase: egui::TouchPhase, pos: egui::Pos2) {
+fn native_mouse_mirror(events: &mut Vec<egui::Event>, phase: egui::TouchPhase, pos: egui::Pos2, cursor: &mut Option<egui::Pos2>) {
     // Match egui-winit: only the first touch owns this mirror; cancellation has no release.
+    // End reuses the last cursor position, which can differ from the touch's final sample.
     if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move) {
+        *cursor = Some(pos);
         events.push(egui::Event::PointerMoved(pos));
     }
-    if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::End) {
+    if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::End)
+        && let Some(pos) = *cursor
+    {
         events.push(egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -74,24 +78,35 @@ fn native_mouse_mirror(events: &mut Vec<egui::Event>, phase: egui::TouchPhase, p
         });
     }
     if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
+        *cursor = None;
         events.push(egui::Event::PointerGone);
     }
 }
 
 fn touch_frame(h: &mut Harness, id: u64, phase: egui::TouchPhase, pos: egui::Pos2, mirror: bool) {
+    touch_events(h, &[(id, phase, pos, mirror)]);
+}
+
+fn touch_events(h: &mut Harness, contacts: &[(u64, egui::TouchPhase, egui::Pos2, bool)]) {
     use solidcraft_ui_egui::input_sources::{Phase, PointerEvent, PointerFrame, Source};
-    let native_phase = match phase {
-        egui::TouchPhase::Start => Phase::Down,
-        egui::TouchPhase::Move => Phase::Move,
-        egui::TouchPhase::End => Phase::Up,
-        egui::TouchPhase::Cancel => Phase::Cancel,
-    };
     let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
-    input.push(PointerEvent::new(Source::Touch, id as i64, native_phase, pos, 0.0));
-    input.note_touch_source(egui::TouchId(id), Source::Touch);
-    let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None }];
-    if mirror {
-        native_mouse_mirror(&mut events, phase, pos);
+    let mut events = Vec::new();
+    let mut cursor = h.ctx.input(|input| input.pointer.latest_pos());
+    for &(id, phase, pos, mirror) in contacts {
+        let native_phase = match phase {
+            egui::TouchPhase::Start => Phase::Down,
+            egui::TouchPhase::Move => Phase::Move,
+            egui::TouchPhase::End => Phase::Up,
+            egui::TouchPhase::Cancel => Phase::Cancel,
+        };
+        let mut pointer = PointerEvent::new(Source::Touch, id as i64, native_phase, pos, 0.0);
+        pointer.is_primary = mirror;
+        input.push(pointer);
+        input.note_touch_source(egui::TouchId(id), Source::Touch);
+        events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None });
+        if mirror {
+            native_mouse_mirror(&mut events, phase, pos, &mut cursor);
+        }
     }
     h.frame_with_input(events, input);
 }
@@ -100,6 +115,221 @@ fn finger_tap(h: &mut Harness, pos: egui::Pos2, id: u64) {
     touch_frame(h, id, egui::TouchPhase::Start, pos, true);
     touch_frame(h, id, egui::TouchPhase::End, pos, true);
     h.frames(3);
+}
+
+fn tablet_sketch_tool(pencil: bool, command: &str) -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = false;
+    h.app.ui.show_timeline = false;
+    h.app.preferences.tablet_layout = true;
+    h.app.preferences.pencil_mode = pencil;
+    h.app.preferences.touchscreen_navigation = true;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(40);
+    h.app.start(command);
+    h.frames(3);
+    assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some(command));
+    h
+}
+
+fn sketch_position(h: &mut Harness, point: [f64; 2]) -> egui::Pos2 {
+    let [x, y] = h.at(&json!({"sketch":point})).unwrap();
+    egui::pos2(x as f32, y as f32)
+}
+
+fn finger_drag(h: &mut Harness, id: u64, a: egui::Pos2, b: egui::Pos2) {
+    touch_frame(h, id, egui::TouchPhase::Start, a, true);
+    for step in 1..=4 {
+        touch_frame(h, id, egui::TouchPhase::Move, a + (b - a) * (step as f32 / 4.0), true);
+    }
+    touch_frame(h, id, egui::TouchPhase::End, b, true);
+    h.frames(3);
+}
+
+#[test]
+fn tablet_finger_drags_sketch_shapes_without_moving_the_camera() {
+    for pencil in [true, false] {
+        for (command, curves) in [("sketch.rectangle.two_point", 4), ("sketch.circle.center", 1)] {
+            let mut h = tablet_sketch_tool(pencil, command);
+            let a = sketch_position(&mut h, [-10.0, -8.0]);
+            let b = sketch_position(&mut h, [10.0, 8.0]);
+            let camera = h.app.cam;
+            finger_drag(&mut h, 1, a, b);
+            assert_eq!(h.app.cam, camera, "{command}, pencil={pencil}: a drawing finger must not navigate");
+            h.run(&json!([{"expect":{"sketch_curves":{"own":curves},"errors":0}}])).unwrap();
+            assert!(!h.ctx.input(|input| input.pointer.primary_down()));
+        }
+    }
+}
+
+#[test]
+fn tablet_sketch_drag_uses_the_lift_position_after_the_last_move() {
+    for pen in [false, true] {
+        let mut h = tablet_sketch_tool(true, "sketch.rectangle.two_point");
+        let a = sketch_position(&mut h, [-10.0, -8.0]);
+        let last_move = sketch_position(&mut h, [5.0, 4.0]);
+        let release = sketch_position(&mut h, [10.0, 8.0]);
+        let camera = h.app.cam;
+        for (phase, at) in [(egui::TouchPhase::Start, a), (egui::TouchPhase::Move, last_move), (egui::TouchPhase::End, release)] {
+            if pen {
+                pencil_frame(&mut h, phase, at, true);
+            } else {
+                touch_frame(&mut h, 1, phase, at, true);
+            }
+        }
+        h.frames(3);
+        assert_eq!(h.app.cam, camera);
+        h.run(&json!([{"expect":{"sketch_curves":{"own":4},"errors":0}}])).unwrap();
+        let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert!(sketch.points.iter().any(|point| (point.pos.x - 10.0).abs() < 0.001 && (point.pos.y - 8.0).abs() < 0.001));
+        if !pen {
+            h.run(&json!([{"shot":"ipad-finger-rectangle"}])).unwrap();
+        }
+    }
+}
+
+#[test]
+fn tablet_sketch_finger_drag_can_be_held_longer_than_a_second() {
+    let mut h = tablet_sketch_tool(true, "sketch.rectangle.two_point");
+    let a = sketch_position(&mut h, [-10.0, -8.0]);
+    let b = sketch_position(&mut h, [10.0, 8.0]);
+    let camera = h.app.cam;
+    touch_frame(&mut h, 1, egui::TouchPhase::Start, a, true);
+    touch_frame(&mut h, 1, egui::TouchPhase::Move, b, true);
+    h.frames(90);
+    touch_frame(&mut h, 1, egui::TouchPhase::End, b, true);
+    h.frames(3);
+    assert_eq!(h.app.cam, camera);
+    h.run(&json!([{"expect":{"sketch_curves":{"own":4},"errors":0}}])).unwrap();
+}
+
+#[test]
+fn tablet_sketch_two_fingers_cancel_the_pending_drag_and_keep_navigation() {
+    for pencil in [true, false] {
+        for first_up in [1, 2] {
+            let mut h = tablet_sketch_tool(pencil, "sketch.rectangle.two_point");
+            let a = sketch_position(&mut h, [-10.0, -8.0]);
+            let b = sketch_position(&mut h, [5.0, 4.0]);
+            let other = b + egui::vec2(80.0, 40.0);
+            let camera = h.app.cam;
+            touch_frame(&mut h, 1, egui::TouchPhase::Start, a, true);
+            touch_frame(&mut h, 1, egui::TouchPhase::Move, b, true);
+            assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 1);
+            touch_frame(&mut h, 2, egui::TouchPhase::Start, other, false);
+            assert!(h.app.tool.as_ref().unwrap().pts.is_empty(), "the pending first corner was cancelled");
+            let moved = b + egui::vec2(25.0, 12.0);
+            let spread = other + egui::vec2(55.0, 22.0);
+            touch_frame(&mut h, 1, egui::TouchPhase::Move, moved, true);
+            touch_frame(&mut h, 2, egui::TouchPhase::Move, spread, false);
+            assert_ne!(h.app.cam.target, camera.target, "two fingers pan during a sketch tool");
+            assert_ne!(h.app.cam.distance, camera.distance, "two fingers can also zoom");
+            let (remaining, at) = if first_up == 1 {
+                touch_frame(&mut h, 1, egui::TouchPhase::End, moved, true);
+                (2, spread)
+            } else {
+                touch_frame(&mut h, 2, egui::TouchPhase::End, spread, false);
+                (1, moved)
+            };
+            let camera = h.app.cam;
+            touch_frame(&mut h, remaining, egui::TouchPhase::Move, at + egui::vec2(30.0, 0.0), remaining == 1);
+            touch_frame(&mut h, remaining, egui::TouchPhase::End, at + egui::vec2(30.0, 0.0), remaining == 1);
+            h.frames(3);
+            assert_eq!(h.app.cam, camera, "the remaining finger must not start an orbit");
+            h.run(&json!([{"expect":{"sketch_curves":{"own":0},"errors":0}}])).unwrap();
+            let a = sketch_position(&mut h, [-10.0, -8.0]);
+            let b = sketch_position(&mut h, [10.0, 8.0]);
+            finger_drag(&mut h, 3, a, b);
+            h.run(&json!([{"expect":{"sketch_curves":{"own":4},"errors":0}}])).unwrap();
+        }
+    }
+}
+
+#[test]
+fn tablet_sketch_second_finger_tap_in_one_frame_cannot_finish_a_shape() {
+    for pencil in [true, false] {
+        let mut h = tablet_sketch_tool(pencil, "sketch.rectangle.two_point");
+        let a = sketch_position(&mut h, [-10.0, -8.0]);
+        let b = sketch_position(&mut h, [10.0, 8.0]);
+        touch_frame(&mut h, 1, egui::TouchPhase::Start, a, true);
+        touch_frame(&mut h, 1, egui::TouchPhase::Move, b, true);
+        let other = b + egui::vec2(80.0, 40.0);
+        touch_events(&mut h, &[(2, egui::TouchPhase::Start, other, false), (2, egui::TouchPhase::End, other, false)]);
+        let camera = h.app.cam;
+        touch_frame(&mut h, 1, egui::TouchPhase::Move, b + egui::vec2(30.0, 0.0), true);
+        touch_frame(&mut h, 1, egui::TouchPhase::End, b + egui::vec2(30.0, 0.0), true);
+        h.frames(3);
+        assert_eq!(h.app.cam, camera);
+        assert!(h.app.tool.as_ref().unwrap().pts.is_empty());
+        h.run(&json!([{"expect":{"sketch_curves":{"own":0},"errors":0}}])).unwrap();
+    }
+}
+
+#[test]
+fn tablet_sketch_cancel_and_focus_loss_do_not_finish_a_shape() {
+    use solidcraft_ui_egui::input_sources::PointerFrame;
+    for pencil in [true, false] {
+        for lost in [false, true] {
+            let mut h = tablet_sketch_tool(pencil, "sketch.rectangle.two_point");
+            let a = sketch_position(&mut h, [-10.0, -8.0]);
+            let b = sketch_position(&mut h, [10.0, 8.0]);
+            touch_frame(&mut h, 1, egui::TouchPhase::Start, a, true);
+            touch_frame(&mut h, 1, egui::TouchPhase::Move, b, true);
+            if lost {
+                h.frame_with_input(Vec::new(), PointerFrame { native_touch_pointer: true, lost: true, ..Default::default() });
+            } else {
+                touch_frame(&mut h, 1, egui::TouchPhase::Cancel, b, true);
+            }
+            h.frames(3);
+            assert!(h.app.tool.as_ref().unwrap().pts.is_empty());
+            assert!(!h.ctx.input(|input| input.pointer.primary_down()));
+            h.run(&json!([{"expect":{"sketch_curves":{"own":0},"errors":0}}])).unwrap();
+            finger_drag(&mut h, 2, a, b);
+            h.run(&json!([{"expect":{"sketch_curves":{"own":4},"errors":0}}])).unwrap();
+        }
+    }
+}
+
+#[test]
+fn tablet_sketch_navigation_preserves_previously_placed_tool_points() {
+    let mut h = tablet_sketch_tool(true, "sketch.rectangle.two_point");
+    let a = sketch_position(&mut h, [-10.0, -8.0]);
+    let b = sketch_position(&mut h, [10.0, 8.0]);
+    finger_tap(&mut h, a, 1);
+    let before = h.app.tool.as_ref().unwrap().pts.clone();
+    assert_eq!(before.len(), 1);
+    touch_frame(&mut h, 2, egui::TouchPhase::Start, b, true);
+    touch_frame(&mut h, 2, egui::TouchPhase::Move, b + egui::vec2(20.0, 0.0), true);
+    let other = b + egui::vec2(80.0, 40.0);
+    touch_frame(&mut h, 3, egui::TouchPhase::Start, other, false);
+    touch_frame(&mut h, 3, egui::TouchPhase::End, other, false);
+    touch_frame(&mut h, 2, egui::TouchPhase::End, b, true);
+    h.frames(3);
+    assert_eq!(h.app.tool.as_ref().unwrap().pts, before);
+    h.run(&json!([{"expect":{"sketch_curves":{"own":0},"errors":0}}])).unwrap();
+    finger_tap(&mut h, b, 4);
+    h.run(&json!([{"expect":{"sketch_curves":{"own":4},"errors":0}}])).unwrap();
+}
+
+#[test]
+fn native_pencil_takes_over_a_pending_finger_shape_at_its_own_origin() {
+    let mut h = tablet_sketch_tool(true, "sketch.rectangle.two_point");
+    let finger = sketch_position(&mut h, [-20.0, -15.0]);
+    let a = sketch_position(&mut h, [-5.0, -4.0]);
+    let b = sketch_position(&mut h, [10.0, 8.0]);
+    let camera = h.app.cam;
+    touch_frame(&mut h, 1, egui::TouchPhase::Start, finger, true);
+    touch_frame(&mut h, 1, egui::TouchPhase::Move, finger + egui::vec2(20.0, 0.0), true);
+    pencil_frame(&mut h, egui::TouchPhase::Start, a, false);
+    pencil_frame(&mut h, egui::TouchPhase::Move, b, false);
+    let origin = h.app.tool.as_ref().unwrap().pts[0].0;
+    assert!((origin.x + 5.0).abs() < 0.001 && (origin.y + 4.0).abs() < 0.001, "Pencil origin: {origin:?}");
+    pencil_frame(&mut h, egui::TouchPhase::End, b, false);
+    touch_frame(&mut h, 1, egui::TouchPhase::End, finger, true);
+    h.frames(3);
+    assert_eq!(h.app.cam, camera);
+    h.run(&json!([{"expect":{"sketch_curves":{"own":4},"errors":0}}])).unwrap();
 }
 
 fn document_menu_pick(h: &mut Harness, id: &str) {
@@ -135,6 +365,7 @@ fn pencil_events(h: &mut Harness, contacts: &[(egui::TouchPhase, egui::Pos2)], m
     use solidcraft_ui_egui::input_sources::{Phase, PointerEvent, PointerFrame, Source};
     let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
     let mut events = Vec::new();
+    let mut cursor = h.ctx.input(|input| input.pointer.latest_pos());
     for &(phase, pos) in contacts {
         let native_phase = match phase {
             egui::TouchPhase::Start => Phase::Down,
@@ -149,7 +380,7 @@ fn pencil_events(h: &mut Harness, contacts: &[(egui::TouchPhase, egui::Pos2)], m
         input.push(pen);
         events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(99), phase, pos, force: Some(0.5) });
         if mirror {
-            native_mouse_mirror(&mut events, phase, pos);
+            native_mouse_mirror(&mut events, phase, pos, &mut cursor);
         }
     }
     input.note_touch_source(egui::TouchId(99), Source::Pen);

@@ -23,7 +23,9 @@ fn header_icon(ui: &mut egui::Ui, rect: Rect, id: &str, icon: &str, label: &str,
 }
 
 fn mode_tip(app: &SolveApp) -> &'static str {
-    if app.preferences.pencil_mode {
+    if crate::pencil::finger_uses_tool(app) {
+        tr!(app, "ui.tablet.sketch_touch_tip")
+    } else if app.preferences.pencil_mode {
         if crate::navigation_bar_view::canvas_caps(app).orbit { tr!(app, "ui.tablet.pencil_tip") } else { tr!(app, "ui.tablet.pencil_flat_tip") }
     } else {
         tr!(app, "ui.tablet.finger_tip")

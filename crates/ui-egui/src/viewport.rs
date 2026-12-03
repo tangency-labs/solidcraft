@@ -10047,11 +10047,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         crate::pencil::finger_double_tap(app, &proj, p);
     }
+    // Native touches end with PointerGone in the release frame. The interaction position
+    // still carries their endpoint even though the pointer no longer hovers over the view.
+    let tool_pointer = ui.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.primary_released().then(|| i.pointer.interact_pos()).flatten()));
     // A tool's click that moved on the way (#2448) clicks where the button is let go.
     if app.viewport.tool_click && resp.drag_stopped() {
         app.viewport.tool_click = false;
         if !crate::dim_view::consumed_outside_press()
-            && let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p))
+            && let Some(p) = tool_pointer.filter(|p| rect.contains(*p))
             && app.tool.is_some()
         {
             crate::tools::on_hover(app, &proj, p, mods.shift);
@@ -10062,7 +10065,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // even over the shape's own dimension box, which rides along beside the pointer.
     app.viewport.draw_drag_handled = false;
     if let Some(from) = app.viewport.draw_drag {
-        let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
+        let at = tool_pointer.filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if resp.drag_stopped() || !primary_down {
             app.viewport.draw_drag = None;
             if let Some(p) = at
@@ -10101,7 +10104,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A Trim drag's path follows the pointer; letting go trims what it crossed. A path that
     // crossed nothing was a click that moved on the way (#2448): the release clicks.
     if app.viewport.trim_drag {
-        let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
+        let at = tool_pointer.filter(|p| rect.contains(*p));
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             app.viewport.trim_drag = false;
             if !crate::sketch_tools::trim_drag_end(app)

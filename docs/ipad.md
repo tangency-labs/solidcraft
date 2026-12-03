@@ -27,9 +27,14 @@ or trackpad. Ribbon labels are shown for tablet use without changing the saved d
 
 The header switches between Pencil and Finger input. In Pencil mode, a short finger tap near a
 model edge adds it to the selection; tapping it again removes it. Touch edge picking uses a
-14-point screen-space reach through the existing geometry picker. Finger drags navigate rather
-than select, and multi-finger gestures remain navigation. In Finger mode, fingers can use drawing
-tools even after a Pencil has been used. Finger navigation uses the existing camera handler.
+14-point screen-space reach through the existing geometry picker. With no sketch tool active,
+finger drags navigate rather than select. Finger navigation uses the existing camera handler.
+
+With tablet layout enabled and a sketch tool active in a sketch, use Pencil or one finger to
+draw or place tool points, even in Pencil mode. Use two fingers to pan and pinch to zoom.
+Adding a second finger cancels only the current uncommitted finger gesture; points already
+placed with the tool are kept. In Finger mode, fingers can also use drawing tools after a
+Pencil has been used.
 
 The native pointer adapter recognises
 winit's explicit iOS Pencil signal, retains the source through release, and forwards pressure
@@ -59,9 +64,10 @@ xcrun simctl launch <your-ipad-uuid> io.solidcraft.ipad.dev
 
 Append `--sample` to `simctl launch` to open the engine’s Sample Plate for a development
 rendering check. Normal launches start with an empty design. Simulator clicks represent a
-finger: with the fresh host's Pencil mode enabled, tap to select an edge or drag to navigate.
-Switch to Finger in the tablet header to draw with simulated finger input; real Pencil
-source/pressure testing requires an iPad.
+finger: with the fresh host's Pencil mode enabled, tap to select an edge or drag to navigate
+when no sketch tool is active. Activate a sketch tool in a sketch to draw or place points with
+simulated finger input; switching to Finger mode is not required. Real Pencil source/pressure
+testing requires an iPad.
 
 Choose an iPad Simulator explicitly; avoid changing someone else's booted device. Simulator and
 device bundles use the `ci` profile, two jobs and reduced process priority by default. Archives
@@ -172,6 +178,14 @@ python3 packaging/tests/ios_test.py
 bash -n packaging/ios/build.sh packaging/ios/sign-export.sh
 plutil -lint packaging/ios/Info.plist packaging/ios/PrivacyInfo.xcprivacy
 ```
+
+The initial external beta uses the **iPad Beta Deutschland** TestFlight group, with individual
+email invitations for testers in Germany and no public invitation link. This is an invitation
+policy, not a TestFlight country geofence. Keep automatic tester notifications off while
+preparing a build. Complete the beta description, feedback and review contacts, privacy URL
+and build-specific testing notes, then submit that build for Apple's external beta review.
+Send invitations only after approval and the owner's device smoke test. No App Store release
+is needed for this closed beta. Interested testers can contact the owner for an invitation.
 
 ## Files and current limits
 

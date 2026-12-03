@@ -1,5 +1,6 @@
 //! Pencil mode: a pen selects/draws and finger drags move the view. In tablet layout, a short
 //! single-finger tap also selects through the common viewport picker, with a larger edge target.
+//! An active tablet sketch tool takes one finger too; two fingers retain camera navigation.
 //!
 //! With the preference on:
 //! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
@@ -108,6 +109,11 @@ pub(crate) struct Fingers {
     contacts: Vec<Contact>,
     /// More than one finger was down during this touch: it is a gesture, not a tap.
     several: bool,
+    /// This contact started with a tablet sketch tool. After cancellation it stays blocked
+    /// until all fingers lift, rather than turning the remaining finger into a new stroke.
+    tool_touch: bool,
+    /// The tool before this finger's uncommitted gesture, for cancellation or a second finger.
+    tool_before: Option<Box<crate::tools::Tool>>,
     /// The last finger tap in the view: where and when it ended.
     last_tap: Option<(Pos2, f64)>,
     /// A finger double-tap in the view, for the viewport to act on.
@@ -144,6 +150,40 @@ fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
         && app.viewport.layer.is_some_and(|layer| ctx.layer_id_at(p).is_none_or(|at| at == layer))
 }
 
+/// A tablet sketch tool takes a single finger even when the header is in Pencil mode.
+pub(crate) fn finger_uses_tool(app: &SolveApp) -> bool {
+    app.preferences.tablet_layout && app.session.active_sketch.is_some() && app.tool.is_some() && app.dialog.is_none()
+}
+
+fn begin_view_touch(app: &mut SolveApp, now: f64, pen_down: bool) {
+    if !app.viewport.fingers.holding {
+        let tool_before =
+            (!pen_down && app.viewport.fingers.contacts.is_empty() && finger_uses_tool(app)).then(|| app.tool.clone().map(Box::new)).flatten();
+        let fingers = &mut app.viewport.fingers;
+        fingers.held_since = now;
+        fingers.tool_touch = tool_before.is_some();
+        fingers.tool_before = tool_before;
+    }
+    app.viewport.fingers.holding = true;
+}
+
+/// Discard only the pending finger gesture, keeping points placed before it. In particular,
+/// clearing egui's press alone would make `draw_drag` commit when it sees the button is up.
+fn cancel_tool_touch(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(before) = app.viewport.fingers.tool_before.take() else { return };
+    if app.tool.as_ref().is_some_and(|tool| tool.cmd == before.cmd) {
+        app.tool = Some(*before);
+    }
+    app.viewport.draw_drag = None;
+    app.viewport.draw_drag_handled = false;
+    app.viewport.tool_click = false;
+    app.viewport.trim_drag = false;
+    app.held_click.clear();
+    app.held_pen_release = None;
+    ctx.input_mut(|input| input.pointer = Default::default());
+    ctx.stop_dragging();
+}
+
 /// Before the frame: while a finger that went down in the open view is down, take the primary
 /// presses and releases the browser makes for it out of the frame, and note finger double-taps.
 /// A pen's touches (Safari's for an Apple Pencil) are not a finger's: they leave the frame, so
@@ -155,6 +195,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     let tablet = app.preferences.tablet_layout;
     let tap_slop = if tablet { crate::navigation::TOUCH_DRAG_SLOP } else { TAP_SLOP };
     if !pencil && !tablet {
+        cancel_tool_touch(app, ctx);
         let pens = std::mem::take(&mut app.viewport.fingers.pens);
         app.viewport.fingers = Fingers { pens, ..Default::default() };
     }
@@ -168,6 +209,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     app.viewport.fingers.tap = None;
     if taps.lost {
         // Their lifts won't come. Ordinary fingers and navigation ownership must be cleared too.
+        cancel_tool_touch(app, ctx);
         app.viewport.fingers = Fingers::default();
         app.viewport.touch = Default::default();
         ctx.input_mut(|input| input.pointer = Default::default());
@@ -179,13 +221,12 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
         && let Some(p) = finger_down
         && in_view(app, ctx, p)
     {
-        let fingers = &mut app.viewport.fingers;
-        if !fingers.holding {
-            fingers.held_since = now;
-        }
-        fingers.holding = true;
+        begin_view_touch(app, now, taps.pen_down);
     }
     if taps.pen_down {
+        // The native adapter preserves a fresh Pencil press. End the old finger ownership
+        // first so that press cannot inherit the finger's drag origin or pending shape.
+        cancel_tool_touch(app, ctx);
         let prior = &app.viewport.fingers;
         let palm =
             prior.contacts.first().copied().filter(|_| pencil && prior.contacts.len() == 1 && prior.palms.is_empty() && prior.promoted.is_empty());
@@ -212,6 +253,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
         })
         .collect();
     let mut pen_touches = Vec::new();
+    let mut cancelled_finger = false;
     for (index, device, id, phase, pos) in touches {
         let fingers = &mut app.viewport.fingers;
         let pen = taps.stylus.contains(&id) || (phase != TouchPhase::Start && fingers.pens.contains(&id));
@@ -237,17 +279,14 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
         if pencil && palm(&mut app.viewport.fingers, device, id, phase, pos, taps.pen_down, starts_in_view, now) {
             continue;
         }
+        if starts_in_view && app.viewport.fingers.contacts.is_empty() {
+            begin_view_touch(app, now, taps.pen_down);
+        }
         let fingers = &mut app.viewport.fingers;
         match phase {
             TouchPhase::Start => {
                 if fingers.contacts.is_empty() {
                     fingers.several = taps.pen_down;
-                    if starts_in_view {
-                        if !fingers.holding {
-                            fingers.held_since = now;
-                        }
-                        fingers.holding = true;
-                    }
                 } else {
                     fingers.several = true;
                 }
@@ -269,10 +308,12 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
             }
             TouchPhase::End | TouchPhase::Cancel => {
                 let Some(i) = fingers.contacts.iter().position(|c| c.device == device && c.id == id) else { continue };
+                cancelled_finger |= phase == TouchPhase::Cancel;
                 let c = fingers.contacts.remove(i);
                 let end = if pos.is_finite() { pos } else { c.at };
                 let tap = phase == TouchPhase::End
                     && fingers.holding
+                    && !fingers.tool_touch
                     && !fingers.several
                     && !c.moved
                     && fingers.contacts.is_empty()
@@ -297,6 +338,12 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     if !pen_touches.is_empty() {
         drop_pen_touches(raw, &pen_touches);
     }
+    let lifted = app.viewport.fingers.contacts.is_empty()
+        && raw.events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::End | TouchPhase::Cancel, .. }));
+    let orphaned = app.viewport.fingers.contacts.is_empty() && !lifted && now - app.viewport.fingers.held_since > ORPHAN_TIME;
+    if cancelled_finger || app.viewport.fingers.several || orphaned || !finger_uses_tool(app) {
+        cancel_tool_touch(app, ctx);
+    }
     let fingers = &mut app.viewport.fingers;
     if !fingers.holding {
         return;
@@ -304,7 +351,8 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     // A touch's press is also where egui learns the finger is (eframe sends no move before it):
     // the press becomes a move there, so the view still knows the finger is over it and
     // touchscreen navigation can take the gesture, but nothing is clicked.
-    for e in raw.events.iter_mut().filter(|_| pencil) {
+    let suppress = (pencil || fingers.tool_touch) && fingers.tool_before.is_none();
+    for e in raw.events.iter_mut().filter(|_| suppress) {
         if let Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } = *e {
             let pen = if pressed { taps.pen_press } else { taps.pen_release };
             if !is_pen_release(pen, pos) {
@@ -314,12 +362,11 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     }
     // The last finger has lifted (its release was just taken out), or a finger reported down
     // never sent its touch events: presses are the pointer's again.
-    let lifted =
-        fingers.contacts.is_empty() && raw.events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::End | TouchPhase::Cancel, .. }));
-    let orphaned = fingers.contacts.is_empty() && now - fingers.held_since > ORPHAN_TIME;
     if lifted || orphaned {
         fingers.holding = false;
         fingers.several = false;
+        fingers.tool_touch = false;
+        fingers.tool_before = None;
     }
 }
 
