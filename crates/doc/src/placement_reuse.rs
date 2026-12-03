@@ -377,11 +377,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         }
         FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _, turn: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation }
-        | FeatureKind::Torus { center: _, major: _, minor: _, operation }
-        | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation } => {
+        | FeatureKind::Torus { center: _, major: _, minor: _, operation } => {
             no_attachments(f) && boolean_targets_local(doc, before, f, *operation, &[])
         }
-        FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation, references } => {
+        FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation, references }
+        | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation, references } => {
             no_attachments(f) && references.is_empty() && boolean_targets_local(doc, before, f, *operation, &[])
         }
         FeatureKind::Extrude { sketch, profiles: _, extent, operation, targets, thin: _ } => {

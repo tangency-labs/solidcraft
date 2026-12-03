@@ -838,10 +838,12 @@ pub(crate) fn picked_world(point: Vec3, nth: usize) -> Option<Vec3> {
     PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).map(|p| p.world))
 }
 
-/// Forget the picks of the last command: a new one starts with none.
-pub(crate) fn forget_picks() {
+/// Start a command with picks from the viewport and map them into their components' frames.
+pub(crate) fn prepare_world_picks(s: &Session, id: &str, params: &Value) -> crate::Result<Option<Value>> {
     PICKS.with(|picks| picks.borrow_mut().clear());
     BOX_NAMES.with(|names| names.borrow_mut().clear());
+    refuse_posed_picks(s, id, params)?;
+    to_local(s, id, params)
 }
 
 /// Did this module map the running command's coordinates? (Otherwise a new feature's geometry
@@ -1136,8 +1138,7 @@ fn kept_picks<'a>(id: &str, params: &'a Value, out: &mut Vec<KeptPick<'a>>) {
 /// pose. A flexible occurrence of a linked subassembly shows its own copy of the occurrences
 /// inside it where its joints stand (`Assembly::poses`), while a feature reads every body where
 /// the design has it: the reference would be looked for where the body is not shown, and miss
-/// it or find another. Asked once, for the outermost command, before its picks are mapped:
-/// every one of them is still where it was picked.
+/// it or find another. Check before mapping the picks, while each still names the shown placement.
 ///
 /// A pick is refused when every placement that has a face there is posed
 /// (`Document::path_is_posed`): one that also lies on a body standing as designed means that

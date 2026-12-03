@@ -486,6 +486,7 @@ impl Builder {
                 top_radius: mm(len("radius2")?),
                 height: mm(len("height")?),
                 operation: op,
+                references: Vec::new(),
             },
             Some("sphere") if whole("latitude1", -FRAC_PI_2) && whole("latitude2", FRAC_PI_2) && whole("longitude", TAU) => {
                 FeatureKind::Sphere { center: corner, radius: mm(len("radius")?), operation: op }
