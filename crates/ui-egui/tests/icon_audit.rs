@@ -341,7 +341,14 @@ fn assistant(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
     use solidcraft_ui_egui::agent_chat::{Item, backend::ToolStatus};
     h.call("ui.agent_chat", json!({"features":true,"open":true,"picker":false,"width":440}));
     h.app.agent_chat.items = vec![
-        Item::User { text: "Round the plate edges".into(), image: false, pictures: vec![], context: Default::default(), files: vec![] },
+        Item::User {
+            text: "Round the plate edges".into(),
+            image: false,
+            pictures: vec![],
+            context: Default::default(),
+            files: vec![],
+            quotes: vec![],
+        },
         Item::Tool {
             id: "audit".into(),
             title: "solid.fillet".into(),
@@ -477,8 +484,24 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     escape(&mut h);
     h.app.start("inspect.colored_components");
     click(&mut h, "appbar:file");
-    assert!(h.widget("Export Current View as DXF…").is_some(), "painted File rows retain accessible action labels");
     collect(&mut h, "File", &mut requested);
+    for (group, category) in [
+        ("Insert", None),
+        ("Export", Some("CAD & 2D")),
+        ("Export", Some("Mesh")),
+        ("Export", Some("Scene")),
+        ("Export", Some("Simulation & Robotics")),
+        ("Settings", None),
+    ] {
+        escape(&mut h);
+        click(&mut h, "appbar:file");
+        click(&mut h, &format!("menu:{group}"));
+        if let Some(category) = category {
+            click(&mut h, &format!("menu:{category}"));
+        }
+        collect(&mut h, group, &mut requested);
+    }
+    assert!(requested.contains_key("mesh_import"));
     escape(&mut h);
     click(&mut h, "appbar:help");
     collect(&mut h, "Help", &mut requested);
@@ -733,9 +756,9 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     geometry.frames(3);
     context_rows(&mut geometry, "home:recent:", &mut requested);
     click(&mut geometry, "appbar:file");
-    geometry.step(&json!({"widget":geometry.app.tr("ui.open_recent")})).expect("click Open Recent submenu");
+    geometry.step(&json!({"widget":geometry.app.tr_by_id("ui.open_recent")})).expect("click Open Recent submenu");
     geometry.frames(20);
-    assert!(geometry.widget(geometry.app.tr("ui.clear_recent")).is_some(), "the recent-design submenu must be open");
+    assert!(geometry.widget(geometry.app.tr_by_id("ui.clear_recent")).is_some(), "the recent-design submenu must be open");
     collect(&mut geometry, "File recent designs", &mut requested);
     escape(&mut geometry);
     // Populate actual document slots, then click the same overflow launcher as a person.

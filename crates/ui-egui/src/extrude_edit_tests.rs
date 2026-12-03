@@ -76,6 +76,43 @@ fn new_extrude_keeps_empty_offset_until_profile_plane_is_selected() {
     assert!(extent.from.is_none());
 }
 
+/// The Offset field keeps the keyboard while a value is typed into it key by key, with the
+/// preview rebuilding between the keys (#24287): its keys never reach the shortcuts.
+#[test]
+fn typing_an_extrude_offset_key_by_key_keeps_the_field_focused() {
+    // The profile starts on the 10 mm block, so the automatic operation changes (Join while the
+    // offset keeps it in the block, New past it) as the value is typed.
+    let mut h = make(json!({}));
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    h.frames(8);
+    h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Start"}})).unwrap();
+    h.step(&json!({"widget":"Offset"})).unwrap();
+    h.frames_after_preview(4);
+    h.step(&json!({"click":{"handle":"dialog:Offset"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    h.frames_after_preview(4);
+    assert!(
+        h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|i| i.label == "Target Bodies")),
+        "the profile starts in the block: Join or Cut"
+    );
+    let mut typed = String::new();
+    for c in "12.5 mm".chars() {
+        typed.push(c);
+        h.step(&json!({"text": c.to_string()})).unwrap();
+        h.frames_after_preview(4);
+        let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Extrude { start, .. }, .. }) = h.app.dialog.as_ref() else {
+            panic!("the Extrude dialog closed after {typed:?}");
+        };
+        assert_eq!(start, &typed, "every key goes into the Offset field");
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the Offset field keeps the keyboard after {typed:?}");
+    }
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().all(|i| i.label != "Target Bodies")), "past the block the operation is New");
+}
+
 #[test]
 fn undoing_the_edited_feature_closes_its_editor_and_preserves_redo() {
     let mut h = make(json!({}));
@@ -169,6 +206,121 @@ fn deleting_the_edited_feature_closes_its_editor_and_undo_restores_the_design() 
     assert_eq!(crate::open_meshing::session_world(&h.app.session).body("Main").unwrap().mesh().bounds().max.z, 10.0);
 }
 
+/// Invert on the Extrude Profiles row selects every drawn profile when none was selected,
+/// swaps a partial selection with its complement, and clears a complete selection (#18704).
+/// It changes only dialog picks until OK is pressed.
+#[test]
+fn extrude_profiles_invert_selection_uses_one_sketch_and_preserves_the_design() {
+    use solidcraft_engine::Sel;
+
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Cuts"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[20,0],"p1":[30,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let original = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    h.app.start("solid.extrude");
+    h.frames(7);
+    let count =
+        |h: &Harness| h.app.dialog.as_ref().expect("Extrude dialog").inputs[0].items.iter().filter(|x| matches!(x, Sel::Profile { .. })).count();
+    assert_eq!(count(&h), 0, "two disjoint profiles are not selected automatically");
+    let invert = crate::scenario::rect_of("dialog:invert_profiles").expect("Invert appears next to Profiles");
+    let card = crate::scenario::rect_of("dialog:card").expect("Extrude dialog exists");
+    assert!(card.contains_rect(invert), "Invert must remain inside the dialog: {invert:?}, {card:?}");
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(count(&h), 2, "empty selection inverts to all drawn profiles");
+    let picks = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    assert!(matches!(&picks[..], [Sel::Profile { sketch: a, .. }, Sel::Profile { sketch: b, .. }] if a == b));
+    let field = crate::scenario::rect_of("dialog:field:Profiles").expect("Profiles field");
+    let invert = crate::scenario::rect_of("dialog:invert_profiles").expect("Invert action");
+    assert!(!field.intersects(invert), "Invert and Profiles must have separate hit areas");
+    let center = field.center();
+    h.step(&json!({"click":[center.x,center.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::scenario::count_of("dialog:selection:Profiles:active"), Some(1.0));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picks, "clicking the picker must not clear or invert its selection");
+    assert!(h.app.dialog.as_ref().unwrap().listed.is_none(), "clicking the picker must not open the picked-items list");
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(count(&h), 0, "inverting all clears the selection");
+
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![picks[0].clone()];
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(count(&h), 1, "a partial selection inverts to its complement");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![picks[1].clone()]);
+    assert_eq!(h.app.session.undo.len(), undo, "no command runs before OK");
+    assert_eq!(h.app.session.doc.to_json(), original.to_json(), "inversion changes no design geometry");
+}
+
+/// Clearing a complete profile selection must not jump to the newest sketch on the next
+/// inversion. A later explicit pick of another sketch replaces the retained context (#18704).
+#[test]
+fn profile_invert_retains_the_resolved_sketch_after_clearing_all() {
+    use solidcraft_engine::Sel;
+
+    let mut h = Harness::new();
+    for (name, x) in [("First", 0), ("Later", 30)] {
+        h.app.run("sketch.create", json!({"plane":"XY","name":name})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[x,0],"p1":[x+10,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let first = h.app.session.doc.find_feature("First").unwrap().id;
+    let later = h.app.session.doc.find_feature("Later").unwrap().id;
+    assert!(h.app.session.active_sketch.is_none());
+    let before = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    h.app.start("solid.extrude");
+    h.frames(7);
+    assert!(crate::scenario::handle_at("dialog:invert_profiles").is_some());
+
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch: first, index: 0 }];
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert!(!h.app.dialog.as_ref().unwrap().inputs[0].items.iter().any(|x| matches!(x, Sel::Profile { .. })));
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(
+        h.app.dialog.as_ref().unwrap().inputs[0].items,
+        vec![Sel::Profile { sketch: first, index: 0 }],
+        "the next inversion reselects the original sketch, not the later one"
+    );
+
+    // Picking and deselecting B leaves no profile in the input. The next inversion must
+    // still use B, not the previously inverted A.
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Profile { sketch: later, index: 0 });
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Profile { sketch: later, index: 0 }]);
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Profile { sketch: later, index: 0 });
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "the second pick deselects B");
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(
+        h.app.dialog.as_ref().unwrap().inputs[0].items,
+        vec![Sel::Profile { sketch: later, index: 0 }],
+        "an explicit pick followed by deselection retains the new sketch for inversion"
+    );
+
+    // Browser and History use pick_sketch, not pick. Clearing the field after
+    // selecting B must still leave B as the next Invert target.
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch: first, index: 0 }];
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+    assert!(h.app.dialog.as_mut().unwrap().pick_sketch(&h.app.session, later));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Profile { sketch: later, index: 0 }]);
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:clear:Profiles"}})).unwrap();
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(
+        h.app.dialog.as_ref().unwrap().inputs[0].items,
+        vec![Sel::Profile { sketch: later, index: 0 }],
+        "Browser sketch selection remains the inversion context after clearing the field"
+    );
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
 #[test]
 fn unchanged_all_profiles_includes_profiles_added_after_edit() {
     let mut h = make(json!({}));
@@ -197,6 +349,9 @@ fn unchanged_actual_editor_preserves_all_extents_and_parameter_identities() {
         json!({"to":[0,0,10],"to_offset":"3 mm"}),
         json!({"to":[0,0,-10],"to_offset":"-2 mm"}),
         json!({"taper":"0 deg"}),
+        // Tapers on both sides (#22419): the window shows them, so OK keeps them.
+        json!({"distance":"10 mm","distance2":"3 mm","taper":"6 deg","taper2":"-3 deg"}),
+        json!({"direction":"symmetric","distance":"10 mm","taper":"6 deg"}),
     ] {
         let mut h = make(p.clone());
         let original = extent(&h);
@@ -762,6 +917,13 @@ fn value_box_hint(h: &Harness) -> String {
 /// A 20 x 20 x 40 box that runs 10 mm above the sketch plane and 30 mm below it, cut by a
 /// circle with `params`, its dialog open on the cut.
 fn open_cut(params: Value) -> Harness {
+    let mut h = build_cut(params);
+    open(&mut h);
+    h
+}
+
+/// [`open_cut`] with the dialog closed.
+fn build_cut(params: Value) -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length":20,"width":20,"height":40,"corner":[0,0,-30],"body_name":"Main"})).unwrap();
@@ -772,7 +934,6 @@ fn open_cut(params: Value) -> Harness {
     cut.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
     h.app.run("solid.extrude", cut).unwrap();
     h.frames(4);
-    open(&mut h);
     h
 }
 
@@ -887,6 +1048,32 @@ fn with_extent_all_the_second_arrow_points_where_the_second_side_goes() {
     assert!((depth - 33.0).abs() < 0.05, "{depth}");
 }
 
+/// How deep the cut of [`build_cut`] goes: 30 mm below the sketch, 10 mm above it.
+fn cut_depth(h: &Harness) -> f64 {
+    (16000.0 - volume(h, "Main")) / (std::f64::consts::PI * 4.0)
+}
+
+/// A Through All of a design saved before #13207 (`through_all_by_direction`) takes its side from
+/// Direction, whatever the sign of the saved Distance (#13198), and the arrow in the window
+/// points to the side of the cut that was built, through an unchanged OK as well.
+#[test]
+fn an_older_through_all_arrow_points_where_the_cut_goes() {
+    for (direction, distance, side, depth) in
+        [("negative", "-44 mm", -1.0, 30.0), ("positive", "-44 mm", 1.0, 10.0), ("negative", "44 mm", -1.0, 30.0), ("positive", "44 mm", 1.0, 10.0)]
+    {
+        let case = format!("{direction}, {distance}");
+        let mut h = build_cut(json!({"through_all":true,"direction":direction,"distance":distance}));
+        h.app.run("timeline.edit", json!({"feature":"Depth","set":{"extent":{"through_all_by_direction":true}}})).unwrap();
+        assert!((cut_depth(&h) - depth).abs() < 0.05, "{case}: the cut is {} deep", cut_depth(&h));
+        open(&mut h);
+        assert_eq!(arrow_side(&mut h, "arrow"), side, "{case}: the arrow");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{case}: {:?}", h.app.session.log);
+        assert!(extent(&h).through_all_by_direction, "{case}: the edit keeps the old side");
+        assert!((cut_depth(&h) - depth).abs() < 0.05, "{case}: after OK the cut is {} deep", cut_depth(&h));
+    }
+}
+
 /// With value stepping on, the box that names the extent is an empty box: Up and Down have no
 /// number to step, so the kept Distance and All stay as they are.
 #[test]
@@ -929,6 +1116,28 @@ fn two_sides_second_side_has_its_own_extent_type() {
         assert!(h.app.dialog.is_none(), "OK waited on the hidden Distance 2: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
         let saved = extent(&h);
         assert_eq!((saved.through_all2, saved.to2.is_some()), (all2, to2), "OK keeps the second side's extent");
+    }
+}
+
+/// Taper Angle 2 is a Distance second side's: with the second side All or To Object it is hidden,
+/// and text left in it is not sent (the build refuses a taper there, #22420).
+#[test]
+fn taper_angle_2_is_hidden_and_not_sent_for_an_all_or_to_object_second_side() {
+    for second in [json!({"through_all2":true}), json!({"to2":[5,5,-20]})] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,-30],"body_name":"Floor"})).unwrap();
+        let mut params = json!({"distance":"5 mm","distance2":"3 mm","operation":"join","targets":["Floor"]});
+        params.as_object_mut().unwrap().extend(second.as_object().unwrap().clone());
+        let mut h = make_in(h, params);
+        open(&mut h);
+        h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+        h.frames(2);
+        assert!(h.widget("Taper Angle").is_some(), "{second}: the first side's taper row stays");
+        assert!(h.widget("ui.taper_angle_2").is_none() && h.widget("Taper Angle 2").is_none(), "{second}: Taper Angle 2 is hidden");
+        let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Extrude { taper2, .. }, .. }) = &mut h.app.dialog else { panic!("extrude") };
+        *taper2 = "3 deg".into();
+        let (_, p) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+        assert!(p.get("taper2").is_none(), "{second}: {p}");
     }
 }
 
@@ -1116,6 +1325,9 @@ fn the_extrude_arrow_passes_faces_beside_the_profile_and_in_a_free_drag() {
     let mut h = cut_into_block();
     // The other block's underside at -7.777 is not under the square.
     assert_eq!(hold_arrow_at(&mut h, json!({"world":[5,5,-7.75]})), None);
+    // Its box, seen along the arrow, misses the square: its faces are never looked at.
+    let faced = crate::extrude_face_snap::bodies_faced();
+    assert!(faced.iter().any(|b| b == "Block") && !faced.iter().any(|b| b == "Beside"), "{faced:?}");
     assert!((dialog_distance(&h) - 7.777).abs() > 1e-6, "{}", dialog_distance(&h));
     let_go(&mut h);
     hold_free_drag_key(&mut h);
@@ -1275,6 +1487,25 @@ fn taper_angle_steps_by_one_degree() {
     assert_eq!(taper(&h), "1 deg");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle down"}})).unwrap();
     assert_eq!(taper(&h), "0 deg");
+}
+
+/// Taper Angle 2 (#22419) shows with Two Sides only. Empty, it shows the first side's taper
+/// and the second side takes that one; its step arrows start from it.
+#[test]
+fn taper_angle_2_starts_from_the_first_sides_taper() {
+    let mut h = make(json!({"distance":"10 mm","distance2":"3 mm","taper":"4 deg"}));
+    // A saved taper opens Advanced.
+    open(&mut h);
+    let taper2 = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        crate::dialogs::Kind::Extrude { taper2, .. } => taper2.clone(),
+        other => panic!("extrude: {other:?}"),
+    };
+    assert_eq!(taper2(&h), "");
+    h.step(&json!({"click":{"handle":"dialog:ui.taper_angle_2 up"}})).unwrap();
+    assert_eq!(taper2(&h), "5 deg");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(extent(&h).taper2.as_deref(), Some("5 deg"));
 }
 
 /// Surface Extrude's Extent Type takes To Object (#16537): the window adds Extrude's To Object
@@ -1839,11 +2070,81 @@ fn editing_symmetric_extrude_toggles_symmetric_offset() {
     assert!(extent(&h).symmetric_offset);
 }
 
+/// Clearing a moved command window must leave both real Extrude arrow grips accessible,
+/// including the primary arrow that is drawn after Distance 2's floating box.
+#[test]
+fn floating_extrude_fields_clear_both_arrow_grips_beside_the_window() {
+    for secondary in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1200}));
+        h.call("ui.prefs", json!({"language":"en","look_at_anim":false}));
+        let mut h = make_in(h, json!({"distance":"2 mm","distance2":"1 mm"}));
+        h.call("ui.view", json!({"view":"iso"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        open(&mut h);
+        h.app.cam = h.app.cam.looking_from(solidcore_record::Vec3::new(1.0, -1.0, 0.8));
+        h.app.cam.target += solidcore_record::Vec3::new(3.0, -2.0, 0.0);
+        h.frames(4);
+        let name = if secondary { "arrow2" } else { "arrow" };
+        let tip = crate::scenario::handle_at(name).expect("the drawn Extrude arrow");
+        let window = h.app.viewport.dialog_rect.unwrap();
+        let title = crate::scenario::handle_at("dialog:title").unwrap();
+        let delta = egui::vec2(tip.x + 30.0 - window.left(), tip.y - 80.0 - window.top());
+        h.call("ui.drag", json!({"x0":title.x,"y0":title.y,"x1":title.x+delta.x,"y1":title.y+delta.y,"steps":8}));
+        h.frames(24);
+        let tip = crate::scenario::handle_at(name).unwrap();
+        let window = h.app.viewport.dialog_rect.unwrap();
+        assert!((window.left() - tip.x - 30.0).abs() < 3.0 && window.y_range().contains(tip.y), "window beside {name}: {window:?}, {tip:?}");
+        let fields: Vec<_> = ["sc_canvas_area", "sc_canvas_area2"]
+            .into_iter()
+            .map(|id| h.ctx.memory(|m| m.area_rect(egui::Id::unique(id))).expect("each actual floating box"))
+            .collect();
+        let grabs: Vec<_> = ["arrow", "arrow2"]
+            .into_iter()
+            .map(|id| egui::Rect::from_center_size(crate::scenario::handle_at(id).unwrap(), egui::vec2(20.0, 20.0)))
+            .collect();
+        let design = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        let (base, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let to = base + dir.unwrap() * if secondary { -6.0 } else { 6.0 };
+        h.step(&json!({"drag":[{"handle":name},{"world":[to.x,to.y,to.z]}],"ctrl":true})).unwrap();
+        h.frames(4);
+        for field in fields {
+            for grab in &grabs {
+                assert!(!field.intersects(*grab), "{name}: floating field {field:?} covers real arrow grip {grab:?}");
+            }
+        }
+        let Some(crate::dialogs::Kind::Extrude { distance, distance2, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("Extrude") };
+        let eval = |text: &str| h.app.session.doc.eval(text, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        let (first, second) = (eval(distance), eval(distance2));
+        let (changed, kept, original) = if secondary { (second, first, 2.0) } else { (first, second, 1.0) };
+        assert!((changed - 6.0).abs() < 0.3, "{name}: Distance={first}, Distance2={second}");
+        assert!((kept - original).abs() < 1e-9, "the other distance stays unchanged");
+        assert_eq!(h.app.session.doc.to_json(), design, "a preview drag does not commit the feature");
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+}
+
+/// Deferring Distance 2's box until the arrows are known keeps its own text and keyboard target.
+#[test]
+fn floating_extrude_second_field_types_into_its_own_distance() {
+    let mut h = make(json!({"distance":"5 mm","distance2":"3 mm"}));
+    open(&mut h);
+    let field = h.ctx.read_response(egui::Id::unique("sc_canvas_value2")).expect("Distance 2's actual input").rect;
+    h.step(&json!({"click":[field.center().x,field.center().y]})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"7 mm"})).unwrap();
+    h.frames(3);
+    let Some(crate::dialogs::Kind::Extrude { distance, distance2, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("Extrude") };
+    assert_eq!((distance.as_str(), distance2.as_str()), ("5 mm", "7 mm"));
+}
+
 #[test]
 fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     use crate::dialogs::{Kind, apply_commands};
     let shows = |h: &Harness| {
-        let label = solidcraft_ui_text::tr("ui.body_name");
+        let label = tr!("ui.body_name");
         h.output
             .accesskit_update
             .as_ref()
@@ -1982,4 +2283,33 @@ fn undo_on_another_key_takes_back_a_handle_drag() {
     key(&mut h, "U");
     assert_eq!(taper(&h).as_deref(), Some("0 deg"));
     assert_eq!(h.app.session.undo.len(), depth);
+}
+
+/// #16088: other feature edit dialogs can rename their feature without
+/// passing a UI-only field to its geometry command.
+#[test]
+fn editing_a_revolve_can_rename_it_with_the_edit() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[2,0],"p1":[4,3]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.revolve", json!({"sketch":"Base","axis":"Y","angle":"360 deg","name":"Turned"})).unwrap();
+    let id = feature_id(&h, "Turned");
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert!(crate::scenario::handle_at("dialog:Name").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.extra.get("feature_edit_name"), Some(&json!("Turned")));
+    d.extra.insert("feature_edit_name".into(), json!("Base"));
+    assert!(crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err().contains("another feature"));
+    h.app.dialog.as_mut().unwrap().extra.insert("feature_edit_name".into(), json!("  Collar "));
+    let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds.last().unwrap().0, "timeline.rename");
+    assert_eq!(cmds.last().unwrap().1["name"], "Collar");
+    assert!(cmds[0].1["params"].get("feature_edit_name").is_none());
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert!(h.app.session.doc.find_feature("Collar").is_some());
+    assert!(h.app.session.doc.find_feature("Turned").is_none());
 }

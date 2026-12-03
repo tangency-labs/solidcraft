@@ -190,6 +190,23 @@ pub fn projected_part(
     crate::conic_projection::classify_pieces(plane, &pieces, limit, max_coord).map(Some)
 }
 
+/// `s` cut exactly, in order along it, at its interior knot nearest each of `at` within `tol`
+/// times (1 + its size) ([`kernel::split_planar_at`]); `None` when none of them cuts it. A sketch
+/// saved with a projected edge in pieces keeps the pieces where they were.
+///
+/// # Errors
+/// Refuses malformed data and a tolerance not finite and positive.
+pub fn split_spline_at(
+    s: &PlanarSpline,
+    at: &[solidcore_record::Vec2],
+    tol: f64,
+) -> Result<Option<Vec<PlanarSpline>>> {
+    let at: Vec<_> = at.iter().copied().map(convert::vec2).collect();
+    kernel::split_planar_at(&kernel_spline(s), &at, tol)
+        .map(|pieces| pieces.map(|p| p.into_iter().map(record_spline).collect()))
+        .map_err(crate::error::status)
+}
+
 /// Whether an edge can be read in a plane parallel to the target, before cylinder recognition.
 /// Invalid indices or an exhausted certificate budget are not readable.
 pub fn has_parallel_projection(

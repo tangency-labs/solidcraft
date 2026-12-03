@@ -4,7 +4,7 @@ usage: preview.py <design dir> <out.html>   (serve the design dir and open the h
 import sys, glob, os, tomllib
 import icon_palette
 d, out = sys.argv[1], sys.argv[2]
-palette = tomllib.load(open(d + '/palette.toml', 'rb'))
+palette = tomllib.load(open(icon_palette.palette_path(d), 'rb'))
 aliases = tomllib.load(open(d + '/aliases.toml', 'rb')).get('alias', {})
 def themed(svg, theme, icon, family, size):
     _, accent = icon_palette.resolve(palette, aliases, icon)
