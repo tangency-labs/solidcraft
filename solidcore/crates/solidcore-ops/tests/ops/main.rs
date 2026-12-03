@@ -15,8 +15,6 @@
 
 #[path = "../analytic_cv_edit.rs"]
 mod analytic_cv_edit;
-#[path = "../bead.rs"]
-mod bead;
 #[path = "../birail.rs"]
 mod birail;
 #[path = "../blend.rs"]
@@ -35,6 +33,8 @@ mod blend_room;
 mod blend_seam_band;
 #[path = "../blend_surface.rs"]
 mod blend_surface;
+#[path = "../centerline.rs"]
+mod centerline;
 #[path = "../check_cost.rs"]
 mod check_cost;
 #[path = "../classify_point_grazing_ray.rs"]
@@ -89,8 +89,6 @@ mod face_surface_eval;
 mod failure_code;
 #[path = "../fillet_sheets_long_run.rs"]
 mod fillet_sheets_long_run;
-#[path = "../frame_trim.rs"]
-mod frame_trim;
 #[path = "../heal.rs"]
 mod heal;
 #[path = "../issue_22467_far_origin_fillet_boolean.rs"]
@@ -131,8 +129,6 @@ mod pie_slices_off_centre_arc;
 mod plane_cv_edit;
 #[path = "../plane_match.rs"]
 mod plane_match;
-#[path = "../plate_contact.rs"]
-mod plate_contact;
 #[path = "../prism.rs"]
 mod prism;
 #[path = "../profile_hook.rs"]

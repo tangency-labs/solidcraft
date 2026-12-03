@@ -47,7 +47,8 @@ fn same_marking(a: &ThreadInfo, b: &ThreadInfo) -> bool {
             axis,
             start,
             end,
-            form: _,
+            series: _,
+            class: _,
             hand: _,
             starts: _,
         } = t;
@@ -57,7 +58,8 @@ fn same_marking(a: &ThreadInfo, b: &ThreadInfo) -> bool {
         && a.body == b.body
         && a.designation == b.designation
         && a.internal == b.internal
-        && a.form == b.form
+        && a.series == b.series
+        && a.class == b.class
         && a.hand == b.hand
         && a.starts == b.starts
         && numbers(a).iter().zip(numbers(b).iter()).all(|(x, y)| x.to_bits() == y.to_bits())
@@ -348,6 +350,7 @@ struct BodyKey {
     name: String,
     source_name: Option<String>,
     source_transform: [u64; 16],
+    support_frame: Option<[[u64; 4]; 4]>,
 }
 
 impl BodyKey {
@@ -370,6 +373,7 @@ impl BodyKey {
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
+            support_frame: b.support_frame.map(|m| m.map(|col| col.map(f64::to_bits))),
         }
     }
 }
@@ -534,6 +538,9 @@ impl Writer {
         if b.source_transform != crate::IDENTITY {
             r["source_transform"] = json!(b.source_transform);
         }
+        if let Some(m) = b.support_frame {
+            r["support_frame"] = json!(m);
+        }
         if let Some(line) = &b.frame_member_line {
             r["frame_member_line"] = json!(line.as_ref());
         }
@@ -545,6 +552,12 @@ impl Writer {
         }
         if b.envelope {
             r["envelope"] = json!(true);
+        }
+        // The faces built with Certify Geometry off and not proved: the application's to keep,
+        // not the record's ([`kernel::rigor`]).
+        let fast = b.body.unchecked_faces();
+        if !fast.is_empty() {
+            r["unchecked_faces"] = json!(fast);
         }
         if let Some(look) = &b.imported {
             let faces: Vec<Json> = look.faces.iter().map(|(name, (color, opacity))| json!([name, color, opacity])).collect();
@@ -985,6 +998,13 @@ impl SavedModel {
                 }
                 b.source_transform = m;
             }
+            if let Some(m) = r.get("support_frame") {
+                let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: support frame"))?;
+                if m.iter().flatten().any(|x| !x.is_finite()) {
+                    return Err(bad("saved model: support frame"));
+                }
+                b.support_frame = Some(m);
+            }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
             if let Some(record) = r.get("round_member") {
@@ -993,6 +1013,13 @@ impl SavedModel {
                 b.certify_round_member(data);
             }
             b.envelope = r.get("envelope").and_then(Json::as_bool).unwrap_or(false);
+            if let Some(faces) = r.get("unchecked_faces") {
+                let faces: Vec<usize> = serde_json::from_value(faces.clone()).map_err(|_| bad("saved model: unchecked faces"))?;
+                if faces.iter().any(|&f| f >= b.body.face_count()) {
+                    return Err(bad("saved model: unchecked faces"));
+                }
+                b.body = b.body.clone().with_unchecked_faces(faces);
+            }
             // Measured once here, so every state holding it adds it up for the cache's budget.
             b.bytes = b.body.retained_bytes();
             if let Some(look) = r.get("imported") {
@@ -1217,6 +1244,8 @@ impl SavedModel {
                 legacy_picks: BTreeMap::new(),
                 // What a cut was drawn as is read by the evaluation that made it.
                 cut_extents: BTreeMap::new(),
+                // Fold replay falls back to `sources` (pre-fold state) when opened from cache.
+                fold_runs: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -1650,8 +1679,9 @@ impl Model {
         }
         let marker = doc.marker.unwrap_or(usize::MAX);
         let constructions = super::construction_indices(doc);
-        let ctx = context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal);
-        let shared = shared_context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal);
+        let certify = certify_digest(kernel::rigor::for_design(doc.certify_geometry));
+        let ctx = context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
+        let shared = shared_context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
         let origin_frames = states.first().map(|s| s.origin_frames.clone()).unwrap_or_default();
         let empty = Arc::new(ModelState { origin_frames, ..ModelState::default() });
         let mut before = empty.clone();
@@ -1742,12 +1772,17 @@ impl Model {
                 unkept_error: errored,
                 state: state.unwrap_or_else(|| before.clone()),
             };
-            // A model saved before rebuildable ordinary members were recorded (#4003) needs
-            // reevaluation for trims. Auto and path bodies intentionally emit no such record.
+            // A model saved before every member laid along lines was recorded (#4003), jointed ones
+            // and pieces of split lines included, needs reevaluation for trims. Path bodies
+            // intentionally emit no such record.
             if !result.skipped
                 && !result.unkept
                 && super::frame_member::needs_trim_records(&result.state, &f.kind)?
-                && !result.state.frame_members.iter().any(|m| m.feature == f.id)
+                && result
+                    .state
+                    .bodies
+                    .iter()
+                    .any(|b| b.feature == f.id && !result.state.frame_members.iter().any(|m| m.feature == f.id && m.body == b.name))
             {
                 return Err(bad("saved model: frame members"));
             }
@@ -1974,6 +2009,7 @@ mod tests {
                 height: "20".into(),
                 centred: false,
                 operation: Operation::NewBody,
+                turn: None,
             },
             None,
         )

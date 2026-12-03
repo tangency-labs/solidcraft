@@ -867,7 +867,8 @@ fn stops_short(tool: &SplitTool) -> KernelError {
 /// The edges of `split` that no edge of the body was before (its split lines), as polylines
 /// through their exact points.
 fn new_lines(split: &Body, h: &History) -> Result<Vec<Vec<Vec3>>> {
-    let record = split.record();
+    // The split's own record (solidcore's form of the body it made).
+    let record = split.kernel_record();
     let mut out = Vec::new();
     for (e, prov) in record.edges.iter().zip(&h.edges) {
         if prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })) {

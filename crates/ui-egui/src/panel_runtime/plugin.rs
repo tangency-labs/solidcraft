@@ -221,7 +221,9 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
     let prior =
         state.0.try_borrow().map_err(|_| error(Rule::Lifecycle, "plugin panel visibility borrowed"))?.visibility.get(&visibility_key).copied();
     let request = panel.visibility_revision > 0 && prior != Some(panel.visibility_revision);
-    let open = existing.is_none() || (request && panel.visible && existing.is_some_and(|instance| !instance.requested_open));
+    // A panel declared hidden stays out of the dock until the plugin asks for it.
+    let open =
+        (existing.is_none() && (panel.visible || request)) || (request && panel.visible && existing.is_some_and(|instance| !instance.requested_open));
     let close = request && !panel.visible && (existing.is_none() || existing.is_some_and(|instance| instance.requested_open));
     if !open && !close {
         state

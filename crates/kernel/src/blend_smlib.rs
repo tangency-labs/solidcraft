@@ -150,9 +150,10 @@ mod imp {
     }
 
     /// The edges `picks` select: each one's index in the body's edge order and the point halfway
-    /// along it, for SMLib to pick. A pick as near to a smooth join (a seam where a face meets
-    /// itself, or faces meeting tangentially: never a blend's edge) as to a sharp edge, such as
-    /// one at the vertex where a cylinder's seam meets its rim, takes the sharp edge.
+    /// along it, on its curve ([`exact_middle`]), for SMLib to pick. A pick as near to a smooth
+    /// join (a seam where a face meets itself, or faces meeting tangentially: never a blend's
+    /// edge) as to a sharp edge, such as one at the vertex where a cylinder's seam meets its rim,
+    /// takes the sharp edge.
     pub(super) fn resolve(body: &Body, picks: &[Vec3]) -> Result<Picked> {
         if picks.iter().any(|p| !p.is_finite()) {
             return Err(KernelError::Invalid("edge picks must be finite points".into()));
@@ -198,7 +199,7 @@ mod imp {
             let Some((_, i)) = chosen.filter(|(d, _)| *d <= reach) else {
                 return Err(KernelError::Invalid(format!("no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)));
             };
-            let (mid, _) = crate::body::polyline_mid(mesh.edges.get(i).map(Vec::as_slice).unwrap_or(&[]));
+            let mid = exact_middle(body, i).unwrap_or_else(|| crate::body::polyline_mid(mesh.edges.get(i).map(Vec::as_slice).unwrap_or(&[])).0);
             out.edges.push(i);
             out.points.push([mid.x, mid.y, mid.z]);
         }
@@ -208,9 +209,9 @@ mod imp {
 
     /// How far `p` is from edge `i` itself, sampled along its curve; `None` for an edge with no
     /// curve to sample.
-    fn exact_distance(body: &Body, i: usize, p: Vec3) -> Option<f64> {
+    pub(super) fn exact_distance(body: &Body, i: usize, p: Vec3) -> Option<f64> {
         const SAMPLES: usize = 512;
-        let record = body.record();
+        let record = body.kernel_record();
         let e = record.edges.get(i)?;
         let eval = solidcraft_geom::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
         let [t0, t1] = e.interval;
@@ -225,10 +226,26 @@ mod imp {
         Some(best)
     }
 
+    /// The point of edge `i` halfway through its parameter interval, on its curve: the point
+    /// SMLib picks the edge by (its nearest edge). The middle of the edge's polyline in a mesh
+    /// stands off the edge by up to the mesh's chord, and can lie nearer another edge than its
+    /// own: on a 1000 mm plate hollowed to a 0.24 mm wall (#24999), the 2 mm chord's middle of the
+    /// top rim at the plate's tip lay nearer the rim of the cavity 0.24 mm in and down, and SMLib
+    /// chamfered that. `None` for an edge with no curve to evaluate: the caller keeps the
+    /// polyline's middle.
+    fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
+        // SMLib's own form of the body: the record it blends (an op internal, as for the picks).
+        let record = body.kernel_record();
+        let e = record.edges.get(i)?;
+        let eval = solidcraft_geom::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+        let [t0, t1] = e.interval;
+        eval.point(t0 + (t1 - t0) * 0.5)
+    }
+
     pub(super) struct Picked {
         /// Each pick's edge in the body's edge order.
         pub(super) edges: Vec<usize>,
-        /// A point halfway along each.
+        /// A point halfway along each, on its curve ([`exact_middle`]).
         pub(super) points: Vec<[f64; 3]>,
         /// Per edge of the body: does a pick pass it over (a seam or a smooth join)?
         pub(super) hidden: Vec<bool>,
@@ -320,7 +337,7 @@ mod imp {
         let mut edge_turns = Vec::with_capacity(later.edges.len());
         for (e, r, edge_turn, group) in &later.edges {
             let line = mesh.edges.get(*e).ok_or_else(|| failed(what, "corner", "an earlier round's edge is not in the body it was made on"))?;
-            let (mid, _) = crate::body::polyline_mid(line);
+            let mid = exact_middle(base, *e).unwrap_or_else(|| crate::body::polyline_mid(line).0);
             indices.push(*e);
             points.push([mid.x, mid.y, mid.z]);
             radii.push(*r);
@@ -1140,5 +1157,76 @@ mod tests {
         assert!(removed_neg > 3.5 && removed_neg < 4.5, "removed_neg={removed_neg}");
         assert!((removed_neg - removed_pos).abs() < 1e-4, "neg={removed_neg}, pos={removed_pos}");
         assert!((removed_both - 2.0 * removed_neg).abs() < 1e-3, "both={removed_both}, 2*neg={}", 2.0 * removed_neg);
+    }
+
+    /// The plate of #24999 in z 0..1, 1000 x 200: its outline the closed fit spline through 8
+    /// points (one curve, so its side is one face and each rim one closed edge), hollowed to a
+    /// closed cavity 0.24 inside; and the outline's area and length. Area by Green's theorem,
+    /// (1/2) the integral of x y' - y x' over the cubic pieces, a polynomial of degree 5 that
+    /// 5-point Gauss-Legendre integrates exactly; length the integral of the speed by the same
+    /// rule on 200 steps of each piece, to rounding.
+    fn hollowed_fit_point_plate() -> (Body, f64, f64) {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let fit =
+            [[500.0, 0.0], [379.0, 75.7], [0.0, 90.0], [-379.0, 75.7], [-500.0, 0.0], [-329.0, -65.7], [0.0, -110.0], [329.0, -65.7], [500.0, 0.0]];
+        let fit: Vec<Vec2> = fit.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
+        let pieces = crate::curves::fit_beziers(&fit, true).unwrap();
+        const X: [f64; 5] = [0.0, -0.538_469_310_105_683_1, 0.538_469_310_105_683_1, -0.906_179_845_938_664, 0.906_179_845_938_664];
+        const W: [f64; 5] =
+            [0.568_888_888_888_888_9, 0.478_628_670_499_366_5, 0.478_628_670_499_366_5, 0.236_926_885_056_189_1, 0.236_926_885_056_189_1];
+        let (mut area, mut length) = (0.0, 0.0);
+        for [p0, p1, p2, p3] in &pieces {
+            for i in 0..200 {
+                let (a, b) = (f64::from(i) / 200.0, f64::from(i + 1) / 200.0);
+                for (x, w) in X.iter().zip(W) {
+                    let t = 0.5 * (a + b) + 0.5 * (b - a) * x;
+                    let u = 1.0 - t;
+                    let at = |c: fn(&Vec2) -> f64| c(p0) * u * u * u + c(p1) * 3.0 * u * u * t + c(p2) * 3.0 * u * t * t + c(p3) * t * t * t;
+                    let rate = |c: fn(&Vec2) -> f64| 3.0 * (u * u * (c(p1) - c(p0)) + 2.0 * u * t * (c(p2) - c(p1)) + t * t * (c(p3) - c(p2)));
+                    let (dx, dy) = (rate(|v| v.x), rate(|v| v.y));
+                    let weight = 0.5 * (b - a) * w;
+                    length += weight * (dx * dx + dy * dy).sqrt();
+                    area += weight * 0.5 * (at(|v| v.x) * dy - at(|v| v.y) * dx);
+                }
+            }
+        }
+        let segs = pieces.iter().map(|&[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 }).collect();
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let plate = crate::extrude_whole_sides(&Plane::XY, &[region], 0.0, 1.0, &|_, _| true).unwrap().remove(0);
+        (crate::shell(&plate, &[], 0.24).unwrap(), area, length)
+    }
+
+    /// #24999: the top outer rim of a 1000 x 200 x 1 plate hollowed to a 0.24 wall, chamfered
+    /// 0.2. SMLib picks an edge by a point, its nearest edge; the point was the middle of the
+    /// rim's polyline in a mesh of chord 2 mm, which at the plate's tip stood inside the outline,
+    /// nearer the cavity's rim 0.24 in and 0.24 down, and SMLib chamfered that rim: on 0.53 a
+    /// stitching failure, later no result. The point is now on the rim itself, every other edge
+    /// at least the wall away. Expected by hand from the outline's area A and length L (the
+    /// issue's own quadrature: A = 160562.2438, L = 2104.5501): the cavity is the outline offset
+    /// 0.24 inward, A - 0.24 L + pi 0.24^2 (a closed outline turning once, its least radius of
+    /// curvature far above 0.24), over 1 - 2 (0.24); the chamfer takes a triangle of legs 0.2,
+    /// area 0.02, whose centroid runs 0.2/3 in from the outline, so by Pappus 0.02 (L - 2 pi 0.2/3).
+    #[test]
+    fn a_chamfer_picks_the_rim_it_is_given_not_a_cavity_rim_the_mesh_chord_lies_nearer() {
+        use std::f64::consts::PI;
+        let (body, area, length) = hollowed_fit_point_plate();
+        assert!((area - 160_562.243_8).abs() < 5e-5 && (length - 2_104.550_1).abs() < 5e-5, "A {area}, L {length}");
+        let rim = Vec3::new(0.0, -110.0, 1.0);
+        let picked = imp::resolve(&body, &[rim]).unwrap();
+        let ([e], [[x, y, z]]) = (picked.edges.as_slice(), picked.points.as_slice()) else { panic!("one edge picked") };
+        let point = Vec3::new(*x, *y, *z);
+        let own = imp::exact_distance(&body, *e, point).unwrap();
+        assert!(own < 1e-9, "the point SMLib picks by is {own} off its edge");
+        for other in (0..body.edge_count()).filter(|i| i != e) {
+            let d = imp::exact_distance(&body, other, point).unwrap();
+            assert!(d > 0.3, "edge {other} is {d} from the point that picks edge {e}");
+        }
+        let wall = 0.24;
+        let hollowed = area - (area - wall * length + PI * wall * wall) * (1.0 - 2.0 * wall);
+        let want = hollowed - 0.02 * (length - 2.0 * PI * 0.2 / 3.0);
+        let out = chamfer(&body, &[rim], 0.2).unwrap();
+        let v = crate::validity(&out);
+        assert!(v.record.is_ok(), "{:?}", v.record);
+        assert!((volume(&out) - want).abs() < 1e-7 * want, "{} against {want}", volume(&out));
     }
 }

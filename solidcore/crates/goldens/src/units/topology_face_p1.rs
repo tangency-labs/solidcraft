@@ -19,7 +19,7 @@
 //! a `MoveSeam` with split recomputes after the move (`HasSeamProblem` over the face's own
 //! objects) runs as upstream's does. The split that follows defers: the caller's
 //! classification geometry here cannot borrow the B-rep the call mutates, so its merges
-//! resolve no topology (`plan/findings.md`).
+//! resolve no topology.
 //!
 //! After a seam op the runner also counts the B-rep's geometry owners (`owners`): how many
 //! faces' surfaces, edges' curves and edge uses' UV trim curves are owned by their own

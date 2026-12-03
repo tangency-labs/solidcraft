@@ -214,13 +214,13 @@ pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: 
     }
     let Some((_, deepest)) = levels.last() else { return Ok(None) };
     let rounds = rounds_of(deepest);
-    let record = body.record();
-    let ends = |e: usize| record.edges.get(e).map(|e| e.vertices).unwrap_or([u32::MAX; 2]);
+    let topology = body.topology();
+    let ends = |e: usize| topology.edge_vertices(e).unwrap_or([u32::MAX; 2]);
     let (seam_picks, new): (Vec<(usize, f64)>, Vec<(usize, f64)>) =
         picked.iter().copied().zip(sizes.iter().copied()).partition(|(e, _)| between_rounds(deepest, &rounds, *e));
     let corners: BTreeSet<u32> = new.iter().flat_map(|(e, _)| ends(*e)).collect();
     let seams: Vec<usize> =
-        (0..record.edges.len()).filter(|e| between_rounds(deepest, &rounds, *e) && ends(*e).iter().any(|v| corners.contains(v))).collect();
+        (0..topology.edge_count()).filter(|e| between_rounds(deepest, &rounds, *e) && ends(*e).iter().any(|v| corners.contains(v))).collect();
     for (seam, size) in &seam_picks {
         let meets = new.iter().any(|(e, r)| r.to_bits() == size.to_bits() && ends(*e).iter().any(|v| ends(*seam).contains(v)));
         if !meets {

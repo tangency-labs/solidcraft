@@ -453,6 +453,17 @@ impl Brep {
         r
     }
 
+    /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
+    /// body's face order. An empty selection gives a closed hollow body.
+    pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
+        let r = core::offset::shell_faces(self.core(), open, thickness).map(Brep::made_core);
+        trace::made("shell", &[self], &r, || {
+            let picked: Vec<_> = open.iter().map(|face| json!({"index": face, "at": []})).collect();
+            json!({"open_faces": {"kind": "face", "picked": picked}, "thickness": thickness})
+        });
+        r
+    }
+
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`
     /// along their outward normals (negative: into the body), onto their surfaces' offsets, the
     /// faces around them extended or trimmed to meet them. Faces moved in past all of the body

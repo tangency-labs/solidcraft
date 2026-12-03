@@ -181,6 +181,7 @@ const ANSWERING: &[&str] = &[
     "fillet_variable_chain",
     "chamfer_sides",
     "shell",
+    "shell_faces",
     "offset_faces",
     "transform_face",
     "thicken",
@@ -338,6 +339,8 @@ fn every_entry_point_answers() {
     says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("shell", a.shell(&top, 0.1, 1.0));
+    says("shell_faces", a.shell_faces(&[0], 1.0));
+    assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
