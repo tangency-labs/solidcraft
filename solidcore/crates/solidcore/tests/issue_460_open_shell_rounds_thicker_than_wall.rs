@@ -607,3 +607,47 @@ fn issue_22783_a_pad_shelled_at_exactly_half_its_width_stays_solid() {
         );
     }
 }
+
+/// #22788: once the dome and support offsets cease crossing, keep the dome
+/// solid and continue the block's ceiling across its footprint. Below that event
+/// preserve the existing connected cavity, including its spherical lobe.
+#[test]
+fn issue_22788_closed_shell_dome_crossing_and_sealing() {
+    for wall in [1.9, 2.0, 2.1, 2.4, 3.0, 4.0, 5.0] {
+        let mut k = Kernel {
+            fixes: UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let block = create_box(&mut k, Point3::new(-30.0, -20.0, 0.0), 60.0, 40.0, 25.0).unwrap();
+        let ball = solidcore::primitive::api_primitives::create_sphere(
+            &mut k, Point3::new(0.0, 0.0, 25.0), 4.0,
+        ).unwrap();
+        let body = boolean_union(&mut k, block, ball).unwrap();
+        let options = ShellOptions {
+            offset: OffsetOptions {
+                distance: -wall,
+                extend_convex_edges: true,
+                merge_results: true,
+            },
+            create_offset_solid: true,
+            merge_sheet_side_walls: true,
+        };
+        let mut result = solidcore::offset::thin_features::shell_brep(&mut k, &body, options, &[])
+            .unwrap_or_else(|e| panic!("dome wall {wall}: {e:?}"));
+        result.refresh_cached_topology();
+        solidcore::topology::integrity::check(&result).unwrap();
+        assert!(brep_is_manifold_solid(&result).unwrap());
+        let check = check_brep(&mut k, &mut result, CheckLevel::Level2).unwrap();
+        assert!(check.is_valid(), "wall {wall}: {:?}", check.failures().collect::<Vec<_>>());
+        let mut void = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (25.0 - 2.0 * wall);
+        if wall < 2.0 {
+            let r = 4.0 - wall;
+            let h = r - wall;
+            // Whole inset sphere minus its bottom cap already in the block void.
+            void += 4.0 * PI * r * r * r / 3.0 - PI * h * h * (3.0 * r - h) / 3.0;
+        }
+        let want = 60000.0 + 2.0 * PI * 64.0 / 3.0 - void;
+        let got = volume(&k, &mut result).unwrap();
+        assert!((got - want).abs() <= 1e-6 * want, "wall {wall}: {got} vs {want}");
+    }
+}

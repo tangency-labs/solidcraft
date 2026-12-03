@@ -267,6 +267,45 @@ fn features(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<FaceId>>> {
     Ok(found)
 }
 
+/// A spherical cap on one planar foot whose inset no longer crosses the foot's
+/// inset. With centre height c and radius r, the sphere's inset bottom is
+/// c-r+wall and the support's inset is -wall. They touch at 2*wall = r-c.
+/// At and beyond this event we keep the cap solid (no isolated cavity).
+/// This is a definition-based event, independent of the offset executive's errors.
+fn sealed_cap(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<bool> {
+    let [f] = faces else {
+        return Ok(false);
+    };
+    let Some(surface) = b.face(*f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let crate::surface::surface::SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(false);
+    };
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, *f)? else {
+        return Ok(false);
+    };
+    let reversed = b.faceuse(fu)?.orientation
+        == crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Opposite;
+    if reversed != (sphere.base().swap_uv() ^ sphere.inside_out()) {
+        return Ok(false);
+    }
+    let Some((on, _)) = foot(b, faces)? else {
+        return Ok(false);
+    };
+    let Some(support) = plane(b, on)? else {
+        return Ok(false);
+    };
+    let centre_height = support
+        .normal
+        .dot(sphere.base.position.origin() - support.origin);
+    let gap = sphere.radius - centre_height;
+    Ok(gap.is_finite()
+        && gap > 0.0
+        && 2.0 * wall >= gap
+        && beyond_shoulder(k, b, faces, support)?)
+}
+
 /// The features of `b` ([`features`]) in the steps they are taken off in, each step followed
 /// by a shell of what is left: first, together, every feature one of whose faces' inset by
 /// `wall` collapses ([`inset_face_collapses`]: a pin or boss whose side the wall shrinks onto
@@ -274,14 +313,14 @@ fn features(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<FaceId>>> {
 /// only once every face's offset and mitre is built (solidcore#3353: seven Ø4 bosses on a drum
 /// of 120 holes took eight shells, seven of them refused, before the one that builds; now
 /// two); then each other feature on its own, smallest first. A feature of a single face
-/// ([`features`]) is taken only where its inset collapses: a dome inset by less than its
-/// radius keeps an offset (the smaller sphere), and what the shell is then is not the hollow
-/// of the body without it.
+/// ([`features`]) is taken where its inset collapses or seals: a dome inset by less than its
+/// radius keeps an offset (the smaller sphere), unless that offset no longer crosses
+/// the inset of its planar foot ([`sealed_cap`]).
 fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
     let mut collapsing: Vec<Vec<FaceId>> = Vec::new();
     let mut others: Vec<Vec<FaceId>> = Vec::new();
     for faces in features(k, b, wall)? {
-        let mut collapses = false;
+        let mut collapses = sealed_cap(k, b, &faces, wall)?;
         for &f in &faces {
             match inset_face_collapses(k, b, f, wall) {
                 Ok(true) => {
@@ -327,6 +366,9 @@ fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Opt
     feature.refresh_cached_topology();
     remove_cap_rims(k, b, &mut base, faces)?;
     // a feature with room for a cavity is not one the wall fills
+    if sealed_cap(k, b, faces, wall)? {
+        return Ok(Some((base, feature)));
+    }
     Ok(match shell_wall_room(k, &mut feature, &[], wall)? {
         WallRoom::NotShown => Some((base, feature)),
         _ => None,
@@ -450,6 +492,22 @@ pub fn shell_brep(
     options: ShellOptions,
     open: &[FaceId],
 ) -> Result<Brep> {
+    if options.offset.distance < 0.0 && options.create_offset_solid && open.is_empty() {
+        let wall = -options.offset.distance;
+        for f in b.faces().ids() {
+            let sealed = match sealed_cap(k, b, &[f], wall) {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => false,
+                Ok(sealed) => sealed,
+            };
+            if sealed {
+                if let Some(made) = shell_taking_off_thin_features(k, b, options)? {
+                    return Ok(made);
+                }
+                break;
+            }
+        }
+    }
     match shell_brep_simple(k, b, options, open) {
         Err(e)
             if options.offset.distance < 0.0
