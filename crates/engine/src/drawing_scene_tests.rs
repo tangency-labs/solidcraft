@@ -4088,21 +4088,35 @@ fn a_job_beside_the_window_draws_as_a_step_does() {
 
 /// A sheet's views drawn beside the window prepare each body for exact lines once between them, as
 /// a built sheet's do (#25781): the front view's job prepares the block and lends it to the top
-/// view's. Once no view waits nothing is kept, and views of a changed model prepare its bodies anew.
+/// view's, and each has `hlr` draw its own scene. Once no view waits the meshes go and the rest
+/// stays: at another scale both views are drawn again with no body prepared and no scene drawn by
+/// `hlr`. When the model gains a body, only that body is prepared: the block is carried to the new
+/// model state, and each view has `hlr` draw its scene again, which now holds two bodies.
 #[test]
 fn views_drawn_beside_the_window_prepare_each_body_once() {
-    let (mut s, sheet, _) = front_and_top();
-    let prepared = |s: &mut Session| -> Vec<usize> {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    // Per view, the bodies it prepared and the scenes it had `hlr` draw.
+    let drawn = |s: &mut Session| -> Vec<(usize, usize)> {
         extract(s, sheet).unwrap();
         while let Some(job) = begin(s) {
             assert!(finish(s, job.run()));
         }
-        assert!(s.drawing_scenes.prepared.is_none(), "kept only while a view waits");
-        extract(s, sheet).unwrap().views.iter().filter_map(|view| view.stats).map(|stats| stats.prepared).collect()
+        assert!(s.drawing_scenes.prepared.as_ref().is_some_and(|prepared| !prepared.holds_meshes()), "the meshes go once no view waits");
+        extract(s, sheet).unwrap().views.iter().filter_map(|view| view.stats).map(|stats| (stats.prepared, stats.scenes)).collect()
     };
-    assert_eq!(prepared(&mut s), [1, 0]);
+    assert_eq!(drawn(&mut s), [(1, 1), (0, 1)]);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:1"}}));
+    assert_eq!(drawn(&mut s), [(0, 0), (0, 0)]);
+    // A design change that moves no geometry gives the model a new state: its bodies are the same,
+    // so what was prepared and what `hlr` drew are carried to it.
+    let before = s.world_state().unwrap();
+    run(&mut s, "component.create", json!({"name": "Spare"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert!(!Arc::ptr_eq(&before, &s.world_state().unwrap()), "the test needs a new model state");
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:5"}}));
+    assert_eq!(drawn(&mut s), [(0, 0), (0, 0)]);
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "Cube", "operation": "new"}));
-    assert_eq!(prepared(&mut s), [2, 0]);
+    assert_eq!(drawn(&mut s), [(1, 1), (0, 1)]);
 }
 
 /// Only the latest request's lines are taken: asking again leaves the earlier result to be

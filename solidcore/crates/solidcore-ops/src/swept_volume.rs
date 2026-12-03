@@ -697,3 +697,75 @@ fn face_sides(record: &Record) -> BTreeMap<usize, (usize, bool)> {
     }
     out
 }
+
+/// One piece of a tool path ([`swept_volume_along`]): the body slides without turning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathPiece {
+    /// A straight slide by `by`.
+    Line {
+        /// The move.
+        by: [f64; 3],
+    },
+    /// A slide round an arc: the body's own line (it is a solid of revolution about a line along
+    /// `axis`) carried by `angle` radians right-handed about the line through `center` along
+    /// `axis`, the body never turning.
+    Arc {
+        /// A point on the arc's axis.
+        center: [f64; 3],
+        /// The arc's axis.
+        axis: [f64; 3],
+        /// The angle, radians, in `(0, 2π)`.
+        angle: f64,
+    },
+}
+
+/// The swept volume of `body` along a tool path of straight slides and arcs, end to end, the body
+/// never turning: each piece's swept volume ([`swept_volume`]) from where the last one ended,
+/// united. An arc is swept exactly as the turn about its centre, which fills the same sets for a
+/// solid of revolution about a line along the arc's axis ([`kernel::slides_round_as_turned`]);
+/// an arc of any other body is refused by name. `body` is unchanged.
+///
+/// # Errors
+/// [`Error::Argument`] for no piece; [`Error::Unsupported`] for an arc of a body that is not such
+/// a solid of revolution; those of [`swept_volume`] and [`crate::boolean::union_all`].
+pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
+    if path.is_empty() {
+        return Err(Error::Argument);
+    }
+    let at = body.copy()?;
+    let mut pieces = Vec::new();
+    for piece in path {
+        // where the body's reference point goes: for an arc, its own line's point, so the body is
+        // moved (never turned) to where the turn leaves it, its faces as they were
+        let mut reference = [0.0; 3];
+        let motion = match *piece {
+            PathPiece::Line { by } => Motion::Slide { by },
+            PathPiece::Arc {
+                center,
+                axis,
+                angle,
+            } => {
+                let (record, _) = at.to_record()?;
+                let surfaces = record
+                    .faces
+                    .iter()
+                    .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+                    .collect::<Result<Vec<_>>>()?;
+                reference = kernel::slides_round_as_turned(&surfaces, axis).ok_or(
+                    Error::Unsupported(
+                        "swept volume: a body slid round an arc that is not a solid of revolution about a line along the arc's axis is not swept yet",
+                    ),
+                )?;
+                Motion::Turn {
+                    point: center,
+                    axis,
+                    angle,
+                }
+            }
+        };
+        let checked = motion.checked().map_err(refused)?;
+        pieces.push(swept_volume(&at, &checked)?);
+        at.transform(&crate::affine::translation(checked.shift(reference))?)?;
+    }
+    crate::boolean::union_all(pieces)
+}

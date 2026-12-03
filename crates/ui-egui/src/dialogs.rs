@@ -381,6 +381,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// An imported mesh body rebuilt as editable faces (#3001).
             MeshConvert {
                 tolerance: String,
+                /// Repair the mesh before converting it (holes, doubled, flipped and stray facets).
+                repair: bool,
             },
             /// A separate reduced copy of a mesh.
             MeshReduce {
@@ -1500,7 +1502,7 @@ impl Dialog {
                 path_pattern_inputs(),
             ),
             "mesh.convert" => Dialog::new(
-                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05) },
+                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), repair: false },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.reduce" => Dialog::new(
@@ -1517,6 +1519,14 @@ impl Dialog {
                 Kind::Midplane,
                 vec![SelInput::new("First plane", PLANES | PLANAR_FACES, false), SelInput::new("Second plane", PLANES | PLANAR_FACES, false)],
             ),
+            // Its Plane may stay empty: a straight edge or sketch line alone places the plane (#17274).
+            "construct.plane.at_angle" => {
+                let (kind, mut inputs) = Kind::simple_start(id)?;
+                if let Some(plane) = inputs.first_mut() {
+                    plane.tip = Some("dialog.angle_plane_base_tip");
+                }
+                Dialog::new(crate::length_input::defaults(&s.doc, kind), inputs)
+            }
             id if construct_picks(id).is_some() => {
                 let (command, title, picks) = construct_picks(id)?;
                 let inputs = picks.iter().map(|(label, accept, _, many)| SelInput::new(label, *accept, *many)).collect();
@@ -8892,7 +8902,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             }
             .ok_or("the mirror plane must be a plane or a planar face")?;
             let mut p = json!({"plane": plane});
-            pattern_objects(s, sels(d, 0), &mut p);
+            pattern_objects(s, sels(d, 0), false, &mut p);
             ("solid.mirror", p)
         }
         Kind::PatternRect { count, spacing, count2, spacing2, extent, extent2, list, list2 } => {
@@ -8910,7 +8920,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             if !pattern_reference_params(app, d, &mut p, 0, count)? {
                 pattern_values(&s.doc, &mut p, "1", distance1, (count, spacing, extent, list));
             }
-            pattern_objects(s, sels(d, 0), &mut p);
+            pattern_objects(s, sels(d, 0), d.editing.is_some(), &mut p);
             let kept2 = d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let d2 = match sels(d, 2).first() {
                 Some(x) => Some(axis_of(app, x).ok_or("the second direction must be an axis, a sketch line or a straight edge")?.1),
@@ -8934,7 +8944,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 None => return Err("select an axis".into()),
             };
             let mut p = json!({"axis": axis, "count": count, "angle": angle});
-            pattern_objects(s, sels(d, 0), &mut p);
+            pattern_objects(s, sels(d, 0), d.editing.is_some(), &mut p);
             ("solid.pattern.circular", p)
         }
         Kind::Loft { operation, rail_fit, rail_type, tip } => {
@@ -9072,13 +9082,18 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 None => ("construct.plane.offset", json!({"base": base, "through": null})),
             }
         }
-        Kind::MeshConvert { tolerance } => {
+        Kind::MeshConvert { tolerance, repair } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
                 Some(Sel::Body { name }) => name.clone(),
                 _ => return Err("pick the mesh body to convert".into()),
             };
-            ("mesh.convert", json!({"body": body, "tolerance": tolerance}))
+            // `repair` only when ticked: off is the command's default, so the call is as before.
+            let mut params = json!({"body": body, "tolerance": tolerance});
+            if *repair {
+                params["repair"] = json!(true);
+            }
+            ("mesh.convert", params)
         }
         Kind::MeshReduce { mode, count, percentage } => {
             need(0, "the mesh body")?;
@@ -9177,6 +9192,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             };
             ("construct.plane.along_path", json!({"path": path, "t": t}))
         }
+        Kind::AnglePlane { direction_only, .. } if one_line_angle_plane(s, d) => angle_plane_from_line(app, d, *direction_only)?,
         Kind::TangentPlane { .. } => {
             need(0, "a curved face")?;
             let face = construct_ref(app, sels(d, 0).first().ok_or("pick a curved face")?)?;
@@ -9337,7 +9353,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             } else {
                 put(&mut p, &[("start", start)]);
             }
-            pattern_objects(s, sels(d, 0), &mut p);
+            pattern_objects(s, sels(d, 0), d.editing.is_some(), &mut p);
             ("solid.pattern.path", p)
         }
         Kind::Pipe { wall, hollow, .. } => {
@@ -10138,13 +10154,18 @@ fn set_thin(inputs: &mut [SelInput], thin: bool) {
 /// that made them.
 /// What a pattern or mirror copies: picked features are replayed; picked bodies are copied as
 /// they are now, with every feature that shaped them (a fillet after the extrude included).
-fn pattern_objects(s: &Session, objects: &[Sel], p: &mut Value) {
-    if objects.iter().any(|x| matches!(x, Sel::Occurrence { .. })) {
+///
+/// Placements picked for a new pattern are placed again once (`occurrences`). An edited pattern
+/// with placements is a pattern of components, as only that kind is kept in the timeline, so it
+/// names their components and stays one that follows its count and spacing (#21044).
+fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
+    let placements = objects.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
+    if placements && !editing {
         let paths: Vec<&Vec<u64>> = objects.iter().filter_map(|x| if let Sel::Occurrence { path } = x { Some(path) } else { None }).collect();
         p["occurrences"] = json!(paths);
     } else if objects.iter().any(|x| matches!(x, Sel::Feature { .. })) {
         p["features"] = json!(pattern_features(s, objects));
-    } else if objects.iter().any(|x| matches!(x, Sel::Occurrence { .. })) {
+    } else if placements {
         let mut names = Vec::new();
         for x in objects {
             let Sel::Occurrence { path } = x else { continue };
@@ -10926,6 +10947,46 @@ fn sketch_point_at(app: &SolveApp, sketch: u64, at: Vec3) -> Option<String> {
         .enumerate()
         .find(|(i, _)| ss.sketch.point(*i).is_some_and(|q| ss.plane.to_world(q).dist(at) <= tol))
         .map(|(_, p)| p.id.clone())
+}
+
+/// Whether a Plane at Angle dialog builds from one sketch line (#17274): no plane is picked, so
+/// the sketch line in Axis places the plane by itself. (A body edge alone is the AnglePlane arm's
+/// own `edge_only` form, #20233.) Only a new plane, or one saved from one sketch line: a plane
+/// saved from a plane and an axis whose plane is gone never turns into this kind of plane.
+pub(crate) fn one_line_angle_plane(s: &Session, d: &Dialog) -> bool {
+    let saved_from_one_line =
+        |id: u64| s.doc.feature(id).is_some_and(|f| matches!(&f.kind, FeatureKind::ConstructionPlane { plane } if plane.one_line().is_some()));
+    matches!(d.kind, Kind::AnglePlane { .. })
+        && sels(d, 0).is_empty()
+        && match (sels(d, 1).first(), d.editing) {
+            (Some(Sel::SketchCurve { .. }), None) => true,
+            // Edit Feature: a new sketch line, or the saved one it can't show, only for a plane
+            // saved from one sketch line.
+            (Some(Sel::SketchCurve { .. }) | None, Some((id, _))) => saved_from_one_line(id),
+            _ => false,
+        }
+}
+
+/// Plane at Angle from one sketch line (#17274). The plane goes through the line and, at 0
+/// degrees, is square to the line's sketch. The command reads the line, so it decides what is
+/// straight.
+fn angle_plane_from_line(app: &SolveApp, d: &Dialog, direction_only: bool) -> Result<(&'static str, Value), String> {
+    if direction_only {
+        return Err("pick a plane: Use axis direction only projects the axis onto it".into());
+    }
+    let line = match sels(d, 1).first() {
+        // A sketch circle or arc has an axis but no line to go through.
+        Some(round) if round_axis(&app.session, round).is_some() => return Err("pick a plane, or a sketch line alone".into()),
+        Some(pick) => construct_ref(app, pick)?,
+        // Edit Feature keeps a saved line it can't show until a new pick replaces it.
+        None => d
+            .extra
+            .get("axis")
+            .filter(|axis| axis.get("type").and_then(Value::as_str) == Some("sketch_curve"))
+            .cloned()
+            .ok_or("select a plane, or a sketch line, first")?,
+    };
+    Ok(("construct.plane.at_angle", json!({"axis": line})))
 }
 
 /// A picked plane or planar face as `construct.plane.*` takes it.
@@ -12440,7 +12501,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             let at_zero = axis_origin.iter().all(|e| e.trim().parse::<f64>().is_ok_and(|v| v.abs() < 1e-9));
             let origin: Vec<Value> =
                 axis_origin.iter().map(|e| e.trim().parse::<f64>().map_or_else(|_| json!(e.to_string()), |v| json!(v))).collect();
-            let pick = match line {
+            let pick = match line.as_deref() {
+                // A plane from one sketch line shows that line (#17274).
+                Some(solidcraft_engine::doc::construct::GeoRef::SketchCurve { sketch, curve }) => {
+                    Some(crate::selection::curve_pick(curve, *sketch, s.active_sketch))
+                }
                 Some(g) => model_axis_sel(s, g),
                 None => world_axis(*axis_dir).filter(|_| at_zero).map(|name| Sel::Axis { name }),
             };
@@ -13357,6 +13422,50 @@ mod refused_ok_tests {
         .expect("the angled plane previews");
 
         assert!(!preview.scene.xray.is_empty(), "the preview contains the translucent construction plane");
+    }
+
+    /// #17274: a sketch line alone, Plane left empty, previews the tilted plane as a picked plane
+    /// and axis do: the plane through the line, square to its sketch at 0 degrees, drawn see-through.
+    #[test]
+    fn one_sketch_line_builds_the_tilted_preview_plane() {
+        let mut session = Session::default();
+        let sketch = session.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        session.execute("sketch.line", &json!({"points":[[0,0],[30,0]],"ids":["hinge"]})).unwrap();
+        session.execute("sketch.finish", &json!({})).unwrap();
+        let app = SolveApp::new(session, Default::default());
+        let mut dialog = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
+        dialog.inputs[1].items = vec![Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) }];
+        assert!(dialog.previews());
+        let commands = preview_commands(&app, &dialog).expect("the sketch line alone forms a command");
+        let sent = json!({"axis": {"sketch": sketch, "curve": "hinge"}, "angle": "45 deg", "direction_only": false});
+        assert_eq!(commands.first().map(|(_, params)| params.clone()), Some(sent));
+        // Square to XY through the line at 0 degrees, turned 45 degrees about +X: the plane's
+        // own axes are X and (0, -1, 1)/sqrt 2, so its normal is (0, -1, -1)/sqrt 2.
+        let r = std::f64::consts::FRAC_1_SQRT_2;
+        let preview = app.session.preview(&commands).expect("the plane previews");
+        let new: Vec<_> = preview.after.construct.iter().filter(|c| !preview.before.construct.contains(c)).collect();
+        let [construct] = new.as_slice() else { panic!("one new plane: {new:?}") };
+        let solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) = construct.geom else { panic!("{construct:?}") };
+        assert!(plane.origin.len() < 1e-9 && plane.normal().dist(Vec3::new(0.0, -r, -r)) < 1e-9, "{plane:?}");
+        let colors = crate::preview::Colors {
+            body: [1; 4],
+            added: [2; 4],
+            new_body: [3; 4],
+            removed: [4; 4],
+            lost: [6; 4],
+            selected: [7; 4],
+            mirrored: [6; 4],
+            edge: [5; 4],
+            ghost: false,
+            tint_new: true,
+            cut_tint: true,
+            replaced_ghost: true,
+            glass_new: false,
+            wireframe: false,
+        };
+        let built = crate::preview::compute(&app.session, &commands, colors).expect("the tilted plane previews");
+        // Two triangles of the 20 mm square, drawn see-through as the plane from a base is.
+        assert_eq!(built.scene.xray.len(), 6 * crate::gpu::TRI_SIZE, "the preview contains the translucent construction plane");
     }
 
     /// #20233: with only a body edge picked as the axis, Plane at Angle makes its plane without a
