@@ -37,6 +37,8 @@ use crate::blend::fillet_section::series::{v_add, v_hull, v_scale, v_sub, V3, VZ
 use crate::blend::fillet_section::station::{as_b_spline, knot, span, Nurbs, Partials};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
+use crate::error::blend::{BlendFailure, SectionProof};
+use crate::error::nurbs::{BSplineFailure, NurbsFailure};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
@@ -208,7 +210,7 @@ const TRIM_SNAP_ROUNDS: usize = 4;
 ///
 /// Those of the trims; a port invariant when the snaps still move it after
 /// [`TRIM_SNAP_ROUNDS`] rounds (two curves pulling an end onto knots of their own).
-pub(crate) fn common_trim_interval(
+pub fn common_trim_interval(
     k: &Kernel,
     curves: &[&Curve],
     ivl: Extent1d,
@@ -247,7 +249,7 @@ pub(crate) fn common_trim_interval(
 ///
 /// Those of the trim and the reparametrisation; a port invariant when the trim snaps `ivl`
 /// farther than that, or the curve is no B-spline.
-pub(crate) fn trim_unsnapped(
+pub fn trim_unsnapped(
     k: &Kernel,
     curve: &mut Curve,
     ivl: Extent1d,
@@ -532,7 +534,7 @@ const fn lift_too_far() -> SolidError {
 }
 
 /// The refusal of a surface whose B-spline net is only an approximation of its definition.
-pub(crate) const APPROXIMATE_NET_REASON: &str =
+pub const APPROXIMATE_NET_REASON: &str =
     "a UV curve on a surface whose NURBS net is an approximation";
 
 const IZ: Ivl = Ivl::new(0.0, 0.0);
@@ -625,22 +627,39 @@ fn net_partials(
     out.ok_or_else(|| SolidError::port_invariant(OP, "a box of a UV curve without parts"))
 }
 
-/// Whether `e` is the certificate's own `SM_ERR` (a wide box's non-positive weight): an
-/// [`SolidError::Upstream`], or a typed failure that replaced one (its
-/// [`SolidError::upstream_status`], #13790).
-fn is_certificate_sm_err(e: &SolidError) -> bool {
-    e.upstream_status() == Some(crate::error::SM_ERR)
-        && e.operation() == "blend::fillet_section::certificate"
+/// Whether `e` is [`Nurbs::of`]'s refusal of a surface's net: no NURB
+/// ([`BSplineFailure::NoNurbsForm`]), a degree below one or a weight not positive
+/// ([`BlendFailure::SectionUnsupported`]), or knots and a net that do not agree
+/// ([`BlendFailure::Defect`]). Its other errors (an invalid knot vector) are not.
+fn is_net_refused(e: &SolidError) -> bool {
+    matches!(
+        e.blend_failure(),
+        Some(BlendFailure::SectionUnsupported(_) | BlendFailure::Defect { .. })
+    ) || matches!(
+        e.nurbs_failure(),
+        Some(NurbsFailure::BSpline(BSplineFailure::NoNurbsForm))
+    )
 }
 
-/// Converts only `nurbs_partials_over_piece`'s wide-box non-positive-weight `SM_ERR` into
+/// Whether `e` is the certificate's refusal of a wide box: a face's weights not proved
+/// positive over it ([`SectionProof::FaceWeightPositive`], from the piece enclosures of
+/// [`nurbs_partials_over_piece`] and the offset box's). Their other errors are not.
+fn is_weight_not_proved(e: &SolidError) -> bool {
+    matches!(
+        e.blend_failure(),
+        Some(BlendFailure::SectionNotProved(
+            SectionProof::FaceWeightPositive
+        ))
+    )
+}
+
+/// Converts only `nurbs_partials_over_piece`'s wide-box non-positive-weight refusal into
 /// `Ok(None)` so the caller subdivides the span; all other errors (`PortInvariant`,
-/// `Unsupported`, `Cancelled`, `Unported`) propagate untouched.
+/// `Unsupported`, `SpanOutsideNet`, `Cancelled`, `Unported`) propagate untouched.
 fn partials_or_subdivide(r: Result<Partials<Ivl>>) -> Result<Option<Partials<Ivl>>> {
     match r {
         Ok(p) => Ok(Some(p)),
-        // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
-        Err(e) if is_certificate_sm_err(&e) => Ok(None),
+        Err(e) if is_weight_not_proved(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -683,7 +702,7 @@ fn ivl_disjoint(x: Ivl, lo: f64, hi: f64) -> bool {
 /// depth 4) evaluates a procedural definition whose B-spline net is only a positional
 /// approximation (`ProceduralBlend`, `ProceduralSweep`), so net-derivative bounds do not
 /// bound the definition's derivatives. Iterative (`stack`): no recursion.
-pub(crate) fn surface_uses_approximate_net(s: &Surface) -> bool {
+pub fn surface_uses_approximate_net(s: &Surface) -> bool {
     let mut stack = vec![(s, 0_usize)];
     while let Some((cur, depth)) = stack.pop() {
         if depth > 4 || cur.procedural_sweep().is_some() {
@@ -1478,7 +1497,7 @@ fn eval_offset_on_net(
     let mono_v = ev.w1.y.lo > 0.0 || ev.w1.y.hi < 0.0;
     let jump_opt = match offset_crossed_knot_jumps(net, d, &pu, &pv, mono_u, mono_v) {
         Ok(j) => Some(j),
-        Err(e) if is_certificate_sm_err(&e) => None,
+        Err(e) if is_weight_not_proved(&e) => None,
         Err(e) => return Err(e),
     };
     let bound = match jump_opt {
@@ -1592,7 +1611,7 @@ fn lift_offset_surface(
     let base_dom = base.natural_uv_domain_with_nurb(k)?;
     let bs_base = exact_nurbs_surface(k, base)?.ok_or_else(unsupported_base)?;
     let base_net = Nurbs::of(&bs_base).map_err(|e| match e {
-        e if e.upstream_status().is_some() => unsupported_base(),
+        e if is_net_refused(&e) => unsupported_base(),
         other => other,
     })?;
     let ext_srf = off
@@ -1608,7 +1627,7 @@ fn lift_offset_surface(
             }
             let bs_ext = exact_nurbs_surface(k, &e_srf)?.ok_or_else(unsupported_base)?;
             let ext_net = Nurbs::of(&bs_ext).map_err(|e| match e {
-                e if e.upstream_status().is_some() => unsupported_base(),
+                e if is_net_refused(&e) => unsupported_base(),
                 other => other,
             })?;
             let ext_dom = e_srf.natural_uv_domain_with_nurb(k)?;
@@ -1884,7 +1903,7 @@ impl LiftSurface {
         };
         let bs = exact_nurbs_surface(k, surface)?.ok_or_else(unsupported_srf)?;
         let net = Nurbs::of(&bs).map_err(|e| match e {
-            e if e.upstream_status().is_some() => unsupported_srf(),
+            e if is_net_refused(&e) => unsupported_srf(),
             other => other,
         })?;
         let dom = surface.natural_uv_domain_with_nurb(k)?;
@@ -1940,7 +1959,7 @@ impl LiftSurface {
 /// part's middle, or a part still above `tol` after [`LIFT_MAX_DEPTH`] halvings or past
 /// [`LIFT_MAX_PARTS`] parts; [`SolidError::PortInvariant`] for an empty or non-finite
 /// `ivl`; those of the enclosures.
-pub(crate) fn certified_lift(
+pub fn certified_lift(
     k: &Kernel,
     surface: &Surface,
     uv: &Curve,
@@ -3017,27 +3036,41 @@ mod tests {
         assert!(certified_lift(&k, &bsp_srf, &uv_extrap, &c3_extrap, ivl, 1e-12).is_ok());
     }
 
-    /// #13790: a typed `SM_ERR` that replaced the certificate's `Upstream` subdivides the
-    /// span as the `Upstream` does.
+    /// The certificate's refusal that subdivides the span is its cause: a face's weights
+    /// not proved positive over a wide box. Another failure the certificate reports with
+    /// the same status (a box without pieces, a defect) passes on.
     #[test]
-    fn certificate_sm_err_reads_the_status_of_a_typed_failure() {
-        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
+    fn certificate_subdivides_on_a_weight_not_proved_positive() {
         let op = "blend::fillet_section::certificate";
-        assert!(is_certificate_sm_err(&SolidError::sm_err(op)));
-        assert!(matches!(
-            partials_or_subdivide(Err(SolidError::sm_err(op))),
-            Ok(None)
-        ));
-        for typed in replaced_upstream(op, crate::error::SM_ERR, None) {
-            assert!(is_certificate_sm_err(&typed), "{typed:?}");
-            assert!(matches!(partials_or_subdivide(Err(typed)), Ok(None)));
+        let weight = SolidError::blend(
+            op,
+            BlendFailure::SectionNotProved(SectionProof::FaceWeightPositive),
+        );
+        assert!(matches!(partials_or_subdivide(Err(weight)), Ok(None)));
+        let defect = crate::blend::fillet_section::certificate::no_part_of_the_box(op);
+        assert!(partials_or_subdivide(Err(defect)).is_err());
+    }
+
+    /// `Nurbs::of`'s refusals of a net are its causes: no NURB, a degree below one or a
+    /// weight not positive, knots and a net that do not agree. A knot vector it cannot
+    /// read (an invalid input) is not one.
+    #[test]
+    fn a_refused_net_is_one_of_nurbs_ofs_causes() {
+        use crate::error::blend::SectionLimit;
+        let op = "blend::fillet_section::station";
+        for refused in [
+            SolidError::b_spline(op, BSplineFailure::NoNurbsForm),
+            SolidError::blend(
+                op,
+                BlendFailure::SectionUnsupported(SectionLimit::DegreeBelowOne),
+            ),
+            SolidError::blend(op, BlendFailure::Defect { why: "a net" }),
+        ] {
+            assert!(is_net_refused(&refused), "{refused:?}");
         }
-        for other in replaced_upstream(op, 1006, None)
-            .into_iter()
-            .chain(native_failures(op, crate::error::SM_ERR))
-        {
-            assert!(!is_certificate_sm_err(&other), "{other:?}");
-            assert!(partials_or_subdivide(Err(other)).is_err());
-        }
+        assert!(!is_net_refused(&SolidError::InvalidInput {
+            operation: op,
+            reason: "a knot vector too short",
+        }));
     }
 }
