@@ -2904,7 +2904,7 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
     let (point, curve) = (sk.points[a].clone(), sk.curves[line].clone());
     sk.points.extend((0..n).map(|i| SPoint { id: format!("q{i}"), ..point.clone() }));
     sk.curves.extend((0..n).map(|i| Curve { id: format!("c{i}"), ..curve.clone() }));
-    let constraint = |id: String, kind| Constraint { id, kind, param: None, driven: false, driven_param: None, text: None };
+    let constraint = |id: String, kind| Constraint { id, kind, param: None, driven: false, driven_param: None, suppressed: false, text: None };
     sk.constraints.extend((0..2 * n - 1).map(|i| constraint(format!("k{i}"), ConstraintKind::Fix { p: a })));
     let relation = ConstraintKind::PatternPoint { p: 0, q: a, center: Some(0), angle: PI, offset: Vec2::ZERO, directions: [None, None] };
     sk.constraints.push(constraint("kz".into(), relation));
@@ -3064,6 +3064,7 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
         param: None,
         driven: false,
         driven_param: None,
+        suppressed: false,
         text: None,
     }));
     sk.patterns.extend((0..m).map(|i| SketchPattern {
@@ -5348,7 +5349,7 @@ fn a_suppressed_conflicting_constraint_is_not_failing() {
     let report = solve(&mut sk);
     assert!(report.ok(), "{report:?}");
     assert!(report.failing.is_empty() && report.redundant.is_empty(), "{report:?}");
-    assert_eq!(report.dof, 3, "a horizontal length-10 line has its place free: {report:?}");
+    assert_eq!(report.dof, 2, "four coordinates less the horizontal and the length: {report:?}");
 }
 
 /// A solve drops the relations of a pattern that lost a curve. The suppressed constraints, which

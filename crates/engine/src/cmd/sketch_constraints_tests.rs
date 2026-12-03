@@ -2312,6 +2312,7 @@ fn a_saved_equal_between_two_splines_still_evaluates() {
             param: None,
             driven: false,
             driven_param: None,
+            suppressed: false,
             text: None,
         });
     }
@@ -3696,6 +3697,7 @@ fn saved_sketch_with_coincident_constraints_replays_unchanged() {
                 param: None,
                 driven: false,
                 driven_param: None,
+                suppressed: false,
                 text: None,
             });
         }

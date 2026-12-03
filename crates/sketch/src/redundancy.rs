@@ -217,7 +217,7 @@ fn classify_rows(j: &Mat, owner: &[usize], block_count: usize, support: Option<u
 /// removes no degree of freedom but holds is redundant, not conflicting. `None` for a driven
 /// dimension (it constrains nothing) or an unknown index.
 pub fn constraint_residual(sk: &Sketch, ci: usize) -> Option<f64> {
-    let c = sk.constraints.get(ci).filter(|c| !c.driven)?;
+    let c = sk.constraints.get(ci).filter(|c| !c.driven && c.drives())?;
     Some(kind_residual(sk, &c.kind))
 }
 
@@ -249,6 +249,22 @@ pub fn kind_residual(sk: &Sketch, k: &crate::ConstraintKind) -> f64 {
 /// when it is not redundant (it removes a degree of freedom), or when its component is too
 /// large to check.
 pub fn determined_by(sk: &Sketch, ci: usize) -> Vec<usize> {
+    // Indices are those of the stored list. A suppressed constraint is out of the rows, so the
+    // sketch is asked without them, and the answer is mapped back.
+    if sk.constraints.iter().all(|c| c.drives()) {
+        return determined_by_driving(sk, ci);
+    }
+    if !sk.constraints.get(ci).is_some_and(|c| c.drives()) {
+        return Vec::new();
+    }
+    let stored: Vec<usize> = sk.constraints.iter().enumerate().filter(|(_, c)| c.drives()).map(|(i, _)| i).collect();
+    let Some(inner) = stored.iter().position(|i| *i == ci) else { return Vec::new() };
+    let mut without = sk.clone();
+    without.constraints.retain(|c| c.drives());
+    determined_by_driving(&without, inner).into_iter().filter_map(|k| stored.get(k).copied()).collect()
+}
+
+fn determined_by_driving(sk: &Sketch, ci: usize) -> Vec<usize> {
     let lay = layout(sk, &Hold::default());
     let mut x = initial_x(sk, &lay);
     let on_curve = points_on_curves(sk);

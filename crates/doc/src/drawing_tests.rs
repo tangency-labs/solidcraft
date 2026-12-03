@@ -1999,6 +1999,7 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
             param: None,
             driven: false,
             driven_param: None,
+            suppressed: false,
             text: None,
         });
     }
@@ -2020,6 +2021,7 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
                 param: None,
                 driven: false,
                 driven_param: None,
+                suppressed: false,
                 text: None,
             });
             assert_eq!(sketch.constraints.len(), 707);

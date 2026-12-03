@@ -2209,6 +2209,7 @@ EOF
                 param: None,
                 driven: false,
                 driven_param: None,
+                suppressed: false,
                 text: None,
             });
         }

@@ -1110,6 +1110,7 @@ pub(crate) fn points_on_curves(sk: &Sketch) -> Vec<(usize, usize)> {
     let mut on: Vec<(usize, usize)> = sk
         .constraints
         .iter()
+        .filter(|c| c.drives())
         .filter_map(|c| match c.kind {
             ConstraintKind::PointOnCurve { p, c } => Some((p, c)),
             _ => None,
@@ -3026,8 +3027,45 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
     (blocks, reads_constant)
 }
 
-#[cfg(not(test))]
+/// The one funnel of every solve: [`solve_driving`] over the constraints that drive. A suppressed
+/// constraint ([`Constraint::drives`]) is set aside for the solve and put back after it, so the
+/// solve is that of the sketch without it: the same geometry, status, freedoms and lists. Each
+/// goes back after the constraint that stood before it, as a solve may drop pattern relations.
+/// With nothing suppressed this is [`solve_driving`] itself.
 fn solve_from(
+    sk: &mut Sketch,
+    hold: &Hold,
+    reference: Option<&[Vec2]>,
+    analysis: Analysis,
+    old_values: Option<&[Option<f64>]>,
+    budget: &mut Budget,
+) -> SolveReport {
+    if sk.constraints.iter().all(crate::Constraint::drives) {
+        return solve_driving(sk, hold, reference, analysis, old_values, budget);
+    }
+    let ids: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
+    let all = std::mem::take(&mut sk.constraints);
+    let kept_values: Option<Vec<Option<f64>>> =
+        old_values.map(|old| all.iter().enumerate().filter(|(_, c)| c.drives()).map(|(i, _)| old.get(i).copied().flatten()).collect());
+    let mut aside: Vec<(usize, crate::Constraint)> = Vec::new();
+    for (i, c) in all.into_iter().enumerate() {
+        if c.drives() {
+            sk.constraints.push(c);
+        } else {
+            aside.push((i, c));
+        }
+    }
+    let report = solve_driving(sk, hold, reference, analysis, kept_values.as_deref(), budget);
+    for (i, c) in aside {
+        // After the nearest earlier constraint that is still there (at the front when none is).
+        let at = ids[..i].iter().rev().find_map(|id| sk.constraints.iter().position(|k| k.id == *id)).map_or(0, |p| p + 1);
+        sk.constraints.insert(at.min(sk.constraints.len()), c);
+    }
+    report
+}
+
+#[cfg(not(test))]
+fn solve_driving(
     sk: &mut Sketch,
     hold: &Hold,
     reference: Option<&[Vec2]>,
@@ -3045,7 +3083,7 @@ fn solve_from(
 /// one solves. Which constraints a failed solve leaves violated depends on where the iteration
 /// stopped; the seed may only narrow it.
 #[cfg(test)]
-fn solve_from(
+fn solve_driving(
     sk: &mut Sketch,
     hold: &Hold,
     reference: Option<&[Vec2]>,
@@ -5127,6 +5165,7 @@ mod typed_dimension_tests {
             param: None,
             driven: false,
             driven_param: None,
+            suppressed: false,
             text: None,
         });
         let rep = solve(&mut sk);

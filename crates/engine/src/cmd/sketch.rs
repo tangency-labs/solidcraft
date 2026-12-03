@@ -3487,6 +3487,7 @@ fn apply_in_order_with_size(
             param: None,
             driven: false,
             driven_param: None,
+            suppressed: false,
             text: None,
         }));
         let ok = solve_with(&mut trial, &h, None, Analysis::StatusOnly, None).ok();

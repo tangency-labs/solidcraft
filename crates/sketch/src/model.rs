@@ -826,6 +826,9 @@ pub struct Constraint {
     /// A driven (reference) dimension: it measures, it does not constrain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub driven: bool,
+    /// Kept in the design but left out of every solve (#26053). Drawn greyed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppressed: bool,
     /// For a driven dimension: the read-only parameter name exposing its measured value (#14426).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driven_param: Option<String>,
@@ -833,6 +836,14 @@ pub struct Constraint {
     /// (see [`crate::dim_frame`]); None for the default place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Vec2>,
+}
+
+impl Constraint {
+    /// Does it take part in solving: it is not suppressed. (A driven dimension takes part in a
+    /// solve as a measurement, not a constraint; that is `driven`, a separate question.)
+    pub fn drives(&self) -> bool {
+        !self.suppressed
+    }
 }
 
 /// How a sketch is shown and drawn in (the Sketch Palette options kept with the sketch). Every
@@ -1299,7 +1310,7 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let id = self.fresh("k")?;
-        self.constraints.push(Constraint { id: id.clone(), kind, param, driven: false, driven_param: None, text: None });
+        self.constraints.push(Constraint { id: id.clone(), kind, param, driven: false, driven_param: None, suppressed: false, text: None });
         Ok(id)
     }
 
@@ -1869,8 +1880,8 @@ impl Sketch {
     /// point of a fixed curve, or held there by a pierce.
     pub fn point_locked(&self, i: usize) -> bool {
         self.points.get(i).is_some_and(|p| p.fixed || p.link.is_some())
-            || self.constraints.iter().any(|c| c.kind == ConstraintKind::Fix { p: i })
-            || self.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::Pierce { p, .. } if *p == i))
+            || self.constraints.iter().any(|c| c.drives() && c.kind == ConstraintKind::Fix { p: i })
+            || self.constraints.iter().any(|c| c.drives() && matches!(&c.kind, ConstraintKind::Pierce { p, .. } if *p == i))
             || self.curves.iter().any(|c| c.fixed && c.kind.uses(i))
     }
 
@@ -1896,7 +1907,7 @@ impl Sketch {
                 *x = true;
             }
         };
-        for c in &self.constraints {
+        for c in self.constraints.iter().filter(|c| c.drives()) {
             if let ConstraintKind::Fix { p } = c.kind {
                 set(p);
             }
@@ -1937,14 +1948,17 @@ impl Sketch {
             .constraints
             .iter()
             .filter_map(|k| match k.kind {
-                ConstraintKind::Midpoint { p, l } if !k.driven && p == *c => Some(l),
+                ConstraintKind::Midpoint { p, l } if !k.driven && k.drives() && p == *c => Some(l),
                 _ => None,
             })
             .collect();
         held.sort_unstable();
         held.dedup();
-        let on =
-            |q: usize| self.constraints.iter().any(|k| !k.driven && matches!(k.kind, ConstraintKind::PointOnCurve { p, c: on } if p == q && on == e));
+        let on = |q: usize| {
+            self.constraints
+                .iter()
+                .any(|k| !k.driven && k.drives() && matches!(k.kind, ConstraintKind::PointOnCurve { p, c: on } if p == q && on == e))
+        };
         let major = held.iter().find_map(|&l| match line(l) {
             Some((a, b)) if a == *m || b == *m => Some((l, if a == *m { b } else { a })),
             _ => None,
@@ -1981,7 +1995,7 @@ impl Sketch {
             .constraints
             .iter()
             .filter_map(|k| match k.kind {
-                ConstraintKind::Midpoint { p, l: m } if !k.driven && m == l => Some(p),
+                ConstraintKind::Midpoint { p, l: m } if !k.driven && k.drives() && m == l => Some(p),
                 _ => None,
             })
             .collect();
@@ -2183,7 +2197,7 @@ impl Sketch {
             v.extend(f.radii.iter().map(|(c, _)| n + c));
             v
         });
-        let edges = own.chain(groups).chain(self.constraints.iter().filter(|c| !c.driven).map(|c| {
+        let edges = own.chain(groups).chain(self.constraints.iter().filter(|c| !c.driven && c.drives()).map(|c| {
             let (mut v, curves) = c.kind.indices();
             v.extend(curves.into_iter().flat_map(curve_nodes));
             v
