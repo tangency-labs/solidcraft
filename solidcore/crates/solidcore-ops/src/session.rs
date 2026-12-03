@@ -696,6 +696,36 @@ pub fn run<T: Answer>(
     run_on(call, &[], f)
 }
 
+/// The answer of work that may decline its input ([`run_declining`]).
+struct Declining<T, R> {
+    answer: std::result::Result<T, R>,
+    kind: &'static str,
+}
+
+impl<T, R: std::fmt::Display> Answer for Declining<T, R> {
+    fn refusal(&self) -> Option<Error> {
+        self.answer.as_ref().err().map(|r| Error::Declined {
+            kind: self.kind,
+            words: r.to_string(),
+        })
+    }
+}
+
+/// Runs `f`, a caller's own work that may decline its input, as a kernel call of its own
+/// ([`run`]): a panic in it comes back as [`Error::Internal`], and a declined answer is this
+/// call's failure as the kernel's own refusals are ([`Error::Declined`]: its failure code names
+/// `kind`, and a failure callback gets its words), then is given back as it is.
+///
+/// # Errors
+/// As [`run`]; never for a declined answer, which is the inner `Err`.
+pub fn run_declining<T, R: std::fmt::Display>(
+    call: &'static str,
+    kind: &'static str,
+    f: impl FnOnce() -> std::result::Result<T, R>,
+) -> Result<std::result::Result<T, R>> {
+    run(call, |_| Ok(Declining { answer: f(), kind })).map(|d| d.answer)
+}
+
 /// The panic's message.
 fn message(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>()
