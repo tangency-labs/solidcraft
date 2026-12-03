@@ -1,4 +1,0 @@
-{
-  "issue": "tangency-labs/solidcraft#17600",
-  "reason": "the two rounds turn at a vertex of four edges (top/slot wall, top/cone, cone/flat, slot wall/flat); the blend corner classifies it a Mitre Turn ending on the end face, but the four-edge Nx2 corner topology refuses two adjacent rounded edges (make_nx2_corner_topology: AdjacentBlendedEdges), surfacing as 'Fillet Corner Error: Unable to Make Topology'"
-}
