@@ -42,17 +42,30 @@ fn op(h: &mut Harness) -> usize {
     }
 }
 
-/// Pick an operation in the window's list (the shown one too): what [`super::op_row`] notes.
+/// Select the operation through its bound field, including reselecting the displayed option.
 fn pick(h: &mut Harness, to: usize) {
-    if let Some(d) = h.app.dialog.as_mut() {
-        match &mut d.kind {
-            Kind::Extrude { operation, .. } | Kind::Revolve { operation, .. } | Kind::Primitive { operation, .. } | Kind::Loft { operation, .. } => {
-                *operation = to
-            }
-            other => panic!("a feature window: {other:?}"),
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_panel_layout::form::{Element, Field};
+
+    struct Select(usize);
+    impl ToolBody for Select {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            assert_eq!(fields.len(), 1);
+            let field = fields.into_iter().next().unwrap();
+            let Element::Choice { selected, picked: Some(picked), options, .. } = field.element else { panic!("operation choice") };
+            assert!(self.0 < options.len());
+            *selected = self.0;
+            *picked = true;
         }
     }
-    h.ctx.data_mut(|m| m.insert_temp(super::picked_id(), true));
+
+    let d = h.app.dialog.as_mut().unwrap();
+    let value = match &mut d.kind {
+        Kind::Pipe { operation, .. } | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => operation,
+        kind => super::operation(kind).unwrap(),
+    };
+    assert!(super::op_row(&mut Select(to), "operation", value, &mut d.op_auto));
 }
 
 fn bodies(h: &Harness) -> Vec<String> {
@@ -418,16 +431,7 @@ fn a_new_body_edited_to_cut_leaves_hidden_bodies_alone() {
         h.app.run("select.clear", json!({})).unwrap();
         h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Tool"}})).unwrap();
         h.frames(2);
-        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
-            Some(
-                Kind::Primitive { operation, .. }
-                | Kind::Revolve { operation, .. }
-                | Kind::Pipe { operation, .. }
-                | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }),
-            ) => *operation = CUT,
-            other => panic!("{tool}: {other:?}"),
-        }
-        h.ctx.data_mut(|m| m.insert_temp(super::picked_id(), true));
+        pick(&mut h, CUT);
         ok(&mut h);
         found.push((tool, volume(&h, "A").unwrap_or_default(), volume(&h, "B").unwrap_or_default()));
     }

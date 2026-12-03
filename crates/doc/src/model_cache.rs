@@ -22,8 +22,8 @@ pub struct SavedModel {
 
 /// Records refer to these at most.
 const MAX_ITEMS: usize = 1_000_000;
-/// Bodies, sketches, sheets, sketch keys and named face points all the states hold together, at
-/// most (a state is a list of clones).
+/// Bodies, sketches, surface sheets, sketch keys, named face points and pattern slots all states
+/// hold together, at most (a state is a list of clones).
 const MAX_HELD: usize = 50_000_000;
 /// Longest text a record holds (bytes). A feature's warning can quote every generated name of
 /// the edges it picked: 122,701 characters in one design, whose saved model was refused, so it
@@ -730,6 +730,9 @@ impl Writer {
             "tapered": serde_json::to_value(&st.tapered).ok()?,
             "pattern_left_out": serde_json::to_value(&st.pattern_left_out).ok()?,
         });
+        if !st.pattern_body_layouts.is_empty() {
+            r["pattern_body_layouts"] = serde_json::to_value(&st.pattern_body_layouts).ok()?;
+        }
         // Only a state after a Frame Member has ends to keep: the rest stay as small as before.
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
@@ -1148,6 +1151,13 @@ impl SavedModel {
                 held = held.saturating_add(surface_weight.get(index(Some(i), surface_weight.len())?).copied().unwrap_or(usize::MAX));
             }
             held = held.saturating_add(key_sets.get(index(s.get("sketch_key_set"), key_sets.len())?).map_or(0, BTreeMap::len));
+            if let Some(layouts) = s.get("pattern_body_layouts") {
+                let invalid = || bad("saved model: pattern layouts");
+                for layout in layouts.as_object().ok_or_else(invalid)?.values() {
+                    let slots = layout.get("made_slots").and_then(Json::as_array).ok_or_else(invalid)?;
+                    held = held.saturating_add(1).saturating_add(slots.len());
+                }
+            }
             if held > MAX_HELD {
                 return Err(bad("saved model: states"));
             }
@@ -1223,6 +1233,10 @@ impl SavedModel {
                     Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },
+                pattern_body_layouts: match s.get("pattern_body_layouts") {
+                    Some(v) => serde::Deserialize::deserialize(v).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 // Older saved models have none: a cache is read back only by the source that wrote it.
                 member_ends: match s.get("member_ends") {
                     Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
@@ -1241,6 +1255,9 @@ impl SavedModel {
                 cut_extents: BTreeMap::new(),
                 // Fold replay falls back to `sources` (pre-fold state) when opened from cache.
                 fold_runs: BTreeMap::new(),
+                // What a join added is read against the evaluation that made it.
+                grown: BTreeMap::new(),
+                hole_start_moved: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
