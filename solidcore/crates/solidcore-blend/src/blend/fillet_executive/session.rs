@@ -1105,6 +1105,25 @@ fn note_setback_refusal(
     );
 }
 
+/// Notes at its vertex why the Mitre turn that ends on its end face is refused at `step`
+/// ([`crate::blend::blend_corner::end_face_mitre`]): a corner not supported, in the step's
+/// words, so the executive keeps that reason over its own note of the stage that failed.
+fn note_end_face_mitre_refusal(
+    executive: &mut FilletExecutive<FilletObject>,
+    target: &Brep,
+    vertex: Option<VertexId>,
+    step: crate::error::blend::CornerStep,
+) {
+    let location = vertex.and_then(|v| crate::topology::vertex::point(target, v).ok());
+    executive.error.note_vertex_error(
+        vertex.map(|v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v))),
+        location,
+        crate::blend::fillet_geom::p1::FilStatus::Failure,
+        crate::blend::fillet_geom::p1::FilletErrorType::CornerUnsupported,
+        Some(step.what()),
+    );
+}
+
 /// The error of a refused Setback: its refusal as data where it has one
 /// ([`SolidError::BlendRefused`]), else `SM_ERR`; the status is `SM_ERR` either way.
 fn setback_refused(
@@ -3165,19 +3184,6 @@ impl<'target> FilletSession<'target> {
                     }
                     }
                 }
-                if corner.is_adjacent_four_edge_step_corner() {
-                    let location = crate::topology::vertex::point(target, vertex).ok();
-                    return Ok(CornerCreation::Refused {
-                        location,
-                        error: crate::blend::fillet_geom::p1::FilletErrorType::CornerUnsupported,
-                        comment:
-                            crate::blend::fillet_corner::p3::ADJACENT_FOUR_EDGES_STEP_CORNER
-                                .to_owned(),
-                        fit_edge: None,
-                        fit: None,
-                        refusal: None,
-                    });
-                }
                 let id = FilletCornerId(
                     u32::try_from(corners.len()).map_err(|_| invalid("too many corners"))?,
                 );
@@ -4054,12 +4060,34 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live"))?;
+        // Not the fork's: the Mitre turn that ends on its end face places Q, where its
+        // crease meets that face, once both rounds are traced; its mitre and end ribs are
+        // then built between placed ends by their own kinds. A corner whose crease does not
+        // end there is refused with the reason
+        if corner.end_face_mitre.is_some() {
+            if let Some(step) = crate::blend::blend_corner::end_face_mitre::place_crease_end(
+                k,
+                target,
+                pseudo,
+                corner,
+                extended_surfaces,
+            )? {
+                note_end_face_mitre_refusal(executive, target, corner.filleted_vertex(), step);
+                return Err(crate::blend::blend_corner::end_face_mitre::refused(
+                    crate::blend::blend_corner::end_face_mitre::OP_PLACE,
+                    step,
+                ));
+            }
+        }
         // The fork's (WR-697, 32fd80a): a blend corner's Mitre turn makes its mitre
         // exact where the rounds' class allows (SmBlendCorner::CalcCornerEdgeGeom), before
         // the edges' own kinds compute the rest
-        if corner
-            .blend
-            .is_some_and(|blend| blend.is_mitre_turn(corner.all_eus.as_deref()))
+        // (the Mitre turn that ends on its end face is one too, at four edges: its mitre runs
+        // to Q, placed above, and takes the same exact conic where its rounds allow)
+        if corner.end_face_mitre.is_some()
+            || corner
+                .blend
+                .is_some_and(|blend| blend.is_mitre_turn(corner.all_eus.as_deref()))
         {
             struct Live<'s>(&'s mut [Option<SolverObject>]);
             impl crate::blend::blend_corner::MitreSolvers for Live<'_> {
@@ -9745,12 +9773,7 @@ impl SessionObjects<'_> {
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live"))?;
-        let vertex = corner.vertex;
-        let location = match vertex {
-            Some(v) => crate::topology::vertex::point(target, v).ok(),
-            None => None,
-        };
-        let made = corner.make_nx2_corner_topology(
+        let built = corner.make_nx2_corner_topology(
             crate::blend::fillet_corner::topology::Nx2TopologyEnv {
                 k,
                 target,
@@ -9759,28 +9782,16 @@ impl SessionObjects<'_> {
                 solvers,
             },
         );
-        // Not the fork's (#17600): two blends side by side round a vertex of four edges have
-        // no corner (only opposite ones are mitred); refused at the vertex with that reason
-        // (`CornerUnsupported`), which the executive keeps, rather than as a bare topology
-        // failure
-        if let Err(e) = &made {
-            if matches!(
-                e.blend_failure(),
-                Some(crate::error::blend::BlendFailure::CornerShapeNotBuilt(
-                    crate::error::blend::CornerShape::AdjacentBlendedEdges
-                ))
-            ) {
-                executive.error.note_vertex_error(
-                    vertex
-                        .map(|v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v))),
-                    location,
-                    crate::blend::fillet_geom::p1::FilStatus::Failure,
-                    crate::blend::fillet_geom::p1::FilletErrorType::CornerUnsupported,
-                    Some(NX2_BLENDS_SIDE_BY_SIDE),
-                );
-            }
+        // Not the fork's: two rounds next to each other round a vertex of four edges that
+        // are not mitred onto their end face are refused with the reason, in words
+        if let Some(step) = built
+            .as_ref()
+            .err()
+            .and_then(crate::blend::blend_corner::end_face_mitre::refusal_of)
+        {
+            note_end_face_mitre_refusal(executive, target, corner.filleted_vertex(), step);
         }
-        made
+        built
     }
     /// The support change's topology (#19089) with the solvers of its three rounds, as its
     /// classification found them.
@@ -10459,9 +10470,6 @@ impl SessionObjects<'_> {
             .ok_or_else(|| invalid("corner is not live"))
     }
 }
-
-/// The Nx2 corner of four edges refused where its two blends are side by side (#17600).
-const NX2_BLENDS_SIDE_BY_SIDE: &str = "Fillet Error: two rounds side by side round a vertex of four edges would meet in a step there, a corner that is not built yet; round only one of the two edges";
 
 /// The Nx1 corner refused at a cusp (solidcraft#13156).
 const NX1_CUSP_SIDE_EDGE: &str = "Fillet Error: the blend's band runs off its face, which comes to a point at the vertex (a side edge leaves it along the blended edge)";
