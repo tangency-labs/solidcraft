@@ -300,10 +300,7 @@ fn sealed_cap(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<bool>
         .normal
         .dot(sphere.base.position.origin() - support.origin);
     let gap = sphere.radius - centre_height;
-    Ok(gap.is_finite()
-        && gap > 0.0
-        && 2.0 * wall >= gap
-        && beyond_shoulder(k, b, faces, support)?)
+    Ok(gap.is_finite() && gap > 0.0 && 2.0 * wall >= gap && beyond_shoulder(k, b, faces, support)?)
 }
 
 /// The features of `b` ([`features`]) in the steps they are taken off in, each step followed
