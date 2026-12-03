@@ -439,7 +439,7 @@ mod tests {
         let state = s.model.state();
         let shell = &state.body("Body1").unwrap().body;
         assert!(shell.validity().is_empty(), "shell: {:?}", shell.validity());
-        let (plane, band) = solidcraft_feature_plastic::lip::rim_band(shell, Vec3::new(0.0, -27.541660374585607, 0.0), 1.5, 0.0, false).unwrap();
+        let (plane, band) = solidcraft_features_plastic::lip::rim_band(shell, Vec3::new(0.0, -27.541660374585607, 0.0), 1.5, 0.0, false).unwrap();
         let cutter = solidcraft_kernel::extrude(&plane, &[band], -2.0, 0.0).unwrap();
         for body in &cutter {
             assert!(body.validity().is_empty(), "cutter: {:?}", body.validity());
