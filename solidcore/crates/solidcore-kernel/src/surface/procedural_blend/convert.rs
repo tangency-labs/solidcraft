@@ -950,6 +950,12 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
         // the bound written is the one proved from the numbers written, so a reader proves the same
         // (and, on this kernel, finds that proof kept: [`definition_surface`])
         let mut record = offset.to_record(k)?;
+        // "Certify geometry" off, or a sheet built with it off, writes the bound it states, as a
+        // blend's (§4.7): its reader with the setting off takes it as stated, and one that proves
+        // it is told which faces were built unproved (`adopt_unchecked_definitions`)
+        if k.uncertified() || offset.is_uncertified() {
+            return Ok(Some(FaceDefinition::Offset(Box::new(record))));
+        }
         let keyed = offset_proof_record(&record, &surface_record(net)?);
         record.bound = proved_remembered(k, PROOF_OFFSET, &keyed, || offset.recertify(k, net))?;
         return Ok(Some(FaceDefinition::Offset(Box::new(record))));
@@ -1373,6 +1379,10 @@ pub fn adopt_unchecked_definitions(
     faces: &[(FaceId, FaceDefinition)],
 ) -> Result<()> {
     for (f, definition) in faces {
+        if let FaceDefinition::Offset(d) = definition {
+            adopt_unchecked_offset(k, b, key_of, *f, d)?;
+            continue;
+        }
         let FaceDefinition::Procedural(d) = definition else {
             adopt_definitions(k, b, key_of, &[(*f, definition.clone())])?;
             continue;
@@ -1406,6 +1416,39 @@ pub fn adopt_unchecked_definitions(
             true,
         )?;
     }
+    Ok(())
+}
+
+/// [`adopt_unchecked_definitions`] for an offset sheet built with "Certify geometry" off: its
+/// definition made from the record exactly, its stated bound taken as it is and marked
+/// ([`crate::surface::offset_definition::OffsetDefinition::is_uncertified`]), never refused for
+/// want of a proof.
+fn adopt_unchecked_offset(
+    k: &Kernel,
+    b: &mut crate::topology::Brep,
+    key_of: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
+    face: FaceId,
+    d: &OffsetDefinitionRecord,
+) -> Result<()> {
+    let made = {
+        let surface = b
+            .face(face)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| SolidError::invalid_input(OP_ADOPT, "a face without a surface"))?;
+        let Some(form) = as_b_spline(k, surface)? else {
+            return Err(SolidError::invalid_input(
+                OP_ADOPT,
+                "an offset face's net is not a NURBS surface",
+            ));
+        };
+        let mut definition = OffsetDefinition::from_record(k, d)?;
+        crate::surface::offset_definition::mark_uncertified(&mut definition);
+        let mut surface = Surface::from(form.into_owned());
+        surface.set_offset_definition(definition);
+        surface
+    };
+    crate::topology::face::p1::set_surface(k, b, face, key_of(EntityRef::Face(face)), made, true)?;
     Ok(())
 }
 

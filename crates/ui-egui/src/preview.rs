@@ -827,6 +827,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // another (a spacing of 1 on the way to 15 over an 80 mm extent makes 81 copies) is
             // left behind as soon as the next is typed, not waited for (#8523).
             "solid.pattern.rectangular" => &[],
+            // A connector or an end arrow dragged (#16528): each loft shows while the next
+            // computes.
+            "solid.loft" | "surface.loft" => &["connectors", "leave"],
             _ => return None,
         };
         let params = params.as_object_mut()?;
@@ -873,6 +876,14 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
+        return;
+    }
+    // Do not turn a half-typed joint offset into a preview refusal. In particular,
+    // drawing the refusal scrolls the form away from the active editor.
+    if crate::dialogs_assembly::pending_offset(app, ctx) {
+        if app.preview.error.take().is_some() {
+            app.preview.shown_key = None;
+        }
         return;
     }
     crate::dialogs_assembly::update_alignment_order(app);
@@ -1186,7 +1197,11 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             Ok(b)
         }
         None => {
-            let p = s.preview(cmds).map_err(|e| e.to_string())?;
+            let p = match crate::dialogs::pattern_edit_all_copies(cmds) {
+                Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)),
+                None => s.preview(cmds),
+            }
+            .map_err(|e| e.to_string())?;
             let guard =
                 |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
             let mut combine = combine_of(cmds);

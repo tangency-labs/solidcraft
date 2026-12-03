@@ -41,11 +41,18 @@
 //! supplied draft definition and source attributes are preserved, the face's on the drafted
 //! wall and each capped end's rim's on the wall's new rim there (`rims_by_end`), as the local
 //! operation carries an edge's attributes to the edge that replaces it.
+//! (not upstream) A face given an implicit offset surface (`S + d n` of a B-spline or an
+//! extrusion, as a face move gives it) is mitred on it and then gets the offset's certified
+//! net ([`OffsetExecutive::replace_implicit_offsets`]), as a shell's offset faces do, before
+//! the final gate: the gate proves the volume's sign on the faces' NURBS forms.
 //! (not upstream, #22804) Before the extended offset runs, a kept torus face beside a moved
 //! face whose tube direction is closed (`360°`) yet whose boundary leaves a gap around the
 //! tube gets its torus re-parameterised with its tube seam in the middle of that gap
 //! (`clear_torus_tube_seams`), so extending the torus past its trimmed rims never crosses
-//! the tube's periodic seam.
+//! the tube's periodic seam. (not upstream, tangency-labs/solidcore#3478) A kept sphere
+//! face whose pole is a vertex it shares with a moved face gets its sphere placed again
+//! about the axis through the face's middle (`clear_sphere_poles`), so the moved face's
+//! rim, which leaves the pole, does not change the kept face's loops round it.
 
 use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,6 +82,7 @@ use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2;
 use crate::topology::brep::p5;
 use crate::topology::brep::validation::{self, FailureClass};
+use crate::topology::edge::NotificationStores;
 use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
 use crate::topology::{Brep, FaceId};
@@ -751,6 +759,10 @@ fn local_operation_on(
         }
     }
     clear_torus_tube_seams(k, b, &all_faces, &moving)?;
+    clear_sphere_poles(k, b, &all_faces, &moving, (faces, &given))?;
+    // (not upstream) a sphere placed again can have a face split at its new seam: the list
+    // is read again, so every face of the body has a surface below
+    let all_faces = bp1::faces(b, None)?;
     let mut continued = continued_planes(k, b, &all_faces, &moving)?;
     for &face in &all_faces {
         let index = faces.iter().position(|&f| f == face);
@@ -908,6 +920,36 @@ fn local_operation_on(
             .retain_rekeyed(&|key| (!seeded.contains(&key)).then_some(key))?;
     }
     let mut new_brep = new_brep?;
+
+    // (not upstream) a face given a surface whose offset has no closed form (a face moved
+    // onto `S + d n` of a B-spline or an extrusion) was mitred on that implicit offset
+    // surface; it gets the offset's certified net within the input's tolerance, which keeps
+    // the offset as its definition, as a shell's offset faces do before its boolean. The
+    // final gate proves the volume's sign on the faces' NURBS forms, and an implicit offset
+    // has none. A body with no such face is left as the offset built it: the replacement
+    // first shrinks every surface and curve to what its faces and edges use, which the net
+    // needs (it is certified over the face's own part of a base extended far past it) and a
+    // body without one does not.
+    let mut implicit = false;
+    for f in bp1::faces(&new_brep, None)? {
+        implicit = implicit
+            || matches!(
+                new_brep.face(f)?.surface.as_ref().map(Surface::kind),
+                Some(SurfaceKind::OffsetSurface(_))
+            );
+    }
+    if implicit {
+        OffsetExecutive::replace_implicit_offsets(
+            k,
+            &mut new_brep,
+            b.tolerance(),
+            &mut NotificationStores {
+                records: &mut *notifications.records,
+                attributes: &mut *notifications.attributes,
+                key_of: notifications.result_key_of,
+            },
+        )?;
+    }
 
     // remove all faces from this Brep, then move all faces of the new Brep into it
     // (`CopyFaces` with a merge, which also grows this Brep's tolerance to the new one's);
@@ -1426,6 +1468,202 @@ fn clear_torus_tube_seams(
         replaced?;
     }
     Ok(())
+}
+
+/// (not upstream, tangency-labs/solidcore#3478) Places the sphere of a kept face again, about
+/// another axis through its centre, where a pole of the sphere is a vertex the face shares
+/// with a moved plane and the move takes the rim off that pole.
+///
+/// A sphere's poles are its parameterisation, not a feature of the body: the sphere placed
+/// about another axis through its centre is the same point set, as a seam turned about the
+/// axis is ([`turn_seam`](crate::topology::brep::seam_turn::turn_seam)). A face whose loop
+/// runs through a pole (a ball halved through its poles: the flat face's rim is a great
+/// circle over both) has a vertex there, where its loop in parameters runs along the pole's
+/// row. When the plane beside it moves off the pole, the pole lies inside the kept face or
+/// outside it afterwards: the kept face's loops round it change, and the extended offset
+/// keeps every face's loops. Offset Face refused the half ball's flat face moved out as an
+/// edge vanishing, and a draft of it as not a manifold solid, though the same half ball cut
+/// from a sphere placed with its poles off the rim builds both.
+///
+/// The pass decides from the geometry, and leaves the face as it is unless all of these
+/// hold:
+/// - the face is on a sphere with no procedural definition, and every moved face it shares
+///   an edge with is a plane given a plane (`moved_planes`);
+/// - a pole of the sphere is a vertex of the face and of a moved plane, and that vertex is
+///   more than the tolerance off the plane's new position: the rim leaves the pole (a plane
+///   turned about a line through the pole keeps it, and the face as it was);
+/// - the axis from the centre through the point of the sphere at the middle of the face's
+///   parameter box (from its trims) puts each new pole more than the tolerance off every
+///   moved plane, on the same side of its old and its new position: off the rims the plane
+///   makes before and after the move, and not between them ([`pole_side`]);
+/// - each new pole is proved more than the tolerance off every edge of the face (a closest
+///   point found; none found is no proof).
+///
+/// The tolerance is the body's, or the pole vertex's where larger. The new sphere faces the
+/// way the old one did: [`Sphere::create_canonical`](crate::surface::sphere::Sphere::create_canonical)
+/// does not swap its parameters, and a sphere's normal points away from its centre exactly
+/// when its swap and its inside-out flags agree. The seam of the new placement is put in
+/// where it crosses the face, splitting the edges it meets (`turn_seam`), so the face can
+/// gain edges and vertices; no point of the body moves.
+///
+/// # Errors
+///
+/// Those of the topology queries, [`crate::topology::vertexuse::is_on_pole`], the face's UV
+/// box, the sphere's construction, the edges' closest points and `turn_seam`.
+fn clear_sphere_poles(
+    k: &mut Kernel,
+    b: &mut Brep,
+    all_faces: &[FaceId],
+    moving: &[FaceId],
+    given: (&[FaceId], &[Option<Surface>]),
+) -> Result<()> {
+    use crate::nurbs::math::gamma;
+    use crate::query::edge::closest_point;
+    use crate::surface::sphere::Sphere;
+    use crate::topology::brep::seam_turn::turn_seam;
+    use crate::topology::face::p1 as face1;
+    use crate::topology::{vertex, vertexuse};
+
+    for &face in all_faces {
+        if moving.contains(&face) {
+            continue;
+        }
+        let Some(surface) = face_ops::surface(b, face)? else {
+            continue;
+        };
+        if surface.procedural_definition().is_some() {
+            continue;
+        }
+        let SurfaceKind::Sphere(sphere) = surface.kind() else {
+            continue;
+        };
+        let centre = sphere.base().position().origin();
+        let radius = sphere.radius();
+        // outward exactly when the flags agree (`Sphere::evaluate_normal`); the canonical
+        // sphere does not swap, so it is inside out where they differ
+        let inside_out = sphere.base().swap_uv() != sphere.inside_out();
+        let Some(planes) = moved_planes(b, face, moving, given)? else {
+            continue;
+        };
+        let mut tol = b.tolerance();
+        let mut leaves = false;
+        for v in face4::vertices(b, face, None, false, None)? {
+            let mut on_pole = false;
+            for vu in vertex::vertexuses_of_face(b, v, Some(face), None)? {
+                on_pole |= vertexuse::is_on_pole(k, b, vu)?;
+            }
+            if !on_pole {
+                continue;
+            }
+            let at = vertex::faces(b, v)?;
+            let point = b.vertex(v)?.point;
+            let v_tol = b.vertex(v)?.tolerance.max(b.tolerance());
+            for (mover, _, new) in &planes {
+                if at.contains(mover) {
+                    tol = tol.max(v_tol);
+                    leaves |= pole_side(new, point, v_tol).is_some();
+                }
+            }
+        }
+        if !leaves {
+            continue;
+        }
+        let uv = face1::calculate_uv_domain_from_uv_trim_curves(k, b, face, true, false, false)?
+            .domain
+            .evaluate(0.5, 0.5);
+        let Some(surface) = face_ops::surface(b, face)? else {
+            continue;
+        };
+        let middle = surface.evaluate_point(k, uv)?;
+        if ![middle.x, middle.y, middle.z].iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        // the axis through the face's middle, the frame's x and y square to it
+        let Ok([axis, x, y]) = (middle - centre).make_unit_ortho_vectors(None) else {
+            continue;
+        };
+        // each pole as computed, off the sphere's by at most the rounding of c + r a
+        let rounding = gamma(3) * (centre.x.abs().max(centre.y.abs()).max(centre.z.abs()) + radius);
+        let margin = tol + 2.0 * rounding;
+        let poles = [centre + axis * radius, centre - axis * radius];
+        let mut clear = true;
+        for q in poles {
+            for (_, old, new) in &planes {
+                let (a, z) = (pole_side(old, q, margin), pole_side(new, q, margin));
+                clear &= a.is_some() && a == z;
+            }
+            for e in face4::edges(b, face, None, false, None)? {
+                let e_margin = b.edge(e)?.tolerance.max(margin);
+                clear &= closest_point(k, b, e, q)?.is_some_and(|c| c.distance > e_margin);
+            }
+        }
+        if !clear {
+            continue;
+        }
+        let signed = if inside_out { -radius } else { radius };
+        let placed = Sphere::create_canonical(k, &Axis2Placement::new(centre, x, y), signed)?;
+        turn_seam(k, b, face, Surface::from(placed))?;
+    }
+    Ok(())
+}
+
+/// The moved faces beside kept face `face` (sharing an edge with it), each with its own plane
+/// and the plane it is given, from `given` (the faces and the surfaces given them); `None`
+/// where one of them is not a plane given a plane, or there is none.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+#[allow(clippy::type_complexity)]
+fn moved_planes(
+    b: &Brep,
+    face: FaceId,
+    moving: &[FaceId],
+    (faces, surfaces): (&[FaceId], &[Option<Surface>]),
+) -> Result<Option<Vec<(FaceId, Axis2Placement, Axis2Placement)>>> {
+    use crate::topology::edge;
+    let mut out: Vec<(FaceId, Axis2Placement, Axis2Placement)> = Vec::new();
+    for e in face4::edges(b, face, None, false, None)? {
+        for n in edge::faces(b, e, None)? {
+            if n == face || !moving.contains(&n) || out.iter().any(|(m, ..)| *m == n) {
+                continue;
+            }
+            let own = face_ops::surface(b, n)?.map(Surface::kind);
+            let new = faces
+                .iter()
+                .position(|&f| f == n)
+                .and_then(|i| surfaces.get(i))
+                .and_then(Option::as_ref)
+                .map(Surface::kind);
+            let (Some(SurfaceKind::Plane(own)), Some(SurfaceKind::Plane(new))) = (own, new) else {
+                return Ok(None);
+            };
+            out.push((n, *own.position(), *new.position()));
+        }
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+
+/// The side of plane `p` point `q` is on, more than `margin` from it: `Some(1)` on the side
+/// its normal `x × y` points to, `Some(-1)` on the other, `None` within `margin` of it (or
+/// undecided where the exact arithmetic overflows). Decided exactly on the stored numbers:
+/// `(q - o) · (x × y)` as the difference of two exact determinants against `margin` times an
+/// upper bound on `|x × y|`, `|x| |y|` rounded up.
+fn pole_side(p: &Axis2Placement, q: Point3, margin: f64) -> Option<i32> {
+    use crate::nurbs::math::gamma;
+    let (x, y) = (p.x_axis(), p.y_axis());
+    let s = exact::sub(&exact::det3(x, y, q)?, &exact::det3(x, y, p.origin())?);
+    let reach = margin * x.length() * y.length() * (1.0 + gamma(8));
+    if !reach.is_finite() {
+        return None;
+    }
+    if exact::sign(&exact::sub(&s, &[reach])) > 0 {
+        Some(1)
+    } else if exact::sign(&exact::add(&s, &[reach])) < 0 {
+        Some(-1)
+    } else {
+        None
+    }
 }
 
 /// (not upstream) The planes faces that keep their surfaces continue as: a face whose

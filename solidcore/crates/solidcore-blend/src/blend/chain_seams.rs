@@ -14,7 +14,8 @@
 //! [`seams_back`] puts it back after the blend. A single open round can also use
 //! the adjacent loop to close the end. [`seam_turns_for_open_round`] allows that
 //! loop to meet the chain while requiring the seam itself to stay clear of the
-//! selected edge and its vertices.
+//! selected edge and its vertices; solidcore-ops tries it only when the round is refused
+//! with the seam where it is.
 //!
 //! Cylinders only. On a true cone or a sphere the turn builds an invalid blend where the
 //! untouched twin builds a valid one (solidcore#3459): [`turn_seam`] makes the face's UV trim

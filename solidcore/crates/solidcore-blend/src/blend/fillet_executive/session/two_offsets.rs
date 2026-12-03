@@ -16,7 +16,7 @@
 
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
-use crate::blend::chamfer_side::widest_wedge_bound;
+use crate::blend::chamfer_side::{narrowest_wedge_station, widest_wedge_bound};
 use crate::blend::fillet_executive::p2::FilletParametersAccess;
 use crate::blend::fillet_solver::p5::is_knife_edge;
 use crate::math::det;
@@ -139,9 +139,10 @@ fn on_plane(b: &crate::Brep, u: EdgeuseId) -> Result<bool> {
         .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))))
 }
 
-/// The wedge edge `index`'s chamfer is measured at. `wedges` are the wedges at the edges'
-/// middles, `between_planes` which edges lie between two planes, `alike` which edges are one
-/// chamfer with it (its tangent chain's, of its size).
+/// The wedge edge `index`'s chamfer is measured at. `wedges` are the edges' wedges (at their
+/// middles, or where narrowest on a closed chain with no planar edge of its size),
+/// `between_planes` which edges lie between two planes, `alike` which edges are one chamfer
+/// with it (its tangent chain's, of its size).
 ///
 /// An edge between planes keeps its own wedge: it holds there all along, so the sizes do. On
 /// any other edge the wedge is the chain's edges' between planes, so its offsets are theirs;
@@ -241,6 +242,38 @@ fn unfolded_wedge(narrowest: f64, setbacks: [f64; 2], widest: f64, margin: f64) 
     // clamp: constant bounds, the lower below the upper (cannot panic)
     let least = det::acos(most.clamp(-1.0, 1.0));
     narrowest.max(least.min(widest))
+}
+
+/// The wedge between the faces of edge `id` where it is narrowest along the edge
+/// ([`narrowest_wedge_station`]), to within about one edge tolerance of a chamfer of `size`'s
+/// offsets: the search's gap on the normals' cosine is the edge's tolerance over twice the
+/// size's reach; that gap is given with the wedge. `None` where the faces cannot be enclosed (a
+/// trim curve that is no B-spline, a face with no net, a normal whose side cannot be told) or
+/// the station's binormals cannot be evaluated (an end at a pole): the edge keeps its middle's.
+fn narrowest_wedge(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    size: ChamferSize,
+) -> Result<Option<(f64, f64)>> {
+    let reach = size.right_wedge_reach();
+    let gap = edge::tolerance(b, id)? / (2.0 * reach);
+    if !(gap.is_finite() && gap > 0.0) {
+        return Ok(None);
+    }
+    let t = match narrowest_wedge_station(k, b, id, gap) {
+        Ok(t) => t,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let u0 = edge::blend_edgeuse(k, b, id)?
+        .ok_or_else(|| defect(OP_ALONG, "the edge's blend edge use was found above"))?;
+    let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+    match wedge_at(k, b, u0, u1, t) {
+        Ok(w) => Ok(Some((w, gap))),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The wedge between the faces of edge uses `u0`, `u1` at parameter `t` of their edge.
@@ -470,11 +503,13 @@ impl FilletSession<'_> {
 
     /// Chamfers `edges` by their sizes (`sizes`: one for all edges or one per edge): two
     /// distances, a distance and an angle, or a chord. Each edge's sizes are converted to
-    /// its two offsets at the wedge between its faces at the edge's middle (the angle
-    /// between the directions into them there, [`ChamferDefinition::offsets`]); the edges
-    /// of one size on a tangent chain ([`chains_among`]) are one chamfer, measured at the
-    /// wedge of its edges between planes, else at the narrowest of its wedges at which no
-    /// station folds ([`unfolded_wedge`]), so their rails meet where they run on into each
+    /// its two offsets at the wedge between its faces (the angle between the directions
+    /// into them, [`ChamferDefinition::offsets`]); the edges of one size on a tangent chain
+    /// ([`chains_among`]) are one chamfer, measured at the wedge of its edges between planes
+    /// (at their middles), else at the narrowest of its edges' wedges: on a closed chain
+    /// where each is narrowest along its edge ([`narrowest_wedge`], not where its vertices
+    /// put its middle, #25530), on an open one at their middles; moved up to where no station
+    /// folds ([`unfolded_wedge`]), so their rails meet where they run on into each
     /// other. If the planar wedges require different offsets, a symmetric chamfer on
     /// the intervening curved faces keeps its setback at every station. The linear
     /// section joins its rails and the solver keeps the sizes: the
@@ -614,6 +649,49 @@ impl FilletSession<'_> {
         }
         let target: &mut crate::Brep = &mut *self.objects.target;
         let chains = chains_among(k, target, edges, TANGENCY)?;
+        // an edge of a closed chain with no planar edge of its size is measured where its
+        // wedge is narrowest, not at its middle, which its vertices place (#25530); an open
+        // chain keeps its middles, as before (its narrowest is a separate change)
+        for index in 0..edges.len() {
+            let size = value(OP_ALONG, sizes, index)?;
+            let mut anchored = false;
+            let mut ends: Vec<Option<crate::topology::VertexId>> = Vec::new();
+            for other in 0..edges.len() {
+                if chains.get(index) != chains.get(other)
+                    || knife.get(other).copied().unwrap_or(false)
+                    || value(OP_ALONG, sizes, other)? != size
+                {
+                    continue;
+                }
+                anchored |= between_planes.get(other).copied().unwrap_or(false);
+                let id = edges
+                    .get(other)
+                    .copied()
+                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                let (start, end) = edge::start_end_vertices(target, id)?;
+                ends.extend([start, end]);
+            }
+            // closed: every end of the chain's edges is another's (or the same edge's) start
+            let closed = ends
+                .iter()
+                .all(|v| v.is_some() && ends.iter().filter(|w| *w == v).count() == 2);
+            if anchored || !closed || knife.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            let (Some(&id), Some(middle)) = (edges.get(index), wedges.get(index).copied()) else {
+                return Err(defect(OP_ALONG, ONE_PER_EDGE));
+            };
+            if let Some((narrowest, gap)) = narrowest_wedge(k, target, id, size)? {
+                // the search's gap or the rounding of an angle from two unit vectors: an edge
+                // whose wedge is constant to within either keeps its middle's
+                let room = gap.max(64.0 * f64::EPSILON) / det::sin(middle);
+                if narrowest < middle - room {
+                    if let Some(slot) = wedges.get_mut(index) {
+                        *slot = narrowest;
+                    }
+                }
+            }
+        }
         // each edge's wedge: its chain's, past where unequal sizes fold (`unfolded_wedge`)
         let mut measured = Vec::new();
         let mut widest: Vec<Option<f64>> = vec![None; edges.len()];

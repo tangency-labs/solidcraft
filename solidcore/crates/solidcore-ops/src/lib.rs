@@ -27,7 +27,8 @@
 //! [`pick`] (the edge or vertex nearest a point), [`boolean`], [`stitch`], [`prism`] (planar
 //! region booleans and extrusion, prism sections),
 //! [`cell_grid`] (the cells of a grid over a profile), [`profile`] (line families clipped to a
-//! region), [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
+//! region), [`lines`] (where two lines come closest, where a line crosses a plane),
+//! [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
 //!
 //! Operations change the body they are given, as the kernel does. An application that keeps
 //! its input copies it first ([`Body::copy`]).
@@ -37,6 +38,7 @@
 
 pub mod affine;
 pub mod axial_section;
+pub mod bead;
 pub mod blend;
 pub mod blend_definition;
 pub mod blend_surface;
@@ -56,10 +58,16 @@ pub mod curve_gap;
 pub mod curve_knots;
 pub mod curve_plane;
 pub mod curve_sweep;
+pub mod cylinder_circle;
 pub mod cylinder_wall;
 pub mod datum;
+pub mod develop;
+pub mod dome;
+#[cfg(test)]
+mod dome_tests;
 pub mod dxf;
 pub mod edge_contacts;
+pub mod endpoint_incidence;
 pub mod error;
 pub mod eval_curve;
 pub mod extend;
@@ -93,6 +101,7 @@ pub mod joint_turn;
 pub mod keep_edge;
 pub mod label;
 pub mod line_split;
+pub mod lines;
 pub mod measure;
 pub mod mesh_edit;
 pub mod mid_joint;
@@ -109,6 +118,7 @@ pub mod pcurve;
 pub mod pick;
 pub mod point_identity;
 pub mod prism;
+pub mod probe;
 pub mod profile;
 pub mod provenance;
 pub mod query;
@@ -122,6 +132,7 @@ pub mod ruled_strip;
 pub mod section_corners;
 pub mod session;
 pub mod sketch_arc;
+pub mod spline;
 pub mod spline_projection;
 pub mod spline_space;
 pub mod split;
@@ -133,6 +144,7 @@ pub mod surface_cvs;
 pub mod surface_intersection;
 pub mod sweep;
 pub mod sweep_definition;
+pub mod swept_volume;
 pub mod tangent;
 pub mod threads;
 pub mod trim;
