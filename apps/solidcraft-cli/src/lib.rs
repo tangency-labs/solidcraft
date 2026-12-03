@@ -75,9 +75,9 @@ struct Command {
 }
 
 /// `run`'s lines in the usage.
-const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (a timeline feature that fails fails the run and nothing is written; --allow-errors writes anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written, and --results\n       gives {results: those of the steps before it, error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
+const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (a timeline feature that fails fails the run and nothing is written; --allow-errors writes anyway)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written, and --results\n       gives {results: those of the steps before it, error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
 /// `eval`'s lines in the usage.
-const USAGE_EVAL: &str = "  solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] [--quiet] [--profile] [--profile-out trace.json] [--validation each_step|each_feature|off]     (alias: inspect)\n  solidcraft-cli eval --in <script.json|design.sc|part.step> [--json-out FILE]\n      (with both inputs, runs the positional script on --in before measuring; does not automatically save the modified design)\n      (--json-out FILE writes the JSON that run (with --results, else the measurement) and eval print to FILE instead of stdout,\n       as plain UTF-8: a shell's > can re-encode it, e.g. Windows PowerShell adds a byte-order mark)\n      (--profile, --profile-out and --validation as for run; --quiet prints no report to stdout, as for run: the exit status\n       still says whether a feature failed, and a --json-out file is still written)\n";
+const USAGE_EVAL: &str = "  solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] [--quiet] [--profile] [--profile-out trace.json] [--validation each_step|each_feature|off]     (alias: inspect)\n  solidcraft-cli eval --in <script.json|design.sc|part.step> [--json-out FILE]\n      (with both inputs, runs the positional script on --in before measuring; does not automatically save the modified design)\n      (--json-out FILE writes the JSON that run (with --results, else the measurement) and eval print to FILE instead of stdout,\n       as plain UTF-8: a shell's > can re-encode it, e.g. Windows PowerShell adds a byte-order mark)\n      (--profile, --profile-out and --validation as for run; --quiet prints no report to stdout, as for run: the exit status\n       still says whether a feature failed or a body could not be measured, and a --json-out file is still written)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: eval names it on stderr\n       and exits 1, as a failed feature does; --allow-errors exits 0 anyway)\n";
 /// `check`'s lines in the usage.
 const USAGE_CHECK: &str = "  solidcraft-cli check <design.sc|script.json> [--drawing ID|NAME] [--sheet ID|NAME] [--json-out FILE]\n      (Check Drawing, drawing.check, on each drawing of the design, or the one --drawing names, by id or name: prints\n       {drawings: [{id, name, check: drawing.check's reply}], findings: the total}, or writes it to --json-out FILE;\n       --sheet checks that sheet only; exits with 1 when anything is found, after the report, and on an error, with none)\n";
 /// `script`'s lines in the usage.
@@ -828,6 +828,27 @@ fn positional_index(args: &[String]) -> Option<usize> {
     None
 }
 
+/// What `run`, `eval` and `snapshot` say about a second file: the design a script starts from goes after `--in`.
+const SCRIPT_ON_A_DESIGN: &str = "; to run a script on a design, give the design with --in";
+
+/// `positional`, for a command that reads one file (`takes` says which): a second plain word is
+/// refused, since the command would otherwise leave it out without a word.
+fn one_positional<'a>(cmd: &str, takes: &str, hint: &str, args: &'a [String]) -> Result<Option<&'a String>, String> {
+    let Some(i) = positional_index(args) else { return Ok(None) };
+    let first = args.get(i);
+    let rest = args.get(i + 1..).unwrap_or_default();
+    let second = positional_index(rest).and_then(|j| rest.get(j));
+    // A short option such as `-o` is no file, before the file or after it: say so, as `known_args`
+    // does for `--o`. `-` alone is stdin.
+    if let Some(option) = [first, second].into_iter().flatten().find(|word| word.starts_with('-') && word.as_str() != "-") {
+        return Err(format!("{cmd} doesn't take {option}"));
+    }
+    match second {
+        Some(extra) => Err(format!("{cmd} takes {takes}, and `{extra}` is a second one{hint}")),
+        None => Ok(first),
+    }
+}
+
 /// Is `path` a command script (or a recipe), not a design: a `.json` file of JSON that is no
 /// saved design (`script_path`).
 fn is_script(path: &str) -> bool {
@@ -899,17 +920,19 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if quality.is_some() && chord.is_some() {
         return Err("run: give --quality or --chord, not both: --chord sets the tolerance --quality would".into());
     }
+    // The file check comes before `--params-file` is read, so a second file is named, not a read error.
+    let path = one_positional("run", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     let overrides = param_overrides("run", args)?;
     if args.iter().any(|a| a == "--script-relative") {
         return run_from_script_directory(args);
     }
     install_renderer();
     let base = flag(args, "--in");
-    let path = positional(args);
     if path.is_none() && base.is_none() {
         return Err(usage());
     }
     let want_results = args.iter().any(|a| a == "--results");
+    let allow_errors = args.iter().any(|a| a == "--allow-errors");
     // `--profile` records the profiler's spans (the table goes to stderr, `profiling.rs`); for a
     // script it also times each command and splits out its kernel time, implying `--timings`.
     let script = path.is_some_and(|p| p == "-" || is_script(p));
@@ -977,7 +1000,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if !saves_only {
         lost.clear();
     }
-    if !args.iter().any(|a| a == "--allow-errors") {
+    if !allow_errors {
         timeline_ok(&s, saves_only, &lost, "so nothing was written (--allow-errors writes the bodies anyway)")?;
     }
     for out in flags(args, "--out") {
@@ -1011,19 +1034,34 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         print_file_warnings(p, &reply);
     }
     // The features the update left failing are saved failed: say so, unless asked to be quiet.
-    if saves_only && !args.iter().any(|a| a == "--quiet") && !args.iter().any(|a| a == "--allow-errors") {
+    if saves_only && !args.iter().any(|a| a == "--quiet") && !allow_errors {
         for r in &s.model.results {
             if let Some(e) = r.error.as_ref().filter(|e| lost.contains(&lost_text(&r.name, e))) {
                 solidcraft_engine::note!("warning: {}", lost_text(&r.name, e));
             }
         }
     }
+    let quiet = args.iter().any(|a| a == "--quiet");
+    // The measurement the run prints and the one it checks are the same call: measuring a large
+    // design twice would double its cost. `--quiet` printed no measurement before; it now makes one
+    // to check it, unless `--allow-errors` has already said the run may report anything.
+    let want_report = results.is_none() && (json_out.is_some() || !quiet);
+    let measure = if want_report || !allow_errors { Some(s.execute("inspect.measure", &json!({})).map_err(|e| e.to_string())?) } else { None };
     if let Some(results) = results {
         print_json(&results, json_out)?;
-    } else if json_out.is_some() || !args.iter().any(|a| a == "--quiet") {
+    } else if let Some(m) = &measure {
         // `--quiet` silences stdout; a file that was asked for is still written.
-        let m = s.execute("inspect.measure", &json!({})).map_err(|e| e.to_string())?;
-        print_json(&m, json_out)?;
+        if json_out.is_some() || !quiet {
+            print_json(m, json_out)?;
+        }
+    }
+    // A body the kernel can't measure is left out of every total: with no other body the report
+    // reads as an empty part, and with one that does measure the totals are that body's alone.
+    // `unmeasured_bodies` and the bodies' own `error` say so, and a caller that checks the exit
+    // status alone takes that for a good run: fail it, as a failed timeline feature does, and name
+    // the bodies where a caller that reads no JSON will see it.
+    if !allow_errors && let Some(m) = &measure {
+        measure_ok(m, "so its totals are not the whole part (--allow-errors exits 0 anyway)")?;
     }
     Ok(())
 }
@@ -1339,6 +1377,28 @@ fn timeline_ok(s: &Session, skip_newer_features: bool, lost: &[String], what_now
     Err(format!("{} timeline feature(s) failed, {what_now}:\n{}", failed.len(), failed.join("\n")))
 }
 
+/// Every body `inspect.measure` left out of its totals because the kernel could not measure it, one
+/// per line, as an error that says `what_now`; Ok when every body measures. `run` and `eval` fail
+/// on this as they do on a failed timeline feature (#25680): the measurement itself is reported as
+/// before, with each body in `unmeasured_bodies` and its own `error`.
+fn measure_ok(m: &Value, what_now: &str) -> Result<(), String> {
+    let left: Vec<String> = m
+        .get("unmeasured_bodies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            let body = b.get("body").and_then(Value::as_str)?;
+            let reason = b.get("reason").and_then(Value::as_str).unwrap_or("no reason given");
+            Some(format!("  {body}: {reason}"))
+        })
+        .collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{} body(s) could not be measured, {what_now}:\n{}", left.len(), left.join("\n")))
+}
+
 /// `commands`: the command registry, whole by default. A word narrows it to the commands whose id
 /// contains it (any case); `--id COMMAND` prints that one command's documentation and schemas
 /// instead, as the MCP server's `describe_command` does (#20923).
@@ -1421,16 +1481,10 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         true,
     )?;
     let validation = validation_flag("eval", args)?;
+    let path = one_positional("eval", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     let overrides = param_overrides("eval", args)?;
-    let mut s = open_overriding(
-        flag(args, "--in"),
-        positional(args),
-        solidcraft_engine::schema::ParamCheck::Off,
-        validation,
-        "eval",
-        &overrides,
-        &mut Vec::new(),
-    )?;
+    let mut s =
+        open_overriding(flag(args, "--in"), path, solidcraft_engine::schema::ParamCheck::Off, validation, "eval", &overrides, &mut Vec::new())?;
     let m = s.execute("inspect.measure", &json!({})).map_err(|e| e.to_string())?;
     let d = s.execute("document.inspect", &json!({})).map_err(|e| e.to_string())?;
     let mut out = json!({
@@ -1449,20 +1503,40 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     if json_out.is_some() || !args.iter().any(|a| a == "--quiet") {
         print_json(&out, json_out)?;
     }
-    // The report shows a failing feature in `timeline[].error`; the exit status says so too, as
-    // `run`'s does, so a script that checks only the status doesn't take a broken rebuild for a
-    // good one. `--allow-errors` keeps status 0 for a design inspected on purpose. A newer
-    // file's features are reported under `newer_file`, not counted as failures.
+    // The report shows a failing feature in `timeline[].error` and a body the kernel can't measure
+    // in `bodies[].error`; the exit status says so too, as `run`'s does, so a script that checks
+    // only the status doesn't take a broken rebuild for a good one. `--allow-errors` keeps status 0
+    // for a design inspected on purpose. A newer file's features are reported under `newer_file`,
+    // not counted as failures. Both checks are made on the report that was just printed, so a
+    // design with both a failing feature and an unmeasurable body names both: neither one is
+    // hidden behind the other (#25833 review).
     if !args.iter().any(|a| a == "--allow-errors") {
-        timeline_ok(&s, true, &[], "so eval exits with status 1 (the report lists them; --allow-errors exits 0)")?;
+        let problems = eval_problems(&s, &m);
+        if !problems.is_empty() {
+            return Err(problems.join("\n"));
+        }
     }
     Ok(())
+}
+
+/// What `eval` owes its caller about a design: one block per kind of problem it has, so a design
+/// with both a failing feature and a body the measurement left out names both and neither is hidden
+/// behind the other (#25833 review). Empty when the design is whole.
+fn eval_problems(s: &Session, m: &Value) -> Vec<String> {
+    [
+        timeline_ok(s, true, &[], "so eval exits with status 1 (the report lists them; --allow-errors exits 0)"),
+        measure_ok(m, "so eval exits with status 1 (the report gives each body's error; --allow-errors exits 0)"),
+    ]
+    .into_iter()
+    .filter_map(Result::err)
+    .collect()
 }
 
 /// A design's history as a command script (`timeline.export_script`): printed, or written to
 /// `--out`; what the script leaves out goes to stderr.
 fn cmd_script(args: &[String]) -> Result<(), String> {
-    let path = positional(args).ok_or_else(usage)?;
+    known_args("script", args, &["--out"], &[], true)?;
+    let path = one_positional("script", "one design or script", "", args)?.ok_or_else(usage)?;
     let s = &mut load(path)?;
     let out = flag(args, "--out");
     let r = s.execute("timeline.export_script", &json!({"path": out})).map_err(|e| e.to_string())?;
@@ -1487,7 +1561,7 @@ fn cmd_export_snapshot(args: &[String]) -> Result<(), String> {
         &["--record"],
         true,
     )?;
-    let path = positional(args).ok_or_else(|| command_usage("export-snapshot", &[]))?;
+    let path = one_positional("export-snapshot", "one design", "", args)?.ok_or_else(|| command_usage("export-snapshot", &[]))?;
     let out = flag(args, "--out").ok_or("export-snapshot: --out FILE is required")?;
     let bytes = solidcraft_engine::io::vfs::read(path, solidcraft_engine::io::limits::max_design_bytes())
         .map_err(|e| format!("{path}: {}", solidcraft_engine::io::limits::explain(solidcraft_engine::io::limits::Kind::Design, e)))?;
@@ -1621,7 +1695,8 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
             return Err(format!("snapshot: {option} may be given only once; use a separate call for each picture"));
         }
     }
-    if positional(args).is_none() && flag(args, "--in").is_none() {
+    let path = one_positional("snapshot", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
+    if path.is_none() && flag(args, "--in").is_none() {
         return Err(usage());
     }
     let out = flag(args, "--out").ok_or("snapshot needs --out FILE.png")?;
@@ -1643,7 +1718,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     }
     let mut s = open_overriding(
         flag(args, "--in"),
-        positional(args),
+        path,
         solidcraft_engine::schema::ParamCheck::Off,
         solidcraft_engine::kernel::Validation::default(),
         "snapshot",
@@ -2254,7 +2329,10 @@ mod tests {
     use serde_json::json;
     use solidcraft_engine::Session;
 
-    use super::{MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, export_chord, known_args, parse_exec_args, read_session, skipped_body_lines};
+    use super::{
+        MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, eval_problems, export_chord, known_args, measure_ok, one_positional, parse_exec_args,
+        read_session, skipped_body_lines,
+    };
 
     /// A file removed when the test ends, failed or not.
     struct Temp(std::path::PathBuf);
@@ -2338,6 +2416,50 @@ mod tests {
         assert!(skipped_body_lines("out.stl", &json!({"path": "out.stl", "warnings": ["Bolt: a note"]})).is_empty());
     }
 
+    /// A body the measurement left out of its totals is named with why, and a measurement that left
+    /// none out is Ok: `run` and `eval` fail on this as they do on a failed feature (#25680).
+    #[test]
+    fn a_body_left_out_of_the_measurement_fails_the_run() {
+        let m = json!({
+            "body_count": 2,
+            "total": {"volume_mm3": 1000.0},
+            "unmeasured_bodies": [{"body": "BrokenSliver", "reason": "solidcore: mass_properties: solidcore failed (status 1001)"}],
+        });
+        let e = measure_ok(&m, "so its totals are not the whole part").unwrap_err();
+        assert!(e.starts_with("1 body(s) could not be measured, so its totals are not the whole part"), "{e}");
+        assert!(e.contains("BrokenSliver: solidcore: mass_properties"), "{e}");
+        // A body with no reason given is still named.
+        assert!(measure_ok(&json!({"unmeasured_bodies": [{"body": "Sliver"}]}), "so the run fails").unwrap_err().contains("Sliver: no reason given"));
+        // Every body measured: the run goes on with status 0, as before.
+        assert_eq!(measure_ok(&json!({"body_count": 1, "total": {"volume_mm3": 1000.0}}), "so the run fails"), Ok(()));
+        assert_eq!(measure_ok(&json!({"unmeasured_bodies": []}), "so the run fails"), Ok(()));
+    }
+
+    /// A design with a failing feature and a body the measurement left out: `eval` names both, so
+    /// neither is hidden behind the other (#25833 review). Either problem on its own is one block,
+    /// and a whole design is none.
+    #[test]
+    fn a_failing_feature_and_an_unmeasurable_body_are_both_named() {
+        // The box is made while its length is a real size and broken by the parameter after it: a
+        // failed feature is a rebuild result, not a rejected command.
+        let mut broken = Session::default();
+        broken.execute("parameters.add", &json!({"name": "Size", "expression": "10 mm"})).unwrap();
+        broken.execute("solid.box", &json!({"length": "Size", "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        broken.execute("parameters.change", &json!({"name": "Size", "expression": "0 mm"})).unwrap();
+        let left_out = json!({
+            "body_count": 2,
+            "unmeasured_bodies": [{"body": "BrokenSliver", "reason": "solidcore: mass_properties: solidcore failed (status 1001)"}],
+        });
+        let both = eval_problems(&broken, &left_out);
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(both[0].starts_with("1 timeline feature(s) failed") && both[0].contains("Box1"), "{both:?}");
+        assert!(both[1].starts_with("1 body(s) could not be measured") && both[1].contains("BrokenSliver"), "{both:?}");
+        assert_eq!(eval_problems(&broken, &json!({"body_count": 2})), both[..1].to_vec());
+        let mut whole = Session::default();
+        whole.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+        assert!(eval_problems(&whole, &json!({"body_count": 1, "total": {"volume_mm3": 6000.0}})).is_empty());
+    }
+
     fn strs(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
     }
@@ -2412,6 +2534,39 @@ mod tests {
         assert!(parse_exec_args(&strs(&["--bogus", "file.new"])).unwrap_err().contains("exec doesn't take --bogus"));
         assert!(parse_exec_args(&strs(&["--in", "a.sc", "--in", "b.sc", "file.new"])).unwrap_err().contains("only once"));
         assert!(parse_exec_args(&strs(&["file.new", "{}", "extra"])).unwrap_err().contains("unexpected argument"));
+    }
+
+    /// The file `run`, `eval` and `snapshot` read: options and their values around it are never a
+    /// second file, and a second file or a short option is refused, not left out.
+    #[test]
+    fn one_positional_finds_the_one_file_and_refuses_a_second() {
+        let one = |args: &[&str]| one_positional("run", "one script or design", SCRIPT_ON_A_DESIGN, &strs(args)).map(|p| p.cloned());
+        for (args, file) in [
+            (&["part.json"][..], Some("part.json")),
+            (&["--quiet", "part.json"][..], Some("part.json")),
+            (&["part.json", "--in", "base.sc"][..], Some("part.json")),
+            (&["--in", "base.sc", "part.json", "--out", "a.step", "--out", "b.stl"][..], Some("part.json")),
+            (&["--param", "w=3 mm", "part.json", "--results"][..], Some("part.json")),
+            (&["-", "--in", "base.sc"][..], Some("-")),
+            (&["--in", "base.sc"][..], None),
+        ] {
+            assert_eq!(one(args).unwrap().as_deref(), file, "{args:?}");
+        }
+        for (args, says) in [
+            (
+                &["edit.json", "part.sc"][..],
+                "run takes one script or design, and `part.sc` is a second one; to run a script on a design, give the design with --in",
+            ),
+            (&["--quiet", "a.json", "--in", "base.sc", "b.json"][..], "`b.json` is a second one"),
+            (&["a.json", "-"][..], "`-` is a second one"),
+            (&["part.json", "-o", "part.stl"][..], "run doesn't take -o"),
+            // Before the file too: `-o` is not taken for the file, nor `part.stl` for a second one.
+            (&["-o", "part.stl", "part.json"][..], "run doesn't take -o"),
+            (&["--quiet", "-x"][..], "run doesn't take -x"),
+        ] {
+            let err = one(args).unwrap_err();
+            assert!(err.contains(says), "{args:?}: {err}");
+        }
     }
 }
 

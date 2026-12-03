@@ -120,6 +120,37 @@ fn typing_keeps_the_matches_with_their_parents() {
     assert!(handle_at("browser:search:select-all").is_some());
 }
 
+/// Browser filtering is not a design change, even with the search field focused.
+#[test]
+fn focused_search_leaves_undo_and_redo_on_the_design_history() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "First"})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10, 0, 0], "body_name": "Second"})).unwrap();
+    h.frames(3);
+    let steps = h.app.session.undo.len();
+    open(&mut h);
+    click(&mut h, "browser:search");
+    h.call("ui.text", json!({"text": "Second"}));
+    h.frames(2);
+    assert!(crate::browser_search::field_focused(&h.ctx));
+    assert_eq!(h.app.session.undo.len(), steps);
+    assert_eq!(h.app.tree.search.text, "Second");
+    assert_eq!(total(&h), 1);
+
+    h.call("ui.key", json!({"key": "Z", "cmd": true}));
+    h.frames(2);
+    assert_eq!(h.app.session.undo.len(), steps - 1);
+    assert_eq!(h.app.tree.search.text, "Second");
+    assert_eq!(total(&h), 0);
+
+    h.call("ui.key", json!({"key": "Z", "cmd": true, "shift": true}));
+    h.frames(2);
+    assert_eq!(h.app.session.undo.len(), steps);
+    assert_eq!(h.app.tree.search.text, "Second");
+    assert_eq!(total(&h), 1);
+}
+
 /// The count is the rows that match: the browser and `browser.find` agree.
 /// A placement's Origin folder (#7313) is never searched, as the design's own Origin isn't: a
 /// search that lists a placement draws no Origin under it.
@@ -429,7 +460,7 @@ fn f2_renames_a_group_during_a_search() {
     h.app.run("browser.move", json!({"component": 0, "folder": "sketches", "group": group, "items": [sketch.to_string()]})).unwrap();
     h.app.run("browser.rename_group", json!({"group": group, "name": "Holes"})).unwrap();
     search(&mut h, "bolt holes");
-    click(&mut h, "row:Holes (1)");
+    click(&mut h, "row:Holes");
     h.step(&json!({"key": "F2"})).unwrap();
     h.frames(2);
     assert!(matches!(h.app.menu.rename.as_ref().map(|r| &r.what), Some(crate::context_menu::RenameWhat::Group(id)) if *id == group));
@@ -438,7 +469,7 @@ fn f2_renames_a_group_during_a_search() {
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(2);
     assert_eq!(h.app.tree.search.text, "bolt holes");
-    assert_eq!((count("Slots (1)"), total(&h)), (1, 1));
+    assert_eq!((count("Slots"), total(&h)), (1, 1));
 }
 
 /// Editing a sketch rolls the model back to it, and a body a later feature removes stays out of
@@ -572,16 +603,16 @@ fn groups_list_only_what_holds_a_match() {
     }
     h.frames(2);
     search(&mut h, "bolt holes");
-    assert_eq!((count("Outer (1)"), count("Inner (1)"), count("Bolt holes"), count("Empty (0)")), (1, 1, 1, 0));
+    assert_eq!((count("Outer"), count("Inner"), count("Bolt holes"), count("Empty")), (1, 1, 1, 0));
     // A row closed in the search hides what it holds; the tree's own folds stay as they were.
     let folds = h.app.tree.collapsed.clone();
     crate::browser::toggle(&mut h.app, &format!("c0/g{inner}"), true);
     h.frames(2);
-    assert_eq!((count("Inner (1)"), count("Bolt holes")), (1, 0));
+    assert_eq!((count("Inner"), count("Bolt holes")), (1, 0));
     h.app.tree.search.clear();
     h.frames(2);
     assert_eq!(h.app.tree.collapsed, folds);
-    assert_eq!((count("Outer (1)"), count("Empty (0)")), (1, 1));
+    assert_eq!((count("Outer"), count("Empty")), (1, 1));
 }
 
 /// A placement's own Joints folder (#9130) stays out: the root folder lists the joints found.
@@ -928,7 +959,7 @@ fn groups_do_not_drag_during_a_search() {
     group("Bolt outline", "Outlines");
     h.frames(2);
     let drag = |h: &mut Harness| {
-        let (from, to) = (handle_at("row:Holes (1)").unwrap(), handle_at("row:Outlines (1)").unwrap());
+        let (from, to) = (handle_at("row:Holes").unwrap(), handle_at("row:Outlines").unwrap());
         h.call("ui.drag", json!({"x0": from.x + 40.0, "y0": from.y, "x1": to.x + 40.0, "y1": to.y + 4.0, "steps": 12}));
         h.frames(4);
     };

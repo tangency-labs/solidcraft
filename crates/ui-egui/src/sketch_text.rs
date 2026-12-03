@@ -126,28 +126,29 @@ pub(crate) fn one_letter() -> bool {
 }
 
 /// A text is picked whole: the profiles of its letters when profile `index` of `sketch` is a
-/// letter of one text, or the counter of one (none when it is bounded by other geometry alone,
-/// or by two texts). A letter that other geometry crosses (a face's projected edge the text runs
-/// over) is cut into pieces bounded by both: each piece inside the letter is picked, so the
-/// letter is picked whole. The letters' counters (the inside of an O) are left out; inside one,
-/// a letter is a letter again. The picked profile comes first when it is a letter.
+/// letter of one text (none when it is bounded by other geometry alone, or by two texts). A
+/// letter that other geometry crosses (a face's projected edge the text runs over) is cut into
+/// pieces bounded by both: each piece inside the letter is picked, so the letter is picked
+/// whole. The letters' counters (the inside of an O) are left out, and a click inside one picks
+/// that counter alone (#4753); inside one, a letter is a letter again. The picked profile comes
+/// first.
 pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> Option<Vec<usize>> {
     let state = crate::open_meshing::session_world(s);
     let ss = state.sketch(sketch)?;
-    // The text bounding a profile, with or without other curves; whether only it bounds it.
-    let text_of = |profile: &solidcraft_engine::sketch::Profile| -> Option<(String, bool)> {
-        let (mut link, mut alone): (Option<&str>, bool) = (None, true);
+    // The one text bounding a profile, with or without other curves.
+    let text_of = |profile: &solidcraft_engine::sketch::Profile| -> Option<String> {
+        let mut link: Option<&str> = None;
         for id in profile.curve_ids() {
             let curve = ss.sketch.curves.iter().find(|curve| curve.id == id)?;
             match curve.link.as_deref().and_then(|l| ss.sketch.link(l)).filter(|source| source.kind == LinkKind::Text) {
                 Some(source) if link.is_some_and(|old| old != source.id.as_str()) => return None,
                 Some(source) => link = Some(source.id.as_str()),
-                None => alone = false,
+                None => {}
             }
         }
-        link.map(|l| (l.to_owned(), alone))
+        link.map(str::to_owned)
     };
-    let (link, alone) = text_of(ss.profiles.get(index)?)?;
+    let link = text_of(ss.profiles.get(index)?)?;
     // The text's own outlines, the other curves left out: a point is in a letter when an odd
     // number of them surround it (an O's ring is in one, its counter in two).
     let mut own = ss.sketch.clone();
@@ -163,13 +164,14 @@ pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: 
             outlines.iter().filter(|o| o.region.outer.contains(at)).count() % 2 == 1
         })
     };
-    // A piece the text shares with other geometry is the text's only inside a letter: the region
-    // round the letters (a face's, bounded by its edges and the letters crossing them) is not.
-    if !alone && !in_letter(index) {
+    // Only a piece inside a letter picks the text: the region round the letters (a face's,
+    // bounded by its edges and the letters crossing them) does not, and neither does a counter
+    // (the inside of an e or the circles of a %), which is picked alone (#4753, #12196).
+    if !in_letter(index) {
         return None;
     }
     let mut letters: Vec<usize> =
-        (0..ss.profiles.len()).filter(|&i| ss.profiles.get(i).and_then(text_of).is_some_and(|(l, _)| l == link) && in_letter(i)).collect();
+        (0..ss.profiles.len()).filter(|&i| ss.profiles.get(i).and_then(text_of).is_some_and(|l| l == link) && in_letter(i)).collect();
     letters.sort_by_key(|&i| i != index);
     (!letters.is_empty()).then_some(letters)
 }
@@ -346,7 +348,7 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
 /// The Text tool's click: put a placeholder text down at `at` (sketch coordinates) and open
 /// Edit Text on it, its text selected so that typing replaces it. Cancel takes it away again;
 /// OK keeps it as one undo step.
-pub(crate) fn place(app: &mut SolveApp, at: solidcore_record::Vec2, height: f64) {
+pub(crate) fn place(app: &mut SolveApp, at: solidcraft_kernel::api::record::Vec2, height: f64) {
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
     let placed = app.run("sketch.text", json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height}));
     let curve = placed.as_ref().ok().and_then(|v| v["curves"].get(0)?.as_str().map(str::to_owned));
@@ -968,7 +970,7 @@ mod tests {
         let sk = h.app.session.doc.sketch(sid).unwrap();
         let expected = LinkSource::Text {
             text: "O".into(),
-            at: solidcore_record::Vec2::new(25.0, 12.0),
+            at: solidcraft_kernel::api::record::Vec2::new(25.0, 12.0),
             height: 20.0,
             angle: std::f64::consts::FRAC_PI_2,
             font: None,
@@ -1430,7 +1432,7 @@ mod tests {
         // A placeholder is down at once, Edit Text is open on it with the text selected, and the tool has ended.
         assert!(editing(&h.app));
         assert!(h.app.tool.is_none());
-        let at = solidcore_record::Vec2::new(5.0, 5.0);
+        let at = solidcraft_kernel::api::record::Vec2::new(5.0, 5.0);
         assert!(matches!(texts(&h).as_slice(), [LinkSource::Text { text, at: a, .. }] if text == PLACEHOLDER && a.dist(at) < 1e-9));
         // Typing replaces it, and the canvas follows every key.
         h.step(&json!({"text":"Hi"})).unwrap();
@@ -1561,8 +1563,8 @@ mod tests {
         let mut want = vec![i, ring];
         want.sort();
         assert_eq!(whole, want);
-        // Inside the O's counter, the text is picked too (its letters).
-        assert_eq!(text_profiles(&h.app.session, sid, counter).map(|v| v.len()), Some(2));
+        // Inside the O's counter, no text is picked: the counter is picked alone (#4753).
+        assert!(text_profiles(&h.app.session, sid, counter).is_none());
         assert!(text_profiles(&h.app.session, sid, 99).is_none());
     }
 
@@ -1580,7 +1582,7 @@ mod tests {
         };
         let whole = area(&h, &text_profiles(&h.app.session, sid, i).unwrap());
         // The I's stem, below where the rectangle's top will cross it.
-        let stem = solidcore_record::Vec2::new(h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[i].centroid.x, 2.0);
+        let stem = solidcraft_kernel::api::record::Vec2::new(h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[i].centroid.x, 2.0);
         h.app.run("sketch.rectangle.two_point", json!({"p0":[-5,-5],"p1":[40,8]})).unwrap();
         let state = h.app.session.world_state().unwrap();
         let profiles = &state.sketch(sid).unwrap().profiles;
@@ -1589,7 +1591,7 @@ mod tests {
         assert_eq!(picked[0], below);
         assert!(picked.len() > 2, "the letters are cut in pieces: {picked:?}");
         assert!((area(&h, &picked) - whole).abs() < 1e-5 * whole, "{} {whole}", area(&h, &picked));
-        let round = solidcraft_engine::sketch::profile_at_point(profiles, solidcore_record::Vec2::new(-3.0, -3.0)).unwrap();
+        let round = solidcraft_engine::sketch::profile_at_point(profiles, solidcraft_kernel::api::record::Vec2::new(-3.0, -3.0)).unwrap();
         assert!(text_profiles(&h.app.session, sid, round).is_none());
     }
 
@@ -1619,6 +1621,26 @@ mod tests {
         let picked = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
         assert_eq!(picked.len(), 1, "{picked:?}");
         assert!(has(&picked, ring));
+    }
+
+    /// #4753, #12196: a click inside a letter's counter (the O's here), in the sketch and in the
+    /// Extrude dialog, picks that counter alone, not the letters round it.
+    #[test]
+    fn clicking_inside_a_counter_selects_the_counter_alone() {
+        let (mut h, sid, _, _, counter) = letters();
+        let at = h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[counter].centroid;
+        h.step(&json!({"click":{"sketch":[at.x,at.y]}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.selection, vec![Sel::Profile { sketch: sid, index: counter }]);
+        h.app.session.selection.clear();
+        h.app.finish_sketch();
+        h.frames(3);
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"world":[at.x,at.y,0.0]}})).unwrap();
+        h.frames(2);
+        let picked = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+        assert_eq!(picked, vec![Sel::Profile { sketch: sid, index: counter }]);
     }
 
     #[test]

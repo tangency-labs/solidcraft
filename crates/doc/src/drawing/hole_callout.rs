@@ -69,10 +69,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::Vec3;
+use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
 use solidcraft_kernel::affine;
-use solidcraft_kernel::bore_copies;
 
 use super::dimension::DIAMETER_SIGN;
 use crate::display_units::NumberFormat;
@@ -422,7 +422,7 @@ fn measure(
     let frames = crate::eval::ToolFrames::install(doc, f, before);
     let (before, own) = (crate::eval::targets_as_shown(before, f, &[])?, crate::eval::targets_as_shown(own, f, &[])?);
     let before: &ModelState = &before;
-    let (holes, dir) = crate::eval::hole_spots(doc, vals, before, f)?;
+    let (holes, dir, _) = crate::eval::hole_spots(doc, vals, before, f)?;
     if holes.is_empty() || holes.len() > MAX_HOLES {
         return Err(DocError::Invalid(format!("a hole needs 1…{MAX_HOLES} points")));
     }
@@ -450,14 +450,24 @@ fn measure(
     // A hole measured from its position (#21556) is called out from the face it enters.
     let shift = crate::eval::hole_measure_shifts(vals, before, f, &holes, dir)?.get(index).copied().unwrap_or(0.0);
     let hole = &crate::eval::hole_kind_shifted(vals, hole, shift)?;
-    let form = match hole {
-        HoleKind::Simple => Form::Simple,
-        HoleKind::Drilled { tip_angle } => Form::Drilled { tip_angle: angle(tip_angle, "tip angle")? },
+    let (form, head_clearance) = match hole {
+        HoleKind::Simple => (Form::Simple, 0.0),
+        HoleKind::Drilled { tip_angle } => (Form::Drilled { tip_angle: angle(tip_angle, "tip angle")? }, 0.0),
         HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: _, bridge: _ } => {
-            Form::Counterbore { diameter: length(cb_diameter, "counterbore diameter")?, depth: length(cb_depth, "counterbore depth")? }
+            (Form::Counterbore { diameter: length(cb_diameter, "counterbore diameter")?, depth: length(cb_depth, "counterbore depth")? }, 0.0)
         }
-        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle: _ } => {
-            Form::Countersink { diameter: length(cs_diameter, "countersink diameter")?, angle: angle(cs_angle, "countersink angle")? }
+        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle: _, head_clearance } => {
+            let hc = match head_clearance {
+                Some(e) => {
+                    let v = crate::eval::val(vals, e, Kind::Length)?;
+                    if !(v.is_finite() && (0.0..MAX_LENGTH_MM).contains(&v)) {
+                        return Err(DocError::Invalid("the hole's countersink head clearance is not a non-negative length".into()));
+                    }
+                    v
+                }
+                None => 0.0,
+            };
+            (Form::Countersink { diameter: length(cs_diameter, "countersink diameter")?, angle: angle(cs_angle, "countersink angle")? }, hc)
         }
     };
     // Any thread the feature takes, by the thread service's designation of its size however it was
@@ -510,7 +520,7 @@ fn measure(
     // thread starts, below any counterbore or countersink, so that recess is added.
     let recess = match form {
         Form::Counterbore { depth, .. } => depth,
-        Form::Countersink { diameter: sink, angle } => ((sink - diameter) / 2.0).max(0.0) / (angle / 2.0).tan(),
+        Form::Countersink { diameter: sink, angle } => head_clearance + ((sink - diameter) / 2.0).max(0.0) / (angle / 2.0).tan(),
         Form::Simple | Form::Drilled { .. } => 0.0,
     };
     let thread_depth = thread_depth.map(|t| t + recess).filter(|t| t.is_finite());

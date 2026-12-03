@@ -2371,3 +2371,112 @@ fn a_side_whose_origin_is_lost_on_a_moving_copy_is_left_out_and_says_so() {
     assert!(solved.errors.iter().any(|(j, _, why)| *j == id && why.contains("can't be found")), "{:?}", solved.errors);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #25326: Insert Design with `structure: true` keeps a mesh body on its own subcomponent with
+/// its component-frame offset so every placement of that subcomponent shows its mesh at the right
+/// position, and `update_links` / `link_mode` keep the mesh ownership in sync.
+#[test]
+fn insert_design_with_structure_keeps_mesh_bodies_on_their_subcomponents_and_placements() {
+    fn cube_stl() -> String {
+        let tris = [
+            // z = 0, z = 10
+            ([0, 0, 0], [10, 10, 0], [10, 0, 0]),
+            ([0, 0, 0], [0, 10, 0], [10, 10, 0]),
+            ([0, 0, 10], [10, 0, 10], [10, 10, 10]),
+            ([0, 0, 10], [10, 10, 10], [0, 10, 10]),
+            // y = 0, y = 10
+            ([0, 0, 0], [10, 0, 0], [10, 0, 10]),
+            ([0, 0, 0], [10, 0, 10], [0, 0, 10]),
+            ([0, 10, 0], [10, 10, 10], [10, 10, 0]),
+            ([0, 10, 0], [0, 10, 10], [10, 10, 10]),
+            // x = 0, x = 10
+            ([0, 0, 0], [0, 0, 10], [0, 10, 10]),
+            ([0, 0, 0], [0, 10, 10], [0, 10, 0]),
+            ([10, 0, 0], [10, 10, 10], [10, 0, 10]),
+            ([10, 0, 0], [10, 10, 0], [10, 10, 10]),
+        ];
+        let mut s = String::from("solid cube\n");
+        for (a, b, c) in tris {
+            s.push_str(&format!(
+                "facet normal 0 0 0\nouter loop\nvertex {} {} {}\nvertex {} {} {}\nvertex {} {} {}\nendloop\nendfacet\n",
+                a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
+            ));
+        }
+        s.push_str("endsolid cube\n");
+        s
+    }
+
+    let dir = scratch("mesh-structure");
+    let stl = dir.join("cube.stl");
+    let source_path = dir.join("meshpart.sc");
+    std::fs::write(&stl, cube_stl()).unwrap();
+
+    let mut src = Session::default();
+    src.doc_mut().name = "meshpart".into();
+    run(&mut src, "file.insert_mesh", json!({"path": stl}));
+    let cube_occ = src.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().id;
+    run(&mut src, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, -20], "body_name": "Anchor"}));
+    run(&mut src, "occurrence.copy", json!({"occurrence": cube_occ, "translate": [30, 0, 0]}));
+    run(&mut src, "file.save_as", json!({"path": source_path}));
+
+    let mut asm = Session::default();
+    let inserted = run(&mut asm, "component.insert_design", json!({"path": source_path, "structure": true}));
+    let top = inserted["component"].as_u64().unwrap();
+    let cube_comp = component(&asm, "cube");
+
+    let mesh_boxes = |s: &Session| -> Vec<[i64; 6]> {
+        let world = s.world_state().unwrap();
+        let mut boxes: Vec<[i64; 6]> = world
+            .bodies
+            .iter()
+            .filter(|b| b.body.is_mesh())
+            .map(|b| {
+                let bb = b.mesh_bounds();
+                [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z].map(|v| v.round() as i64)
+            })
+            .collect();
+        boxes.sort();
+        boxes
+    };
+
+    // Exact #25326 expectation: 3 bodies total, both cube mesh placements at [0..10] and [30..40],
+    // and the mesh body belongs to the `cube` subcomponent rather than `meshpart`'s root.
+    assert_eq!(asm.world_state().unwrap().bodies.len(), 3);
+    assert_eq!(mesh_boxes(&asm), vec![[0, 0, 0, 10, 10, 10], [30, 0, 0, 40, 10, 10]]);
+    let state = asm.model.state();
+    let base_mesh = state.bodies.iter().find(|b| b.body.is_mesh()).unwrap();
+    assert_eq!(asm.doc.model_body_component(base_mesh), cube_comp, "mesh body sits on the cube subcomponent");
+    let base_solid = state.bodies.iter().find(|b| !b.body.is_mesh()).unwrap();
+    assert_eq!(asm.doc.model_body_component(base_solid), top, "Anchor stays on meshpart root");
+
+    // Non-origin first placement + Update Links: moving cube:1 to [10,0,0] and cube:2 to [40,0,0]
+    // updates the mesh body's component-frame offset and both placements cleanly.
+    let mut src2 = Session::default();
+    src2.doc_mut().name = "meshpart".into();
+    run(&mut src2, "file.insert_mesh", json!({"path": stl}));
+    let first_occ = src2.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().id;
+    run(&mut src2, "occurrence.ground", json!({"occurrence": first_occ, "grounded": false}));
+    run(&mut src2, "occurrence.move", json!({"occurrence": first_occ, "translate": [10, 0, 0]}));
+    run(&mut src2, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, -20], "body_name": "Anchor"}));
+    run(&mut src2, "occurrence.copy", json!({"occurrence": first_occ, "translate": [30, 0, 0]}));
+    run(&mut src2, "file.save_as", json!({"path": source_path}));
+
+    run(&mut asm, "component.update_links", json!({}));
+    assert_eq!(mesh_boxes(&asm), vec![[10, 0, 0, 20, 10, 10], [40, 0, 0, 50, 10, 10]]);
+
+    // Toggling structure: false -> true keeps both placements and cleans up / restores ownership.
+    run(&mut asm, "component.link_mode", json!({"component": top, "structure": false}));
+    assert_eq!(asm.world_state().unwrap().bodies.len(), 3);
+    assert_eq!(mesh_boxes(&asm), vec![[10, 0, 0, 20, 10, 10], [40, 0, 0, 50, 10, 10]]);
+    assert!(asm.doc.body_components.is_empty() && asm.doc.body_offsets.is_empty());
+
+    run(&mut asm, "component.link_mode", json!({"component": top, "structure": true}));
+    assert_eq!(asm.world_state().unwrap().bodies.len(), 3);
+    assert_eq!(mesh_boxes(&asm), vec![[10, 0, 0, 20, 10, 10], [40, 0, 0, 50, 10, 10]]);
+    let cube_comp = component(&asm, "cube");
+    let state = asm.model.state();
+    let base_mesh = state.bodies.iter().find(|b| b.body.is_mesh()).unwrap();
+    assert_eq!(asm.doc.model_body_component(base_mesh), cube_comp);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
