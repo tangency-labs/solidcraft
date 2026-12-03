@@ -343,6 +343,13 @@ fn body_by_a_tool_ending_in_a_curved_face() {
             rel(vb, whole - in_front) < 1e-9 && rel(vf, in_front) < 1e-9,
             "at x = {at}: {vb} + {vf}"
         );
+        // behind the plane: the piece of the wall, the cut and two caps; two arcs, two chords
+        // and the cut's two lines on the wall
+        assert_eq!(back.counts().unwrap(), [4, 6, 4]);
+        // in front the wall holds the cylinder's seam, an edge between two faces
+        // now that the wall is open: one face, three edges (the seam and an arc split in two
+        // on either cap) and two vertices more
+        assert_eq!(front.counts().unwrap(), [5, 9, 6]);
     }
 }
 
