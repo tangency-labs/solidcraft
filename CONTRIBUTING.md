@@ -22,7 +22,7 @@ Questions, ideas or want to say what you're working on? Join the [Discord](https
 Kernel work is welcome: booleans, fillets, chamfers, shell, offsets, sweeps and lofts, curves and
 surfaces, STEP/IGES import and export, tessellation. It goes in `solidcore/`, the vendored solidcore
 kernel, following [`solidcore/docs/layers.md`](solidcore/docs/layers.md) and
-`.agents/skills/solidcraft-layers/SKILL.md`. SolidCraft's own `crates/kernel` and
+`.agents/skills/solidcraft-layers/SKILL.md`. SolidCraft's own `crates/kernel`, `crates/smlib` and
 `crates/geom` only shrink toward the seam (ops, tess, record); please don't grow them.
 
 solidcore is a general kernel, usable by any CAD application the way OCCT is. Only kernel operations
@@ -158,8 +158,8 @@ The [architecture page](docs/architecture.md) has the layer table. The short ver
 - `crates/dynamics`: multibody dynamics: rigid bodies, joint constraints, gravity and springs,
   integrated in time (RFC #9719). It depends only on `geom`.
 - `crates/kernel`: the B-rep kernel boundary: solids, extrude/revolve, booleans, fillets,
-  meshes, measures and STEP, behind our own API (implemented with `solidcore`). The safe wrapper around
-  the kernel is `solidcore_ops::isolated` (`solidcore/crates/solidcore-ops/src/isolated.rs`), and `solidcore` is vendored in this repository at
+  meshes, measures and STEP, behind our own API (implemented with `solidcore`). `crates/smlib` is
+  the safe wrapper around `solidcore`, and `solidcore` is vendored in this repository at
   `solidcore/`; `.github/workflows/solidcore-mirror.yml` mirrors changes to it back to
   [tangency-labs/solidcore](https://github.com/tangency-labs/solidcore).
 - `crates/doc`: the document. It holds parameters and expressions, the feature timeline and its

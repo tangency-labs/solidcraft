@@ -11,7 +11,7 @@
 //! "not supported yet".
 //!
 //! The history is SMLib's tags, renumbered into the body's orders; a blend face, which SMLib
-//! leaves untagged, comes from the edge it replaces ([`solidcore_ops::isolated::history::blends`]).
+//! leaves untagged, comes from the edge it replaces ([`solidcraft_smlib::history::blends`]).
 
 use solidcore_record::Vec3;
 
@@ -130,7 +130,7 @@ mod imp {
     use solidcraft_geom::prelude::*;
     use std::collections::BTreeSet;
 
-    use solidcore_ops::isolated::{Blend, Brep, ChamferSecond, CheckLevel, Error as SmError, Turn};
+    use solidcraft_smlib::{Blend, Brep, ChamferSecond, CheckLevel, Error as SmError, Turn};
     use solidcore_record::Vec3;
 
     use super::Kind;
@@ -252,8 +252,8 @@ mod imp {
     }
 
     fn sizes_ok(what: &str, sizes: &[f64]) -> Result<()> {
-        if sizes.is_empty() || sizes.len() > solidcore_ops::isolated::MAX_POINTS {
-            return Err(KernelError::Invalid(format!("{what}: select 1…{} edges", solidcore_ops::isolated::MAX_POINTS)));
+        if sizes.is_empty() || sizes.len() > solidcraft_smlib::MAX_POINTS {
+            return Err(KernelError::Invalid(format!("{what}: select 1…{} edges", solidcraft_smlib::MAX_POINTS)));
         }
         if sizes.iter().any(|s| !(s.is_finite() && *s > 1e-6 && *s < 1e6)) {
             return Err(KernelError::Invalid(format!("{what}: the size must be positive and finite")));
@@ -354,8 +354,8 @@ mod imp {
         let what = "fillet with corner setbacks";
         body.require_brep(what)?;
         sizes_ok(what, sizes)?;
-        if setbacks.is_empty() || setbacks.len() > solidcore_ops::isolated::MAX_POINTS {
-            return Err(KernelError::Invalid(format!("{what}: give 1…{} corners", solidcore_ops::isolated::MAX_POINTS)));
+        if setbacks.is_empty() || setbacks.len() > solidcraft_smlib::MAX_POINTS {
+            return Err(KernelError::Invalid(format!("{what}: give 1…{} corners", solidcraft_smlib::MAX_POINTS)));
         }
         if setbacks.iter().any(|(p, d)| !p.is_finite() || !(d.is_finite() && *d > 1e-6 && *d < 1e6)) {
             return Err(KernelError::Invalid(format!("{what}: each corner is a finite point with a positive, finite setback")));
@@ -378,8 +378,8 @@ mod imp {
         let what = "fillet with open setback corners";
         body.require_brep(what)?;
         sizes_ok(what, sizes)?;
-        if setbacks.is_empty() || setbacks.len() > solidcore_ops::isolated::MAX_POINTS {
-            return Err(KernelError::Invalid(format!("{what}: give 1…{} corners", solidcore_ops::isolated::MAX_POINTS)));
+        if setbacks.is_empty() || setbacks.len() > solidcraft_smlib::MAX_POINTS {
+            return Err(KernelError::Invalid(format!("{what}: give 1…{} corners", solidcraft_smlib::MAX_POINTS)));
         }
         if setbacks.iter().any(|(p, d)| !p.is_finite() || !(d.is_finite() && *d > 1e-6 && *d < 1e6)) {
             return Err(KernelError::Invalid(format!("{what}: each corner is a finite point with a positive, finite setback")));
@@ -395,7 +395,7 @@ mod imp {
                 .map_err(|e| crate::blend::with_continuation(e, next))?;
         // SMLib's indices in the sheet's own orders.
         let place = |list: &[usize], i: usize| if list.is_empty() { Some(i) } else { list.get(i).copied() };
-        let renumber = |hole: &solidcore_ops::isolated::Hole| -> Result<Vec<(usize, bool)>> {
+        let renumber = |hole: &solidcraft_smlib::Hole| -> Result<Vec<(usize, bool)>> {
             hole.edges
                 .iter()
                 .map(|h| {
@@ -476,7 +476,7 @@ mod imp {
     }
 
     /// `op` on `body` in SMLib, tagged as operand 0, checked, decoded, with its history.
-    fn run(body: &Body, what: &str, edges: &[usize], op: impl FnOnce(&Brep) -> solidcore_ops::isolated::Result<Brep>) -> Result<Body> {
+    fn run(body: &Body, what: &str, edges: &[usize], op: impl FnOnce(&Brep) -> solidcraft_smlib::Result<Brep>) -> Result<Body> {
         run_with(body, what, edges, &[], |b| op(b).map(|r| (r, ()))).map(|(out, (), _)| out)
     }
 
@@ -489,8 +489,8 @@ mod imp {
         what: &str,
         edges: &[usize],
         corners: &[Vec3],
-        op: impl FnOnce(&Brep) -> solidcore_ops::isolated::Result<(Brep, T)>,
-    ) -> Result<(Body, T, Option<solidcore_ops::isolated::history::Order>)> {
+        op: impl FnOnce(&Brep) -> solidcraft_smlib::Result<(Brep, T)>,
+    ) -> Result<(Body, T, Option<solidcraft_smlib::history::Order>)> {
         guard(what, || {
             let (sb, order) = smlib_body_ordered(body)?;
             let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
@@ -540,7 +540,7 @@ mod imp {
                         beside = format!("{beside}: {}", why.words_for(kind));
                     }
                     let fits = match kind {
-                        solidcore_ops::isolated::FitKind::Scale => crate::blend::scale_fit_note(size),
+                        solidcraft_smlib::FitKind::Scale => crate::blend::scale_fit_note(size),
                         kind => crate::blend::largest_fit_note(kind.word(), size),
                     };
                     KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}; {fits}"))
@@ -577,7 +577,7 @@ mod imp {
                     Ok(mut h) => {
                         let operand = History::identity(body).edges;
                         let taken_up = taken_up(body, edges, &h);
-                        solidcore_ops::isolated::history::blends(&mut h, &operand, edges, &taken_up);
+                        solidcraft_smlib::history::blends(&mut h, &operand, edges, &taken_up);
                         Some(with_corners(h))
                     }
                     Err(e) => {

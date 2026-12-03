@@ -1,4 +1,4 @@
-# SolidCraft crates other than the kernel adapter (crates/kernel) that still depend on
+# SolidCraft crates other than the kernel adapter (crates/kernel, crates/smlib) that still depend on
 # a solidcore crate beyond solidcore-record, one a line: `<crate path> -> <solidcore crate>  <reason,
 # naming the step of docs/design/kernel-layer.md §12 that removes it>`. `cargo xtask layers`
 # (xtask/src/layers.rs, adapter_check) fails on a use this list does not name, and on a listed use

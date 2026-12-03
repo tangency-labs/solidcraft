@@ -6139,9 +6139,7 @@ dependencies = [
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
- "log",
  "serde",
- "serde_json",
  "solidcore",
  "solidcore-convert",
  "solidcore-record",
@@ -6704,6 +6702,7 @@ dependencies = [
  "solidcraft-kernel-probe",
  "solidcraft-kernel-services",
  "solidcraft-profile",
+ "solidcraft-smlib",
  "spade",
  "sysinfo",
  "thiserror 2.0.21",
@@ -6850,6 +6849,20 @@ dependencies = [
  "ttf-parser",
  "unicode-bidi",
  "winreg",
+]
+
+[[package]]
+name = "solidcraft-smlib"
+version = "0.54.0"
+dependencies = [
+ "flate2",
+ "log",
+ "serde_json",
+ "solidcore",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcraft-geom",
+ "solidcraft-profile",
 ]
 
 [[package]]

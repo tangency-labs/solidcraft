@@ -13,6 +13,7 @@ workspace = true
 solidcraft-kernel-services = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-ops = { workspace = true }
+solidcraft-smlib = { workspace = true }
 solidcore-tess = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-kernel-api = { workspace = true }
@@ -48,7 +49,7 @@ required-features = ["backend-occt"]
 
 [features]
 # Solidcore's own profiler, written as JSON Lines through `write_kernel_profiles`.
-solidcore-profile = ["solidcore-ops/profile"]
+solidcore-profile = ["solidcraft-smlib/solidcore-profile"]
 # Open CASCADE (OCCT) as a second kernel beside solidcore, for measurement only
 # (docs/kernel-support.md): the operations it takes go to it, the rest stay on solidcore.
 # Off by default; no build we ship, no release and no CI job turns it on.

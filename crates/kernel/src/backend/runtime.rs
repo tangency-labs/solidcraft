@@ -51,7 +51,7 @@ impl Runtime for Solidcore {
     }
 
     fn stop_token(&self) -> Option<CancelToken> {
-        solidcore_ops::isolated::stop::token()
+        solidcraft_smlib::stop::token()
     }
 
     fn take_failure_code(&self) -> Option<FailureCode> {
