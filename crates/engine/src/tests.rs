@@ -4943,6 +4943,30 @@ fn split_body_pieces_are_shown_where_the_body_was() {
     assert!((a.min.x.min(b.min.x) - before.min.x).abs() < 1e-6 && (a.max.x.max(b.max.x) - before.max.x).abs() < 1e-6);
 }
 
+#[test]
+fn split_body_twice_and_join_keep_a_legacy_body_offset() {
+    let mut s = Session::default();
+    let (component, _) = block_in_component(&mut s);
+    let mut offset = crate::doc::IDENTITY;
+    offset[3][0] = 30.0;
+    s.doc_mut().body_offsets.insert("Block".into(), offset);
+    s.refresh();
+
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [34, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "solid.split_body", json!({"body": "Block (1)", "plane": {"origin": [32, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "solid.combine", json!({"target": "Block (1)", "tools": ["Block (1) (1)"], "operation": "join"}));
+
+    assert_eq!(body_components(&s), [("Block".to_string(), component), ("Block (1)".to_string(), component)]);
+    let world = s.world_state().unwrap();
+    for (name, xmin, xmax, volume) in [("Block", 34.0, 40.0, 600.0), ("Block (1)", 30.0, 34.0, 400.0)] {
+        let body = world.body(name).unwrap();
+        let bounds = body.mesh().bounds();
+        assert!((bounds.min.x - xmin).abs() < 1e-6 && (bounds.max.x - xmax).abs() < 1e-6, "{name}: {bounds:?}");
+        let measured = solidcraft_kernel::measure(&body.body).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-6, "{name}: {measured}");
+    }
+}
+
 /// Split Body of a body of two separate pieces joined into one (#6738): a plane through both
 /// pieces splits it, and each half keeps the half of both pieces. The reporter's flow: one
 /// sketch with two squares 20 mm across and 30 mm apart, both extruded 10 mm as New Body, then

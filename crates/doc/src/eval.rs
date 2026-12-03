@@ -6252,7 +6252,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         // A plane taken from a face, or tool faces used as they are (#9305), is moved from the
         // tool's frame into the body's.
         FeatureKind::Split { body, tool, tool_plane, tool_sheet, tool_bodies, .. } => {
-            if let Some(offset) = doc.body_offsets.get(&body.0) {
+            let offset = st.and_then(|st| st.body(body)).and_then(|body| doc.model_body_offset(body)).filter(|m| !crate::is_identity(m));
+            if let Some(offset) = offset {
                 // New pieces take the source's saved offset into their geometry.
                 hash_placement(offset, &mut h);
                 reads.placed_body(st, body);

@@ -57,40 +57,6 @@ fn body_count(path: &Path) -> Value {
 }
 
 #[test]
-fn a_second_split_and_join_keep_the_offset_of_a_saved_body() {
-    let dir = Scratch::new();
-    let source = dir.0.join("legacy.sc");
-    let script = dir.0.join("split-and-join.json");
-    let saved = dir.0.join("joined.sc");
-    let mut session = solidcraft_engine::Session::default();
-    session.execute("component.create", &json!({"name": "Part"})).unwrap();
-    session.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
-    let mut offset = solidcraft_engine::doc::IDENTITY;
-    offset[3][0] = 30.0;
-    session.doc_mut().body_offsets.insert("Block".into(), offset);
-    std::fs::write(&source, solidcraft_engine::io::write_design(&session.doc).unwrap()).unwrap();
-    let commands = json!({"commands": [
-        {"command": "solid.split_body", "params": {"body": "Block", "plane": {"origin": [34, 0, 0], "normal": [1, 0, 0]}}},
-        {"command": "solid.split_body", "params": {"body": "Block (1)", "plane": {"origin": [32, 0, 0], "normal": [1, 0, 0]}}},
-        {"command": "solid.combine", "params": {"target": "Block (1)", "tools": ["Block (1) (1)"], "operation": "join"}},
-    ]});
-    std::fs::write(&script, commands.to_string()).unwrap();
-
-    let output = cli().arg("run").arg(&script).arg("--in").arg(&source).arg("--save").arg(&saved).output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let result = json_output(cli().arg("eval").arg(&saved).output().unwrap());
-    let bodies = result["bodies"].as_array().unwrap();
-    assert_eq!(bodies.len(), 2, "{result}");
-    for (name, xmin, xmax, volume) in [("Block", 34.0, 40.0, 600.0), ("Block (1)", 30.0, 34.0, 400.0)] {
-        let body = bodies.iter().find(|body| body["name"] == name).unwrap();
-        assert_eq!(body["closed"], true, "{body}");
-        assert!((body["bbox"]["min"][0].as_f64().unwrap() - xmin).abs() < 1e-6, "{body}");
-        assert!((body["bbox"]["max"][0].as_f64().unwrap() - xmax).abs() < 1e-6, "{body}");
-        assert!((body["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-6, "{body}");
-    }
-}
-
-#[test]
 fn run_results_prints_the_copy_link_check_warning() {
     let dir = Scratch::new();
     let source = dir.0.join("assembly.sc");
