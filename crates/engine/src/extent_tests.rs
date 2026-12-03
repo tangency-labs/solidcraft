@@ -1759,6 +1759,25 @@ fn a_cut_to_a_cylinder_on_both_sides_of_the_profile_ends_on_the_side_picked() {
     }
 }
 
+/// #14549: a sketch on the plane x = 5 that touches a cylinder (r 5 about z) along the line
+/// through its profile's middle, extruded To that cylinder: the middle meets the face where the
+/// extrude starts, which gave no extrude ("the To object is where the extrude starts"). It ends
+/// at the pick's level instead, 5 − 5 cos 30° from the sketch for a pick at 30° round the axis.
+#[test]
+fn an_extrude_to_a_cylinder_its_sketch_touches_at_the_middle_ends_at_the_pick() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 5, "height": 10, "body_name": "B"}));
+    // x along −y, y along +z: the normal is −x, toward the cylinder.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [5, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, 2], "p1": [1, 3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (c, sn) = ((PI / 6.0).cos(), (PI / 6.0).sin());
+    run(&mut s, "solid.extrude", json!({"to": [5.0 * c, -5.0 * sn, 2.5], "operation": "new", "body_name": "T"}));
+    let v = body(&mut s, "T")["volume_mm3"].as_f64().unwrap();
+    let want = 2.0 * 1.0 * (5.0 - 5.0 * c);
+    assert!((v - want).abs() < 1e-6, "volume {v}, want {want}");
+}
+
 /// #23612: a cut up to a face it splits, patterned about the axis, with the To pick inside the
 /// seed's own footprint: every copy still ends on that face, so four copies remove four cuts.
 #[test]

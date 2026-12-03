@@ -15230,11 +15230,21 @@ fn feature_tools_with_constructor(
                         Some(e) => val(vals, e, Kind::Length)?,
                         None => 0.0,
                     };
+                    let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                     let h = match &to_at {
                         Some(ReferenceEnd::Level(h)) => *h,
-                        _ => height_at(&tst, to_end_face, &ss.plane, centre, p.0),
+                        _ => {
+                            let h = height_at(&tst, to_end_face, &ss.plane, centre, p.0);
+                            // A face not square to the extrusion that the profile's middle meets
+                            // where the extrude starts (a flat end set against a cylinder, touching
+                            // it along the line through the middle) would give no extrude at all,
+                            // so with no To offset it ends at the pick's level instead, as on a face
+                            // the middle never meets (#14549).
+                            let not_square = to_end_face.is_some_and(|face| square_face_level(&tst, face, &ss.plane).is_none());
+                            let pick = level_along(&ss.plane, p.0);
+                            if not_square && off == 0.0 && (h - start).abs() < 1e-9 && (pick - start).abs() >= 1e-9 { pick } else { h }
+                        }
                     };
-                    let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                     // Past the face by the offset, in the direction travelled.
                     let to = h + if h >= start { off } else { -off };
                     if (to - start).abs() < 1e-9 {
