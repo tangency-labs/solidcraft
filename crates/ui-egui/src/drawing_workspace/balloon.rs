@@ -52,14 +52,14 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
     app.drawing_workspace.balloon.take().is_some()
 }
 
-/// The tool's panel: what the next click does, then Finish.
+/// The tool's panel: what the next click does, then Cancel.
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let key = if has_pick(app) { "ui.drawing_balloon_tool.place" } else { "ui.drawing_balloon_tool.pick" };
-    let finished = super::inset(ui, |ui| {
+    let cancel = super::inset(ui, |ui| {
         ui_kit::text(ui, solidcraft_ui_text::tr_by_id(key), ui_kit::Text::Note(key));
-        super::panels::finish_placement(ui)
+        super::panels::cancel_placement(ui)
     });
-    if finished {
+    if cancel {
         close_panel(app);
     }
 }

@@ -113,6 +113,13 @@ fn caption(ui: &mut egui::Ui, id: &'static str) {
     ui_kit::text(ui, tr(id), ui_kit::Text::Note(id));
 }
 
+/// A placing tool's panel ends as Dimension's and Detail View's do: a line, then Cancel, which
+/// leaves the tool.
+pub(super) fn cancel_placement(ui: &mut egui::Ui) -> bool {
+    ui.separator();
+    ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked()
+}
+
 pub(super) fn finish_placement(ui: &mut egui::Ui) -> bool {
     ui.separator();
     ui.horizontal(|ui| {

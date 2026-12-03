@@ -16,8 +16,7 @@ use crate::{SolveApp, drawing_sheet_page::OnScreen, ui_kit};
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let cancel = super::inset(ui, |ui| {
         ui_kit::text(ui, tr!("ui.drawing_centre_mark_tool.pick"), ui_kit::Text::Note("ui.drawing_centre_mark_tool.pick"));
-        ui.separator();
-        ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked()
+        super::panels::cancel_placement(ui)
     });
     if cancel {
         close_panel(app);

@@ -96,9 +96,9 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>
             field(ui, tr!("ui.drawing_panel.text"), "text", &mut draft.text, "");
             ui_kit::text(ui, tr!("ui.drawing_revision_tag.text_hint"), ui_kit::Text::Note("drawing_revision_tag_text_hint"));
         }
-        // A placing tool ends with Finish; a placed tag's options with Cancel and OK, as a note's do.
+        // A placing tool ends with Cancel; a placed tag's options with Cancel and OK, as a note's do.
         if tag.is_none() {
-            return (super::panels::finish_placement(ui), false);
+            return (super::panels::cancel_placement(ui), false);
         }
         ui.separator();
         ui.horizontal(|ui| {
