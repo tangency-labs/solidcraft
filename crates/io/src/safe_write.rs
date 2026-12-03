@@ -311,13 +311,14 @@ fn is_document_portal(path: &Path) -> bool {
     if tests::SIMULATE_PORTAL.with(std::cell::Cell::get) {
         return true;
     }
-    document_portal_subpath(path).is_some()
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    document_portal_subpath(path, runtime.as_deref().map(Path::new)).is_some()
 }
 
 #[cfg(unix)]
-fn document_portal_subpath(path: &Path) -> Option<&Path> {
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
-        && let Ok(relative) = path.strip_prefix(Path::new(&runtime_dir).join("doc"))
+fn document_portal_subpath<'a>(path: &'a Path, runtime_dir: Option<&Path>) -> Option<&'a Path> {
+    if let Some(runtime_dir) = runtime_dir
+        && let Ok(relative) = path.strip_prefix(runtime_dir.join("doc"))
     {
         return Some(relative);
     }
@@ -333,7 +334,7 @@ fn document_portal_subpath(path: &Path) -> Option<&Path> {
 }
 
 #[cfg(not(unix))]
-fn document_portal_subpath(_path: &Path) -> Option<&Path> {
+fn document_portal_subpath<'a>(_path: &'a Path, _runtime_dir: Option<&Path>) -> Option<&'a Path> {
     None
 }
 
@@ -343,8 +344,8 @@ fn document_portal_subpath(_path: &Path) -> Option<&Path> {
 pub fn is_document_portal_grant_parent(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
-        grant_parent_path(path) || path.canonicalize().is_ok_and(|resolved| grant_parent_path(&resolved))
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        document_portal_grant_parent(path, runtime.as_deref().map(Path::new))
     }
     #[cfg(not(unix))]
     {
@@ -354,11 +355,15 @@ pub fn is_document_portal_grant_parent(path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn grant_parent_path(path: &Path) -> bool {
-    document_portal_subpath(path).is_some_and(|relative| {
-        let mut components = relative.components();
-        matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
-    })
+fn document_portal_grant_parent(path: &Path, runtime_dir: Option<&Path>) -> bool {
+    let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    let is_grant = |path: &Path| {
+        document_portal_subpath(path, runtime_dir).is_some_and(|relative| {
+            let mut components = relative.components();
+            matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+        })
+    };
+    is_grant(path) || path.canonicalize().is_ok_and(|resolved| is_grant(&resolved))
 }
 
 /// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
@@ -1820,6 +1825,32 @@ mod tests {
         }
         assert!(!is_document_portal_grant_parent(Path::new("/run/user/alice/doc/abc123")));
         assert!(!is_document_portal_grant_parent(Path::new("/home/user/doc/abc123")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn document_portal_grant_parent_resolves_relative_destinations() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let temp = tempfile::tempdir_in(&cwd).unwrap();
+        let runtime = temp.path().join("runtime");
+        let grant = runtime.join("doc/abc123");
+        fs::create_dir_all(grant.join("picked")).unwrap();
+        let relative = grant.strip_prefix(&cwd).unwrap();
+        assert!(document_portal_grant_parent(relative, Some(&runtime)));
+        assert!(!document_portal_grant_parent(&relative.join("picked"), Some(&runtime)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn document_portal_grant_parent_resolves_symlinked_destinations() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().canonicalize().unwrap().join("runtime");
+        let grant = runtime.join("doc/abc123");
+        fs::create_dir_all(grant.join("picked")).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&grant, &alias).unwrap();
+        assert!(document_portal_grant_parent(&alias, Some(&runtime)));
+        assert!(!document_portal_grant_parent(&alias.join("picked"), Some(&runtime)));
     }
 
     #[test]
