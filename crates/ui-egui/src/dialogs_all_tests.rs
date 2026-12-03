@@ -4800,3 +4800,27 @@ fn a_box_cut_cuts_the_bodies_in_its_target_bodies() {
     h.frames(8);
     assert_eq!(shown(&h), Some(vec!["A".to_string()]), "the edit shows the stored body");
 }
+
+#[test]
+fn escape_cancels_blend_dialogs_while_typing_without_applying() {
+    for (command, field) in [("solid.fillet", "Radius"), ("solid.chamfer", "Distance")] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.start(command);
+        h.frames(3);
+        let at = scenario::handle_at(&format!("dialog:{field}")).unwrap();
+        h.call("ui.click", json!({"x":at.x,"y":at.y}));
+        assert!(h.ctx.memory(|memory| memory.focused().is_some()), "{command}");
+        h.call("ui.click", json!({"x":at.x,"y":at.y,"button":"right"}));
+        assert!(egui::Popup::is_any_open(&h.ctx) || crate::ui_kit::Menu::any_open(&h.ctx));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(h.app.dialog.is_some(), "the text menu owns the first Escape for {command}");
+        h.call("ui.click", json!({"x":at.x,"y":at.y}));
+        assert!(h.ctx.memory(|memory| memory.focused().is_some()), "{command}");
+        h.step(&json!({"text":"7"})).unwrap();
+        let authored = h.app.session.doc.to_json();
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(h.app.dialog.is_none(), "one Escape cancels {command}");
+        assert_eq!(h.app.session.doc.to_json(), authored, "{command} must not apply");
+    }
+}
