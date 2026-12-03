@@ -319,7 +319,10 @@ fn local_replayed_features(doc: &Document, f: &Feature, before: &ModelState, aft
         return false;
     }
     for src in &sources {
-        if src.component != f.component || super::kept_in(doc, before, f.component, src).is_some() {
+        if src.component != f.component
+            || super::kept_in(doc, before, f.component, src).is_some()
+            || crate::body_transfer::carried_between(doc, src.id, f.id, &[]).1.is_some_and(|c| c != f.component)
+        {
             return false;
         }
         match &src.kind {
@@ -470,7 +473,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline, connectors: _, leave: _ } => {
             no_attachments(f)
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
@@ -796,6 +799,12 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                     }
                     crate::frame::TrimTarget::Body { body } => body_owned_by(doc, before, &body.0, f.component),
                 })
+        }
+        FeatureKind::BodyTransfer { bodies, from, to, transform } => {
+            no_attachments(f)
+                && !bodies.is_empty()
+                && crate::body_transfer::valid_transfer_matrix(transform)
+                && bodies.iter().all(|b| body_owned_by(doc, before, &b.0, *from) && body_owned_by(doc, after, &b.0, *to))
         }
         FeatureKind::FrameCope { member, tools, end: _ } => {
             no_attachments(f)

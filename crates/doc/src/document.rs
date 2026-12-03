@@ -435,6 +435,38 @@ pub enum SheetPick {
     },
 }
 
+/// The router relief a Tab and Slot cuts at its joints' inside corners (relief design 3): the
+/// slots' four corners and, with `relief_tab_roots`, each tab's two roots on the tab plate. None
+/// (no `relief` saved) cuts a laser joint, as a design without one always was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabSlotRelief {
+    /// A round relief across each corner (Dogbone's normal style).
+    #[serde(rename = "dogbone")]
+    Dogbone,
+    /// A relief into one wall of each corner (Dogbone's T-bone style); `relief_side` picks it.
+    #[serde(rename = "tbone", alias = "t_bone")]
+    TBone,
+}
+
+impl TabSlotRelief {
+    /// Its id in commands and files.
+    pub fn id(self) -> &'static str {
+        match self {
+            TabSlotRelief::Dogbone => "dogbone",
+            TabSlotRelief::TBone => "tbone",
+        }
+    }
+
+    /// The relief an id names.
+    pub fn parse(s: &str) -> Option<TabSlotRelief> {
+        match s {
+            "dogbone" => Some(TabSlotRelief::Dogbone),
+            "tbone" | "t_bone" => Some(TabSlotRelief::TBone),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
@@ -1799,6 +1831,14 @@ pub enum FeatureKind {
         /// next (#20229; `format/pending/loft-centerline.rs`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         centerline: Option<SweepRail>,
+        /// Points the walls join on every section (#16528), each one point a section in the
+        /// order of `sections`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        connectors: Vec<LoftConnector>,
+        /// How the loft leaves its first section and arrives at its last (#16528); none: as the
+        /// loft without it.
+        #[serde(default, skip_serializing_if = "loft_leave_is_plain")]
+        leave: [Option<LoftEndLeave>; 2],
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -2492,6 +2532,20 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tip Chamfer")]
         tip_chamfer: Option<Expr>,
+        /// The router relief at the joints' inside corners (default none: a laser joint, cut as
+        /// before). Needs `bit_diameter`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relief: Option<TabSlotRelief>,
+        /// The router bit's diameter: each relief is a round of this size. Only with a `relief`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Bit Diameter")]
+        bit_diameter: Option<Expr>,
+        /// T-bone reliefs: the wall each relief bites (default the longer, as Dogbone's `side`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relief_side: Option<crate::dogbone::DogboneSide>,
+        /// Also relieve each tab's two roots on the tab plate (default on with a `relief`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relief_tab_roots: Option<bool>,
     },
     /// A spline on a shaft, in a bore, or both (#17693): tooth spaces cut into the picked round faces, or, with
     /// no face picked, a new splined shaft and hub at the origin. The teeth come from the kernel's tooth outlines
@@ -3362,6 +3416,13 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// Points the walls join on every section (#16528), as a solid loft's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        connectors: Vec<LoftConnector>,
+        /// How the loft leaves its first section and arrives at its last (#16528), as a solid
+        /// loft's; only where both ends are g0.
+        #[serde(default, skip_serializing_if = "loft_leave_is_plain")]
+        leave: [Option<LoftEndLeave>; 2],
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -4427,6 +4488,55 @@ pub struct SheetSection {
     pub edges: Vec<Position>,
 }
 
+/// A connector of a loft (#16528): one point on every section, in the feature's section order,
+/// where the loft's walls join. The vertices between two connectors pair as the loft pairs them
+/// without connectors.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoftConnector {
+    pub points: Vec<LoftConnectorPoint>,
+}
+
+/// A loft connector's point on one section, following the design: on the sketch curve `curve` of
+/// the section (its id), at the fraction `at` of that curve's own parameter in its drawn direction
+/// (0 at its start, 1 at its end). A sketch curve's parameter runs piece by piece through the
+/// pieces it is drawn as (a spline's spans, an ellipse's quarters), each piece an equal share of
+/// it, and along each piece by the piece's own parameter. A section picked from a body's edges
+/// takes no connector yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoftConnectorPoint {
+    pub curve: String,
+    pub at: f64,
+}
+
+/// How a loft leaves its first section or arrives at its last (#16528), against the loft
+/// without it: the direction it leaves in turned by `angle` (degrees, within 85 either way;
+/// positive from the section plane's normal towards the outside of the section) and its pull
+/// scaled by `strength` (above 0, below 3). Angle 0 and strength 1 is the loft without it, which
+/// a feature saves as no value.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoftEndLeave {
+    pub angle: f64,
+    pub strength: f64,
+}
+
+/// A loft's ends are plain when neither has a [`LoftEndLeave`].
+fn loft_leave_is_plain(l: &[Option<LoftEndLeave>; 2]) -> bool {
+    l.iter().all(Option::is_none)
+}
+
+impl LoftEndLeave {
+    /// Whether it leaves as the loft without it does: angle 0 and strength 1.
+    pub fn is_default(&self) -> bool {
+        self.angle == 0.0 && self.strength == 1.0
+    }
+
+    /// Whether either of a loft's ends `leave` differently from the loft without them: a saved
+    /// angle 0 and strength 1 is no leave.
+    pub fn any_set(leave: &[Option<LoftEndLeave>; 2]) -> bool {
+        leave.iter().flatten().any(|l| !l.is_default())
+    }
+}
+
 /// A loft's continuity where a design does not say: both ends G0, the loft of old, which only
 /// passes through its sections.
 fn loft_plain_continuity() -> [Continuity; 2] {
@@ -4539,6 +4649,11 @@ pub enum HoleKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Tip angle")]
         tip_angle: Option<Expr>,
+        /// Optional cylindrical access pocket above the countersink cone, from the entry face down
+        /// to the cone's rim; absent (or 0): the cone starts at the entry face.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Head clearance")]
+        head_clearance: Option<Expr>,
     },
 }
 
@@ -7725,9 +7840,7 @@ impl Document {
                     (axis_origin, d)
                 };
                 let b = if *through_axis && !*direction_only { onto_axis(b, axis_origin, d)? } else { b };
-                let rot = |v: Vec3| v * a.cos() + d.cross(v) * a.sin() + d * (d.dot(v) * (1.0 - a.cos()));
-                let o = axis_origin + rot(b.origin - axis_origin);
-                Plane::new(o, rot(b.x), rot(b.y)).ok_or_else(|| DocError::Invalid("degenerate plane".into()))
+                solidcraft_kernel::datum::plane_at_angle(&b, (axis_origin, d), a).map_err(DocError::from)
             }
             PlaneRef::Flipped { base, about_y } => Ok(self.resolve_plane_in(vals, base, depth + 1, component, st)?.flipped(*about_y)),
             PlaneRef::Construction { feature, placement } => {

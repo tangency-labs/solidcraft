@@ -36,11 +36,15 @@ mod continuity_order;
 mod coplanar_tests;
 mod corner_g2;
 mod curvature_comb;
+pub mod datum;
+#[cfg(test)]
+mod datum_tests;
 mod delete_face;
 mod distance;
 pub mod dogbone;
 mod draft_corners;
 pub mod entry_rise;
+pub use solidcore_ops::endpoint_incidence;
 mod eval_geometry;
 pub mod exact;
 mod face_flux;
@@ -104,6 +108,7 @@ mod loft_rails;
 mod loft_rails_tests;
 #[cfg(test)]
 mod loft_region_tests;
+mod loft_shape;
 #[cfg(feature = "backend-loopback")]
 pub mod loopback;
 pub mod machinability;
@@ -137,6 +142,7 @@ pub use par::map_on_threads;
 pub use par::map_with_local_pools;
 #[cfg(test)]
 mod display_plan_tests;
+mod foot_blend;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
@@ -191,6 +197,7 @@ mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
 pub mod tab_slot;
+pub use foot_blend::foot_blend_body;
 mod tangent_edge;
 mod text;
 #[cfg(test)]
@@ -412,6 +419,10 @@ pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
+pub use loft_shape::{
+    LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
+    loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
+};
 pub use matchsurf::match_surface;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
@@ -453,11 +464,15 @@ pub use ops::transform;
 pub use ops::transform_matrix;
 pub use ops::union_all;
 pub use ops::union_apart;
+pub use point_path::EdgeLine;
+pub use point_path::PARALLEL_ANGLE;
 pub use point_path::PathPiece;
 pub use point_path::PointPath;
 pub use point_path::SpaceBezier;
 pub use point_path::along_path;
 pub use point_path::curve_path;
+pub use point_path::directions_parallel;
+pub use point_path::edge_line;
 pub use point_path::edge_path;
 pub use point_path::face_section_along;
 pub use point_path::polyline_fraction_at;
@@ -532,13 +547,18 @@ pub use route::hatch;
 pub use route::held_kernel;
 pub use route::hole_stacks;
 pub use route::loft;
+pub use route::loft_end_frames;
 pub use route::loft_regions;
 pub use route::loft_regions_joined;
+pub use route::loft_regions_shaped;
+pub use route::loft_sheet_end_frames;
+pub use route::loft_shown;
 pub use route::loft_to_point;
 pub use route::loft_to_point_tangent;
 pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
+pub use route::loft_with_rails_shaped;
 pub use route::member_along;
 pub use route::member_axes;
 pub use route::member_axis;
@@ -639,6 +659,7 @@ pub use route::split_body;
 pub use route::split_body_by_faces;
 pub use route::split_body_by_sheet_where_it_cuts;
 pub use route::split_faces;
+pub use route::split_faces_where_crossed;
 pub use route::split_faces_with_map;
 pub use route::trim_keep;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
@@ -765,6 +786,7 @@ pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::loft_section_closed;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
+pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_with_rails;
 pub use surfaces::loft_sheet_space_with_rails_joined;
 pub use surfaces::loft_sheet_space_with_rails_legacy_sides;
@@ -877,6 +899,10 @@ pub enum KernelError {
     /// largest wall that works where the kernel names one. The same words as an invalid input.
     #[error("invalid input: {}", fold_words(.op, .largest))]
     WallFolds { op: String, largest: Option<f64> },
+    /// A datum construction the inputs do not allow (parallel planes, a curve that is not a
+    /// circle, ...), as solidcore-ops states it: the caller words it for the construct asked.
+    #[error("invalid input: {0}")]
+    Datum(solidcore_ops::datum::DatumRefusal),
 }
 
 /// The words of [`KernelError::WallFolds`] after "invalid input: ".
