@@ -373,16 +373,29 @@ fn an_import_with_a_sealed_void_reuses_its_proven_shell_order() {
 #[test]
 fn a_record_with_its_enclosing_shell_first_keeps_its_order_proven() {
     let tests = || super::convert::CONTAINMENT_TESTS.with(std::cell::Cell::get);
-    let (record, _, _, _) = crate::Brep::from_arrays(&to_arrays(&sealed_void()).unwrap()).unwrap().to_native_prepared().unwrap();
+    let (record, _, _, _) = crate::isolated::Brep::from_arrays(&to_arrays(&sealed_void()).unwrap())
+        .unwrap()
+        .to_native_prepared()
+        .unwrap();
     let before = tests();
-    let proved = crate::Brep::from_record(&record, true).unwrap();
-    assert!(tests() > before, "SMLib proves the order of a record it is not told");
+    let proved = crate::isolated::Brep::from_record(&record, true).unwrap();
+    assert!(
+        tests() > before,
+        "SMLib proves the order of a record it is not told"
+    );
     let before = tests();
-    let kept = crate::Brep::from_record_enclosing_first(&record, true).unwrap();
-    assert_eq!(tests(), before, "no containment test for an order given as proven");
+    let kept = crate::isolated::Brep::from_record_enclosing_first(&record, true).unwrap();
+    assert_eq!(
+        tests(),
+        before,
+        "no containment test for an order given as proven"
+    );
     assert!(proved.enclosing_shell_order_proven());
     assert!(kept.enclosing_shell_order_proven());
-    assert_eq!(kept.to_native_ordered().unwrap().0, proved.to_native_ordered().unwrap().0);
+    assert_eq!(
+        kept.to_native_ordered().unwrap().0,
+        proved.to_native_ordered().unwrap().0
+    );
     assert!(rel(kept.volume(1e-9).unwrap(), SEALED_VOID_VOLUME) < 1e-9);
     assert!(kept.to_native_prepared().unwrap().2.is_some());
 }
