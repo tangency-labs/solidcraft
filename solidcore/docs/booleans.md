@@ -228,6 +228,20 @@ B was copied into it, because B's faces all lie on its boundary, as when a union
 exactly) that a deleted face joins to another such region takes the class a deleted face has on both
 sides: solid for a union, void for an intersection or a difference (`deleted_face_sides`).
 
+A slice of A by an oriented sheet B keeps the faces of A on one side of B: the side its `SM_OT_SAME`
+face uses bound. A sheet lies in void on both sides, so the sector's region does not tell the side;
+the orientation of the sector's face use does. One case differs from upstream. At a lamina edge of
+the sheet (an edge of B lying in a face or on an edge of A) the one sector is the whole turn round
+the edge, from one side of the sheet to the other: the faces of A on both sides are found in it,
+and read from its face use both got one class, so neither part of a body cut through was closed.
+There the side is the one the face of A leaves the edge on, from the binormals at the edge
+(`edge::lamina_side_at_edge`, `topology/edge.rs`), for a flood set that holds A's faces on one side
+of the edge only (`on_one_side`, `merge/p4.rs`). Two cases have no side of the sheet to read and
+keep upstream's reading, so their results are what they were: a face leaving the edge within 10° of
+the sheet (lying back on it, or running on in its plane past the edge), and a flood set that holds
+A's faces on both sides of the edge, where the sheet touches A and parts nothing. A reading that
+fails at every point of the edge fails the slice.
+
 ## 5. Coincident and near-coincident faces
 
 **Coincident faces.** Two faces on the same surface share a region, and its boundary is their
