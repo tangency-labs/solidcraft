@@ -33,6 +33,11 @@
 //!   as a torus's (`analytic`), and its sides along the generator then as any revolution's,
 //!   along them.
 //!
+//! - **Rows that close.** Natural keeps a B-spline's row on its last span's conic; where a
+//!   side's edge rows are each one ellipse's arc, the side is extended up to a quarter of the
+//!   turn the source leaves open there, as an analytic's round its axis, and said so; one
+//!   already a full turn is closed (solidcore#3481).
+//!
 //! - **Ball patches as themselves.** A ball patch (the sphere's triangle with a pole) is
 //!   extended by its own net continued Natural (the source bit for bit, every point still on
 //!   the sphere, certified), round the pole up to a quarter of the turn it leaves open and
@@ -72,8 +77,9 @@ pub enum SideExtension {
     Unbounded,
     /// Left: a revolution's side round its axis (a closed direction).
     AroundAxis,
-    /// Extended less than asked, up to an apex, pole or full turn, or round an axis a quarter
-    /// of the turn left open: the length across it.
+    /// Extended less than asked, up to an apex, pole or full turn, or round an axis (or round
+    /// the ellipse a B-spline's edge rows close on, Natural) a quarter of the turn left open:
+    /// the length across it.
     UpToLimit(Across),
     /// Left: the distance is below the side's resolution, the shortest extension its knot
     /// can carry proved past it (`super::below_resolution`): no extension, the surface as
@@ -336,8 +342,20 @@ impl Surface {
             } else {
                 Extent2d::from_bounds(face.min().x, dom.min().y, face.max().x, dom.max().y)
             };
-            let Some(grown) = surface.extended_by_distance_at(k, &dom, &at, side, how, distance)?
-            else {
+            // Natural round a B-spline's edge rows that close on an ellipse: up to a quarter of
+            // the turn the source leaves open there, as an analytic's round its axis, and said
+            // so; a source already a full turn there is closed (solidcore#3481)
+            let mut ask = distance;
+            if how == Continuity::Natural {
+                if let Some((lower, _)) = own.natural_turn_across(k, &face, &face, source_side)? {
+                    if lower <= 0.0 {
+                        *done = SideExtension::Closed;
+                        continue;
+                    }
+                    ask = ask.min(0.25 * lower);
+                }
+            }
+            let Some(grown) = surface.extended_by_distance_at(k, &dom, &at, side, how, ask)? else {
                 *done = SideExtension::Unchanged;
                 continue;
             };
@@ -346,7 +364,11 @@ impl Surface {
             }
             source += grown.source;
             extension = extension.max(grown.extension);
-            *done = SideExtension::Extended(grown.across);
+            *done = if ask < distance {
+                SideExtension::UpToLimit(grown.across)
+            } else {
+                SideExtension::Extended(grown.across)
+            };
             current = Some(grown.surface);
         }
         // each side extended is measured again at the face: a side extended after another

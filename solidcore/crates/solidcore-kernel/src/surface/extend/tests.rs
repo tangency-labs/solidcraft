@@ -386,6 +386,33 @@ fn natural_past_a_full_turn_of_a_circle_band_is_refused_naming_the_arc_to_it() {
     meets(&e, 20.0);
 }
 
+/// Extended on every side, the 350 degree band's sides round its circle each turn on a quarter
+/// of the 10 degrees it leaves open, as an analytic's round its axis, and say so; its straight
+/// sides are extended as asked.
+#[test]
+fn every_side_of_a_circle_band_turns_on_a_quarter_of_its_open_turn() {
+    let s = band(350.0);
+    let e = s
+        .extended_sides(&k(), &BoxSide::ALL, Continuity::Natural, 3.0)
+        .unwrap();
+    let quarter = 0.25 * 10.0 * 10f64.to_radians();
+    for (side, done) in BoxSide::ALL.into_iter().zip(e.sides) {
+        match done {
+            SideExtension::UpToLimit(a) if side.is_u() => {
+                let mid = a.enclosure.mid();
+                assert!((mid - quarter).abs() <= 1e-9 * quarter, "{side:?}: {a:?}");
+            }
+            SideExtension::Extended(a) if !side.is_u() => {
+                assert!(
+                    (a.enclosure.mid() - 3.0).abs() <= 1e-9 * 3.0,
+                    "{side:?}: {a:?}"
+                );
+            }
+            other => panic!("{side:?}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn analytic_kinds_widen_and_keep_their_kind() {
     let kk = k();

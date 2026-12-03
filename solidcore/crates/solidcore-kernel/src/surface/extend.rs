@@ -408,23 +408,13 @@ impl Surface {
         // (solidcore#3481). Refused there, as an analytic's turn is (`continued`), naming the
         // length across at the turn; where that length is not measured, it is not decided.
         if how == Continuity::Natural {
-            if let Some(e) = source.natural_turn()? {
-                let at_turn = if e >= source.least_step()? {
-                    match made(&source, false, e)? {
-                        Some((m, _)) => across(&m)?.map(|a| (a.enclosure.lower, a.enclosure.upper)),
-                        None => None,
-                    }
-                } else {
-                    // the turn within the side's least step: no extension clears it
-                    Some((0.0, 0.0))
-                };
-                if let Some((lower, _)) = at_turn.filter(|&(_, upper)| distance > upper) {
-                    return Err(SolidError::ExtendRefused {
-                        operation: OP,
-                        refusal: ExtendRefusal::OverATurn,
-                        distance: Some(lower).filter(|&l| l > 0.0),
-                    });
-                }
+            let turn = turn_across(k, &source, at, side)?;
+            if let Some((lower, _)) = turn.filter(|&(_, upper)| distance > upper) {
+                return Err(SolidError::ExtendRefused {
+                    operation: OP,
+                    refusal: ExtendRefusal::OverATurn,
+                    distance: Some(lower).filter(|&l| l > 0.0),
+                });
             }
         }
         let solved = match solve(&|e| made(&source, false, e), &across, &source, distance) {
@@ -497,6 +487,69 @@ impl Surface {
             dom: *dom,
             sides: BoxSide::ALL,
         }))
+    }
+}
+
+impl Surface {
+    /// The length across side `side` of the form's box `dom`, measured at `at`'s middle, at
+    /// which Natural closes a full turn on the side's edge rows ([`turn_across`]), on a
+    /// B-spline's own net: `None` for any other kind (an analytic's turn is its label's,
+    /// [`Surface::continued`]) and where the side is not its form's clamped end.
+    pub(super) fn natural_turn_across(
+        &self,
+        k: &Kernel,
+        dom: &Extent2d,
+        at: &Extent2d,
+        side: BoxSide,
+    ) -> Result<Option<(f64, f64)>> {
+        let SurfaceKind::BSpline(b) = self.kind() else {
+            return Ok(None);
+        };
+        let Some(Ok(source)) = b.gw_nurb().map(|net| Local::of(net, side)) else {
+            return Ok(None);
+        };
+        let end = if side.is_high() {
+            source.end()?
+        } else {
+            -source.end()?
+        };
+        if side.at(dom) != end {
+            return Ok(None);
+        }
+        turn_across(k, &source, at, side)
+    }
+}
+
+/// The length across side `side`, measured at `at`'s middle, at which Natural closes a full
+/// turn on the side's edge rows of `source` ([`Local::natural_turn`]): its enclosure, `(0, 0)`
+/// where the turn is within the side's least step (no extension clears it); `None` where no
+/// edge row turns on one ellipse, or the length there is not measured (not decided).
+fn turn_across(
+    k: &Kernel,
+    source: &Local,
+    at: &Extent2d,
+    side: BoxSide,
+) -> Result<Option<(f64, f64)>> {
+    let Some(e) = source.natural_turn()? else {
+        return Ok(None);
+    };
+    if e < source.least_step()? {
+        return Ok(Some((0.0, 0.0)));
+    }
+    let Some(grown) = source.extended(Continuity::Natural, e)? else {
+        return Ok(None);
+    };
+    if !grown.is_finite() {
+        return Ok(None);
+    }
+    let out = grown.surface(side)?;
+    if !knot_fixup_preserves(out.u_knots()) || !knot_fixup_preserves(out.v_knots()) {
+        return Ok(None);
+    }
+    match Surface::from(BSplineSurface::from_gw_nurb(&out)).length_across_side(k, at, side, REL) {
+        Ok(a) => Ok(Some((a.enclosure.lower, a.enclosure.upper))),
+        Err(SolidError::NotConverged { .. }) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 

@@ -500,6 +500,10 @@ most 1e-6 d. `Extended::extension` is the extension's own certified bound agains
 An extension that cannot be made exactly is refused with `SolidError::ExtendRefused` and an
 `ExtendRefusal`, naming a distance that works: `WeightVanishes` (a weight would not be positive),
 `PastPole`, `PastApex`, `OverATurn`, `NotExact` (the length could not be measured to the stop).
+`OverATurn` holds on the B-spline route too: Natural keeps a row on its last span's conic, and where
+a side's edge row is one ellipse's arc (each piece proved on it to the rounding of the affine map
+that takes it to the unit circle), the extension stops at the turn that row leaves open, naming the
+length across there (solidcore#3481).
 A curve's proportional extension (§6.7) refuses with `LengthNotMet`, naming no distance: the
 growth asked was not bracketed or found, or its certified enclosure is not within 1e-7 d of d.
 
