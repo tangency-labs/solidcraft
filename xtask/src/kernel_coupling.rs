@@ -17,8 +17,11 @@
 //!
 //! The check judges a change by what it adds, so main's drift since a branch started never fails
 //! it (main gains references every hour; fixed numbers went stale before a PR reached a batch).
-//! The base is [`find_base`]: `git merge-base HEAD origin/main` (a pull request's CI merges it onto
-//! today's main and has origin/main; a merge batch's checks fetch it), else HEAD~1. Against it:
+//! The base is [`find_base`]: `git merge-base HEAD REF` with `layers --base REF` (as `cargo xtask ci
+//! --base REF` passes on, so a clone whose `origin` is a fork that is behind is judged against
+//! `upstream/main`, #22688), else `git merge-base HEAD origin/main` (a pull request's CI merges it
+//! onto today's main and has origin/main; a merge batch's checks fetch it), else HEAD~1. A `--base`
+//! git has no merge base with fails rather than falling back. Against it:
 //! - a crate's count above its count at the base FAILS, and the error lists the new references
 //!   (`file:line path`). The base count is taken in today's layout: a file that moves to another
 //!   crate takes its references with it;
@@ -44,15 +47,16 @@ const KERNEL_SIDE: &[&str] = &["crates/kernel-api", "crates/kernel-solidcore", "
 /// still calls it directly, so the ratchet does not count it. Stage B ports a crate onto
 /// `crates/kernel-api` and takes it off this list, which only shrinks.
 pub const STAGE_A: &[&str] = &[
-    "crates/develop",
-    "crates/features-cell-grid",
-    "crates/features-fabrication",
-    "crates/features-frames",
-    "crates/features-holes",
-    "crates/features-plastic",
-    "crates/features-shaft-spline",
-    "crates/features-weld",
-    "crates/mesh-fit",
+    "crates/feature-sheet-metal",
+    "crates/feature-cell-grid",
+    "crates/feature-drawing",
+    "crates/feature-fabrication",
+    "crates/feature-frames",
+    "crates/feature-holes",
+    "crates/feature-plastic",
+    "crates/feature-shaft-spline",
+    "crates/feature-weld",
+    "crates/feature-mesh-fit",
 ];
 
 /// App crates that rename a solidcore dependency (`sc = { package = "solidcore-record" }`): the
@@ -89,6 +93,23 @@ pub fn is_app_crate(path: &str) -> bool {
         || crate::layers::ADAPTER_CRATES.contains(&path))
 }
 
+/// Whether `path`, named in a file of crate `krate`, is the cadmpeg boundary's use of
+/// `solidcore-cadir` ([`crate::layers::CADIR_BOUNDARY`]), which the ratchet does not count.
+fn is_boundary_path(krate: &str, path: &str) -> bool {
+    let (boundary, dep) = crate::layers::CADIR_BOUNDARY;
+    let ident = dep.replace('-', "_");
+    krate == boundary && path.strip_prefix(ident.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
+
+/// `sites` without the cadmpeg boundary's paths into `solidcore-cadir` ([`is_boundary_path`]).
+pub fn without_boundary(sites: &BTreeMap<String, Vec<crate::solidcore_paths::Site>>) -> BTreeMap<String, Vec<crate::solidcore_paths::Site>> {
+    sites
+        .iter()
+        .map(|(c, s)| (c.clone(), s.iter().filter(|s| !is_boundary_path(c, &s.path)).cloned().collect::<Vec<_>>()))
+        .filter(|(_, s)| !s.is_empty())
+        .collect()
+}
+
 /// What app crates use of solidcore today.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Coupling {
@@ -104,7 +125,7 @@ pub fn measure(crates: &[Crate], refs_by_crate: &BTreeMap<String, usize>) -> Cou
     let mut out = Coupling::default();
     for c in crates.iter().filter(|c| is_app_crate(&c.path)) {
         for d in &c.deps {
-            if d.from_solidcore || crate::layers::is_solidcore_name(&d.name) {
+            if (d.from_solidcore || crate::layers::is_solidcore_name(&d.name)) && !crate::layers::is_cadir_boundary(&c.path, &d.name) {
                 out.deps.insert((c.path.clone(), d.name.clone()));
             }
         }
@@ -231,19 +252,20 @@ pub enum Mode {
     Warn,
 }
 
-/// The base from what git knows: `merge_base` is `git merge-base HEAD origin/main`, `parent`
-/// is HEAD~1. A merge base other than HEAD is a branch's or a batch's fork point and gates. On
-/// main (`on_main`, or the merge base is HEAD itself) the run judges the last commit against its
-/// parent and only warns. Without a merge base, HEAD~1 is what a pull request's merge commit lands
-/// on. With neither, `None`: the allowlist is the baseline.
-pub fn pick_base(head: &str, merge_base: Option<&str>, parent: Option<&str>, on_main: bool) -> Option<Base> {
-    let base = |rev: &str, how: &str, mode| Some(Base { rev: rev.to_owned(), how: how.to_owned(), mode });
+/// The base from what git knows: `merge_base` is `git merge-base HEAD <against>` (`origin/main`
+/// unless `--base` names another ref), `parent` is HEAD~1. A merge base other than HEAD is a
+/// branch's or a batch's fork point and gates. On main (`on_main`, or the merge base is HEAD itself)
+/// the run judges the last commit against its parent and only warns. Without a merge base, HEAD~1
+/// is what a pull request's merge commit lands on. With neither, `None`: the allowlist is the
+/// baseline.
+pub fn pick_base(head: &str, merge_base: Option<&str>, parent: Option<&str>, on_main: bool, against: &str) -> Option<Base> {
+    let base = |rev: &str, how: String, mode| Some(Base { rev: rev.to_owned(), how, mode });
     match (merge_base, parent) {
-        (Some(mb), _) if mb != head && !on_main => base(mb, "merge base with origin/main", Mode::Gate),
-        (Some(mb), _) if mb != head => base(mb, "merge base with origin/main, on main", Mode::Warn),
-        (Some(_), Some(p)) => base(p, "HEAD~1, on main", Mode::Warn),
+        (Some(mb), _) if mb != head && !on_main => base(mb, format!("merge base with {against}"), Mode::Gate),
+        (Some(mb), _) if mb != head => base(mb, format!("merge base with {against}, on main"), Mode::Warn),
+        (Some(_), Some(p)) => base(p, "HEAD~1, on main".to_owned(), Mode::Warn),
         (Some(_), None) => None,
-        (None, Some(p)) => base(p, "HEAD~1", if on_main { Mode::Warn } else { Mode::Gate }),
+        (None, Some(p)) => base(p, "HEAD~1".to_owned(), if on_main { Mode::Warn } else { Mode::Gate }),
         (None, None) => None,
     }
 }
@@ -258,11 +280,29 @@ fn git_line(root: &std::path::Path, args: &[&str]) -> Option<String> {
 }
 
 /// The base of the tree at `root` (see [`pick_base`]); `on_main` is set on main's own CI runs.
-pub fn find_base(root: &std::path::Path, on_main: bool) -> Option<Base> {
-    let head = git_line(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])?;
-    let merge_base = git_line(root, &["merge-base", "HEAD", "origin/main"]);
+/// `base_ref` is `--base REF`: the merge base with it, which must exist (#22688); without it,
+/// the merge base with origin/main, else HEAD~1.
+pub fn find_base(root: &std::path::Path, on_main: bool, base_ref: Option<&str>) -> Result<Option<Base>, String> {
+    let Some(head) = git_line(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]) else { return Ok(None) };
     let parent = git_line(root, &["rev-parse", "--verify", "-q", "HEAD~1^{commit}"]);
-    pick_base(&head, merge_base.as_deref(), parent.as_deref(), on_main)
+    let against = base_ref.unwrap_or("origin/main");
+    let merge_base = git_line(root, &["merge-base", "HEAD", against]);
+    if merge_base.is_none() && base_ref.is_some() {
+        return Err(format!("layers: `git merge-base HEAD {against}` found no merge base: is `{against}` a commit git has (fetched)?"));
+    }
+    Ok(pick_base(&head, merge_base.as_deref(), parent.as_deref(), on_main, against))
+}
+
+/// `layers` arguments after the subcommand: `--base REF` names the base the kernel-coupling ratchet
+/// judges against (as `ci --base REF` passes it on); nothing else is taken.
+pub fn parse_base<'a>(args: &[&'a str]) -> Result<Option<&'a str>, String> {
+    const USAGE: &str = "usage: cargo xtask layers [--base REF]";
+    match args {
+        [] => Ok(None),
+        ["--base", r] => Ok(Some(r)),
+        ["--base"] => Err(format!("`--base` needs a ref\n{USAGE}")),
+        [a, ..] => Err(format!("unknown argument `{a}`\n{USAGE}")),
+    }
 }
 
 /// One Rust file that differs from the base: the crate it belongs to in today's layout (where its
@@ -360,17 +400,20 @@ pub fn touched(
         let old = old.filter(|p| is_scanned(p));
         let new = new.filter(|p| is_scanned(p));
         let Some(file) = new.clone().or_else(|| old.clone()) else { continue };
-        let base = match old.as_deref().and_then(at_base) {
+        let base: Vec<String> = match old.as_deref().and_then(at_base) {
             Some(text) if text.contains("solidcore") => {
                 file_paths(&text, idents, &[]).map_err(|e| format!("{file} at {rev}: {e}"))?.into_iter().map(|(_, p)| p).collect()
             }
             _ => Vec::new(),
         };
-        let head = new.as_deref().and_then(|p| head_by_file.get(p)).cloned().unwrap_or_default();
+        let head: Vec<crate::solidcore_paths::Site> = new.as_deref().and_then(|p| head_by_file.get(p)).cloned().unwrap_or_default();
+        let krate = owning_crate(root, &root.join(&file));
+        let base: Vec<String> = base.into_iter().filter(|p| !is_boundary_path(&krate, p)).collect();
+        let head: Vec<_> = head.into_iter().filter(|s| !is_boundary_path(&krate, &s.path)).collect();
         if base.is_empty() && head.is_empty() {
             continue;
         }
-        files.push(Touched { krate: owning_crate(root, &root.join(&file)), file, base, head });
+        files.push(Touched { krate, file, base, head });
     }
     Ok((files, manifests))
 }
@@ -386,7 +429,7 @@ pub fn judge(now: &Coupling, files: &[Touched], manifests: &[TouchedManifest]) -
     let mut errors = Vec::new();
     let mut shrunk = Vec::new();
     for m in manifests.iter().filter(|m| is_app_crate(&m.krate)) {
-        for d in m.head.difference(&m.base) {
+        for d in m.head.difference(&m.base).filter(|d| !crate::layers::is_cadir_boundary(&m.krate, d)) {
             errors.push(format!(
                 "{} has a new direct dependency on {d}: app crates reach a kernel only through crates/kernel-api \
                  (docs/design/kernel-layer.md §3); take what it needs from solidcraft-kernel or kernel-api instead",
@@ -460,8 +503,8 @@ mod tests {
 
     #[test]
     fn stage_a_feature_crates_are_not_counted() {
-        let crates = [krate("crates/features-plastic", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
-        let now = measure(&crates, &refs(&[("crates/features-plastic", 17), ("crates/doc", 3)]));
+        let crates = [krate("crates/feature-holes", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
+        let now = measure(&crates, &refs(&[("crates/feature-holes", 17), ("crates/doc", 3)]));
         assert_eq!(now.deps, BTreeSet::from([("crates/doc".to_owned(), "solidcore-record".to_owned())]));
         assert_eq!(now.refs, refs(&[("crates/doc", 3)]));
     }
@@ -517,6 +560,37 @@ mod tests {
     }
 
     #[test]
+    fn the_cadir_boundary_is_not_coupling() {
+        let crates = [krate("crates/cadmpeg", &["solidcore-cadir", "solidcore-ops"]), krate("crates/io", &["solidcore-cadir"])];
+        let c = measure(&crates, &refs(&[]));
+        let deps: Vec<_> = c.deps.iter().map(|(k, d)| format!("{k} {d}")).collect();
+        assert_eq!(deps, ["crates/cadmpeg solidcore-ops", "crates/io solidcore-cadir"]);
+
+        let sites: BTreeMap<String, Vec<crate::solidcore_paths::Site>> = [
+            (
+                "crates/cadmpeg",
+                vec![site("a.rs", 1, "solidcore_cadir::read_bodies"), site("a.rs", 2, "solidcore_cadir"), site("a.rs", 3, "solidcore_ops::x")],
+            ),
+            ("crates/io", vec![site("b.rs", 1, "solidcore_cadir::write_body")]),
+        ]
+        .into_iter()
+        .map(|(k, s)| (k.to_owned(), s))
+        .collect();
+        let kept = without_boundary(&sites);
+        assert_eq!(crate::solidcore_paths::counts(&kept), refs(&[("crates/cadmpeg", 1), ("crates/io", 1)]));
+
+        let manifest = |krate: &str, head: &[&str]| TouchedManifest {
+            krate: krate.into(),
+            base: BTreeSet::new(),
+            head: head.iter().map(|d| (*d).to_owned()).collect(),
+        };
+        let v = judge(&Coupling::default(), &[], &[manifest("crates/cadmpeg", &["solidcore-cadir"])]);
+        assert!(v.errors.is_empty(), "{v:?}");
+        let v = judge(&Coupling::default(), &[], &[manifest("crates/cadmpeg", &["solidcore-ops"]), manifest("crates/io", &["solidcore-cadir"])]);
+        assert_eq!(v.errors.len(), 2, "{v:?}");
+    }
+
+    #[test]
     fn shrinking_passes_and_asks_for_the_lower_line() {
         let mut c = today();
         c.refs.insert("crates/doc".into(), 35);
@@ -566,16 +640,16 @@ mod tests {
     }
     #[test]
     fn the_base_is_the_merge_base_and_main_only_warns() {
-        let gate = pick_base("h", Some("mb"), Some("p"), false).unwrap();
+        let gate = pick_base("h", Some("mb"), Some("p"), false, "origin/main").unwrap();
         assert_eq!((gate.rev.as_str(), gate.mode), ("mb", Mode::Gate));
         // On main the merge base is HEAD: the last commit against its parent, warning only.
-        let main = pick_base("h", Some("h"), Some("p"), false).unwrap();
+        let main = pick_base("h", Some("h"), Some("p"), false, "origin/main").unwrap();
         assert_eq!((main.rev.as_str(), main.mode), ("p", Mode::Warn));
-        assert_eq!(pick_base("h", Some("mb"), Some("p"), true).unwrap().mode, Mode::Warn);
+        assert_eq!(pick_base("h", Some("mb"), Some("p"), true, "origin/main").unwrap().mode, Mode::Warn);
         // No origin/main: a pull request's merge commit lands on HEAD~1.
-        let pr = pick_base("h", None, Some("p"), false).unwrap();
+        let pr = pick_base("h", None, Some("p"), false, "origin/main").unwrap();
         assert_eq!((pr.rev.as_str(), pr.mode), ("p", Mode::Gate));
-        assert_eq!(pick_base("h", None, None, false), None);
+        assert_eq!(pick_base("h", None, None, false, "origin/main"), None);
     }
 
     fn site(file: &str, line: usize, path: &str) -> crate::solidcore_paths::Site {
@@ -660,10 +734,14 @@ mod tests {
         }
         /// The verdict `cargo xtask layers` reaches here, and the base it used.
         fn verdict(&self) -> (Option<Base>, Verdict) {
+            self.verdict_against(None)
+        }
+        /// The same with `layers --base REF`.
+        fn verdict_against(&self, base_ref: Option<&str>) -> (Option<Base>, Verdict) {
             let idents = vec!["solidcore".to_owned(), "solidcore_record".to_owned()];
             let all = crate::solidcore_paths::scan(&self.0, &idents, &[]).unwrap();
             let now = measure(&[krate("crates/a", &["solidcore-record"])], &crate::solidcore_paths::counts(&all));
-            match find_base(&self.0, false) {
+            match find_base(&self.0, false, base_ref).unwrap() {
                 Some(b) => {
                     let (files, manifests) = touched(&self.0, &b.rev, &idents, &all).unwrap();
                     (Some(b), judge(&now, &files, &manifests))
@@ -707,6 +785,37 @@ mod tests {
         assert!(v.errors.is_empty(), "{v:?}");
     }
 
+    /// A fork clone: `origin/main` is the fork's old main (M0), `upstream/main` has moved on (M1),
+    /// and the branch started from M1 adding nothing. Against origin/main main's drift counts as
+    /// the branch's; `--base upstream/main` judges only what the branch adds. A `--base` git has no
+    /// merge base with fails rather than falling back (#22688).
+    #[test]
+    fn in_git_base_names_the_ref_a_fork_clone_is_judged_against() {
+        let r = Repo::new("fork");
+        r.git(&["init", "-q", "-b", "main"]);
+        r.commit("M0");
+        r.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        r.write("crates/a/src/drift.rs", "use solidcore_record::{A, B};\nfn f(_: solidcore_record::C) {}\n");
+        r.commit("M1");
+        r.git(&["update-ref", "refs/remotes/upstream/main", "HEAD"]);
+        r.git(&["checkout", "-q", "-b", "pr"]);
+        r.write("crates/a/src/pr.rs", "fn g() {}\n");
+        r.commit("the change");
+        let (stale, v) = r.verdict();
+        assert_eq!(stale.map(|b| b.how), Some("merge base with origin/main".to_owned()));
+        assert_eq!(v.errors.len(), 1, "main's drift counted against the fork's old main: {v:?}");
+        let (base, v) = r.verdict_against(Some("upstream/main"));
+        let base = base.unwrap();
+        assert_eq!((base.rev, base.how.as_str(), base.mode), (r.git(&["rev-parse", "upstream/main"]), "merge base with upstream/main", Mode::Gate));
+        assert!(v.errors.is_empty(), "{v:?}");
+        let e = find_base(&r.0, false, Some("no-such-ref-22688")).unwrap_err();
+        assert!(e.contains("no-such-ref-22688") && e.contains("no merge base"), "{e}");
+        assert_eq!(parse_base(&[]), Ok(None));
+        assert_eq!(parse_base(&["--base", "upstream/main"]), Ok(Some("upstream/main")));
+        assert!(parse_base(&["--base"]).is_err());
+        assert!(parse_base(&["--bse", "x"]).unwrap_err().contains("unknown argument `--bse`"));
+    }
+
     #[test]
     fn in_git_an_added_reference_fails_and_is_named() {
         let r = pr_onto_drifted_main("added", "fn g(_: solidcore_record::Vec3) {}\n");
@@ -724,7 +833,7 @@ mod tests {
     #[test]
     fn with_no_git_base_the_allowlist_is_the_baseline() {
         let r = Repo::new("nogit");
-        assert_eq!(find_base(&r.0, false), None);
+        assert_eq!(find_base(&r.0, false, None), Ok(None));
         assert!(r.verdict().1.errors.is_empty());
         r.write("crates/a/src/x.rs", "use solidcore_record::D;\n");
         let (base, v) = r.verdict();

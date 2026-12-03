@@ -9,10 +9,12 @@ use solidcraft_kernel::api::{Vec2, Vec3, curves::Curve};
 use solidcraft_kernel::{affine, curves};
 use solidcraft_ui_text::Msg;
 
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
 use crate::gizmo::{Change, Drag, Handle, Triad};
 use crate::selection::SelInput;
 use crate::sketch_modify_ui::{Mod, entity_ids, point_id};
+use crate::tool_form::Field;
 use crate::viewport::Proj;
 use crate::{SolveApp, msg, tr};
 
@@ -117,11 +119,15 @@ fn save_anchor(doc: &Document, extra: &mut Map<String, Value>, pose: Pose, targe
     true
 }
 
-/// Optional world-axis controls in the Move/Copy window. The built-in mode is still default.
-pub(crate) fn rows(ui: &mut egui::Ui, extra: &mut Map<String, Value>, doc: &Document) -> (bool, bool) {
+fn vector_rows(host: &mut impl ToolBody, ids: [&str; 3], labels: [Msg; 3], values: &mut [String; 3]) -> bool {
+    render(host, ids.into_iter().zip(labels).zip(values).map(|((id, label), value)| Field::expr(id, label.tr(), value, "")))
+}
+
+/// Render the optional world-axis controls. Return whether they are enabled and whether an
+/// expression editor accepted Enter.
+pub(crate) fn rows(host: &mut impl ToolBody, extra: &mut Map<String, Value>, doc: &Document) -> (bool, bool) {
     let mut spatial = enabled(extra);
-    let row = ui.scope(|ui| crate::ui_kit::checkbox_grid(ui, &mut [(tr!("ui.sketch_move_3d"), &mut spatial)], 1));
-    crate::scenario::publish_handle("move:3d_toggle", row.response.rect.center());
+    render(host, [Field::toggle("spatial", tr!("ui.sketch_move_3d"), &mut spatial).target("move:3d_toggle")]);
     extra.insert("spatial_mode".into(), json!(spatial));
     if !spatial {
         return (false, false);
@@ -129,18 +135,18 @@ pub(crate) fn rows(ui: &mut egui::Ui, extra: &mut Map<String, Value>, doc: &Docu
 
     let mut anchor = anchor_mode(extra);
     let was_anchor = anchor;
-    let row = ui.scope(|ui| crate::ui_kit::checkbox_grid(ui, &mut [(tr!("ui.sketch_move_anchor"), &mut anchor)], 1));
-    crate::scenario::publish_handle("move:anchor_toggle", row.response.rect.center());
+    render(host, [Field::toggle("spatial_anchor", tr!("ui.sketch_move_anchor"), &mut anchor).target("move:anchor_toggle")]);
     extra.insert("spatial_anchor_mode".into(), json!(anchor));
     if anchor && !was_anchor {
         extra.remove("spatial_anchor_source");
     }
     let mut enter = false;
-    for (key, labels, angle) in [("spatial_translate", DISTANCE, false), ("spatial_rotation", ROTATION, true)] {
+    for (key, ids, labels, angle) in [
+        ("spatial_translate", ["spatial_tx", "spatial_ty", "spatial_tz"], DISTANCE, false),
+        ("spatial_rotation", ["spatial_rx", "spatial_ry", "spatial_rz"], ROTATION, true),
+    ] {
         let mut fields = std::array::from_fn::<_, 3, _>(|i| field_text(extra, key, i, angle));
-        for (field, label) in fields.iter_mut().zip(labels) {
-            enter |= crate::ui_kit::expr_row(ui, label.tr(), field);
-        }
+        enter |= vector_rows(host, ids, labels, &mut fields);
         extra.insert(key.into(), json!(fields));
     }
     if anchor
@@ -156,9 +162,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, extra: &mut Map<String, Value>, doc: &Docu
         }
         let mut fields = std::array::from_fn::<_, 3, _>(|i| field_text(extra, "spatial_anchor_fields", i, false));
         let before = fields.clone();
-        for (field, label) in fields.iter_mut().zip(ANCHOR) {
-            enter |= crate::ui_kit::expr_row(ui, label.tr(), field);
-        }
+        enter |= vector_rows(host, ["spatial_ax", "spatial_ay", "spatial_az"], ANCHOR, &mut fields);
         if fields != before {
             extra.insert("spatial_anchor_fields".into(), json!(fields));
             if let Ok(at) = vector(doc, extra, "spatial_anchor_fields", false) {
@@ -174,7 +178,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, extra: &mut Map<String, Value>, doc: &Docu
             }
         }
     }
-    crate::ui_kit::text(ui, tr!("ui.sketch_move_3d_note"), crate::ui_kit::Text::Note("sketch_move_3d"));
+    render(host, [Field::hint("spatial_note", tr!("ui.sketch_move_3d_note"))]);
     (true, enter)
 }
 

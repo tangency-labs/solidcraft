@@ -1155,6 +1155,107 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
     Ok(sheet_bound(k, target.base_surface(), &part, d)? <= tol)
 }
 
+/// (not in the fork, #18252) The features the move of `faces` onto `surfaces` passes whole,
+/// each a set of faces that stay, joined through their edges, one of them sharing an edge with
+/// a moved face, every one of them past that face's new surface on the side away from the
+/// material: its tight box, grown by `tol`, proved there ([`reach::beyond_surface`], read
+/// from the moved face's outward normal at the middle of its parameters). Such a feature (a
+/// notch through the rim of a side drafted to lean in past it) lies wholly in what the move
+/// takes away, so the right body is the move made without it. Its vertex with the moved face
+/// and the face beside it has no image (the moved surface and its wall share no point there),
+/// which the local operation refuses (`OffsetFailure::SideMissesFace`). Faces of a surface the
+/// proof does not cover (a net, a torus), or a feature only partly past the surface, are not
+/// taken.
+///
+/// # Errors
+///
+/// Those of the topology walk, the boxes, the normals and the proof.
+fn passed_features(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    surfaces: &[Surface],
+    tol: f64,
+) -> Result<Vec<Vec<FaceId>>> {
+    use crate::offset::offset_executive::reach;
+    let all = crate::topology::brep::p1::faces(b, None)?;
+    let mut found: Vec<Vec<FaceId>> = Vec::new();
+    for (&moved, surface) in faces.iter().zip(surfaces) {
+        let Some((at, outward)) = outward_normal(k, b, moved)? else {
+            continue;
+        };
+        let mut beyond = Vec::new();
+        for &f in &all {
+            if faces.contains(&f) || found.iter().any(|c| c.contains(&f)) {
+                continue;
+            }
+            let extent = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
+            if reach::beyond_surface(k, surface, at, outward, &extent, tol)? {
+                beyond.push(f);
+            }
+        }
+        // joined through their edges, from those beside the moved face
+        let mut seen: Vec<FaceId> = Vec::new();
+        for &start in &beyond {
+            if seen.contains(&start) || !neighbours(b, start)?.contains(&moved) {
+                continue;
+            }
+            let mut feature = vec![start];
+            seen.push(start);
+            let mut next = 0;
+            while let Some(&f) = feature.get(next) {
+                next += 1;
+                for g in neighbours(b, f)? {
+                    if beyond.contains(&g) && !seen.contains(&g) {
+                        seen.push(g);
+                        feature.push(g);
+                    }
+                }
+            }
+            found.push(feature);
+        }
+    }
+    Ok(found)
+}
+
+/// The faces of `b` that share an edge with face `f` (not `f`).
+fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
+    let mut out = Vec::new();
+    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        for g in edge::faces(b, e, None)? {
+            if g != f && !out.contains(&g) {
+                out.push(g);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A point of face `f`'s surface, at the middle of the face's parameters, and the face's
+/// outward normal there: its surface's normal, turned with the face's use on the outside of
+/// the body; `None` without such a use or a normal.
+fn outward_normal(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Result<Option<(crate::math::Vec3, crate::math::Vec3)>> {
+    let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let uv = b.face(f)?.uv_domain.evaluate(0.5, 0.5);
+    let at = surface.evaluate_point(k, uv)?;
+    let normal = match surface.evaluate_normal(k, uv, Side::Left, Side::Left) {
+        Ok(n) => n,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let same = b.faceuse(fu)?.orientation == OrientType::Same;
+    Ok(Some((at, if same { normal } else { normal * -1.0 })))
+}
+
 /// The faces marked [`MARK_MOVED`].
 fn marked_moved(b: &Brep) -> Result<Vec<FaceId>> {
     Ok(crate::topology::brep::p1::faces(b, None)?
@@ -2026,9 +2127,28 @@ impl OffsetFacesExecutive {
             .with_status(SM_ERR_INVALID_INPUT)
             .into_error());
         }
+        let tol = b.tolerance();
+        // (not in the fork, #18252) a feature the move passes whole (a notch through a drafted
+        // side's rim, past which the side leans in): off first, for good
+        let passed = passed_features(k, b, faces, &surfaces, tol)?;
+        if let Some(feature) = passed.first() {
+            let tried = b.with_rollback(
+                |b| self.move_onto_past(k, b, faces, &surfaces, feature),
+                Result::is_ok,
+            );
+            match tried {
+                Ok(()) => return Ok(()),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // not taken off, or the move without it failed: the move as before
+                Err(_) => {
+                    self.refusal = OffsetFacesRefusal::None;
+                    self.reason.clear();
+                    self.followed = 0;
+                }
+            }
+        }
         // (not in the fork, #24990) features standing on a plane that stays, across a blend
         // that follows: off first, and back on after where they were
-        let tol = b.tolerance();
         let features = self.standing_features(k, b, faces, tol, StandsOn::Stays)?;
         // (not in the fork, #25310) and those on such a plane that the blend, put back
         // beside the moved face, will reach: off too, unless taking them off or putting
@@ -2073,6 +2193,90 @@ impl OffsetFacesExecutive {
         b.set_editing_enabled(editing);
         b.refresh_cached_topology();
         r
+    }
+
+    /// [`Self::move_onto`] with `feature`, which the move passes whole
+    /// ([`passed_features`]), taken off first and left off: its faces defeatured, the void
+    /// filled by its neighbours run on across it ([`RebuildBrepType::ExtendSurface`]), the
+    /// patches run into the faces they continue ([`remove_patch_rims`]), and the move made
+    /// on what is left, the moved faces found again by their marks. Each pass takes a
+    /// feature's faces out, so the faces left are fewer each time.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for a feature that does not come
+    /// off, or leaves no fewer faces; a defect for a moved face that names no surface; those
+    /// of the move.
+    fn move_onto_past(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: &[Surface],
+        feature: &[FaceId],
+    ) -> Result<()> {
+        for (i, &f) in faces.iter().enumerate() {
+            FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_MOVED)?;
+            FollowedBlendMark::add(b, Some(EntityRef::Face(f)), onto_code(i))?;
+        }
+        let before = crate::topology::brep::p1::faces(b, None)?;
+        let editing = b.editing_enabled();
+        b.set_editing_enabled(true);
+        let made = defeature_and_rebuild(
+            k,
+            b,
+            feature,
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::PlanarCap,
+        );
+        let taken = match made {
+            Ok(Some(_)) => {
+                b.refresh_cached_topology();
+                let (patches, supports): (Vec<FaceId>, Vec<FaceId>) =
+                    crate::topology::brep::p1::faces(b, None)?
+                        .into_iter()
+                        .partition(|f| !before.contains(f) || feature.contains(f));
+                let rims = remove_patch_rims(k, b, &supports, &patches);
+                b.refresh_cached_topology();
+                rims.map(|()| true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        };
+        b.set_editing_enabled(editing);
+        let left = crate::topology::brep::p1::faces(b, None)?;
+        match taken {
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(true) if left.len() < before.len() => {}
+            r => {
+                return Err(self.refuse_after(
+                    OffsetFacesRefusal::Unsupported,
+                    "a feature the move passes whole could not be taken off",
+                    None,
+                    r.err(),
+                ));
+            }
+        }
+        // the moved faces again, each with its surface
+        let mut moved = Vec::new();
+        let mut onto = Vec::new();
+        for f in left {
+            let e = Some(EntityRef::Face(f));
+            if !FollowedBlendMark::has(b, e, MARK_MOVED) {
+                continue;
+            }
+            let surface = surfaces
+                .iter()
+                .enumerate()
+                .find(|(i, _)| FollowedBlendMark::has(b, e, onto_code(*i)))
+                .map(|(_, s)| s.clone())
+                .ok_or_else(|| defect(MOVED_FACE_WITHOUT_SURFACE, SM_ERR))?;
+            moved.push(f);
+            onto.push(surface);
+        }
+        FollowedBlendMark::remove_from_topology(b)?;
+        b.refresh_cached_topology();
+        self.move_onto(k, b, &moved, onto)
     }
 
     /// [`Self::move_onto`] with `features` taken off first and put back after
