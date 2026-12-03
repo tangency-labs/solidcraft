@@ -958,12 +958,17 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
 pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<String> {
+    use crate::i18n::LocaleNames as _;
+
     if reply.get("link_warning").is_some() {
         return None;
     }
+    // Built in the app's language, not this thread's ambient locale: the direct command paths
+    // (`open_path`, `insert_path_with`) call us outside the frame's language scope.
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
-        Some(tr!(app, "ui.import_warning_status", count = &w.len().to_string(), warning = &crate::i18n::tr_diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))))
+        Some(tr!(language, "ui.import_warning_status", count = &w.len().to_string(), warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))))
     })
 }
 

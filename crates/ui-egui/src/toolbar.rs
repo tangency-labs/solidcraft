@@ -1175,17 +1175,20 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
+    use crate::i18n::LocaleNames as _;
+
     let listed = |key: &str| -> Vec<String> {
         result.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     };
     let warnings = listed("warnings");
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     for warning in &warnings {
-        let text = crate::i18n::tr_diagnostic(warning);
+        let text = language.diagnostic(warning);
         app.messages.push(&text, false, crate::now_ms());
     }
     let shown = crate::display_user_path(path);
     let mut line = if let Some(first) = warnings.first() {
-        tr!(solidcraft_ui_text::Locale::for_language(&app.preferences.language), "ui.exported_with_warnings", path = &shown, count = &warnings.len().to_string(), warning = &crate::i18n::tr_diagnostic(first))
+        tr!(language, "ui.exported_with_warnings", path = &shown, count = &warnings.len().to_string(), warning = &language.diagnostic(first))
     } else {
         format!("Exported {shown}")
     };
