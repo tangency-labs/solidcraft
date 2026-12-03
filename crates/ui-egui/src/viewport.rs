@@ -179,6 +179,8 @@ pub struct ViewportState {
     pub(crate) ink_selected_paths: crate::brush_3d::InkPickPaths,
     /// Touchscreen gesture ownership and contacts for the shared camera handler.
     pub(crate) touch: crate::navigation::TouchNavigation,
+    pub(crate) pattern_skip_cache: Option<crate::pattern_skip::Cache>,
+    pub(crate) pattern_marker_jobs: crate::pattern_skip::Jobs,
     /// The faces the modelling kernel refuses that the window points at (a failed operation's
     /// message, a "needs repair" row under the pointer): ringed in the error colour. What this
     /// frame asks for ([`crate::refused_part::ring`]) is drawn from the next one on, so the ring
@@ -672,6 +674,10 @@ pub enum Hit {
     /// Member the open dialog previews: clicked to pick it for Remove Tube.
     Centreline {
         line: String,
+    },
+    /// A numbered opening in the active pattern dialog's viewport overlay.
+    PatternOpening {
+        handle: usize,
     },
 }
 
@@ -4696,10 +4702,9 @@ pub fn origin_planes(app: &SolveApp) -> Vec<(&'static str, Vec3, [Vec3; 4])> {
         return Vec::new();
     }
     // While the Origin is hidden, a dialog picking a plane brings the planes back: then every
-    // plane; otherwise only those not hidden one by one. Project is the exception (#10778):
-    // its pick takes planes too, but each line a plane gives, an axis already gives, so a
-    // hidden Origin stays hidden for it.
-    let reveal = !app.origin_shown() && app.picking_plane() && !app.picking_project_geometry();
+    // plane; otherwise only those not hidden one by one. Project (#10778) and Measure (#25368)
+    // are the exceptions: their picks take planes too, but a hidden Origin stays hidden for them.
+    let reveal = !app.origin_shown() && app.picking_plane() && !app.keeps_hidden_origin_planes();
     if !app.origin_shown() && !reveal {
         return Vec::new();
     }
@@ -5302,6 +5307,13 @@ pub(crate) fn pick_hover(app: &mut SolveApp, proj: &Proj, pos: Pos2, ctx: &egui:
 }
 
 fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option<&egui::Context>) -> Vec<Hit> {
+    if crate::pattern_skip::active(app) {
+        let markers = crate::pattern_skip::project(app, proj);
+        return crate::selection::nearest_glyph(markers, pos, crate::pattern_skip::MARKER_RADIUS + 3.0)
+            .map(|(handle, _)| Hit::PatternOpening { handle })
+            .into_iter()
+            .collect();
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::render_workspace::active(app).hash(&mut h);
     pos.x.to_bits().hash(&mut h);
@@ -7019,7 +7031,7 @@ pub fn hit_sel(h: &Hit) -> Option<Sel> {
         Hit::ConstructionPoint { name } => Sel::ConstructionPoint { name: name.clone() },
         Hit::PointCloudPoint { cloud, index, point, .. } => Sel::PointCloudPoint { cloud: *cloud, index: *index, point: *point },
         // Only the Frame Member dialog's path takes one (`dialogs_frame::end_pick`).
-        Hit::MemberEnd { .. } | Hit::Centreline { .. } => return None,
+        Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } => return None,
     })
 }
 
@@ -9744,6 +9756,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.preview.rolled_back = preview_should_roll_back(app, preview_held, platform, busy_dragging);
     }
     let proj = projection(app, rect);
+    let skip_picking = crate::pattern_skip::active(app);
+    let skip_markers = crate::pattern_skip::project(app, &proj);
     if let Ok(mut cache) = app.viewport.display.lock() {
         cache.prepare(crate::open_meshing::shown_world(app), &proj, app.viewport.pixels_per_point());
     }
@@ -9825,7 +9839,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let hit = crate::brush_3d::depth_hover(app, &proj, point, ui.ctx());
         hit.filter(|_| !primary_down || ink_color_pick || crate::brush_3d::tracks_hover_during_drag(app)).map(|h| (h, None))
     } else {
-        if app.tool.is_some() {
+        if let Some(hit) = hits.first().filter(|h| matches!(h, Hit::PatternOpening { .. })) {
+            Some((hit.clone(), None))
+        } else if app.tool.is_some() {
             tool_hover(app, &hits).map(|h| (h, None))
         } else if let Some((hit, sel)) = corner {
             Some((hit, Some(sel)))
@@ -9862,7 +9878,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
     let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
-    let held = crate::select_other::track_hold(app, ui.ctx(), &proj, inside, primary_pressed, primary_down, hover, navigating_from_press);
+    let held =
+        crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
     crate::select_other::hover_override(app);
     list_hover(app);
     let rotating = app.preferences.prefer_option_drag_rotation && option_only(mods);
@@ -10145,6 +10162,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Selection chords via resolve (add-only Shift is a preference; default both toggle).
     let held_mods = crate::tool_modifiers::Held::from_modifiers(mods);
     let (add, allow_toggle) = crate::tool_modifiers::selection_click(held_mods, app.preferences.selection_shift_add_only);
+    // A plain pick edits the skip list in place. Selection chords share the ordinary toggle policy.
     crate::sketch_text::set_one_letter(mods.shift);
     // Resting on the Line tool's last point switches lines and tangent arcs (#9489): only a free
     // pointer, nothing held or under way. Not `inside`: on that point the pointer is between the
@@ -10276,6 +10294,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let drawn = (copy_free_3d_move && app.applying.is_none()).then(|| crate::sketch3d::drawn_at(app, &proj, p)).flatten();
                 if add && crate::dialogs_move::add_body_click(app, &hits, allow_toggle) {
                     // Ctrl/Shift+click: one more body for Move, which stays on From, Point or Axis.
+                } else if let Some((Hit::PatternOpening { handle }, None)) = &cand {
+                    crate::pattern_skip::apply_picks(app, std::iter::once(*handle), !add || allow_toggle);
                 } else if let Some((hit, None)) = &cand
                     && crate::dialogs_frame::click_tube(app, hit)
                 {
@@ -10874,9 +10894,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !axes.contains(a)
         {
             // The lasso (#4376) follows the pointer from the press; the rectangle spans it.
+            let lasso_mode = app.ui.lasso_select;
             match &mut app.viewport.boxsel {
-                Some(lasso) if app.ui.lasso_select && lasso.is_lasso() => lasso.extend(b),
-                _ if app.ui.lasso_select => app.viewport.boxsel = Some(BoxSel::lasso(&[a, b])),
+                Some(lasso) if lasso_mode && lasso.is_lasso() => lasso.extend(b),
+                _ if lasso_mode => app.viewport.boxsel = Some(BoxSel::lasso(&[a, b])),
                 _ => app.viewport.boxsel = Some(BoxSel::from_drag(a, b)),
             }
         }
@@ -10888,7 +10909,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if resp.drag_stopped()
             && let Some(bx) = app.viewport.boxsel.take()
         {
-            box_select(app, &proj, bx, add);
+            box_select(app, &proj, bx, add, allow_toggle);
         }
     } else {
         app.viewport.boxsel = None;
@@ -10935,7 +10956,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         painter.text(
             at - vec2(0.0, 12.0),
             Align2::CENTER_BOTTOM,
-            "Saved sketch plane — attachment lost",
+            tr!(app, "ui.saved_sketch_plane_attachment_lost"),
             FontId::proportional(t.font_body),
             Tokens::view().warning,
         );
@@ -10946,8 +10967,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(tl) = app.tool.as_ref() {
         crate::tools::preview(app, tl, &painter, &proj);
     }
-    crate::canvas::show(app, ui, &painter, &proj);
+    if skip_picking {
+        crate::pattern_skip::paint(app, &painter, &skip_markers);
+    } else {
+        crate::canvas::show(app, ui, &painter, &proj);
+    }
     crate::sketch_tools::show(app, ui, &painter, &proj);
+    paint_loose_ends(app, &painter, &proj);
     crate::drag_snap::show(app, &painter, &proj);
     crate::sketch_line_arc::paint_mode(app, ui, &painter, &proj);
     crate::design_properties::overlay(app, &painter, &proj);
@@ -11676,10 +11702,17 @@ pub(crate) fn measurement_selection(s: &solidcraft_engine::Session, sel: &Sel) -
 /// for edges or faces never takes a region: the regions are neither. A region a
 /// body hides is left out, as a click in front of it takes the face (see hit_sel
 /// for the click's own region pick).
-fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool) {
+fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_toggle: bool) {
     use crate::selection::{BODIES, EDGES, FACES, PROFILES};
     // While OK computes, the dialog's inputs hold.
     if app.applying.is_some() {
+        return;
+    }
+    if crate::pattern_skip::active(app) {
+        let size = egui::Vec2::splat(2.0 * crate::pattern_skip::MARKER_RADIUS);
+        let picks = crate::pattern_skip::project(app, proj);
+        let handles = picks.into_iter().filter_map(|(handle, at)| bx.takes_rect(Rect::from_center_size(at, size)).then_some(handle));
+        crate::pattern_skip::apply_picks(app, handles, !add || allow_toggle);
         return;
     }
     let st = crate::open_meshing::shown_world(app);
@@ -12403,7 +12436,9 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             }
         }
         // Trim shows the piece it would take away instead (`sketch_tools::preview`, #3052).
-        Some(Hit::SketchCurve { sketch, id, .. }) if crate::sketch_tools::trim_hover_piece(app, *sketch, id).is_some() => {}
+        Some(Hit::SketchCurve { sketch, id, point, .. })
+            if crate::sketch_tools::trim_hover_piece(app, *sketch, id).is_some()
+                || crate::sketch_tools::trim_hover_piece_3d(app, *sketch, id, *point).is_some() => {}
         Some(Hit::SketchCurve { sketch, id, .. }) => {
             if let Some(ss) = st.sketch(*sketch)
                 && let Some(ci) = ss.sketch.curve_index(id)
@@ -12879,7 +12914,18 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             midpoint_marker(painter, screen, v.sel_edge);
         }
     }
-    loose_end_markers(sk, &ss.ends, &ss.plane, painter, proj, &v);
+}
+
+/// The open and untied ends of the sketch being edited ([`loose_end_markers`]). They are painted
+/// after the constraint glyphs (`sketch_tools::show`), so no glyph can hide where a profile fails
+/// to close (T-2362).
+fn paint_loose_ends(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    let Some(sid) = crate::sketch_view::active_sketch(app) else { return };
+    let st = crate::open_meshing::shown_world(app);
+    // While a dimension's value is typed, its points where that value puts them.
+    let st = crate::dim_view::preview_world(app).unwrap_or(st);
+    let Some(ss) = st.sketch(sid) else { return };
+    loose_end_markers(&ss.sketch, &ss.ends, &ss.plane, painter, proj, &Tokens::view());
 }
 
 /// The curves and points of a sketch that its failing constraints hold (the solve's `failing`:
@@ -13426,9 +13472,9 @@ mod tests {
         h.app.session.visibility.hidden_occurrences.push(vec![own]);
         assert!(!solidcraft_engine::view::sketch_shown(&h.app.session, sketch));
         assert!(solidcraft_engine::view::sketch_shown_at(&h.app.session, sketch, &[copy]));
-        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-3.0, 3.0), screen(13.0, -3.0)), false);
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-3.0, 3.0), screen(13.0, -3.0)), false, true);
         assert!(h.app.session.selection.is_empty(), "a marquee cannot take the hidden source");
-        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(97.0, 3.0), screen(113.0, -3.0)), false);
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(97.0, 3.0), screen(113.0, -3.0)), false, true);
         assert_eq!(h.app.session.selection, [Sel::ExternalSketchCurve { sketch, id }]);
         assert_eq!(crate::brush_3d::copy_strokes(&h.app).unwrap()[0].points, [[100.0, 0.0, 0.0], [110.0, 0.0, 0.0]]);
     }
@@ -13462,17 +13508,17 @@ mod tests {
         };
         let all: std::collections::BTreeSet<String> = [&flat, &on, &above, &arc].into_iter().cloned().collect();
         // Left to right, around everything.
-        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-15.0, 75.0), screen(55.0, -15.0)), false);
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-15.0, 75.0), screen(55.0, -15.0)), false, true);
         assert_eq!(curves(&h), all, "window");
         // Right to left, across the middle of every piece.
-        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(25.0, 70.0), screen(15.0, -10.0)), false);
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(25.0, 70.0), screen(15.0, -10.0)), false, true);
         assert_eq!(curves(&h), all, "crossing");
         // A window that cuts the pieces takes none of them.
-        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(15.0, 70.0), screen(25.0, -10.0)), false);
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(15.0, 70.0), screen(25.0, -10.0)), false, true);
         assert!(curves(&h).is_empty(), "a window takes only what is wholly inside");
         // The selection filter's curve switch holds for them too.
         h.app.ui.pick_off.push("sketch_curves".into());
-        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-15.0, 75.0), screen(55.0, -15.0)), false);
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-15.0, 75.0), screen(55.0, -15.0)), false, true);
         assert!(curves(&h).is_empty(), "filtered out");
     }
 
@@ -20422,7 +20468,7 @@ mod tests {
             let r = Rect::from_points(&screen).expand(2.0);
             let bx = if crossing { BoxSel::from_drag(r.right_bottom(), r.left_top()) } else { BoxSel::from_drag(r.left_top(), r.right_bottom()) };
             app.dialog = Some(crate::dialogs::Dialog::for_command(app, "inspect.measure").unwrap());
-            box_select(app, &proj, bx, false);
+            box_select(app, &proj, bx, false, false);
             edge_indices(&app.dialog.take().unwrap().items()).into_iter().filter(|i| rim.contains(i)).collect()
         };
         let mid = polyline_mid(&m.edges[rim[0]]);
@@ -20735,7 +20781,7 @@ mod tests {
                 *chain = false;
             }
             app.dialog = Some(d);
-            box_select(app, &proj, bx, false);
+            box_select(app, &proj, bx, false, false);
             let taken = edge_indices(&app.dialog.take().unwrap().items());
             taken.into_iter().filter(|i| plus.contains(i)).collect()
         };
@@ -20801,7 +20847,7 @@ mod tests {
             let bx = if crossing { BoxSel::from_drag(r.right_bottom(), r.left_top()) } else { BoxSel::from_drag(r.left_top(), r.right_bottom()) };
             assert_eq!(bx.crossing, crossing);
             app.dialog = Some(crate::dialogs::Dialog::for_command(app, "inspect.measure").unwrap());
-            box_select(app, &proj, bx, false);
+            box_select(app, &proj, bx, false, false);
             edge_indices(&app.dialog.take().unwrap().items()).into_iter().filter(|i| plus.contains(i)).collect()
         };
         for &half in &plus {
@@ -20833,7 +20879,7 @@ mod tests {
             let mut d = crate::dialogs::Dialog::for_command(&app, "solid.extrude").unwrap();
             d.inputs[0].accept = crate::selection::PROFILES | crate::selection::CURVES;
             app.dialog = Some(d);
-            box_select(&mut app, &proj, BoxSel::from_drag(from, to), false);
+            box_select(&mut app, &proj, BoxSel::from_drag(from, to), false, false);
             let items = app.dialog.take().unwrap().items();
             let lines = items.iter().filter(|i| matches!(i, Sel::SketchCurve { sketch: Some(_), .. })).count();
             assert_eq!(lines, 2, "both lines are taken: {items:?}");
@@ -24605,6 +24651,25 @@ mod grid_plane_tests {
         app.dialog = None;
         app.start("sketch.create");
         assert_eq!(origin_planes(&app).len(), 3, "Create Sketch still offers every origin plane");
+    }
+
+    /// #25368: Measure started in a sketch keeps the Sketch tab, the open sketch and hidden
+    /// origin planes as they were; closing it leaves the user in the sketch.
+    #[test]
+    fn measure_in_a_sketch_keeps_the_tab_the_sketch_and_hidden_origin_planes() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("solid.box", json!({"length":40,"width":40,"height":40})).unwrap();
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        app.set_origin_shown(false);
+        app.ui.tab = "SKETCH".into();
+        app.start("inspect.measure");
+        assert!(app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Measure { .. })), "Measure opens");
+        assert_eq!(app.ui.tab, "SKETCH", "the ribbon stays on the Sketch tab");
+        assert!(app.session.active_sketch.is_some(), "the sketch stays open");
+        assert!(app.picking_plane(), "Measure's pick still takes planes");
+        assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden");
+        app.dialog = None;
+        assert!(app.session.active_sketch.is_some(), "closing Measure leaves the user in the sketch");
     }
 
     /// A view from the top, orthographic, 800 × 600, its middle at `target`, `distance` away.

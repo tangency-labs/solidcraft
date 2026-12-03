@@ -815,8 +815,9 @@ pub(crate) fn result_index(results: &[solidcraft_engine::doc::FeatureResult]) ->
 /// then its error and its warning, each labelled.
 pub(crate) fn status_tip(name: &str, ty: &str, error: Option<&str>, warning: Option<&str>) -> StatusTip {
     let line = |key: &str, message: &str| solidcraft_ui_text::format(key, &[("message", &crate::i18n::tr_diagnostic(message))]);
+    let display_name = crate::i18n::tr_name(name);
     StatusTip {
-        head: format!("{name}  ({ty})"),
+        head: format!("{display_name}  ({ty})"),
         error: error.map(|error| line("timeline.feature_error", error)),
         warning: warning.map(|warning| line("timeline.feature_warning", warning)),
         tail: String::new(),
@@ -846,6 +847,10 @@ pub(crate) fn feature_tooltip(
         lines.push(tr!("timeline.feature_rolled_back").to_string());
     }
     lines.extend(sketch_state.map(|state| state.text()));
+    if let Some(distance) = result.and_then(FeatureResult::hole_start_distance) {
+        let distance = format!("{distance:.6}");
+        lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
+    }
     lines.extend(result.map(|r| format!("{:.1} ms", r.ms)));
     lines.push(tr!("timeline.feature_hint").to_string());
     StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }
@@ -958,12 +963,24 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
 pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<String> {
+    use crate::i18n::LocaleNames as _;
+
     if reply.get("link_warning").is_some() {
         return None;
     }
+    // Both the report and the fallback are built from the thread's locale. The direct command
+    // paths (`open_path`, `insert_path_with`) call us outside the frame's language scope, so enter
+    // it here to keep every sentence in the app's language.
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
-        Some(format!("imported with {} warning(s): {}", w.len(), w.first().and_then(Value::as_str).unwrap_or("")))
+        Some(tr!(
+            language,
+            "ui.import_warning_status",
+            count = &w.len().to_string(),
+            warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))
+        ))
     })
 }
 
@@ -1672,10 +1689,11 @@ impl history_bar::Contents for BarSteps<'_> {
             let res = results.get(&app.session.model, at, *id);
             let rolled = i >= self.marker_view;
             let tip = || feature_tooltip(name, ty, res, rolled, sketch_state);
+            let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
                 id: *id,
                 slot: i,
-                label: name,
+                label: &display_name,
                 icon,
                 icon_accent: self.rows.accents.get(at).copied().flatten(),
                 state: history_bar::StepState {
@@ -2198,6 +2216,8 @@ mod tests {
                 start_fraction: None,
                 follow_frame: true,
                 from_seed: true,
+                skip: Vec::new(),
+                skip_members: Vec::new(),
             },
         };
         assert_eq!(super::icon_of(&feature), solidcraft_engine::find_command("solid.pattern.path").unwrap().icon);

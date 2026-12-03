@@ -374,6 +374,27 @@ fn a_new_dimension_in_the_window_steps_previews_and_applies_once() {
     crate::dim_view::cancel();
 }
 
+/// #25905: the window keeps its value selected until the person takes the field over, so the
+/// first key replaces the measured number instead of being added to it. A field that misses the
+/// keyboard for a frame collapses its selection to a caret (a WebView2 showed it before the value,
+/// #11204), and the caret sat after the unit, so a typed digit joined the value: `3.93442 mm5`.
+/// Typed without Ctrl+A, as a person does.
+#[test]
+fn the_dimension_window_keeps_its_value_selected_until_the_person_types() {
+    let mut h = windowed([20., 0.]);
+    place(&mut h, &[[10., 0.]], [10., 6.]);
+    h.frames(4);
+    assert_eq!(draft_value(), "20 mm");
+    // The field without the keyboard for a frame: what is selected is now a caret after the unit.
+    caret_without_the_person(&h, 5);
+    h.frames(2);
+    let (a, b) = caret(&h).expect("the field has a caret");
+    assert_eq!((a.min(b), a.max(b)), (0, 5), "the whole value is selected again");
+    keys(&mut h, "5");
+    assert_eq!(draft_value(), "5", "typing replaces the measured value");
+    crate::dim_view::cancel();
+}
+
 /// The cross and Esc drop only the dimension in the window: nothing is added and the Dimension
 /// tool stays on. Esc with no window open then puts the tool down, as before.
 #[test]
