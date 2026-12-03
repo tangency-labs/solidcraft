@@ -7495,7 +7495,7 @@ fn grown_napkin_ring(distance: f64) -> (Body, [usize; 3], crate::Result<()>) {
             merge_results: true,
         };
         match offset_brep_simple(k, b, options) {
-            Ok(made) => super::replace(k, b, made, expect),
+            Ok(made) => Ok(crate::body::finish(k, made, expect)?.map(|r| *b = r)),
             Err(e) => Ok(Err(super::status(e, &super::in_list(b)))),
         }
     })
@@ -8597,4 +8597,86 @@ fn revolved_spline_adapter_outside_shell_and_wall_offset() {
             "{label} inward shell vol {inward_vol} vs {want_inward_shell}"
         );
     }
+}
+
+/// A solid with a cavity offsets shell by shell (tangency-labs/solidcore#3526): the 20 mm cube
+/// about the origin less the ball of radius 5 grown by 1 is the rounded 22 mm cube less the
+/// ball of radius 4, and shrunk by 1 the 18 mm cube less the ball of radius 6. Closed forms:
+/// the rounded box (a, b, c, d) has volume abc + 2(ab + bc + ca) d + pi (a + b + c) d^2 +
+/// 4/3 pi d^3 and area 2(ab + bc + ca) + 2 pi (a + b + c) d + 4 pi d^2; the ball 4/3 pi r^3 and
+/// 4 pi r^2. The cavity used to be lost: the result was the cube's offset alone.
+#[test]
+fn a_cavity_offsets_the_other_way() {
+    all_fixes();
+    let hollow = || {
+        crate::boolean::boolean(
+            make_box([-10.0; 3], [20.0; 3]).unwrap(),
+            make_sphere([0.0; 3], 5.0).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let ball = |r: f64| (4.0 / 3.0 * PI * r * r * r, 4.0 * PI * r * r);
+    let s = 20.0f64;
+    let rounded = (
+        s * s * s + 6.0 * s * s + 3.0 * PI * s + 4.0 / 3.0 * PI,
+        6.0 * s * s + 6.0 * PI * s + 4.0 * PI,
+    );
+    for (d, round, (v, a)) in [
+        (
+            1.0,
+            true,
+            (rounded.0 - ball(4.0).0, rounded.1 + ball(4.0).1),
+        ),
+        (
+            -1.0,
+            true,
+            (
+                18.0 * 18.0 * 18.0 - ball(6.0).0,
+                6.0 * 18.0 * 18.0 + ball(6.0).1,
+            ),
+        ),
+        (
+            -1.0,
+            false,
+            (
+                18.0 * 18.0 * 18.0 - ball(6.0).0,
+                6.0 * 18.0 * 18.0 + ball(6.0).1,
+            ),
+        ),
+    ] {
+        let x = hollow();
+        offset_solid(&x, d, round).unwrap();
+        let area = x.area(1e-10).unwrap();
+        assert!(rel(volume(&x), v) < 1e-9, "d {d}: V {} vs {v}", volume(&x));
+        assert!(rel(area, a) < 1e-9, "d {d}: A {area} vs {a}");
+        assert!(x.check(crate::CheckLevel::All).unwrap().is_valid(), "d {d}");
+    }
+}
+
+/// A torus grown past its hole is its tube's section outside the axis turned about the axis
+/// (tangency-labs/solidcore#3526): R 4, r 2 grown by 3 is the disk of radius t = 5 about the
+/// point 4 from the axis, cut at the axis (a segment of half-chord h = 3 lost), turned a whole
+/// turn. Pappus: `V = 2 pi (pi t^2 R - S x_S)`, with `S = t^2 acos(R/t) - R h` the segment's
+/// area and `x_S = R - 2 h^3 / (3 S)` its centroid's distance from the axis (negative: past
+/// it); `A = 2 pi L x_L` for the kept arc, `L = 2 t a` and `x_L = R + t sin(a) / a`,
+/// `a = acos(-R/t)`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_torus_grown_past_its_hole_is_trimmed_at_its_axis() {
+    all_fixes();
+    let (big, t) = (4.0f64, 5.0f64);
+    let h = det::sqrt(t * t - big * big);
+    let seg = t * t * det::acos(big / t) - big * h;
+    let seg_x = big - 2.0 * h * h * h / (3.0 * seg);
+    let v = 2.0 * PI * (PI * t * t * big - seg * seg_x);
+    let half = det::acos(-big / t);
+    let a = 2.0 * PI * (2.0 * t * half) * (big + t * det::sin(half) / half);
+    let x = crate::make_torus([0.0; 3], big, 2.0).unwrap();
+    offset_solid(&x, 3.0, true).unwrap();
+    let area = x.area(1e-10).unwrap();
+    assert!(rel(volume(&x), v) < 1e-9, "V {} vs {v}", volume(&x));
+    assert!(rel(area, a) < 1e-9, "A {area} vs {a}");
+    assert!(x.check(crate::CheckLevel::All).unwrap().is_valid());
 }

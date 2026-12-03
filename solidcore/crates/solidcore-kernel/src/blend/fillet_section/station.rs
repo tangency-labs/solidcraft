@@ -229,6 +229,53 @@ const NURBS_MEMO: usize = 8;
 pub struct NurbsMemo {
     kept: Vec<(NurbCell, Arc<Nurbs>)>,
     next: usize,
+    /// [`knot_line_turns_memo`]'s answers: the net (held, so its address names it while
+    /// kept), the line's direction, the knot's bits and the other parameter's span.
+    turns: Vec<KnotTurn>,
+    turns_next: usize,
+}
+
+/// A [`NurbsMemo`] answer of [`knot_line_turns`]: the net, (direction, knot bits, span of the
+/// other parameter), and whether the line turns there.
+type KnotTurn = (Arc<Nurbs>, (usize, u64, usize), bool);
+
+/// [`NurbsMemo`]'s count of [`knot_line_turns`] answers kept: a foot's two lines in each
+/// direction on its two supports, for the few spans a definition's feet cross.
+const TURNS_MEMO: usize = 64;
+
+/// [`knot_line_turns`] of a net [`NurbsMemo::of`] gave, from `k`'s memo where it was asked
+/// before. Its answer depends on `at` only through the span of the other parameter holding
+/// it, and on the net only through its values, which an `Arc` the memo holds keeps, so a
+/// hit is what [`knot_line_turns`] gives now. A definition asks it at every evaluation
+/// ([`foot_pieces`]), with the same few lines and spans.
+#[must_use]
+pub fn knot_line_turns_memo(k: &Kernel, n: &Arc<Nurbs>, c: usize, kn: f64, at: f64) -> bool {
+    let (ov, q, ocount) = if c == 0 {
+        (&n.v, n.q, n.nv)
+    } else {
+        (&n.u, n.p, n.nu)
+    };
+    let key = (c, kn.to_bits(), span(ov, q, ocount, at));
+    if let Some(&(_, _, hit)) = k
+        .station_nurbs
+        .borrow()
+        .turns
+        .iter()
+        .find(|(m, mk, _)| Arc::ptr_eq(m, n) && *mk == key)
+    {
+        return hit;
+    }
+    let turns = knot_line_turns(n, c, kn, at);
+    let mut memo = k.station_nurbs.borrow_mut();
+    let slot = memo.turns_next;
+    memo.turns_next = (slot + 1) % TURNS_MEMO;
+    let entry = (Arc::clone(n), key, turns);
+    if let Some(e) = memo.turns.get_mut(slot) {
+        *e = entry;
+    } else {
+        memo.turns.push(entry);
+    }
+    turns
 }
 
 impl NurbsMemo {
@@ -3071,7 +3118,13 @@ pub fn foot_pieces(
                 kn > first
                     && kn < last
                     && kv.iter().filter(|&&kj| kj == kn).count() >= p
-                    && knot_line_turns(&n, c, kn, x.get(2 * f + 1 - c).copied().unwrap_or(f64::NAN))
+                    && knot_line_turns_memo(
+                        k,
+                        &n,
+                        c,
+                        kn,
+                        x.get(2 * f + 1 - c).copied().unwrap_or(f64::NAN),
+                    )
             };
             if let Some(slot) = pieces.get_mut(q) {
                 *slot = Some(FootPiece {
