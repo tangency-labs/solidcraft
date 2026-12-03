@@ -316,6 +316,9 @@ fn offset_refused(
             clear,
         },
         OffsetFailure::ShellTangentCurveUncertified => OffsetRefusal::TangentGapUncertified,
+        OffsetFailure::ShellFeatureOverhangsRound { at } => {
+            OffsetRefusal::FeatureOverhangsOpening { at }
+        }
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
             None => unnamed(&o),
