@@ -5551,9 +5551,10 @@ mod drafts {
     /// the round put back ran into the boss: refused ("no room", or a bare status), or built
     /// with the round stopping at the boss's wall, the material under the boss left on
     /// (SolidCraft's cylinder, boss at rho 15: 2.947 too much). The cylinder as
-    /// [`make_cylinder`] builds it is still refused, as with a boss the round never reaches
-    /// ([`a_boss_the_round_never_reaches_stays_on_the_top_as_before`]): the local operation's
-    /// boolean fails at its seam's vertex on the top's rim. The refusal now names the step.
+    /// [`make_cylinder`] builds it (its seams at +x) gives the same body too, as with a boss
+    /// the round never reaches ([`a_boss_the_round_never_reaches_stays_on_the_top_as_before`]):
+    /// it was refused while taking the round off failed at its seam's vertex on the top's rim,
+    /// and the round's removal now goes across that vertex.
     #[test]
     fn a_boss_the_round_reaches_only_once_the_sides_lean_in_stays_on_the_top() {
         all_fixes();
@@ -5623,12 +5624,6 @@ mod drafts {
             // (an older failure's detail is not this call's)
             drop(crate::session::take_failure_detail());
             let r = draft(&b, &o, &sides, [0.0; 3], Z, Z, THREE);
-            if part == "cylinder" {
-                if !matches!(r, Err(Error::BlendsNotFollowed { .. })) {
-                    wrong.push(format!("{part} {at:?}: {r:?}, want a named refusal"));
-                }
-                continue;
-            }
             if let Err(e) = r {
                 wrong.push(format!(
                     "{part} {at:?}: {e:?} ({:?})",
@@ -5655,9 +5650,9 @@ mod drafts {
     /// joined on, as when the boss is reached: [`ROUNDED_DRAFTED_BLOCK`] or
     /// [`ROUNDED_RIM_IN`], and pi 2.4^2 4.8, valid at every check level, as before #25310:
     /// the draft leaves such a boss where it is and never takes it off. The cylinder as
-    /// [`make_cylinder`] builds it (its seams at +x) is refused there, before and after: the
-    /// local operation's boolean fails at the seam's vertex on the top's rim once the round is
-    /// off. The refusal now names the step instead of the kernel's bare status.
+    /// [`make_cylinder`] builds it (its seams at +x) gives the same body, valid at every check
+    /// level: it was refused while taking the round off failed at the seam's vertex on the
+    /// top's rim, and the round's removal now goes across that vertex.
     #[test]
     fn a_boss_the_round_never_reaches_stays_on_the_top_as_before() {
         all_fixes();
@@ -5722,12 +5717,6 @@ mod drafts {
                     .collect()
             };
             let r = draft(&b, &o, &sides, [0.0; 3], Z, Z, THREE);
-            if part == "cylinder" {
-                if !matches!(r, Err(Error::BlendsNotFollowed { .. })) {
-                    wrong.push(format!("{part} {at:?}: {r:?}, want a named refusal"));
-                }
-                continue;
-            }
             if let Err(e) = r {
                 wrong.push(format!("{part} {at:?}: {e:?}"));
                 continue;
