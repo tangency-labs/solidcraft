@@ -951,7 +951,13 @@ fn message(ui: &egui::Ui, canvas: Rect, text: &str, colour: Color32) {
 /// with the boundary's shape: dashed when it needs an update, dotted when there's nothing to draw,
 /// crossed when it can't be drawn. Returns each view's state for `ui.inspect`, and the words with
 /// where and how [`say`] writes them, for the caller to write over what it draws after the boxes.
-fn view_states(painter: &egui::Painter, at: &OnScreen, views: &[drawing_scene::ViewState], stale: &[u64], objects: &[SheetObject]) -> (Vec<Value>, Vec<(Rect, String, Color32, u64)>) {
+fn view_states(
+    painter: &egui::Painter,
+    at: &OnScreen,
+    views: &[drawing_scene::ViewState],
+    stale: &[u64],
+    objects: &[SheetObject],
+) -> (Vec<Value>, Vec<(Rect, String, Color32, u64)>) {
     let t = Tokens::get();
     let mut out = Vec::new();
     let mut said = Vec::new();

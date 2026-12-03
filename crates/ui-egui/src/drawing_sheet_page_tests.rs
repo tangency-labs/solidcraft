@@ -3019,7 +3019,9 @@ fn a_selected_view_that_cant_be_drawn_shows_its_accent_box_over_its_state() {
     let last = boxes.iter().rposition(|(rect, stroke, _)| at_red(rect) && *stroke != Color32::TRANSPARENT);
     assert_eq!(last.map(|i| boxes[i].1), Some(t.accent), "the accent box is painted last: {boxes:?}");
     // The words' chip sits above the box's top-left corner.
-    let chip = boxes.iter().rposition(|(rect, _, fill)| *fill == t.panel && rect.bottom() <= red.top() && (rect.left() - red.left()).abs() < 2.0 * t.space_8);
+    let chip = boxes
+        .iter()
+        .rposition(|(rect, _, fill)| *fill == t.panel && rect.bottom() <= red.top() && (rect.left() - red.left()).abs() < 2.0 * t.space_8);
     assert!(chip > last, "the words are written after the accent box: chip {chip:?}, box {last:?}");
 }
 
