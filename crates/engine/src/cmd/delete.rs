@@ -401,7 +401,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Faces of a body that is going anyway are left to it; the rest become Delete Face features.
     for (body, points) in faces.iter().filter(|(b, _)| !bodies.contains(b)) {
-        sub(s, "face.delete", json!({ "faces": points, "body": body }))?;
+        // Selection points are in the viewport's frame. A nested feature expects local picks.
+        let params = json!({ "faces": points, "body": body });
+        let params = crate::frames::prepare_world_picks(s, "face.delete", &params)?.unwrap_or(params);
+        let _local = crate::frames::local_geometry();
+        sub(s, "face.delete", params)?;
         done = true;
     }
     if !features.is_empty() {
