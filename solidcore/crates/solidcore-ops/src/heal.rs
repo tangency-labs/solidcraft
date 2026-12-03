@@ -187,6 +187,7 @@ fn summarise(healed: &Healed, report: &mut HealReport) {
         .chain(healed.collapsed.iter().map(|(_, d)| *d))
         .chain(healed.folded_hairpins.iter().map(|(_, d)| *d))
         .chain(healed.cut_pieces.iter().map(|(_, d)| *d))
+        .chain(std::iter::once(healed.largest_partial_bound))
         .fold(0.0, f64::max);
     report.refused = healed
         .refused_edges
@@ -311,7 +312,7 @@ pub fn heal_tolerance_defects(
         }
     };
     summarise(&healed, &mut report);
-    if healed.tightened_edges == 0 && !healed.any_edit() {
+    if !healed.any_edit() {
         report.why_not = Some("nothing the heal takes could be proved".into());
         return Ok((None, report));
     }

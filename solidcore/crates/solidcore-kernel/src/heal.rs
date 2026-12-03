@@ -9,5 +9,6 @@ pub mod coincident_edges;
 pub mod face_props;
 pub mod gap;
 pub mod heal_data;
+pub mod partial_coincidence;
 pub mod stitch;
 pub mod tolerance_defects;
