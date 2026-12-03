@@ -7681,6 +7681,11 @@ impl Model {
         // A feature index whose check was stopped: the results from there on must be checked
         // again, as a refusal's are (without a refusal to carry).
         let mut cancelled_from: Option<usize> = None;
+        // The forms let go below while a feature's check still ran beside the features after it.
+        // A step's check makes its body's SMLib form when its thread gets to it
+        // ([`kernel::detach_kept`]): when that is after the feature after it let the form go, the
+        // body keeps the form the check made (#25696). They are let go once more after the checks.
+        let mut let_go: Vec<(usize, kernel::KernelForms)> = Vec::new();
         'pass: loop {
             if let Some(refused) = back.take() {
                 let s = refused.saved;
@@ -8304,6 +8309,10 @@ impl Model {
                                 let id = body.solid_id();
                                 if !kept_before.contains(&id) && !state.bodies.iter().any(|b| b.body.solid_id() == id) {
                                     body.release_kernel_form();
+                                    // A check still running may make this form again: see `let_go`.
+                                    if checks.running() {
+                                        let_go.push((id, body.kernel_forms()));
+                                    }
                                 }
                                 cur = body.rounds().map(|(earlier, _)| earlier);
                             }
@@ -8409,6 +8418,20 @@ impl Model {
             }
             self.fingerprinted = None;
             self.placement_inputs = None;
+        }
+        // The checks were joined (none is left to run beside the caller): the forms they made
+        // again go, except those of the bodies the model shows. (A body let go was never held
+        // before this evaluation, so none is kept behind the history marker.) A refused or
+        // cancelled pass leaves its checks unjoined; they only touch that pass's bodies, which go
+        // with them. Checks left running beside the caller are the session's to settle; its
+        // `release_left` lets go of what they keep.
+        if !checks.running() && !let_go.is_empty() {
+            let held: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+            for (id, forms) in let_go {
+                if !held.contains(&id) {
+                    forms.release();
+                }
+            }
         }
         self.feature_checks = checks.running().then(|| overlap::Pending::new(checks));
         self.placement_local = !has_capture && out.iter().all(|r| !r.skipped && !r.stale && !r.unkept && r.error.is_none()) && {
