@@ -1430,13 +1430,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
 /// Draws `m` as a see-through ghost in `fill`, its triangles `keep` passes, with its edges in
 /// `edge`: depth-tested, as a body's own edges, since the renderer draws no on-top line of a
 /// preview.
-fn ghost_mesh(
-    sc: &mut GpuScene,
-    m: &Mesh,
-    fill: crate::gpu::PaletteIndex,
-    edge: crate::gpu::PaletteIndex,
-    keep: impl Fn([Vec3; 3]) -> bool,
-) {
+fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge: crate::gpu::PaletteIndex, keep: impl Fn([Vec3; 3]) -> bool) {
     for t in &m.triangles {
         let Some(corners) = m.tri(t) else { continue };
         if !keep(corners) {
