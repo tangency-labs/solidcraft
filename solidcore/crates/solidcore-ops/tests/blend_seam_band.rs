@@ -363,8 +363,8 @@ fn a_blend_on_a_hole_s_mouth_a_hair_off_the_seam_equals_its_twin() {
 /// from its seam, so that both mouths touch the seam (solidcore#3474). A round or chamfer on
 /// the first mouth at 0.3 and on the second mouth's two pieces at 0.3 and 0.5 is refused or
 /// keeps both sizes: its body is neither the one with the second mouth at 0.3 all round nor
-/// the one at 0.5. Turning the seam off the first mouth joins the pieces at every vertex the
-/// seam ended at, and an edge joined of two pieces takes one size.
+/// the one at 0.5, which both build. Turning the seam off the first mouth joins the pieces at
+/// every vertex the seam ended at, and an edge joined of two pieces takes one size.
 #[test]
 fn a_seam_turn_leaves_a_touching_mouth_s_pieces_of_two_sizes_apart() {
     all_fixes();
@@ -408,11 +408,21 @@ fn a_seam_turn_leaves_a_touching_mouth_s_pieces_of_two_sizes_apart() {
     };
     let mut failed = Vec::new();
     for kind in [Blend::Round, Blend::Chamfer] {
+        // the second mouth at one size all round: both mouths' seams are turned off the chain
+        let all = [0.3, 0.5].map(|one| {
+            let got = blended_at(kind, [one; 2]);
+            if let Err(e) = &got {
+                failed.push(format!(
+                    "{kind:?} with the second mouth at {one} all round: {e}"
+                ));
+            }
+            (one, got)
+        });
         let Ok(mixed) = blended_at(kind, [0.3, 0.5]) else {
             continue;
         };
-        for one in [0.3, 0.5] {
-            if let Ok(all) = blended_at(kind, [one; 2]) {
+        for (one, got) in all {
+            if let Ok(all) = got {
                 if rel(mixed.0, all.0) < 1e-7 && mixed.1 == all.1 {
                     failed.push(format!(
                         "{kind:?}: the second mouth at 0.3 and 0.5 built {mixed:?}, as at {one} all round"
