@@ -269,7 +269,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     if !balls.is_empty() && miss(&res) > tol {
         let reached = apply_balls(&x, &balls);
         let next_balls: Vec<BallTurn> = ball_turns(tree, &vars, &reached, &raw_bounds).into_iter().filter(|b| !b.on_a_limit()).collect();
-        if next_balls.len() < balls.len() {
+        if balls.iter().any(|b| next_balls.iter().all(|n| n.id != b.id)) {
             let (mut x2, bounds2, paced2) = parametrise(tree, &around, &raw_bounds, span, &reached, &next_balls);
             let mut damping2 = START_DAMPING;
             let res2 = {
