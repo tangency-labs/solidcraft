@@ -198,13 +198,23 @@ fn is_analytic(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
                 curve.kind,
                 solidcraft_sketch::CurveKind::Line { .. } | solidcraft_sketch::CurveKind::Arc { .. } | solidcraft_sketch::CurveKind::Circle { .. }
             )
-    }) && !sketch.freeform_offsets.iter().any(|offset| offset.output == id)
-        && !sketch.freeform_chain_offsets.iter().any(|offset| offset.outputs.iter().any(|out| out == id))
+    }) && !is_freeform_offset_output(sketch, id)
 }
 
 /// A loop made only of analytic curves: how many pieces each is cut into does not matter.
 fn is_analytic_loop(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bool {
     !curves.is_empty() && curves.iter().all(|id| is_analytic(sketch, id))
+}
+
+/// Whether curve `id` is an output of one of the sketch's free-form offsets.
+fn is_freeform_offset_output(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
+    sketch.freeform_offsets.iter().any(|offset| offset.output == id)
+        || sketch.freeform_chain_offsets.iter().any(|offset| offset.outputs.iter().any(|out| out == id))
+}
+
+/// Whether curve `id` is an output of one of the sketch's offsets, free-form or analytic.
+fn is_offset_output(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
+    is_freeform_offset_output(sketch, id) || sketch.offsets.iter().any(|offset| offset.owns_output(id))
 }
 
 fn quoted(ids: &[String]) -> String {
@@ -216,8 +226,9 @@ fn quoted(ids: &[String]) -> String {
 /// `None` when nothing plausibly matches.
 ///
 /// 1. All of its curves are still there and still close a loop on their own, but other curves
-///    now cut the region inside: the pieces inside that loop that touch it, whose union is the
-///    region that was picked (islands inside it stay holes, as they were).
+///    now cut the region inside: the pieces inside that loop that join up with it
+///    ([`joined_pieces`]: a piece bounded only by new curves too), whose union is the region that
+///    was picked (islands inside it stay holes, as they were).
 /// 2. Otherwise the profile whose outer loop shares the most of its curves, at least half of
 ///    them; a tie goes to the one with the fewest curves the loop did not have, and a tie left
 ///    after that is not guessed.
@@ -225,10 +236,14 @@ fn quoted(ids: &[String]) -> String {
 /// Analytic loops (lines, arcs and circles only) may list a curve more than once, as the pieces a
 /// circle was cut into when the loop was saved; the repeats are one curve here, since a sketch
 /// edit changes how many pieces a curve has but not the region it bounds. The outputs of an
-/// analytic offset (`sketch.offsets`) take step 1 only: their loop closes on its own or the pick
-/// is lost, a partial match by identifiers never stands for it. Loops with free-form offset
-/// outputs, free curves (splines, ellipses, conics) and legacy graph-span multisets keep their
-/// exact meaning and never fall back.
+/// analytic offset (`sketch.offsets`) in a loop of lines, arcs and circles take step 1 only: their
+/// loop closes on its own or the pick is lost, a partial match by identifiers never stands for it.
+/// Loops with free-form offset outputs, loops with a free curve (a spline, an ellipse, a conic)
+/// and an analytic offset output, and graph-span multisets of free curves keep their exact
+/// meaning and never fall back (a multiset that lost only hairline spans resolves in
+/// [`without_hairline_spans`]); a loop with no offset output that names its free curves once each
+/// (a pick whose curves alone named its profile, or a curve list given by command) falls back as
+/// an analytic one does.
 fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, String)> {
     let sketch = &ss.sketch;
     let analytic_loop = is_analytic_loop(sketch, curves);
@@ -243,40 +258,24 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     if stored.is_empty() || stored.len() != curves.len() || curves.len() > 512 || ss.profiles.len() > 10_000 {
         return None;
     }
-    if stored.iter().any(|id| {
-        sketch.freeform_offsets.iter().any(|offset| offset.output == *id)
-            || sketch.freeform_chain_offsets.iter().any(|offset| offset.outputs.iter().any(|out| out == *id))
-    }) {
+    if stored.iter().any(|id| is_freeform_offset_output(sketch, id)) {
         return None;
     }
-    let from_offset = stored.iter().any(|id| sketch.offsets.iter().any(|offset| offset.owns_output(id)));
+    let from_offset = stored.iter().any(|id| is_offset_output(sketch, id));
     if from_offset && !analytic_loop {
         return None;
     }
     let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
-    let touches = |profile: &solidcraft_sketch::Profile| profile.outer_curves.iter().any(|id| stored.contains(id.as_str()));
     // 1. The loop alone still closes: take the pieces of the region it bounds.
     if stored.iter().all(|id| drawn(id)) {
-        let mut alone = sketch.clone();
-        for curve in &mut alone.curves {
-            if !stored.contains(curve.id.as_str()) {
-                curve.construction = true;
-            }
-        }
-        let loops = solidcraft_sketch::find_profiles(&alone);
+        let loops = solidcraft_sketch::find_profiles(&alone_sketch(sketch, |id| stored.contains(id)));
         if let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, curves)
             && let Some(region) = loops.get(index).map(|profile| &profile.region)
         {
-            let pieces: Vec<usize> = ss
-                .profiles
-                .iter()
-                .enumerate()
-                .filter(|(_, profile)| touches(profile) && region.outer.contains(profile.region.interior_point()))
-                .map(|(index, _)| index)
-                .collect();
+            let pieces = joined_pieces(ss, |profile| region.outer.contains(profile.region.interior_point()), |id| stored.contains(id));
             if !pieces.is_empty() {
                 let note = format!(
-                    "the profile of {} bounded by {} is cut by another curve now; using the {} pieces inside it",
+                    "the profile of {} bounded by {} is cut by another curve now; using the {} pieces inside it ({ISLANDS})",
                     ss.name,
                     quoted(curves),
                     pieces.len()
@@ -323,14 +322,66 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     Some((vec![index], note))
 }
 
+/// The profile a span-by-span loop of free curves `curves` stands for when the only change is
+/// that some of its free curves, each one span of it, left the loop while still drawn in the
+/// sketch with an end on the loop: a hairline piece of a spline the profile search no longer
+/// routes through (#20246, #25597). Every other curve keeps exactly its saved number of spans,
+/// and the match must be unique.
+fn without_hairline_spans(ss: &SolvedSketch, curves: &[String]) -> Option<(usize, String)> {
+    use std::collections::BTreeMap;
+    fn counts(ids: &[String]) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for id in ids {
+            *counts.entry(id.as_str()).or_default() += 1;
+        }
+        counts
+    }
+    if curves.len() > 512 || ss.profiles.len() > 10_000 {
+        return None;
+    }
+    let saved = counts(curves);
+    let sketch = &ss.sketch;
+    let hairline = |id: &str, profile: &solidcraft_sketch::Profile| {
+        let Some(curve) = sketch.curves.iter().find(|curve| curve.id == id && !curve.construction && !curve.centerline) else { return false };
+        let on_loop =
+            |p| profile.region.outer.segs.iter().any(|seg| seg.point_at(seg.closest_param(p)).dist(p) <= solidcraft_sketch::ENDPOINT_JOIN_TOL);
+        saved.get(id) == Some(&1)
+            && !is_analytic(sketch, id)
+            && !is_offset_output(sketch, id)
+            && curve.kind.ends().is_some_and(|(a, b)| [a, b].into_iter().filter_map(|i| sketch.point(i)).any(on_loop))
+    };
+    let mut matches = ss.profiles.iter().enumerate().filter_map(|(index, profile)| {
+        if profile.outer_curves.len() >= curves.len() {
+            return None;
+        }
+        let now = counts(&profile.outer_curves);
+        if now.iter().any(|(id, n)| saved.get(id) != Some(n)) {
+            return None;
+        }
+        let gone: Vec<String> = saved.keys().filter(|id| !now.contains_key(*id)).map(|id| id.to_string()).collect();
+        (!gone.is_empty() && gone.len() < saved.len() && gone.iter().all(|id| hairline(id, profile))).then_some((index, gone))
+    });
+    let (index, gone) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let note = format!(
+        "no profile of {} is bounded by exactly {} any more ({} no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves",
+        ss.name,
+        quoted(&solidcraft_sketch::distinct_curves(curves)),
+        quoted(&gone)
+    );
+    Some((index, note))
+}
+
 fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Option<&mut Vec<String>>) -> Result<Vec<usize>> {
     let indices = match selection {
         ProfileSel::All => (0..ss.profiles.len()).collect(),
         ProfileSel::Indices { indices } => indices.clone(),
-        ProfileSel::Curves { loops } => {
+        ProfileSel::Curves { loops, sides } => {
             let boundaries = reserved_boundaries(ss)?;
             let mut indices = Vec::with_capacity(loops.len());
-            for curves in loops {
+            for (k, curves) in loops.iter().enumerate() {
                 if let Some(index) = projected_boundary(ss, curves) {
                     indices.push(index?);
                     continue;
@@ -351,13 +402,41 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
                         && !is_analytic_loop(&ss.sketch, curves)
                         && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
                     {
+                        if let Some(notes) = notes.as_deref_mut()
+                            && let Some((index, note)) = without_hairline_spans(ss, curves)
+                        {
+                            notes.push(note);
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                            continue;
+                        }
                         return Err(crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
                     }
                     match solidcraft_sketch::profile_by_curves(&ss.profiles, curves) {
                         Ok(index) => indices.push(index),
                         Err(error) => {
+                            // Twins a change made (#23291): the curves bound several profiles
+                            // now, and the sides saved with the loop name the one picked.
+                            let saved = saved_sides(loops, sides, k);
+                            if matches!(error, solidcraft_sketch::CurvePick::Ambiguous(_))
+                                && let Some(index) = saved.and_then(|sided| sided_twin(ss, sided))
+                            {
+                                if !indices.contains(&index) {
+                                    indices.push(index);
+                                }
+                                continue;
+                            }
+                            // A curve now cuts the region the saved sides name: its pieces, together.
+                            let pieces = || {
+                                let want = saved?.iter().map(|sided| (sided.curve.as_str(), sided.side)).collect();
+                                sided_pieces(ss, &want)
+                            };
                             let fallback = match (&error, notes.as_deref_mut()) {
-                                (solidcraft_sketch::CurvePick::Missing, Some(notes)) => fallback_loop(ss, curves).map(|found| (found, notes)),
+                                (solidcraft_sketch::CurvePick::Missing, Some(notes)) => {
+                                    fallback_loop(ss, curves).or_else(pieces).map(|found| (found, notes))
+                                }
+                                (solidcraft_sketch::CurvePick::Ambiguous(_), Some(notes)) => pieces().map(|found| (found, notes)),
                                 _ => None,
                             };
                             let Some(((found, note), notes)) = fallback else {
@@ -386,7 +465,9 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
             associations.iter().map(|id| unique_profile(ss, &ss.sketch.offset_boundary(id)?)).collect::<Result<Vec<_>>>()?
         }
         ProfileSel::WholeBoundaries { profiles } => whole_profile_indices(ss, profiles)?,
+        ProfileSel::TextRegions { links } => text_region_indices(ss, links)?,
         ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes)?,
+        ProfileSel::LinkedFaces { links } => linked_face_indices(ss, links)?,
         ProfileSel::Points { points } => {
             let mut indices = Vec::with_capacity(points.len());
             for point in points {
@@ -408,6 +489,171 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
     Ok(indices)
 }
 
+/// The letters of the texts `links` among the profiles of `ss`, in profile order: each profile
+/// whose outer loop is made of one of those texts' curves alone, less the letters' counters. A
+/// profile whose outer loop mixes a picked text's curves with other curves (a line drawn across a
+/// letter, or another picked text that new words run into) is refused: which of its pieces the
+/// text meant cannot be told.
+fn text_region_indices(ss: &SolvedSketch, links: &[String]) -> Result<Vec<usize>> {
+    use solidcraft_sketch::LinkKind;
+    if links.is_empty() || links.len() > MAX_SELECTIONS || links.iter().collect::<BTreeSet<_>>().len() != links.len() {
+        return Err(DocError::Invalid("a text profile selection needs a bounded list of different texts".into()));
+    }
+    let sk = &ss.sketch;
+    for id in links {
+        if !sk.link(id).is_some_and(|link| link.kind == LinkKind::Text && !link.lost) {
+            return Err(DocError::Unknown(format!("text {id} in {}", ss.name)));
+        }
+    }
+    let wanted: BTreeSet<&str> = links.iter().map(String::as_str).collect();
+    let link_of: std::collections::HashMap<&str, Option<&str>> = sk.curves.iter().map(|curve| (curve.id.as_str(), curve.link.as_deref())).collect();
+    let owner = |id: &String| link_of.get(id.as_str()).copied().flatten().filter(|link| wanted.contains(link));
+    let counters = solidcraft_sketch::text_counters(sk, &ss.profiles);
+    let mut indices = Vec::new();
+    for (index, profile) in ss.profiles.iter().enumerate() {
+        let Some(text) = profile.outer_curves.iter().find_map(owner) else {
+            continue;
+        };
+        if !profile.outer_curves.iter().all(|id| owner(id) == Some(text)) {
+            return Err(DocError::Invalid(format!("other curves of {} now cut into a picked text's letters; pick its profiles again", ss.name)));
+        }
+        if !counters.get(index).copied().unwrap_or(false) {
+            indices.push(index);
+        }
+    }
+    if indices.is_empty() {
+        return Err(DocError::Unknown(format!("letters of the picked text in {}", ss.name)));
+    }
+    Ok(indices)
+}
+
+/// A link of the sketch that projects a model face's outline ([`ProfileSel::LinkedFaces`]).
+fn is_face_link(link: &solidcraft_sketch::Link) -> bool {
+    link.kind == solidcraft_sketch::LinkKind::Project && matches!(link.source, solidcraft_sketch::LinkSource::Face { .. })
+}
+
+/// The face the projection `link` outlines now, as regions of its curves alone: its outer loop
+/// with its holes. The regions inside its holes are bounded by its curves too, but lie inside its
+/// outer loop, so they are not the face. Its curves stand for the face's edges whatever their
+/// number, kinds and ids after a change rebuilt them. A projection the sketch could not read again
+/// keeps its last outline, and the features built from it say so (`retained_outline_notes`).
+fn linked_face_regions(ss: &SolvedSketch, id: &str) -> Result<Vec<solidcraft_sketch::Profile>> {
+    let sk = &ss.sketch;
+    if !sk.link(id).is_some_and(is_face_link) {
+        return Err(DocError::Unknown(format!("projected face {id} in {}", ss.name)));
+    }
+    if sk.curves.len() > solidcraft_sketch::MAX_LINK_ENTITIES.saturating_mul(4) {
+        return Err(DocError::Invalid(format!("{} has too many curves to find the projected face in", ss.name)));
+    }
+    let mut alone = sk.clone();
+    let mut own = 0usize;
+    for curve in &mut alone.curves {
+        if curve.link.as_deref() == Some(id) {
+            curve.construction = false;
+            own += 1;
+        } else {
+            curve.construction = true;
+        }
+    }
+    let search = solidcraft_sketch::find_profiles_checked(&alone);
+    if own == 0 || search.incomplete {
+        return Err(DocError::Invalid(format!("the outline of the face {} was sketched on makes no profile", ss.name)));
+    }
+    let outer: Vec<solidcraft_sketch::Profile> = search
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(k, profile)| {
+            let inside = profile.region.interior_point();
+            !search.profiles.iter().enumerate().any(|(j, other)| j != *k && other.region.outer.contains(inside))
+        })
+        .map(|(_, profile)| profile.clone())
+        .collect();
+    if outer.is_empty() {
+        return Err(DocError::Invalid(format!("the outline of the face {} was sketched on makes no profile", ss.name)));
+    }
+    Ok(outer)
+}
+
+/// The profiles of `ss` inside the faces the projections `links` outline
+/// ([`ProfileSel::LinkedFaces`]), in profile order. A curve drawn across the face splits it into
+/// profiles that are all taken: together they are the face.
+fn linked_face_indices(ss: &SolvedSketch, links: &[String]) -> Result<Vec<usize>> {
+    if links.is_empty() || links.len() > MAX_SELECTIONS || links.iter().collect::<BTreeSet<_>>().len() != links.len() {
+        return Err(DocError::Invalid("a face profile selection needs a bounded list of different projected faces".into()));
+    }
+    let mut faces = Vec::new();
+    for id in links {
+        faces.extend(linked_face_regions(ss, id)?);
+    }
+    let indices: Vec<usize> = ss
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, profile)| {
+            let inside = profile.region.interior_point();
+            faces.iter().any(|face| face.contains(inside))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if indices.is_empty() {
+        return Err(DocError::Invalid(format!("no profile of {} lies inside the face it was sketched on", ss.name)));
+    }
+    Ok(indices)
+}
+
+/// The face projections whose faces are exactly the profiles `checked`, when the sketch's profiles
+/// are bounded by those projections' curves alone (a face extrude's sketch, or a sketch on a face
+/// with nothing drawn on it) and every projected face is taken whole; otherwise none, and the pick
+/// is stored as before. A pick that a drawn curve bounds keeps naming the curves it was picked by.
+fn linked_face_capture(ss: &SolvedSketch, checked: &[usize]) -> Option<ProfileSel> {
+    let faces: BTreeSet<&str> = ss.sketch.links.iter().filter(|link| is_face_link(link) && !link.lost).map(|link| link.id.as_str()).collect();
+    if faces.is_empty() || faces.len() > MAX_SELECTIONS {
+        return None;
+    }
+    let link_of: std::collections::HashMap<&str, Option<&str>> =
+        ss.sketch.curves.iter().map(|curve| (curve.id.as_str(), curve.link.as_deref())).collect();
+    let mut links = BTreeSet::new();
+    for (index, profile) in ss.profiles.iter().enumerate() {
+        for id in profile.curve_ids() {
+            let owner = link_of.get(id.as_str()).copied().flatten().filter(|link| faces.contains(link))?;
+            if checked.contains(&index) {
+                links.insert(owner.to_string());
+            }
+        }
+    }
+    let links: Vec<String> = links.into_iter().collect();
+    let mut found = linked_face_indices(ss, &links).ok()?;
+    let mut picked = checked.to_vec();
+    found.sort_unstable();
+    picked.sort_unstable();
+    (found == picked).then_some(ProfileSel::LinkedFaces { links })
+}
+
+/// The texts whose letters are exactly the profiles `checked`, when every one of them is a letter
+/// of a single text and none of those texts' letters is left out; otherwise none, and the pick is
+/// stored as before. A part of a text never grows into the whole text.
+fn text_capture(ss: &SolvedSketch, checked: &[usize]) -> Option<ProfileSel> {
+    let link_of: std::collections::HashMap<&str, Option<&str>> =
+        ss.sketch.curves.iter().map(|curve| (curve.id.as_str(), curve.link.as_deref())).collect();
+    let mut links = BTreeSet::new();
+    for index in checked {
+        let profile = ss.profiles.get(*index)?;
+        let mut owners = profile.outer_curves.iter().map(|id| link_of.get(id.as_str()).copied().flatten());
+        let owner = owners.next()??;
+        if owners.any(|other| other != Some(owner)) {
+            return None;
+        }
+        links.insert(owner.to_string());
+    }
+    let links: Vec<String> = links.into_iter().collect();
+    let mut found = text_region_indices(ss, &links).ok()?;
+    let mut picked = checked.to_vec();
+    found.sort_unstable();
+    picked.sort_unstable();
+    (found == picked).then_some(ProfileSel::TextRegions { links })
+}
+
 /// How far, relative to its size, a piece of a profile's loop may lie from a curve's line or
 /// circle and still be a piece of it: the pieces are made from the curves, so only rounding
 /// separates them.
@@ -416,9 +662,10 @@ const SIDE_TOL: f64 = 1e-9;
 /// The side of each curve of `profile`'s outer loop that the profile lies on. The outer loop
 /// runs counter-clockwise, with the region on its left; each piece is matched to the one curve of
 /// the loop whose line or circle it lies on, and the kernel says which side of that curve the
-/// region is on (`planar::left_side_along_line`, `left_side_inside_circle`). `None` when a
-/// curve is not a line, an arc or a circle, a piece lies on no curve of the loop or on several, or
-/// the region lies on both sides of one curve.
+/// region is on (`planar::left_side_along_line`, `left_side_inside_circle`). A curve the
+/// region lies on both sides of (a line that cuts a ring open runs through its outline twice, once
+/// each way) is [`CurveSide::Both`]. `None` when a curve is not a line, an arc or a circle, or
+/// a piece lies on no curve of the loop or on several.
 fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::Profile) -> Option<std::collections::BTreeMap<String, CurveSide>> {
     use solidcore_record::Seg2;
     use solidcraft_kernel::planar;
@@ -474,8 +721,12 @@ fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::
             Some((*id, side))
         });
         let (id, side) = on.next()?;
-        if on.next().is_some() || *sides.entry(id.clone()).or_insert(side) != side {
+        if on.next().is_some() {
             return None;
+        }
+        let found = sides.entry(id.clone()).or_insert(side);
+        if *found != side {
+            *found = CurveSide::Both;
         }
     }
     (sides.len() == ids.len()).then_some(sides)
@@ -497,22 +748,155 @@ fn sided_capture(ss: &SolvedSketch, picked: &[usize]) -> Option<ProfileSel> {
     (sided_indices(ss, &loops, None).ok()? == picked).then_some(ProfileSel::SidedCurves { loops })
 }
 
+/// The side of each curve every picked profile lies on, one loop per profile, for a pick saved by
+/// its curves ([`ProfileSel::Curves`]'s `sides`, #23291). A loop is left empty when `skip` says
+/// so (its curves are offset roles, which their offset renames), when its profile has a free
+/// curve, or when a piece of its outline lies on two curves; that loop is then saved by its
+/// curves alone. Empty when no loop has sides.
+pub fn picked_sides(ss: &SolvedSketch, picked: &[usize], skip: &[bool]) -> Vec<Vec<SidedCurve>> {
+    if picked.is_empty() || picked.len() > MAX_SELECTIONS || skip.len() != picked.len() {
+        return Vec::new();
+    }
+    let sides: Vec<Vec<SidedCurve>> = picked
+        .iter()
+        .zip(skip)
+        .map(|(index, skip)| {
+            let found = if *skip { None } else { ss.profiles.get(*index).and_then(|profile| curve_sides(&ss.sketch, profile)) };
+            found.map(|sides| sides.into_iter().map(|(curve, side)| SidedCurve { curve, side }).collect()).unwrap_or_default()
+        })
+        .collect();
+    if sides.iter().all(Vec::is_empty) { Vec::new() } else { sides }
+}
+
+/// The sides saved for loop `k` of a curve pick, when the pick saved one per loop and they name
+/// exactly that loop's curves.
+fn saved_sides<'a>(loops: &[Vec<String>], sides: &'a [Vec<SidedCurve>], k: usize) -> Option<&'a [SidedCurve]> {
+    if sides.len() != loops.len() {
+        return None;
+    }
+    let curves: BTreeSet<&str> = loops.get(k)?.iter().map(String::as_str).collect();
+    sides
+        .get(k)
+        .map(Vec::as_slice)
+        .filter(|sided| !sided.is_empty() && sided.iter().map(|side| side.curve.as_str()).collect::<BTreeSet<_>>() == curves)
+}
+
+/// The one profile that lies on the same sides of the same curves as `sided`; none, or several,
+/// is no answer.
+fn sided_twin(ss: &SolvedSketch, sided: &[SidedCurve]) -> Option<usize> {
+    match sided_indices(ss, &[sided.to_vec()], None).ok()?.as_slice() {
+        [index] => Some(*index),
+        _ => None,
+    }
+}
+
+/// `sketch` with every curve but those `keep` names turned to construction: the regions those
+/// curves alone bound.
+fn alone_sketch(sketch: &solidcraft_sketch::Sketch, keep: impl Fn(&str) -> bool) -> solidcraft_sketch::Sketch {
+    let mut alone = sketch.clone();
+    for curve in &mut alone.curves {
+        if !keep(curve.id.as_str()) {
+            curve.construction = true;
+        }
+    }
+    alone
+}
+
+/// What the notes of [`joined_pieces`]' callers say of islands.
+const ISLANDS: &str = "islands inside it stay holes";
+
+/// The profiles of `ss` that `inside` places in the region the saved curves alone bound and that
+/// join up with those curves: a profile is taken when its outer loop has a saved curve, or a curve
+/// of the outer loop of a profile taken. A piece bounded only by new curves (a middle cell where
+/// new curves cross) shares them with the pieces around it, so it is taken. An island inside the
+/// region (a loop touching none of the curves around it, such as a hole the picked region had)
+/// shares no curve with an outer loop outside it, so it and everything inside it stay out: holes
+/// stay holes. Only curve ids are compared; the order is the profiles' order.
+fn joined_pieces(ss: &SolvedSketch, inside: impl Fn(&solidcraft_sketch::Profile) -> bool, saved: impl Fn(&str) -> bool) -> Vec<usize> {
+    use std::collections::BTreeMap;
+    let candidates: Vec<usize> = ss.profiles.iter().enumerate().filter(|(_, profile)| inside(profile)).map(|(index, _)| index).collect();
+    let outer = |index: usize| ss.profiles.get(index).map(|profile| profile.outer_curves.as_slice()).unwrap_or_default();
+    let mut by_curve: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for &index in &candidates {
+        for id in outer(index) {
+            by_curve.entry(id.as_str()).or_default().push(index);
+        }
+    }
+    let mut queue: Vec<usize> = candidates.iter().copied().filter(|&index| outer(index).iter().any(|id| saved(id))).collect();
+    let mut taken = BTreeSet::new();
+    let mut reached = BTreeSet::new();
+    while let Some(index) = queue.pop() {
+        if !taken.insert(index) {
+            continue;
+        }
+        for id in outer(index) {
+            if reached.insert(id.as_str())
+                && let Some(next) = by_curve.get(id.as_str())
+            {
+                queue.extend(next.iter().copied().filter(|other| !taken.contains(other)));
+            }
+        }
+    }
+    taken.into_iter().collect()
+}
+
+/// The pieces a sided pick's region was cut into, with a note saying so: when the curves of
+/// `want` are all still drawn and alone bound one region on those sides, the profiles inside it
+/// that join up with those curves ([`joined_pieces`]: a middle piece bounded only by new curves is
+/// taken, an island inside the region stays a hole, as for [`fallback_loop`]'s step 1). Together
+/// they are the region that was picked, even when no piece touches every saved curve; a piece on
+/// the other side of a saved curve lies outside it and is never taken. `None` when the curves
+/// alone bound no such region, or several, or no profile lies inside it.
+fn sided_pieces(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, CurveSide>) -> Option<(Vec<usize>, String)> {
+    let sketch = &ss.sketch;
+    if want.is_empty() || want.len() > 512 || ss.profiles.len() > 10_000 {
+        return None;
+    }
+    let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
+    if !want.keys().all(|id| drawn(id)) {
+        return None;
+    }
+    let alone = alone_sketch(sketch, |id| want.contains_key(id));
+    let loops = solidcraft_sketch::find_profiles(&alone);
+    let same = |found: &std::collections::BTreeMap<String, CurveSide>| {
+        found.len() == want.len() && found.iter().all(|(id, side)| want.get(id.as_str()) == Some(side))
+    };
+    let mut regions = loops.iter().filter(|profile| curve_sides(&alone, profile).is_some_and(|found| same(&found)));
+    let region = regions.next()?;
+    if regions.next().is_some() {
+        return None;
+    }
+    let pieces = joined_pieces(ss, |profile| region.contains(profile.region.interior_point()), |id| want.contains_key(id));
+    if pieces.is_empty() {
+        return None;
+    }
+    let note = format!(
+        "the profile of {} that lies {} is cut by another curve now; using the {} pieces inside it ({ISLANDS})",
+        ss.name,
+        sided_names(want),
+        pieces.len()
+    );
+    Some((pieces, note))
+}
+
 fn sided_names(want: &std::collections::BTreeMap<&str, CurveSide>) -> String {
     let side = |side: &CurveSide| match side {
         CurveSide::Inside => "inside",
         CurveSide::Outside => "outside",
         CurveSide::Left => "left of",
         CurveSide::Right => "right of",
+        CurveSide::Both => "on both sides of",
     };
     want.iter().map(|(curve, s)| format!("{} `{curve}`", side(s))).collect::<Vec<_>>().join(", ")
 }
 
 /// The profiles saved by the sides of their curves ([`ProfileSel::SidedCurves`]). Each saved loop
 /// takes the one profile with the same curves on the same sides. When there is none (the
-/// regions changed) and `notes` is given (evaluating a feature), the profile that shares the most
-/// of the saved curves on the same sides, at least half of them, and lies on the other side of
-/// none; of those, the one with the fewest curves the loop did not have. A tie is an error. Two
-/// loops that land in one profile take it once.
+/// regions changed) and `notes` is given (evaluating a feature), the pieces a curve cut the saved
+/// region into, when the saved curves alone still bound it ([`sided_pieces`]); otherwise the
+/// profile that shares the most of the saved curves on the same sides, at least half of them, and
+/// lies on the other side of none; of those, the one with the fewest curves the loop did not have.
+/// A tie is an error. Two loops that land in one profile take it once.
 fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option<&mut Vec<String>>) -> Result<Vec<usize>> {
     use std::collections::BTreeMap;
     if loops.is_empty() || loops.len() > MAX_SELECTIONS || ss.profiles.len() > 10_000 {
@@ -533,6 +917,16 @@ fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option
             [] => {
                 let lost = || DocError::Unknown(format!("profile {} in {}", sided_names(&want), ss.name));
                 let Some(notes) = notes.as_deref_mut() else { return Err(lost()) };
+                // A curve now cuts the region: its pieces, together.
+                if let Some((pieces, note)) = sided_pieces(ss, &want) {
+                    notes.push(note);
+                    for index in pieces {
+                        if !indices.contains(&index) {
+                            indices.push(index);
+                        }
+                    }
+                    continue;
+                }
                 let (index, shared) = sided_fallback(&sides, &want).ok_or_else(lost)?;
                 notes.push(format!(
                     "no profile of {} lies {} any more; using the profile that lies the same way on {shared} of those {} curves",
@@ -596,11 +990,19 @@ fn sided_fallback(
 }
 
 /// Persist selected complete offset boundaries by association identity. Mixed selections
-/// retain exact ordinary loops and the complete reserved role set of each offset boundary.
+/// retain ordinary loops (one with a free curve and no offset output, whose curves alone name its
+/// profile, is saved as those curves once each) and the complete reserved role set of each offset
+/// boundary.
 pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result<ProfileSel> {
     let checked = profile_selection_indices(ss, &ProfileSel::Indices { indices: indices.to_vec() })?;
     if checked.is_empty() || checked.iter().collect::<BTreeSet<_>>().len() != checked.len() {
         return Ok(ProfileSel::Indices { indices: indices.to_vec() });
+    }
+    if let Some(texts) = text_capture(ss, &checked) {
+        return Ok(texts);
+    }
+    if let Some(faces) = linked_face_capture(ss, &checked) {
+        return Ok(faces);
     }
     // Capture adaptive free-form boundaries only with complete source provenance,
     // including every hole. Ordinary analytic captures keep their historical form.
@@ -629,15 +1031,17 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
     }
     let mut associations = Vec::new();
     let mut loops = Vec::new();
+    let mut offset_loops = Vec::new();
     let picked = checked.clone();
     for index in checked {
         let curves = &ss.profiles.get(index).ok_or_else(|| DocError::Invalid("profile index changed during capture".into()))?.outer_curves;
         if curves.is_empty() {
             return Ok(ProfileSel::Indices { indices: indices.to_vec() });
         }
-        // Ordinary free-form loops retain one curve ID per exact span. That
-        // historical multiset is valid profile identity, but is not a candidate
-        // for the unique reserved-role set of a topology-aware association.
+        // Ordinary free-form loops retain one curve ID per exact span (unless
+        // their curves alone name the profile, below). That historical multiset
+        // is valid profile identity, but is not a candidate for the unique
+        // reserved-role set of a topology-aware association.
         let association =
             if curves.iter().collect::<BTreeSet<_>>().len() == curves.len() { ss.sketch.offset_boundary_for_curves(curves)? } else { None };
         if let Some(id) = association {
@@ -650,19 +1054,38 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
                 .find(|topology| topology.id == id)
                 .ok_or_else(|| DocError::Unknown(format!("offset association {id}")))?;
             loops.push(offset.roles.iter().map(|role| role.output.clone()).collect());
+            offset_loops.push(true);
             associations.push(id);
         } else {
             if ss.profiles.iter().filter(|profile| same_ids(curves, &profile.outer_curves)).count() != 1 {
                 // Twins: the curves can't tell them apart, the sides of those curves may (#22548).
                 return Ok(sided_capture(ss, &picked).unwrap_or_else(|| ProfileSel::Indices { indices: indices.to_vec() }));
             }
-            loops.push(curves.clone());
+            // A loop with a free curve (a conic, an ellipse, a spline) and no offset output whose
+            // curves alone name its profile is saved as those curves, once each, as an analytic
+            // loop is read: how many spans a free curve is flattened into follows its size, so a
+            // span count saved with the loop would lose the pick when a parameter resizes the
+            // sketch, although the same curves still bound one region. The counts are kept where
+            // they are what tells the profile from another bounded by the same curves.
+            let distinct = solidcraft_sketch::distinct_curves(curves);
+            let by_curves = distinct.len() != curves.len()
+                && !is_analytic_loop(&ss.sketch, curves)
+                && !curves.iter().any(|id| is_offset_output(&ss.sketch, id))
+                && solidcraft_sketch::profile_by_curves(&ss.profiles, &distinct) == Ok(index);
+            loops.push(if by_curves { distinct } else { curves.clone() });
+            offset_loops.push(false);
         }
     }
     if associations.len() > MAX_SELECTIONS {
         return Err(DocError::Invalid("too many offset association profiles".into()));
     }
-    if associations.len() == loops.len() { Ok(ProfileSel::OffsetBoundaries { associations }) } else { Ok(ProfileSel::Curves { loops }) }
+    if associations.len() == loops.len() {
+        return Ok(ProfileSel::OffsetBoundaries { associations });
+    }
+    // Loops of offset associations keep their saved form alone: their roles are renamed by the
+    // offset, so sides saved against today's names could name other curves later.
+    let sides = picked_sides(ss, &picked, &offset_loops);
+    Ok(ProfileSel::Curves { loops, sides })
 }
 
 #[cfg(test)]
@@ -760,7 +1183,10 @@ mod tests {
                         symmetric_offset: false,
                         through_all: false,
                         second_follows_first: false,
+                        through_all_to_corner: false,
+                        through_all_by_direction: false,
                         taper: None,
+                        taper2: None,
                         corner: Default::default(),
                         to: None,
                         to_offset: None,
@@ -770,8 +1196,14 @@ mod tests {
                         to2: None,
                         to_offset2: None,
                         from_level: false,
+                        pick_clamped: false,
+                        from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
+                        to_ref: None,
+                        from_ref: None,
+                        extend_to_face: false,
+                        to_snapped_face: false,
                     },
                     operation: crate::Operation::NewBody,
                     targets: vec![],
@@ -802,11 +1234,11 @@ mod tests {
         // checks the exact rounded geometry independently of that tessellation.
         assert!((volume - 2. * rounded_area).abs() < 0.002, "{volume}");
         assert!(
-            crate::select_profiles(solved, &ProfileSel::Curves { loops: vec![created.curves.clone()] }).is_err(),
+            crate::select_profiles(solved, &ProfileSel::Curves { loops: vec![created.curves.clone()], sides: Vec::new() }).is_err(),
             "partial old active set must not expand after resurrection"
         );
         assert_eq!(
-            profile_selection_indices(solved, &ProfileSel::Curves { loops: vec![original_roles] }).unwrap(),
+            profile_selection_indices(solved, &ProfileSel::Curves { loops: vec![original_roles], sides: Vec::new() }).unwrap(),
             profile_selection_indices(solved, &selection).unwrap()
         );
         let reopened = crate::Document::from_json(&document.to_json()).unwrap();
@@ -837,7 +1269,7 @@ mod tests {
         assert_eq!(capture_profile_selection(&ss, &indices).unwrap(), selection);
         let points = ProfileSel::Points { points: vec![Vec2::new(0., 0.); 600] };
         assert_eq!(profile_selection_indices(&ss, &points).unwrap(), indices);
-        let curves = ProfileSel::Curves { loops: vec![vec!["circle".into()]; 600] };
+        let curves = ProfileSel::Curves { loops: vec![vec!["circle".into()]; 600], sides: Vec::new() };
         let regions = crate::select_profiles(&ss, &curves).unwrap();
         assert_eq!(regions.len(), 600);
         assert!(regions.iter().all(|region| (region.area() - std::f64::consts::PI * 9.).abs() < 1e-9));
@@ -845,7 +1277,9 @@ mod tests {
     }
 
     /// An SVG-traced sketch can have hundreds of spline-bounded holes. The total curve
-    /// budget still bounds the validator, and drawing fills keep their separate limit.
+    /// budget still bounds the validator, and drawing fills keep their separate limit. #18759: an
+    /// extrude of a disc with 129 holes drawn as splines was refused ("invalid whole-source profile
+    /// holes or duplicate identity"); 129 and the report's 707 are accepted.
     #[test]
     fn whole_source_accepts_many_spline_holes_within_curve_budget() {
         let profile = |count: usize, edges: usize| WholeProfileBoundary {
@@ -944,7 +1378,7 @@ mod tests {
 
     #[test]
     fn a_split_loop_falls_back_to_its_pieces_only_when_evaluating() {
-        let loops = ProfileSel::Curves { loops: vec![vec!["a".into(), "b".into(), "c".into(), "d".into()]] };
+        let loops = ProfileSel::Curves { loops: vec![vec!["a".into(), "b".into(), "c".into(), "d".into()]], sides: Vec::new() };
         let split = solved_square(&[("cut", [4., 0., 4., 10.])]);
         assert_eq!(split.profiles.len(), 2);
         assert!(profile_selection_indices(&split, &loops).is_err(), "a command's pick stays exact");
@@ -957,7 +1391,7 @@ mod tests {
         // Exact matches have no note; a loop sharing under half its curves matches nothing.
         let whole = solved_square(&[]);
         assert!(profile_fallback_notes(&whole, &loops).is_empty());
-        let few = ProfileSel::Curves { loops: vec![vec!["a".into(), "x".into(), "y".into(), "z".into(), "w".into()]] };
+        let few = ProfileSel::Curves { loops: vec![vec!["a".into(), "x".into(), "y".into(), "z".into(), "w".into()]], sides: Vec::new() };
         assert!(crate::select_profiles(&whole, &few).is_err());
     }
 
@@ -982,7 +1416,7 @@ mod tests {
         assert!(solved.sketch.offset_boundary_for_curves(&profile.outer_curves).is_err(), "strict association identity still refuses repeated roles");
         let selection = capture_profile_selection(solved, &[index]).unwrap();
         assert!(matches!(&selection, ProfileSel::WholeBoundaries { profiles } if profiles.len() == 1 && profiles[0].holes.len() == 1));
-        let legacy_spans = ProfileSel::Curves { loops: vec![profile.outer_curves.clone()] };
+        let legacy_spans = ProfileSel::Curves { loops: vec![profile.outer_curves.clone()], sides: Vec::new() };
         assert_eq!(profile_selection_indices(solved, &legacy_spans).unwrap(), vec![index]);
         let legacy_roundtrip: ProfileSel = serde_json::from_str(&serde_json::to_string(&legacy_spans).unwrap()).unwrap();
         assert_eq!(legacy_roundtrip, legacy_spans, "ordinary legacy span multiplicities remain serialized exactly");
@@ -1023,7 +1457,10 @@ mod tests {
                         symmetric_offset: false,
                         through_all: false,
                         second_follows_first: false,
+                        through_all_to_corner: false,
+                        through_all_by_direction: false,
                         taper: None,
+                        taper2: None,
                         corner: Default::default(),
                         to: None,
                         to_offset: None,
@@ -1033,8 +1470,14 @@ mod tests {
                         to2: None,
                         to_offset2: None,
                         from_level: false,
+                        pick_clamped: false,
+                        from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
+                        to_ref: None,
+                        from_ref: None,
+                        extend_to_face: false,
+                        to_snapped_face: false,
                     },
                     operation: crate::Operation::NewBody,
                     targets: vec![],

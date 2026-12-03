@@ -17,6 +17,7 @@ fn add_box(doc: &mut Document, at: Vec3, component: u64) {
                 height: "30".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )

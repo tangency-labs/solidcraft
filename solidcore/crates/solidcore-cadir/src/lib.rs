@@ -32,8 +32,9 @@
 //! things written do not come back as they were:
 //! - A procedural surface (a blend, a ball patch, a placed revolution) is written as its NURBS
 //!   net, with no definition, and comes back as a spline face: not as its definition, nor with
-//!   its certificate (a procedural blend's bound ε is written as the face's tolerance, which the
-//!   reader does not read back). Writing and reading a record does not keep procedural geometry.
+//!   its certificate as such (the bound contributes to the face tolerance, floored at the
+//!   body's tolerance; the reader uses the largest face tolerance of its region).
+//!   Writing and reading a record does not keep procedural geometry.
 //! - The pcurves written are not read: the reader makes each use's pcurve again, in closed form
 //!   where it has one, else by the [`Trims`] given (on a face that winds round its axis more than
 //!   a turn, from the edge itself). A pcurve made so is the kernel's, on its own parameter and

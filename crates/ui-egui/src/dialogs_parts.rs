@@ -12,7 +12,6 @@ use solidcraft_engine::{Sel, Session};
 use crate::SolveApp;
 use crate::dialogs::{Kind, combo, form_row};
 use crate::selection::{EDGES, FACES, SelInput};
-use solidcraft_theme::Tokens;
 
 /// One family of the library.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,7 +38,7 @@ pub(crate) fn thread_row(ui: &mut egui::Ui, f: &Family, modeled: &mut bool) {
     form_row(ui, "Modeled thread", |ui| crate::dialogs::check(ui, modeled));
     if *modeled {
         ui.vertical(|ui| {
-            crate::ui_kit::text(ui, solidcraft_ui_text::tr("parts.thread.modeled_hint"), crate::ui_kit::Text::Note("parts_modeled"));
+            crate::ui_kit::text(ui, tr!("parts.thread.modeled_hint"), crate::ui_kit::Text::Note("parts_modeled"));
         });
     }
 }
@@ -76,7 +75,7 @@ pub fn families(v: &Value) -> Vec<Family> {
 /// name for a family the catalogs don't know.
 pub(crate) fn family_name(f: &Family) -> String {
     let id = format!("parts.family.{}", f.id);
-    match solidcraft_ui_text::tr(&id) {
+    match solidcraft_ui_text::tr_by_id(&id) {
         shown if shown == id => f.name.clone(),
         shown => shown.to_string(),
     }
@@ -182,7 +181,7 @@ fn default_size(f: &Family) -> usize {
 }
 
 /// A picture of the part alone.
-fn picture(p: &Value) -> Option<egui::ColorImage> {
+fn picture(p: &Value) -> Option<crate::ui_kit::PreviewImage> {
     let mut s = Session::default();
     let mut q = p.clone();
     if let Value::Object(m) = &mut q {
@@ -200,7 +199,6 @@ fn picture(p: &Value) -> Option<egui::ColorImage> {
 
 /// The dialog's rows.
 pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInput]) -> bool {
-    let t = Tokens::get();
     let lib = match &k.lib {
         Some(l) => l.clone(),
         None => {
@@ -271,7 +269,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInpu
     if crate::ui_kit::checkbox_row(ui, "pt_flip", "Flip", k.flip) {
         k.flip = !k.flip;
     }
-    text_row(ui, "Name", &mut k.name, solidcraft_ui_text::tr("parts.automatic_name"));
+    text_row(ui, "Name", &mut k.name, tr!("parts.automatic_name"));
     // The part, and its table values.
     let key = (k.family, k.size, k.length);
     let tex_id = egui::Id::unique("sc_part_picture");
@@ -279,18 +277,19 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInpu
         let tex = insert_params(&lib, k, &[])
             .ok()
             .and_then(|p| picture(&p))
-            .map(|img| ui.ctx().load_texture("sc_part_picture", img, egui::TextureOptions::LINEAR));
+            .map(|img| std::sync::Arc::new(crate::ui_kit::PreviewTextures::load(ui.ctx(), "sc_part_picture", img)));
         ui.data_mut(|d| match tex {
             Some(t) => {
                 d.insert_temp(tex_id, t);
             }
-            None => d.remove::<egui::TextureHandle>(tex_id),
+            None => d.remove::<std::sync::Arc<crate::ui_kit::PreviewTextures>>(tex_id),
         });
         k.picture = Some(key);
     }
-    ui.vertical(|ui| match ui.data(|d| d.get_temp::<egui::TextureHandle>(tex_id)) {
-        Some(tx) => {
-            ui.add(egui::Image::new(&tx).fit_to_exact_size(vec2(180.0, 112.0)).corner_radius(t.radius_sm));
+    ui.vertical(|ui| match ui.data(|d| d.get_temp::<std::sync::Arc<crate::ui_kit::PreviewTextures>>(tex_id)) {
+        Some(textures) => {
+            let (rect, response) = ui.allocate_exact_size(vec2(180.0, 135.0), egui::Sense::hover());
+            crate::ui_kit::file_preview(ui, response.id.with("preview"), rect, Some(textures.art()), response.hovered(), 1.0);
         }
         None => {
             crate::ui_kit::text(ui, solidcraft_ui_text::tr_label("no picture"), crate::ui_kit::Text::Note("parts_picture"));
@@ -315,12 +314,12 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInpu
     }
     if f.sizes.get(k.size).is_some_and(|(_, row)| row.get("in_standard") == Some(&Value::Bool(false))) {
         ui.vertical(|ui| {
-            crate::ui_kit::text(ui, solidcraft_ui_text::tr("parts.size_not_in_standard"), crate::ui_kit::Text::Note("parts_not_in_standard"));
+            crate::ui_kit::text(ui, tr!("parts.size_not_in_standard"), crate::ui_kit::Text::Note("parts_not_in_standard"));
         });
     }
     if inputs.first().is_some_and(|i| i.items.is_empty()) {
         ui.vertical(|ui| {
-            crate::ui_kit::text(ui, solidcraft_ui_text::tr("parts.placement_hint"), crate::ui_kit::Text::Note("parts_placement"));
+            crate::ui_kit::text(ui, tr!("parts.placement_hint"), crate::ui_kit::Text::Note("parts_placement"));
         });
     }
     false
@@ -362,7 +361,7 @@ fn dimension_label(key: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
 
     fn lib() -> Vec<Family> {
         families(&json!({"families": [
@@ -556,7 +555,7 @@ mod tests {
                     .flat_map(|o| o.keys())
                     .filter(|k| !matches!(k.as_str(), "size" | "default_length" | "default_size" | "in_standard"))
                 {
-                    let label = dimension_label(key).map(solidcraft_ui_text::tr);
+                    let label = dimension_label(key).map(solidcraft_ui_text::tr_by_id);
                     assert!(
                         label.is_some_and(|l| l.starts_with(char::is_uppercase) && !l.contains('_') && !l.starts_with("parts.")),
                         "{} {size}: {key} is labelled {label:?}",

@@ -3,12 +3,17 @@
 
 use solidcore_ops::cancel::CancelToken;
 use solidcore_ops::{ErrorClass as OpsClass, FailureCode as OpsCode, session};
+use solidcraft_kernel_api::Rigor;
 use solidcraft_kernel_api::runtime::{ErrorClass, FailureCode, Runtime};
 
 use super::Solidcore;
 
 impl Runtime for Solidcore {
     type CancelToken = CancelToken;
+
+    fn guarded<T>(&self, what: &'static str, f: impl FnOnce() -> T) -> crate::Result<T> {
+        crate::guard(what, || Ok(f()))
+    }
 
     fn new_token(&self) -> CancelToken {
         CancelToken::new()
@@ -37,6 +42,11 @@ impl Runtime for Solidcore {
     fn take_failure_code(&self) -> Option<FailureCode> {
         session::take_failure_code().map(failure_code)
     }
+
+    /// solidcore's "Certify geometry" for this thread's calls (`session::set_thread_certify`).
+    fn set_thread_rigor(&self, rigor: Rigor) -> Rigor {
+        if session::set_thread_certify(rigor == Rigor::Certified) { Rigor::Certified } else { Rigor::Fast }
+    }
 }
 
 /// solidcore-ops' code, field for field.
@@ -64,5 +74,14 @@ mod tests {
         for c in [OpsClass::Refusal, OpsClass::Defect, OpsClass::PortFailure, OpsClass::Unclassed] {
             assert_eq!(error_class(c).name(), c.name());
         }
+    }
+
+    /// Guarded work gives its value, and a panic in it comes back as the internal error naming it.
+    #[test]
+    #[allow(clippy::panic)]
+    fn guarded_work_turns_a_panic_into_the_internal_error() {
+        assert_eq!(Solidcore.guarded("sum", || 2 + 2), Ok(4));
+        let e = Solidcore.guarded("probe", || -> u8 { panic!("boom") }).unwrap_err();
+        assert_eq!(e, crate::KernelError::Internal("probe: boom".into()));
     }
 }
