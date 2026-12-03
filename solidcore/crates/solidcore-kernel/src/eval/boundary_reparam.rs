@@ -588,3 +588,34 @@ fn sub_range(bez: &[Vec3], la: f64, lb: f64) -> Option<Vec<Vec3>> {
     }
     Some(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_boundary_knot_replaces_only_a_sample_within_knot_resolution() {
+        let iso = NlCurve::new(
+            [0.0, 0.5, 1.0]
+                .map(|x| CPoint::new(x, 0.0, 0.0, NOW))
+                .to_vec(),
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        for (start, end) in [(0.0, 1.0), (1.0, 0.0)] {
+            for offset in [-1e-8, -8.0 * f64::EPSILON, 8.0 * f64::EPSILON, 1e-8] {
+                let mut params = vec![0.0, 0.5, 1.0];
+                let mut values = vec![start, 0.5 + offset, end];
+                cross_knots(&iso, start > end, &mut params, &mut values).unwrap();
+
+                assert_eq!(params.len(), if offset.abs() < 1e-12 { 3 } else { 4 });
+                assert_eq!(values.iter().filter(|&&v| v == 0.5).count(), 1);
+                assert_eq!(params.first(), Some(&0.0));
+                assert_eq!(params.last(), Some(&1.0));
+                assert_eq!(values.first(), Some(&start));
+                assert_eq!(values.last(), Some(&end));
+            }
+        }
+    }
+}
