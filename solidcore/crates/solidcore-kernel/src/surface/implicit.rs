@@ -2249,8 +2249,8 @@ impl AnalyticSupport {
     /// the point set, before the parametrisation's). A cylinder, cone or sphere takes the
     /// parametrisation the kernel recognises in `form`; a torus's is read off `form` about
     /// this support's own axis ([`Torus::of_support`]). With [`Reading::AboutAxis`] a cylinder
-    /// or cone is read off `form` about the support's own axis too ([`cone_conventions_on`],
-    /// [`sweep_about`]), with the sweep converter on the support's own circle
+    /// or cone is read off `form` about the support's own axis and in its own frame too
+    /// ([`cone_conventions_on`]), with the sweep converter on the support's own circle
     /// ([`own_converter`]).
     fn on_form(&self, k: &Kernel, form: &BSplineSurface, reading: Reading) -> Result<Surface> {
         let form = form.copy();
@@ -2312,12 +2312,7 @@ impl AnalyticSupport {
         // and the sweep converter carry, so that `of` reads the support back unchanged
         match (surface.kind_mut(), *self) {
             (SurfaceKind::Cone(c), Self::Cylinder { placement, radius }) => {
-                on_axis_from(
-                    &mut c.rev,
-                    placement,
-                    about.is_some().then_some(&form),
-                    axial_anchors.ok_or_else(not_form)?,
-                )?;
+                on_axis_from(&mut c.rev, placement, axial_anchors.ok_or_else(not_form)?)?;
                 c.base_radius = radius;
                 c.semi_angle_deg = 0.0;
                 c.cylinder = true;
@@ -2335,12 +2330,7 @@ impl AnalyticSupport {
                     semi_angle_deg,
                 },
             ) => {
-                on_axis_from(
-                    &mut c.rev,
-                    placement,
-                    about.is_some().then_some(&form),
-                    axial_anchors.ok_or_else(not_form)?,
-                )?;
+                on_axis_from(&mut c.rev, placement, axial_anchors.ok_or_else(not_form)?)?;
                 c.base_radius = base_radius;
                 c.semi_angle_deg = semi_angle_deg;
                 if about.is_some() {
@@ -2383,13 +2373,12 @@ fn not_form() -> SolidError {
 /// axial rounding in either the height datum or span. The original converted heights
 /// determine their order for inside-out surfaces. The generator line is reparameterised
 /// with the same affine map, keeping its NURBS points and matching the surface interval.
-/// With `about_axis` (the form) the sweep's angles are read off the form's end meridians about the same axis ([`sweep_about`]) instead of kept
-/// from the recognised circle. A placement off the axis or turned about it is still refused
-/// by `evaluates_as`.
+/// The sweep's angles are the cone's own: the recognised circle's, or, for a cone read about
+/// the support's axis ([`cone_conventions_on`]), the form's end meridians' in the support's
+/// frame. A placement off the axis or turned about it is still refused by `evaluates_as`.
 fn on_axis_from(
     rev: &mut crate::surface::surf_of_revolution::SurfOfRevolution,
     placement: Axis2Placement,
-    about_axis: Option<&BSplineSurface>,
     anchors: [(Vec3, f64); 2],
 ) -> Result<()> {
     use crate::curve::curve::CurveKind;
@@ -2415,11 +2404,7 @@ fn on_axis_from(
     if !offset.is_finite() {
         return Err(not_form());
     }
-    let (u0, u1) = match about_axis {
-        Some(form) => sweep_about(&placement, rev.swap_uv, form)?.ok_or_else(not_form)?,
-        None => (d.u_min(), d.u_max()),
-    };
-    rev.anal_uv_domain = Extent2d::from_bounds(u0, lo, u1, hi);
+    rev.anal_uv_domain = Extent2d::from_bounds(d.u_min(), lo, d.u_max(), hi);
     rev.position = placement;
     match rev
         .gen_curve
@@ -2467,79 +2452,6 @@ fn own_converter(k: &Kernel, c: &mut Cone, form: &BSplineSurface) -> Result<()> 
     Ok(())
 }
 
-/// Not upstream (#3383): the sweep interval, in degrees, that a cone or cylinder's `form`
-/// spans about `placement`'s axis, measured from `placement`'s x axis towards its y axis
-/// (its STEP z: the sweep's NURBS parameter turns counter-clockwise about it, as the
-/// recogniser and [`cone_conventions_on`] read a cone). Recognition fits the circle of the
-/// form's first sweep row through three of its points, and on a short arc that circle's
-/// centre is off the axis by the points' rounding over the square of the arc (2.3e-7 on a 0.1
-/// degree arc of radius 1000); the angles it gives the sweep's ends are read about that
-/// centre, and the end of that arc came out 2.3e-11 degrees short, 4e-10 along the surface, 30
-/// times the rounding the label's proof allows.
-///
-/// A meridian lies in a half-plane through the axis, so each of its control points has the
-/// meridian's angle about it; each end's angle is read at its control point farthest from
-/// the axis (`atan2` in the placement's frame). The sweep starts at the form's first
-/// meridian, in `(-180, 180]` degrees, and ends its counter-clockwise turn to the last
-/// later, at 360 past the start where the two meet (within `SM_EFF_ZERO_SQRT` degrees, as
-/// the recogniser closes a sweep). `None` where the form has no net or a meridian lies on the
-/// axis.
-///
-/// # Errors
-///
-/// Those of the form's control net.
-fn sweep_about(
-    placement: &Axis2Placement,
-    swap_uv: bool,
-    form: &BSplineSurface,
-) -> Result<Option<(f64, f64)>> {
-    use crate::math::EFF_ZERO_SQRT;
-    if form.gw_nurb().is_none() {
-        return Ok(None);
-    }
-    let (net, _, _) = euclidean_net(form)?;
-    let (origin, x, y, z) = (
-        placement.origin(),
-        placement.x_axis(),
-        placement.y_axis(),
-        placement.z_axis(),
-    );
-    // a meridian's angle about the axis, at its control point farthest from it, in degrees
-    let angle = |column: &mut dyn Iterator<Item = Vec3>| -> Option<f64> {
-        let r = column
-            .map(|p| {
-                let s = p - origin;
-                s - z * s.dot(z)
-            })
-            .max_by(|a, b| a.length().total_cmp(&b.length()))?;
-        (r.length() > 0.0).then(|| det::atan2(r.dot(y), r.dot(x)) * 180.0 / PI)
-    };
-    let meridian = |end: bool| -> Option<f64> {
-        if swap_uv {
-            angle(&mut net.iter().filter_map(|row| {
-                if end {
-                    row.last().copied()
-                } else {
-                    row.first().copied()
-                }
-            }))
-        } else {
-            let column = if end { net.last() } else { net.first() }?;
-            angle(&mut column.iter().copied())
-        }
-    };
-    let (Some(start), Some(end)) = (meridian(false), meridian(true)) else {
-        return Ok(None);
-    };
-    let mut sweep = end - start;
-    if sweep.abs() < EFF_ZERO_SQRT {
-        sweep = 360.0;
-    } else if sweep < 0.0 {
-        sweep += 360.0;
-    }
-    Ok(Some((start, start + sweep)))
-}
-
 /// Not upstream (#3381, #3383): the cone with the conventions `form` has about `placement`'s
 /// axis, for [`AnalyticSupport::on_form`] to carry a cylinder or cone support's numbers on
 /// where the parametrisation the recogniser ([`Cone::is_nurb_surface_cone`]) gives does not
@@ -2558,12 +2470,20 @@ fn sweep_about(
 ///   of under 180 degrees keeps on its own side). The cone is inside out where the two
 ///   disagree, and its STEP z is then against the linear direction, so that the sweep always
 ///   turns counter-clockwise about it.
-/// - **Frame and sweep:** x is the first meridian's direction from the axis (each meridian's
-///   control points share its angle about the axis; it is read at the farthest), y is z
-///   cross x, and the sweep runs from 0 to the last meridian's angle about z (360 where the
-///   two meridians meet). The origin is the first end circle's centre in the STEP sense (the
-///   last row's for an inside-out cone), the radii and the height the end rows' distances
-///   from and along the axis.
+/// - **Frame and sweep:** x is the placement's x axis and y is z cross x, so the generator
+///   lies at the placement's angle 0, where [`Cone::make_nurb`] turns it from to the sweep's
+///   start. The sweep starts at the first meridian's angle in that frame (in `(-180, 180]`
+///   degrees) and turns to the last meridian (360 where the two meridians meet); each
+///   meridian's control points share its angle about the axis, and it is read at the
+///   farthest. The angles are read about the axis, not off the recogniser's fitted circle,
+///   whose centre on a short arc is off the axis by the points' rounding over the square of
+///   the arc (2.3e-7 on a 0.1 degree arc of radius 1000), which put an end 2.3e-11 degrees
+///   short, 30 times the rounding the label's proof allows. A cone whose frame had x at the
+///   first meridian, carried onto the placement's frame turned by the start angle, had its
+///   generator turned twice and its converter off by that angle: a label whose face does not
+///   start at its frame's x axis did not stand (solidcore#3512). The origin is the first
+///   end circle's centre in the STEP sense (the last row's for an inside-out cone), the radii
+///   and the height the end rows' distances from and along the axis.
 ///
 /// Nothing is proved here: the caller proves the support's numbers on the result
 /// ([`AnalyticSupport::build`]). `None` where the form is not rational of degree 1 by 2, an
@@ -2636,11 +2556,16 @@ fn cone_conventions_on(
             .max_by(|a, b| a.length().total_cmp(&b.length()))
             .and_then(|r| r.unitize().ok())
     };
-    let (Some(x), Some(end)) = (meridian(false), meridian(true)) else {
+    let (Some(from), Some(end)) = (meridian(false), meridian(true)) else {
         return Ok(None);
     };
+    // the placement's own frame, turned to the STEP z; the sweep starts at the first
+    // meridian's angle in it and turns to the last
+    let x = placement.x_axis();
     let y = step_z.cross(x);
-    let mut sweep = det::atan2(end.dot(y), end.dot(x)) * 180.0 / PI;
+    let start = det::atan2(from.dot(y), from.dot(x)) * 180.0 / PI;
+    let from_y = step_z.cross(from);
+    let mut sweep = det::atan2(end.dot(from_y), end.dot(from)) * 180.0 / PI;
     if sweep.abs() < EFF_ZERO_SQRT {
         sweep = 360.0;
     } else if sweep < 0.0 {
@@ -2654,7 +2579,17 @@ fn cone_conventions_on(
         (centre(h_first), r_first, r_last)
     };
     let mut cone = Cone::new_bounded(
-        origin, x, y, bot, top, 0.0, sweep, height, swap_uv, inside_out, false,
+        origin,
+        x,
+        y,
+        bot,
+        top,
+        start,
+        start + sweep,
+        height,
+        swap_uv,
+        inside_out,
+        false,
     );
     match cone.reparameterize(k, &form.natural_uv_domain()) {
         Ok(()) => Ok(Some(Surface::from(cone))),
