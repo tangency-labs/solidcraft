@@ -25,9 +25,10 @@
 //!   pointer input in screen points; `ui.scroll {x, y, delta}`: mouse-wheel input in
 //!   points (zooms); `ui.key {key, cmd?, shift?}`, `ui.text {text}`
 //! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?}`:
-//!   headless CPU render of the model with the current camera, in the window's theme, with the
-//!   section the viewport shows (no window needed); the ground grid and the origin's axes as the
-//!   window shows them, unless `grid` or `axes` says
+//!   render of the model with the current camera, drawn on the app's GPU device, or by the CPU
+//!   rasterizer in the web app and where the device cannot draw it (the reply's `renderer` names
+//!   which), in the window's theme, with the section the viewport shows (no window needed); the
+//!   ground grid and the origin's axes as the window shows them, unless `grid` or `axes` says
 //! - `ui.icon_audit {reset?, stop?}`: collect/drain requested icon names, resolved masters and placeholder flags;
 //! - `ui.panel_fixture {enabled?, preset?, translucency_percent?, reduced_motion?}`: opt-in synthetic content in the real panel host;
 //!   `{}` observes the current host, probe and Session without ticking or model commands

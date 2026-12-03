@@ -601,6 +601,31 @@ fn handshake_and_tools_list() {
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
         assert!(t["description"].as_str().unwrap().len() > 20, "{t}");
     }
+    // No text an agent reads in the listing (the default and the compact one) or the instructions has
+    // the run of spaces a line continuation without its `\` leaves inside a string. Tools of plugins
+    // installed on this machine are not ours to check.
+    fn texts<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+        match v {
+            Value::String(s) => out.push(s),
+            Value::Array(items) => items.iter().for_each(|item| texts(item, out)),
+            Value::Object(map) => map.values().for_each(|item| texts(item, out)),
+            _ => {}
+        }
+    }
+    let compact = crate::tool_definitions_with(crate::Options { compact: true, ..Default::default() });
+    let mut listed = vec![init["result"]["instructions"].as_str().unwrap()];
+    for t in tools["result"]["tools"].as_array().unwrap().iter().filter(|t| t.get("plugin").is_none()).chain(&compact) {
+        texts(t, &mut listed);
+    }
+    for text in listed {
+        assert!(!text.contains("    "), "a run of spaces in {text:?}");
+    }
+    // Headless pictures are drawn on a GPU, by the CPU rasterizer only where no GPU driver can draw
+    // them or SOLIDCRAFT_GPU=cpu (#1555), and the reply names what drew them: the description says
+    // so, not that each is a CPU render.
+    let screenshot = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "screenshot").unwrap();
+    let described = screenshot["description"].as_str().unwrap();
+    assert!(!described.contains("CPU render") && described.contains("on a GPU") && described.contains("`renderer`"), "{described}");
 
     let cmds = tool(&mut s, "list_commands", json!({"filter": "fillet"}));
     assert!(cmds.as_array().unwrap().iter().any(|c| c["id"] == "solid.fillet"), "{cmds}");
