@@ -275,7 +275,7 @@ fn physical_material_panel_reviews_saved_si_card_without_changing_the_design() {
 
 #[test]
 fn appearance_is_dense_and_preserves_color_opacity_and_targets() {
-    form("appearance.assign", &["Objects", "Apply To", "Colour", "Opacity", "Library", "Search"]);
+    form("appearance.assign", &["Bodies", "Apply To", "Colour", "Opacity", "Library", "Search"]);
     let mut h = fixture();
     h.app.run("appearance.assign", json!({"bodies":["Body1"],"color":"#336699","opacity":0.123456})).unwrap();
     h.app.start("appearance.assign");
@@ -816,6 +816,30 @@ fn physical_editor(h: &mut Harness) -> &mut crate::material_editor::Editor {
     editor
 }
 
+#[test]
+fn material_card_delete_keeps_sources_until_their_last_property_is_removed() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1800}));
+    h.app.start("material.assign");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"material:new"}})).unwrap();
+    let draft = physical_editor(&mut h).draft.as_mut().unwrap();
+    draft.card_enabled = true;
+    draft.card.add_property("density", &draft.density);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}", crate::tr!("material.editor.sources"))}})).unwrap();
+    h.frames(2);
+    let source_delete = "physical:source:source-1:remove";
+    assert!(scenario::handle_at(source_delete).is_none());
+    h.step(&json!({"click":{"handle":"physical:property:density:remove"}})).unwrap();
+    h.frames(2);
+    let card = &physical_editor(&mut h).draft.as_ref().unwrap().card;
+    assert!(card.properties.is_empty());
+    assert_eq!(card.sources.len(), 1);
+    h.step(&json!({"click":{"handle":source_delete}})).unwrap();
+    assert!(physical_editor(&mut h).draft.as_ref().unwrap().card.sources.is_empty());
+}
+
 fn physical_type(h: &mut Harness, field: &str, text: &str) {
     h.step(&json!({"click":{"handle":format!("material:field:{field}")}})).unwrap();
     h.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -954,6 +978,19 @@ fn complete_physical_card() -> serde_json::Value {
             {"id":"analytic","title":"Original analytic constants","kind":"user_supplied","license":null,"reference":null},
             {"id":"retained","title":"Unused original source retained exactly","kind":"illustrative","license":"MIT","reference":"fixture:unused"}],
         "properties":properties})
+}
+
+#[test]
+fn elasticity_models_keep_independent_draft_constants() {
+    let mut draft = crate::material_editor::PropertyDraft::empty("elasticity", String::new());
+    draft.values = vec!["200e9".into(), "0.3".into()];
+    draft.set_elasticity_model(true);
+    assert_eq!(draft.values, vec![""; 9]);
+    draft.values[0] = "90e9".into();
+    draft.set_elasticity_model(false);
+    assert_eq!(draft.values, ["200e9", "0.3"]);
+    draft.set_elasticity_model(true);
+    assert_eq!(draft.values[0], "90e9");
 }
 
 #[test]
