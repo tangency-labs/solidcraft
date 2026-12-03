@@ -1006,6 +1006,56 @@ pub fn with_body<T: Answer>(
     })
 }
 
+/// [`with_body`] for an edit that proves its input and its result (a [`crate::Contract::Proved`]
+/// call): `f` gets, beside the B-rep, the proof and template the body held
+/// ([`crate::body::Proof`], for [`crate::body::Expect::of_held`] to take where it stands
+/// instead of proving the input again), and a slot for the proof of the B-rep it leaves (its
+/// result contract's, [`crate::body::finish_proved`]; or the one it was given, for an edit that
+/// leaves the B-rep as it was), which the body keeps when the edit is kept, so the next
+/// operation on it is not made to prove it again. Everything else is
+/// [`with_body`]'s: the snapshot put back on a refusal, a failure, a cancellation or a panic
+/// (and then no proof is kept), a failure reported as any call's is.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn with_body_proof<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(
+        &mut Kernel,
+        &mut Brep,
+        crate::body::Proof,
+        &mut crate::body::Proof,
+    ) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let mut b = body.lock();
+        let (brep, proof) = b.take_proof();
+        let mut made = crate::body::Proof::default();
+        let log_before = k.blend_face_log.clone();
+        let mut committed = false;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            brep.with_rollback(
+                |br| f(k, br, proof, &mut made),
+                |result| {
+                    committed = kept(result);
+                    committed
+                },
+            )
+        }));
+        if !committed || r.is_err() {
+            k.blend_face_log = log_before;
+        } else {
+            b.keep_proof(made);
+        }
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    })
+}
+
 /// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
 /// structure the body keeps for ray fires ([`crate::body::RayCache`]), which this call leaves
 /// in place where [`with_body`]'s mutable access drops it. Everything else is [`with_body`]'s:

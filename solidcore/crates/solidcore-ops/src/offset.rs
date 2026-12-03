@@ -33,16 +33,16 @@ use solidcore::offset::offset_executive::p2::{
 };
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
 use solidcore::offset::thin_features::shell_brep;
-use solidcore::offset::wall_room::{shell_wall_room, WallRoom};
+use solidcore::offset::wall_room::{shell_wall_room, shell_wall_room_of_proved, WallRoom};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_closed, finish_under, Body, Contract, Expect, Proof};
+use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status as kernel_status;
 use crate::order::{self, Order};
-use crate::session::{read_body, with_body};
+use crate::session::{read_body, with_body, with_body_proof};
 use crate::{Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
 use solidcore::offset::draft::drafted_through;
@@ -463,23 +463,45 @@ fn shell_brep_full(
 /// a cavity shown (or nothing offset) goes on; none shown is [`Error::NoRoom`]; a face the
 /// test cannot measure is [`Error::Unsupported`].
 fn room(k: &mut Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> solidcore::Result<Result<()>> {
-    Ok(match shell_wall_room(k, b, open, wall)? {
+    Ok(room_answer(shell_wall_room(k, b, open, wall)?))
+}
+
+/// [`room`] for a body the caller has just proved a valid solid facing out (an [`Expect`]
+/// made under [`Contract::Proved`] that is a solid's, `b` unchanged since): the room test does
+/// not prove it again ([`shell_wall_room_of_proved`]).
+fn room_of_proved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> solidcore::Result<Result<()>> {
+    Ok(room_answer(shell_wall_room_of_proved(k, b, open, wall)?))
+}
+
+/// The room test's answer as an operation's.
+fn room_answer(room: WallRoom) -> Result<()> {
+    match room {
         WallRoom::Room { .. } | WallRoom::NoWalls => Ok(()),
         WallRoom::NotShown => Err(Error::NoRoom),
         WallRoom::Unmeasurable { .. } => Err(Error::Unsupported(
             "a face whose surface the room test cannot measure",
         )),
-    })
+    }
 }
 
-/// Puts `made` in `b`'s place once it meets `expect`.
-fn replace(
+/// Puts `made` in `b`'s place once it meets `expect`, with the proof the result contract made
+/// on it put in `kept`, for the body to keep ([`with_body_proof`]).
+fn replace_keeping(
     k: &mut Kernel,
     b: &mut Brep,
     made: Brep,
     expect: Expect,
+    kept: &mut Proof,
 ) -> solidcore::Result<Result<()>> {
-    Ok(finish(k, made, expect)?.map(|r| *b = r))
+    Ok(finish_proved(k, made, expect)?.map(|(r, outward)| {
+        *b = r;
+        *kept = Proof::proved(outward);
+    }))
 }
 
 /// Puts `made` in `b`'s place once it meets `expect` under the plain call's contract
@@ -526,15 +548,13 @@ pub fn shell_with(
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    with_body("SmApiShellBrepFull", body, |k, b| {
+    with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         let open = match faces_of(b, order, open) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-        let expect = match contract {
-            Contract::Proved => Expect::of(k, b)?,
-            Contract::Closed => Expect::under(k, b, Proof::default(), Contract::Closed)?,
-        };
+        // (the input's proof taken where the body holds one that stands)
+        let expect = Expect::under(k, b, proof, contract)?;
         // a closed manifold body that is no solid (facing in, or invalid) has no inside the
         // room test can read off its faces
         if is_manifold_solid(b)? && !expect.solid() {
@@ -546,13 +566,18 @@ pub fn shell_with(
         )]
         let inward = -thickness;
         if thickness < 0.0 && expect.solid() {
-            if let Err(e) = room(k, b, &open, inward)? {
+            // a solid's expect under the proved contract proved the input just now
+            let room = match contract {
+                Contract::Proved => room_of_proved(k, b, &open, inward)?,
+                Contract::Closed => room(k, b, &open, inward)?,
+            };
+            if let Err(e) = room {
                 return Ok(Err(e));
             }
         }
         match shell_brep_full(k, b, thickness, &open) {
             Ok(made) => match contract {
-                Contract::Proved => replace(k, b, made, expect),
+                Contract::Proved => replace_keeping(k, b, made, expect, kept),
                 Contract::Closed => replace_closed(k, b, made, expect),
             },
             Err(e) => Ok(Err(status(e, &in_order(order)))),
@@ -577,12 +602,12 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
-    with_body("OffsetFaces", body, |k, b| {
+    with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-        let expect = Expect::of(k, b)?;
+        let expect = Expect::of_held(k, b, proof)?;
         // a solid facing out: a manifold body facing in has no inside to move faces into
         if !expect.solid() {
             return Ok(Err(Error::Argument));
@@ -611,7 +636,7 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
             ));
         }
         let moved = std::mem::take(b);
-        replace(k, b, moved, expect)
+        replace_keeping(k, b, moved, expect, kept)
     })?
 }
 
@@ -640,11 +665,11 @@ pub fn transform_face(
         angle,
     )
     .map_err(|_| Error::Argument)?;
-    with_body("TransformFace", body, |k, b| {
+    with_body_proof("TransformFace", body, |k, b, proof, kept| {
         if !b.face_list().contains(&picked) {
             return Ok(Err(Error::Argument));
         }
-        let expect = Expect::of(k, b)?;
+        let expect = Expect::of_held(k, b, proof)?;
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
@@ -657,7 +682,7 @@ pub fn transform_face(
             return Ok(Err(status(e, &in_order(order))));
         }
         let moved = std::mem::take(b);
-        Ok(replace(k, b, moved, expect)?.map(|()| true))
+        Ok(replace_keeping(k, b, moved, expect, kept)?.map(|()| true))
     })?
 }
 
@@ -737,10 +762,10 @@ pub fn offset_sheet(body: &Body, distance: f64) -> Result<()> {
     if !distance_ok(distance) {
         return Err(Error::Argument);
     }
-    with_body("SmApiOffsetBrepFull", body, |k, b| {
-        let expect = Expect::of(k, b)?;
+    with_body_proof("SmApiOffsetBrepFull", body, |k, b, proof, kept| {
+        let expect = Expect::of_held(k, b, proof)?;
         match offset_brep_simple(k, b, offset_options(distance)) {
-            Ok(made) => replace(k, b, made, expect),
+            Ok(made) => replace_keeping(k, b, made, expect, kept),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
@@ -949,12 +974,12 @@ pub fn draft_with(
     {
         return Err(Error::Argument);
     }
-    with_body("Draft", body, |k, b| {
+    with_body_proof("Draft", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        let expect = Expect::under(k, b, proof, contract)?;
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
@@ -1011,7 +1036,12 @@ pub fn draft_with(
             return Ok(Err(Error::NoEffect));
         }
         let drafted = std::mem::take(b);
-        Ok(finish_under(k, drafted, expect, contract)?.map(|(r, _)| *b = r))
+        Ok(
+            finish_under(k, drafted, expect, contract)?.map(|(r, outward)| {
+                *b = r;
+                *kept = Proof::proved(outward);
+            }),
+        )
     })?
 }
 
