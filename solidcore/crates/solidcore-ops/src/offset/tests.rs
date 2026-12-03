@@ -6130,6 +6130,82 @@ mod drafts {
         }
     }
 
+    /// #18252: the report's three parts, each with a notch r 1.2 about (0, 10) from z = 40 up
+    /// through its rim, their sides drafted 3 degrees about z = 0, leaning in, build. The
+    /// frustum r 25 at z = 0 to r 10 at z = 50 drafts to r = 25 - k z, k = tan(atan(0.3) +
+    /// 3 degrees), inside the notch's 8.8 above z = 16.2 / k = 45.25: the notch is left as a
+    /// bite in the side between z = 40 and 45.25, and the body is the drafted frustum,
+    /// pi h / 3 (25^2 + 25 r + r^2) with r = 25 - 50 k, less the integral over z of the area
+    /// the side's section, a disc of radius 25 - k z, shares with the notch's (Simpson's rule
+    /// over 40 <= z <= 16.2 / k): 44645.6729051. The cylinder r 10 drafts to r = 10 - s z and
+    /// the 20 x 20 block, all four sides drafted, to (20 - 2 s z)^2, s = tan 3 degrees: both
+    /// are 10 - 40 s = 7.904 from the axis at the notch's floor, inside 8.8, so the notch is
+    /// passed whole and the bodies are the drafted cylinder, pi (100 h - 10 s h^2 + s^2 h^3 / 3)
+    /// = 11951.391778173, and the drafted block, a^2 h - 2 a s h^2 + (4/3) s^2 h^3 =
+    /// 15216.984626593 (h = 50, a = 20). The notch's edges on the top go, and its wall is cut
+    /// back to where the drafted side meets it (on the frustum) or goes (on the others).
+    #[test]
+    #[ignore = "#18252: the build is not there yet (each draft is refused naming the notch's wall)"]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+    fn the_reports_parts_drafted_past_a_notch_in_their_rims_build_to_their_closed_forms() {
+        // tan(atan(0.3) + 3 degrees)
+        const K: f64 = 0.358_036_955_809_613_87;
+        all_fixes();
+        let notched = |base: crate::Body| {
+            let notch = make_cylinder([0.0, 10.0, 40.0], 1.2, 10.0).unwrap();
+            crate::boolean::boolean(base, notch, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let (h, a, s) = (50.0, 20.0, TAN_THREE);
+        let top = 25.0 - h * K;
+        let frustum = PI * h / 3.0 * (25.0 * 25.0 + 25.0 * top + top * top);
+        let (z0, z1, n) = (40.0, 16.2 / K, 200_000);
+        let dz = (z1 - z0) / f64::from(n);
+        let mut bite = 0.0;
+        let mut odd = false;
+        for i in 0..=n {
+            let w = if i == 0 || i == n {
+                1.0
+            } else if odd {
+                4.0
+            } else {
+                2.0
+            };
+            odd = !odd;
+            bite += w * super::discs_overlap(25.0 - K * (z0 + f64::from(i) * dz), 1.2, 10.0);
+        }
+        let bite = bite * dz / 3.0;
+        let cone = frustum - bite;
+        assert!((cone - 44645.6729051).abs() < 1e-6, "{cone}");
+        let cylinder = PI * (100.0 * h - 10.0 * s * h * h + s * s * h * h * h / 3.0);
+        assert!((cylinder - 11951.391778173).abs() < 1e-8, "{cylinder}");
+        let block = a * a * h - 2.0 * a * s * h * h + 4.0 / 3.0 * s * s * h * h * h;
+        assert!((block - 15216.984626593).abs() < 1e-8, "{block}");
+        for (part, want) in [("frustum", cone), ("cylinder", cylinder), ("block", block)] {
+            let b = notched(match part {
+                "frustum" => make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap(),
+                "cylinder" => make_cylinder([0.0; 3], 10.0, 50.0).unwrap(),
+                _ => make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 50.0]).unwrap(),
+            });
+            let o = order(&b);
+            let faces = match part {
+                "block" => vec![
+                    side(&b, &o, 0, -10.0),
+                    side(&b, &o, 0, 10.0),
+                    side(&b, &o, 1, -10.0),
+                    side(&b, &o, 1, 10.0),
+                ],
+                "frustum" => vec![face(&b, &o, |bx| bx.max().x > 24.0 && bx.max().z > 49.0)],
+                _ => vec![face(&b, &o, |bx| bx.max().x > 9.9 && bx.max().z > 49.0)],
+            };
+            draft(&b, &o, &faces, [0.0; 3], Z, Z, THREE).unwrap_or_else(|e| panic!("{part}: {e}"));
+            assert!(b.is_manifold_solid().unwrap(), "{part}");
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{part}: {got} vs {want}");
+        }
+    }
+
     /// A finite radial removal leaves an overhang above the fixed top plane and
     /// removes a shallow blind hole wholly outside the new conical wall.
     #[test]
