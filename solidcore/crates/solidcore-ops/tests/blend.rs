@@ -14065,7 +14065,7 @@ fn two_distance_and_angle_chamfers_on_revolved_plane_cone_edge() {
 /// lies beside the sphere's seam meridian and the round failed ("failure to calculate
 /// intersection of fillet surface with side face"); 20 and 45 degrees further on it built, both
 /// to 29.823861188 (0.53.0 and main 23ccfa4da2). All three build valid, to that volume and to
-/// each other's.
+/// each other's; and the one beside the seam, its sphere's seam left turned, takes a cut after it.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's turn of the picks, not ops geometry
 fn a_cut_sphere_s_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere() {
@@ -14135,6 +14135,18 @@ fn a_cut_sphere_s_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_else
         let v = volume(&part);
         assert!((v - 29.823_861_188).abs() < 1e-6, "turned {turn}: {v}");
         volumes.push(v);
+        // beside the seam the sphere's seam is left turned into the notch's gap: the body takes
+        // the next operation as any other, here a unit cube cut from its middle (wholly inside
+        // it, so it takes off exactly 1)
+        if turn == 0.0 {
+            let cube = make_box([-0.5, -0.5, -0.5], [1.0, 1.0, 1.0]).unwrap();
+            let cut =
+                solidcore_ops::boolean::boolean(part, cube, solidcore_ops::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+            assert!((volume(&cut) - (v - 1.0)).abs() < 1e-6, "{}", volume(&cut));
+        }
     }
     for v in &volumes {
         assert!(rel(*v, volumes[0]) < 1e-9, "{volumes:?}");

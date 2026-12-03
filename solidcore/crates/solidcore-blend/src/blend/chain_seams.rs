@@ -21,17 +21,20 @@
 //! again, and the blend's rails then carry coincident control points where the chain crosses
 //! the surface's u knot lines. Those faces keep the refusal they have without the turn.
 //!
-//! A sphere (solidcraft#25576): a cut sphere's rim rounded on to a notch whose side lies beside
-//! the sphere's seam ends the notch's round on the sphere across the seam, where the round's end
-//! curve on the sphere (the fillet surface's intersection with it) has no one piece through both
-//! its ends ("failure to calculate intersection of fillet surface with side face"). The seam
-//! meets no edge of the chain there; the edge of the sphere that meets the chain is the notch
-//! wall's, at the round's end. So a sphere is taken where its seam meets no chain edge or
-//! vertex, though its other edges may (the round ends on it), and turned about its axis into
-//! the widest gap the chain's arcs leave (the notch's), on the second pass only, as a
-//! cylinder's. Its seam is not put back after the blend ([`seams_back`] puts back cylinders):
-//! back at the old ruling it would cross the round's end again, as [`crate::blend::seam_pieces`]
-//! leaves its turns.
+//! A sphere, only for a round that ends on it across its seam (solidcraft#25576,
+//! [`sphere_seam_turns_off_chain`]): a cut sphere's rim rounded on to a notch whose side lies
+//! beside the sphere's seam ends the notch's round on the sphere across the seam, where the
+//! round's end curve on the sphere (the fillet surface's intersection with it) has no one piece
+//! through both its ends ("failure to calculate intersection of fillet surface with side
+//! face"). The seam meets no edge of the chain there; the edge of the sphere that meets the
+//! chain is the notch wall's, at the round's end. So a sphere is taken where its seam meets no
+//! chain edge or vertex, though its other edges may, and turned about its axis into the widest
+//! gap the chain's arcs leave (the notch's). The blend's caller makes that turn only after that
+//! failure, and keeps the pass only where its result is as sound as its input: a closed chain
+//! round a hole through a sphere, turned so, builds an invalid blend (the cone's case above), and
+//! keeps its refusal. Its seam is not put back after the blend ([`seams_back`] puts back
+//! cylinders): back at the old ruling it would cross the round's end again, as
+//! [`crate::blend::seam_pieces`] leaves its turns.
 //!
 //! | Rust                      | What                                                       |
 //! |---------------------------|------------------------------------------------------------|
@@ -119,7 +122,23 @@ pub fn seam_turns_off_chain(
     b: &mut Brep,
     chain: &[EdgeId],
 ) -> Result<Vec<(FaceId, TurnedSeam)>> {
-    chain_seam_turns(k, b, chain, false)
+    chain_seam_turns(k, b, chain, false, false)
+}
+
+/// (solidcraft#25576) The turns the spheres beside the chain `edges` take for a round that ends
+/// on one across its seam: each sphere whose seam meets no chain edge or vertex (its other edges
+/// may: the round ends on it), turned about its axis into the widest gap the chain's arcs on it
+/// leave (module docs). For a caller that has had that round fail, and keeps the pass only where
+/// its result is sound.
+///
+/// # Errors
+/// As [`seam_turns_off_chain`].
+pub fn sphere_seam_turns_off_chain(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    chain_seam_turns(k, b, chain, false, true)
 }
 
 /// The same turns for a single open round, allowing unselected boundaries to
@@ -134,7 +153,7 @@ pub fn seam_turns_for_open_round(
     b: &mut Brep,
     chain: &[EdgeId],
 ) -> Result<Vec<(FaceId, TurnedSeam)>> {
-    chain_seam_turns(k, b, chain, true)
+    chain_seam_turns(k, b, chain, true, false)
 }
 
 fn chain_seam_turns(
@@ -142,6 +161,7 @@ fn chain_seam_turns(
     b: &mut Brep,
     chain: &[EdgeId],
     include_end_boundaries: bool,
+    spheres: bool,
 ) -> Result<Vec<(FaceId, TurnedSeam)>> {
     let mut faces: Vec<FaceId> = Vec::new();
     for &e in chain {
@@ -161,8 +181,10 @@ fn chain_seam_turns(
         let Some(was) = b.face(f)?.surface.clone() else {
             continue;
         };
+        // the cylinders, or (for a round ending on one) the spheres
         let sphere = matches!(was.kind(), SurfaceKind::Sphere(_));
-        if !sphere && !matches!(was.kind(), SurfaceKind::Cone(c) if c.is_cylinder()) {
+        let cylinder = matches!(was.kind(), SurfaceKind::Cone(c) if c.is_cylinder());
+        if !(if spheres { sphere } else { cylinder }) {
             continue;
         }
         let mut seamed = false;
