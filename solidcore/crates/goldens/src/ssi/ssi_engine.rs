@@ -1,6 +1,6 @@
-//! The `ssi` engine: the `ssi` crate (`crates/ssi`, a surface/surface intersection of its
+//! The `ssi` engine: the `ssi` crate (`crates/solidcore-ssi-core`, a surface/surface intersection of its
 //! own, not a port of upstream) on one corpus case, as the crate's corpus runner
-//! (`crates/ssi/src/bin/ssi_corpus_runner`) runs it. Each surface becomes the crate's exact
+//! (`crates/solidcore-ssi-core/src/bin/ssi_corpus_runner`) runs it. Each surface becomes the crate's exact
 //! patch (`ssi::shapes` for the analytic kinds, the net as given for a NURBS), the pair is
 //! intersected with `ssi::intersect_bodies`, and after the timer stops the curves are
 //! filled in to [`DENSIFY_TURN`] by `ssi::densify`. The curves are written as marched (the
@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use ::ssi::{densify, intersect_bodies, shapes, Intersection, Options, Patch};
+use ::solidcore_ssi_core::{densify, intersect_bodies, shapes, Intersection, Options, Patch};
 
 use super::case::{SsiCase, SurfaceSpec};
 use super::raw::{RawCurve, RawOutput, SM_SUCCESS};
@@ -195,6 +195,7 @@ mod tests {
     use super::*;
     use crate::ssi::geom::P3;
     use crate::ssi::score::score_case;
+    use solidcore::math::det;
 
     /// The unit sphere cut by the plane z = 0.5: one circle of radius sqrt(3)/2.
     fn sphere_plane() -> SsiCase {
@@ -202,7 +203,7 @@ mod tests {
         let pts: Vec<P3> = (0..4001)
             .map(|i| {
                 let t = std::f64::consts::TAU * f64::from(i) / 4000.0;
-                [r * t.cos(), r * t.sin(), 0.5]
+                [r * det::cos(t), r * det::sin(t), 0.5]
             })
             .collect();
         let v = json!({

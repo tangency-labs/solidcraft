@@ -1,8 +1,9 @@
 //! Construction axes, points and planes (SOLID ▸ CONSTRUCT), one test per type, against a
 //! 40 × 30 × 20 box at the origin, a cylinder, a sphere and a torus.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::{Plane, Vec3};
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -372,6 +373,15 @@ fn axis_perpendicular_to_a_face_at_a_point() {
     run(&mut s, "construct.axis.normal_to_face", json!({"face": {"face": [65, 0, 5]}, "point": {"point": [70, 0, 5]}, "name": "R"}));
     let (o, d) = axis(&s, "R");
     assert!(near(o, Vec3::new(65.0, 0.0, 5.0)) && parallel(d, Vec3::X), "{o:?} {d:?}");
+    // An origin plane or a construction plane in place of a face (#23006): square to it,
+    // from the point's foot on it.
+    run(&mut s, "construct.axis.normal_to_face", json!({"face": {"plane": "XZ"}, "point": {"point": [10, 10, 25]}, "name": "P"}));
+    let (o, d) = axis(&s, "P");
+    assert!(near(o, Vec3::new(10.0, 0.0, 25.0)) && parallel(d, Vec3::Y), "{o:?} {d:?}");
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 7, "name": "Shelf"}));
+    run(&mut s, "construct.axis.normal_to_face", json!({"face": {"plane": "Shelf"}, "point": {"point": [3, 4, 50]}, "name": "S"}));
+    let (o, d) = axis(&s, "S");
+    assert!(near(o, Vec3::new(3.0, 4.0, 7.0)) && parallel(d, Vec3::Z), "{o:?} {d:?}");
 }
 
 #[test]
@@ -399,6 +409,25 @@ fn axis_through_an_edge() {
     assert!(parallel(d, Vec3::X) && on_line(o, d, Vec3::ZERO), "{o:?} {d:?}");
     // A circular edge is not straight.
     assert!(s.execute("construct.axis.edge", &json!({"edge": {"edge": [65, 0, 10]}})).is_err());
+}
+
+#[test]
+fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
+    // A bar along X and a wall along Y, members of one Frame Member feature, so their edges share names. An axis
+    // through the wall's top near edge (along Y) is that edge, found again by its name where it was picked, not the
+    // same-named edge of the bar, which runs along X.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [100, 0, 0]]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[222.5, -200, 0], [222.5, 200, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": {"kind": "bar", "width": 45, "height": 45}, "body_name": "Frame"}));
+    let wall = s.model.state().bodies.iter().map(|b| b.body.exact_bounds().unwrap()).find(|b| b.min.x > 150.0).unwrap();
+    let at = Vec3::new(wall.min.x, 0.0, wall.max.z);
+    run(&mut s, "construct.axis.edge", json!({"edge": {"edge": [at.x, at.y, at.z]}, "name": "E"}));
+    let (o, d) = axis(&s, "E");
+    assert!(parallel(d, Vec3::Y) && on_line(o, d, at), "{o:?} {d:?}");
 }
 
 #[test]
@@ -496,6 +525,41 @@ fn point_at_edge_and_plane() {
         json!({"edge": {"edge": [20, 0, 0]}, "plane": {"plane": {"origin": [12, 0, 0], "normal": [1, 0, 0]}}, "name": "P"}),
     );
     assert!(near(point(&s, "P"), Vec3::new(12.0, 0.0, 0.0)), "{:?}", point(&s, "P"));
+}
+
+/// #25365: a sketch curve that crosses the plane once gives the point where it does.
+#[test]
+fn point_where_a_sketch_curve_crosses_a_plane() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 8], [20, -3], [30, 5]]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let x = |at: f64| json!({"plane": {"origin": [at, 0, 0], "normal": [1, 0, 0]}});
+    let sketch = s.doc.features.first().unwrap().id;
+    let curve = |id: &str| json!({"sketch": sketch, "curve": id});
+    run(&mut s, "construct.point.edge_plane", json!({"edge": curve("s1"), "plane": x(15.0), "name": "P"}));
+    let p = point(&s, "P");
+    // The spline is the cubic Bézier of its four poles; x runs evenly along it, so x = 15 is
+    // half way, where y is (0 + 3·8 + 3·(-3) + 5) / 8.
+    assert!(near(p, Vec3::new(15.0, 2.5, 0.0)), "{p:?}");
+    let refused = |s: &mut Session, edge: Value, plane: Value| {
+        s.execute("construct.point.edge_plane", &json!({"edge": edge, "plane": plane})).map_or_else(|e| e.to_string(), |v| v.to_string())
+    };
+    let twice = refused(&mut s, curve("c1"), x(50.0));
+    assert!(twice.contains("more than once"), "{twice}");
+    let none = refused(&mut s, curve("s1"), x(100.0));
+    assert!(none.contains("does not cross"), "{none}");
+    // Two of three crossings close together are still counted.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, -2.925], [10, 8.25], [20, -18.7416666666667], [30, 16.1]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let second = s.doc.features.last().unwrap().id;
+    let thrice = refused(&mut s, json!({"sketch": second, "curve": "s1"}), json!({"plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+    assert!(thrice.contains("more than once"), "{thrice}");
+    // A circle touching the plane meets it at one point.
+    run(&mut s, "construct.point.edge_plane", json!({"edge": curve("c1"), "plane": x(55.0), "name": "T"}));
+    assert!(near(point(&s, "T"), Vec3::new(55.0, 0.0, 0.0)), "{:?}", point(&s, "T"));
 }
 
 #[test]
@@ -1054,6 +1118,121 @@ fn plane_at_angle_far_numeric_axis_origin_of_an_older_design_rebuilds() {
         .to_string();
     assert!(error.contains("out of range"), "{error}");
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// The warning and error of the feature `id` after the last rebuild.
+fn feature_notes(s: &Session, id: u64) -> (Option<String>, Option<String>) {
+    let r = s.model.results.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("no result for feature {id}"));
+    (r.warning.clone(), r.error.clone())
+}
+
+/// `a` and `b` within the same-point tolerance, 1e-6 mm.
+fn same_point(a: Vec3, b: Vec3) -> bool {
+    a.dist(b) < solidcraft_geom::LINEAR_TOL
+}
+
+/// A multi-turn angle builds the plane of its remainder after whole turns. Past a million degrees
+/// the stored angle is still within 1e-9 rad of the typed one up to 1.72e8 deg
+/// (`AT_ANGLE_EXACT_LIMIT`), so the plane is the remainder's to far below the same-point
+/// tolerance here, and it builds without a warning.
+#[test]
+fn plane_at_angle_past_a_million_degrees_builds_the_plane_of_its_remainder() {
+    let mut s = Session::default();
+    let axis = json!({"origin": [10, 0, 5], "dir": [0, 1, 0]});
+    // 1000001 = 2777 * 360 + 281, 3600000 = 10000 * 360, 1e8 = 277777 * 360 + 280,
+    // 1.72e8 = 477777 * 360 + 280.
+    let cases = [
+        ("1000001 deg", "281 deg"),
+        ("-1000001 deg", "-281 deg"),
+        ("3600000 deg", "0 deg"),
+        ("-3600000 deg", "0 deg"),
+        ("1e6 deg", "280 deg"),
+        ("1e7 deg", "280 deg"),
+        ("1e8 deg", "280 deg"),
+        ("1.72e8 deg", "280 deg"),
+    ];
+    for (idx, (angle, remainder)) in cases.into_iter().enumerate() {
+        let big = run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": axis, "angle": angle, "name": format!("Big{idx}")}));
+        run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": axis, "angle": remainder, "name": format!("Rem{idx}")}));
+        let big_id = big["feature"].as_u64().unwrap();
+        assert_eq!(feature_notes(&s, big_id), (None, None), "{angle}");
+        let (got, want) = (plane(&s, &format!("Big{idx}")), plane(&s, &format!("Rem{idx}")));
+        assert!(
+            same_point(got.origin, want.origin) && same_point(got.x, want.x) && same_point(got.y, want.y),
+            "{angle} vs {remainder}: {got:?} vs {want:?}"
+        );
+    }
+}
+
+/// An angle too large for its stored value to stand for the typed one (past 1.72e8 deg) builds
+/// the plane it always built, as an older design holds it too, and says so with the angle. Only
+/// a value that is not a finite number is refused.
+#[test]
+fn plane_at_angle_too_large_to_be_exact_builds_as_before_and_warns() {
+    use solidcraft_doc::{Document, expr::Kind};
+    let mut s = Session::default();
+    let vals = std::collections::BTreeMap::new();
+    // About world Y through the origin, XY's x axis turns to (cos a, 0, -sin a) and y stays Y:
+    // the plane as it was built before this check, from the stored angle `a`.
+    let as_before = |angle: &str| {
+        let a = Document::eval_in(&vals, angle, Kind::Angle).unwrap();
+        (Vec3::ZERO, Vec3::new(a.cos(), 0.0, -a.sin()), Vec3::Y)
+    };
+    let cases = [
+        ("1e308 deg", "1.000e308 deg"),
+        ("-1e308 deg", "-1.000e308 deg"),
+        ("1e308 rad", "1.000e308 rad"),
+        ("1e9 deg", "1.000e9 deg"),
+        ("1.721e8 deg", "1.721e8 deg"),
+    ];
+    for (idx, (angle, shown)) in cases.into_iter().enumerate() {
+        for direction_only in [false, true] {
+            let name = format!("Huge{idx}{}", if direction_only { "D" } else { "" });
+            let mut params = json!({"base": "XY", "axis": "Y", "angle": angle, "name": name});
+            if direction_only {
+                params["direction_only"] = json!(true);
+            }
+            let id = run(&mut s, "construct.plane.at_angle", params)["feature"].as_u64().unwrap();
+            let (warning, error) = feature_notes(&s, id);
+            assert_eq!(error, None, "{angle}");
+            let warning = warning.unwrap_or_else(|| panic!("{angle}: no warning"));
+            assert!(warning.contains("too large to be held exactly") && warning.contains(shown), "{angle}: {warning}");
+            let (origin, x, y) = as_before(angle);
+            let got = plane(&s, &name);
+            assert!(same_point(got.origin, origin) && same_point(got.x, x) && same_point(got.y, y), "{name} {angle}: {got:?}");
+        }
+    }
+
+    // A design saved with such an angle opens and rebuilds to the same planes and warnings.
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    for f in s.doc.features.iter() {
+        assert_eq!(feature_notes(&reopened, f.id), feature_notes(&s, f.id), "{}", f.name);
+        let (a, b) = (plane(&reopened, &f.name), plane(&s, &f.name));
+        assert!(same_point(a.origin, b.origin) && same_point(a.x, b.x) && same_point(a.y, b.y), "{}: {a:?} vs {b:?}", f.name);
+    }
+
+    // A parameter edited past the limit: the edit goes through, the plane and what is built on
+    // it rebuild, and the plane warns with the value the parameter now has.
+    run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "45 deg"}));
+    let tilt =
+        run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "Y", "angle": "tilt", "name": "Tilt"}))["feature"].as_u64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "Tilt", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Y", "angle": "360 deg", "body_name": "Turned"}));
+    assert_eq!(feature_notes(&s, tilt), (None, None));
+    run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "1e308 deg"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let warning = feature_notes(&s, tilt).0.unwrap_or_else(|| panic!("Tilt: no warning"));
+    assert!(warning.contains("1.000e308 deg") && warning.contains("past 1.720e8 deg") && warning.contains("1e-9 rad"), "{warning}");
+
+    // Not a finite number: refused, the design unchanged.
+    for angle in ["1e308 rad * 10", "-1e308 rad * 10"] {
+        let before = s.doc.to_json();
+        let error = s.execute("construct.plane.at_angle", &json!({"base": "XY", "axis": "Y", "angle": angle})).unwrap_err().to_string();
+        assert!(error.contains("finite"), "{angle}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{angle}");
+    }
 }
 
 /// A construction plane named like an origin plane, as an older saved design can hold.
@@ -1759,4 +1938,55 @@ fn spherical_cap_face_centre_snaps_to_sphere_centre_not_circular_rim_edge() {
     let pt = point(&s, "SphereCentre");
     assert!(near(pt, Vec3::new(0.0, 0.0, 0.0)), "expected sphere centre (0, 0, 0), got {:?}", pt);
     assert!((pt.z - 6.0).abs() > 1.0, "incorrectly snapped to rim circle centre (0, 0, 6)");
+}
+
+#[test]
+fn an_axis_of_planes_a_hair_from_parallel_refuses_as_parallel() {
+    let mut s = part();
+    let b = json!({"plane": {"origin": [0, 0, 10], "normal": [0, 2e-9, 1]}});
+    let error = s.execute("construct.axis.two_planes", &json!({"a": "XY", "b": b})).unwrap_err().to_string();
+    assert!(error.contains("the planes are parallel"), "{error}");
+}
+
+/// Two planes a degree apart, facing one way, take the midplane of their normals, the one that
+/// tends to their parallel midplane (not the difference of the normals, which is about -Y).
+#[test]
+fn a_midplane_of_planes_facing_one_way_follows_their_parallel_midplane() {
+    let mut s = Session::default();
+    let (sin, cos) = (1.0_f64.to_radians().sin(), 1.0_f64.to_radians().cos());
+    run(&mut s, "construct.plane.midplane", json!({"a": "XY", "b": {"plane": {"origin": [0, 0, 10], "normal": [0, sin, cos]}}, "name": "M"}));
+    let m = plane(&s, "M");
+    let half = 0.5_f64.to_radians();
+    assert!(parallel(m.normal(), Vec3::new(0.0, half.sin(), half.cos())), "{m:?}");
+}
+
+/// A plane turned about an axis turns its frame with it: a quarter turn about Y takes x to -Z and keeps y.
+#[test]
+fn a_plane_at_an_angle_keeps_turning_its_frame() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "construct.plane.at_angle",
+        json!({"base": "XY", "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "angle": "90 deg", "name": "Turned"}),
+    );
+    let t = plane(&s, "Turned");
+    assert!(near(t.x, Vec3::new(0.0, 0.0, -1.0)) && near(t.y, Vec3::Y), "{t:?}");
+}
+
+/// A spline edge has no centre: the centre is refused as not circular, not fitted to its drawn points.
+#[test]
+fn the_centre_of_a_spline_edge_is_refused_not_fitted() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+    let cubic = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 0], [20, 0], [30, 30]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Curve", "curves": [cubic], "distance": 10, "body_name": "Wall"}));
+    // The bottom edge of the wall is the cubic itself (y = x³/900 at z = 0).
+    let error =
+        s.execute("construct.point.center", &json!({"of": {"edge": [15, 3.75, 0]}, "name": "C"})).expect_err("a spline has no centre").to_string();
+    assert!(error.contains("the edge is not circular"), "{error}");
+    assert!(construction_points(&s).iter().all(|p| p.1 != "C"));
 }

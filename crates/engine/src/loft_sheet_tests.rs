@@ -1,7 +1,8 @@
 //! A loft between straight sections has planar side faces, so a lofted duct converts to sheet
 //! metal (#13331).
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 

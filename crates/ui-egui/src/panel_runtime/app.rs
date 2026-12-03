@@ -67,6 +67,8 @@ pub struct AppPanelRuntime {
     fit_window: Option<(InstanceId, std::time::Instant)>,
     host: Option<WorkspacePanelHost>,
     last_tick_frame: Option<u64>,
+    /// The `timeline_2d` preference as the last tick saw it: a change asks the bottom History to rise or lower.
+    pub(super) timeline_2d_seen: Option<bool>,
     detached_content: crate::semantic_content::Detached,
     last_error: Option<PanelError>,
     sync_error: Option<PanelError>,
@@ -94,6 +96,7 @@ impl AppPanelRuntime {
             fit_window: None,
             host: None,
             last_tick_frame: None,
+            timeline_2d_seen: None,
             detached_content: Default::default(),
             last_error: None,
             sync_error: None,
@@ -636,7 +639,7 @@ impl AppPanelRuntime {
                     Ok(false) => return Ok(()),
                     Err(reason) => {
                         self.recover_unopened_window(&app.session, host, &section)?;
-                        app.set_status(solidcraft_ui_text::tr(super::rule_key(reason.rule)).to_owned(), true);
+                        app.set_status(solidcraft_ui_text::tr_by_id(super::rule_key(reason.rule)).to_owned(), true);
                         return Err(reason);
                     }
                     Ok(true) => {
@@ -651,7 +654,16 @@ impl AppPanelRuntime {
                             let _blur = content.app.blur.begin(ui.ctx());
                             let before = crate::semantic_content::presented_owners(content.app);
                             let painted = solidcraft_ui_registry::isolated(|| {
-                                super::paint_native_window(&mut self.runtime, &mut services, &mut content, &host, &section, ui, enabled)
+                                let action =
+                                    super::paint_native_window(&mut self.runtime, &mut services, &mut content, &host, &section, ui, enabled)?;
+                                if enabled
+                                    && !matches!(action, Some(WindowAction::Redock))
+                                    && ui.input(|input| input.viewport().visible() != Some(false))
+                                {
+                                    // Draw outside the panel body so its modal also works for a collapsed card.
+                                    content.finish_native_window(active, action.as_ref(), ui.ctx());
+                                }
+                                Ok(action)
                             });
                             // A window dropped before its panel measured its content fits
                             // it once measured, as the app's side cards do.
@@ -844,6 +856,10 @@ impl AppPanelRuntime {
     pub fn host(&self) -> Option<&WorkspacePanelHost> {
         self.host.as_ref()
     }
+    #[cfg(test)]
+    pub(crate) fn host_mut(&mut self) -> Option<&mut WorkspacePanelHost> {
+        self.host.as_mut()
+    }
     pub fn enable_host(&mut self, options: HostOptions) -> PanelResult<()> {
         self.runtime.require_live()?;
         if self.host.is_some() {
@@ -933,6 +949,9 @@ impl AppPanelRuntime {
                     )?;
                 }
                 Err(reason) => {
+                    if reason.rule != Rule::NoSpace {
+                        log::warn!("saved panel layouts could not be placed ({:?}: {}); they are kept as they were", reason.rule, reason.detail);
+                    }
                     if let Some(state) = &mut self.preferences {
                         state.failed = true;
                         state.failed_environment = environment;
@@ -1039,7 +1058,9 @@ impl AppPanelRuntime {
         self.refresh_metrics()?;
         let mut services = self.services.services();
         if let Some(host) = &mut self.host {
-            host.finish(ui, &mut self.runtime, self.native.as_mut(), &mut services, &mut CatalogueLayoutStore(self.catalogue.as_mut()))
+            let mut finish =
+                || host.finish(ui, &mut self.runtime, self.native.as_mut(), &mut services, &mut CatalogueLayoutStore(self.catalogue.as_mut()));
+            if let Some(state) = &self.production { state.with_widget_actions(finish) } else { finish() }
         } else {
             Ok(())
         }
@@ -1284,19 +1305,32 @@ impl crate::SolveApp {
         super::production::refresh_production(self)?;
         // Parse even without a runtime: hostile/unknown fields never become a
         // misleading capability success or reach the document command path.
-        match self.panel_runtime.as_mut() {
+        let reply = match self.panel_runtime.as_mut() {
             Some(integration) => integration.command(&self.session, id, params),
             None => {
                 commands::parse_command(id, params)?;
                 Err(error(Rule::Capability, "application panel runtime is not enabled"))
             }
+        }?;
+        if matches!(id, "layout.reset" | "layout.apply") {
+            super::production::after_layout_replace(self, id == "layout.reset")?;
         }
+        Ok(reply)
     }
     pub fn run_panel_batch(&mut self, steps: &[serde_json::Value]) -> PanelResult<serde_json::Value> {
-        self.panel_runtime
+        let reply = self
+            .panel_runtime
             .as_mut()
             .ok_or_else(|| error(Rule::Capability, "application panel runtime is not enabled"))?
-            .command_batch(&self.session, steps)
+            .command_batch(&self.session, steps)?;
+        let reset =
+            steps.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(serde_json::Value::as_str) == Some("layout.reset"));
+        let applied = reset
+            || steps.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(serde_json::Value::as_str) == Some("layout.apply"));
+        if applied {
+            super::production::after_layout_replace(self, reset)?;
+        }
+        Ok(reply)
     }
     pub fn enable_universal_panel_host(&mut self, options: HostOptions) -> PanelResult<()> {
         self.panel_runtime.as_mut().ok_or_else(|| error(Rule::Lifecycle, "enable a panel runtime before its host"))?.enable_host(options)
@@ -1374,7 +1408,7 @@ impl crate::SolveApp {
     }
 }
 
-pub(super) fn ensure_production(app: &mut crate::SolveApp) -> PanelResult<()> {
+pub(crate) fn ensure_production(app: &mut crate::SolveApp) -> PanelResult<()> {
     if app.panel_runtime.is_none() {
         super::production::enable_production(app)?;
     }
@@ -1422,7 +1456,7 @@ fn window_size(size: Size, (min, max): (Size, Size)) -> Size {
 
 pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
     if let Err(reason) = ensure_production(app) {
-        app.set_status(solidcraft_ui_text::tr(super::rule_key(reason.rule)).to_owned(), true);
+        app.set_status(solidcraft_ui_text::tr_by_id(super::rule_key(reason.rule)).to_owned(), true);
         if let Some(integration) = &mut app.panel_runtime {
             integration.last_error = Some(reason);
         }
@@ -1430,9 +1464,11 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
     if app.panel_runtime.as_ref().is_some_and(|integration| integration.last_tick_frame == Some(ctx.cumulative_frame_nr())) {
         return;
     }
+    crate::plugin_workspaces::tick(app, ctx);
     let plugin_error = super::plugin::sync(app).err();
     let production_error = super::production::drain_production_actions(app)
         .and_then(|()| super::production::sync_production_visibility(app))
+        .and_then(|()| super::production::sync_timeline_view(app))
         .and_then(|()| super::production::refresh_production(app))
         .err();
     if let Some(integration) = &mut app.panel_runtime {
@@ -1442,6 +1478,7 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
     let direction = crate::i18n::panel_direction(&app.preferences.language);
     // The Browser's search field takes its title's place while it is open (#1634).
     let browser_header = crate::browser_search::bar_shown(app).then(crate::browser_search::header_min_width);
+    let history_row = app.panel_runtime.as_ref().map_or((false, false), super::production::history_row);
     if let Some(integration) = &mut app.panel_runtime {
         let frame = ctx.cumulative_frame_nr();
         if integration.last_tick_frame == Some(frame) {
@@ -1453,11 +1490,16 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
             && let Some(host) = &mut integration.host
         {
             host.set_header_action_visible(InstanceId("history".into()), ControlId("play".into()), app.preferences.history_play_button);
-            // The 2D Timeline shows only at the bottom: a History on the left has no switch.
-            let view = ControlId(super::production::TIMELINE_VIEW.into());
-            host.set_header_action_visible(InstanceId("history".into()), view.clone(), !app.preferences.timeline_left);
-            for instance in ["history", "timeline-2d"] {
-                host.set_header_action_trailing(InstanceId(instance.into()), view.clone());
+            // The chevron raises the bottom row to the 2D Timeline and lowers it again; a History in a side column has neither.
+            let history = InstanceId("history".into());
+            for (action, shown) in [
+                (super::production::TIMELINE_EXPAND, history_row.0 && !history_row.1),
+                (super::production::TIMELINE_COLLAPSE, history_row.0 && history_row.1),
+                (super::production::TIMELINE_SETTINGS, history_row.0 && history_row.1),
+            ] {
+                let action = ControlId(action.into());
+                host.set_header_action_visible(history.clone(), action.clone(), shown);
+                host.set_header_action_trailing(history.clone(), action);
             }
             host.set_header_content(InstanceId("browser".into()), browser_header);
             // The open search box holds the magnifier.
@@ -1499,7 +1541,7 @@ pub(crate) fn show_desktop_windows(app: &mut crate::SolveApp, ctx: &egui::Contex
     let shown = integration.show_desktop_windows(app, ctx, enabled, &mut drawn);
     crate::context_menu::close_unshown_window(app, &drawn);
     if let Err(reason) = shown {
-        app.set_status(solidcraft_ui_text::tr(super::rule_key(reason.rule)).to_owned(), true);
+        app.set_status(solidcraft_ui_text::tr_by_id(super::rule_key(reason.rule)).to_owned(), true);
         integration.last_error = Some(reason);
     }
     app.panel_runtime = Some(integration);
@@ -1869,5 +1911,115 @@ impl crate::SolveApp {
         if self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some()) && !self.preferences.agent_chat_popped {
             crate::agent_chat::finish_shared(self, ui.ctx());
         }
+    }
+}
+
+impl AppPanelRuntime {
+    /// Give a plugin workspace its immutable starting layout: the host panels it keeps, then the
+    /// plugin's own declared panels where it places them. The panels are the ones the shared
+    /// plugin-panel runtime draws, so a workspace adds placement, never a second widget set.
+    pub(crate) fn register_plugin_workspace(&mut self, workspace: &crate::plugin_workspaces::Workspace, base: &Layout) -> PanelResult<()> {
+        use commands::LayoutCatalogue as _;
+        let id = WorkspaceId::new(&workspace.id)?;
+        let registered = self.catalogue.state().summaries().iter().any(|entry| entry.id == id);
+        let mut placed = Vec::new();
+        for (dock, ids) in &workspace.spec.panels {
+            for panel in ids {
+                let declared = workspace
+                    .plugin
+                    .declarations
+                    .panels
+                    .iter()
+                    .find(|declared| declared.id == *panel)
+                    .ok_or_else(|| error(Rule::MissingTarget, "workspace places an undeclared panel"))?;
+                let instance = self.plugins.ensure_registered(&mut self.runtime, &workspace.plugin.id, declared)?;
+                placed.push((crate::plugin_workspaces::zone(*dock), instance, declared.initially_visible));
+            }
+        }
+        if registered {
+            return Ok(());
+        }
+        let registry = self.runtime.layout().registry().clone();
+        let mut layout = base.clone();
+        layout.workspace = id.clone();
+        layout.extent_priority_context = ExtentPriorityContext::default();
+        // A built-in panel the layout the user came from does not have (closed, or never part of
+        // it) is left out: a manifest that validated never fails the switch.
+        layout.instances.retain(|instance| workspace.spec.builtin_panels.contains(&instance.id.0));
+        let retained = layout.instances.iter().map(|instance| instance.id.clone()).collect::<std::collections::BTreeSet<_>>();
+        for section in &mut layout.sections {
+            section.tabs.retain(|instance| retained.contains(instance));
+            if !section.tabs.contains(&section.active)
+                && let Some(first) = section.tabs.first()
+            {
+                section.active = first.clone();
+            }
+        }
+        layout.sections.retain(|section| !section.tabs.is_empty());
+        layout.columns.retain(|column| layout.sections.iter().any(|section| section.column.as_ref() == Some(&column.id)));
+        for (zone, instance, shown) in placed {
+            let kind = PanelKind::new(&instance.0)?;
+            let spec = registry.get(&kind)?;
+            let size = spec.default_size;
+            let section = SectionId::new(&instance.0)?;
+            let location = SectionLocation::Dock { zone };
+            let dock_key = format!("{}.{zone:?}", workspace.spec.id);
+            // A panel declared hidden is remembered at its place, closed, until the plugin shows it.
+            let column = (shown && zone.side()).then(|| ColumnId(crate::plugin_workspaces::identity(&workspace.plugin.id, &dock_key)));
+            if let Some(column) = &column
+                && !layout.columns.iter().any(|existing| existing.id == *column)
+            {
+                layout.columns.push(Column { id: column.clone(), zone, width: size.width });
+            }
+            let column_index = layout
+                .columns
+                .iter()
+                .filter(|existing| existing.zone == zone)
+                .position(|existing| Some(&existing.id) == column.as_ref())
+                .unwrap_or(0);
+            layout.instances.push(PanelInstance {
+                id: instance.clone(),
+                kind,
+                requested_open: shown,
+                memory: PlacementMemory {
+                    section: section.clone(),
+                    location: location.clone(),
+                    section_index: layout.sections.len(),
+                    tab_index: 0,
+                    size,
+                    collapsed: false,
+                    column: column.clone(),
+                    column_index,
+                    column_width: column.as_ref().map(|_| size.width),
+                    weight: 1.0,
+                    preferred_extent: None,
+                    extent_priority: 0,
+                },
+            });
+            if !shown {
+                continue;
+            }
+            layout.sections.push(Section {
+                id: section,
+                location,
+                tabs: vec![instance.clone()],
+                active: instance,
+                size,
+                collapsed: false,
+                column,
+                weight: 1.0,
+                preferred_extent: None,
+                extent_priority: 0,
+            });
+        }
+        normalize_column_widths(&mut layout, &registry)?;
+        validate(&layout, &registry)?;
+        let mut catalogue = commands::InMemoryCatalogue::from_snapshot(&self.catalogue.state().export()?, &registry)?;
+        let preset = crate::plugin_workspaces::identity(&workspace.plugin.id, &workspace.spec.id);
+        catalogue.register_builtin(&preset, &LayoutEnvelope::new(layout), &registry)?;
+        catalogue.register_workspace(commands::WorkspaceDescriptor { id, title_key: "ui.plugin_workspace.panel".into(), default_preset: preset })?;
+        let staged = self.catalogue.prepare(catalogue.state().clone())?;
+        self.catalogue.publish(staged);
+        Ok(())
     }
 }
