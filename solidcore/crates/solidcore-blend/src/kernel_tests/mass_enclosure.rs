@@ -125,3 +125,29 @@ fn a_far_rational_cells_partials_are_taken_about_the_cell() {
         nurbs_partials_within_span(cn, ku, kv, u, u, v, v, lk).unwrap()
     );
 }
+
+/// End-to-end volume, sign, and surface-area enclosures on `rounded_box` (which has a far
+/// rational fillet face) stay sound and reach tight width through the cached rational path.
+#[test]
+fn rational_rounded_box_volume_and_area_enclosures() {
+    let mut k = Kernel::default();
+    let mut b = rounded_box(&mut k);
+    let pi = std::f64::consts::PI;
+    let exact_vol = 23_640.0 + 90.0 * pi;
+    let exact_area = 4_942.0 + 64.5 * pi;
+
+    let ev = enclose_volume(&k, &mut b, 1e-6 * exact_vol).unwrap();
+    assert_eq!(ev.stop, EnclosureStop::Reached, "{ev:?}");
+    assert!(ev.lo <= exact_vol && exact_vol <= ev.hi, "{ev:?}");
+
+    match volume_sign(&k, &mut b).unwrap() {
+        VolumeSign::Positive(v) => {
+            assert!(v.lo <= exact_vol && exact_vol <= v.hi, "{v:?}");
+        }
+        other => panic!("expected Positive, got {other:?}"),
+    }
+
+    let ea = enclose_quantity(&k, &mut b, Quantity::Area, 1e-6 * exact_area).unwrap();
+    assert_eq!(ea.stop, EnclosureStop::Reached, "{ea:?}");
+    assert!(ea.lo <= exact_area && exact_area <= ea.hi, "{ea:?}");
+}

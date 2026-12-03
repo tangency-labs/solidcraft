@@ -705,6 +705,20 @@ const FALLING: [[f64; MAX_STACK_DEG + 1]; MAX_STACK_DEG + 1] = {
     t
 };
 
+/// Binomial coefficients `BINOM[n][k]` for `0 <= k <= n <= XORD` (`XORD = 9`).
+const BINOM: [[f64; XORD + 1]; XORD + 1] = [
+    [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 3.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 4.0, 6.0, 4.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 5.0, 10.0, 10.0, 5.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0, 0.0, 0.0, 0.0],
+    [1.0, 7.0, 21.0, 35.0, 35.0, 21.0, 7.0, 1.0, 0.0, 0.0],
+    [1.0, 8.0, 28.0, 56.0, 70.0, 56.0, 28.0, 8.0, 1.0, 0.0],
+    [1.0, 9.0, 36.0, 84.0, 126.0, 126.0, 84.0, 36.0, 9.0, 1.0],
+];
+
 /// The point interval 0 (an exact zero coefficient, skipped by the products).
 #[inline(always)]
 fn is_zero(a: Ivl) -> bool {
@@ -720,6 +734,66 @@ fn add_nz(a: Ivl, b: Ivl) -> Ivl {
         b
     } else {
         a + b
+    }
+}
+
+/// Subtracts `b` from `a`, avoiding `1e-300` widening when either operand is exact zero.
+#[inline(always)]
+fn sub_nz(a: Ivl, b: Ivl) -> Ivl {
+    if is_zero(b) {
+        a
+    } else if is_zero(a) && b.lo <= b.hi {
+        Ivl::new(-b.hi, -b.lo)
+    } else {
+        a - b
+    }
+}
+
+/// Multiplies `a` and `b`, returning exact zero when either operand is exact zero and the
+/// other is finite.
+#[inline(always)]
+fn mul_nz(a: Ivl, b: Ivl) -> Ivl {
+    if (is_zero(a) && b.is_finite()) || (is_zero(b) && a.is_finite()) {
+        IZ
+    } else {
+        a * b
+    }
+}
+
+/// Multiplies `a` by an exact scalar `s`, returning `a` unwidened when `s == 1.0`.
+#[inline(always)]
+fn scale_exact_f64(a: Ivl, s: f64) -> Ivl {
+    if s == 1.0 {
+        a
+    } else {
+        a.mul_f64(s)
+    }
+}
+
+/// Multiplies `a` by `inv_pos` (an enclosure of `1 / w` for strictly positive finite `w`),
+/// returning exact zero when `a` is exact zero and `inv_pos` is finite.
+#[inline(always)]
+fn div_by_inv_pos(a: Ivl, inv_pos: Ivl) -> Ivl {
+    if is_zero(a) && inv_pos.is_finite() {
+        IZ
+    } else {
+        a * inv_pos
+    }
+}
+
+/// Adds back the per-cell and per-span origin shifts `delta_o` and `o_span` to a shifted
+/// `P[0][0]` coordinate, skipping exact zero shifts without widening.
+#[inline(always)]
+fn add_origin_shift(v: Ivl, delta_o: f64, o_span: f64) -> Ivl {
+    let v = if delta_o != 0.0 {
+        add_nz(v, Ivl::from(delta_o))
+    } else {
+        v
+    };
+    if o_span != 0.0 {
+        add_nz(v, Ivl::from(o_span))
+    } else {
+        v
     }
 }
 
@@ -945,10 +1019,28 @@ impl SmallPartials {
     }
 }
 
-/// Cached Taylor polynomial of one non-rational surface knot span `(ku, kv)` about its span
-/// midpoint `(u_mid, v_mid)`: `S(u_mid + dx, v_mid + dy) = sum C[i][j] dx^i dy^j`.
-/// Rational spans are not cached here and fall back to [`piece_partials`]
-/// (`nurbs_partials_within_span_centred`) so their quotient is taken about each cell's middle.
+/// Cached Taylor polynomial coefficients of one surface knot span `(ku, kv)` about its span
+/// midpoint `(u_mid, v_mid)`.
+enum SpanCoeffs {
+    /// Non-rational span (`W(u, v) == 1` identically): Taylor coefficients `C[i][j]` of
+    /// `(S_x, S_y, S_z)`.
+    NonRational(Box<[[Ivl; 3]]>),
+    /// Rational span: homogeneous Taylor coefficients `C[i][j]` of `(A - o_span * W, W)`
+    /// about `(u_mid, v_mid)`, the subtracted span origin `o_span`, the convex-hull range of
+    /// the span's control weights `weight_hull`, and the span's homogeneous coordinate scale
+    /// `coord_scale` (used to detect shift cancellation and fall back to [`piece_partials`]).
+    Rational {
+        coeffs: Box<[[Ivl; 4]]>,
+        o_span: [f64; 3],
+        weight_hull: Ivl,
+        coord_scale: f64,
+    },
+}
+
+/// Cached Taylor polynomial of one surface knot span `(ku, kv)` about its span midpoint
+/// `(u_mid, v_mid)`: `S(u_mid + dx, v_mid + dy) = sum C[i][j] dx^i dy^j` for non-rational spans,
+/// or homogeneous `(A - o_span * W, W)` shifted in interval arithmetic to each cell's middle
+/// before the rational quotient (`Shift::Middle` semantics) for rational spans.
 struct SpanPoly {
     u_lo: f64,
     u_hi: f64,
@@ -958,7 +1050,7 @@ struct SpanPoly {
     v_mid: f64,
     p: usize,
     q: usize,
-    coeffs: Box<[[Ivl; 3]]>,
+    data: SpanCoeffs,
 }
 
 impl SpanPoly {
@@ -968,37 +1060,194 @@ impl SpanPoly {
         if p > MAX_STACK_DEG || q > MAX_STACK_DEG {
             return None;
         }
-        if !is_span_non_rational(cn, ku, kv) {
+        if ku < p || ku >= cn.nu || kv < q || kv >= cn.nv {
             return None;
         }
         let (u_lo, u_hi) = (knot(&cn.u, ku as isize), knot(&cn.u, ku as isize + 1));
         let (v_lo, v_hi) = (knot(&cn.v, kv as isize), knot(&cn.v, kv as isize + 1));
-        if !(u_lo < u_hi && v_lo < v_hi) {
+        if !(u_lo.is_finite()
+            && u_hi.is_finite()
+            && v_lo.is_finite()
+            && v_hi.is_finite()
+            && u_lo < u_hi
+            && v_lo < v_hi)
+        {
             return None;
         }
         let (u_mid, v_mid) = (0.5 * (u_lo + u_hi), 0.5 * (v_lo + v_hi));
         let cols = q + 1;
         let total = (p + 1) * cols;
-        let mut hm = [[IZ; 4]; MAX_DIM * MAX_DIM];
-        let basis_ok = middle_derivatives_into(cn, ku, kv, u_mid, v_mid, true, &mut hm[..total]);
+
+        if is_span_non_rational(cn, ku, kv) {
+            let mut hm = [[IZ; 4]; MAX_DIM * MAX_DIM];
+            let hm_slice = hm.get_mut(..total)?;
+            let basis_ok = middle_derivatives_into(cn, ku, kv, u_mid, v_mid, true, hm_slice);
+            if !basis_ok {
+                return None;
+            }
+            let mut coeffs = vec![[IZ; 3]; total];
+            for i in 0..=p {
+                let fi = inverse_factorial(i);
+                for j in 0..=q {
+                    let f = fi * inverse_factorial(j);
+                    let idx = i * cols + j;
+                    if let (Some(src), Some(dst)) = (hm.get(idx), coeffs.get_mut(idx)) {
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            if !is_zero(s) {
+                                *d = s * f;
+                            }
+                        }
+                    }
+                }
+            }
+            return Some(Self {
+                u_lo,
+                u_hi,
+                v_lo,
+                v_hi,
+                u_mid,
+                v_mid,
+                p,
+                q,
+                data: SpanCoeffs::NonRational(coeffs.into_boxed_slice()),
+            });
+        }
+
+        // Rational span: gather control-weight convex hull and coordinate scale over the active
+        // `(p + 1) * (q + 1)` control points.
+        let mut w_lo = f64::INFINITY;
+        let mut w_hi = f64::NEG_INFINITY;
+        let mut coord_scale = 0.0_f64;
+        for i in 0..=p {
+            let row = (ku + i - p) * cn.nv;
+            for j in 0..=q {
+                let li = 4 * (row + (kv + j - q));
+                let w = pw_at(&cn.pw, li + 3);
+                if !(w > 0.0 && w.is_finite()) {
+                    return None;
+                }
+                w_lo = w_lo.min(w);
+                w_hi = w_hi.max(w);
+                for e in 0..3 {
+                    let v = pw_at(&cn.pw, li + e);
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    coord_scale = coord_scale.max(v.abs());
+                }
+            }
+        }
+
+        // Subtract a span origin `o_span` (center control point in Cartesian coordinates) from
+        // the homogeneous control points before forming the Taylor polynomial so `A - o_span * W`
+        // stays of the span's diameter (not its distance from the origin) through every cell shift.
+        let ci = ku - p / 2;
+        let cj = kv - q / 2;
+        let cli = 4 * (ci * cn.nv + cj);
+        let cw = pw_at(&cn.pw, cli + 3);
+        let cand = [
+            pw_at(&cn.pw, cli) / cw,
+            pw_at(&cn.pw, cli + 1) / cw,
+            pw_at(&cn.pw, cli + 2) / cw,
+        ];
+        let o_span = if cand.iter().all(|x| x.is_finite()) {
+            cand
+        } else {
+            [0.0; 3]
+        };
+
+        let nu_cols = p + 1;
+        let nv_cols = q + 1;
+        let mut nu = [IZ; MAX_DIM * MAX_DIM];
+        let mut nv = [IZ; MAX_DIM * MAX_DIM];
+        let nu_slice = nu.get_mut(..nu_cols * nu_cols)?;
+        let nv_slice = nv.get_mut(..nv_cols * nv_cols)?;
+        ders_basis_into(&cn.u, ku, p, Ivl::from(u_mid), p, nu_slice);
+        ders_basis_into(&cn.v, kv, q, Ivl::from(v_mid), q, nv_slice);
+        let basis_ok = nu.get(..nu_cols).is_some_and(|r| r.iter().all(|x| x.is_finite()))
+            && nv.get(..nv_cols).is_some_and(|r| r.iter().all(|x| x.is_finite()));
         if !basis_ok {
             return None;
         }
-        let mut coeffs = vec![[IZ; 3]; total];
+
+        // Separable homogeneous derivatives of `(A - o_span * W, W)` at `(u_mid, v_mid)`.
+        let mut tmp = [[IZ; 4]; MAX_DIM * MAX_DIM];
         for i in 0..=p {
-            let fi = inverse_factorial(i);
-            for j in 0..=q {
-                let f = fi * inverse_factorial(j);
-                let idx = i * cols + j;
-                if let (Some(src), Some(dst)) = (hm.get(idx), coeffs.get_mut(idx)) {
-                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            let base_row = (ku + i - p) * cn.nv;
+            for b in 0..=q {
+                let mut h = [IZ; 4];
+                let nv_row = b * nv_cols;
+                for j in 0..=q {
+                    let c = nv.get(nv_row + j).copied().unwrap_or(IZ);
+                    if is_zero(c) {
+                        continue;
+                    }
+                    let li = 4 * (base_row + (kv + j - q));
+                    let w = pw_at(&cn.pw, li + 3);
+                    for (e, (he, &oe)) in h.iter_mut().zip(&o_span).enumerate() {
+                        let v = pw_at(&cn.pw, li + e);
+                        let shifted = if oe == 0.0 {
+                            Ivl::from(v)
+                        } else if w == 1.0 {
+                            if v == oe {
+                                IZ
+                            } else {
+                                Ivl::from(v) - Ivl::from(oe)
+                            }
+                        } else {
+                            Ivl::from(v) - Ivl::from(oe).mul_f64(w)
+                        };
+                        if !is_zero(shifted) {
+                            *he = add_nz(*he, c * shifted);
+                        }
+                    }
+                    h[3] = add_nz(h[3], c.mul_f64(w));
+                }
+                if let Some(slot) = tmp.get_mut(i * nv_cols + b) {
+                    *slot = h;
+                }
+            }
+        }
+
+        let mut coeffs = vec![[IZ; 4]; total];
+        for a in 0..=p {
+            let fa = inverse_factorial(a);
+            let nu_row = a * nu_cols;
+            for b in 0..=q {
+                let mut h = [IZ; 4];
+                for i in 0..=p {
+                    let c = nu.get(nu_row + i).copied().unwrap_or(IZ);
+                    if is_zero(c) {
+                        continue;
+                    }
+                    let tib = tmp.get(i * nv_cols + b).copied().unwrap_or([IZ; 4]);
+                    for (he, &t) in h.iter_mut().zip(&tib) {
+                        if !is_zero(t) {
+                            *he = add_nz(*he, c * t);
+                        }
+                    }
+                }
+                let trivial_scale = a <= 1 && b <= 1;
+                let f = if b <= 1 {
+                    fa
+                } else if a <= 1 {
+                    inverse_factorial(b)
+                } else {
+                    fa * inverse_factorial(b)
+                };
+                if let Some(dst) = coeffs.get_mut(a * cols + b) {
+                    for (d, &s) in dst.iter_mut().zip(&h) {
+                        if !s.is_finite() {
+                            return None;
+                        }
                         if !is_zero(s) {
-                            *d = s * f;
+                            *d = if trivial_scale { s } else { s * f };
                         }
                     }
                 }
             }
         }
+
         Some(Self {
             u_lo,
             u_hi,
@@ -1008,7 +1257,12 @@ impl SpanPoly {
             v_mid,
             p,
             q,
-            coeffs: coeffs.into_boxed_slice(),
+            data: SpanCoeffs::Rational {
+                coeffs: coeffs.into_boxed_slice(),
+                o_span,
+                weight_hull: Ivl::new(w_lo, w_hi),
+                coord_scale,
+            },
         })
     }
 
@@ -1026,283 +1280,426 @@ impl SpanPoly {
         mid: Option<(Ivl, Ivl)>,
     ) -> Option<([V3<Ivl>; 3], Option<V3<Ivl>>)> {
         let (p, q) = (self.p, self.q);
-        // Planar / bilinear non-rational ultra-fast path.
-        if p == 1 && q == 1 {
-            let c00 = self.coeffs.first().copied().unwrap_or([IZ; 3]);
-            let c01 = self.coeffs.get(1).copied().unwrap_or([IZ; 3]);
-            let c10 = self.coeffs.get(2).copied().unwrap_or([IZ; 3]);
-            let c11 = self.coeffs.get(3).copied().unwrap_or([IZ; 3]);
-            if is_zero(c11[0]) && is_zero(c11[1]) && is_zero(c11[2]) {
-                let du = u_box - Ivl::from(self.u_mid);
-                let dv = v_box - Ivl::from(self.v_mid);
-                let s = V3 {
-                    x: add_nz(add_nz(c00[0], c10[0] * du), c01[0] * dv),
-                    y: add_nz(add_nz(c00[1], c10[1] * du), c01[1] * dv),
-                    z: add_nz(add_nz(c00[2], c10[2] * du), c01[2] * dv),
-                };
-                let su = V3 {
-                    x: c10[0],
-                    y: c10[1],
-                    z: c10[2],
-                };
-                let sv = V3 {
-                    x: c01[0],
-                    y: c01[1],
-                    z: c01[2],
-                };
-                let sm = mid.map(|(u_m, v_m)| {
-                    let dum = u_m - Ivl::from(self.u_mid);
-                    let dvm = v_m - Ivl::from(self.v_mid);
-                    V3 {
-                        x: add_nz(add_nz(c00[0], c10[0] * dum), c01[0] * dvm),
-                        y: add_nz(add_nz(c00[1], c10[1] * dum), c01[1] * dvm),
-                        z: add_nz(add_nz(c00[2], c10[2] * dum), c01[2] * dvm),
-                    }
-                });
-                return Some(([s, su, sv], sm));
-            }
-            let (um, vm) = match mid {
-                Some((u_m, v_m)) => (u_m.mid(), v_m.mid()),
-                None => (u_box.mid(), v_box.mid()),
-            };
-            let dx = Ivl::from(um) - Ivl::from(self.u_mid);
-            let dy = Ivl::from(vm) - Ivl::from(self.v_mid);
-            let mut d00 = [IZ; 3];
-            let mut d10 = [IZ; 3];
-            let mut d01 = [IZ; 3];
-            for e in 0..3 {
-                let a = add_nz(c00[e], c01[e] * dy);
-                let b = add_nz(c10[e], c11[e] * dy);
-                d00[e] = add_nz(a, b * dx);
-                d10[e] = b;
-                d01[e] = add_nz(c01[e], c11[e] * dx);
-            }
-            let eval_pt = |du: Ivl, dv: Ivl| -> V3<Ivl> {
-                let duv = du * dv;
-                V3 {
-                    x: add_nz(add_nz(add_nz(d00[0], d10[0] * du), d01[0] * dv), c11[0] * duv),
-                    y: add_nz(add_nz(add_nz(d00[1], d10[1] * du), d01[1] * dv), c11[1] * duv),
-                    z: add_nz(add_nz(add_nz(d00[2], d10[2] * du), d01[2] * dv), c11[2] * duv),
-                }
-            };
-            let sm = mid.map(|(u_m, v_m)| eval_pt(u_m - Ivl::from(um), v_m - Ivl::from(vm)));
-            let du = u_box - Ivl::from(um);
-            let dv = v_box - Ivl::from(vm);
-            let s = eval_pt(du, dv);
-            let su = V3 {
-                x: add_nz(d10[0], c11[0] * dv),
-                y: add_nz(d10[1], c11[1] * dv),
-                z: add_nz(d10[2], c11[2] * dv),
-            };
-            let sv = V3 {
-                x: add_nz(d01[0], c11[0] * du),
-                y: add_nz(d01[1], c11[1] * du),
-                z: add_nz(d01[2], c11[2] * du),
-            };
-            return Some(([s, su, sv], sm));
-        }
-
-        if p > 3 || q > 3 {
-            let (pr, pm) = self.eval_pair(
-                u_box,
-                v_box,
-                1,
-                mid.map(|(u_m, v_m)| (u_m, v_m, 0)),
-            )?;
-            return Some((
-                [pr.at(0, 0), pr.at(1, 0), pr.at(0, 1)],
-                pm.map(|m| m.at(0, 0)),
-            ));
-        }
-
-        // Degree <= 3 fast path: 16-entry `d` table, no 81-entry temporaries, no `SmallPartials`.
-        let cols = q + 1;
-        let total = (p + 1) * cols;
-        let (um, vm) = match mid {
-            Some((u_m, v_m)) => (u_m.mid(), v_m.mid()),
-            None => (u_box.mid(), v_box.mid()),
-        };
-        let mut d = [[IZ; 3]; 16];
-        for (dst, &src) in d.iter_mut().zip(self.coeffs.iter()).take(total) {
-            *dst = src;
-        }
-        if vm != self.v_mid && q > 0 {
-            let dy = Ivl::from(vm) - Ivl::from(self.v_mid);
-            for i in 0..=p {
-                let row = i * cols;
-                for k in 0..q {
-                    for j in (k..q).rev() {
-                        let next = d[row + j + 1];
-                        let cur = &mut d[row + j];
-                        for e in 0..3 {
-                            if !is_zero(next[e]) {
-                                cur[e] = add_nz(cur[e], dy * next[e]);
+        match &self.data {
+            SpanCoeffs::NonRational(coeffs) => {
+                // Planar / bilinear non-rational ultra-fast path.
+                if p == 1 && q == 1 {
+                    let c00 = coeffs.first().copied().unwrap_or([IZ; 3]);
+                    let c01 = coeffs.get(1).copied().unwrap_or([IZ; 3]);
+                    let c10 = coeffs.get(2).copied().unwrap_or([IZ; 3]);
+                    let c11 = coeffs.get(3).copied().unwrap_or([IZ; 3]);
+                    if is_zero(c11[0]) && is_zero(c11[1]) && is_zero(c11[2]) {
+                        let du = u_box - Ivl::from(self.u_mid);
+                        let dv = v_box - Ivl::from(self.v_mid);
+                        let s = V3 {
+                            x: add_nz(add_nz(c00[0], c10[0] * du), c01[0] * dv),
+                            y: add_nz(add_nz(c00[1], c10[1] * du), c01[1] * dv),
+                            z: add_nz(add_nz(c00[2], c10[2] * du), c01[2] * dv),
+                        };
+                        let su = V3 {
+                            x: c10[0],
+                            y: c10[1],
+                            z: c10[2],
+                        };
+                        let sv = V3 {
+                            x: c01[0],
+                            y: c01[1],
+                            z: c01[2],
+                        };
+                        let sm = mid.map(|(u_m, v_m)| {
+                            let dum = u_m - Ivl::from(self.u_mid);
+                            let dvm = v_m - Ivl::from(self.v_mid);
+                            V3 {
+                                x: add_nz(add_nz(c00[0], c10[0] * dum), c01[0] * dvm),
+                                y: add_nz(add_nz(c00[1], c10[1] * dum), c01[1] * dvm),
+                                z: add_nz(add_nz(c00[2], c10[2] * dum), c01[2] * dvm),
                             }
-                        }
+                        });
+                        return Some(([s, su, sv], sm));
                     }
-                }
-            }
-        }
-        if um != self.u_mid && p > 0 {
-            let dx = Ivl::from(um) - Ivl::from(self.u_mid);
-            for j in 0..=q {
-                for k in 0..p {
-                    for i in (k..p).rev() {
-                        let next = d[(i + 1) * cols + j];
-                        let cur = &mut d[i * cols + j];
-                        for e in 0..3 {
-                            if !is_zero(next[e]) {
-                                cur[e] = add_nz(cur[e], dx * next[e]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Optional 0th-order midpoint evaluation via separable Horner (no `SmallPartials`).
-        let s_mid = mid.map(|(u_m, v_m)| {
-            let hm = if u_m.lo == u_m.hi && v_m.lo == v_m.hi && u_m.lo == um && v_m.lo == vm {
-                d[0]
-            } else {
-                let dum = u_m - Ivl::from(um);
-                let dvm = v_m - Ivl::from(vm);
-                let mut tmp = [[IZ; 3]; 4];
-                for i in 0..=p {
-                    let row = i * cols;
-                    let mut h = d[row + q];
-                    for j in (0..q).rev() {
-                        let dj = d[row + j];
-                        for e in 0..3 {
-                            h[e] = add_nz(dj[e], dvm * h[e]);
-                        }
-                    }
-                    tmp[i] = h;
-                }
-                let mut h = tmp[p];
-                for i in (0..p).rev() {
-                    let ti = tmp[i];
+                    let (um, vm) = match mid {
+                        Some((u_m, v_m)) => (u_m.mid(), v_m.mid()),
+                        None => (u_box.mid(), v_box.mid()),
+                    };
+                    let dx = Ivl::from(um) - Ivl::from(self.u_mid);
+                    let dy = Ivl::from(vm) - Ivl::from(self.v_mid);
+                    let mut d00 = [IZ; 3];
+                    let mut d10 = [IZ; 3];
+                    let mut d01 = [IZ; 3];
                     for e in 0..3 {
-                        h[e] = add_nz(ti[e], dum * h[e]);
+                        let a = add_nz(c00[e], c01[e] * dy);
+                        let b = add_nz(c10[e], c11[e] * dy);
+                        d00[e] = add_nz(a, b * dx);
+                        d10[e] = b;
+                        d01[e] = add_nz(c01[e], c11[e] * dx);
                     }
+                    let eval_pt = |du: Ivl, dv: Ivl| -> V3<Ivl> {
+                        let duv = du * dv;
+                        V3 {
+                            x: add_nz(add_nz(add_nz(d00[0], d10[0] * du), d01[0] * dv), c11[0] * duv),
+                            y: add_nz(add_nz(add_nz(d00[1], d10[1] * du), d01[1] * dv), c11[1] * duv),
+                            z: add_nz(add_nz(add_nz(d00[2], d10[2] * du), d01[2] * dv), c11[2] * duv),
+                        }
+                    };
+                    let sm = mid.map(|(u_m, v_m)| eval_pt(u_m - Ivl::from(um), v_m - Ivl::from(vm)));
+                    let du = u_box - Ivl::from(um);
+                    let dv = v_box - Ivl::from(vm);
+                    let s = eval_pt(du, dv);
+                    let su = V3 {
+                        x: add_nz(d10[0], c11[0] * dv),
+                        y: add_nz(d10[1], c11[1] * dv),
+                        z: add_nz(d10[2], c11[2] * dv),
+                    };
+                    let sv = V3 {
+                        x: add_nz(d01[0], c11[0] * du),
+                        y: add_nz(d01[1], c11[1] * du),
+                        z: add_nz(d01[2], c11[2] * du),
+                    };
+                    return Some(([s, su, sv], sm));
                 }
-                h
-            };
-            V3 {
-                x: hm[0],
-                y: hm[1],
-                z: hm[2],
-            }
-        });
 
-        // Evaluate `(0,0), (1,0), (0,1)` over `u_box x v_box`.
-        let (h00, h10, h01) =
-            if u_box.lo == u_box.hi && v_box.lo == v_box.hi && u_box.lo == um && v_box.lo == vm {
-                (
-                    d[0],
-                    if p > 0 { d[cols] } else { [IZ; 3] },
-                    if q > 0 { d[1] } else { [IZ; 3] },
-                )
-            } else {
-                let du = u_box - Ivl::from(um);
-                let dv = v_box - Ivl::from(vm);
-                let mut pu = [IZ; 4];
-                let mut pv = [IZ; 4];
-                pu[0] = Ivl::from(1.0);
-                pv[0] = Ivl::from(1.0);
-                for i in 1..=p {
-                    pu[i] = pu[i - 1] * du;
+                if p > 3 || q > 3 {
+                    let (pr, pm) = self.eval_pair(
+                        u_box,
+                        v_box,
+                        1,
+                        mid.map(|(u_m, v_m)| (u_m, v_m, 0)),
+                    )?;
+                    return Some((
+                        [pr.at(0, 0), pr.at(1, 0), pr.at(0, 1)],
+                        pm.map(|m| m.at(0, 0)),
+                    ));
                 }
-                for j in 1..=q {
-                    pv[j] = pv[j - 1] * dv;
+
+                // Degree <= 3 fast path: 16-entry `d` table, no 81-entry temporaries, no `SmallPartials`.
+                let cols = q + 1;
+                let total = (p + 1) * cols;
+                let (um, vm) = match mid {
+                    Some((u_m, v_m)) => (u_m.mid(), v_m.mid()),
+                    None => (u_box.mid(), v_box.mid()),
+                };
+                let mut d = [[IZ; 3]; 16];
+                for (dst, &src) in d.iter_mut().zip(coeffs.iter()).take(total) {
+                    *dst = src;
                 }
-                let mut t0 = [[IZ; 3]; 4];
-                let mut t1 = [[IZ; 3]; 4];
-                for i in 0..=p {
-                    let row = i * cols;
-                    let mut s0 = d[row];
-                    for j in 1..=q {
-                        let c = pv[j];
-                        if is_zero(c) {
-                            continue;
-                        }
-                        let dij = d[row + j];
-                        for e in 0..3 {
-                            if !is_zero(dij[e]) {
-                                s0[e] = add_nz(s0[e], dij[e] * c);
-                            }
-                        }
-                    }
-                    t0[i] = s0;
-                    let mut s1 = if q > 0 { d[row + 1] } else { [IZ; 3] };
-                    for j in 2..=q {
-                        let c = pv[j - 1].mul_f64(j as f64);
-                        if is_zero(c) {
-                            continue;
-                        }
-                        let dij = d[row + j];
-                        for e in 0..3 {
-                            if !is_zero(dij[e]) {
-                                s1[e] = add_nz(s1[e], dij[e] * c);
-                            }
-                        }
-                    }
-                    t1[i] = s1;
-                }
-                let mut a00 = t0[0];
-                let mut a10 = if p > 0 { t0[1] } else { [IZ; 3] };
-                let mut a01 = t1[0];
-                for i in 1..=p {
-                    let c0 = pu[i];
-                    if !is_zero(c0) {
-                        for e in 0..3 {
-                            if !is_zero(t0[i][e]) {
-                                a00[e] = add_nz(a00[e], t0[i][e] * c0);
-                            }
-                            if !is_zero(t1[i][e]) {
-                                a01[e] = add_nz(a01[e], t1[i][e] * c0);
-                            }
-                        }
-                    }
-                    if i >= 2 {
-                        let c1 = pu[i - 1].mul_f64(i as f64);
-                        if !is_zero(c1) {
-                            for e in 0..3 {
-                                if !is_zero(t0[i][e]) {
-                                    a10[e] = add_nz(a10[e], t0[i][e] * c1);
+                if vm != self.v_mid && q > 0 {
+                    let dy = Ivl::from(vm) - Ivl::from(self.v_mid);
+                    for i in 0..=p {
+                        let row = i * cols;
+                        for k in 0..q {
+                            for j in (k..q).rev() {
+                                let next = d[row + j + 1];
+                                let cur = &mut d[row + j];
+                                for e in 0..3 {
+                                    if !is_zero(next[e]) {
+                                        cur[e] = add_nz(cur[e], dy * next[e]);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                (a00, a10, a01)
-            };
+                if um != self.u_mid && p > 0 {
+                    let dx = Ivl::from(um) - Ivl::from(self.u_mid);
+                    for j in 0..=q {
+                        for k in 0..p {
+                            for i in (k..p).rev() {
+                                let next = d[(i + 1) * cols + j];
+                                let cur = &mut d[i * cols + j];
+                                for e in 0..3 {
+                                    if !is_zero(next[e]) {
+                                        cur[e] = add_nz(cur[e], dx * next[e]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
-        Some((
-            [
-                V3 {
-                    x: h00[0],
-                    y: h00[1],
-                    z: h00[2],
-                },
-                V3 {
-                    x: h10[0],
-                    y: h10[1],
-                    z: h10[2],
-                },
-                V3 {
-                    x: h01[0],
-                    y: h01[1],
-                    z: h01[2],
-                },
-            ],
-            s_mid,
-        ))
+                // Optional 0th-order midpoint evaluation via separable Horner (no `SmallPartials`).
+                let s_mid = mid.map(|(u_m, v_m)| {
+                    let hm =
+                        if u_m.lo == u_m.hi && v_m.lo == v_m.hi && u_m.lo == um && v_m.lo == vm {
+                            d[0]
+                        } else {
+                            let dum = u_m - Ivl::from(um);
+                            let dvm = v_m - Ivl::from(vm);
+                            let mut tmp = [[IZ; 3]; 4];
+                            for i in 0..=p {
+                                let row = i * cols;
+                                let mut h = d[row + q];
+                                for j in (0..q).rev() {
+                                    let dj = d[row + j];
+                                    for e in 0..3 {
+                                        h[e] = add_nz(dj[e], dvm * h[e]);
+                                    }
+                                }
+                                tmp[i] = h;
+                            }
+                            let mut h = tmp[p];
+                            for i in (0..p).rev() {
+                                let ti = tmp[i];
+                                for e in 0..3 {
+                                    h[e] = add_nz(ti[e], dum * h[e]);
+                                }
+                            }
+                            h
+                        };
+                    V3 {
+                        x: hm[0],
+                        y: hm[1],
+                        z: hm[2],
+                    }
+                });
+
+                // Evaluate `(0,0), (1,0), (0,1)` over `u_box x v_box`.
+                let (h00, h10, h01) = if u_box.lo == u_box.hi
+                    && v_box.lo == v_box.hi
+                    && u_box.lo == um
+                    && v_box.lo == vm
+                {
+                    (
+                        d[0],
+                        if p > 0 { d[cols] } else { [IZ; 3] },
+                        if q > 0 { d[1] } else { [IZ; 3] },
+                    )
+                } else {
+                    let du = u_box - Ivl::from(um);
+                    let dv = v_box - Ivl::from(vm);
+                    let mut pu = [IZ; 4];
+                    let mut pv = [IZ; 4];
+                    pu[0] = Ivl::from(1.0);
+                    pv[0] = Ivl::from(1.0);
+                    for i in 1..=p {
+                        pu[i] = pu[i - 1] * du;
+                    }
+                    for j in 1..=q {
+                        pv[j] = pv[j - 1] * dv;
+                    }
+                    let mut t0 = [[IZ; 3]; 4];
+                    let mut t1 = [[IZ; 3]; 4];
+                    for i in 0..=p {
+                        let row = i * cols;
+                        let mut s0 = d[row];
+                        for j in 1..=q {
+                            let c = pv[j];
+                            if is_zero(c) {
+                                continue;
+                            }
+                            let dij = d[row + j];
+                            for e in 0..3 {
+                                if !is_zero(dij[e]) {
+                                    s0[e] = add_nz(s0[e], dij[e] * c);
+                                }
+                            }
+                        }
+                        t0[i] = s0;
+                        let mut s1 = if q > 0 { d[row + 1] } else { [IZ; 3] };
+                        for j in 2..=q {
+                            let c = pv[j - 1].mul_f64(j as f64);
+                            if is_zero(c) {
+                                continue;
+                            }
+                            let dij = d[row + j];
+                            for e in 0..3 {
+                                if !is_zero(dij[e]) {
+                                    s1[e] = add_nz(s1[e], dij[e] * c);
+                                }
+                            }
+                        }
+                        t1[i] = s1;
+                    }
+                    let mut a00 = t0[0];
+                    let mut a10 = if p > 0 { t0[1] } else { [IZ; 3] };
+                    let mut a01 = t1[0];
+                    for i in 1..=p {
+                        let c0 = pu[i];
+                        if !is_zero(c0) {
+                            for e in 0..3 {
+                                if !is_zero(t0[i][e]) {
+                                    a00[e] = add_nz(a00[e], t0[i][e] * c0);
+                                }
+                                if !is_zero(t1[i][e]) {
+                                    a01[e] = add_nz(a01[e], t1[i][e] * c0);
+                                }
+                            }
+                        }
+                        if i >= 2 {
+                            let c1 = pu[i - 1].mul_f64(i as f64);
+                            if !is_zero(c1) {
+                                for e in 0..3 {
+                                    if !is_zero(t0[i][e]) {
+                                        a10[e] = add_nz(a10[e], t0[i][e] * c1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (a00, a10, a01)
+                };
+
+                Some((
+                    [
+                        V3 {
+                            x: h00[0],
+                            y: h00[1],
+                            z: h00[2],
+                        },
+                        V3 {
+                            x: h10[0],
+                            y: h10[1],
+                            z: h10[2],
+                        },
+                        V3 {
+                            x: h01[0],
+                            y: h01[1],
+                            z: h01[2],
+                        },
+                    ],
+                    s_mid,
+                ))
+            }
+            SpanCoeffs::Rational {
+                coeffs,
+                o_span,
+                weight_hull,
+                coord_scale,
+            } => {
+                if p > 3 || q > 3 {
+                    let (pr, pm) = self.eval_pair(
+                        u_box,
+                        v_box,
+                        1,
+                        mid.map(|(u_m, v_m)| (u_m, v_m, 0)),
+                    )?;
+                    return Some((
+                        [pr.at(0, 0), pr.at(1, 0), pr.at(0, 1)],
+                        pm.map(|m| m.at(0, 0)),
+                    ));
+                }
+                let u_len = self.u_hi - self.u_lo;
+                let v_len = self.v_hi - self.v_lo;
+                let mut d = [[IZ; 4]; 16];
+                let (um_b, vm_b) = (u_box.mid(), v_box.mid());
+                if let Some((u_m, v_m)) = mid {
+                    let (um_m, vm_m) = (u_m.mid(), v_m.mid());
+                    let share = (um_m - um_b).abs() <= 0.1 * (u_box.hi - u_box.lo)
+                        && (vm_m - vm_b).abs() <= 0.1 * (v_box.hi - v_box.lo);
+                    shift_rational_coeffs(
+                        coeffs,
+                        p,
+                        q,
+                        self.u_mid,
+                        self.v_mid,
+                        um_m,
+                        vm_m,
+                        &mut d,
+                    );
+                    let delta_o_m = centre_and_check_shifted_rational(
+                        &mut d,
+                        p,
+                        q,
+                        u_len,
+                        v_len,
+                        *coord_scale,
+                    )?;
+                    let s_mid = eval_rational_lk0_mid(
+                        &d,
+                        p,
+                        q,
+                        um_m,
+                        vm_m,
+                        u_m,
+                        v_m,
+                        *weight_hull,
+                        delta_o_m,
+                        *o_span,
+                    )?;
+                    let box_v = if share {
+                        eval_rational_lk1_box(
+                            &d,
+                            p,
+                            q,
+                            um_m,
+                            vm_m,
+                            u_box,
+                            v_box,
+                            *weight_hull,
+                            delta_o_m,
+                            *o_span,
+                        )?
+                    } else {
+                        shift_rational_coeffs(
+                            coeffs,
+                            p,
+                            q,
+                            self.u_mid,
+                            self.v_mid,
+                            um_b,
+                            vm_b,
+                            &mut d,
+                        );
+                        let delta_o_b = centre_and_check_shifted_rational(
+                            &mut d,
+                            p,
+                            q,
+                            u_len,
+                            v_len,
+                            *coord_scale,
+                        )?;
+                        eval_rational_lk1_box(
+                            &d,
+                            p,
+                            q,
+                            um_b,
+                            vm_b,
+                            u_box,
+                            v_box,
+                            *weight_hull,
+                            delta_o_b,
+                            *o_span,
+                        )?
+                    };
+                    Some((box_v, Some(s_mid)))
+                } else {
+                    shift_rational_coeffs(
+                        coeffs,
+                        p,
+                        q,
+                        self.u_mid,
+                        self.v_mid,
+                        um_b,
+                        vm_b,
+                        &mut d,
+                    );
+                    let delta_o_b = centre_and_check_shifted_rational(
+                        &mut d,
+                        p,
+                        q,
+                        u_len,
+                        v_len,
+                        *coord_scale,
+                    )?;
+                    let box_v = eval_rational_lk1_box(
+                        &d,
+                        p,
+                        q,
+                        um_b,
+                        vm_b,
+                        u_box,
+                        v_box,
+                        *weight_hull,
+                        delta_o_b,
+                        *o_span,
+                    )?;
+                    Some((box_v, None))
+                }
+            }
+        }
     }
 
     /// Evaluates partials over `(u_box, v_box)` (up to `lk_box`) and optionally over a nested
-    /// midpoint box `(u_mid, v_mid)` (up to `lk_mid`) from one shared Taylor shift of this
-    /// non-rational span's cached polynomial.
+    /// midpoint box `(u_mid, v_mid)` (up to `lk_mid`) from the span's cached polynomial.
     fn eval_pair(
         &self,
         u_box: Ivl,
@@ -1315,60 +1712,793 @@ impl SpanPoly {
         }
         const MAX_DIM: usize = MAX_STACK_DEG + 1;
         let (p, q) = (self.p, self.q);
-        let cols = q + 1;
-        let total = (p + 1) * cols;
-        let (um, vm) = match mid {
-            Some((u_m, v_m, _)) => (u_m.mid(), v_m.mid()),
-            None => (u_box.mid(), v_box.mid()),
-        };
+        match &self.data {
+            SpanCoeffs::NonRational(coeffs) => {
+                let cols = q + 1;
+                let total = (p + 1) * cols;
+                let (um, vm) = match mid {
+                    Some((u_m, v_m, _)) => (u_m.mid(), v_m.mid()),
+                    None => (u_box.mid(), v_box.mid()),
+                };
 
-        let mut d = [[IZ; 3]; MAX_DIM * MAX_DIM];
-        for (dst, &src) in d.iter_mut().zip(self.coeffs.iter()).take(total) {
-            *dst = src;
+                let mut d = [[IZ; 3]; MAX_DIM * MAX_DIM];
+                for (dst, &src) in d.iter_mut().zip(coeffs.iter()).take(total) {
+                    *dst = src;
+                }
+
+                // Separable Ruffini-Horner shift from (self.u_mid, self.v_mid) to (um, vm).
+                if vm != self.v_mid && q > 0 {
+                    let dy = Ivl::from(vm) - Ivl::from(self.v_mid);
+                    for i in 0..=p {
+                        let row = i * cols;
+                        for k in 0..q {
+                            for j in (k..q).rev() {
+                                let next = d.get(row + j + 1).copied().unwrap_or([IZ; 3]);
+                                if let Some(cur) = d.get_mut(row + j) {
+                                    for (ce, &ne) in cur.iter_mut().zip(&next) {
+                                        if !is_zero(ne) {
+                                            *ce = add_nz(*ce, dy * ne);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if um != self.u_mid && p > 0 {
+                    let dx = Ivl::from(um) - Ivl::from(self.u_mid);
+                    for j in 0..=q {
+                        for k in 0..p {
+                            for i in (k..p).rev() {
+                                let next = d.get((i + 1) * cols + j).copied().unwrap_or([IZ; 3]);
+                                if let Some(cur) = d.get_mut(i * cols + j) {
+                                    for (ce, &ne) in cur.iter_mut().zip(&next) {
+                                        if !is_zero(ne) {
+                                            *ce = add_nz(*ce, dx * ne);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let pm = mid.map(|(u_m, v_m, lk_m)| {
+                    eval_shifted_taylor(&d, p, q, um, vm, u_m, v_m, lk_m)
+                });
+                let pr = eval_shifted_taylor(&d, p, q, um, vm, u_box, v_box, lk_box);
+                Some((pr, pm))
+            }
+            SpanCoeffs::Rational {
+                coeffs,
+                o_span,
+                weight_hull,
+                coord_scale,
+            } => {
+                let u_len = self.u_hi - self.u_lo;
+                let v_len = self.v_hi - self.v_lo;
+                let mut d = [[IZ; 4]; MAX_DIM * MAX_DIM];
+                let (um_b, vm_b) = (u_box.mid(), v_box.mid());
+                if let Some((u_m, v_m, lk_m)) = mid {
+                    let (um_m, vm_m) = (u_m.mid(), v_m.mid());
+                    let share = (um_m - um_b).abs() <= 0.1 * (u_box.hi - u_box.lo)
+                        && (vm_m - vm_b).abs() <= 0.1 * (v_box.hi - v_box.lo);
+                    shift_rational_coeffs(
+                        coeffs,
+                        p,
+                        q,
+                        self.u_mid,
+                        self.v_mid,
+                        um_m,
+                        vm_m,
+                        &mut d,
+                    );
+                    let delta_o_m = centre_and_check_shifted_rational(
+                        &mut d,
+                        p,
+                        q,
+                        u_len,
+                        v_len,
+                        *coord_scale,
+                    )?;
+                    let pm = eval_shifted_rational(
+                        &d,
+                        p,
+                        q,
+                        um_m,
+                        vm_m,
+                        u_m,
+                        v_m,
+                        lk_m,
+                        *weight_hull,
+                        delta_o_m,
+                        *o_span,
+                    )?;
+                    let pr = if share {
+                        eval_shifted_rational(
+                            &d,
+                            p,
+                            q,
+                            um_m,
+                            vm_m,
+                            u_box,
+                            v_box,
+                            lk_box,
+                            *weight_hull,
+                            delta_o_m,
+                            *o_span,
+                        )?
+                    } else {
+                        shift_rational_coeffs(
+                            coeffs,
+                            p,
+                            q,
+                            self.u_mid,
+                            self.v_mid,
+                            um_b,
+                            vm_b,
+                            &mut d,
+                        );
+                        let delta_o_b = centre_and_check_shifted_rational(
+                            &mut d,
+                            p,
+                            q,
+                            u_len,
+                            v_len,
+                            *coord_scale,
+                        )?;
+                        eval_shifted_rational(
+                            &d,
+                            p,
+                            q,
+                            um_b,
+                            vm_b,
+                            u_box,
+                            v_box,
+                            lk_box,
+                            *weight_hull,
+                            delta_o_b,
+                            *o_span,
+                        )?
+                    };
+                    Some((pr, Some(pm)))
+                } else {
+                    shift_rational_coeffs(
+                        coeffs,
+                        p,
+                        q,
+                        self.u_mid,
+                        self.v_mid,
+                        um_b,
+                        vm_b,
+                        &mut d,
+                    );
+                    let delta_o_b = centre_and_check_shifted_rational(
+                        &mut d,
+                        p,
+                        q,
+                        u_len,
+                        v_len,
+                        *coord_scale,
+                    )?;
+                    let pr = eval_shifted_rational(
+                        &d,
+                        p,
+                        q,
+                        um_b,
+                        vm_b,
+                        u_box,
+                        v_box,
+                        lk_box,
+                        *weight_hull,
+                        delta_o_b,
+                        *o_span,
+                    )?;
+                    Some((pr, None))
+                }
+            }
         }
+    }
+}
 
-        // Separable Ruffini-Horner shift from (self.u_mid, self.v_mid) to (um, vm).
-        if vm != self.v_mid && q > 0 {
-            let dy = Ivl::from(vm) - Ivl::from(self.v_mid);
+/// Separable Ruffini-Horner Taylor shift of 4-component homogeneous coefficients from
+/// `(u_mid, v_mid)` to `(um, vm)`.
+#[allow(clippy::too_many_arguments)]
+fn shift_rational_coeffs(
+    coeffs: &[[Ivl; 4]],
+    p: usize,
+    q: usize,
+    u_mid: f64,
+    v_mid: f64,
+    um: f64,
+    vm: f64,
+    d: &mut [[Ivl; 4]],
+) {
+    let cols = q + 1;
+    let total = (p + 1) * cols;
+    for (dst, &src) in d.iter_mut().zip(coeffs.iter()).take(total) {
+        *dst = src;
+    }
+    if vm != v_mid && q > 0 {
+        let dy = Ivl::from(vm) - Ivl::from(v_mid);
+        for i in 0..=p {
+            let row = i * cols;
+            for k in 0..q {
+                for j in (k..q).rev() {
+                    let next = d.get(row + j + 1).copied().unwrap_or([IZ; 4]);
+                    if let Some(cur) = d.get_mut(row + j) {
+                        for (ce, &ne) in cur.iter_mut().zip(&next) {
+                            if !is_zero(ne) {
+                                *ce = add_nz(*ce, dy * ne);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if um != u_mid && p > 0 {
+        let dx = Ivl::from(um) - Ivl::from(u_mid);
+        for j in 0..=q {
+            for k in 0..p {
+                for i in (k..p).rev() {
+                    let next = d.get((i + 1) * cols + j).copied().unwrap_or([IZ; 4]);
+                    if let Some(cur) = d.get_mut(i * cols + j) {
+                        for (ce, &ne) in cur.iter_mut().zip(&next) {
+                            if !is_zero(ne) {
+                                *ce = add_nz(*ce, dx * ne);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validates shifted homogeneous Taylor coefficients `d` at `(um, vm)` against cancellation or
+/// Horner shift widening, computes the cell-middle shift `delta_o`, and subtracts `delta_o * W`
+/// from `d[..total][0..3]` in place (`Shift::Middle` semantics). Returns `None` when the shifted
+/// coefficients are not finite, weights are not proved positive at the middle, or the shift lost
+/// precision relative to the span's scale (caller falls back to [`piece_partials`]).
+fn centre_and_check_shifted_rational(
+    d: &mut [[Ivl; 4]],
+    p: usize,
+    q: usize,
+    u_len: f64,
+    v_len: f64,
+    coord_scale: f64,
+) -> Option<[f64; 3]> {
+    let cols = q + 1;
+    let total = (p + 1) * cols;
+    if !d
+        .iter()
+        .take(total)
+        .all(|h| h.iter().all(|c| c.is_finite()))
+    {
+        return None;
+    }
+    let d0 = d.first().copied()?;
+    let wm = d0[3];
+    if !(wm.lo > 0.0 && wm.hi.is_finite()) {
+        return None;
+    }
+    // Detect weight or coordinate cancellation during the Horner shift from the span's middle.
+    if wm.hi - wm.lo > 1e-11 * wm.lo {
+        return None;
+    }
+    let coord_tol = 1e-11 * coord_scale;
+    for &c in d0.iter().take(3) {
+        if c.hi - c.lo > coord_tol {
+            return None;
+        }
+    }
+    if p > 0 {
+        let d10 = d.get(cols).copied().unwrap_or([IZ; 4]);
+        if (d10[3].hi - d10[3].lo) * u_len > 1e-10 * wm.lo {
+            return None;
+        }
+        let d10_tol = 1e-10 * coord_scale;
+        for &c in d10.iter().take(3) {
+            if (c.hi - c.lo) * u_len > d10_tol {
+                return None;
+            }
+        }
+    }
+    if q > 0 {
+        let d01 = d.get(1).copied().unwrap_or([IZ; 4]);
+        if (d01[3].hi - d01[3].lo) * v_len > 1e-10 * wm.lo {
+            return None;
+        }
+        let d01_tol = 1e-10 * coord_scale;
+        for &c in d01.iter().take(3) {
+            if (c.hi - c.lo) * v_len > d01_tol {
+                return None;
+            }
+        }
+    }
+    let w_mid = wm.mid();
+    let delta_o = [
+        d0[0].mid() / w_mid,
+        d0[1].mid() / w_mid,
+        d0[2].mid() / w_mid,
+    ];
+    if !delta_o.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    for h in d.iter_mut().take(total) {
+        let w = h[3];
+        if is_zero(w) {
+            continue;
+        }
+        for (he, &oe) in h.iter_mut().zip(&delta_o) {
+            if oe != 0.0 {
+                *he = sub_nz(*he, w.mul_f64(oe));
+            }
+        }
+    }
+    Some(delta_o)
+}
+
+/// Evaluates `S` (0th order) over `u_m x v_m` via separable Horner from shifted, cell-centred
+/// 4-component rational Taylor coefficients `d` (`p <= 3, q <= 3`).
+#[allow(clippy::too_many_arguments)]
+fn eval_rational_lk0_mid(
+    d: &[[Ivl; 4]; 16],
+    p: usize,
+    q: usize,
+    um: f64,
+    vm: f64,
+    u_m: Ivl,
+    v_m: Ivl,
+    weight_hull: Ivl,
+    delta_o: [f64; 3],
+    o_span: [f64; 3],
+) -> Option<V3<Ivl>> {
+    let cols = q + 1;
+    let hm = if u_m.lo == u_m.hi && v_m.lo == v_m.hi && u_m.lo == um && v_m.lo == vm {
+        d[0]
+    } else {
+        let dum = u_m - Ivl::from(um);
+        let dvm = v_m - Ivl::from(vm);
+        let mut tmp = [[IZ; 4]; 4];
+        for i in 0..=p {
+            let row = i * cols;
+            let mut h = d.get(row + q).copied().unwrap_or([IZ; 4]);
+            for j in (0..q).rev() {
+                let dj = d.get(row + j).copied().unwrap_or([IZ; 4]);
+                for (he, &dje) in h.iter_mut().zip(&dj) {
+                    *he = add_nz(dje, mul_nz(dvm, *he));
+                }
+            }
+            if let Some(slot) = tmp.get_mut(i) {
+                *slot = h;
+            }
+        }
+        let mut h = tmp.get(p).copied().unwrap_or([IZ; 4]);
+        for i in (0..p).rev() {
+            let ti = tmp.get(i).copied().unwrap_or([IZ; 4]);
+            for (he, &tie) in h.iter_mut().zip(&ti) {
+                *he = add_nz(tie, mul_nz(dum, *he));
+            }
+        }
+        h
+    };
+    let w_raw = hm[3];
+    if w_raw.lo.is_nan() || w_raw.hi.is_nan() {
+        return None;
+    }
+    let w00 = Ivl::new(
+        w_raw.lo.max(weight_hull.lo),
+        w_raw.hi.min(weight_hull.hi),
+    );
+    if !(w00.lo > 0.0 && w00.lo <= w00.hi && w00.hi.is_finite()) {
+        return None;
+    }
+    let inv_w00 = Ivl::checked(1.0 / w00.hi, 1.0 / w00.lo);
+    Some(V3 {
+        x: add_origin_shift(div_by_inv_pos(hm[0], inv_w00), delta_o[0], o_span[0]),
+        y: add_origin_shift(div_by_inv_pos(hm[1], inv_w00), delta_o[1], o_span[1]),
+        z: add_origin_shift(div_by_inv_pos(hm[2], inv_w00), delta_o[2], o_span[2]),
+    })
+}
+
+/// Evaluates `[S, S_u, S_v]` over `u_box x v_box` from shifted, cell-centred 4-component
+/// rational Taylor coefficients `d` (`p <= 3, q <= 3`), proving weights positive via
+/// `weight_hull` before taking the rational quotient and adding back `delta_o + o_span`.
+#[allow(clippy::too_many_arguments)]
+fn eval_rational_lk1_box(
+    d: &[[Ivl; 4]; 16],
+    p: usize,
+    q: usize,
+    um: f64,
+    vm: f64,
+    u_box: Ivl,
+    v_box: Ivl,
+    weight_hull: Ivl,
+    delta_o: [f64; 3],
+    o_span: [f64; 3],
+) -> Option<[V3<Ivl>; 3]> {
+    let cols = q + 1;
+    let (h00, h10, h01) =
+        if u_box.lo == u_box.hi && v_box.lo == v_box.hi && u_box.lo == um && v_box.lo == vm {
+            (
+                d[0],
+                if p > 0 {
+                    d.get(cols).copied().unwrap_or([IZ; 4])
+                } else {
+                    [IZ; 4]
+                },
+                if q > 0 {
+                    d.get(1).copied().unwrap_or([IZ; 4])
+                } else {
+                    [IZ; 4]
+                },
+            )
+        } else {
+            let du = u_box - Ivl::from(um);
+            let dv = v_box - Ivl::from(vm);
+            let mut pu = [IZ; 4];
+            let mut pv = [IZ; 4];
+            pu[0] = Ivl::from(1.0);
+            pv[0] = Ivl::from(1.0);
+            for i in 1..=p {
+                let prev = pu.get(i - 1).copied().unwrap_or(IZ);
+                if let Some(slot) = pu.get_mut(i) {
+                    *slot = prev * du;
+                }
+            }
+            for j in 1..=q {
+                let prev = pv.get(j - 1).copied().unwrap_or(IZ);
+                if let Some(slot) = pv.get_mut(j) {
+                    *slot = prev * dv;
+                }
+            }
+            let mut t0 = [[IZ; 4]; 4];
+            let mut t1 = [[IZ; 4]; 4];
             for i in 0..=p {
                 let row = i * cols;
-                for k in 0..q {
-                    for j in (k..q).rev() {
-                        let next = d.get(row + j + 1).copied().unwrap_or([IZ; 3]);
-                        if let Some(cur) = d.get_mut(row + j) {
-                            for (ce, &ne) in cur.iter_mut().zip(&next) {
-                                if !is_zero(ne) {
-                                    *ce = add_nz(*ce, dy * ne);
-                                }
+                let mut s0 = d.get(row).copied().unwrap_or([IZ; 4]);
+                for j in 1..=q {
+                    let c = pv.get(j).copied().unwrap_or(IZ);
+                    if is_zero(c) {
+                        continue;
+                    }
+                    let dij = d.get(row + j).copied().unwrap_or([IZ; 4]);
+                    for (se, &de) in s0.iter_mut().zip(&dij) {
+                        if !is_zero(de) {
+                            *se = add_nz(*se, de * c);
+                        }
+                    }
+                }
+                if let Some(slot) = t0.get_mut(i) {
+                    *slot = s0;
+                }
+                let mut s1 = if q > 0 {
+                    d.get(row + 1).copied().unwrap_or([IZ; 4])
+                } else {
+                    [IZ; 4]
+                };
+                for j in 2..=q {
+                    let c = pv.get(j - 1).copied().unwrap_or(IZ).mul_f64(j as f64);
+                    if is_zero(c) {
+                        continue;
+                    }
+                    let dij = d.get(row + j).copied().unwrap_or([IZ; 4]);
+                    for (se, &de) in s1.iter_mut().zip(&dij) {
+                        if !is_zero(de) {
+                            *se = add_nz(*se, de * c);
+                        }
+                    }
+                }
+                if let Some(slot) = t1.get_mut(i) {
+                    *slot = s1;
+                }
+            }
+            let mut a00 = t0[0];
+            let mut a10 = if p > 0 { t0[1] } else { [IZ; 4] };
+            let mut a01 = t1[0];
+            for i in 1..=p {
+                let t0i = t0.get(i).copied().unwrap_or([IZ; 4]);
+                let t1i = t1.get(i).copied().unwrap_or([IZ; 4]);
+                let c0 = pu.get(i).copied().unwrap_or(IZ);
+                if !is_zero(c0) {
+                    for (ae, &te) in a00.iter_mut().zip(&t0i) {
+                        if !is_zero(te) {
+                            *ae = add_nz(*ae, te * c0);
+                        }
+                    }
+                    for (ae, &te) in a01.iter_mut().zip(&t1i) {
+                        if !is_zero(te) {
+                            *ae = add_nz(*ae, te * c0);
+                        }
+                    }
+                }
+                if i >= 2 {
+                    let c1 = pu.get(i - 1).copied().unwrap_or(IZ).mul_f64(i as f64);
+                    if !is_zero(c1) {
+                        for (ae, &te) in a10.iter_mut().zip(&t0i) {
+                            if !is_zero(te) {
+                                *ae = add_nz(*ae, te * c1);
                             }
                         }
                     }
                 }
             }
-        }
-        if um != self.u_mid && p > 0 {
-            let dx = Ivl::from(um) - Ivl::from(self.u_mid);
-            for j in 0..=q {
-                for k in 0..p {
-                    for i in (k..p).rev() {
-                        let next = d.get((i + 1) * cols + j).copied().unwrap_or([IZ; 3]);
-                        if let Some(cur) = d.get_mut(i * cols + j) {
-                            for (ce, &ne) in cur.iter_mut().zip(&next) {
-                                if !is_zero(ne) {
-                                    *ce = add_nz(*ce, dx * ne);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+            (a00, a10, a01)
+        };
 
-        let pm = mid
-            .map(|(u_m, v_m, lk_m)| eval_shifted_taylor(&d, p, q, um, vm, u_m, v_m, lk_m));
-        let pr = eval_shifted_taylor(&d, p, q, um, vm, u_box, v_box, lk_box);
-        Some((pr, pm))
+    let w_raw = h00[3];
+    if w_raw.lo.is_nan() || w_raw.hi.is_nan() {
+        return None;
     }
+    let w00 = Ivl::new(
+        w_raw.lo.max(weight_hull.lo),
+        w_raw.hi.min(weight_hull.hi),
+    );
+    if !(w00.lo > 0.0 && w00.lo <= w00.hi && w00.hi.is_finite()) {
+        return None;
+    }
+    let inv_w00 = Ivl::checked(1.0 / w00.hi, 1.0 / w00.lo);
+    let q00 = [
+        div_by_inv_pos(h00[0], inv_w00),
+        div_by_inv_pos(h00[1], inv_w00),
+        div_by_inv_pos(h00[2], inv_w00),
+    ];
+    let quot1 = |a_d: [Ivl; 4], w_d: Ivl| -> V3<Ivl> {
+        if is_zero(w_d) {
+            V3 {
+                x: div_by_inv_pos(a_d[0], inv_w00),
+                y: div_by_inv_pos(a_d[1], inv_w00),
+                z: div_by_inv_pos(a_d[2], inv_w00),
+            }
+        } else {
+            V3 {
+                x: div_by_inv_pos(sub_nz(a_d[0], mul_nz(w_d, q00[0])), inv_w00),
+                y: div_by_inv_pos(sub_nz(a_d[1], mul_nz(w_d, q00[1])), inv_w00),
+                z: div_by_inv_pos(sub_nz(a_d[2], mul_nz(w_d, q00[2])), inv_w00),
+            }
+        }
+    };
+    let p00 = V3 {
+        x: add_origin_shift(q00[0], delta_o[0], o_span[0]),
+        y: add_origin_shift(q00[1], delta_o[1], o_span[1]),
+        z: add_origin_shift(q00[2], delta_o[2], o_span[2]),
+    };
+    Some([p00, quot1(h10, h10[3]), quot1(h01, h01[3])])
+}
+
+/// Evaluates partial derivatives up to `lk` over `u_ivl x v_ivl` from shifted, cell-centred
+/// rational Taylor coefficients `d[i][j]` (`(A - (o_span + delta_o) * W, W)`) at `(um, vm)`.
+#[allow(clippy::too_many_arguments)]
+fn eval_shifted_rational(
+    d: &[[Ivl; 4]],
+    p: usize,
+    q: usize,
+    um: f64,
+    vm: f64,
+    u_ivl: Ivl,
+    v_ivl: Ivl,
+    lk: usize,
+    weight_hull: Ivl,
+    delta_o: [f64; 3],
+    o_span: [f64; 3],
+) -> Option<SmallPartials> {
+    const MAX_DIM: usize = MAX_STACK_DEG + 1;
+    let cols = q + 1;
+    let mut av = [VZ; LEN];
+    let mut wv = [IZ; LEN];
+
+    if u_ivl.lo == u_ivl.hi && v_ivl.lo == v_ivl.hi && u_ivl.lo == um && v_ivl.lo == vm {
+        for a in 0..=lk.min(p) {
+            let fa = FALLING
+                .get(a)
+                .and_then(|r| r.get(a))
+                .copied()
+                .unwrap_or(0.0);
+            for b in 0..=(lk - a).min(q) {
+                let fb = FALLING
+                    .get(b)
+                    .and_then(|r| r.get(b))
+                    .copied()
+                    .unwrap_or(0.0);
+                let scale = fa * fb;
+                let hij = d.get(a * cols + b).copied().unwrap_or([IZ; 4]);
+                let idx = ix(a, b);
+                if let Some(aslot) = av.get_mut(idx) {
+                    *aslot = V3 {
+                        x: scale_exact_f64(hij[0], scale),
+                        y: scale_exact_f64(hij[1], scale),
+                        z: scale_exact_f64(hij[2], scale),
+                    };
+                }
+                if let Some(wslot) = wv.get_mut(idx) {
+                    *wslot = scale_exact_f64(hij[3], scale);
+                }
+            }
+        }
+    } else {
+        let du = u_ivl - Ivl::from(um);
+        let dv = v_ivl - Ivl::from(vm);
+        let mut pu = [IZ; MAX_DIM];
+        let mut pv = [IZ; MAX_DIM];
+        pu[0] = Ivl::from(1.0);
+        pv[0] = Ivl::from(1.0);
+        for i in 1..=p {
+            let prev = pu.get(i - 1).copied().unwrap_or(IZ);
+            if let Some(slot) = pu.get_mut(i) {
+                *slot = prev * du;
+            }
+        }
+        for j in 1..=q {
+            let prev = pv.get(j - 1).copied().unwrap_or(IZ);
+            if let Some(slot) = pv.get_mut(j) {
+                *slot = prev * dv;
+            }
+        }
+        let b_max = q.min(lk);
+        let a_max = p.min(lk);
+        let mut pv_sc = [[IZ; MAX_DIM]; MAX_DIM];
+        for b in 0..=b_max {
+            for j in b..=q {
+                let p_jb = pv.get(j - b).copied().unwrap_or(IZ);
+                if !is_zero(p_jb) {
+                    let f = FALLING
+                        .get(j)
+                        .and_then(|r| r.get(b))
+                        .copied()
+                        .unwrap_or(0.0);
+                    if let Some(slot) = pv_sc.get_mut(b).and_then(|r| r.get_mut(j)) {
+                        *slot = scale_exact_f64(p_jb, f);
+                    }
+                }
+            }
+        }
+        let mut pu_sc = [[IZ; MAX_DIM]; MAX_DIM];
+        for a in 0..=a_max {
+            for i in a..=p {
+                let p_ia = pu.get(i - a).copied().unwrap_or(IZ);
+                if !is_zero(p_ia) {
+                    let f = FALLING
+                        .get(i)
+                        .and_then(|r| r.get(a))
+                        .copied()
+                        .unwrap_or(0.0);
+                    if let Some(slot) = pu_sc.get_mut(a).and_then(|r| r.get_mut(i)) {
+                        *slot = scale_exact_f64(p_ia, f);
+                    }
+                }
+            }
+        }
+        let t_cols = b_max + 1;
+        let mut tmp = [[IZ; 4]; MAX_DIM * MAX_DIM];
+        for i in 0..=p {
+            let row = i * cols;
+            for b in 0..=b_max {
+                let mut h = [IZ; 4];
+                for j in b..=q {
+                    let c = pv_sc.get(b).and_then(|r| r.get(j)).copied().unwrap_or(IZ);
+                    if is_zero(c) {
+                        continue;
+                    }
+                    let dij = d.get(row + j).copied().unwrap_or([IZ; 4]);
+                    for (he, &x) in h.iter_mut().zip(&dij) {
+                        if !is_zero(x) {
+                            *he = add_nz(*he, x * c);
+                        }
+                    }
+                }
+                if let Some(slot) = tmp.get_mut(i * t_cols + b) {
+                    *slot = h;
+                }
+            }
+        }
+        for a in 0..=a_max {
+            for b in 0..=(lk - a).min(q) {
+                let mut h = [IZ; 4];
+                for i in a..=p {
+                    let c = pu_sc.get(a).and_then(|r| r.get(i)).copied().unwrap_or(IZ);
+                    if is_zero(c) {
+                        continue;
+                    }
+                    let tib = tmp.get(i * t_cols + b).copied().unwrap_or([IZ; 4]);
+                    for (he, &x) in h.iter_mut().zip(&tib) {
+                        if !is_zero(x) {
+                            *he = add_nz(*he, x * c);
+                        }
+                    }
+                }
+                let idx = ix(a, b);
+                if let Some(aslot) = av.get_mut(idx) {
+                    *aslot = V3 {
+                        x: h[0],
+                        y: h[1],
+                        z: h[2],
+                    };
+                }
+                if let Some(wslot) = wv.get_mut(idx) {
+                    *wslot = h[3];
+                }
+            }
+        }
+    }
+
+    // Prove weights positive over the box (intersected with the span's control-weight convex
+    // hull) before the rational quotient.
+    let w_raw = wv[0];
+    if w_raw.lo.is_nan() || w_raw.hi.is_nan() {
+        return None;
+    }
+    let w00 = Ivl::new(
+        w_raw.lo.max(weight_hull.lo),
+        w_raw.hi.min(weight_hull.hi),
+    );
+    if !(w00.lo > 0.0 && w00.lo <= w00.hi && w00.hi.is_finite()) {
+        return None;
+    }
+    let inv_w00 = Ivl::checked(1.0 / w00.hi, 1.0 / w00.lo);
+
+    // NURBS Book A4.4 rational quotient about `o_span + delta_o`.
+    let mut out = SmallPartials::zero(lk);
+    for a in 0..=lk {
+        let i_max = a.min(p);
+        for b in 0..=(lk - a) {
+            let j_max = b.min(q);
+            let mut v3 = if a <= p && b <= q {
+                av.get(ix(a, b)).copied().unwrap_or(VZ)
+            } else {
+                VZ
+            };
+            for i in 0..=i_max {
+                let ca = BINOM
+                    .get(a)
+                    .and_then(|r| r.get(i))
+                    .copied()
+                    .unwrap_or(0.0);
+                for j in 0..=j_max {
+                    if i == 0 && j == 0 {
+                        continue;
+                    }
+                    let wij = wv.get(ix(i, j)).copied().unwrap_or(IZ);
+                    if is_zero(wij) {
+                        continue;
+                    }
+                    let cb = BINOM
+                        .get(b)
+                        .and_then(|r| r.get(j))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let c = scale_exact_f64(wij, ca * cb);
+                    let pij = out.at(a - i, b - j);
+                    if !is_zero(pij.x) || !c.is_finite() {
+                        v3.x = sub_nz(v3.x, c * pij.x);
+                    }
+                    if !is_zero(pij.y) || !c.is_finite() {
+                        v3.y = sub_nz(v3.y, c * pij.y);
+                    }
+                    if !is_zero(pij.z) || !c.is_finite() {
+                        v3.z = sub_nz(v3.z, c * pij.z);
+                    }
+                }
+            }
+            out.set(
+                a,
+                b,
+                V3 {
+                    x: div_by_inv_pos(v3.x, inv_w00),
+                    y: div_by_inv_pos(v3.y, inv_w00),
+                    z: div_by_inv_pos(v3.z, inv_w00),
+                },
+            );
+        }
+    }
+
+    let mut p00 = out.at(0, 0);
+    p00.x = add_origin_shift(p00.x, delta_o[0], o_span[0]);
+    p00.y = add_origin_shift(p00.y, delta_o[1], o_span[1]);
+    p00.z = add_origin_shift(p00.z, delta_o[2], o_span[2]);
+    out.set(0, 0, p00);
+    Some(out)
 }
 
 /// Evaluates partial derivatives up to `lk` over `u_ivl x v_ivl` from shifted non-rational
@@ -3270,7 +4400,9 @@ impl<'a> Work<'a> {
             if let Some(sp) = entry.as_ref() {
                 let mid_in = mid.is_none_or(|(um, vm)| sp.contains(um, vm));
                 if sp.contains(u_box, v_box) && mid_in {
-                    return sp.eval_lk1(u_box, v_box, mid);
+                    if let Some(res) = sp.eval_lk1(u_box, v_box, mid) {
+                        return Some(res);
+                    }
                 }
             }
         }
@@ -3401,7 +4533,9 @@ impl<'a> Work<'a> {
             if let Some(sp) = entry.as_ref() {
                 let mid_in = mid.is_none_or(|(um, vm, _)| sp.contains(um, vm));
                 if sp.contains(u_box, v_box) && mid_in {
-                    return sp.eval_pair(u_box, v_box, lk_box, mid);
+                    if let Some(res) = sp.eval_pair(u_box, v_box, lk_box, mid) {
+                        return Some(res);
+                    }
                 }
             }
         }
@@ -5695,5 +6829,269 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// Cached rational `SpanPoly` preserves both soundness (enclosing exact point partials across
+    /// a grid) and per-cell `Shift::Middle` narrowness on a far-rational cylindrical face, at the
+    /// span's middle, off-center near the span edge, at high quotient order past `(p, q)`, and
+    /// with both shared and non-shared midpoints.
+    #[test]
+    fn rational_span_poly_matches_far_rational_narrowness_and_encloses_grid() {
+        use crate::blend::fillet_section::certificate::nurbs_partials_within_span;
+        use crate::blend::fillet_section::station::nurbs_partials;
+        const NARROWER: f64 = 6.0;
+
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(25.0, 30.0, 20.0),
+            3.0,
+            20.0,
+        )
+        .unwrap();
+        let w = Work::new(&k, &mut b).unwrap();
+        let weight = |cn: &Nurbs, i: usize, j: usize| cn.pw[4 * (i * cn.nv + j) + 3];
+        let varies = |cn: &Nurbs| {
+            let along_u =
+                (0..cn.nv).any(|j| (1..cn.nu).any(|i| weight(cn, i, j) != weight(cn, 0, j)));
+            let along_v =
+                (0..cn.nu).any(|i| (1..cn.nv).any(|j| weight(cn, i, j) != weight(cn, i, 0)));
+            (along_u || along_v).then_some(along_u)
+        };
+        let (cn, along_u) = w
+            .faces
+            .iter()
+            .find_map(|f| varies(&f.cn).map(|d| (&f.cn, d)))
+            .unwrap();
+        let mid_k = |kv: &[f64]| 0.5 * (kv.first().unwrap() + kv.last().unwrap());
+        let (ku, kv) = (
+            span(&cn.u, cn.p, cn.nu, mid_k(&cn.u)),
+            span(&cn.v, cn.q, cn.nv, mid_k(&cn.v)),
+        );
+        let sp = SpanPoly::build(cn, ku, kv).unwrap();
+        assert!(matches!(sp.data, SpanCoeffs::Rational { .. }));
+
+        let (u0, u1) = (knot(&cn.u, ku as isize), knot(&cn.u, ku as isize + 1));
+        let (v0, v1) = (knot(&cn.v, kv as isize), knot(&cn.v, kv as isize + 1));
+        let (um_span, vm_span) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let (hu, hv) = ((u1 - u0) / 32.0, (v1 - v0) / 32.0);
+        // Cell 1: the 1/16th cell centered at the span middle (same cell as
+        // `a_far_rational_cells_partials_are_taken_about_the_cell`).
+        // Cell 2: a 1/16th cell shifted near the corner of the span to exercise Ruffini-Horner.
+        let cells = [
+            (
+                Ivl::new(um_span - hu, um_span + hu),
+                Ivl::new(vm_span - hv, vm_span + hv),
+                true,
+            ),
+            (
+                Ivl::new(u0 + 0.05 * (u1 - u0), u0 + 0.1125 * (u1 - u0)),
+                Ivl::new(v1 - 0.1125 * (v1 - v0), v1 - 0.05 * (v1 - v0)),
+                false,
+            ),
+        ];
+
+        let comps = |p: V3<Ivl>| [p.x, p.y, p.z];
+        let overlaps = |a: Ivl, b: Ivl| a.lo <= b.hi && b.lo <= a.hi;
+        let grid = |a: f64, b: f64, n: i32| {
+            if n == 4 {
+                b
+            } else {
+                a + (b - a) * f64::from(n) / 4.0
+            }
+        };
+
+        for &(u_box, v_box, check_origin_ratio) in &cells {
+            let u_m = Ivl::from(u_box.mid());
+            let v_m = Ivl::from(v_box.mid());
+            // Also test a deliberately off-center midpoint (30% off box center) to exercise the
+            // separate-shift (`!share`) branch of `eval_lk1` and `eval_pair`.
+            let u_m_off = Ivl::from(u_box.lo + 0.8 * (u_box.hi - u_box.lo));
+            let v_m_off = Ivl::from(v_box.lo + 0.2 * (v_box.hi - v_box.lo));
+
+            for &(um_t, vm_t) in &[(u_m, v_m), (u_m_off, v_m_off)] {
+                let ([s1, su1, sv1], sm1) = sp.eval_lk1(u_box, v_box, Some((um_t, vm_t))).unwrap();
+                let sm1 = sm1.unwrap();
+                let lk = 4;
+                let (pr, pm) = sp
+                    .eval_pair(u_box, v_box, lk, Some((um_t, vm_t, lk - 1)))
+                    .unwrap();
+                let pm = pm.unwrap();
+
+                let at_mid = nurbs_partials(cn, ku, kv, um_t, vm_t, lk - 1);
+                for (xe, ee) in comps(at_mid.at(0, 0)).iter().zip(comps(sm1)) {
+                    assert!(ee.is_finite() && overlaps(*xe, ee));
+                }
+                for a in 0..lk {
+                    for c in 0..(lk - a) {
+                        for (xe, ee) in comps(at_mid.at(a, c)).iter().zip(comps(pm.at(a, c))) {
+                            assert!(
+                                ee.is_finite() && overlaps(*xe, ee),
+                                "pm P[{a}][{c}]: {xe:?} vs {ee:?}"
+                            );
+                        }
+                    }
+                }
+
+                for i in 0..=4 {
+                    for j in 0..=4 {
+                        let u = grid(u_box.lo, u_box.hi, i);
+                        let v = grid(v_box.lo, v_box.hi, j);
+                        let at = nurbs_partials(cn, ku, kv, Ivl::from(u), Ivl::from(v), lk);
+                        for (pa, pb, v_lk1) in [(0, 0, s1), (1, 0, su1), (0, 1, sv1)] {
+                            for (xe, ee) in comps(at.at(pa, pb)).iter().zip(comps(v_lk1)) {
+                                assert!(
+                                    ee.is_finite() && overlaps(*xe, ee),
+                                    "lk1 P[{pa}][{pb}] at ({u},{v}): {xe:?} vs {ee:?}"
+                                );
+                            }
+                        }
+                        for a in 0..=lk {
+                            for c in 0..=(lk - a) {
+                                for (xe, ee) in comps(at.at(a, c)).iter().zip(comps(pr.at(a, c))) {
+                                    assert!(
+                                        ee.is_finite() && overlaps(*xe, ee),
+                                        "pair P[{a}][{c}] at ({u},{v}): {xe:?} vs {ee:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compare narrowness against `piece_partials` (and against origin-centred for Cell 1).
+            let (pr2, _) = sp.eval_pair(u_box, v_box, 2, None).unwrap();
+            let direct = piece_partials(cn, (ku, kv), u_box, v_box, 2).unwrap();
+            let w_ivl = |i: Ivl| i.hi - i.lo;
+            for a in 0..=2 {
+                for c in 0..=(2 - a) {
+                    for (cached, dir_v) in comps(pr2.at(a, c)).iter().zip(comps(direct.at(a, c))) {
+                        assert!(
+                            w_ivl(*cached) <= 1.5 * w_ivl(dir_v) + 1e-12,
+                            "P[{a}][{c}] widened: {cached:?} vs {dir_v:?}"
+                        );
+                    }
+                }
+            }
+            if check_origin_ratio {
+                let old =
+                    nurbs_partials_within_span(cn, ku, kv, u_box.lo, u_box.hi, v_box.lo, v_box.hi, 2)
+                        .unwrap();
+                let (a, c) = if along_u { (1, 0) } else { (0, 1) };
+                for (n, o) in comps(pr2.at(a, c)).into_iter().zip(comps(old.at(a, c))) {
+                    assert!(
+                        NARROWER * w_ivl(n) <= w_ivl(o),
+                        "cached P[{a}][{c}]: {n:?} against origin {o:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Higher-degree (`p = 4, q = 4`) rational `SpanPoly` works through `eval_lk1` and `eval_pair`
+    /// past its polynomial degree; extreme weight-ratio shift cancellation returns `None` so callers
+    /// fall back to `piece_partials`; non-positive control weights are not cached.
+    #[test]
+    fn rational_span_poly_high_degree_and_fallback() {
+        use crate::blend::fillet_section::station::nurbs_partials;
+
+        // Degree (4, 4) rational patch far from the origin.
+        let (p, q, nu, nv) = (4, 4, 5, 5);
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let v = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let mut pw = Vec::new();
+        for i in 0..nu {
+            for j in 0..nv {
+                let w = 1.0 + 0.15 * ((i * 3 + j * 5) % 4) as f64;
+                let x = 500.0 + i as f64 * 0.8;
+                let y = -300.0 + j as f64 * 0.6;
+                let z = 200.0 + ((i + j) % 3) as f64 * 0.25;
+                pw.extend([x * w, y * w, z * w, w]);
+            }
+        }
+        let net = Nurbs {
+            p,
+            q,
+            nu,
+            nv,
+            u,
+            v,
+            pw,
+        };
+        let sp = SpanPoly::build(&net, 4, 4).unwrap();
+        assert!(matches!(sp.data, SpanCoeffs::Rational { .. }));
+        let u_box = Ivl::new(0.7, 0.85);
+        let v_box = Ivl::new(0.1, 0.25);
+        let u_m = Ivl::from(u_box.mid());
+        let v_m = Ivl::from(v_box.mid());
+        let ([s1, su1, sv1], sm1) = sp.eval_lk1(u_box, v_box, Some((u_m, v_m))).unwrap();
+        assert!(sm1.is_some());
+        let lk = 5;
+        let (pr, pm) = sp
+            .eval_pair(u_box, v_box, lk, Some((u_m, v_m, lk - 1)))
+            .unwrap();
+        assert!(pm.is_some());
+
+        let comps = |v: V3<Ivl>| [v.x, v.y, v.z];
+        let overlaps = |a: Ivl, b: Ivl| a.lo <= b.hi && b.lo <= a.hi;
+        for i in 0..=4 {
+            for j in 0..=4 {
+                let uu = if i == 4 {
+                    u_box.hi
+                } else {
+                    u_box.lo + (u_box.hi - u_box.lo) * f64::from(i) / 4.0
+                };
+                let vv = if j == 4 {
+                    v_box.hi
+                } else {
+                    v_box.lo + (v_box.hi - v_box.lo) * f64::from(j) / 4.0
+                };
+                let at = nurbs_partials(&net, 4, 4, Ivl::from(uu), Ivl::from(vv), lk);
+                for (pa, pb, v_lk1) in [(0, 0, s1), (1, 0, su1), (0, 1, sv1)] {
+                    for (xe, ee) in comps(at.at(pa, pb)).iter().zip(comps(v_lk1)) {
+                        assert!(ee.is_finite() && overlaps(*xe, ee));
+                    }
+                }
+                for a in 0..=lk {
+                    for c in 0..=(lk - a) {
+                        for (xe, ee) in comps(at.at(a, c)).iter().zip(comps(pr.at(a, c))) {
+                            assert!(ee.is_finite() && overlaps(*xe, ee));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Extreme weight ratio: `w[0,0] = 1e14`, rest `1.0`. Near `(0.999, 0.999)` the true
+        // weight is ~1.0 while shifting from `(0.5, 0.5)` where `W ~ 1.5e12` loses precision, so
+        // `SpanPoly` must return `None` to trigger the `piece_partials` fallback.
+        let mut pw_ext = Vec::new();
+        for i in 0..4 {
+            for j in 0..4 {
+                let w = if i == 0 && j == 0 { 1e14 } else { 1.0 };
+                pw_ext.extend([i as f64 * w, j as f64 * w, 0.0, w]);
+            }
+        }
+        let ext = Nurbs {
+            p: 3,
+            q: 3,
+            nu: 4,
+            nv: 4,
+            u: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            v: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            pw: pw_ext,
+        };
+        let sp_ext = SpanPoly::build(&ext, 3, 3).unwrap();
+        let corner_u = Ivl::new(0.999, 0.999);
+        let corner_v = Ivl::new(0.999, 0.999);
+        assert!(sp_ext.eval_lk1(corner_u, corner_v, None).is_none());
+        assert!(sp_ext.eval_pair(corner_u, corner_v, 2, None).is_none());
+        assert!(piece_partials(&ext, (3, 3), corner_u, corner_v, 2).is_some());
+
+        // Non-positive control weight is refused by `SpanPoly::build`.
+        let mut bad = ext;
+        bad.pw[3] = -1.0;
+        assert!(SpanPoly::build(&bad, 3, 3).is_none());
     }
 }
