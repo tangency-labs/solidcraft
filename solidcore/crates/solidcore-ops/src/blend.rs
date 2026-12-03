@@ -845,6 +845,10 @@ fn refused(names: Names<'_>, refusal: &BlendRefusal) -> Option<Error> {
             angle,
             largest,
         },
+        BlendRefusal::LawEndsApart { .. } => Error::Unsupported(
+            "a radius law that ends at another radius than it starts at, on a closed edge \
+             (give both ends one radius)",
+        ),
         _ => return None,
     })
 }
@@ -3049,9 +3053,9 @@ fn blend_on_body(
     }
     // constant rounds between planes, built in closed form ([`exact_round`]); anything it does
     // not cover, or a result that does not finish, goes to the fillet sessions as before.
-    // `exact_round::endings` only covers valence-3 vertices with 1 or 3 rounded edges (never a
-    // 2-round sharp-side-edge turn where `Turn::Auto` differs from `Turn::Mitre`), so `Turn::Auto`
-    // is semantically identical here.
+    // `exact_round::endings` only covers valence-3 vertices with 1 or 3 rounded edges and
+    // valence-4 vertices with all 4 rounded (never a 2-round sharp-side-edge turn where
+    // `Turn::Auto` differs from `Turn::Mitre`), so `Turn::Auto` is semantically identical here.
     if kind == Blend::Round
         && matches!(turn, Turn::Mitre | Turn::Auto)
         && back.is_empty()
@@ -4918,8 +4922,11 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 /// [`Error::Argument`] for a law that is no clamped B-spline of degree 1 to 3 from 0 to 1 with
 /// 2 to [`MAX_LAW_RADII`] radii each in [0, [`MAX_SIZE`]], an index past its list, or a
 /// `start` that is not a vertex of the edge; [`Error::Unsupported`] for a law whose radius is
-/// zero inside the edge; [`Error::NoRoom`] for a law whose balls fold over one another; the
-/// refusals of [`blend`]; those of the result contract ([`Contract::Closed`]).
+/// zero inside the edge, and for a law that ends at another radius than it starts at on a
+/// closed edge, by more than the body's intersection tolerance (its two ends one vertex,
+/// where the round would need both radii; the kernel's `law_ends_apart`);
+/// [`Error::NoRoom`] for a law whose balls fold over one another; the refusals of [`blend`];
+/// those of the result contract ([`Contract::Closed`]).
 pub fn fillet_variable(
     body: &Body,
     edge: usize,
