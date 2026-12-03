@@ -6340,13 +6340,23 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         }
         // A plane taken from a face, or tool faces used as they are (#9305), is moved from the
         // tool's frame into the body's.
-        FeatureKind::Split { body, tool: Some(tool), tool_plane, tool_sheet, tool_bodies, .. } if *tool_plane || !tool_sheet.is_extended() => {
-            frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
-            reads.placed_body(st, body);
-            reads.placed_body(st, &tool.body);
-            // So are the other surface bodies that cut with it (#13303).
-            for b in tool_bodies {
-                reads.placed_body(st, b);
+        FeatureKind::Split { body, tool, tool_plane, tool_sheet, tool_bodies, .. } => {
+            let offset = st.and_then(|st| st.body(body)).and_then(|body| doc.model_body_offset(body)).filter(|m| !crate::is_identity(m));
+            if let Some(offset) = offset {
+                // New pieces take the source's saved offset into their geometry.
+                hash_placement(offset, &mut h);
+                reads.placed_body(st, body);
+            }
+            if let Some(tool) = tool
+                && (*tool_plane || !tool_sheet.is_extended())
+            {
+                frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+                reads.placed_body(st, body);
+                reads.placed_body(st, &tool.body);
+                // So are the other surface bodies that cut with it (#13303).
+                for b in tool_bodies {
+                    reads.placed_body(st, b);
+                }
             }
         }
         // Split Face by 3D curves moves the curves (from their sketch's frame) and its direction
@@ -25538,6 +25548,9 @@ fn eval_feature_kind(
             if let (Some(first), Some(slot)) = (it.next(), st.bodies.get_mut(i)) {
                 *slot = mb.remade(first);
             }
+            let offset = doc.model_body_offset(&mb).filter(|m| !crate::is_identity(m));
+            let source_transform = offset.map_or(mb.source_transform, |m| crate::mat_mul(m, &mb.source_transform));
+            let support_frame = mb.support_frame.map(|frame| offset.map_or(frame, |m| crate::mat_mul(m, &frame)));
             for (k, b) in it.enumerate() {
                 // A piece renamed with `body.rename` keeps its own name (#3510).
                 let mut name = match f.body_names.get(k).filter(|n| !n.trim().is_empty() && st.body(n).is_none()) {
@@ -25549,11 +25562,17 @@ fn eval_feature_kind(
                 }
                 // A piece stays with the body, in its component and its frame (as the first piece,
                 // which keeps the body's name, does), wherever the split was made.
+                // The retained body keeps its saved offset by name. New pieces are stored in
+                // the component's frame, so apply that offset before marking them transferred.
+                let b = match offset {
+                    Some(m) => Traced::step(kernel::transform_matrix(&b.body, *m)?, &[&b]),
+                    None => b,
+                };
                 let mut piece = ModelBody::traced_new(name, b, f.id);
                 piece.component = mb.component;
                 piece.transferred = true;
-                piece.source_transform = mb.source_transform;
-                piece.support_frame = mb.support_frame;
+                piece.source_transform = source_transform;
+                piece.support_frame = support_frame;
                 st.bodies.push(piece);
             }
             Ok(())
