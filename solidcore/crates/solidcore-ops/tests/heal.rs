@@ -1795,6 +1795,120 @@ fn a_heal_on_part_of_the_body_does_not_raise_its_tolerance() {
     );
 }
 
+/// Record edge `edge`'s sampled edge/face gap and its gap formula as the healer reads `rec`
+/// untrusted (the tolerance its props call for, with which they compare the edge's read one).
+fn healer_gap_formula(rec: &Record, edge: usize) -> (f64, f64) {
+    use solidcore::geom::tol::brep_size_calc_gap_zone_tol_3d;
+    use solidcore::heal::face_props::HealerOpType;
+    use solidcore::heal::heal_data::p1::HealBrepTargets;
+    use solidcore::heal::heal_data::p2::HealData;
+    use solidcore::topology::brep::p1::HealLoopHandle;
+    let mut k = solidcore::Kernel::default();
+    let (mut b, order) = solidcore_convert::brep::to_kernel(&mut k, rec, true).unwrap();
+    let mut heal = HealData::<HealLoopHandle>::default();
+    heal.heal_brep(
+        &mut k,
+        Some(&mut b),
+        HealerOpType::CacheEdgeprops,
+        HealBrepTargets::default(),
+        false,
+    )
+    .unwrap();
+    let p = heal
+        .tgt_edge_props
+        .iter()
+        .filter_map(|&id| heal.edge_props.get(id))
+        .find(|p| p.edge == Some(order.edges[edge]))
+        .unwrap();
+    let (ee, ef) = (
+        p.max_edge_edge_gap_length(&b).unwrap(),
+        p.max_edge_face_gap_length(&b).unwrap(),
+    );
+    (ef, brep_size_calc_gap_zone_tol_3d(&k, ee, ef, &b, None))
+}
+
+/// The record index of the bottom edge of [`prism_with_two_bowed_edges`], the bowed one on z = 0.
+fn bowed_foot(rec: &Record) -> usize {
+    rec.edges
+        .iter()
+        .position(|e| {
+            e.vertices
+                .iter()
+                .all(|&v| rec.vertices[v as usize].point[2] == 0.0)
+                && matches!(&e.curve, Curve::Spline { points, .. } if points.len() == 3)
+        })
+        .unwrap()
+}
+
+/// #21097 review of #25838: under a raise, no edge holds a tolerance at or past the size class's
+/// limit (1e-2) that is not its certified bound. Two edges reached it.
+/// - **Kept at the limit.** The prism's top edge (bowed 0.03) raises the body to about 3.03e-5.
+///   Its bottom edge's bow is bisected until the healer's own gap formula for it lies within
+///   1e-12 below the limit, and the edge is read at exactly the limit: within `EFF_ZERO` of its
+///   formula, so the heal keeps it, and past the limit, so the raise re-measures it. Its formula
+///   at the size class's tolerance is under the limit, so it took its sampled formula at the
+///   raised body, about 0.00998. It now takes its certified bound, the bow to within 1e-4.
+/// - **Over the limit only at the raised tolerance.** The top edge bowed 0.98 raises the body to
+///   about 9.9e-4 (the prism 2 deep, so its balls clear the back face). The formula takes
+///   `1.1 g` where it is under the gap `g`, and the raised body's tolerance it subtracts takes it
+///   there: the bottom edge bowed 0.009095 has a formula of `1.1 g - 1e-5 = 0.0099945` at the
+///   class's tolerance, under the limit, but `1.1 g = 0.0100045` at the raised body's, past it,
+///   which it took, a sample past the limit. It now takes its certified bound.
+///
+/// In both the body is raised and the check's report is valid.
+#[test]
+fn a_raise_certifies_every_edge_it_leaves_at_or_past_the_class_limit() {
+    let limit = 1000.0 * 1e-5;
+    // kept at the limit: the largest bow whose formula is under the limit
+    let foot = bowed_foot(&prism_with_two_bowed_edges(0.03, 0.009, 0.1, 0.1, TOLS));
+    let formula_of = |bow: f64| {
+        let rec = prism_with_two_bowed_edges(0.03, bow, 0.1, 0.1, TOLS);
+        healer_gap_formula(&rec, foot).1
+    };
+    let (mut lo, mut hi) = (0.0090, 0.0092);
+    assert!(formula_of(lo) < limit && formula_of(hi) >= limit);
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if formula_of(mid) < limit {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let formula = formula_of(lo);
+    assert!(
+        formula < limit && limit - formula < 1e-12,
+        "bow {lo}: formula {formula}"
+    );
+    let mut kept = prism_with_two_bowed_edges(0.03, lo, 0.1, 0.1, TOLS);
+    kept.edges[foot].tolerance = 2.0 * limit;
+
+    // over the limit only at the raised tolerance
+    let over = prism_with_two_bowed_edges(0.98, 0.009095, 2.0, 2.0, TOLS);
+
+    let mut wrong = Vec::new();
+    for (name, rec, bow, raised) in [("kept", &kept, lo, 0.03), ("over", &over, 0.009095, 0.98)] {
+        let (body, _) = Body::from_record(rec, false).unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            wrong.push(format!("{name}: {}", report.text));
+        }
+        // raised to hold the top edge's bound, within the read clamp (1e-4 of the vertices'
+        // size, 1e-3 here)
+        let body_tol = body.tolerance().unwrap();
+        if !(raised / 990.0..=1e-3).contains(&body_tol) {
+            wrong.push(format!("{name}: body {body_tol}"));
+        }
+        let zone = body.to_record().unwrap().0.edges[foot].tolerance / 2.0;
+        if !(bow..=bow + 1e-4).contains(&zone) {
+            wrong.push(format!(
+                "{name}: the bottom edge's zone {zone}, its bow {bow}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// #21097 follow-up: a raise lifted the threshold from which an edge needs the certified bound of
 /// its gap along with the check's limit. The prism's top edge (bowed 0.03) raises the body to
 /// about 3.03e-5, a limit of about 0.0303. Its bottom edge is a C1 chain of ten cubic spans, two
@@ -1808,11 +1922,6 @@ fn a_heal_on_part_of_the_body_does_not_raise_its_tolerance() {
 /// kept or not, and the body is raised as before with a check that passes.
 #[test]
 fn a_raise_keeps_the_size_class_s_threshold_for_a_certified_gap() {
-    use solidcore::geom::tol::brep_size_calc_gap_zone_tol_3d;
-    use solidcore::heal::face_props::HealerOpType;
-    use solidcore::heal::heal_data::p1::HealBrepTargets;
-    use solidcore::heal::heal_data::p2::HealData;
-    use solidcore::topology::brep::p1::HealLoopHandle;
     let h = 0.04;
     let mut rec = prism_with_a_bowed_top_and_a_bumped_foot(0.03, h, TOLS);
     let foot = rec
@@ -1820,32 +1929,8 @@ fn a_raise_keeps_the_size_class_s_threshold_for_a_certified_gap() {
         .iter()
         .position(|e| matches!(&e.curve, Curve::Spline { points, .. } if points.len() == 31))
         .unwrap();
-    // the edge's gap formula as the healer reads this record
-    let formula = {
-        let mut k = solidcore::Kernel::default();
-        let (mut b, order) = solidcore_convert::brep::to_kernel(&mut k, &rec, true).unwrap();
-        let mut heal = HealData::<HealLoopHandle>::default();
-        heal.heal_brep(
-            &mut k,
-            Some(&mut b),
-            HealerOpType::CacheEdgeprops,
-            HealBrepTargets::default(),
-            false,
-        )
-        .unwrap();
-        let p = heal
-            .tgt_edge_props
-            .iter()
-            .filter_map(|&id| heal.edge_props.get(id))
-            .find(|p| p.edge == Some(order.edges[foot]))
-            .unwrap();
-        let (ee, ef) = (
-            p.max_edge_edge_gap_length(&b).unwrap(),
-            p.max_edge_face_gap_length(&b).unwrap(),
-        );
-        assert!((ef - 3.0 * h / 8.0).abs() < 1e-12, "sampled gap {ef}");
-        brep_size_calc_gap_zone_tol_3d(&k, ee, ef, &b, None)
-    };
+    let (ef, formula) = healer_gap_formula(&rec, foot);
+    assert!((ef - 3.0 * h / 8.0).abs() < 1e-12, "sampled gap {ef}");
     assert!(
         1e-2 <= formula && formula < 4.0 * h / 9.0,
         "formula {formula}"
