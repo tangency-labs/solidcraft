@@ -336,6 +336,27 @@ mod tests {
     }
 
     #[test]
+    fn volume_is_measured_from_a_corner_its_triangles_use() {
+        // The first point is one no triangle names, far off like a site's origin: measured from
+        // there, the volume would be a small difference of huge numbers.
+        let points = vec![
+            [1e9, 1e9, 1e9],
+            [0., 0., 0.],
+            [10., 0., 0.],
+            [0., 10., 0.],
+            [0., 0., 10.],
+        ];
+        let faces = vec![[1, 3, 2], [1, 2, 4], [1, 4, 3], [2, 3, 4]];
+        let mesh = Mesh::new(points, faces);
+        assert!(mesh.is_closed());
+        assert!(
+            (mesh.volume_mm3() - 1000. / 6.).abs() < 1e-9,
+            "{}",
+            mesh.volume_mm3()
+        );
+    }
+
+    #[test]
     fn a_discarded_vertex_does_not_extend_the_weld_radius() {
         let pts = [[0., 0., 0.], [0.8, 0., 0.], [1.6, 0., 0.], [0., 3., 0.]];
         let (points, faces) = weld(&pts, &[[1, 2, 3], [0, 1, 3]], 1.).unwrap();
