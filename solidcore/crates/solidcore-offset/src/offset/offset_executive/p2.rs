@@ -179,6 +179,7 @@ impl core::fmt::Debug for OffsetNotifications<'_> {
 struct OpeningTube {
     edge: EdgeId,
     open_use: EdgeuseId,
+    wall: FaceId,
     wall_direction: Vec3,
     origin: Vec3,
     axis: Vec3,
@@ -2042,6 +2043,7 @@ impl OffsetExecutive {
                     radial = selected;
                 }
                 if let Some(tube) = self.opening_tube(kernel, original, edgeuse, radial)? {
+                    self.refuse_closing_opening(original, &tube, &opening_tubes)?;
                     opening_tubes.push(tube);
                     continue;
                 }
@@ -3035,11 +3037,68 @@ impl OffsetExecutive {
         Ok(Some(OpeningTube {
             edge,
             open_use,
+            wall,
             wall_direction: (centre - origin - axis * (centre - origin).dot(axis)).unitize()?,
             origin,
             axis,
             into_open: eval.binormal,
         }))
+    }
+
+    /// Opposing rails advance into their shared opening by the same wall distance.
+    /// Its width is therefore w - 2t: at t = w/2 it closes, and beyond it the rails
+    /// invert. Compare the original generators, before either offset rail is edited.
+    fn refuse_closing_opening(
+        &self,
+        original: &Brep,
+        tube: &OpeningTube,
+        queued: &[OpeningTube],
+    ) -> Result<()> {
+        use crate::topology::edge;
+        let open = present(eu::face(original, tube.open_use)?, OP_EXTENDED, NO_NEW_FACE)?;
+        let rail = |id| -> Result<(Vec3, f64, f64)> {
+            let a = present(
+                edge::start_vertex(original, id)?,
+                OP_EXTENDED,
+                EDGE_NO_VERTEX,
+            )?;
+            let b = present(edge::end_vertex(original, id)?, OP_EXTENDED, EDGE_NO_VERTEX)?;
+            let point = original.vertex(a)?.point;
+            let a = point.dot(tube.axis);
+            let b = original.vertex(b)?.point.dot(tube.axis);
+            Ok((point, a.min(b), a.max(b)))
+        };
+        let (origin, lo, hi) = rail(tube.edge)?;
+        for other in queued {
+            if eu::face(original, other.open_use)? != Some(open)
+                || tube.axis.cross(other.axis).length() > crate::math::EFF_ZERO
+                || tube.into_open.cross(other.into_open).length() > crate::math::EFF_ZERO
+                || tube.into_open.dot(other.into_open) >= 0.0
+            {
+                continue;
+            }
+            let (other_origin, other_lo, other_hi) = rail(other.edge)?;
+            if lo.max(other_lo) >= hi.min(other_hi) {
+                continue;
+            }
+            let width = (other_origin - origin).dot(tube.into_open);
+            if width <= 0.0 {
+                continue;
+            }
+            let largest = 0.5 * width;
+            if self.offset_distance() >= largest {
+                return Err(Failure::new(
+                    OP_EXTENDED,
+                    OffsetFailure::FaceCloses {
+                        face: open,
+                        beside: [tube.wall, other.wall],
+                        largest,
+                    },
+                )
+                .into_error());
+            }
+        }
+        Ok(())
     }
 
     /// Join the wall's normal rail to the opening's edge-distance rail by an exact
