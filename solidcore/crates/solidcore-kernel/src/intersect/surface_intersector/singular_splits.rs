@@ -841,9 +841,14 @@ pub(crate) fn split_curves_at_singular_points(
 /// where the two meet, and the boolean found no vertex there (the loop left open). So at each
 /// end of a crossing curve that lies inside both domains (off each side by more than the
 /// trace's `uv_tol`), the singular point is solved from the end's UV points
-/// ([`singular_point`], within the tracer's node reach) and, where one solves and the end is
-/// not on it already, the curve's 3D and UV curves are made to end there ([`move_end`]). An
-/// end on a side of a domain is the curve's own end and stays. As for a split, the curve's
+/// ([`singular_point`], within the tracer's node reach) and, where one solves at a touching
+/// point the intersection reported (within `tol_3d`) and the end is not on it already, the
+/// curve's 3D and UV curves are made to end there ([`move_end`]): the curve and the point are
+/// two results of one intersection that meet. The intersection's domains reach past the
+/// faces', so an end inside them can still be on a face's edge: a curve ending near a
+/// singular point that the intersection did not report is left as traced (the offsets of a
+/// shell's tangent walls end on their faces' edges 1.2e-5 from where they cross, and moving
+/// them there made the shell invalid). A curve that closes has no end. As for a split, the curve's
 /// deviation grows by the certified move ([`piece_deviation`]), and the curve is put back as
 /// it was when a move fails, its deviation cannot be bounded, or a moved UV curve is not
 /// proved inside its domain enlarged by `uv_tol` ([`uv_curve_in_domain`]).
@@ -880,6 +885,17 @@ pub(crate) fn end_curves_at_singular_points(
             && p.y > lo.y + 2.0 * uv_tol
             && p.y < hi.y - 2.0 * uv_tol
     };
+    // the touching points the intersection reported (degenerate curves): a curve end is moved
+    // only onto one of these, joining two of the intersection's own results
+    let mut touching = Vec::new();
+    for (c, kind) in curves_3d.iter().zip(curve_types) {
+        if *kind == TsectCurveType::Touching {
+            touching.push(c.evaluate_point(k, c.natural_interval().min())?);
+        }
+    }
+    if touching.is_empty() {
+        return Ok(());
+    }
     for ii in 0..curves_3d.len() {
         let crossing = matches!(
             curve_types.get(ii),
@@ -898,6 +914,11 @@ pub(crate) fn end_curves_at_singular_points(
         {
             continue;
         }
+        // a curve that closes has no end: its start and end lie inside the domains together
+        // (a small loop round a tangent contact), and neither stopped short
+        if c3.is_closed(k, &c3.natural_interval(), tol_3d)? {
+            continue;
+        }
         for start in [true, false] {
             let ivl = c3.natural_interval();
             let t = if start { ivl.min() } else { ivl.max() };
@@ -908,7 +929,9 @@ pub(crate) fn end_curves_at_singular_points(
             let Some(node) = singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t, reach)? else {
                 continue;
             };
-            if node.p == c3.evaluate_point(k, t)? {
+            if node.p == c3.evaluate_point(k, t)?
+                || !touching.iter().any(|q| q.distance(node.p) <= tol_3d)
+            {
                 continue;
             }
             let deviation = deviations
@@ -1405,13 +1428,14 @@ mod tests {
         );
     }
 
-    /// #25935: a crossing curve that the marcher stopped short of a branch point is made to end
-    /// on it. The line at 15 degrees of [`beside_a_branch_point`] (on the line, not aside), from
-    /// r = 1 to r = 2e-5, ends inside both strips' domains, 2e-5 from the origin where the two
-    /// lines of intersection cross: its end moves onto the origin, in 3D and in both UV curves,
-    /// its far end stays, and its deviation grows by the move. The same line to r = 0.5 ends
-    /// far from any singular point (the origin is beyond the tracer's node reach) and keeps
-    /// its end and its deviation.
+    /// #25935: a crossing curve that the marcher stopped short of a branch point the
+    /// intersection reported as a touching point is made to end on it. The line at 15 degrees of
+    /// [`beside_a_branch_point`] (on the line, not aside), from r = 1 to r = 2e-5, ends inside
+    /// both strips' domains, 2e-5 from the origin where the two lines of intersection cross and
+    /// where the intersection reported a touching point: its end moves onto the origin, in 3D
+    /// and in both UV curves, its far end stays, and its deviation grows by the move. The same
+    /// line to r = 0.5 ends far from any singular point (the origin is beyond the tracer's node
+    /// reach) and keeps its end and its deviation.
     #[test]
     fn a_crossing_curve_stopped_short_of_a_branch_point_ends_on_it() {
         let k = Kernel::default();
@@ -1428,10 +1452,14 @@ mod tests {
             ]
         };
         let ([start, _], far_ends) = (ends(&c3), ends(&far_3));
-        let mut curves_3d = vec![c3, far_3];
-        let mut uv1_curves = vec![uv1, far_uv1];
-        let mut uv2_curves = vec![uv2, far_uv2];
-        let mut deviations = vec![1e-6, 1e-6];
+        // the touching point at the origin, (0.5, 0.5) on both strips, as the intersection
+        // reports it
+        let point = |dim, p| Curve::from(BSplineCurve::create_degenerate_curve(dim, p).unwrap());
+        let middle = Point3::new(0.5, 0.5, 0.0);
+        let mut curves_3d = vec![c3, far_3, point(3, Point3::new(0.0, 0.0, 0.0))];
+        let mut uv1_curves = vec![uv1, far_uv1, point(2, middle)];
+        let mut uv2_curves = vec![uv2, far_uv2, point(2, middle)];
+        let mut deviations = vec![1e-6, 1e-6, 0.0];
         end_curves_at_singular_points(
             &k,
             &strip,
@@ -1442,7 +1470,11 @@ mod tests {
             &mut curves_3d,
             &mut uv1_curves,
             &mut uv2_curves,
-            &[TsectCurveType::Crossing; 2],
+            &[
+                TsectCurveType::Crossing,
+                TsectCurveType::Crossing,
+                TsectCurveType::Touching,
+            ],
             &mut deviations,
         )
         .unwrap();
