@@ -426,6 +426,58 @@ pub(crate) struct Quit {
     pub force: bool,
 }
 
+/// `assistant.read {document?, since?, limit?, summary_only?, include_model_summary?}` (#23624,
+/// #24085): `document` is a tab's document id, tab id, path or title (the shown tab when left
+/// out); `since` the first transcript item to return (the newest `limit` when left out).
+#[derive(Default, Deserialize)]
+pub(crate) struct AssistantRead {
+    pub document: Option<IdOrName>,
+    pub since: Option<u64>,
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub summary_only: bool,
+    #[serde(default)]
+    pub include_model_summary: bool,
+}
+
+/// `assistant.send {prompt, document?}`.
+#[derive(Deserialize)]
+pub(crate) struct AssistantSend {
+    pub prompt: String,
+    pub document: Option<IdOrName>,
+}
+
+/// `assistant.stop {document?}`.
+#[derive(Deserialize)]
+pub(crate) struct AssistantStop {
+    pub document: Option<IdOrName>,
+}
+
+/// `assistant.reset {document?, agent?}` (#24085): stop any running turn, clear the tab's
+/// conversation to a fresh zero-context session (leaving the person's unsent composer text and
+/// the design geometry untouched), and optionally switch the tab's agent profile.
+#[derive(Deserialize)]
+pub(crate) struct AssistantReset {
+    pub document: Option<IdOrName>,
+    pub agent: Option<String>,
+}
+
+/// `assistant.wait {document?, documents?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
+/// (#24085): wait without polling until an Assistant tab settles, pauses for approval, emits items
+/// past `since`, closes, or `timeout_ms` elapses.
+#[derive(Default, Deserialize)]
+pub(crate) struct AssistantWait {
+    pub document: Option<IdOrName>,
+    pub documents: Option<Vec<IdOrName>>,
+    pub since: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub summary_only: bool,
+    #[serde(default)]
+    pub include_model_summary: bool,
+}
+
 /// `ui.worldToScreen {points}`, `ui.sketchToScreen {points}`: the first 1000 points.
 #[derive(Deserialize)]
 #[serde(bound = "T: DeserializeOwned")]

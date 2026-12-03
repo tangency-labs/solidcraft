@@ -104,6 +104,12 @@ by default) reads STEP, IGES, FreeCAD and Rhino files with cadmpeg straight into
 through SolidCraft's own STEP and IGES readers, to compare the two. Mesh bodies render,
 measure, move and export, but solid features need B-rep bodies.
 
+A FreeCAD or Rhino object whose shape lists loose edges or points beside its faces (a compound
+made from a vendor STEP often holds the solids' own edges a second time) comes in as its solids:
+when those loose pieces make the file's model fail cadmpeg's check, they are left out with a
+warning naming how many, rather than the whole file being refused. A file that still fails is
+refused with the errors named.
+
 The stand-up offer for STEP and IGES files remembers your answer for unchanged files; Preferences › Design lets you turn this memory off or forget all remembered answers.
 
 Reopening an unchanged STEP or IGES file reuses its untouched import from a local cache,
@@ -278,6 +284,17 @@ exactly one of `percentage` or `triangle_count`; an optional `name` names the hi
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
 To restore the previous Surface toolbar, enable **Use legacy Surface toolbar** in Layout preferences.
 Mesh panel customizations are kept but hidden while the legacy toolbar is enabled.
+
+To model against a mesh body, such as a 3D scan or the STL of an existing part, use
+**Surface → Mesh → Section Stack** (`mesh.section_stack`). Pick the mesh body and a plane, and
+give the spacing (and, if you like, the first and last distance from the plane; by default the
+whole body). Each plane that meets the mesh gets an ordinary sketch holding the lines, arcs and
+circles fitted to the section there, as **Fit Curves to Mesh Section** fits one. Tick **Extrude
+slabs** to extrude each section's outline to the next plane, each slab a body of its own, for a
+stepped stand-in for the mesh. A slab never runs past a plane that missed the mesh, and the last
+one stops where the body ends. A section whose slab cannot be built is listed in the command's
+reply with the reason, and the other slabs stand. The sketches and slabs go into one timeline
+folder, and one Undo removes them all.
 
 **File → Export 3MF…** with the format changed to **3MF with face tags** (`file.export` or `file.save_mesh` with `format: "3mf-tagged"`) writes an
 ordinary 3MF in which every triangle also names the B-rep face it lies on and every coordinate
@@ -461,6 +478,16 @@ cut to 200 characters and 240 bytes, so it fits with its extension. Left empty, 
 offers the design's name, and Save As Mesh and a body's Export… offer the body's name. The control
 channel sets it with `ui.prefs {"export_name": "{design}-{body}"}`.
 
+**Preferences → Design → Send to Slicer file name** names the file that **Send to Slicer** writes,
+which is the name the slicer and the printer show. It takes the same placeholders and makes the
+name safe in the same way; `{body}` is the first body sent. With `{design}-{body}`, sending the
+body Base of the design Bracket writes `Bracket-Base.3mf`. Sending again replaces that file.
+Designs that get the same name share one file, so a later send replaces the earlier one. Left
+empty, the file is named after the design, followed by a code that keeps designs and body
+selections apart, such as `Bracket-71b989e9a18bb966.3mf`. The control channel sets it with
+`ui.prefs {"slicer_file_name": "{design}-{body}"}`. A script names the file itself, with the
+`name` of `file.send_to_slicer`; the preference does not apply to it.
+
 ## Default folders
 
 **Preferences → Design → Folders** sets where the save dialogs open. Both settings are empty by
@@ -544,11 +571,18 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   minute and removes it when the design closes. Opening a design that another SolidCraft has open
   says so: **Open Read-Only** (look at it; Save asks for a new file), **Open Anyway** or
   **Cancel**. A lock not refreshed for three minutes (left by a crash or a lost connection) is
-  ignored. Lock files never show in Open or the recent lists, and a design in a folder you can't
-  write to still opens.
-- **Changed on disk.** SolidCraft remembers the file's size and modification time when it opens
-  or saves a design. If another program or computer wrote the file since, Save asks first:
-  **Save a Copy** (the default), **Overwrite** or **Cancel**.
+  ignored (unless it is this computer's and user's and its process is still the one running: it
+  is late, not stale). The lock also records the process's start time and program name, so a
+  lock this computer and user wrote whose process has ended, or whose process id now belongs to
+  another program, counts as stale at once. `doc.open` removes a stale lock and says so in its `warnings`, except for a read-only
+  open and for a lock outside the folders the caller may use. A live lock is never removed. Lock
+  files never show in Open or the recent lists, and a design in a folder you can't write to still
+  opens. `file.locks {folder, prune_stale?}` lists the lock files directly in a folder with their
+  owner and status (`live`, `stale` with its reason, or `unknown` for another computer's or
+  user's); with `prune_stale: true` it deletes the stale ones only.
+- **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
+  checks the contents and saves normally when they match. If another program edits the file,
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
 and reports `open_elsewhere` in its result (`read_only: true` opens it read-only), and `file.save`

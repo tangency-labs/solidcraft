@@ -1,8 +1,10 @@
 //! solidcore's planar helpers ([`Planar`]): each the solidcore-ops call this crate's callers made
 //! before the interface existed, its refusal's words kept whole.
 
-use solidcore_ops::{board_drill, constraint, footprint, joint_turn, paper_gaps, section_corners, sketch_arc, stroke_runs};
+use solidcore_ops::{constraint, footprint, joint_turn, section_corners, sketch_arc};
 use solidcore_record::{Loop2, Plane, Vec2, Vec3};
+use solidcraft_features_drawing::ops::{paper_gaps, stroke_runs};
+use solidcraft_features_holes::ops::board_drill;
 use solidcraft_kernel_api::planar::{Planar, PlanarRefused, StrokeRun};
 
 use super::Solidcore;
@@ -68,8 +70,8 @@ impl Planar for Solidcore {
         section_corners::is_open(outline)
     }
 
-    fn exit_through_box(&self, end: Vec3, toward: Vec3, rect: [Vec3; 4]) -> Option<f64> {
-        section_corners::exit_through_box(end, toward, rect)
+    fn reach_through_box(&self, end: Vec3, toward: Vec3, sections: &[[Vec3; 4]], rect: [Vec3; 4]) -> Option<f64> {
+        section_corners::reach_through_box(end, toward, sections, rect)
     }
 
     fn reach_through_rounds(
