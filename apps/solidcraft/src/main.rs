@@ -1942,11 +1942,12 @@ fn main() -> eframe::Result {
         // A window from before the raise request refuses it, and this launch starts a window of its
         // own, as before. A launch with an option of its own (`--view`, `--theme-file`, ...) wants
         // the window that option shapes, so it never folds into the raise.
-        let bare = !per_run && files.is_empty() && links.is_empty();
-        if bare && single_instance::forward_raise(&endpoint) {
+        if single_instance::is_bare(per_run, &files, &links) && single_instance::forward_raise(&endpoint) {
             return Ok(());
         }
-        if !bare {
+        // Only files or links travel: a launch with an option and nothing to hand over goes on to
+        // open its own window, never ends here.
+        if single_instance::hands_over(&files, &links) {
             if !links.is_empty() && single_instance::forward_links(&endpoint, &links) {
                 links.clear();
             }

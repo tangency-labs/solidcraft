@@ -214,6 +214,18 @@ pub fn forward_raise(endpoint: &Endpoint) -> bool {
     send(endpoint, Handed::Raise)
 }
 
+/// Whether a launch has files or links to hand to a running instance. A launch with an option of
+/// its own (`--view`, `--theme-file`, ...) and nothing to hand over opens its own window (#25693).
+pub fn hands_over(files: &[String], links: &[String]) -> bool {
+    !files.is_empty() || !links.is_empty()
+}
+
+/// Whether a launch is a bare launcher click (no option of its own, nothing to hand over), which
+/// asks a running window to come forward.
+pub fn is_bare(per_run: bool, files: &[String], links: &[String]) -> bool {
+    !per_run && !hands_over(files, links)
+}
+
 fn send(endpoint: &Endpoint, handed: Handed) -> bool {
     let Ok(token) = std::fs::read_to_string(&endpoint.token) else { return false };
     let request = request_line(token.trim(), &handed);
@@ -783,6 +795,19 @@ mod tests {
         assert!(accepted("ok raise\n", OK_RAISE));
         assert!(!accepted("ok\n", OK_RAISE), "an older instance's plain answer takes no raise");
         assert!(!accepted("refused: no files\n", OK_RAISE));
+    }
+
+    #[test]
+    fn a_launch_with_an_option_and_no_file_opens_its_own_window() {
+        // `solidcraft --view sketch`: neither a raise nor a hand-off, so the launch never ends early.
+        let none: Vec<String> = Vec::new();
+        assert!(!is_bare(true, &none, &none));
+        assert!(!hands_over(&none, &none));
+        // A bare launcher click asks for a raise; a file or a link is handed over.
+        assert!(is_bare(false, &none, &none));
+        assert!(hands_over(&["a.sc".to_string()], &none));
+        assert!(hands_over(&none, &["solidcraft://workshop/model/a/b@1.0.0".to_string()]));
+        assert!(!is_bare(false, &["a.sc".to_string()], &none));
     }
 
     #[test]
