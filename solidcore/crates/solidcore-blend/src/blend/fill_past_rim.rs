@@ -35,14 +35,17 @@
 //!    the body.
 //!
 //! The walls' ruling, the floor and the outside surface are read from the surfaces' kinds,
-//! exact, and compared at [`SQUARE`]; the profile's ends are the floor's vertices seen along
-//! the direction, put on the walls' traces.
+//! exact, or, for a B-spline surface, from the plane or cylinder it is within its face's
+//! tolerance (`surface::recognise::analytic_of`: a thin cut's corner walls can come out as
+//! rational B-splines that are cylinders), and compared at [`SQUARE`]; the profile's ends are
+//! the floor's vertices seen along the direction, put on the walls' traces.
 
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::math::det;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
-use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::implicit::Implicit;
+use crate::surface::recognise::analytic_of;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, vertex, EdgeId, FaceId};
@@ -386,11 +389,20 @@ impl Ruling {
     }
 }
 
-fn ruling(b: &Brep, f: FaceId) -> Result<Option<Ruling>> {
+/// The plane, cylinder, cone, sphere or torus face `f` lies on: its surface's own kind, or the
+/// one a B-spline surface is within the face's tolerance (`surface::recognise::analytic_of`: a
+/// wall an exact construction left as its NURBS form, a cylinder held as a rational B-spline).
+/// `None` for a face of no such surface.
+fn implicit_of(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Implicit>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
-    Ok(match AnalyticSupport::of(surface).map(|s| s.implicit()) {
+    let within = crate::topology::face::p2::tolerance(b, f)?;
+    Ok(analytic_of(k, surface, within)?.map(|r| r.implicit))
+}
+
+fn ruling(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Ruling>> {
+    Ok(match implicit_of(k, b, f)? {
         Some(Implicit::Plane { origin, normal }) => Some(Ruling::Plane { normal, origin }),
         Some(Implicit::Cone {
             origin,
@@ -564,7 +576,7 @@ fn floor_profile(
             let Some(&w) = beside.iter().find(|f| **f != floor) else {
                 return Ok(None);
             };
-            let Some(r) = ruling(b, w)? else {
+            let Some(r) = ruling(k, b, w)? else {
                 return Ok(None);
             };
             if !r.holds(d) {
@@ -689,7 +701,7 @@ fn plan_with_floor(
     }
     let mut rulings = Vec::with_capacity(walls.len());
     for &w in &walls {
-        match ruling(b, w)? {
+        match ruling(k, b, w)? {
             Some(r) => rulings.push(r),
             None => return Ok(None),
         }
@@ -736,11 +748,7 @@ fn plan_with_floor(
             };
             let (_, n) = outward(k, b, uo, t)?;
             let p = evaluate_binormal(k, b, uo, t, false, &opts)?.point;
-            let Some(s) = b.face(o)?.surface.as_ref() else {
-                return Ok(None);
-            };
-            let Some(here) = AnalyticSupport::of(s).and_then(|a| Outside::of(a.implicit(), p, n))
-            else {
+            let Some(here) = implicit_of(k, b, o)?.and_then(|a| Outside::of(a, p, n)) else {
                 return Ok(None);
             };
             match surface {
@@ -765,13 +773,7 @@ fn plan_with_floor(
     let Some((p, n)) = floor_side else {
         return Ok(None);
     };
-    let Some(floor_surface) = b
-        .face(floor)?
-        .surface
-        .as_ref()
-        .and_then(AnalyticSupport::of)
-        .and_then(|a| Outside::of(a.implicit(), p, n))
-    else {
+    let Some(floor_surface) = implicit_of(k, b, floor)?.and_then(|a| Outside::of(a, p, n)) else {
         return Ok(None);
     };
     if points.iter().any(|q| {
@@ -799,12 +801,7 @@ fn plan_with_floor(
         let t = b.edge(e)?.interval.evaluate(0.5);
         let (_, n) = outward(k, b, uo, t)?;
         let p = evaluate_binormal(k, b, uo, t, false, &opts)?.point;
-        let plane = b
-            .face(o)?
-            .surface
-            .as_ref()
-            .and_then(AnalyticSupport::of)
-            .and_then(|a| Outside::of(a.implicit(), p, n));
+        let plane = implicit_of(k, b, o)?.and_then(|a| Outside::of(a, p, n));
         if let Some(end @ Outside::Plane { .. }) = plane {
             if points.iter().all(|q| end.depth(*q) >= -1e3 * tol)
                 && !ends.iter().any(|x| x.same(&end, tol))

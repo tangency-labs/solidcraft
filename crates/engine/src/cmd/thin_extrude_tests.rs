@@ -413,3 +413,66 @@ fn the_round_sides_of_a_thin_ring_are_named_by_the_circle_they_run_beside() {
         assert_eq!(solidcraft_doc::naming::face_names_at(&s.model.state(), &[at]), vec![name.clone()]);
     }
 }
+
+/// A rod r `rod` about z (z from -55 to 5) with a groove cut thin (1 wide, centred) into its side
+/// down to its face offset `depth`: the track sketched on the plane x = `rod` (its x along -z) is
+/// the parallelogram (10, -3), (40, -3), (46, 3), (16, 3) with its corners rounded r 1, 2, 1, 2
+/// (turns of 135 and 45 degrees). The floor is the cylinder r `rod` - `depth`; the corners' walls
+/// come out of the thin cut as rational B-splines that are cylinders about x.
+fn rod_with_slanted_groove(s: &mut Session, rod: f64, depth: f64) {
+    run(s, "solid.cylinder", json!({"radius": rod, "height": 60, "base": [0, 0, -55], "operation": "new", "body_name": "Main"}));
+    run(s, "sketch.create", json!({"plane": {"origin": [rod, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}, "name": "Track"}));
+    let corners = [([10.0, -3.0], 1.0), ([40.0, -3.0], 2.0), ([46.0, 3.0], 1.0), ([16.0, 3.0], 2.0)];
+    let unit = |a: [f64; 2], b: [f64; 2]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = dx.hypot(dy);
+        [dx / l, dy / l]
+    };
+    // each corner's arc (a left turn): its centre, start and end
+    let arcs: Vec<([f64; 2], [f64; 2], [f64; 2])> = (0..4)
+        .map(|i| {
+            let (p, r) = corners[i];
+            let (din, dout) = (unit(corners[(i + 3) % 4].0, p), unit(p, corners[(i + 1) % 4].0));
+            let turn = (dout[1].atan2(dout[0]) - din[1].atan2(din[0])).rem_euclid(std::f64::consts::TAU);
+            let t = r * (turn / 2.0).tan();
+            let start = [p[0] - din[0] * t, p[1] - din[1] * t];
+            let end = [p[0] + dout[0] * t, p[1] + dout[1] * t];
+            ([start[0] - din[1] * r, start[1] + din[0] * r], start, end)
+        })
+        .collect();
+    for i in 0..4 {
+        let (c, a, b) = arcs[i];
+        run(s, "sketch.arc.center_point", json!({"center": c, "start": a, "end": b}));
+        run(s, "sketch.line", json!({"points": [b, arcs[(i + 1) % 4].1], "infer": false}));
+    }
+    run(s, "sketch.finish", json!({}));
+    let cut = json!({"sketch": "Track", "operation": "cut", "to": [rod, 0, -25], "to_offset": depth, "direction": "negative",
+        "thin": true, "thickness": 1, "side": "center"});
+    run(s, "solid.extrude", cut);
+}
+
+/// The groove of [`rod_with_slanted_groove`] in a rod r 20, 0.25 deep, its island floor loop
+/// chamfered 0.3 (tangent chain): the chamfer stands proud of the rod past the walls' rims and
+/// is clipped there (#2695), the corners' spline walls recognised as the cylinders they are. What
+/// it adds is the same chamfer on the same groove in a rod r 21 (1.25 deep, to the same floor),
+/// where the walls rise past it and the kernel builds it as asked, cut back to the rod r 20.
+#[test]
+fn a_thin_groove_with_spline_corner_walls_chamfers_past_its_rim() {
+    let chamfer = |s: &mut Session| {
+        let v: f64 = -2.5;
+        let floor = (19.75_f64 * 19.75 - v * v).sqrt();
+        run(s, "solid.chamfer", json!({"edges": [[floor, v, -25]], "distance": 0.3, "tangent_chain": true}));
+    };
+    let mut s = Session::default();
+    rod_with_slanted_groove(&mut s, 20.0, 0.25);
+    let before = volume(&mut s);
+    chamfer(&mut s);
+    let added = volume(&mut s) - before;
+    assert_eq!(body_count(&mut s), 1);
+    let mut deep = Session::default();
+    rod_with_slanted_groove(&mut deep, 21.0, 1.25);
+    chamfer(&mut deep);
+    run(&mut deep, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, -55], "operation": "intersect", "targets": ["Main"]}));
+    let want = volume(&mut deep) - before;
+    assert!(added > 0.0 && (added - want).abs() <= 1e-9 * want, "added {added}, want {want}");
+}
