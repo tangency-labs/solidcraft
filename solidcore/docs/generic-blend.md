@@ -70,9 +70,11 @@ or a law r(t).
 - **Chamfer.** The same construction with the contacts at the setback distances, joined by the chord. The
   offsets are constant along an edge, converted from its sizes at one wedge; edges of one size on a
   tangent chain are one chamfer, so their rails meet: measured at the wedge of its edges between
-  planes, where the sizes then hold all along, else at the narrowest wedge of their middles, moved
-  up as far as unequal sizes need so that no station folds at the widest wedge, enclosed along
-  each edge. Where the wedge varies, those sizes hold at the reference wedge.
+  planes, where the sizes then hold all along, else at the narrowest of their wedges (on a closed
+  chain the narrowest along each edge, not at its middle, which its vertices, a closed face's seam,
+  place, #25530; on an open chain at the edges' middles), moved up as far
+  as unequal sizes need so that no station folds at the widest wedge, enclosed along each edge.
+  Where the wedge varies, those sizes hold at the reference wedge.
   A smooth chain can also connect planar edges with different wedges. Each planar strip keeps
   its requested setbacks. For equal setbacks the curved strips solve for the rolling radius
   at each pair of support feet. The local tangent planes give the radius from their wedge and
@@ -561,7 +563,7 @@ never returns "no kind": a configuration the table does not name is a Setback.
 |---|---|---|
 | **End** | one blend ends at the vertex | the end rib on the end face, S ∩ E; a tangent side is the tangent end of §3.1. Where the edge runs on smoothly into one not blended, the round is cut square to its edge at the vertex: the rails end on that plane, the end rib is S's section in it and the cap is its planar face. Where a rail never reaches its side edge (the edge dips towards the round and turns back short of the rail, so S ∩ E is an arch that never closes the trim) the round runs on past the vertex trimmed on E as far as the arch's crest, where E's edge is nearest the rail, and is cut square to the rail there: the rib S ∩ E ends at the crest, the rail on that plane, and the cap is the planar face between them and E's edge. The volume removed is continuous with the End whose rail reaches the edge; an edge that misses the rail by less than the cap can be built from is refused naming the radius whose rail it reaches |
 | **Join** | two blends meeting G1 and continuing each other, or one closed blend meeting itself G1, every other edge at the vertex tangent, its faces meeting so closely that the two balls are one within the corner's tolerance (faces meeting at an angle a put balls of radius r a distance r a apart), so an upright edge a degree or two off tangent between them makes a Turn | one shared section, the first blend's. Where it lies over the second blend (the edges turning towards the face they share), it crosses that blend short of its end, and the blend is cut there, not moved onto it: its trim is the section lifted onto the blend, proved within the corner's tolerance of the section over its whole length, or the Join is refused (`blend_corner/proved_trim.rs`) |
-| **Turn** | two blends sharing a face, turning at a sharp unrounded side edge (a boss base, a pocket's floor or rim; also blends meeting G1 where a side edge between their faces is sharp, such as a ruled loft's side edge at its rim), or one closed blend meeting itself at an angle (a teardrop's tip) | **Mitre** (default) or **Swept** (option). The mitre ends at the rails' crossing, where the two blends touch and their traced intersection is not determined: two rounds of one radius on one plane, kept as their definitions, their other faces square to that plane, take it section by section, where the spines' offsets by one distance cross; which mitres do is read off the two definitions, and the mitre is proved within the corner's tolerance of both rounds or refused (`blend_corner/section_mitre.rs`) |
+| **Turn** | two blends sharing a face, turning at a sharp unrounded side edge (a boss base, a pocket's floor or rim; also blends meeting G1 where a side edge between their faces is sharp, such as a ruled loft's side edge at its rim), or at a vertex of four edges where an end face lies between the blends' other faces, or one closed blend meeting itself at an angle (a teardrop's tip) | **Mitre** (default) or **Swept** (option). The mitre ends at the rails' crossing, where the two blends touch and their traced intersection is not determined: two rounds of one radius on one plane, kept as their definitions, their other faces square to that plane, take it section by section, where the spines' offsets by one distance cross; which mitres do is read off the two definitions, and the mitre is proved within the corner's tolerance of both rounds or refused (`blend_corner/section_mitre.rs`) |
 | **Ball** | three equal rounds of one convexity at a vertex of three faces, the vertex not set back | the corner ball's sphere |
 | **Chamfer** | every edge at the vertex chamfered, each chamfer a plane between two planes, the chamfers of one convexity, or three of both convexities (Mitre only) | **Mitre** (default): the chamfer planes run on to their common point; or **Facet** (option): one plane through the rails' crossings |
 | **Roll-over** | a convex round and a concave round sharing a face at the vertex, with no crossing to mitre on, every other edge at the vertex unblended | one Roll-over event runs the convex pass, then the concave pass: the convex round ends as it would alone; the concave round rolls over the convex round's surface and end face, and any overflow is trimmed at the crease (§3.4). The order is fixed by convexity, convex first, so the result does not depend on the order of selection. Every face is exact: the corner is a `Circle`-class torus where the convex round is a cylinder square to the end face, otherwise a procedural blend; the crease is certified with its pcurve (`crease.rs` of the Roll-over build). Until that build lands, this corner is refused with `CornerUnsupported` (`FilletErrorType`, from `session/trim_at_creases.rs`: "a corner's face between blends that add and blends that take off material"; `tests/fork_smlib125_open_setbacks.rs`) The second pass asked on its own also takes a concave round along the foot of a cylinder that stands through its end face (a tube above a fin's top whose root is rounded tangent into the tube): the cylinder is in B1's place, and the round has a cliff at each end (#19476). A seam of that cylinder is no event: where its vertex lies on the chain and the round has no whole section there (its rail leaves the end face at the seam's section), the pass turns the cylinder's face about its axis in its own copy, so the seam misses the chain, and gives the face its surface back afterwards, so the result's seam is on the input's ruling (#19505). |
@@ -583,6 +585,40 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   such a pair (`FilletSession::bands_crossing_past_ends`) where it is all that refuses, and ops
   builds the rounds in turns, so the later one runs on into the earlier one's face and the two are
   trimmed on their crossing, a mitre that ends on the face beyond (SolidCraft #22798).
+  Where four edges meet at the vertex, the two rounds' other faces do not meet in one side edge:
+  an end face lies between them, bounded by the two side edges. The mitre is the same crease,
+  from the rails' crossing on the shared face to where it meets the end face, and each round
+  then ends on the end face along its end rib (S ∩ E, as an End), from that point to where its
+  rail on its other face meets its side edge. The crease's far end is placed first, as the
+  common point of the two rounds and the end face, solved where the three cross transversally
+  (`blend_corner/end_face_mitre.rs`); it does not depend on a trace out of the rails' crossing,
+  where the rounds touch. Between its two placed ends the crease is of the class its rounds
+  give it at three edges where that construction can end on the end face: two cylinders of
+  one radius whose axes meet, on a planar shared face, take the exact conic, where its end at
+  the placed point's angle about the axis is within the corner's tolerance of that point, which
+  is not moved (`exact_mitre_curve`); any other pair takes the rounds' intersection traced
+  between the two ends, which starts at the touching point (the section-by-section mitre of
+  `blend_corner/section_mitre.rs` ends on a side edge by construction and does not serve this
+  corner yet, so the pairs it serves at three edges are traced here). It is the limit of the
+  two mitres of three edges the vertex makes when the side edges are moved apart. It is built
+  where the four edges are of one convexity and the common point found is inside the end face,
+  inside both rounds and on the vertex's side of the rails' crossing. It is refused, naming
+  which: where a round's rail on its other face crosses the other round, nearest the vertex,
+  inside that face (the crease leaves that round short of the end face); where a rail's end is
+  not found on its side edge's own span (no crossing found, or one past the edge's end or on
+  the next edge between the same two faces); where a side edge is not of the rounds' convexity
+  (of the other, or smooth); where the far end is not found, or the common point found is not
+  inside the end face, not inside both rounds or not on the vertex's side of the rails'
+  crossing (not found is said as not found, never as a size); and where the rails, taken to
+  second order at the vertex, have no crossing on the shared face beside the vertex ahead of it
+  along both edges. Of the last, rounded edges that run on into each other with different
+  sections either side of the end face (an outline's edge below and above a pocket's floor)
+  have rails side by side at every size and so no mitre; the right result there is a step,
+  each round ending on the end face as an End of its own, a different event, not built yet.
+  Rounded edges that leave the vertex along one tangent, within the blend's tangency tolerance
+  (the shared face closes to a point there), have rails that run side by side or coincide at
+  every size, and are refused saying so. Rails that cross only past the vertex along one edge,
+  or behind it along both, are refused without being told apart.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
   edge; the section is revolved about the side edge through the corner's turn. Between planes at a
   straight side edge this is an exact torus segment (a horn torus touching the axis at the side
@@ -652,11 +688,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   boss whose seam lies just short of a pocket's side wall, leaving a short piece of the
   pocket floor's edge along it), the two faces are given their surface turned into the
   widest gap they leave round the axis and joined across the split, as the shell joins them
-  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). Pieces asked at different sizes,
+  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). Where the seam of a cone or
+  cylinder only touches the chain at a vertex, running on through it (a hole's opening a hair
+  off a cylinder's seam, which the cut leaves touching it within tolerance), the seam's two
+  edges lie between the two pieces' blends at the Join whatever the size: the seam is moved off
+  the chain whatever the pieces' length (`seam_pieces::seam_touch`; solidcore-ops'
+  `tests/blend_seam_band.rs`). Pieces asked at different sizes,
   or chamfered along different sides, stay apart: joined, they are one edge, which takes one
-  size and runs along one face. The
-  unequal chamfer (`chamfer_sides`) and the rounds (`blend`, on a copy: a turn that fails
-  leaves the body as it was) take it
+  size and runs along one face. A face's seam is turned whole, which joins the pieces at every
+  vertex it ended at, so a face with such a pair at any of its seam's vertices is not turned. The
+  chamfers (`chamfer_sides`, and `blend`'s equal chamfer) and the rounds (`blend`, on a copy:
+  a turn that fails leaves the body as it was) take it
   (`fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`,
   `fillets/23648-cone-rim-notched-beside-its-seam-r0-1`, and #19689's half torus in
   solidcore-ops' `tests/blend.rs`).
@@ -818,6 +860,14 @@ Each cause is decided from its own geometry, before the construction that it wou
 - **An open end of an overflow.** An overflow's open end whose end face does not cut the blend,
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).
+- **A closed edge's law ending at another radius.** A variable round of a closed edge ends twice at
+  its one vertex: with a ball of the law's radius at the edge's start and one of its radius at the
+  edge's end. Where the two balls are not one within the body's intersection tolerance (the Join's
+  test, §3.2), no round has both radii there, and it is refused before the trace, naming the edge
+  and both radii (`blend_refusal::law_ends_apart`). Each ball's centre stands its radius off the
+  same face, so the centres stand at least the radii's difference apart whatever the faces' angle:
+  a law refused has its balls apart, and one whose radii differ by less than the tolerance is
+  traced as any other. This refusal names no size: what builds is a law whose two ends agree.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 
