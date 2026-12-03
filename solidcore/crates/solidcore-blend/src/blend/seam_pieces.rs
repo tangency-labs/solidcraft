@@ -60,7 +60,9 @@
 //! pieces at a seam are all longer, or asked at different sizes (joined, they are one edge,
 //! which takes one size), or chamfered along different sides (one along the seam's face, the
 //! other along the face across: one edge runs along one face), is blended as before: the Join
-//! at the seam holds.
+//! at the seam holds. A face's seam is turned whole, and [`turn_seam`] joins the pieces at every
+//! vertex the seam ended at: a face with such a pair at any of its seam's vertices, or a touch
+//! whose next piece the blend does not cover (below), is not turned.
 //!
 //! **A seam that touches the chain.** Where the seam of a cone or cylinder runs on through the
 //! chain's vertex instead of ending at it ([`seam_touch`]: the vertex's other edges are the
@@ -370,6 +372,10 @@ fn pieces(
     // blended at that edge's size along its side, as found within the kernel's angular
     // tolerance; read once, where a seam touches the chain
     let mut run_ons: Option<Vec<RunOn<EdgeId>>> = None;
+    // the faces whose seam a turn must not join at one of its vertices: the pieces there asked
+    // at different sizes or along different sides, or a touch's next piece neither picked nor
+    // run on into
+    let mut apart: Vec<FaceId> = Vec::new();
     for (i, &e) in edges.iter().enumerate() {
         let Some(&eu) = edge::edgeuses(b, e, None, None)?.first() else {
             continue;
@@ -400,7 +406,10 @@ fn pieces(
                     }
                     match run_ons.iter().flatten().find(|r| r.edge == n) {
                         Some(r) => r.source,
-                        None => continue,
+                        None => {
+                            apart.extend(touch);
+                            continue;
+                        }
                     }
                 }
                 None => continue,
@@ -408,6 +417,9 @@ fn pieces(
             let Some(reach) =
                 reach_of(j).filter(|r| reach_of(i).is_some_and(|q| q.to_bits() == r.to_bits()))
             else {
+                if split.is_none() {
+                    apart.extend(seam_faces_at(k, b, at, e, n)?);
+                }
                 continue;
             };
             // and runs along one face: the pieces' sides are the same face, or the split's two
@@ -421,6 +433,9 @@ fn pieces(
                 _ => true,
             };
             if !one_side {
+                if split.is_none() {
+                    apart.extend(seam_faces_at(k, b, at, e, n)?);
+                }
                 continue;
             }
             // a seam that touches the chain: the Join there holds at no size, whatever the
@@ -455,20 +470,44 @@ fn pieces(
                 }
                 continue;
             }
-            for x in vertex::edges(b, at, None)? {
-                if x == e || x == n {
-                    continue;
-                }
-                let on = edge::faces(b, x, None)?;
-                if let [f] = on.as_slice() {
-                    if !out.faces.contains(f) && edge::is_seam(k, b, x)? {
-                        out.faces.push(*f);
-                    }
+            for f in seam_faces_at(k, b, at, e, n)? {
+                if !out.faces.contains(&f) {
+                    out.faces.push(f);
                 }
             }
         }
     }
+    // a face's seam is turned whole: [`turn_seam`] joins the pieces at every vertex it ended
+    // at, and the joined edge takes one size and one side
+    out.faces.retain(|f| !apart.contains(f));
     Ok(out)
+}
+
+/// The faces of the seam edges at vertex `at` other than `e` and `n` (each with both its sides
+/// on one face).
+///
+/// # Errors
+/// Those of the topology walks and the seam test.
+fn seam_faces_at(
+    k: &Kernel,
+    b: &mut Brep,
+    at: VertexId,
+    e: EdgeId,
+    n: EdgeId,
+) -> Result<Vec<FaceId>> {
+    let mut faces = Vec::new();
+    for x in vertex::edges(b, at, None)? {
+        if x == e || x == n {
+            continue;
+        }
+        let on = edge::faces(b, x, None)?;
+        if let [f] = on.as_slice() {
+            if !faces.contains(f) && edge::is_seam(k, b, x)? {
+                faces.push(*f);
+            }
+        }
+    }
+    Ok(faces)
 }
 
 /// The chain edge `e` continued across its end `at` where a seam split ([`seam_split`]: two

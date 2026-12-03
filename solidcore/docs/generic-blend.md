@@ -661,7 +661,8 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the chain whatever the pieces' length (`seam_pieces::seam_touch`; solidcore-ops'
   `tests/blend_seam_band.rs`). Pieces asked at different sizes,
   or chamfered along different sides, stay apart: joined, they are one edge, which takes one
-  size and runs along one face. The
+  size and runs along one face. A face's seam is turned whole, which joins the pieces at every
+  vertex it ended at, so a face with such a pair at any of its seam's vertices is not turned. The
   chamfers (`chamfer_sides`, and `blend`'s equal chamfer) and the rounds (`blend`, on a copy:
   a turn that fails leaves the body as it was) take it
   (`fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`,
