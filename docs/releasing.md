@@ -119,6 +119,12 @@ specific run. The workflow builds Linux (both architectures, including Flatpak),
 Windows, FreeBSD, and web packages. Once every required job succeeds it creates a draft
 `SolidCraft v<version>` with the artifacts, `SHA256SUMS.txt`, install notes, and generated changes.
 
+The generated changes list is grouped by area: GitHub reads `.github/release.yml`, whose categories
+are the repository's own labels — the `area:*` labels, of which triage gives the ones it knows
+from changed paths, and the `accessibility`, `documentation`, `ci` and `dependencies` labels —
+ending with an "Other changes" category that takes every pull request matching none of them. When
+triage adds an area label, add it to that file or its changes land under "Other changes".
+
 A second push with the same untagged version can rebuild and replace that draft's complete
 asset set. Existing release notes are preserved on rebuild; refresh their changes section if
 new commits were added. An existing tag or published release is never overwritten. Use a new
