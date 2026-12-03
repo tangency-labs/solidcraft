@@ -1165,9 +1165,10 @@ fn option_swatch_is_the_fallback_for_a_missing_picture_and_oversized_swatches_ar
     let mut frame = |app: &mut SolveApp, events: Vec<egui::Event>| {
         tick += 1;
         solidcraft_ui_registry::clear_handles();
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(tick as f64 / 60.0), events, ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(tick as f64 / 60.0), events, ..Default::default() }, |ui| {
             ui_kit::scope(ui, |_ui| show(app, &ctx));
-        });
+        })
+        .drop_without_applying_deltas();
     };
     for _ in 0..6 {
         frame(&mut h.app, vec![]);

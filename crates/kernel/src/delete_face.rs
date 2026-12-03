@@ -49,7 +49,7 @@ fn heal_from_extensions(body: &Body, selected: &BTreeSet<usize>, neighbours: &BT
         };
         Ok(Some((healed.to_record()?.0, history)))
     };
-    let result = match solidcraft_smlib::stop::token() {
+    let result = match solidcore_ops::isolated::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, heal),
         None => heal(),
     }
@@ -870,7 +870,7 @@ fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validati
 fn crossing_loop(body: &Body, faces: &[usize]) -> Option<crate::validation::CheckFailure> {
     let form = body.ops_body()?;
     let (operand, order) = &*form;
-    let crossing = solidcraft_smlib::stop::unstoppable(|| operand.faces_with_crossing_loop(order, faces)).ok()?;
+    let crossing = solidcore_ops::isolated::stop::unstoppable(|| operand.faces_with_crossing_loop(order, faces)).ok()?;
     let times = crossing.len();
     (times > 0).then(|| crate::validation::CheckFailure {
         failures: times,
@@ -1010,7 +1010,7 @@ fn delete_fillet_chain(body: &Body, selected: &BTreeSet<usize>) -> Result<Option
     let Some(form) = body.ops_body() else { return Ok(None) };
     let faces = selected.iter().copied().collect::<Vec<_>>();
     let edit = || solidcore_ops::blend::delete_fillet_chain(&form.0, &form.1, &faces);
-    let removed = match solidcraft_smlib::stop::token() {
+    let removed = match solidcore_ops::isolated::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, edit),
         None => edit(),
     }
@@ -1135,7 +1135,7 @@ mod tests {
             })
             .collect();
         assert_eq!(round.len(), 1, "{round:?}");
-        let stop = solidcraft_smlib::stop::Stop::new();
+        let stop = solidcore_ops::isolated::stop::Stop::new();
         stop.stop();
         let err = stop.within(|| delete_faces(&rounded, &round)).unwrap_err();
         assert!(matches!(&err, crate::KernelError::Failed(why) if why.contains("cancelled")), "{err}");

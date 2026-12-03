@@ -24,7 +24,7 @@ cargo xtask kernel-cases --cli target/release/solidcraft-cli --export DIR
 cargo xtask kernel-cases --ladder --cli target/release/solidcraft-cli --export DIR
 ```
 
-Each case runs as the rig runs it, with the kernel's operations traced at the boundary between SolidCraft and the kernel (SolidCraft's `crates/smlib`, `trace.rs`). The trace records:
+Each case runs as the rig runs it, with the kernel's operations traced at the boundary between SolidCraft and the kernel (`solidcore/crates/solidcore-ops/src/isolated/trace.rs`). The trace records:
 - each body made from a record, with that record;
 - each operation, with its operands, its parameters and its outputs or error;
 - each body written back as a record.
