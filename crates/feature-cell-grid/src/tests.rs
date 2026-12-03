@@ -2429,7 +2429,9 @@ fn a_filled_voronoi_grid_keeps_a_rim_inside_a_corner_that_turns_away_and_round_a
     let field = [l, hole];
     for corner_radius in [0.0, 1.0] {
         let plan = run(&field, &CellGridSpec { corner_radius, ..voronoi(2, 0.7, Clip::Snap) });
-        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        // Cells the rim cuts small are rounded under the radius, and the plan says so (#25863).
+        let tight = |w: &String| corner_radius > 0.0 && w.contains("under the corner radius");
+        assert!(plan.warnings.iter().all(tight), "{:?}", plan.warnings);
         assert!(plan.partial > 0 && plan.whole > 0);
         let mut least = f64::INFINITY;
         for cell in &plan.cells {

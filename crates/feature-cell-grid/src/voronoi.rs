@@ -387,6 +387,21 @@ fn loops_cross(a: &Loop, b: &Loop) -> bool {
         && a.prims.iter().any(|p| b.prims.iter().any(|q| p.bounds().overlaps(&q.bounds(), 0.0) && !intersections(p, q).is_empty()))
 }
 
+/// The corners of an opening's loop (the opening on its left) that a bit of radius `r` cannot
+/// cut: sharp ones, and rounds tighter than `r`.
+fn tight_corners(prims: &[Prim], r: f64) -> (usize, usize) {
+    let n = prims.len();
+    let sharp = (0..n)
+        .filter(|&k| {
+            let (Some(p), Some(q)) = (prims.get(k), prims.get(ring_next(k, n))) else { return false };
+            let (u, v) = (p.direction_at(p.end()), q.direction_at(q.start()));
+            u.cross(v).atan2(u.dot(v)) > MITER_MOST
+        })
+        .count();
+    let small = prims.iter().filter(|p| matches!(**p, Prim::Arc { r: at, sweep, .. } if sweep > MITER_MOST && at < r - ROUND_TOL)).count();
+    (sharp, small)
+}
+
 /// A trimmed cell's piece as a convex polygon, when it is one of straight sides.
 fn convex_piece(prims: &[Prim]) -> Option<Vec<Vec2>> {
     if !prims.iter().all(|p| matches!(p, Prim::Line { .. })) {
@@ -525,6 +540,13 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
     let Some(bounds) = region.bounds() else {
         return Ok(out);
     };
+    let (mut sharp, mut small) = (0, 0);
+    let mut count = |pieces: &[(Vec<Prim>, f64)]| {
+        for (prims, _) in pieces {
+            let (a, b) = tight_corners(prims, spec.corner_radius);
+            (sharp, small) = (sharp + a, small + b);
+        }
+    };
     // A cell reaches up to a pitch past its lattice cell.
     for (i, j) in lat.cells_in(&bounds.grown(lat.p))? {
         let Some((c, poly)) = cell_polygon(&lat, spec, i, j) else {
@@ -577,6 +599,9 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
                     out.warnings.push(format!("cell ({i}, {j}) would leave a rim thinner than the web and was left solid"));
                     continue;
                 }
+                if spec.corner_radius > 0.0 {
+                    count(&pieces);
+                }
                 push(&mut out, spec, (i, j, c), CellKind::Whole, loops, area);
             }
             continue;
@@ -626,11 +651,21 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
             Some(pieces) => {
                 let area: f64 = pieces.iter().map(|p| p.1).sum();
                 if area > MIN_AREA {
+                    // Free trimming follows the edge as drawn: its corners are asked for.
+                    if spec.corner_radius > 0.0 && clip != Clip::Free {
+                        count(&pieces);
+                    }
                     push(&mut out, spec, (i, j, c), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
                 }
             }
             None => out.warnings.push(format!("cell ({i}, {j}) could not be trimmed to the field and was left solid")),
         }
+    }
+    if sharp + small > 0 {
+        out.warnings.push(format!(
+            "{sharp} corners are sharp and {small} are rounded under the corner radius of {} mm: a bit of that radius cannot cut them (clip `whole` leaves out the cells at the edge)",
+            spec.corner_radius
+        ));
     }
     Ok(out)
 }
