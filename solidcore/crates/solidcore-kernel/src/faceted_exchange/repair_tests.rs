@@ -373,6 +373,139 @@ fn loops_part_where_a_corner_has_two_ways_on() {
 }
 
 /// A check on a real file named by `REPAIR_STL`: `cargo test --release ... -- --ignored`.
+/// No facet of the mesh is thinner than [`SLIVER`].
+fn assert_no_slivers(mesh: &Mesh) {
+    for t in &mesh.triangles {
+        assert!(
+            sliver(&mesh.positions, *t).is_none(),
+            "sliver {t:?} left in the mesh"
+        );
+    }
+}
+
+/// A 10 mm cube whose top front edge (from corner 4 to corner 5) has an extra corner at `along`
+/// (0 to 1) on it: the top meets that corner, the front does not, and a facet of no area from
+/// 4 to 5 to the extra corner closes the gap, as some exports leave it.
+fn cube_with_a_flat_facet(along: f64) -> (Vec<V3>, Vec<Tri>) {
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    points.push([10.0 * along, 0.0, 10.0]);
+    // The top's [4, 5, 6] becomes [4, 8, 6] and [8, 5, 6].
+    triangles.retain(|t| *t != [4, 5, 6]);
+    triangles.extend([[4, 8, 6], [8, 5, 6], [4, 5, 8]]);
+    (points, triangles)
+}
+
+#[test]
+fn a_facet_of_no_area_on_an_edge_goes_and_the_edge_is_split_at_its_corner() {
+    let (points, triangles) = cube_with_a_flat_facet(0.5);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+    assert_no_slivers(&r.mesh);
+    assert_eq!(r.report.slivers_removed, 1, "{:?}", r.report);
+    assert_eq!(
+        r.report.corners_merged, 0,
+        "no corner moves: {:?}",
+        r.report
+    );
+}
+
+#[test]
+fn a_needle_of_two_corners_microns_apart_is_collapsed() {
+    // The extra corner lies 5 µm from corner 4.
+    let (points, triangles) = cube_with_a_flat_facet(0.0005);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+    assert_no_slivers(&r.mesh);
+    assert_eq!(
+        r.mesh.triangles.len(),
+        12,
+        "the cube as it was: {:?}",
+        r.report
+    );
+}
+
+#[test]
+fn a_surface_folded_back_on_itself_in_its_plane_is_laid_flat_and_keeps_its_shape() {
+    // The top of a 10 mm cube as a fan about a corner pushed out past its right edge: the fan's
+    // facet on that edge looks down, under the others.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    points.push([15.0, 5.0, 10.0]);
+    triangles.retain(|t| *t != [4, 5, 6] && *t != [4, 6, 7]);
+    triangles.extend([[4, 5, 8], [5, 6, 8], [6, 7, 8], [7, 4, 8]]);
+    assert!(volume(&points, &triangles) > 999.0);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+    assert_eq!(r.report.folds_laid_flat, 1, "{:?}", r.report);
+    let top: Vec<&Tri> = r
+        .mesh
+        .triangles
+        .iter()
+        .filter(|t| t.iter().all(|c| r.mesh.positions[*c as usize][2] == 10.0))
+        .collect();
+    assert_eq!(top.len(), 2, "the top laid as two facets: {top:?}");
+    for t in top {
+        assert!(area_vector(&r.mesh.positions, t[0], t[1], t[2])[2] > 0.0);
+    }
+}
+
+/// A small deterministic generator (a linear congruential one) for the damage below.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) % n as u64) as usize
+    }
+}
+
+#[test]
+fn a_sphere_damaged_at_random_is_closed_again_close_to_its_shape() {
+    let (points, whole) = sphere(24, 48, 20.0);
+    let full = volume(&points, &whole);
+    for seed in 0..24 {
+        let mut dice = Dice(seed);
+        let mut triangles = whole.clone();
+        // Holes, one to three facets wide, apart from each other.
+        for _ in 0..6 {
+            let at = dice.below(triangles.len());
+            let take = 1 + dice.below(3);
+            triangles.drain(at..(at + take).min(triangles.len()));
+        }
+        // Facets turned over and facets given twice.
+        for _ in 0..8 {
+            let at = dice.below(triangles.len());
+            let [a, b, c] = triangles[at];
+            triangles[at] = [a, c, b];
+        }
+        for _ in 0..4 {
+            let at = dice.below(triangles.len());
+            triangles.push(triangles[at]);
+        }
+        let r = repaired(&points, &triangles);
+        assert_solid(&r, full, full * 0.01);
+        assert_no_slivers(&r.mesh);
+        assert_eq!(r.report.corners_merged, 0, "seed {seed}: {:?}", r.report);
+    }
+}
+
+#[test]
+fn coordinates_that_are_not_numbers_are_refused() {
+    let (mut points, triangles) = cuboid([0.0; 3], [10.0; 3]);
+    points[3] = [f64::NAN, 0.0, 0.0];
+    assert!(matches!(
+        repair(&points, &triangles, NEVER),
+        Err(RepairError::Invalid)
+    ));
+    points[3] = [f64::INFINITY, 0.0, 0.0];
+    assert!(matches!(
+        repair(&points, &triangles, NEVER),
+        Err(RepairError::Invalid)
+    ));
+}
+
 #[test]
 #[ignore = "reads a local STL named by REPAIR_STL"]
 fn zz_real_file() {
