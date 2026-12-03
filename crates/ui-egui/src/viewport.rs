@@ -7196,7 +7196,7 @@ pub fn candidate(app: &SolveApp, hits: &[Hit]) -> Option<(Hit, Sel)> {
 
 /// The first profile establishes the plane. Before that, a visible sketch can
 /// establish it if all the shown profile planes agree.
-fn face_profile_plane(app: &SolveApp) -> Option<solidcore_record::Plane> {
+fn face_profile_plane(app: &SolveApp) -> Option<Plane> {
     let dialog = app.dialog.as_ref()?;
     let input = dialog.coplanar_face_profiles(dialog.active)?;
     if let Some(first) = input.items.first() {
@@ -7224,10 +7224,11 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit]) -> (Option<(Hit, 
         // line or origin axis for Direction / Mirror line) must beat an earlier hit that only the
         // Entities fallback accepts (such as a sketch point, an adjacent arc, or a profile) (#25647).
         if matches!(d.kind, crate::dialogs::Kind::SketchModify(_)) {
-            return hits
+            let pick = hits
                 .iter()
                 .find_map(|h| crate::sketch_modify_ui::candidate(d, &app.session, h).map(|s| (h.clone(), s)))
                 .or_else(|| hits.iter().find_map(|h| crate::sketch_modify_ui::entities_candidate(d, &app.session, h).map(|s| (h.clone(), s))));
+            return (pick, false);
         }
         let snap = d.face_snap(&app.session, hits);
         let snaps = crate::dialogs_assembly::takes_snaps(d);
