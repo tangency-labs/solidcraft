@@ -1001,14 +1001,7 @@ fn joint_pairs(
 /// # Errors
 ///
 /// Those of the joint's test.
-fn seam_meets(
-    s: &Nurb,
-    ps: &[Vec<Patch>],
-    along_u: bool,
-    d: f64,
-    tol: f64,
-    b: &Binomials,
-) -> Result<bool> {
+fn seam_meets(s: &Nurb, along_u: bool, d: f64, tol: f64) -> Result<bool> {
     let closed = if along_u {
         match (s.rows().next(), s.rows().last()) {
             (Some(first), Some(last)) => first == last,
@@ -1017,18 +1010,10 @@ fn seam_meets(
     } else {
         s.rows().all(|row| row.first() == row.last())
     };
-    let count = if along_u {
-        ps.len()
-    } else {
-        ps.first().map_or(0, Vec::len)
-    };
-    let Some(last) = count.checked_sub(1) else {
-        return Ok(false);
-    };
     if !closed {
         return Ok(false);
     }
-    patches_meet(joint_pairs(ps, along_u, last, 0)?, along_u, d, tol, b)
+    seam_normals_within(s, along_u, d, tol)
 }
 
 /// Whether the unit normals along the two boundary edges of `s` in `along_u`'s direction
@@ -1060,17 +1045,19 @@ pub fn seam_normals_within(s: &Nurb, along_u: bool, d: f64, tol: f64) -> Result<
 }
 
 /// Whether the boundary edge `side` of `s` (and when `d != 0`, its offset `S + d N`
-/// along that boundary edge) is proved to lie on `q` (a cone, cylinder or sphere) and on
-/// `q`'s nappe within `tol` everywhere along the boundary edge, in exact 1D Bernstein
-/// arithmetic without samples.
+/// along that boundary edge) is proved to lie on `q` and on `q`'s nappe within `tol`
+/// everywhere along the boundary edge, in exact 1D Bernstein arithmetic without samples.
 ///
-/// For `d == 0`, checks `s`'s boundary curve against `q` directly to `tol`.
-/// For `d != 0`, shifts `q` along its outward normal by `-sign * d` (trying both signs
-/// `±1`) to `q_base`, proves `s`'s boundary curve lies on `q_base` within `tol / 2` (on
-/// both `q_base`'s and `q`'s nappes), and proves the surface normal along `side` aligns
-/// with `sign * ∇q_base` so that `|d| * |N_S - sign * N_q| <= tol / 2` everywhere along
-/// the boundary edge. By the triangle inequality, `dist(S + d N_S, Q) <= tol` everywhere
-/// along the boundary edge.
+/// For `d == 0`, checks `s`'s boundary curve against `q` (cone, cylinder or sphere) directly
+/// to `tol`.
+/// For `d != 0`, restricted to cylinders (`tan_angle == 0`) and spheres, where the outward
+/// unit normal is purely radial so `N_Q(S) == N_Q(F)` identically for a point `S` off its
+/// foot `F` on `q_base`. Shifts `q` along its outward normal by `-sign * d` (trying both
+/// signs `±1`) to `q_base`, proves `s`'s boundary curve lies on `q_base` within `tol / 2` (on
+/// both `q_base`'s and `q`'s nappes), and proves the surface normal along `side` aligns with
+/// `sign * ∇q_base` so that `|d| * |N_S - sign * N_q| <= tol / 2` everywhere along the
+/// boundary edge. By the triangle inequality, `dist(S + d N_S, Q) <= tol` everywhere along
+/// the boundary edge.
 ///
 /// # Errors
 ///
@@ -1088,7 +1075,14 @@ pub fn boundary_lies_on_quadric(
     if !(d.is_finite() && positive(tol)) {
         return Ok(false);
     }
-    if !matches!(q, Implicit::Cone { .. } | Implicit::Sphere { .. }) {
+    if d == 0.0 {
+        if !matches!(q, Implicit::Cone { .. } | Implicit::Sphere { .. }) {
+            return Ok(false);
+        }
+    } else if !matches!(
+        q,
+        Implicit::Sphere { .. } | Implicit::Cone { tan_angle, .. } if *tan_angle == 0.0
+    ) {
         return Ok(false);
     }
     let b = Binomials::new();
@@ -1166,8 +1160,8 @@ pub fn boundary_lies_on_quadric(
     Ok(false)
 }
 
-/// `q` shifted along its outward normal by `shift` (`None` if a sphere collapses or for
-/// a non-quadric implicit).
+/// `q` shifted along its outward normal by `shift` (`None` if a sphere or cylinder collapses,
+/// or for a tilted cone / non-quadric implicit).
 fn shifted_quadric(
     q: &crate::surface::implicit::Implicit,
     shift: f64,
@@ -1183,17 +1177,16 @@ fn shifted_quadric(
             axis,
             radius,
             tan_angle,
-        } => {
-            let sec = (1.0 + tan_angle * tan_angle).sqrt();
-            let r = radius + shift * sec;
-            r.is_finite().then_some(Implicit::Cone {
+        } if tan_angle == 0.0 => {
+            let r = radius + shift;
+            (r.is_finite() && positive(r)).then_some(Implicit::Cone {
                 origin,
                 axis,
                 radius: r,
-                tan_angle,
+                tan_angle: 0.0,
             })
         }
-        Implicit::Plane { .. } | Implicit::Torus { .. } => None,
+        Implicit::Cone { .. } | Implicit::Plane { .. } | Implicit::Torus { .. } => None,
     }
 }
 
@@ -1354,7 +1347,10 @@ fn curve_on_quadric(
 }
 
 /// Exact 1D Bernstein polynomial in the direction of `q`'s outward normal along the
-/// homogeneous curve `p / w` (`None` for a non-quadric implicit).
+/// homogeneous curve `p / w` for a cylinder (`tan_angle == 0`) or sphere (`None` for a
+/// tilted cone or non-quadric implicit). Because cylinders and spheres have purely radial
+/// normals, this direction equals the normal at the foot on `q` even when `p / w` lies up
+/// to `tol / 2` off `q`.
 fn quadric_boundary_normal(
     p: &Bernstein3,
     w: &Bernstein2,
@@ -1370,9 +1366,9 @@ fn quadric_boundary_normal(
         Implicit::Cone {
             origin,
             axis,
-            radius,
             tan_angle,
-        } => {
+            ..
+        } if tan_angle == 0.0 => {
             let oc = [w.scale(origin.x), w.scale(origin.y), w.scale(origin.z)];
             let dx = sub3(p, &oc, b)?;
             let a = [
@@ -1382,22 +1378,15 @@ fn quadric_boundary_normal(
             ];
             let z = dot(&dx, &a, b)?;
             let az = [z.scale(axis.x), z.scale(axis.y), z.scale(axis.z)];
-            let r_vec = sub3(&dx, &az, b)?;
-            if tan_angle == 0.0 {
-                return Ok(Some(r_vec));
-            }
-            let r_at_z = w.scale(radius).add(&z.scale(tan_angle), b)?;
-            let t_r = r_at_z.scale(tan_angle);
-            let axial = [t_r.scale(axis.x), t_r.scale(axis.y), t_r.scale(axis.z)];
-            Ok(Some(sub3(&r_vec, &axial, b)?))
+            Ok(Some(sub3(&dx, &az, b)?))
         }
-        Implicit::Plane { .. } | Implicit::Torus { .. } => Ok(None),
+        Implicit::Cone { .. } | Implicit::Plane { .. } | Implicit::Torus { .. } => Ok(None),
     }
 }
 
 /// Whether two 1D non-vanishing normal polynomials `el` and `er` stay aligned everywhere
 /// along their edge: `el · er > 0` and `|el × er| / (|el| |er|) <= s_limit`, proved by
-/// exact Bernstein subdivision (the loop of [`patches_meet`]).
+/// exact Bernstein subdivision.
 fn normals_align(
     el: Bernstein3,
     er: Bernstein3,
@@ -1411,6 +1400,11 @@ fn normals_align(
         let dd = dot(&a, &c, b)?;
         let x = cross(&a, &c, b)?;
         let y = dot(&a, &a, b)?.mul(&dot(&c, &c, b)?, b)?;
+        // every coefficient of these forms is a weighted mean of products of the normals'
+        // coefficients (the Bernstein product's weights sum to 1): at most 2 M for a
+        // component of the cross product, 3 M for D and 9 M^2 for Y, with M the product of
+        // the two normals' largest coefficients; each is formed in a few dozen operations
+        // and the splits are convex combinations: gamma_64 of that bounds their rounding
         let m = a
             .iter()
             .map(Bernstein2::max_abs_coefficient)
@@ -1423,6 +1417,8 @@ fn normals_align(
             gamma(64) * 3.0 * m,
             gamma(64) * 9.0 * m * m,
         );
+        // |n_L x n_R| over the piece: at most the norm of the components' largest
+        // coefficients (each component within the hull of its coefficients)
         let cmax = x
             .iter()
             .map(|f| det::powi(f.max_abs_coefficient(), 2))
@@ -1432,6 +1428,8 @@ fn normals_align(
         if dd.min_coefficient() > rd && cmax + rc <= s_limit * floor(y.min_coefficient()) {
             continue;
         }
+        // a jump at an end of the piece (its end values are coefficients): a crease, no
+        // split proves it smooth
         let first = |f: &Bernstein2| f.coefficients().first().copied().unwrap_or(0.0);
         let last = |f: &Bernstein2| f.coefficients().last().copied().unwrap_or(0.0);
         let norm = |pick: &dyn Fn(&Bernstein2) -> f64| {
@@ -1496,75 +1494,8 @@ fn patches_meet(
                 restrict3(&nr, 0.0, 1.0, 0.0, 0.0),
             )
         };
-        let mut stack = vec![(el, er)];
-        let mut pieces = 1_usize;
-        while let Some((a, c)) = stack.pop() {
-            let dd = dot(&a, &c, b)?;
-            let x = cross(&a, &c, b)?;
-            let y = dot(&a, &a, b)?.mul(&dot(&c, &c, b)?, b)?;
-            // every coefficient of these forms is a weighted mean of products of the normals'
-            // coefficients (the Bernstein product's weights sum to 1): at most 2 M for a
-            // component of the cross product, 3 M for D and 9 M^2 for Y, with M the product of
-            // the two normals' largest coefficients; each is formed in a few dozen operations
-            // and the splits are convex combinations: gamma_64 of that bounds their rounding
-            let m = a
-                .iter()
-                .map(Bernstein2::max_abs_coefficient)
-                .fold(0.0_f64, f64::max)
-                * c.iter()
-                    .map(Bernstein2::max_abs_coefficient)
-                    .fold(0.0_f64, f64::max);
-            let (rc, rd, ry) = (
-                gamma(64) * 2.0 * m,
-                gamma(64) * 3.0 * m,
-                gamma(64) * 9.0 * m * m,
-            );
-            // |n_L x n_R| over the piece: at most the norm of the components' largest
-            // coefficients (each component within the hull of its coefficients)
-            let cmax = x
-                .iter()
-                .map(|f| det::powi(f.max_abs_coefficient(), 2))
-                .sum::<f64>()
-                .sqrt();
-            let floor = |v: f64| (v - ry).max(0.0).sqrt();
-            if dd.min_coefficient() > rd && cmax + rc <= s * floor(y.min_coefficient()) {
-                continue;
-            }
-            // a jump at an end of the piece (its end values are coefficients): a crease, no
-            // split proves it smooth
-            let first = |f: &Bernstein2| f.coefficients().first().copied().unwrap_or(0.0);
-            let last = |f: &Bernstein2| f.coefficients().last().copied().unwrap_or(0.0);
-            let norm = |pick: &dyn Fn(&Bernstein2) -> f64| {
-                x.iter().map(|f| det::powi(pick(f), 2)).sum::<f64>().sqrt()
-            };
-            let creased = |dv: f64, cv: f64, yv: f64| dv <= -rd || cv - rc > s * (yv + ry).sqrt();
-            if creased(first(&dd), norm(&first), first(&y))
-                || creased(last(&dd), norm(&last), last(&y))
-            {
-                return Ok(false);
-            }
-            pieces = pieces.saturating_add(1);
-            if pieces > MAX_JOINT_PIECES {
-                return Ok(false);
-            }
-            let halves = |f: &Bernstein3| -> (Bernstein3, Bernstein3) {
-                let [x, yy, zz] = f;
-                let sp = |g: &Bernstein2| {
-                    if along_u {
-                        g.split_v(0.5)
-                    } else {
-                        g.split_u(0.5)
-                    }
-                };
-                let (x0, x1) = sp(x);
-                let (y0, y1) = sp(yy);
-                let (z0, z1) = sp(zz);
-                ([x0, y0, z0], [x1, y1, z1])
-            };
-            let (a0, a1) = halves(&a);
-            let (c0, c1) = halves(&c);
-            stack.push((a0, c0));
-            stack.push((a1, c1));
+        if !normals_align(el, er, along_u, s, b)? {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -2422,10 +2353,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
     let smooth_u = smooth(&sub_mults, p, true)?;
     let smooth_v = smooth(&svb_mults, q, false)?;
     // a base closed on itself tangent continuously: its offset is closed so too
-    let seams = [
-        seam_meets(s, &ps, true, d, tol, &b)?,
-        seam_meets(s, &ps, false, d, tol, &b)?,
-    ];
+    let seams = [seam_meets(s, true, d, tol)?, seam_meets(s, false, d, tol)?];
     // On a smooth order-1 polar cap boundary, the exact offset is one constant point
     // `pole + n_apex * d` across all patches touching that boundary; evaluating it once from
     // the common tangent plane avoids narrow-span derivative noise and spline ringing.
@@ -4967,7 +4895,8 @@ mod tests {
         assert!(boundary_lies_on_quadric(&s, BoxSide::VMin, -3.0, &cyl(22.0), 1e-5).unwrap());
         assert!(!boundary_lies_on_quadric(&s, BoxSide::VMin, 3.0, &cyl(25.0), 1e-5).unwrap());
 
-        // A cone passing through r = 25 at z = 20 with 45° slope has a mismatched normal at d = 3.
+        // A tilted cone (tan_angle != 0) is refused for nonzero offset because its normal
+        // varies with distance off the base cone.
         let tilted_cone = Implicit::Cone {
             origin: Vec3::new(0.0, 0.0, 20.0),
             axis: Vec3::Z,
@@ -4975,5 +4904,21 @@ mod tests {
             tan_angle: 1.0,
         };
         assert!(!boundary_lies_on_quadric(&s, BoxSide::VMin, 3.0, &tilted_cone, 1e-5).unwrap());
+
+        // A straight frustum meeting cyl(25) non-tangently at z = 20: bare curve lies on
+        // cyl(25), but d = +3 against cyl(28) is refused because the normals do not align.
+        let frustum_gen = [(25.0, 20.0), (15.0, 60.0)];
+        let frustum_net: Vec<Vec<CPoint>> = circle
+            .iter()
+            .map(|&(cx, cy, w)| {
+                frustum_gen
+                    .iter()
+                    .map(|&(r, z)| CPoint::new(cx * r * w, cy * r * w, z * w, w))
+                    .collect()
+            })
+            .collect();
+        let frustum = Nurb::new(frustum_net, 2, 1, ku, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        assert!(boundary_lies_on_quadric(&frustum, BoxSide::VMin, 0.0, &cyl(25.0), 1e-5).unwrap());
+        assert!(!boundary_lies_on_quadric(&frustum, BoxSide::VMin, 3.0, &cyl(28.0), 1e-5).unwrap());
     }
 }

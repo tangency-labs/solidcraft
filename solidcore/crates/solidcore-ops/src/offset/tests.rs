@@ -8496,7 +8496,9 @@ fn revolved_spline_adapter_outside_shell_and_wall_offset() {
 
     let want_base = expected_volume(0.0);
     let want_outer = expected_volume(3.0);
+    let want_inner = expected_volume(-3.0);
     let want_shell = want_outer - want_base;
+    let want_inward_shell = want_base - want_inner;
 
     let body_raw = revolve(&profile, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
     let (rec, _) = body_raw.to_record().unwrap();
@@ -8548,6 +8550,40 @@ fn revolved_spline_adapter_outside_shell_and_wall_offset() {
         assert!(
             (shell_vol - want_shell).abs() < 1e-2,
             "{label} shell vol {shell_vol} vs {want_shell}"
+        );
+
+        let inner = body.copy().unwrap();
+        let oi = order(&inner);
+        offset_faces(&inner, &oi, &walls, -3.0)
+            .unwrap_or_else(|e| panic!("{label} walls -3: {e:?}"));
+        assert!(inner.is_manifold_solid().unwrap(), "{label} inner manifold");
+        let inner_vol = inner.volume(1e-8).unwrap();
+        assert!(
+            (inner_vol - want_inner).abs() < 1e-2,
+            "{label} inner vol {inner_vol} vs {want_inner}"
+        );
+
+        let inner_cavity = inner.copy().unwrap();
+        let oic = order(&inner_cavity);
+        offset_faces(&inner_cavity, &oic, &caps, 7.0)
+            .unwrap_or_else(|e| panic!("{label} inner caps +7: {e:?}"));
+        let inward_shelled = boolean(body.copy().unwrap(), inner_cavity, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label} inward subtract: {e:?}"))
+            .expect("inward shell produced empty body");
+        assert!(
+            inward_shelled.is_manifold_solid().unwrap(),
+            "{label} inward shell manifold"
+        );
+        let inward_report = inward_shelled.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            inward_report.failures, 0,
+            "{label} inward check: {}",
+            inward_report.text
+        );
+        let inward_vol = inward_shelled.volume(1e-8).unwrap();
+        assert!(
+            (inward_vol - want_inward_shell).abs() < 1e-2,
+            "{label} inward shell vol {inward_vol} vs {want_inward_shell}"
         );
     }
 }

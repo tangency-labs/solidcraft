@@ -715,7 +715,7 @@ impl Net {
     /// enclosure of a partial takes the point's distance from the origin times its weights'
     /// spread; `None` (about the origin, as before) for every other net.
     fn centred(&self, near: Vec3) -> Option<Vec3> {
-        ((self.continues.iter().any(|&c| c) || self.closed.iter().any(|&c| c))
+        (self.continues.iter().any(|&c| c)
             && near.x.is_finite()
             && near.y.is_finite()
             && near.z.is_finite())
@@ -2406,10 +2406,18 @@ fn section_quadric_boundary_meets(
             best = Some((dist, side));
         }
     }
-    let Some((_, side)) = best else {
+    let Some((side_dist, side)) = best else {
         return Ok(None);
     };
     let (along_u, fixed) = side_param(side);
+    // Guard against snapping an edge whose foot lies away from the certified boundary.
+    let span = (if along_u { v1 - v0 } else { u1 - u0 }).abs();
+    if !(span > 0.0 && side_dist <= 1e-2 * span) {
+        return Ok(None);
+    }
+    let Some((f_pt, _, _)) = net.at(start_u, start_v)? else {
+        return Ok(None);
+    };
     let fixed_ivl = Ivl::from(fixed);
     let eval_at = |s: f64| -> Result<Option<(Vec3, Vec3)>> {
         let (u, v) = if along_u { (s, fixed) } else { (fixed, s) };
@@ -2445,6 +2453,13 @@ fn section_quadric_boundary_meets(
     let Some((x, _)) = eval_at(s_root)? else {
         return Ok(None);
     };
+    // Guard against a root far from the foot (or an edge point off the end of the net whose
+    // foot clamped onto the certified side).
+    let near_tol = (10.0 * net.tolerance).max(1e-4);
+    let d_abs = net.offset.unwrap_or(0.0).abs();
+    if !((x - f_pt).len() <= near_tol && (x - mp).len() <= d_abs + near_tol) {
+        return Ok(None);
+    }
     let Some((_, j)) = at([s_root])? else {
         return Ok(None);
     };
@@ -3125,5 +3140,97 @@ mod tests {
         assert_eq!(a.bits(), b.bits());
         assert_ne!(a.bits(), c.bits());
         assert_ne!(a.bits(), d.bits());
+    }
+
+    /// `section_quadric_boundary_meets` certifies a tangent edge point on the certified
+    /// boundary (`VMin`, `z = 20`) and refuses edge points away from that boundary (both in
+    /// the interior of the net and past the end where `net.foot` clamps to `VMin`).
+    #[test]
+    fn section_quadric_boundary_meets_certifies_tangent_edge_and_refuses_distant_points() {
+        use crate::surface::offset_surface::OffsetSurface;
+        let k = Kernel::default();
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let arc = [(1.0, 0.0, 1.0), (1.0, 1.0, w), (0.0, 1.0, 1.0)];
+        let gen = [(25.0, 20.0), (25.0, 31.0), (15.0, 45.0), (15.0, 60.0)];
+        let ctrl: Vec<Vec<CPoint>> = arc
+            .iter()
+            .map(|&(cx, cy, wt)| {
+                gen.iter()
+                    .map(|&(r, z)| CPoint::new(cx * r * wt, cy * r * wt, z * wt, wt))
+                    .collect()
+            })
+            .collect();
+        let patch = Patch::new(
+            ctrl,
+            2,
+            3,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let base = Surface::from(BSplineSurface::from_gw_nurb(&patch));
+        let off = Surface::from(OffsetSurface::new(base, 3.0));
+        let n = Net::of(&k, &off, 1e-5).unwrap().unwrap();
+        let q = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 28.0,
+            tan_angle: 0.0,
+        };
+        let moving_at = |p: Vec3, t: Vec3| Moving {
+            p: [Ivl::from(p.x), Ivl::from(p.y), Ivl::from(p.z)],
+            p_rate: [Ivl::from(t.x), Ivl::from(t.y), Ivl::from(t.z)],
+            t: [Ivl::from(t.x), Ivl::from(t.y), Ivl::from(t.z)],
+            t_rate: [Ivl::from(0.0); 3],
+        };
+        let h = Ivl::new(-1e-4, 1e-4);
+
+        // On the tangent VMin circle (r = 25, z = 20, angle pi/4): certifies distance ~3.0.
+        let s = core::f64::consts::FRAC_1_SQRT_2;
+        let on_vmin = moving_at(Vec3::new(25.0 * s, 25.0 * s, 20.0), Vec3::new(-s, s, 0.0));
+        let guess = Cell::new(None);
+        let sides = Cell::new(None);
+        let (upper, lower) =
+            section_quadric_boundary_meets(&n, &q, &on_vmin, &on_vmin, h, &guess, &sides)
+                .unwrap()
+                .expect("tangent point on VMin must certify");
+        assert!(
+            (upper - 3.0).abs() < 1e-2 && (lower - 3.0).abs() < 1e-2,
+            "{upper} {lower}"
+        );
+
+        // Interior point near the middle of the wall (z = 40): foot is away from VMin -> None.
+        let interior = moving_at(Vec3::new(20.0 * s, 20.0 * s, 40.0), Vec3::new(-s, s, 0.0));
+        assert!(
+            section_quadric_boundary_meets(
+                &n,
+                &q,
+                &interior,
+                &interior,
+                h,
+                &Cell::new(None),
+                &sides,
+            )
+            .unwrap()
+            .is_none(),
+            "interior point must not snap to VMin"
+        );
+
+        // Point past the VMin end (z = 5): foot clamps to VMin, but root is 15 mm from mp -> None.
+        let past_end = moving_at(Vec3::new(25.0 * s, 25.0 * s, 5.0), Vec3::new(-s, s, 0.0));
+        assert!(
+            section_quadric_boundary_meets(
+                &n,
+                &q,
+                &past_end,
+                &past_end,
+                h,
+                &Cell::new(None),
+                &sides,
+            )
+            .unwrap()
+            .is_none(),
+            "point past VMin must not snap to VMin"
+        );
     }
 }
