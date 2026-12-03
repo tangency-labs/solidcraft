@@ -3618,6 +3618,7 @@ impl Session {
             .skip(marker)
             .filter_map(|feature| {
                 let FeatureKind::Extrude { sketch: source, profiles: ProfileSel::Indices { indices }, .. } = &feature.kind else { return None };
+                // The reported regression covers multiple picks. Single picks can also renumber and need separate coverage.
                 if source.0 != sketch || indices.len() < 2 || feature.suppressed {
                     return None;
                 }
