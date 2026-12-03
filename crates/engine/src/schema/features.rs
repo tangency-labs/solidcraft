@@ -489,6 +489,12 @@ pub struct ConeParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "AxisDirExpr")]
     pub axis: Option<AxisDirExpr>,
+    /// Placed as `solid.cylinder` is: up to two straight edges of the face it stands on, each
+    /// `{edge: [x, y, z], distance: expr}`, or one `{circle: [x, y, z], offset?: [x, y]}` whose
+    /// centre it takes. With a numeric `base` only.
+    #[serde(default)]
+    #[schemars(with = "Option<Vec<serde_json::Value>>")]
+    pub references: Option<serde_json::Value>,
     /// How the cone combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,

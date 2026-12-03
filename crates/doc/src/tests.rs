@@ -13,10 +13,10 @@ mod weld_tests {
             number: 1,
             label: None,
             settings: crate::weld::WeldSettings::default(),
-            symbol: Some(solidcraft_geom::weld::Weld {
-                arrow_side: Some(solidcraft_geom::weld::WeldSide {
-                    kind: solidcraft_geom::weld::Kind::Fillet,
-                    size: Some(solidcraft_geom::weld::Size::Throat(3.)),
+            symbol: Some(solidcraft_feature_weld::symbol_drawing::Weld {
+                arrow_side: Some(solidcraft_feature_weld::symbol_drawing::WeldSide {
+                    kind: solidcraft_feature_weld::symbol_drawing::Kind::Fillet,
+                    size: Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(3.)),
                     length_mm: None,
                     intermittent: None,
                     contour: None,
@@ -49,9 +49,9 @@ mod weld_tests {
         let symbol = weld.symbol.as_mut().unwrap();
         symbol.tail = Some("135".into());
         let side = symbol.arrow_side.as_mut().unwrap();
-        side.kind = solidcraft_geom::weld::Kind::SingleVButt;
+        side.kind = solidcraft_feature_weld::symbol_drawing::Kind::SingleVButt;
         side.size = None;
-        side.contour = Some(solidcraft_geom::weld::Contour::Flush);
+        side.contour = Some(solidcraft_feature_weld::symbol_drawing::Contour::Flush);
         let mut doc = Document::new("Butt");
         doc.welds.push(weld);
         let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
@@ -4105,7 +4105,7 @@ fn an_extrude_to_the_construction_plane_of_another_component_ends_on_it() {
 fn reconstructed_mesh_roles_keep_the_versioned_binary_identity() {
     let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap();
     let positions = [Vec3::new(0., -0., 0.), Vec3::X, Vec3::Y];
-    use solidcraft_kernel::mesh::ReconstructionKind::{Analytic, Faceted};
+    use solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind::{Analytic, Faceted};
     for (kind, digest) in [
         (Analytic, "2b85ddcdb826582a9d392dd981499209eb69c06ae3f6ebacaca0c02a4e29a278"),
         (Faceted, "3cbe2d7ca4e75f8b65845f9d84844cfe94e5236c8235692f6badf053aa649856"),

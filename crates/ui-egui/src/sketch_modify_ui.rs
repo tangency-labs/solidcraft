@@ -184,6 +184,10 @@ pub enum Mod {
     /// `sketch.point.divide` (#8969): the curves picked are each divided into `count` pieces of equal
     /// length by points held at their shares of it.
     Divide { count: String },
+    /// `sketch.group.make`, or `sketch.group.properties` on the group the window's `group` extra names
+    /// (`editing`): the group's name and whether its scale is free. The Curves input holds its
+    /// members; Make Group also takes an optional Origin point.
+    Group { name: String, free: bool, show: bool, editing: bool },
 }
 
 impl Mod {
@@ -233,6 +237,8 @@ impl Mod {
             Mod::Corner { .. } => "CHAMFER",
             Mod::Equation { .. } => "EQUATION CURVE",
             Mod::Divide { .. } => "DIVIDE CURVE",
+            Mod::Group { editing: false, .. } => "MAKE GROUP",
+            Mod::Group { .. } => "GROUP PROPERTIES",
         }
     }
 
@@ -259,7 +265,7 @@ impl Mod {
             Mod::PatternCirc { angle, .. } => Some(("Angle", ValueKind::Angle, angle)),
             Mod::Corner { chamfer: false, size, .. } => Some(("Radius", ValueKind::Length, size)),
             Mod::Corner { size, .. } => Some(("Distance", ValueKind::Length, size)),
-            Mod::Equation { .. } | Mod::Divide { .. } => None,
+            Mod::Equation { .. } | Mod::Divide { .. } | Mod::Group { .. } => None,
         }
     }
 }
@@ -299,7 +305,9 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         // point (#1824), for both.
         Mod::Corner { .. } => vec![SelInput::new("Corners", SKETCH_POINTS | CURVES, true)],
         Mod::Equation { .. } => Vec::new(),
-        Mod::Divide { .. } => vec![SelInput::new("Curves", CURVES, true)],
+        Mod::Divide { .. } | Mod::Group { editing: true, .. } => vec![SelInput::new("Curves", CURVES, true)],
+        // The origin is optional: without it the group's origin goes at its curves' box centre.
+        Mod::Group { .. } => vec![SelInput::new("Curves", CURVES, true), SelInput::new("ui.group_origin", SKETCH_POINTS, false)],
     }
 }
 
@@ -378,6 +386,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             three_d: sketch_is_3d(app),
         },
         "sketch.point.divide" => Mod::Divide { count: "4".into() },
+        "sketch.group.make" => Mod::Group { name: String::new(), free: false, show: false, editing: false },
         _ => return None,
     };
     let i = inputs(&k);
@@ -449,9 +458,10 @@ pub(crate) fn pick_candidate(d: &Dialog, session: &solidcraft_engine::Session, h
 /// The selection a hit adds to the Entities list although another input is active: the commands
 /// whose first input is that shared list (Mirror, Move/Copy, Scale, Transform, the patterns) take
 /// a curve, point or region the active input refuses there, so one clicked after the window
-/// moved on to the mirror line, centre or direction joins the others instead of being dropped
-/// without a word (#11700).
-fn entities_candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) -> Option<Sel> {
+/// automatically moved on to the mirror line, centre or direction joins the others instead of
+/// being dropped without a word (#11700). Once the user explicitly activates that input
+/// (`d.awaiting_pick`), clicks stay with it instead of adding to Entities (#25647).
+pub(crate) fn entities_candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) -> Option<Sel> {
     let active = session.active_sketch?;
     let shared = matches!(
         &d.kind,
@@ -459,7 +469,7 @@ fn entities_candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hi
             Mod::Scale { .. } | Mod::Mirror | Mod::Move { .. } | Mod::Transform { .. } | Mod::PatternRect { .. } | Mod::PatternCirc { .. }
         )
     );
-    if !shared || d.active == 0 {
+    if !shared || d.active == 0 || d.awaiting_pick {
         return None;
     }
     if let Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } = hit
@@ -579,6 +589,41 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
         }
     }
     dialog.extra.insert("pattern".into(), json!(id));
+    app.tool = None;
+    app.dialog = Some(dialog);
+    true
+}
+
+/// The member curve ids of group `id` in the sketch being edited.
+fn group_members(app: &SolveApp, id: &str) -> Option<Vec<String>> {
+    let state = crate::open_meshing::session_world(&app.session);
+    let sk = &state.sketch(app.session.active_sketch?)?.sketch;
+    sk.groups.iter().find(|b| b.id == id).map(|b| b.curves.clone())
+}
+
+/// Open Group Properties on group `id` of the sketch being edited, with its name, scale and members.
+/// OK runs `sketch.group.properties` on it.
+pub fn edit_group(app: &mut SolveApp, id: &str) -> bool {
+    let Some(sid) = app.session.active_sketch else { return false };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(group) = state.sketch(sid).and_then(|s| s.sketch.groups.iter().find(|b| b.id == id)) else { return false };
+    // An open group is changed in place; Group Properties waits for Close Group.
+    if group.is_open() {
+        return true;
+    }
+    let kind = Mod::Group {
+        name: group.name.clone().unwrap_or_default(),
+        free: group.scale == solidcraft_engine::sketch::GroupScale::Free,
+        show: group.show_held,
+        editing: true,
+    };
+    let members = group.curves.iter().map(|c| Sel::SketchCurve { id: c.clone(), sketch: None }).collect();
+    let mut dialog = Dialog::new(Kind::SketchModify(kind.clone()), inputs(&kind));
+    if let Some(input) = dialog.inputs.first_mut() {
+        input.items = members;
+    }
+    dialog.extra.insert("group".into(), json!(id));
+    dialog.extra.insert("members".into(), json!(group.curves));
     app.tool = None;
     app.dialog = Some(dialog);
     true
@@ -718,6 +763,8 @@ pub(crate) fn command(k: &Mod) -> &'static str {
         Mod::Corner { .. } => "sketch.chamfer.equal_distance",
         Mod::Equation { .. } => "sketch.equation_curve",
         Mod::Divide { .. } => "sketch.point.divide",
+        Mod::Group { editing: false, .. } => "sketch.group.make",
+        Mod::Group { .. } => "sketch.group.properties",
     }
 }
 
@@ -978,6 +1025,15 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
         Mod::Divide { count } => {
             enter |= quantity(ui, doc, "Segments", count, 2, DIVIDE_MAX);
             ui_kit::text(ui, tr!("sketch.divide_hint"), ui_kit::Text::Note("divide"));
+        }
+        Mod::Group { name, free, show, .. } => {
+            enter |= ui_kit::text_row(ui, "Name", name, "").0;
+            let mut scale = usize::from(*free);
+            let options = [solidcraft_ui_text::tr("ui.group_scale_fixed"), solidcraft_ui_text::tr("ui.group_scale_free")];
+            ui_kit::choice_row(ui, "Scale", "group_scale", &mut scale, &options);
+            *free = scale == 1;
+            ui_kit::text(ui, solidcraft_ui_text::tr("ui.group_scale_note"), ui_kit::Text::Note("group_scale"));
+            ui_kit::checkbox_grid(ui, &mut [(solidcraft_ui_text::tr("ui.group_show_constraints"), show)], 1);
         }
         Mod::Equation { form, x, y, z, start, end, tolerance, range_unit, radians_trig, three_d } => {
             let note = if *radians_trig { "ui.equation_angles_legacy" } else { "ui.equation_angles_degrees" };
@@ -1564,6 +1620,39 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 }
             }
             ("sketch.pattern.rectangular", p)
+        }
+        Mod::Group { name, free, show, editing } => {
+            let curves = curve_ids(inputs, 0);
+            if curves.is_empty() {
+                return Err("Select the sketch curves of the group first".into());
+            }
+            let scale = if *free { "free" } else { "fixed" };
+            if !*editing {
+                let mut p = json!({"curves": curves, "scale": scale});
+                if !name.trim().is_empty() {
+                    p["name"] = json!(name.trim());
+                }
+                if *show {
+                    p["show_constraints"] = json!(true);
+                }
+                if let Some(origin) = picked_point(&app.session, inputs, 1) {
+                    p["origin"] = json!(origin);
+                }
+                ("sketch.group.make", p)
+            } else {
+                let group = extra.get("group").and_then(Value::as_str).ok_or("Select the group to edit first")?;
+                let live = group_members(app, group).ok_or("That group is no longer in the sketch")?;
+                // Changes against the members the dialog showed: a member added since stays.
+                let shown: Vec<String> = extra.get("members").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_else(|| live.clone());
+                let (live, shown_set, picked): (std::collections::HashSet<&str>, std::collections::HashSet<&str>, std::collections::HashSet<&str>) = (
+                    live.iter().map(String::as_str).collect(),
+                    shown.iter().map(String::as_str).collect(),
+                    curves.iter().map(String::as_str).collect(),
+                );
+                let add: Vec<&String> = curves.iter().filter(|c| !shown_set.contains(c.as_str()) && !live.contains(c.as_str())).collect();
+                let remove: Vec<&String> = shown.iter().filter(|m| !picked.contains(m.as_str()) && live.contains(m.as_str())).collect();
+                ("sketch.group.properties", json!({"scale": scale, "name": name.trim(), "add": add, "remove": remove, "show_constraints": show}))
+            }
         }
         Mod::Divide { count } => {
             let curves = curve_ids(inputs, 0);
