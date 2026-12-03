@@ -14,6 +14,7 @@ pub mod blur;
 pub mod browser;
 pub mod frame;
 pub mod history_bar;
+pub mod hole_figure;
 pub mod nav_bar;
 pub mod nav_bar_layout;
 pub mod navigation_bar;
