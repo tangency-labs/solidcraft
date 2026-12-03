@@ -2652,3 +2652,264 @@ fn repair_bad_gaps_rejects_invalid_face_order() {
         Err(solidcore_ops::Error::Argument)
     ));
 }
+
+/// A 10 mm block whose front-top edge is split on the top face by two interior vertices at
+/// `x = 3.5` and `x = 6.5` pushed `dy` into the top face (`y = dy, z = 10`). A 4-edge planar
+/// wedge `(A, B, M2, M1)` fills the gap: every edge is at least 3 mm long (none degenerate), yet
+/// `A->B` lies within `dy` of the three top-edge pieces (`#34` partially coincident edges).
+fn partial_wedge_box(dy: f64, tols: Tols) -> Record {
+    let corners = [
+        [0.0, 0.0, 0.0],    // 0
+        [10.0, 0.0, 0.0],   // 1
+        [10.0, 10.0, 0.0],  // 2
+        [0.0, 10.0, 0.0],   // 3
+        [0.0, 0.0, 10.0],   // 4 (A)
+        [3.5, dy, 10.0],    // 5 (M1)
+        [6.5, dy, 10.0],    // 6 (M2)
+        [10.0, 0.0, 10.0],  // 7 (B)
+        [10.0, 10.0, 10.0], // 8
+        [0.0, 10.0, 10.0],  // 9
+    ];
+    let cycles: [&[usize]; 7] = [
+        &[0, 3, 2, 1],       // bottom
+        &[4, 5, 6, 7, 8, 9], // top with wedge cutout
+        &[4, 7, 6, 5],       // 4-edge planar wedge sliver (z = 10, +z normal)
+        &[0, 1, 7, 4],       // front (y = 0, single A-B edge)
+        &[1, 2, 8, 7],       // right
+        &[2, 3, 9, 8],       // back
+        &[3, 0, 4, 9],       // left
+    ];
+    polyhedron(&corners, &cycles, tols)
+}
+
+/// A 10 mm block with a 2-edge planar sliver lens on `z = 10` between a straight front-top edge
+/// `A -> B` (`y = 0`) and a quadratically bowed top-face edge `B -> A` bowed `+bow` along `y`.
+/// Both edges are 10 mm long (no short edges anywhere), creating a 2-edge `#33`/`#34` sliver.
+fn two_edge_bowed_lens_box(bow: f64, tols: Tols) -> Record {
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ];
+    let cycles: [&[usize]; 6] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[0, 1, 5, 4],
+        &[1, 2, 6, 5],
+        &[2, 3, 7, 6],
+        &[3, 0, 4, 7],
+    ];
+    let mut rec = polyhedron(&corners, &cycles, tols);
+    // Split front/top shared edge `4 <-> 5` by giving the top face (face 1) a second bowed edge
+    // and inserting a 2-edge sliver face `(4 -> 5 straight, 5 -> 4 bowed)` on `z = 10`.
+    let e_straight = rec
+        .edges
+        .iter()
+        .position(|e| {
+            matches!(
+                e.curve,
+                Curve::Line { start, end }
+                    if (start == corners[4] && end == corners[5])
+                        || (start == corners[5] && end == corners[4])
+            )
+        })
+        .unwrap();
+    let [v_a, v_b] = rec.edges[e_straight].vertices;
+    let p_a = rec.vertices[v_a as usize].point;
+    let p_b = rec.vertices[v_b as usize].point;
+    let mid = [0.5 * (p_a[0] + p_b[0]), bow * 2.0, 10.0];
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let cpts3 = vec![p_a, mid, p_b];
+    let bow_pcurve = |surface: &Surface, forward: bool| -> Curve2 {
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = *surface
+        else {
+            unreachable!()
+        };
+        let uv = |p: [f64; 3]| [dot(sub(p, origin), u_axis), dot(sub(p, origin), v_axis)];
+        let _ = forward;
+        Curve2::Spline {
+            knots: knots.clone(),
+            points: cpts3.iter().map(|&p| uv(p)).collect(),
+        }
+    };
+
+    let sliver_face_idx = rec.faces.len() as u32;
+    let e_bow = rec.edges.len() as u32;
+    let top_use_pos = rec.edges[e_straight]
+        .uses
+        .iter()
+        .find(|u| u.face == 1)
+        .unwrap()
+        .position;
+    let top_forward = {
+        let Loop::Edges { edges } = &rec.faces[1].loops[0] else {
+            unreachable!()
+        };
+        edges[top_use_pos as usize].forward
+    };
+    let top_pc = bow_pcurve(&rec.faces[1].surface, top_forward);
+    if let Loop::Edges { edges } = &mut rec.faces[1].loops[0] {
+        edges[top_use_pos as usize] = OrientedEdge {
+            edge: e_bow,
+            forward: top_forward,
+            pcurve: top_pc,
+        };
+    }
+    // Straight edge now used by front face (face 2) and sliver face instead of top face (face 1).
+    let straight_sliver_forward = top_forward;
+    if let Some(u) = rec.edges[e_straight].uses.iter_mut().find(|u| u.face == 1) {
+        u.face = sliver_face_idx;
+        u.r#loop = 0;
+        u.position = 0;
+        u.upper = !straight_sliver_forward;
+    }
+    rec.edges[e_straight]
+        .uses
+        .sort_by_key(|u| (u.face, u.r#loop, u.position));
+
+    let sliver_surf = rec.faces[1].surface.clone();
+    let sliver_bow_forward = !top_forward;
+    let sliver_straight_pc = {
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = sliver_surf
+        else {
+            unreachable!()
+        };
+        let uv = |p: [f64; 3]| [dot(sub(p, origin), u_axis), dot(sub(p, origin), v_axis)];
+        Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![uv(p_a), uv(p_b)],
+        }
+    };
+    let sliver_bow_pc = bow_pcurve(&sliver_surf, sliver_bow_forward);
+
+    rec.edges.push(Edge {
+        nurbs: None,
+        curve: Curve::Spline {
+            knots: knots.clone(),
+            points: cpts3,
+        },
+        interval: [0.0, 1.0],
+        vertices: [v_a, v_b],
+        tolerance: tols.edge,
+        uses: vec![
+            EdgeUseRef {
+                face: 1,
+                r#loop: 0,
+                position: top_use_pos,
+                upper: !top_forward,
+            },
+            EdgeUseRef {
+                face: sliver_face_idx,
+                r#loop: 0,
+                position: 1,
+                upper: !sliver_bow_forward,
+            },
+        ],
+    });
+    rec.faces.push(Face {
+        nurbs: None,
+        surface: sliver_surf,
+        domain: [[0.0, 10.0], [0.0, 2.0 * bow.abs()]],
+        loops: vec![Loop::Edges {
+            edges: vec![
+                OrientedEdge {
+                    edge: e_straight as u32,
+                    forward: straight_sliver_forward,
+                    pcurve: sliver_straight_pc,
+                },
+                OrientedEdge {
+                    edge: e_bow,
+                    forward: sliver_bow_forward,
+                    pcurve: sliver_bow_pc,
+                },
+            ],
+        }],
+    });
+    if let Shell::Faces { faces, .. } = &mut rec.shells[0] {
+        faces.push(OrientedFace {
+            face: sliver_face_idx,
+            forward: true,
+        });
+    }
+    // Canonicalize edge order (first appearance across faces -> loops -> uses) and rebuild uses.
+    let mut edge_map = vec![usize::MAX; rec.edges.len()];
+    let mut new_edges = Vec::with_capacity(rec.edges.len());
+    for f in &mut rec.faces {
+        for l in &mut f.loops {
+            if let Loop::Edges { edges } = l {
+                for oe in edges {
+                    let old = oe.edge as usize;
+                    if edge_map[old] == usize::MAX {
+                        edge_map[old] = new_edges.len();
+                        let mut e = rec.edges[old].clone();
+                        e.uses.clear();
+                        new_edges.push(e);
+                    }
+                    oe.edge = edge_map[old] as u32;
+                }
+            }
+        }
+    }
+    for (fi, f) in rec.faces.iter().enumerate() {
+        for (li, l) in f.loops.iter().enumerate() {
+            if let Loop::Edges { edges } = l {
+                for (pi, oe) in edges.iter().enumerate() {
+                    new_edges[oe.edge as usize].uses.push(EdgeUseRef {
+                        face: fi as u32,
+                        r#loop: li as u32,
+                        position: pi as u32,
+                        upper: !oe.forward,
+                    });
+                }
+            }
+        }
+    }
+    rec.edges = new_edges;
+    rec
+}
+
+#[test]
+fn partially_coincident_multi_edge_wedge_heals_without_short_edges() {
+    let rec = partial_wedge_box(1.5e-4, TOLS);
+    let (body, _) = Body::from_record(&rec, true).unwrap();
+    let before = failed(&body);
+    assert!(before.contains(&34) && !before.contains(&7), "{before:?}");
+    let report = heals(&rec, [6, 14, 10]);
+    assert!(report.collapsed_faces >= 1, "{report:?}");
+    assert!(report.refused.is_empty(), "{report:?}");
+}
+
+#[test]
+fn two_edge_curved_sliver_lens_heals_to_valid_solid_without_tolerance_growth() {
+    let rec = two_edge_bowed_lens_box(1.5e-4, TOLS);
+    let (body, _) = Body::from_record(&rec, true).unwrap();
+    let before = failed(&body);
+    assert!(
+        before.contains(&33) || before.contains(&34),
+        "expected coincident/partial failure before heal, got {before:?}"
+    );
+    let report = heals(&rec, [6, 12, 8]);
+    assert_eq!(report.collapsed_faces, 1, "{report:?}");
+    assert!(report.refused.is_empty(), "{report:?}");
+}
+
+#[test]
+fn partially_coincident_wedge_past_tolerance_is_refused() {
+    let rec = partial_wedge_box(1.5e-3, TOLS);
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(healed.is_none() && !report.kept, "{report:?}");
+}
