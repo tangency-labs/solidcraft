@@ -29,6 +29,12 @@ pub trait Vec2Geom {
     /// The unit vector by [`Vec2Geom::length`]: `None` where the squared length is below
     /// [`UNIT_ZERO_SQ`], the vector itself where its squared length is within that of 1.
     fn unitized(self) -> Option<Vec2>;
+    /// The unit vector by [`Vec2Geom::len`] (`hypot`), each component divided by it: `None`
+    /// unless the length is finite and above `min_len`. [`Vec2Geom::normalized`] is `min_len`
+    /// [`EPS`](crate::EPS).
+    fn unit_above(self, min_len: f64) -> Option<Vec2>;
+    /// The angle between two directions, 0 to pi: `atan2(cross, dot)` without its sign.
+    fn angle_between(self, o: Vec2) -> f64;
 }
 
 impl Vec2Geom for Vec2 {
@@ -80,6 +86,13 @@ impl Vec2Geom for Vec2 {
         }
         Some(self)
     }
+    fn unit_above(self, min_len: f64) -> Option<Vec2> {
+        let l = self.len();
+        (l.is_finite() && l > min_len).then(|| Vec2::new(self.x / l, self.y / l))
+    }
+    fn angle_between(self, o: Vec2) -> f64 {
+        self.cross(o).atan2(self.dot(o)).abs()
+    }
 }
 
 /// The squared length below which a vector has no direction for [`Vec2Geom::unitized`] and
@@ -114,6 +127,10 @@ pub trait Vec3Geom {
     /// The unit vector: `None` where the squared length is below [`UNIT_ZERO_SQ`], the vector
     /// itself where its squared length is within that of 1.
     fn unitized(self) -> Option<Vec3>;
+    /// The unit vector as the vector times `1.0 / length` (the [`Vec3Geom::length`] form):
+    /// `None` unless the length is finite and above zero. A divide by the length rounds
+    /// differently in the last bit.
+    fn unit_by_reciprocal(self) -> Option<Vec3>;
 }
 
 impl Vec3Geom for Vec3 {
@@ -178,6 +195,10 @@ impl Vec3Geom for Vec3 {
         }
         Some(self)
     }
+    fn unit_by_reciprocal(self) -> Option<Vec3> {
+        let n = self.length();
+        (n.is_finite() && n > 0.0).then(|| self * (1.0 / n))
+    }
 }
 
 /// The squared length under which a line's direction is taken as no direction.
@@ -234,5 +255,38 @@ mod tests {
         assert_eq!(span_along(min, max, Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)), [0.0, 6.0]);
         assert_eq!(span_along(min, max, Vec3::ZERO, Vec3::new(-1.0, 0.0, 0.0)), [-3.0, -1.0]);
         assert_eq!(span_along(min, max, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)), [0.0, 2.0]);
+    }
+
+    /// A direction is taken from a length above the given minimum only, by dividing each component.
+    #[test]
+    fn a_direction_needs_a_length_above_the_minimum() {
+        let tiny = Vec2::new(0.0, 1e-10);
+        assert_eq!(tiny.unit_above(1e-12), Some(Vec2::new(0.0, 1.0)));
+        assert_eq!(tiny.unit_above(crate::EPS), None);
+        assert_eq!(Vec2::new(3.0, 4.0).unit_above(0.0), Some(Vec2::new(0.6, 0.8)));
+        assert_eq!(Vec2::new(0.0, 0.0).unit_above(0.0), None);
+        assert_eq!(Vec2::new(f64::NAN, 1.0).unit_above(0.0), None);
+        assert_eq!(Vec2::new(f64::INFINITY, 1.0).unit_above(0.0), None);
+    }
+
+    /// The reciprocal form rounds as `3 * (1 / 5)`, one bit from the divide `3 / 5`; zero and
+    /// numbers that are not finite have no direction.
+    #[test]
+    fn a_reciprocal_direction_scales_by_one_over_the_length() {
+        let u = Vec3::new(3.0, 4.0, 0.0).unit_by_reciprocal();
+        assert_eq!(u, Some(Vec3::new(3.0 * (1.0 / 5.0), 4.0 * (1.0 / 5.0), 0.0)));
+        assert_ne!(u.map(|v| v.x), Some(3.0 / 5.0));
+        assert_eq!(Vec3::ZERO.unit_by_reciprocal(), None);
+        assert_eq!(Vec3::new(f64::NAN, 0.0, 0.0).unit_by_reciprocal(), None);
+    }
+
+    /// The angle between two directions is the same whichever way round they are given.
+    #[test]
+    fn the_angle_between_directions_has_no_sign() {
+        let (a, b) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, -2.0));
+        assert_eq!(a.angle_between(b), std::f64::consts::FRAC_PI_2);
+        assert_eq!(b.angle_between(a), std::f64::consts::FRAC_PI_2);
+        assert_eq!(a.angle_between(Vec2::new(-3.0, 0.0)), std::f64::consts::PI);
+        assert_eq!(a.angle_between(Vec2::new(5.0, 0.0)), 0.0);
     }
 }
