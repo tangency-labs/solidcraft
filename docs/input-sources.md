@@ -47,6 +47,12 @@ press with `buttons=2` or `4` and pressure zero is still evidence of a barrel bu
 alone do not prove contact: an eraser with zero pressure can hover too. Some firmware reports an
 eraser button only when the tip touches, so there is no earlier pointer event to discover.
 
+There is no browser-wide button inventory in Pointer Events. Its `persistentDeviceId` can
+identify a pen within a browsing session, but does not enumerate capabilities.
+[InputDeviceCapabilities](https://wicg.github.io/input-device-capabilities/) describes touch
+compatibility events and scrolling, without a pen button list. See the
+[Pointer Events interface](https://www.w3.org/TR/pointerevents4/).
+
 Preferences offers **Detect my pen** when the host exposes WebHID. It asks the user to choose a
 digitizer (`usagePage=0x0D`), then reads WebHID's parsed descriptor collections. It never calls
 `open`, receives input reports, sends reports, or uses vendor/product IDs. Input report usages
