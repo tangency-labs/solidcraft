@@ -61,15 +61,22 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
 
 impl Assembly<'_> {
     /// How far before the start of face `fi`'s box `e` its turned frame's seam goes: half the
-    /// turn its sweep leaves, where it starts at none of its vertices. Its box then starts where
-    /// an edge goes furthest back round the axis between its ends, and a seam there touches that
-    /// edge: the pcurve fitted along it, its control points past the seam, put the face's loop a
-    /// turn beyond its form. `None` where it starts at a vertex or leaves no room.
+    /// turn its sweep leaves, so the seam lies in its gap. Where the face starts at none of its
+    /// vertices, its box starts where an edge goes furthest back round the axis between its ends,
+    /// and a seam there touches that edge: the pcurve fitted along it, its control points past
+    /// the seam, put the face's loop a turn beyond its form. On a whole closed turn (four
+    /// quarters), a seam through its start vertex can stay within a coarse tolerance of the edge
+    /// leaving it (SmFace test 31). `None` where it starts at a vertex on fewer quarters, or
+    /// leaves no room.
     fn seam_room(&self, fi: usize, e: [[f64; 2]; 2]) -> Option<f64> {
         let face = self.faces.get(fi)?;
         let room = TAU - (e[0][1] - e[0][0]);
-        if !(room > 0.0) {
+        // A whole turn (to a rounding) has its seam on an edge of its own.
+        if !(room > 1e-9 * TAU) {
             return None;
+        }
+        if quarters_turned(&face.surface, e, e[0][0], self.tol) == Some(4) {
+            return Some(0.5 * room);
         }
         let eval = crate::kernel::SurfaceEval::new(&face.surface).ok()?;
         let mut vertices = Vec::new();
