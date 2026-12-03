@@ -486,6 +486,7 @@ impl Builder {
                 top_radius: mm(len("radius2")?),
                 height: mm(len("height")?),
                 operation: op,
+                references: Vec::new(),
             },
             Some("sphere") if whole("latitude1", -FRAC_PI_2) && whole("latitude2", FRAC_PI_2) && whole("longitude", TAU) => {
                 FeatureKind::Sphere { center: corner, radius: mm(len("radius")?), operation: op }
@@ -566,6 +567,10 @@ impl Builder {
                         dir2: None,
                         count2: None,
                         spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                         alignment: Default::default(),
                         alignment2: Default::default(),
                         reversed: false,
@@ -608,6 +613,8 @@ impl Builder {
                         reversed: false,
                         axis_ref: None,
                         axis_feature: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                     },
                     bodies: Vec::new(),
                     placements: Vec::new(),

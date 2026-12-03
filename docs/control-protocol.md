@@ -604,6 +604,8 @@ an absent or false flag means there are no plugin tools to list or call.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
+`version` is the app's version, such as `"0.53.0"`, the one `solidcraft --version` prints; an app
+older than this field leaves it out.
 
 Any request's `params` may carry `allow_paths: ["/abs/folder", …]`: every file that request
 reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.recovery_*`'s

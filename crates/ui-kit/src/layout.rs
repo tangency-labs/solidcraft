@@ -911,7 +911,8 @@ pub fn list_row(ui: &mut Ui, key: &str, text: &str) -> Response {
     let (rect, row) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::hover());
     let remove = egui::Rect::from_min_max(egui::pos2((rect.right() - row_height()).max(rect.left()), rect.top()), rect.max);
     let label = egui::Rect::from_min_max(rect.min, egui::pos2((remove.left() - t.space_8).max(rect.left()), rect.bottom()));
-    paint_text(ui, label, text, egui::FontId::proportional(t.font_label), t.form_ink, false);
+    let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), t.form_ink, false);
+    let row = if elided { row.backing_on_hover_text(text) } else { row };
     let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
@@ -1007,13 +1008,25 @@ pub fn hint_space(ui: &mut Ui, text: &str) {
     ui.allocate_exact_size(vec2(width, galley.size().y), egui::Sense::hover());
 }
 
+enum CellTooltip<'a> {
+    Own,
+    Hint(&'a str),
+    Exact(&'a str),
+}
+
 pub fn text(ui: &mut Ui, text: &str, style: Text<'_>) -> Response {
-    text_impl(ui, text, style, None)
+    text_impl(ui, text, style, CellTooltip::Own)
 }
 
 /// One name-cell tooltip: the action hint, with the full name only if the cell clips it.
 pub fn name_cell_with_hint(ui: &mut Ui, name: &str, strong: bool, hint: &str) -> Response {
-    text_impl(ui, name, Text::NameCell(strong), Some(hint))
+    text_impl(ui, name, Text::NameCell(strong), CellTooltip::Hint(hint))
+}
+
+/// One value-cell tooltip: shows `tooltip` (such as a value with its unit) without stacking a
+/// second hover box over the cell's own text (#25751).
+pub fn value_cell_with_tooltip(ui: &mut Ui, text: &str, key: &str, error: bool, tooltip: &str) -> Response {
+    text_impl(ui, text, Text::Value(key, error), CellTooltip::Exact(tooltip))
 }
 
 /// A value cell that puts its text on the clipboard when clicked (the Properties card's values,
@@ -1021,7 +1034,7 @@ pub fn name_cell_with_hint(ui: &mut Ui, name: &str, strong: bool, hint: &str) ->
 /// only if the cell clips it; `name` is what it reads as, the value with what it is ("Mass:
 /// 12.500 g"). True on the click that copied.
 pub fn copy_cell(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -> bool {
-    let response = text_impl(ui, value, if mono { Text::MonoCell } else { Text::Cell }, Some(hint));
+    let response = text_impl(ui, value, if mono { Text::MonoCell } else { Text::Cell }, CellTooltip::Hint(hint));
     let response = if ui.stack().iter().any(|node| node.tags().contains(super::table::CELL_SELECTION)) {
         response.interact(egui::Sense::click())
     } else {
@@ -1041,7 +1054,7 @@ pub fn copy_cell(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -
     copied
 }
 
-fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_hint: Option<&str>) -> Response {
+fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellTooltip<'_>) -> Response {
     if super::settings_search::querying(ui) {
         let heading = matches!(style, Text::Heading(_));
         if heading {
@@ -1087,16 +1100,21 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_hint: Option<&str>)
                 egui::Sense::click()
             },
         );
-        let tooltip = hover_hint.map(|hint| {
-            if ui.painter().layout_no_wrap(text.to_owned(), font.clone(), ink).size().x > rect.width() {
+        let tooltip = match hover_tooltip {
+            CellTooltip::Own => (!text.is_empty()).then(|| text.to_owned()),
+            CellTooltip::Exact(tip) => (!tip.is_empty()).then(|| tip.to_owned()),
+            CellTooltip::Hint(hint) => Some(if ui.painter().layout_no_wrap(text.to_owned(), font.clone(), ink).size().x > rect.width() {
                 format!("{text}\n{hint}")
             } else {
                 hint.to_owned()
-            }
-        });
+            }),
+        };
         paint_text(ui, rect, text, font, ink, false);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
-        response.backing_on_hover_text(tooltip.as_deref().unwrap_or(text))
+        match tooltip {
+            Some(tip) => response.backing_on_hover_text(tip),
+            None => response,
+        }
     } else if matches!(style, Text::Error(_)) {
         crate::Container::show_backing(
             ui,

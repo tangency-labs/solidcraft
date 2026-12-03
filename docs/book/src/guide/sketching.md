@@ -413,6 +413,7 @@ geometry right away.
 Extend finds intersections with exact ellipses, rational conics and spline spans. It keeps the
 original line or circular support and extends only beyond the selected endpoint; conflicting
 constraints or an ambiguous overlap leave the sketch unchanged.
+A line end that is only held on a curve (coincident to it) lets go of it, so the line itself is lengthened. An end that is fixed, or coincident with a point that no curve uses, also lets the line run on: the point stays where it was. If the end cannot be moved there (a dimension holds the line's length, say), it stays on the curve and a second line is added from it.
 To extend two lines or arcs until they meet, hold Shift and click the first curve, then Shift-click the second: both grow to where they cross and are joined there, in one undo step.
 
 Closed convex chains of tangent lines and circular arcs support inward offsets that consume
@@ -504,6 +505,7 @@ point it lined up with, in the shape's undo step, unless the sketch already sets
 preference off, drawing lines up only with the previous point, one axis at a time.
 
 Enable **3D Sketch** in the Sketch Palette to draw lines, arcs, splines and points off the plane.
+An [equation curve](equation-curves.md) takes a third rule, **z(t)**, there too.
 
 A 3D sketch has two kinds of spline. **3D Spline** passes through every point you click.
 **3D Control Point Spline** starts on the first point you click and ends on the last; the points

@@ -4299,6 +4299,42 @@ mod tests {
         assert!(take_last_cache_refusal().is_some());
     }
 
+    /// The converted STEP imports a design's open keeps ([`ImportCache::step_store`]) are found
+    /// only under their own key, read back as written, count against the cache's budget with the
+    /// opened files, and go with the cache when it is cleared; a damaged entry is a miss.
+    #[test]
+    fn kept_step_imports_are_found_only_under_their_key_and_cleared_with_the_cache() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-step-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cache = ImportCache::new(dir.clone());
+        let store = cache.step_store().expect("a build that trusts its caches keeps imports");
+        assert_eq!(Some(store.identity().to_owned()), native_cache::import_store_identity(), "keyed as the model cache is, but the document");
+        let key = "a".repeat(64);
+        let bytes: Vec<u8> = (0..100_000u32).flat_map(|n| (n % 251).to_le_bytes()).collect();
+        assert!(store.read(&key).is_none());
+        store.write(&key, &bytes);
+        assert_eq!(store.read(&key), Some(bytes.clone()));
+        assert!(store.read(&"b".repeat(64)).is_none(), "another key is another import");
+        assert!(store.read("../escape").is_none(), "only this cache's own names");
+        let path = dir.join(format!("{key}.step-import"));
+        assert!(std::fs::metadata(&path).unwrap().len() < bytes.len() as u64, "kept compressed");
+        // Damaged on disk: a miss, never an error.
+        let mut damaged = std::fs::read(&path).unwrap();
+        damaged.truncate(damaged.len() / 2);
+        std::fs::write(&path, &damaged).unwrap();
+        assert_ne!(store.read(&key), Some(bytes.clone()));
+        // The budget is the cache's: a kept import that does not fit is not kept.
+        cache.budget = 64;
+        let small = cache.step_store().unwrap();
+        small.write(&"c".repeat(64), &bytes);
+        assert!(small.read(&"c".repeat(64)).is_none());
+        store.write(&key, &bytes);
+        let cache = ImportCache::new(dir.clone());
+        assert_eq!(cache.clear().unwrap(), 1, "cleared with the opened files");
+        assert!(store.read(&key).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn import_cache_uses_native_trust_checks_and_evicts_oldest_first() {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-store-{}", std::process::id()));
@@ -5921,7 +5957,7 @@ mod tests {
         use solidcraft_kernel::api::record::Vec3;
         let mut doc = Document::new("Sections");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
-        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false };
+        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false, slice: None };
         doc.saved_sections.push(solidcraft_doc::SavedSection { name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
         doc.saved_sections.push(solidcraft_doc::SavedSection {
             name: "Hidden".into(),

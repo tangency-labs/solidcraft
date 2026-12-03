@@ -912,7 +912,7 @@ impl Cone {
     /// # Errors
     ///
     /// Those of [`Self::height`] and [`Self::truncated_at_apex`].
-    pub(crate) fn moved_along_axis_to_apex(&self, k: &Kernel, shift: f64) -> Result<Option<Self>> {
+    pub fn moved_along_axis_to_apex(&self, k: &Kernel, shift: f64) -> Result<Option<Self>> {
         let (bot, top) = (self.bot_radius(), self.top_radius());
         // radii that narrow toward one end, neither below 0
         if self.cylinder
@@ -1164,7 +1164,7 @@ impl Cone {
     /// # Errors
     ///
     /// As [`Self::is_nurb_surface_cone`].
-    pub(crate) fn is_nurb_surface_cone_on(
+    pub fn is_nurb_surface_cone_on(
         k: &Kernel,
         test_surface: &BSplineSurface,
         tolerance_scale: f64,
@@ -2167,8 +2167,8 @@ fn cone_inversion(
 ) -> Result<(LocationType, Point2)> {
     match cone.step_inversion(k, point, tol, None) {
         Ok(inv) => Ok((inv.location, inv.uv)),
-        // rotated point not on the generator: upstream sets SM_LT_EXTERIOR
-        // (by its status, so also a typed failure that replaced the `Upstream`, #13790)
+        // rotated point not on the generator (its cause, `PointNotOnGenerator`): upstream
+        // sets SM_LT_EXTERIOR
         Err(e)
             if !e.is_unported_or_cancelled()
                 && crate::surface::surf_of_revolution::p2::is_off_generator(&e) =>
