@@ -1,10 +1,11 @@
-//! The Endplate Connector editor's sketches: a small one in its dialog and a large one in the Edit
-//! Plate window beside it, both of the same parameters. Each draws the member's section projected
-//! onto the end face (construction look), the plate being edited with its edge and hole chamfers,
-//! its holes and slots, the other plate's outline dashed and its holes dotted, the centrelines and
-//! the dimensions ([`dims`]), each click-to-edit. The plate, its edges and its holes drag (snapped,
+//! The Endplate Connector editor's sketches of the plate: a preview in its dialog, fitted to its
+//! place, with only the plate's width, height and hole size; and the editing sketch in the Edit
+//! Plate window beside it. Both draw the member's section projected onto the end face
+//! (construction look), the plate with its edge and hole chamfers, its holes and slots, and the
+//! other plate's outline dashed and its holes dotted. The window's adds the centrelines and the
+//! dimensions ([`dims`]), each click-to-edit; the plate, its edges and its holes drag (snapped,
 //! [`Snap`]), the Hole tool places holes, R turns every slot, F switches plate, Delete removes the
-//! selected hole. Pan and zoom go through `navigation::handle`.
+//! selected hole. Its pan and zoom go through `navigation::handle`.
 //!
 //! A drag changes a copy of the parameters, drawn as it goes; the dialog's parameters change
 //! once, when the drag ends, as for a typed dimension, a new hole or a deleted one: the preview
@@ -32,11 +33,8 @@ use crate::end_plate_geom::{
 const EDGE_TOL: f32 = 6.0;
 /// How far the fitted sketch leaves room for dimensions, points.
 const OFF: f32 = 22.0;
-/// The keys a sketch takes while the pointer is over it (and S over the Edit Plate window's).
-const KEYS: [Key; 5] = [Key::R, Key::F, Key::H, Key::Delete, Key::Backspace];
-/// The dialog's sketch and the Edit Plate window's.
-const SMALL: usize = 0;
-const BIG: usize = 1;
+/// The keys the Edit Plate window's sketch takes while the pointer is over it.
+const KEYS: [Key; 6] = [Key::R, Key::F, Key::H, Key::S, Key::Delete, Key::Backspace];
 
 /// Where plate millimetres land on screen: `scale` points a mm, `pan` the plate origin.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,7 +85,7 @@ struct Drag {
     grab: [f64; 2],
 }
 
-/// One sketch's view: its camera, drag, typed dimension and where it was drawn.
+/// The Edit Plate window's sketch: its camera, drag, typed dimension and where it was drawn.
 #[derive(Clone, Debug, Default)]
 struct Sketch {
     /// The camera, for the shared navigation; none until the sketch is fitted.
@@ -103,8 +101,10 @@ struct Sketch {
 /// The sketches' state in the dialog; none of it is saved with the type.
 #[derive(Clone, Debug, Default)]
 pub struct Canvas {
-    /// The dialog's sketch ([`SMALL`]) and the Edit Plate window's ([`BIG`]).
-    views: [Sketch; 2],
+    /// The Edit Plate window's sketch.
+    big: Sketch,
+    /// Where the dialog's preview was drawn last frame.
+    preview: Option<Rect>,
     /// The Edit Plate window is open, and where it was drawn.
     pub window: bool,
     window_rect: Option<Rect>,
@@ -252,16 +252,14 @@ fn commit(k: &mut EndPlate, params: Value, face: bool) {
 /// none to take back or again (or a drag is under way), and the key then works as before.
 pub(crate) fn step(k: &mut EndPlate, back: bool) -> bool {
     let c = &mut k.canvas;
-    if c.views.iter().any(|v| v.drag.is_some()) || c.last.as_ref().is_none_or(|(p, f)| *p != k.params || *f != k.face) {
+    if c.big.drag.is_some() || c.last.as_ref().is_none_or(|(p, f)| *p != k.params || *f != k.face) {
         return false;
     }
     let Some((params, face)) = (if back { c.undo.pop() } else { c.redo.pop() }) else { return false };
     let now = (std::mem::replace(&mut k.params, params), std::mem::replace(&mut k.face, face));
     if back { &mut c.redo } else { &mut c.undo }.push(now);
     c.last = Some((k.params.clone(), k.face));
-    for v in &mut c.views {
-        v.edit = None;
-    }
+    c.big.edit = None;
     c.sel = None;
     true
 }
@@ -269,15 +267,15 @@ pub(crate) fn step(k: &mut EndPlate, back: bool) -> bool {
 /// Close the Edit Plate window, dropping its drag and typed value.
 fn close_window(c: &mut Canvas) {
     c.window = false;
-    c.views[BIG].drag = None;
-    c.views[BIG].edit = None;
+    c.big.drag = None;
+    c.big.edit = None;
 }
 
 /// A key the sketches took, or the Delete button. Escape (the Edit Plate window's): the Hole tool
 /// goes back to Select, else the selected hole is let go, else the window closes. While a drag is
 /// under way R, Delete and closing wait: the drag's end would put back what they did.
 fn act(k: &mut EndPlate, key: Key) {
-    let dragging = k.canvas.views.iter().any(|v| v.drag.is_some());
+    let dragging = k.canvas.big.drag.is_some();
     match key {
         Key::R if !dragging => {
             let v = !vertical(&k.params, k.canvas.vertical);
@@ -287,10 +285,7 @@ fn act(k: &mut EndPlate, key: Key) {
             commit(k, p, k.face);
         }
         Key::F if k.params.get("face_plate").is_some() => {
-            for v in &mut k.canvas.views {
-                v.edit = None;
-                v.drag = None;
-            }
+            (k.canvas.big.edit, k.canvas.big.drag) = (None, None);
             commit(k, k.params.clone(), !k.face);
         }
         Key::H => k.canvas.hole_tool = !k.canvas.hole_tool,
@@ -332,10 +327,10 @@ fn centre(k: &mut EndPlate, vals: &Vals) {
     }
 }
 
-/// Before the app's shortcuts: the sketches' keys while the pointer is over one and no text is
-/// being typed, so R, F, H and Delete act on the sketch and not on the model; S too over the Edit
-/// Plate window's (elsewhere it stays the app's command search). Escape is the window's while it
-/// is drawn.
+/// Before the app's shortcuts: the Edit Plate window's keys while the pointer is over its sketch
+/// and no text is being typed, so R, F, H, S and Delete act on the sketch and not on the model
+/// (elsewhere S stays the app's command search). Escape is the window's while it is drawn. The
+/// dialog's preview takes none.
 pub fn claim_keys(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(Kind::EndPlate(k)) = app.dialog.as_mut().map(|d| &mut d.kind) else { return };
     if ctx.text_edit_focused() {
@@ -343,14 +338,9 @@ pub fn claim_keys(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let c = &mut k.canvas;
     let pointer = ctx.input(|i| i.pointer.hover_pos());
-    let over = |v: &Sketch| pointer.zip(v.rect).is_some_and(|(p, r)| r.contains(p));
-    let (small, big) = (over(&c.views[SMALL]), c.window && over(&c.views[BIG]));
     let mut keys: Vec<Key> = Vec::new();
-    if small || big {
+    if c.window && pointer.zip(c.big.rect).is_some_and(|(p, r)| r.contains(p)) {
         keys.extend(KEYS);
-    }
-    if big {
-        keys.push(Key::S);
     }
     if c.window && c.window_rect.is_some() {
         keys.push(Key::Escape);
@@ -451,12 +441,14 @@ struct Guide {
 }
 
 /// The parameters drawn: `params`, the plate `face`, read with the design's `vals`; `vertical` is
-/// the slot direction a new hole takes while the type has none.
+/// the slot direction a new hole takes while the type has none; `marks`: the centrelines, the hole
+/// numbers and centre marks (not in the dialog's preview).
 struct Drawn<'a> {
     params: &'a Value,
     face: bool,
     vals: &'a Vals,
     vertical: bool,
+    marks: bool,
 }
 
 /// Draw the sketch of `drawn` in `rect`: the selected hole `sel` with its dimensions `shown`, the
@@ -471,18 +463,19 @@ fn paint(
     sel: Option<usize>,
     guide: Option<Guide>,
 ) {
-    let Drawn { params, face, vals, vertical: new_vertical } = *drawn;
+    let Drawn { params, face, vals, vertical: new_vertical, marks } = *drawn;
     let t = Tokens::get();
     let screen = |pts: Vec<[f64; 2]>| pts.into_iter().map(|q| view.screen(q)).collect::<Vec<_>>();
     let all = holes(params, vals);
-    // The centrelines.
-    let o = view.screen([0.0, 0.0]);
-    let cl = Stroke::new(0.8, t.text_dim);
-    painter.extend(Shape::dashed_line(&[pos2(o.x, rect.top()), pos2(o.x, rect.bottom())], cl, 12.0, 4.0));
-    painter.extend(Shape::dashed_line(&[pos2(rect.left(), o.y), pos2(rect.right(), o.y)], cl, 12.0, 4.0));
     let micro = FontId::proportional(t.font_micro);
-    painter.text(pos2(o.x + 4.0, rect.bottom() - 4.0), egui::Align2::LEFT_BOTTOM, "CL", micro.clone(), t.text_dim);
-    painter.text(pos2(rect.right() - 4.0, o.y - 3.0), egui::Align2::RIGHT_BOTTOM, "CL", micro.clone(), t.text_dim);
+    if marks {
+        let o = view.screen([0.0, 0.0]);
+        let cl = Stroke::new(0.8, t.text_dim);
+        painter.extend(Shape::dashed_line(&[pos2(o.x, rect.top()), pos2(o.x, rect.bottom())], cl, 12.0, 4.0));
+        painter.extend(Shape::dashed_line(&[pos2(rect.left(), o.y), pos2(rect.right(), o.y)], cl, 12.0, 4.0));
+        painter.text(pos2(o.x + 4.0, rect.bottom() - 4.0), egui::Align2::LEFT_BOTTOM, "CL", micro.clone(), t.text_dim);
+        painter.text(pos2(rect.right() - 4.0, o.y - 3.0), egui::Align2::RIGHT_BOTTOM, "CL", micro.clone(), t.text_dim);
+    }
     // The other plate under this one: its outline dashed, its holes dotted at its own size.
     if params.get("face_plate").is_some()
         && let Some(o) = plate(params, !face, vals)
@@ -537,6 +530,9 @@ fn paint(
         let pts = screen(slot_outline(h, r, slot));
         let top_right = pts.iter().fold(pos2(f32::MIN, f32::MAX), |m, q| pos2(m.x.max(q.x), m.y.min(q.y)));
         painter.add(Shape::convex_polygon(pts, t.control_fill, stroke));
+        if !marks {
+            continue;
+        }
         let e = (r as f32 * view.scale) + 4.0;
         for c in slot_ends(h, slot).map(|q| view.screen(q)) {
             painter.line_segment([c - vec2(e, 0.0), c + vec2(e, 0.0)], Stroke::new(0.8, t.text_dim));
@@ -561,20 +557,19 @@ fn paint(
     }
 }
 
-/// One sketch, `size` big, of `k`: its input (drags, clicks, typed dimensions, the shared
-/// navigation) and its drawing. Every finished edit changes `k.params` once.
-fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, which: usize, size: Vec2) {
+/// The Edit Plate window's sketch, `size` big, of `k`: its input (drags, clicks, typed dimensions,
+/// the shared navigation) and its drawing. Every finished edit changes `k.params` once.
+fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
     let t = Tokens::get();
     let section = section(k.inspect.as_ref());
     let vals = app.session.doc.evaluation_values();
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    let Some(v) = k.canvas.views.get_mut(which) else { return };
     // Only where it shows: a sketch scrolled out of the panel takes no keys.
-    v.rect = Some(rect.intersect(ui.clip_rect()));
+    k.canvas.big.rect = Some(rect.intersect(ui.clip_rect()));
     let count = holes(&k.params, &vals).len();
     k.canvas.sel = k.canvas.sel.filter(|&i| i < count);
     let sel = k.canvas.sel;
-    let mut cam = k.canvas.views[which].cam.unwrap_or_else(|| fitted(rect, &k.params, &section, &vals));
+    let mut cam = k.canvas.big.cam.unwrap_or_else(|| fitted(rect, &k.params, &section, &vals));
     let mut view = View::of(&cam, rect);
     let before = dims(&k.params, k.face, &section, &vals, sel, f64::from(view.scale));
     // A drag on a hole, an edge or the plate (not with the Hole tool) is the sketch's; any other
@@ -592,23 +587,23 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, which: usize,
             k.canvas.note = Some(driven());
         } else {
             k.canvas.note = None;
-            k.canvas.views[which].drag = Some(Drag { hit: h, work: k.params.clone(), grab: view.plate(at) });
+            k.canvas.big.drag = Some(Drag { hit: h, work: k.params.clone(), grab: view.plate(at) });
         }
     }
-    if k.canvas.views[which].drag.is_none() {
+    if k.canvas.big.drag.is_none() {
         navigate(app, ui, rect, &response, &mut cam);
         view = View::of(&cam, rect);
     }
-    k.canvas.views[which].cam = Some(cam);
+    k.canvas.big.cam = Some(cam);
     let snap = Snap::new(&section, f64::from(view.scale), ui.input(|i| i.modifiers.alt));
     let pointer = response.interact_pointer_pos();
-    if let (Some(drag), Some(at)) = (&mut k.canvas.views[which].drag, pointer)
+    if let (Some(drag), Some(at)) = (&mut k.canvas.big.drag, pointer)
         && response.dragged()
     {
         drag_to(&mut drag.work, &k.params, k.face, (&drag.hit, drag.grab), view.plate(at), &vals, &snap);
     }
     if !response.dragged()
-        && let Some(drag) = k.canvas.views[which].drag.take()
+        && let Some(drag) = k.canvas.big.drag.take()
     {
         commit(k, drag.work, k.face);
     }
@@ -620,7 +615,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, which: usize,
         match hit(&k.params, k.face, &view, &before, at, &vals) {
             Some(Hit::Dim(key)) => {
                 let d = before.iter().find(|d| d.key == key);
-                k.canvas.views[which].edit = Some((key, d.and_then(|d| d.hole), fmt(d.map_or(0.0, |d| d.value.abs())), false));
+                k.canvas.big.edit = Some((key, d.and_then(|d| d.hole), fmt(d.map_or(0.0, |d| d.value.abs())), false));
             }
             Some(Hit::Hole(i)) => k.canvas.sel = Some(i),
             _ if k.canvas.hole_tool => {
@@ -635,7 +630,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, which: usize,
             Some(Hit::Edge(_) | Hit::Plate) | None => k.canvas.sel = None,
         }
     }
-    let drag = k.canvas.views[which].drag.as_ref();
+    let drag = k.canvas.big.drag.as_ref();
     let drawn = drag.map_or(&k.params, |d| &d.work);
     // The guide: through the hole being dragged, or where the Hole tool would put one.
     let guide = match drag.map(|d| &d.hit) {
@@ -658,11 +653,12 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, which: usize,
     let dims_now = dims(drawn, k.face, &section, &vals, sel, f64::from(view.scale));
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_sm, t.control_fill);
-    paint(&painter, rect, &view, &Drawn { params: drawn, face: k.face, vals: &vals, vertical: k.canvas.vertical }, &section, &dims_now, sel, guide);
+    let shown = Drawn { params: drawn, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: true };
+    paint(&painter, rect, &view, &shown, &section, &dims_now, sel, guide);
     // The dimension being typed, over its value. Enter and Esc are its own while it is open:
     // they don't also run OK or Cancel. Clicking elsewhere takes the value too. A hole's value is
     // that hole's: with another hole (or none) selected it is dropped.
-    if let Some((key, hole, mut text, had_focus)) = k.canvas.views[which].edit.take()
+    if let Some((key, hole, mut text, had_focus)) = k.canvas.big.edit.take()
         && let Some(d) = dims_now.iter().find(|d| d.key == key && d.hole == hole)
     {
         let (enter, escape) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Enter), i.consume_key(egui::Modifiers::NONE, Key::Escape)));
@@ -675,7 +671,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, which: usize,
             field.request_focus();
         }
         if !(escape || enter || field.lost_focus()) {
-            k.canvas.views[which].edit = Some((key, hole, text, had_focus || field.has_focus()));
+            k.canvas.big.edit = Some((key, hole, text, had_focus || field.has_focus()));
         } else {
             ui.memory_mut(|m| m.surrender_focus(edit_id));
             if !escape {
@@ -698,33 +694,44 @@ fn take_keys(k: &mut EndPlate) {
 
 /// The Select | Hole switch, with its own id (segment ids are per index: two switches in one Ui
 /// would be linked).
-fn tool_switch(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, id: &str) {
+fn tool_switch(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     let mut tool = usize::from(k.canvas.hole_tool);
-    ui.push_id(id, |ui| segmented(ui, &mut tool, &[tr!(app, "ui.select"), tr!(app, "ui.hole")], Default::default()));
+    ui.push_id("end_plate_window_tool", |ui| segmented(ui, &mut tool, &[tr!(app, "ui.select"), tr!(app, "ui.hole")], Default::default()));
     k.canvas.hole_tool = tool == 1;
 }
 
-/// The sketch in the editor: its tool row, the canvas, Edit Plate… and its hint. Every finished
-/// edit changes `k.params` once.
+/// `4 × Ø18`, or `4 × Ø18 · Slot c-c 20` for slots: the plate's holes, for the preview.
+fn hole_label(k: &EndPlate, vals: &Vals) -> Option<String> {
+    let n = holes(&k.params, vals).len();
+    let (r, slot) = hole_size(&k.params, k.face, vals);
+    let round = format!("{n} × Ø{}", fmt(2.0 * r));
+    (n > 0).then(|| if slot > 0.0 { format!("{round} · {} {}", tr!("ui.end_plate.slot"), fmt(slot)) } else { round })
+}
+
+/// The dialog's preview of the plate, then Edit Plate…: fitted to its place every frame, with the
+/// plate's width, height and hole size. It takes no drags, wheel or keys; a click opens Edit Plate.
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     take_keys(k);
-    tool_switch(app, ui, k, "end_plate_tool");
-    ui.horizontal(|ui| {
-        if button(ui, tr!(app, "ui.fit"), Button::Small).clicked() {
-            k.canvas.views[SMALL].cam = None;
-        }
-        if k.canvas.sel.is_some() && button(ui, tr!(app, "ui.delete"), Button::Small).clicked() {
-            act(k, Key::Delete);
-        }
-    });
+    let t = Tokens::get();
+    let section = section(k.inspect.as_ref());
+    let vals = app.session.doc.evaluation_values();
     let width = ui.available_width();
-    sketch(app, ui, k, SMALL, vec2(width, width.clamp(240.0, 420.0)));
-    if button(ui, tr!(app, "ui.end_plate.edit_plate"), Button::Small).clicked() {
-        k.canvas.window = true;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, width.clamp(240.0, 420.0)), Sense::click());
+    k.canvas.preview = Some(rect);
+    let view = View::of(&fitted(rect, &k.params, &section, &vals), rect);
+    let shown: Vec<Dim> =
+        dims(&k.params, k.face, &section, &vals, None, f64::from(view.scale)).into_iter().filter(|d| matches!(d.key, "w" | "h")).collect();
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, t.radius_sm, t.control_fill);
+    let drawn = Drawn { params: &k.params, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: false };
+    paint(&painter, rect, &view, &drawn, &section, &shown, None, None);
+    if let Some(label) = hole_label(k, &vals) {
+        let at = rect.left_top() + vec2(t.space_8, t.space_8);
+        painter.text(at, egui::Align2::LEFT_TOP, label, FontId::monospace(t.font_small), t.dimension);
     }
-    crate::ui_kit::text(ui, tr!(app, "ui.end_plate.canvas_hint"), crate::ui_kit::Text::Hint("end_plate_canvas"));
-    if let Some(e) = &k.canvas.note {
-        status_line(ui, e, StatusTone::Warning);
+    let edit = button(ui, tr!(app, "ui.end_plate.edit_plate"), Button::Small).clicked();
+    if response.on_hover_cursor(CursorIcon::PointingHand).clicked() || edit {
+        k.canvas.window = true;
     }
 }
 
@@ -745,6 +752,8 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
         bounds.min.x = bounds.left().max(browser.right() + gap);
     }
     bounds.max.x = (dialog.left() - gap).max(bounds.left());
+    // No wider than it is high, against the dialog.
+    bounds.min.x = bounds.left().max(bounds.right() - (bounds.height() - gap));
     if !bounds.is_finite() || bounds.width() < 240.0 || bounds.height() < 240.0 {
         k.canvas.window_rect = None;
         return;
@@ -762,10 +771,10 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
     let response = panel.window(ctx).fixed_size(size).show(ctx, |ui| {
         crate::ui_kit::panel::header(ui, "end_plate", title, || close = true);
         ui.add_space(t.space_8);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(t.space_8);
             // The switch fills the width it is given: a toolbar's share of it.
-            ui.allocate_ui(vec2(14.0 * t.space_16, t.control_height), |ui| tool_switch(app, ui, k, "end_plate_window_tool"));
+            ui.allocate_ui(vec2(14.0 * t.space_16, t.control_height), |ui| tool_switch(app, ui, k));
             if button(ui, tr!(app, "ui.end_plate.mirror_holes"), Button::Small).clicked() {
                 mirror(k, &vals);
             }
@@ -776,7 +785,7 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
                 centre(k, &vals);
             }
             if button(ui, tr!(app, "ui.fit"), Button::Small).clicked() {
-                k.canvas.views[BIG].cam = None;
+                k.canvas.big.cam = None;
             }
         });
         // The sketch takes what the caption, the summary and the edge profile leave.
@@ -784,7 +793,7 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
         let room = vec2(ui.available_width() - 2.0 * t.space_8, (ui.available_height() - below).max(200.0));
         ui.horizontal(|ui| {
             ui.add_space(t.space_8);
-            sketch(app, ui, k, BIG, room);
+            sketch(app, ui, k, room);
         });
         ui.horizontal(|ui| {
             ui.add_space(t.space_8);
@@ -799,6 +808,8 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
                 edge_profile(app, ui, k, &vals);
             });
         });
+        // The window is as high as it was given, so the width it took from that height holds.
+        ui.add_space(ui.available_height().max(0.0));
     });
     if close {
         close_window(&mut k.canvas);

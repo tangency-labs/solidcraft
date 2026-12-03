@@ -298,22 +298,22 @@ fn end_plate_keys_turn_the_slots_switch_plate_and_delete_the_hole() {
 fn end_plate_keys_wait_for_a_drag_and_closing_the_window_drops_its_drag() {
     let mut k = EndPlate { params: params(), ..EndPlate::default() };
     (k.canvas.window, k.canvas.sel) = (true, Some(0));
-    k.canvas.views[BIG].drag = Some(Drag { hit: Hit::Hole(0), work: k.params.clone(), grab: [0.0, 72.0] });
+    k.canvas.big.drag = Some(Drag { hit: Hit::Hole(0), work: k.params.clone(), grab: [0.0, 72.0] });
     let before = k.params.clone();
     for key in [Key::R, Key::Delete, Key::Escape, Key::Escape] {
         act(&mut k, key);
     }
     assert_eq!(k.params, before);
-    assert!(k.canvas.window && k.canvas.sel.is_none() && k.canvas.views[BIG].drag.is_some());
+    assert!(k.canvas.window && k.canvas.sel.is_none() && k.canvas.big.drag.is_some());
     // The close button.
-    k.canvas.views[BIG].edit = Some(("w", None, "100".into(), true));
+    k.canvas.big.edit = Some(("w", None, "100".into(), true));
     close_window(&mut k.canvas);
-    assert!(!k.canvas.window && k.canvas.views[BIG].drag.is_none() && k.canvas.views[BIG].edit.is_none());
+    assert!(!k.canvas.window && k.canvas.big.drag.is_none() && k.canvas.big.edit.is_none());
     // Escape, once no drag is under way.
     k.canvas.window = true;
-    k.canvas.views[BIG].edit = Some(("w", None, "100".into(), true));
+    k.canvas.big.edit = Some(("w", None, "100".into(), true));
     act(&mut k, Key::Escape);
-    assert!(!k.canvas.window && k.canvas.views[BIG].edit.is_none());
+    assert!(!k.canvas.window && k.canvas.big.edit.is_none());
 }
 
 /// A tube post with the editor open on its top, preview done.
@@ -337,6 +337,14 @@ fn editor() -> crate::scenario::Harness {
     h
 }
 
+/// Click Edit Plate…: the window opens beside the dialog.
+fn open_window(h: &mut crate::scenario::Harness) {
+    let at = h.widget("Edit Plate…").expect("the Edit Plate button");
+    h.step(&json!({"click": at})).unwrap();
+    h.frames(4);
+    assert!(canvas(h, "open").1.window_rect.is_some(), "the window opens");
+}
+
 fn canvas(h: &crate::scenario::Harness, at: &str) -> (Value, Canvas, Vec<Vec<[f64; 2]>>) {
     match h.app.dialog.as_ref().map(|d| &d.kind) {
         Some(Kind::EndPlate(k)) => (k.params.clone(), k.canvas.clone(), section(k.inspect.as_ref())),
@@ -344,21 +352,22 @@ fn canvas(h: &crate::scenario::Harness, at: &str) -> (Value, Canvas, Vec<Vec<[f6
     }
 }
 
-/// The sketch in the open editor, as a hand drives it: a click on the width opens its value,
+/// The Edit Plate window's sketch, as a hand drives it: a click on the width opens its value,
 /// typing sets it, a drag moves the right edge, H and a click add a hole, and the wheel
-/// zooms the sketch (not the model) although the dialog covers the view.
+/// zooms the sketch (not the model) although the window covers the view.
 #[test]
 fn end_plate_sketch_takes_clicks_typing_drags_keys_and_the_wheel() {
     let mut h = editor();
+    open_window(&mut h);
     let (p, c, s) = canvas(&h, "step 1");
     assert_eq!(p["plate"]["x1"], "40 mm", "{p}");
-    let (rect, cam) = (c.views[SMALL].rect.unwrap(), c.views[SMALL].cam.unwrap());
+    let (rect, cam) = (c.big.rect.unwrap(), c.big.cam.unwrap());
     let view = View::of(&cam, rect);
     let w = dims(&p, false, &s, &none(), None, f64::from(view.scale)).into_iter().find(|d| d.key == "w").unwrap();
     let at = label_rect(&w, &view).center();
     h.step(&json!({"click": [at.x, at.y]})).unwrap();
     h.frames(3);
-    assert!(canvas(&h, "step 2").1.views[SMALL].edit.is_some(), "the click opens the width's value");
+    assert!(canvas(&h, "step 2").1.big.edit.is_some(), "the click opens the width's value");
     h.step(&json!({"key": "A", "ctrl": true})).unwrap();
     h.step(&json!({"text": "100"})).unwrap();
     h.step(&json!({"key": "Enter"})).unwrap();
@@ -411,7 +420,7 @@ fn end_plate_sketch_takes_clicks_typing_drags_keys_and_the_wheel() {
     let model = h.app.cam;
     h.call("ui.scroll", json!({"x": spot.x, "y": spot.y, "delta": 120}));
     h.frames(5);
-    assert_ne!(canvas(&h, "step 6").1.views[SMALL].cam.unwrap().distance, cam.distance, "the wheel zooms the sketch");
+    assert_ne!(canvas(&h, "step 6").1.big.cam.unwrap().distance, cam.distance, "the wheel zooms the sketch");
     assert_eq!(h.app.cam, model);
 }
 
@@ -421,17 +430,16 @@ fn end_plate_sketch_takes_clicks_typing_drags_keys_and_the_wheel() {
 #[test]
 fn end_plate_edit_plate_window_edits_the_same_plate() {
     let mut h = editor();
-    let at = h.widget("Edit Plate…").expect("the Edit Plate button");
-    h.step(&json!({"click": at})).unwrap();
-    h.frames(4);
-    let (p, c, _) = canvas(&h, "open");
-    assert!(c.window, "the window opens");
+    open_window(&mut h);
+    let (p, c, s) = canvas(&h, "open");
     let (window, dialog) = (c.window_rect.expect("the window is drawn"), h.app.viewport.dialog_rect.unwrap());
     assert!(window.right() <= dialog.left(), "left of the dialog: {window:?} {dialog:?}");
     assert!(window.height() > dialog.height() * 0.5 || window.height() > 400.0, "{window:?}");
-    let (rect, cam) = (c.views[BIG].rect.unwrap(), c.views[BIG].cam.unwrap());
+    assert!(window.width() <= window.height(), "no wider than it is high: {window:?}");
+    let (rect, cam) = (c.big.rect.unwrap(), c.big.cam.unwrap());
     let view = View::of(&cam, rect);
-    assert!(view.scale > View::of(&c.views[SMALL].cam.unwrap(), c.views[SMALL].rect.unwrap()).scale, "the large sketch is larger");
+    let preview = c.preview.unwrap();
+    assert!(view.scale > View::of(&fitted(preview, &p, &s, &none()), preview).scale, "the large sketch is larger");
     // Drag the whole plate 20 mm up in the large sketch.
     let (from, to) = (view.screen([0.0, 30.0]), view.screen([0.0, 50.0]));
     h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
@@ -499,13 +507,14 @@ fn end_plate_typed_hole_dimension_stays_with_its_hole() {
         k.canvas.sel = Some(0);
     }
     h.frames_after_preview(3);
+    open_window(&mut h);
     let (p, c, s) = canvas(&h, "two holes");
-    let view = View::of(&c.views[SMALL].cam.unwrap(), c.views[SMALL].rect.unwrap());
+    let view = View::of(&c.big.cam.unwrap(), c.big.rect.unwrap());
     let ex = dims(&p, false, &s, &none(), Some(0), f64::from(view.scale)).into_iter().find(|d| d.key == "ex").unwrap();
     let at = label_rect(&ex, &view).center();
     h.step(&json!({"click": [at.x, at.y]})).unwrap();
     h.frames(3);
-    assert!(canvas(&h, "typing").1.views[SMALL].edit.is_some(), "the click opens hole 1's value");
+    assert!(canvas(&h, "typing").1.big.edit.is_some(), "the click opens hole 1's value");
     h.step(&json!({"key": "A", "ctrl": true})).unwrap();
     h.step(&json!({"text": "5"})).unwrap();
     if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
@@ -516,4 +525,34 @@ fn end_plate_typed_hole_dimension_stays_with_its_hole() {
     h.frames_after_preview(3);
     let (p, ..) = canvas(&h, "after");
     assert_eq!(p["holes"], two, "neither hole moves");
+}
+
+/// The dialog's preview only shows the plate: a drag and the wheel over it change neither the
+/// type nor its fit (nor the model's camera), and a click opens Edit Plate.
+#[test]
+fn end_plate_preview_ignores_drags_and_the_wheel() {
+    let mut h = editor();
+    let (p, c, s) = canvas(&h, "before");
+    let rect = c.preview.expect("the preview is drawn");
+    let fit = View::of(&fitted(rect, &p, &s, &none()), rect);
+    let model = h.app.cam;
+    // Drag the plate's right edge and the middle of the plate.
+    for (from, to) in [([40.0, 0.0], [60.0, 0.0]), ([0.0, 10.0], [0.0, 40.0])] {
+        let (a, b) = (fit.screen(from), fit.screen(to));
+        h.step(&json!({"drag": [[a.x, a.y], [b.x, b.y]], "steps": 6})).unwrap();
+        h.frames_after_preview(3);
+    }
+    let over = fit.screen([0.0, 0.0]);
+    h.call("ui.scroll", json!({"x": over.x, "y": over.y, "delta": 120}));
+    h.frames(3);
+    let (after, c, _) = canvas(&h, "after");
+    assert_eq!(after, p, "the preview edits nothing");
+    assert!(!c.window, "a drag opens nothing");
+    let rect = c.preview.unwrap();
+    assert_eq!(View::of(&fitted(rect, &after, &s, &none()), rect), fit, "still fitted where it was");
+    assert_eq!(h.app.cam, model);
+    // A click opens Edit Plate.
+    h.step(&json!({"click": [over.x, over.y]})).unwrap();
+    h.frames(3);
+    assert!(canvas(&h, "click").1.window);
 }
