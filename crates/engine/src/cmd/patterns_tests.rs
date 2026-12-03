@@ -4126,6 +4126,127 @@ fn pattern_and_mirror_of_a_draft_draft_the_copied_face() {
     }
 }
 
+/// A pattern or mirror of a Combine combines a copy of its tool bodies with its target, with the
+/// Combine's operation, instead of failing with "Combine1 cannot be patterned or mirrored yet".
+/// The tools are taken as the Combine found them: a cut that did not keep its tools has removed
+/// them. A 10 x 10 x 10 peg at x = 10..20, z = 5..15 cuts a 10 x 10 x 5 notch out of a
+/// 100 x 40 x 10 plate; three copies 30 apart cut three notches, a mirror across x = 50 two. A
+/// join of the peg sitting on the plate adds 1000 mm³ for each copy. The copies make no body.
+#[test]
+fn pattern_and_mirror_of_a_combine_combine_the_copied_tools() {
+    let pattern = json!({"features": ["Combine1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30});
+    let mirror = json!({"features": ["Combine1"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}});
+    let cases = [
+        ("cut, pattern", "cut", false, 5, ("solid.pattern.rectangular", pattern.clone()), 40000.0 - 3.0 * 500.0, 1),
+        ("cut, mirror", "cut", false, 5, ("solid.mirror", mirror.clone()), 40000.0 - 2.0 * 500.0, 1),
+        ("cut keeping the peg, pattern", "cut", true, 5, ("solid.pattern.rectangular", pattern.clone()), 40000.0 - 3.0 * 500.0 + 1000.0, 2),
+        ("join, pattern", "join", false, 10, ("solid.pattern.rectangular", pattern.clone()), 40000.0 + 3.0 * 1000.0, 1),
+        ("join, mirror", "join", false, 10, ("solid.mirror", mirror), 40000.0 + 2.0 * 1000.0, 1),
+    ];
+    for (what, operation, keep_tools, z, (copy, params), want, bodies) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"corner": [10, 15, z], "length": 10, "width": 10, "height": 10, "body_name": "Peg"}));
+        run(
+            &mut s,
+            "solid.combine",
+            json!({"target": "Plate", "tools": ["Peg"], "operation": operation, "keep_tools": keep_tools, "name": "Combine1"}),
+        );
+        let r = run(&mut s, copy, params);
+        assert!(r["error"].is_null(), "{what}: {r}");
+        assert!(rel(volume(&mut s), want) < 1e-6, "{what}: {} vs {want}", volume(&mut s));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], bodies, "{what}: {m}");
+    }
+}
+
+/// A circular pattern of a Combine cuts a groove for each copy of its tool round the axis: a
+/// stringer slot repeated round a fuselage. A 4 x 7 x 60 bar at |y| <= 2, z = 18..25, x = 20..80
+/// cuts a slot into a cylinder of radius 20 along X and stays (Keep tools). The slot's section is
+/// the part of the circle above z = 18 with |y| <= 2: 2 sqrt(396) + 400 asin(0.1) - 4 * 18.
+/// Six copies at 60 deg do not meet: the cylinder loses six slots, and the bar is still there.
+#[test]
+fn circular_pattern_of_a_combine_cuts_a_slot_round_the_axis() {
+    let section = 2.0 * 396.0_f64.sqrt() + 400.0 * 0.1_f64.asin() - 4.0 * 18.0;
+    let slot = 60.0 * section;
+    let (cylinder, bar) = (PI * 400.0 * 100.0, 4.0 * 7.0 * 60.0);
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [1, 0, 0], "radius": 20, "height": 100, "body_name": "Fuselage"}));
+    run(&mut s, "solid.box", json!({"corner": [20, -2, 18], "length": 60, "width": 4, "height": 7, "body_name": "Stringer"}));
+    run(&mut s, "solid.combine", json!({"target": "Fuselage", "tools": ["Stringer"], "operation": "cut", "keep_tools": true, "name": "Slot"}));
+    assert!(rel(volume(&mut s), cylinder - slot + bar) < 1e-6, "one slot: {}", volume(&mut s));
+    let r = run(&mut s, "solid.pattern.circular", json!({"features": ["Slot"], "axis": {"origin": [0, 0, 0], "dir": [1, 0, 0]}, "count": 6}));
+    assert!(r["error"].is_null(), "{r}");
+    let want = cylinder - 6.0 * slot + bar;
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 2, "{m}");
+}
+
+/// A root mirror or pattern of a root Combine that cuts a part placed turned and lifted cuts the
+/// world copy of its tool, as a copy of a root cut does (#19451). Peg, a root 6 x 5 x 10 box at
+/// x 1..7, y 5..10, z 25..35, cuts a 6 x 5 x 5 pocket into BoxB where it is shown (z 20..30).
+/// Mirrored across x = 5, its image at x 3..9 widens that to one 8 x 5 pocket; patterned 10 along
+/// -x, it adds a second at x -9..-3. The copies were moved in BoxB's own frame, turned with it.
+#[test]
+fn a_copied_combine_into_a_turned_and_lifted_part_cuts_the_world_copy_of_its_tool() {
+    let mirror = json!({"features": ["PegCut"], "plane": "MirrorPlane"});
+    let pattern = json!({"features": ["PegCut"], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 10});
+    for (command, params, want, ends) in [
+        ("solid.mirror", mirror, 16000.0 - 200.0, vec![(40.0, [5.0, 7.5, 25.0])]),
+        ("solid.pattern.rectangular", pattern, 16000.0 - 300.0, vec![(30.0, [-6.0, 7.5, 25.0]), (30.0, [4.0, 7.5, 25.0])]),
+    ] {
+        let mut s = placed_parts(180.0, 20.0);
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 5, "name": "MirrorPlane"}));
+        run(&mut s, "solid.box", json!({"corner": [1, 5, 25], "length": 6, "width": 5, "height": 10, "operation": "new", "body_name": "Peg"}));
+        run(&mut s, "solid.combine", json!({"target": "BoxB", "tools": ["Peg"], "operation": "cut", "keep_tools": true, "name": "PegCut"}));
+        let (one, _, _) = pockets(&mut s, "BoxB");
+        assert!(rel(one, 16000.0 - 150.0) < 1e-9, "{command}: the Combine alone leaves {one}");
+        let r = run(&mut s, command, params);
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{command}: {r}");
+        let (v, _, got) = pockets(&mut s, "BoxB");
+        let case = format!("{command}: {v} {got:?}");
+        assert!(rel(v, want) < 1e-9, "{case}");
+        assert!(got.len() == ends.len() && got.iter().zip(&ends).all(|((a, at), (wa, wat))| rel(*a, *wa) < 1e-9 && near(*at, *wat)), "{case}");
+    }
+}
+
+/// A pattern of a Combine whose tool is a further placement of a component (`Bit (Drill:2)`,
+/// #20040) copies that placement's tool where it is shown. Drill's 10 x 10 x 5 bit is placed again
+/// at x, y 20..30, where the Combine cuts 500 from the board's top; the copy 40 along x another 500.
+#[test]
+fn pattern_of_a_combine_with_a_tool_of_a_further_placement_copies_it_where_it_is_shown() {
+    let board = |s: &Session| s.model.state().body("Board").map_or(f64::NAN, |b| b.measure().unwrap().volume);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "body_name": "Board"}));
+    run(&mut s, "component.create", json!({"name": "Drill", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-50, -50, 5], "body_name": "Bit"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Drill", "translate": [70, 70, 0]}));
+    run(&mut s, "solid.combine", json!({"target": "Board", "tools": ["Bit (Drill:2)"], "operation": "cut", "name": "Drilled"}));
+    assert!(rel(board(&s), 100_000.0 - 500.0) < 1e-9, "the Combine: {}", board(&s));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Drilled"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40}));
+    assert!(r["error"].is_null(), "{r}");
+    assert!(rel(board(&s), 100_000.0 - 1000.0) < 1e-9, "{}", board(&s));
+}
+
+/// A Combine whose tools' feature is suppressed leaves its target as it is (#13474), and so do the
+/// copies of a pattern of it, instead of failing with "Combine1 has no tool body to copy".
+#[test]
+fn pattern_of_a_combine_whose_tools_are_suppressed_changes_nothing() {
+    for operation in ["cut", "intersect"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"corner": [10, 15, 5], "length": 10, "width": 10, "height": 10, "body_name": "Peg", "name": "PegBox"}));
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Peg"], "operation": operation, "name": "Combine1"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "PegBox", "suppressed": true}));
+        let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Combine1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}));
+        let pattern = r["feature"].as_u64().unwrap();
+        assert_eq!(s.model.result(pattern).and_then(|r| r.error.clone()), None, "{operation}");
+        assert!(rel(volume(&mut s), 40000.0) < 1e-6, "{operation}: {}", volume(&mut s));
+    }
+}
+
 /// #18048: a pattern of a Draft drafts the copied face where the draft finds it now. The pad's
 /// side at x = 30 is drafted 5 deg about its bottom edge and the pad and draft are patterned
 /// 50 apart; making the pad 30 long moves that side to x = 40, so the copy's side is at x = 90,
@@ -5519,6 +5640,17 @@ fn mirror_combine_unmerged_copies_inherit_seed_material() {
     for copy in &multi_copies {
         assert_eq!(s.doc.body_material(copy), solidcraft_doc::DEFAULT_MATERIAL, "{copy}");
     }
+}
+
+/// A pattern count that works out to less than one is refused with its range, not accepted.
+#[test]
+fn a_pattern_count_below_one_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "0"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Peg"}));
+    let made = s.execute("solid.pattern.rectangular", &json!({"bodies": ["Peg"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 5}));
+    let failed = made.is_err() || s.model.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("pattern count must be")));
+    assert!(failed, "a count of 0 must be refused");
 }
 
 /// A pattern of picked placements adds them again once and keeps no timeline feature, so a body
