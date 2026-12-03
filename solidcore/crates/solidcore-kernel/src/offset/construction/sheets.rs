@@ -1723,6 +1723,121 @@ pub(crate) fn offset_net_bound(
 /// in [`MAX_ROUNDS`] rounds or [`MAX_SPANS`] spans (a pole, or a fold the regularity
 /// test let through).
 pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<CertifiedOffset> {
+    offset_net(k, s, d, tol, Judge::Proved)
+}
+
+/// How [`offset_net`] judges each patch of a candidate net.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judge {
+    /// By the sheet's certificate ([`patch_bound`]).
+    Proved,
+    /// By sampling the exact offset ([`sampled_patch_bound`]).
+    Sampled,
+}
+
+/// How many times the largest distance measured on a patch's samples the bound a sampled
+/// sheet states: the factor a blend built with "Certify geometry" off states its sampled
+/// error with.
+pub const SAMPLED_BOUND_FACTOR: f64 = 2.0;
+
+/// The samples per direction [`sampled_patch_bound`] measures on each patch: the middles of
+/// this many equal parts, so no sample lies on the patch's sides (where a collapsed side's
+/// normal is only a limit, and where the net interpolates the offset at its breakpoints).
+const SAMPLES: usize = 7;
+
+/// [`certified_offset`] for "Certify geometry" off: the same net, refined until the
+/// distance from the exact offset sampled on every patch ([`SAMPLES`] by [`SAMPLES`]
+/// middles), times [`SAMPLED_BOUND_FACTOR`], is within `tol`; that is the bound it states,
+/// not proved. Where sampling does not reach `tol` in the budget, or a sample fails, the
+/// net is [`certified_offset`]'s, proved, so nothing it builds is refused here that the
+/// certified construction would build. The flag says which: `true` for a sampled net.
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank; those of [`certified_offset`].
+pub fn sampled_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<(CertifiedOffset, bool)> {
+    match offset_net(k, s, d, tol, Judge::Sampled) {
+        Ok(made) => Ok((made, true)),
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        Err(_) => Ok((certified_offset(k, s, d, tol)?, false)),
+    }
+}
+
+/// The largest distance, times [`SAMPLED_BOUND_FACTOR`], of the offset patch `gpatch` (local
+/// coordinates over `sub`) from the exact offset `S + d n` of the base (patches `ps` over
+/// the breakpoints `ub`, `vb`), at the [`SAMPLES`] by [`SAMPLES`] middles of the patch, and
+/// the split a patch above `tol` asks for: across the direction in which the exact offset
+/// bends more over the patch (the larger second difference of its sampled points), as
+/// [`patch_bound`] gives it.
+///
+/// # Errors
+///
+/// `InvalidInput` for a distance that is not finite; those of [`point_and_normal`].
+#[allow(clippy::too_many_arguments)]
+fn sampled_patch_bound(
+    ub: &[f64],
+    vb: &[f64],
+    ps: &[Vec<Patch>],
+    sub: [f64; 4],
+    gpatch: &Bernstein3,
+    d: f64,
+    tol: f64,
+    mid: (f64, f64),
+) -> Result<(f64, [Option<f64>; 2])> {
+    let [a, bb, c, e] = sub;
+    #[allow(clippy::cast_precision_loss)] // SAMPLES is small
+    let at = |i: usize| (i as f64 + 0.5) / SAMPLES as f64;
+    let mut exact = [[Vec3::default(); SAMPLES]; SAMPLES];
+    let mut worst: f64 = 0.0;
+    for (i, row) in exact.iter_mut().enumerate() {
+        let s = at(i);
+        let u = a + (bb - a) * s;
+        for (j, o) in row.iter_mut().enumerate() {
+            let t = at(j);
+            let v = c + (e - c) * t;
+            let (point, n) = point_and_normal(ub, vb, ps, u, v)?;
+            *o = point + n * d;
+            let gap = (eval3(gpatch, s, t) - *o).length();
+            if !gap.is_finite() {
+                return Err(invalid("a sampled distance is finite"));
+            }
+            worst = worst.max(gap);
+        }
+    }
+    let bound = SAMPLED_BOUND_FACTOR * worst;
+    let mut splits = [None, None];
+    if bound > tol {
+        // the second difference across each row (along u) and down each column (along v)
+        let middle = SAMPLES / 2;
+        let sag = |a: Option<&Vec3>, m: Option<&Vec3>, b: Option<&Vec3>| match (a, m, b) {
+            (Some(&a), Some(&m), Some(&b)) => (a + b - m * 2.0).length(),
+            _ => 0.0,
+        };
+        let (first_row, middle_row, last_row) = (exact.first(), exact.get(middle), exact.last());
+        let mut bend: [f64; 2] = [0.0, 0.0];
+        for k in 0..SAMPLES {
+            let along_u = sag(
+                first_row.and_then(|r| r.get(k)),
+                middle_row.and_then(|r| r.get(k)),
+                last_row.and_then(|r| r.get(k)),
+            );
+            bend[0] = bend[0].max(along_u);
+        }
+        for row in &exact {
+            bend[1] = bend[1].max(sag(row.first(), row.get(middle), row.last()));
+        }
+        if bend[0] >= bend[1] {
+            splits[0] = Some(mid.0);
+        } else {
+            splits[1] = Some(mid.1);
+        }
+    }
+    Ok((bound, splits))
+}
+
+/// [`certified_offset`] and [`sampled_offset`]: the net refined until every patch is within
+/// `tol`, judged as `judge` says.
+fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<CertifiedOffset> {
     if !positive(d.abs()) || !positive(tol) {
         return Err(invalid("a zero offset distance or tolerance"));
     }
@@ -1810,8 +1925,14 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
                     .get(span_of(&ub, um))
                     .and_then(|r| r.get(span_of(&vb, vm)))
                     .ok_or_else(|| invalid("no base patch under an offset patch"))?;
-                let (bound, splits) =
-                    patch_bound(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?;
+                let (bound, splits) = match judge {
+                    Judge::Proved => {
+                        patch_bound(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?
+                    }
+                    Judge::Sampled => {
+                        sampled_patch_bound(&ub, &vb, &ps, [a, bb, c, e], gpatch, d, tol, (um, vm))?
+                    }
+                };
                 split_u.extend(splits[0]);
                 split_v.extend(splits[1]);
                 worst = worst.max(bound);
@@ -3170,6 +3291,42 @@ mod tests {
                 assert!(
                     err <= made.bound * 1.000_001 + 1e-12,
                     "d {d}: {err} > {}",
+                    made.bound
+                );
+            }
+        }
+    }
+
+    /// "Certify geometry" off: the sampled net states twice the distance its samples measure,
+    /// within the tolerance, and the sheet's certificate proves it within the ceiling a blend
+    /// built off is proved within; a net sampling cannot settle is the certified one.
+    #[test]
+    fn sampled_offsets_state_twice_what_they_measure_and_prove_close_to_it() {
+        let k = Kernel::default();
+        let cases: Vec<(Nurb, f64)> = [false, true]
+            .into_iter()
+            .flat_map(|two| [2.0, -2.0, 5.0, -11.0].map(|d| (parabola(two), d)))
+            .chain([1.0, -3.0].map(|d| (quarter_cylinder(), d)))
+            .collect();
+        for (s, d) in cases {
+            for tol in [1e-7, 1e-5, 1e-3] {
+                let (made, sampled) = sampled_offset(&k, &s, d, tol).unwrap();
+                assert!(made.bound <= tol, "d {d} tol {tol}: stated {}", made.bound);
+                if !sampled {
+                    assert_eq!(made.bound, certified_offset(&k, &s, d, tol).unwrap().bound);
+                    continue;
+                }
+                let measured = sampled_error(&s, &made.surface, d);
+                let proved = offset_bound(&k, &s, &made.surface, d).unwrap();
+                assert!(
+                    measured <= proved * 1.000_001 + 1e-12,
+                    "{measured} > {proved}"
+                );
+                assert!(
+                    proved
+                        <= crate::surface::procedural_blend::UNCERTIFIED_CEILING * made.bound
+                            + 1e-12,
+                    "d {d} tol {tol}: proved {proved} past the ceiling of {}",
                     made.bound
                 );
             }
