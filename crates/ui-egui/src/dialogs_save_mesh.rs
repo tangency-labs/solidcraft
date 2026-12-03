@@ -64,7 +64,7 @@ pub struct SaveMesh {
     /// a pick or a clear in it from a change of the bodies.
     shown: Option<(Vec<String>, Vec<Sel>)>,
     /// Send to Slicer: keep the file in `copy_folder` instead of the slicer folder (#18311).
-    copy: bool,
+    pub(crate) copy: bool,
     copy_folder: String,
     /// With `copy`: one file replaced each time, not a new version each time.
     copy_overwrite: bool,
@@ -72,7 +72,7 @@ pub struct SaveMesh {
     /// (#21070); read when the dialog opens.
     intent: bool,
     /// "Export the plain design instead": this export only, never remembered.
-    plain: bool,
+    pub(crate) plain: bool,
 }
 
 impl SaveMesh {
