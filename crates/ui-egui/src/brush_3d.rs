@@ -1020,6 +1020,7 @@ impl EditStroke {
         let mut chosen = None;
         let mut dragged = None;
         let mut picking = self.picking_color;
+        let mut custom_color = false;
         let items = INK_SWATCHES
             .iter()
             .map(|(key, [r, g, b])| Swatch {
@@ -1037,7 +1038,7 @@ impl EditStroke {
             Field::toggle("ink_eyedropper", "sketch.brush_3d.eyedropper", &mut picking),
             Field::accessory(
                 "ink_custom_colour",
-                Accessory::Paint { rgb: &mut rgb, alpha: None, label: "sketch.brush_3d.custom_color", caption: "" },
+                Accessory::ColorWheel { rgb: &mut rgb, label: "sketch.brush_3d.custom_color", activated: &mut custom_color },
             ),
         ]);
         if let Some((_, swatch)) = INK_SWATCHES.iter().find(|(key, _)| chosen.as_deref() == Some(*key)) {
@@ -1048,7 +1049,7 @@ impl EditStroke {
             self.color = Some(rgb);
             picking = false;
         }
-        self.picking_color = picking;
+        self.picking_color = picking && !custom_color;
     }
 
     pub(crate) fn preview(&self, sketch: u64, wire: &Wire) -> Option<(f64, Option<[u8; 3]>)> {

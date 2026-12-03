@@ -160,6 +160,13 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::Managed { locked, children } => {
             return kit::settings_locked_below(ui, locked, |ui| render(ui, children));
         }
+        Accessory::ColorWheel { label, rgb, activated } => {
+            let size = egui::Vec2::splat(solidcraft_theme::Tokens::get().control_height);
+            let response = kit::color_wheel_field(ui, size, rgb, solidcraft_ui_text::tr_by_id(label));
+            crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+            *activated = response.clicked();
+            *control_rect = Some(response.rect);
+        }
         Accessory::Paint { rgb, alpha, label, caption } => {
             kit::row(ui, label, |ui| {
                 if let Some(alpha) = alpha {

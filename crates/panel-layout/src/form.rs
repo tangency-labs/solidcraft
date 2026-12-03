@@ -395,6 +395,11 @@ pub enum Accessory<'a> {
         chosen: &'a mut Option<String>,
         dragged: &'a mut Option<String>,
     },
+    ColorWheel {
+        label: &'a str,
+        rgb: &'a mut [u8; 3],
+        activated: &'a mut bool,
+    },
     Paint {
         rgb: &'a mut [u8; 3],
         alpha: Option<&'a mut f64>,
