@@ -318,7 +318,7 @@ impl PenCaps {
         self.side |= e.buttons & 4 != 0;
         // A barrel press can be a Down or Move with zero pressure, without tip contact.
         // Pressure can be absent, so retain button-free moves as evidence of hover too.
-        self.hover |= matches!(e.phase, Phase::Down | Phase::Move | Phase::Enter)
+        self.hover |= matches!(e.phase, Phase::Down | Phase::Move)
             && e.buttons & 1 == 0
             && (e.sample.pressure == Some(0.0) || (e.phase == Phase::Move && e.buttons == 0));
     }
@@ -1003,6 +1003,12 @@ mod tests {
 
     #[test]
     fn hovering_buttons_register_before_any_tip_contact() {
+        // Pointer-over is also sent before contact on pens without hover support.
+        let mut entered = pen(3, Phase::Enter, P, 0, true);
+        entered.sample.pressure = Some(0.0);
+        let mut p = Pointers::default();
+        p.begin_frame(frame(vec![entered]), &[]);
+        assert!(!p.pen_caps().hover, "entry alone is not evidence of hover");
         for phase in [Phase::Down, Phase::Move] {
             for (source, buttons) in [(Source::Pen, 2), (Source::Pen, 4), (Source::Eraser, 32)] {
                 let mut p = Pointers::default();
