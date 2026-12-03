@@ -1161,6 +1161,10 @@ fn storage_error(call: &str, error: crate::EngineError) -> HostError {
 /// cancellation is `cancelled`: both end the run. Anything else is the command's own answer,
 /// `command_failed`: the command left the design as it was, and the plugin may go on.
 fn command_error(command: &str, error: EngineError, refused_path: bool) -> HostError {
+    // A refusal the host already typed (another plugin's data it may not read) stays as it is.
+    if let Some(host) = error.host_error().filter(|host| !matches!(host, HostError::CommandFailed { .. })) {
+        return host.clone();
+    }
     match error {
         EngineError::Refused { reason, .. } => HostError::PermissionDenied { permission: format!("command {command}: {reason}") },
         EngineError::Cancelled(_) => HostError::Cancelled,
@@ -1317,6 +1321,11 @@ impl PluginHost for SolidCraftHost {
         // active transaction and may populate its panels for the newly opened design.
         s.plugin_state.ui_caller = ui_caller;
         let refused_path = solidcraft_io::vfs::refused_paths() != refused_paths;
+        if reply.is_err() {
+            // The failed command left the sketch as it was: a sketch it closed before failing is
+            // open again, so its exit must not be published when the run commits.
+            s.sketch_finish_events.retain(|event| event.sequence <= finish_sequence);
+        }
         let reply = reply.map_err(|e| command_error(name, e, refused_path))?;
         // A linked design the plugin brought in (any link its file or design command added or
         // pointed elsewhere, those of a design it opened too) is read again later, by the app,

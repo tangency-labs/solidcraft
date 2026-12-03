@@ -1510,6 +1510,22 @@ mod native {
         assert_eq!(s.doc.to_json(), before, "a refused run changes nothing");
     }
 
+    /// What a failed command is for the plugin that ran it (#25682): only its own error is
+    /// `command_failed`, which the plugin gets back; the others end the run.
+    #[test]
+    fn a_failed_commands_error_keeps_the_hosts_refusals() {
+        let denied = HostError::PermissionDenied { permission: "storage of plugin other".into() };
+        let error = |e: EngineError, refused_path: bool| command_error("storage.get", e, refused_path);
+        assert_eq!(error(EngineError::Plugin(denied.clone()), false), denied, "a typed host refusal stays");
+        assert!(matches!(error(EngineError::Refused { cmd: "solid.box".into(), reason: "no".into() }, false), HostError::PermissionDenied { .. }));
+        assert_eq!(error(EngineError::Cancelled("solid.box".into()), false), HostError::Cancelled);
+        assert!(matches!(error(EngineError::Other("outside".into()), true), HostError::PermissionDenied { .. }), "a refused path");
+        let own = error(EngineError::BadParams { cmd: "model.faces".into(), msg: "no body `Nope`".into() }, false);
+        assert!(matches!(own, HostError::CommandFailed { .. }), "{own:?}");
+        let nested = HostError::CommandFailed { command: "model.faces".into(), reason: "no body".into() };
+        assert!(matches!(error(EngineError::Plugin(nested), false), HostError::CommandFailed { .. }));
+    }
+
     /// A command that refuses its own input comes back to the plugin as an error, and the run
     /// goes on and commits (#25682): a read (`model.faces` for a body that is not there) and an
     /// edit that is undone (a shell too thick for its box), each followed by the plugin's box.
