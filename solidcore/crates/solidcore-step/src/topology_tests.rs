@@ -6268,6 +6268,33 @@ fn a_cone_face_whose_turned_frame_starts_inside_an_edge_keeps_its_loop_on_its_fo
     assert!((in_gap - 3114.0).abs() < 1.0, "{in_gap}");
 }
 
+/// The same wall without the bulge (it starts at its rim vertex), its file's tolerance 0.01 mm:
+/// its form is a whole closed turn, and the frame turn put the seam through that vertex, along
+/// the side edge leaving it to within the edges' tolerance for a stretch. SMLib's check failed
+/// the face (SmFace test 31, a seam within it that no edge marks). The turn now puts the seam in
+/// the middle of the gap, as the file's frame in the gap does.
+#[test]
+fn a_cone_face_starting_at_a_vertex_on_a_whole_turn_form_gets_its_seam_in_its_gap() {
+    let text = include_str!("../tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step");
+    let read = |angle: f64| {
+        let r = read_solids_with(&p21::parse(&cone_frames_turned(text, angle)).unwrap(), &Fitted);
+        assert!(r.failures.is_empty(), "frame turned {angle}: {:?}", r.failures);
+        assert_eq!(r.solids.len(), 1, "frame turned {angle}");
+        let s = &r.solids[0];
+        let cone = s.brep.faces.iter().find(|f| matches!(f.surface, BSurface::Cone { .. })).unwrap();
+        let [u0, u1] = cone.domain[0];
+        assert!(u0 > 0.2 && u1 < 3.8, "frame turned {angle}: the seam touches the face, domain u {u0}..{u1}");
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "frame turned {angle}: {report}");
+        body.mass_properties(1e-6).unwrap().volume
+    };
+    let (turned, in_gap) = (read(0.0), read((-130f64).to_radians()));
+    assert!((turned - in_gap).abs() < 1e-5 * in_gap, "{turned} vs {in_gap}");
+    assert!((in_gap - 3099.6).abs() < 1.0, "{in_gap}");
+}
+
 /// A kernel fitting each missing pcurve as SMLib does, through points of its edge projected onto
 /// the face's form one after another: a C1 cubic through 256 of them (Catmull-Rom), whose control
 /// points reach a little past the curve where it turns, as a fitted spline's do.
