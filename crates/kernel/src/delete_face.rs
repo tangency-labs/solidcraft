@@ -1861,19 +1861,282 @@ mod tests {
         assert_eq!(back.face_count(), 8);
     }
 
-    /// A chamfer beside a curved neighbour is refused with the curved-neighbour text.
+    /// A hole's chamfer (a cone between the top and the wall) is removed: the plain hole returns.
     #[test]
-    fn a_chamfer_beside_a_cylinder_is_still_refused() {
+    fn deleting_a_hole_chamfer_gives_the_plain_hole() {
         let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
         let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 3.0, 7.0).unwrap();
         let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        let plain = holed.volume_at(1e-3).unwrap();
         let chamfered = chamfer(&holed, &[Vec3::new(23.0, 15.0, 5.0)], 1.0).unwrap();
         let record = crate::brep_record(&chamfered).unwrap();
         let cone: Vec<usize> =
             (0..record.faces.len()).filter(|i| matches!(crate::offset::surf_of(&record, *i), Some(crate::offset::Surf::Cone { .. }))).collect();
         assert_eq!(cone.len(), 1, "{cone:?}");
+        let back = delete_faces(&chamfered, &cone).unwrap();
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - plain).abs() < 1e-6 * plain, "{v} vs {plain}");
+        assert_eq!(back.face_count(), holed.face_count());
+        assert_eq!(back.unmeshed_faces(), 0);
+        assert!(widest_edge_tolerance(&back) <= widest_edge_tolerance(&chamfered), "{}", widest_edge_tolerance(&back));
+    }
+
+    fn cylinder_faces(body: &crate::Body) -> Vec<usize> {
+        let record = crate::brep_record(body).unwrap();
+        (0..record.faces.len()).filter(|i| matches!(crate::offset::surf_of(&record, *i), Some(crate::offset::Surf::Cylinder { .. }))).collect()
+    }
+
+    /// The wall under a hole's chamfer is no chamfer: it keeps the curved-neighbour refusal.
+    #[test]
+    fn deleting_the_wall_under_a_hole_chamfer_is_still_refused() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
+        let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 3.0, 7.0).unwrap();
+        let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        let chamfered = chamfer(&holed, &[Vec3::new(23.0, 15.0, 5.0)], 1.0).unwrap();
+        let wall = cylinder_faces(&chamfered);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let e = delete_faces(&chamfered, &wall).unwrap_err().to_string();
+        assert!(e.contains("to remove a tangent chain of rounds, select all the round faces"), "{e}");
+    }
+
+    /// The wall of a boss under its top chamfer is no chamfer either: the boss does not become a cone.
+    #[test]
+    fn deleting_the_wall_under_a_boss_chamfer_is_still_refused() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
+        let boss = cylinder(Vec3::new(20.0, 15.0, 5.0), Vec3::Z, 5.0, 8.0).unwrap();
+        let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+        let chamfered = chamfer(&bossed, &[Vec3::new(25.0, 15.0, 13.0)], 1.0).unwrap();
+        let wall = cylinder_faces(&chamfered);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let e = delete_faces(&chamfered, &wall).unwrap_err().to_string();
+        assert!(e.contains("to remove a tangent chain of rounds, select all the round faces"), "{e}");
+    }
+
+    /// The wall of a wide hole under its chamfer is no chamfer either, though the chamfer's cone
+    /// would reach the bottom (at r 6): it keeps the curved-neighbour refusal.
+    #[test]
+    fn deleting_the_wall_under_a_wide_hole_chamfer_is_still_refused() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
+        let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 10.0, 7.0).unwrap();
+        let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        let chamfered = chamfer(&holed, &[Vec3::new(30.0, 15.0, 5.0)], 1.0).unwrap();
+        let wall = cylinder_faces(&chamfered);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let e = delete_faces(&chamfered, &wall).unwrap_err().to_string();
+        assert!(e.contains("to remove a tangent chain of rounds, select all the round faces"), "{e}");
+    }
+
+    /// The body of the profile `(r, z)` turned about the z axis.
+    fn turned(profile: &[(f64, f64)]) -> crate::Body {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        use solidcraft_geom::PlaneGeom;
+        let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let pts: Vec<Vec2> = profile.iter().map(|&(r, z)| Vec2::new(r, z)).collect();
+        let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
+        crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap()
+    }
+
+    /// The cone faces of `body` leaning less (`drafted`) or more than 5 degrees from their axis.
+    fn cone_faces(body: &crate::Body, drafted: bool) -> Vec<usize> {
+        let record = crate::brep_record(body).unwrap();
+        (0..record.faces.len())
+            .filter(|i| matches!(crate::offset::surf_of(&record, *i), Some(crate::offset::Surf::Cone { half, .. }) if (half < 5f64.to_radians()) == drafted))
+            .collect()
+    }
+
+    /// A removal leaves no edge wider than the widest before it.
+    fn widest_edge_tolerance(body: &crate::Body) -> f64 {
+        crate::brep_record(body).unwrap().edges.iter().map(|e| e.tolerance).fold(0.0, f64::max)
+    }
+
+    const NO_ROUND: &str = "to remove a tangent chain of rounds, select all the round faces";
+
+    /// A drafted post's wall (9 long) under its top chamfer (1.4) is no chamfer, though the
+    /// chamfer's cone and the bottom meet past both its rails: it is wider than the chamfer.
+    #[test]
+    fn deleting_a_drafted_post_wall_under_its_chamfer_is_still_refused() {
+        let post = turned(&[(0.0, 0.0), (5.0, 0.0), (4.8, 9.0), (3.8, 10.0), (0.0, 10.0)]);
+        let wall = cone_faces(&post, true);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let e = delete_faces(&post, &wall).unwrap_err().to_string();
+        assert!(e.contains(NO_ROUND), "{e}");
+    }
+
+    /// A drafted wide hole's wall (4 long) under its chamfer (1.4) is no chamfer: wider than it.
+    #[test]
+    fn deleting_a_drafted_wide_hole_wall_under_its_chamfer_is_still_refused() {
+        let plate = box_solid(Vec3::new(-20.0, -15.0, 0.0), Vec3::new(20.0, 15.0, 5.0)).unwrap();
+        let pin = turned(&[(0.0, -1.0), (9.9, -1.0), (10.0, 4.0), (12.0, 6.0), (0.0, 6.0)]);
+        let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        let wall = cone_faces(&holed, true);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let e = delete_faces(&holed, &wall).unwrap_err().to_string();
+        assert!(e.contains(NO_ROUND), "{e}");
+    }
+
+    /// A drafted boss's short wall (0.5) is narrower than its chamfer (4.2) and the plate's top,
+    /// but the chamfer's cone meets the plate's top within it, not past the wall's foot.
+    #[test]
+    fn deleting_a_short_drafted_boss_wall_under_its_chamfer_is_still_refused() {
+        let bossed = turned(&[(0.0, 0.0), (20.0, 0.0), (20.0, 5.0), (5.0, 5.0), (4.98, 5.5), (2.0, 8.48), (0.0, 8.48)]);
+        let wall = cone_faces(&bossed, true);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let e = delete_faces(&bossed, &wall).unwrap_err().to_string();
+        assert!(e.contains(NO_ROUND), "{e}");
+    }
+
+    /// A chamfer wider than a neighbour is not told from a wall: a 3 mm chamfer (4.2 wide) of a
+    /// hole in a 5 mm plate leaves 2 mm of wall, and keeps the curved-neighbour refusal.
+    #[test]
+    fn deleting_a_hole_chamfer_wider_than_the_wall_left_is_refused() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
+        let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 3.0, 7.0).unwrap();
+        let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        let chamfered = chamfer(&holed, &[Vec3::new(23.0, 15.0, 5.0)], 3.0).unwrap();
+        let cone = cone_faces(&chamfered, false);
+        assert_eq!(cone.len(), 1, "{cone:?}");
         let e = delete_faces(&chamfered, &cone).unwrap_err().to_string();
-        assert!(e.contains("select all the round faces"), "{e}");
+        assert!(e.contains(NO_ROUND), "{e}");
+    }
+
+    /// A ridge between the cones `r = 10 - |z|`, chamfered to a cylinder (r 9.5): the bevel is
+    /// removed and the sharp ridge returns. The ring-groove heal takes it, between two turned
+    /// faces, before any round removal is asked; as a ring chamfer it would be refused.
+    #[test]
+    fn deleting_a_ridge_chamfer_that_is_a_cylinder_gives_the_sharp_ridge() {
+        let ridge = turned(&[(0.0, -5.0), (5.0, -5.0), (9.5, -0.5), (9.5, 0.5), (5.0, 5.0), (0.0, 5.0)]);
+        let bevel = cylinder_faces(&ridge);
+        assert_eq!(bevel.len(), 1, "{bevel:?}");
+        let back = delete_faces(&ridge, &bevel).unwrap();
+        let sharp = 1750.0 * std::f64::consts::PI / 3.0;
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - sharp).abs() < 1e-6 * sharp, "{v} vs {sharp}");
+        assert_eq!(back.face_count(), ridge.face_count() - 1);
+        assert_eq!(back.unmeshed_faces(), 0);
+        assert!(widest_edge_tolerance(&back) <= widest_edge_tolerance(&ridge), "{}", widest_edge_tolerance(&back));
+    }
+
+    /// A dovetail post (r 4 at its foot, leaning out to r 6 at z 4) whose top edge is cut back
+    /// to a cylinder (r 5.5). The cone and the cylinder are each chamfer-like and their kinds
+    /// say wall and bevel the wrong way round for their widths: neither is removed.
+    #[test]
+    fn deleting_a_cone_wall_or_the_cylinder_bevel_on_it_is_refused() {
+        let flared = turned(&[(0.0, 0.0), (4.0, 0.0), (8.0, 8.0), (0.0, 8.0)]);
+        let lid = turned(&[(0.0, 4.0), (9.0, 4.0), (9.0, 9.0), (0.0, 9.0)]);
+        let tube = turned(&[(5.5, 2.0), (7.0, 2.0), (7.0, 5.0), (5.5, 5.0)]);
+        let post = boolean(&flared, &lid, BoolOp::Cut).unwrap().unwrap();
+        let dovetail = boolean(&post, &tube, BoolOp::Cut).unwrap().unwrap();
+        for faces in [cylinder_faces(&dovetail), cone_faces(&dovetail, false)] {
+            assert_eq!(faces.len(), 1, "{faces:?}");
+            let e = delete_faces(&dovetail, &faces).unwrap_err().to_string();
+            assert!(e.contains(NO_ROUND), "{faces:?}: {e}");
+        }
+    }
+
+    /// A post (r 10, 30 high) with a 2 mm top chamfer: the chamfer (a cone, the narrower) is
+    /// removed, the wall under it (a cylinder) is not.
+    #[test]
+    fn deleting_a_post_chamfer_gives_the_plain_post_and_its_wall_is_refused() {
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
+        let chamfered = chamfer(&post, &[Vec3::new(10.0, 0.0, 30.0)], 2.0).unwrap();
+        let back = delete_faces(&chamfered, &cone_faces(&chamfered, false)).unwrap();
+        let plain = 3000.0 * std::f64::consts::PI;
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - plain).abs() < 1e-6 * plain, "{v} vs {plain}");
+        assert_eq!(back.face_count(), 3);
+        assert!(widest_edge_tolerance(&back) <= widest_edge_tolerance(&chamfered), "{}", widest_edge_tolerance(&back));
+        let e = delete_faces(&chamfered, &cylinder_faces(&chamfered)).unwrap_err().to_string();
+        assert!(e.contains(NO_ROUND), "{e}");
+    }
+
+    /// A puck (r 10, 3 high) with a 2 mm top chamfer (2.8 wide) over 1 mm of wall: kind says
+    /// the cone is the chamfer and width says the wall is, so neither is removed.
+    #[test]
+    fn deleting_a_puck_chamfer_wider_than_its_wall_or_that_wall_is_refused() {
+        let puck = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 3.0).unwrap();
+        let chamfered = chamfer(&puck, &[Vec3::new(10.0, 0.0, 3.0)], 2.0).unwrap();
+        for faces in [cone_faces(&chamfered, false), cylinder_faces(&chamfered)] {
+            assert_eq!(faces.len(), 1, "{faces:?}");
+            let e = delete_faces(&chamfered, &faces).unwrap_err().to_string();
+            assert!(e.contains(NO_ROUND), "{faces:?}: {e}");
+        }
+    }
+
+    /// A wide hole (r 10) in a 5 mm plate with a 1 mm chamfer: the chamfer is removed.
+    #[test]
+    fn deleting_a_wide_hole_chamfer_gives_the_plain_hole() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
+        let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 10.0, 7.0).unwrap();
+        let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        let chamfered = chamfer(&holed, &[Vec3::new(30.0, 15.0, 5.0)], 1.0).unwrap();
+        let back = delete_faces(&chamfered, &cone_faces(&chamfered, false)).unwrap();
+        let plain = 6000.0 - 500.0 * std::f64::consts::PI;
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - plain).abs() < 1e-6 * plain, "{v} vs {plain}");
+        assert_eq!(back.face_count(), holed.face_count());
+        assert!(widest_edge_tolerance(&back) <= widest_edge_tolerance(&chamfered), "{}", widest_edge_tolerance(&back));
+    }
+
+    /// A thin sheet's countersink: the wall left (2 mm, a cylinder) is narrower than the chamfer
+    /// (4.2), but a cylinder beside a cone is the wall: it keeps the curved-neighbour refusal.
+    #[test]
+    fn deleting_the_wall_left_under_a_wider_hole_chamfer_is_refused() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
+        let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 3.0, 7.0).unwrap();
+        let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        let chamfered = chamfer(&holed, &[Vec3::new(23.0, 15.0, 5.0)], 3.0).unwrap();
+        let wall = cylinder_faces(&chamfered);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let e = delete_faces(&chamfered, &wall).unwrap_err().to_string();
+        assert!(e.contains(NO_ROUND), "{e}");
+    }
+
+    /// A drafted post's chamfer over its drafted wall: two cones, so neither is told from the
+    /// other by kind, and the chamfer keeps the curved-neighbour refusal as the wall does.
+    #[test]
+    fn deleting_a_drafted_chamfer_over_a_drafted_wall_is_refused() {
+        let post = turned(&[(0.0, 0.0), (5.0, 0.0), (4.8, 9.0), (3.8, 10.0), (0.0, 10.0)]);
+        let chamfer = cone_faces(&post, false);
+        assert_eq!(chamfer.len(), 1, "{chamfer:?}");
+        let e = delete_faces(&post, &chamfer).unwrap_err().to_string();
+        assert!(e.contains(NO_ROUND), "{e}");
+    }
+
+    /// A post (r 5) cut from taller and wider stock with a round (r 1) cut on its top edge, so
+    /// the wall and the top stop at the round: the round is removed, and the sharp edge lies on
+    /// both.
+    #[test]
+    fn deleting_a_round_cut_on_a_post_gives_the_sharp_post() {
+        use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+        use solidcraft_geom::PlaneGeom;
+        let stock = turned(&[(0.0, 0.0), (5.0, 0.0), (5.0, 12.0), (0.0, 12.0)]);
+        let lid = turned(&[(0.0, 10.0), (9.0, 10.0), (9.0, 13.0), (0.0, 13.0)]);
+        let post = boolean(&stock, &lid, BoolOp::Cut).unwrap().unwrap();
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let arc = Seg2::Arc { center: Vec2::new(4.0, 9.0), radius: 1.0, start: std::f64::consts::FRAC_PI_2, sweep: -std::f64::consts::FRAC_PI_2 };
+        let outline = Loop2 {
+            segs: vec![
+                line((5.0, 9.0), (6.0, 9.0)),
+                line((6.0, 9.0), (6.0, 11.0)),
+                line((6.0, 11.0), (4.0, 11.0)),
+                line((4.0, 11.0), (4.0, 10.0)),
+                arc,
+            ],
+        };
+        let plane = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let cutter =
+            crate::revolve(&plane, &[Region2 { outer: outline, holes: vec![] }], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
+        let rounded = boolean(&post, &cutter, BoolOp::Cut).unwrap().unwrap();
+        let record = crate::brep_record(&rounded).unwrap();
+        let round: Vec<usize> =
+            (0..record.faces.len()).filter(|i| matches!(crate::offset::surf_of(&record, *i), Some(crate::offset::Surf::Torus { .. }))).collect();
+        assert_eq!(round.len(), 1, "{round:?}");
+        let back = delete_faces(&rounded, &round).unwrap();
+        let sharp = 250.0 * std::f64::consts::PI;
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - sharp).abs() < 1e-6 * sharp, "{v} vs {sharp}");
+        assert_eq!(back.face_count(), 3);
+        assert!(widest_edge_tolerance(&back) <= widest_edge_tolerance(&rounded), "{}", widest_edge_tolerance(&back));
     }
 
     /// A flat face beside curved faces is no round: the planar healer's refusal stands, and
