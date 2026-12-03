@@ -1,0 +1,480 @@
+//! The Endplate Connector editor: the type's properties (the prototype's property column) and
+//! the member ends it is on, picked in the view. A new type runs `frame.end_plate`; an edited one
+//! `timeline.redefine`, so picking ends while it is open is how a type goes on more ends. The
+//! preview also inspects the type, for its mark, variant and checks.
+use crate::{
+    SolveApp,
+    dialogs::{Kind, check},
+    selection::{PLANAR_FACES, SelInput},
+    ui_kit::{StatusTone, choice_row, expr_row, row, section_heading, segmented, status_line, value_row},
+};
+use serde_json::{Map, Value, json};
+use solidcraft_engine::{Sel, doc::FeatureKind};
+
+#[derive(Clone, Debug)]
+pub struct EndPlate {
+    /// The feature being edited; none while the type is new.
+    pub feature: Option<u64>,
+    /// The `frame.end_plate` parameters being edited. `faces` holds the saved ends with their
+    /// numbers: a pick of the same face keeps its number.
+    pub params: Value,
+    /// Editing the face plate (else the end plate).
+    pub face: bool,
+    /// The last preview's `frame.end_plate.inspect` reply.
+    pub inspect: Option<Value>,
+    /// Why the last preview left picked ends out.
+    pub left_out: Vec<String>,
+    /// Editing: the numbers of the saved ends no face could be found for. The picks start empty
+    /// then, as End Cap's do, so OK never drops those ends unasked.
+    pub unresolved: Vec<u64>,
+}
+
+impl Default for EndPlate {
+    fn default() -> Self {
+        Self { feature: None, params: json!({}), face: false, inspect: None, left_out: Vec::new(), unresolved: Vec::new() }
+    }
+}
+
+/// The bolt sizes offered (the prototype's).
+const BOLTS: [u32; 5] = [12, 16, 20, 24, 30];
+/// The fields under `chamfer` in a plate block.
+const CHAMFERS: [&str; 5] = ["corner", "top", "bottom", "hole_top", "hole_bottom"];
+/// Checks shown per plate.
+const MAX_CHECKS: usize = 10;
+
+pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
+    (id == "frame.end_plate").then(|| (Kind::EndPlate(EndPlate::default()), vec![SelInput::new("ui.end_plate.ends", PLANAR_FACES, true)]))
+}
+
+/// `v`'s object member `key`, made an object when it is missing or not one.
+fn object<'a>(v: &'a mut Value, key: &str) -> Option<&'a mut Map<String, Value>> {
+    let m = v.as_object_mut()?;
+    let slot = m.entry(key.to_string()).or_insert_with(|| json!({}));
+    if !slot.is_object() {
+        *slot = json!({});
+    }
+    slot.as_object_mut()
+}
+
+/// Apply one property edit to the params. The active plate (`face`) takes the thickness, the
+/// chamfers, `hole` and `slot`; `bolt` is the type's; `vertical` turns every hole's slot. An
+/// empty text takes the field out (its default).
+pub fn set_field(params: &mut Value, face: bool, field: &str, value: Value) {
+    let clear = value.as_str().is_some_and(|s| s.trim().is_empty());
+    let put = |m: &mut Map<String, Value>| {
+        if clear {
+            m.remove(field);
+        } else {
+            m.insert(field.to_string(), value.clone());
+        }
+    };
+    match field {
+        "vertical" => {
+            for hole in params.get_mut("holes").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(h) = hole.as_object_mut() {
+                    h.insert("vertical".into(), value.clone());
+                }
+            }
+        }
+        "bolt" => {
+            if let Some(m) = params.as_object_mut() {
+                put(m);
+            }
+        }
+        "slot" if !face => {
+            if let Some(m) = params.as_object_mut() {
+                put(m);
+            }
+        }
+        _ => {
+            let plate = object(params, if face { "face_plate" } else { "plate" });
+            if CHAMFERS.contains(&field) {
+                if let Some(m) = plate.and_then(|p| {
+                    let c = p.entry("chamfer").or_insert_with(|| json!({}));
+                    c.as_object_mut()
+                }) {
+                    put(m);
+                }
+            } else if let Some(m) = plate {
+                put(m);
+            }
+        }
+    }
+}
+
+/// The text of one property of the active plate, as [`set_field`] writes it.
+fn field(params: &Value, face: bool, field: &str) -> String {
+    let plate = if face { "face_plate" } else { "plate" };
+    let v = match field {
+        "bolt" => params.get("bolt"),
+        "slot" if !face => params.get("slot"),
+        f if CHAMFERS.contains(&f) => params.get(plate).and_then(|p| p.get("chamfer")).and_then(|c| c.get(f)),
+        f => params.get(plate).and_then(|p| p.get(f)),
+    };
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Tick (`on`): the face plate starts as a copy of the end plate, with the end plate's hole size
+/// and slot fixed as its own. Untick: no face plate.
+pub fn set_face_plate(params: &mut Value, on: bool) {
+    let Some(m) = params.as_object_mut() else { return };
+    if !on {
+        m.remove("face_plate");
+        return;
+    }
+    let Some(mut fp) = m.get("plate").and_then(Value::as_object).cloned() else { return };
+    if !fp.contains_key("hole") {
+        let bolt = m.get("bolt").and_then(Value::as_str).unwrap_or("16 mm");
+        fp.insert("hole".into(), json!(format!("({bolt}) + 2 mm")));
+    }
+    fp.insert("slot".into(), m.get("slot").cloned().unwrap_or_else(|| json!("0 mm")));
+    m.insert("face_plate".into(), Value::Object(fp));
+}
+
+/// `x` mm as the engine writes it.
+fn mm(x: f64) -> String {
+    format!("{} mm", (x * 1e4).round() / 1e4 + 0.0)
+}
+
+/// A new type has no plate block until the preview has the section: then it gets the engine's
+/// defaults (the section's bounding box and 20 mm all round, 10 mm thick, no chamfers, an M16
+/// bolt, round holes), shown as an edited type shows them. The preview does not change.
+fn fill_plate(params: &mut Value, inspect: &Value) {
+    if params.get("plate").is_some() {
+        return;
+    }
+    let outline = inspect.pointer("/section/0").and_then(Value::as_array).into_iter().flatten();
+    let points = outline.filter_map(|q| Some([q.get(0)?.as_f64()?, q.get(1)?.as_f64()?]));
+    let (lo, hi) = points
+        .fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]));
+    if !lo.iter().chain(&hi).all(|v| v.is_finite()) {
+        return;
+    }
+    if let Some(m) = params.as_object_mut() {
+        let chamfer: Map<String, Value> = CHAMFERS.iter().map(|k| ((*k).to_string(), json!("0 mm"))).collect();
+        let (x0, x1, y0, y1) = (mm(lo[0] - 20.0), mm(hi[0] + 20.0), mm(lo[1] - 20.0), mm(hi[1] + 20.0));
+        m.insert("plate".into(), json!({"x0": x0, "x1": x1, "y0": y0, "y1": y1, "thickness": "10 mm", "chamfer": chamfer}));
+        m.entry("bolt").or_insert_with(|| json!("16 mm"));
+        m.entry("slot").or_insert_with(|| json!("0 mm"));
+    }
+}
+
+/// The inspect reply's checks to show, as (level, text): at most [`MAX_CHECKS`] lines per plate
+/// (the face plate's start "Face plate: "), the final line (the placeholder note) always kept and
+/// counted with the end plate's.
+fn shown_checks(inspect: &Value) -> Vec<(String, String)> {
+    let all: Vec<(String, String)> = inspect
+        .get("checks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|c| (c["level"].as_str().unwrap_or("info").to_string(), c["text"].as_str().unwrap_or("").to_string()))
+        .collect();
+    let Some((last, rest)) = all.split_last() else { return all };
+    let (mut end, mut face) = (1, 0);
+    let mut out: Vec<(String, String)> = rest
+        .iter()
+        .filter(|(_, text)| {
+            let n = if text.starts_with("Face plate: ") { &mut face } else { &mut end };
+            *n += 1;
+            *n <= MAX_CHECKS
+        })
+        .cloned()
+        .collect();
+    out.push(last.clone());
+    out
+}
+
+pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[SelInput]) -> bool {
+    // The preview's reply: the last good one stays while the next computes.
+    if let Some(report) = app.preview.report.as_ref().filter(|r| r.get("mark").is_some()) {
+        k.left_out = report
+            .get("left_out")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|l| {
+                let n = l["index"].as_u64().unwrap_or(0) + 1;
+                tr!(app, "ui.end_plate.left_out", n = &n.to_string(), reason = l["reason"].as_str().unwrap_or("")).to_string()
+            })
+            .collect();
+        fill_plate(&mut k.params, report);
+        k.inspect = Some(report.clone());
+    }
+    if !k.unresolved.is_empty() && crate::selection::items(inputs, 0).is_empty() {
+        crate::ui_kit::text(ui, &unresolved(app, k), crate::ui_kit::Text::Hint("end_plate_unresolved"));
+    }
+    let ty = k.inspect.as_ref().map_or_else(
+        || tr!(app, "ui.end_plate.new_type").to_string(),
+        |i| format!("{} · {}", i["mark"].as_str().unwrap_or(""), i["variant"].as_str().unwrap_or("")),
+    );
+    value_row(ui, tr!(app, "ui.end_plate.type"), &ty);
+    for line in &k.left_out {
+        status_line(ui, line, StatusTone::Warning);
+    }
+    if k.params.get("plate").is_none() {
+        status_line(ui, tr!(app, "ui.end_plate.pick_first"), StatusTone::Dim);
+        return false;
+    }
+    let mut on = k.params.get("face_plate").is_some();
+    row(ui, tr!(app, "ui.end_plate.face_plate"), |ui| check(ui, &mut on));
+    if on != k.params.get("face_plate").is_some() {
+        set_face_plate(&mut k.params, on);
+        k.face = on;
+    }
+    k.face &= on;
+    if on {
+        let mut sel = usize::from(k.face);
+        segmented(ui, &mut sel, &[tr!(app, "ui.end_plate.end_plate"), tr!(app, "ui.end_plate.face_plate")], Default::default());
+        k.face = sel == 1;
+    } else {
+        section_heading(ui, "ui.end_plate.end_plate");
+    }
+    let mut enter = false;
+    let face = k.face;
+    let mut edit = |ui: &mut egui::Ui, params: &mut Value, label: &str, key: &str| {
+        let mut text = field(params, face, key);
+        let before = text.clone();
+        enter |= expr_row(ui, label, &mut text);
+        if text != before {
+            set_field(params, face, key, json!(text));
+        }
+    };
+    edit(ui, &mut k.params, tr!(app, "ui.thickness"), "thickness");
+    edit(ui, &mut k.params, tr!(app, "ui.end_plate.corners"), "corner");
+    edit(ui, &mut k.params, tr!(app, "ui.end_plate.edge_top"), "top");
+    edit(ui, &mut k.params, tr!(app, "ui.end_plate.edge_bottom"), "bottom");
+    section_heading(ui, "ui.end_plate.holes");
+    if face {
+        edit(ui, &mut k.params, tr!(app, "ui.end_plate.hole"), "hole");
+    } else {
+        // The bolt from the offered sizes; another (an expression, a size typed in a script) is
+        // edited as typed.
+        let bolt = field(&k.params, false, "bolt");
+        let size = if bolt.is_empty() { Some(16) } else { bolt.trim_end_matches("mm").trim().parse::<u32>().ok() };
+        match size.and_then(|b| BOLTS.iter().position(|&x| x == b)) {
+            Some(mut i) => {
+                let labels: Vec<String> = BOLTS.iter().map(|b| format!("M{b}")).collect();
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                choice_row(ui, tr!(app, "ui.end_plate.bolts"), "end_plate_bolt", &mut i, &labels);
+                if let Some(b) = BOLTS.get(i).filter(|&&b| Some(b) != size) {
+                    set_field(&mut k.params, false, "bolt", json!(format!("{b} mm")));
+                }
+            }
+            None => edit(ui, &mut k.params, tr!(app, "ui.end_plate.bolts"), "bolt"),
+        }
+    }
+    edit(ui, &mut k.params, tr!(app, "ui.end_plate.slot"), "slot");
+    let vertical = k.params.pointer("/holes/0/vertical").and_then(Value::as_bool).unwrap_or(false);
+    let mut dir = usize::from(vertical);
+    choice_row(
+        ui,
+        tr!(app, "ui.end_plate.slot_direction"),
+        "end_plate_slot_direction",
+        &mut dir,
+        &[tr!(app, "ui.end_plate.horizontal"), tr!(app, "ui.end_plate.vertical")],
+    );
+    if (dir == 1) != vertical {
+        set_field(&mut k.params, face, "vertical", json!(dir == 1));
+    }
+    edit(ui, &mut k.params, tr!(app, "ui.end_plate.hole_top"), "hole_top");
+    edit(ui, &mut k.params, tr!(app, "ui.end_plate.hole_bottom"), "hole_bottom");
+    if let Some(inspect) = &k.inspect {
+        section_heading(ui, "ui.end_plate.checks");
+        for (level, text) in shown_checks(inspect) {
+            let tone = match level.as_str() {
+                "err" => StatusTone::Error,
+                "warn" => StatusTone::Warning,
+                _ => StatusTone::Dim,
+            };
+            status_line(ui, &text, tone);
+        }
+    }
+    enter
+}
+
+pub fn commands(app: &SolveApp, k: &EndPlate, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
+    let saved = k.params.get("faces").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let faces: Vec<Value> = crate::selection::items(inputs, 0)
+        .iter()
+        .filter_map(|s| match s {
+            Sel::Face { body, index, point } => {
+                let mut f = json!({"face": point, "body": body, "index": index});
+                // A saved end picked again keeps its number in the plate names.
+                if let Some(n) = saved.iter().find(|e| e["body"] == json!(body) && e["index"] == json!(index)).and_then(|e| e.get("number")) {
+                    f["number"] = n.clone();
+                }
+                Some(f)
+            }
+            _ => None,
+        })
+        .collect();
+    if faces.is_empty() {
+        return Err(if k.unresolved.is_empty() { tr!(app, "error.end_plate_faces").into() } else { unresolved(app, k) });
+    }
+    let mut args = k.params.clone();
+    if let Value::Object(args) = &mut args {
+        args.insert("faces".into(), Value::Array(faces));
+        for (key, v) in extra {
+            args.entry(key.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    Ok(vec![("frame.end_plate".into(), args)])
+}
+
+/// The preview also inspects the type it builds, for the panel: the edited feature, or the one
+/// the new type becomes (the design's next id, which `frame.end_plate` takes).
+pub fn preview(app: &SolveApp, k: &EndPlate, cmds: &mut Vec<(String, Value)>) {
+    let feature = k.feature.unwrap_or_else(|| app.session.doc.next_id.max(1));
+    cmds.push(("frame.end_plate.inspect".into(), json!({ "feature": feature })));
+}
+
+pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
+    let FeatureKind::FrameEndPlate { mark, ends, plate, holes, bolt, slot, face, direction, .. } = kind else { return None };
+    let (_, mut inputs) = start(app, "frame.end_plate")?;
+    let mut params = json!({
+        "mark": mark,
+        "plate": serde_json::to_value(plate).ok()?,
+        "holes": serde_json::to_value(holes).ok()?,
+        "bolt": bolt.to_string(),
+        "slot": slot.to_string(),
+        "direction": serde_json::to_value(direction).ok()?,
+    });
+    if let Some(fc) = face {
+        let mut fp = serde_json::to_value(&fc.plate).ok()?;
+        if let Some(m) = fp.as_object_mut() {
+            m.insert("slot".into(), json!(fc.slot.to_string()));
+        }
+        params["face_plate"] = fp;
+    }
+    let mut k = EndPlate { feature: Some(id), ..EndPlate::default() };
+    let state = app.session.model.state();
+    let world = app.session.world_state().ok();
+    let mut items = Vec::new();
+    let mut faces = Vec::new();
+    for end in ends {
+        match crate::dialogs_end_cap::face_pick(app, &state, world.as_deref(), &end.plane) {
+            Some(sel @ Sel::Face { .. }) => {
+                if let Sel::Face { body, index, point } = &sel {
+                    faces.push(json!({"face": point, "body": body, "index": index, "number": end.number}));
+                }
+                items.push(sel);
+            }
+            _ => k.unresolved.push(u64::from(end.number)),
+        }
+    }
+    params["faces"] = Value::Array(faces);
+    k.params = params;
+    // An end not found: the user picks the ends again rather than confirming a shorter list.
+    if k.unresolved.is_empty()
+        && let Some(input) = inputs.first_mut()
+    {
+        input.items = items;
+    }
+    Some((Kind::EndPlate(k), inputs, Map::new()))
+}
+
+/// Which saved ends could not be found, and what to do about it.
+fn unresolved(app: &SolveApp, k: &EndPlate) -> String {
+    let ends = k.unresolved.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+    tr!(app, "error.end_plate_unresolved", ends = &ends)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> Value {
+        json!({
+            "plate": {"x0": "-40 mm", "x1": "40 mm", "y0": "-40 mm", "y1": "40 mm", "thickness": "10 mm", "chamfer": {"corner": "0 mm"}},
+            "holes": [{"x": "-25 mm", "y": "0 mm"}, {"x": "25 mm", "y": "0 mm", "vertical": false}],
+            "bolt": "16 mm",
+            "slot": "6 mm",
+        })
+    }
+
+    #[test]
+    fn set_field_writes_thickness_to_the_active_plate() {
+        let mut p = params();
+        set_face_plate(&mut p, true);
+        set_field(&mut p, false, "thickness", json!("12 mm"));
+        assert_eq!(p["plate"]["thickness"], "12 mm");
+        assert_eq!(p["face_plate"]["thickness"], "10 mm");
+        set_field(&mut p, true, "thickness", json!("8 mm"));
+        assert_eq!(p["face_plate"]["thickness"], "8 mm");
+        assert_eq!(p["plate"]["thickness"], "12 mm");
+        // Chamfers go under the active plate's `chamfer`; the slot is the active plate's.
+        set_field(&mut p, true, "hole_top", json!("1 mm"));
+        assert_eq!(p["face_plate"]["chamfer"]["hole_top"], "1 mm");
+        assert!(p["plate"]["chamfer"].get("hole_top").is_none());
+        set_field(&mut p, true, "slot", json!("0 mm"));
+        assert_eq!((p["face_plate"]["slot"].as_str(), p["slot"].as_str()), (Some("0 mm"), Some("6 mm")));
+        assert_eq!(field(&p, true, "slot"), "0 mm");
+        assert_eq!(field(&p, false, "slot"), "6 mm");
+        // An emptied field goes back to its default.
+        set_field(&mut p, false, "corner", json!(" "));
+        assert!(p["plate"]["chamfer"].get("corner").is_none());
+    }
+
+    #[test]
+    fn ticking_face_plate_copies_the_end_plate() {
+        let mut p = params();
+        set_face_plate(&mut p, true);
+        let fp = &p["face_plate"];
+        for key in ["x0", "x1", "y0", "y1", "thickness", "chamfer"] {
+            assert_eq!(fp[key], p["plate"][key], "{key}");
+        }
+        // The end plate's hole (the bolt's + 2 mm) and slot, as the face plate's own.
+        assert_eq!(fp["hole"], "(16 mm) + 2 mm");
+        assert_eq!(fp["slot"], "6 mm");
+        // An end plate hole given explicitly is copied as it is.
+        p["plate"]["hole"] = json!("20 mm");
+        set_face_plate(&mut p, true);
+        assert_eq!(p["face_plate"]["hole"], "20 mm");
+        set_face_plate(&mut p, false);
+        assert!(p.get("face_plate").is_none());
+    }
+
+    #[test]
+    fn slot_direction_turns_every_hole() {
+        let mut p = params();
+        set_field(&mut p, false, "vertical", json!(true));
+        assert!(p["holes"].as_array().unwrap().iter().all(|h| h["vertical"] == true));
+        set_field(&mut p, true, "vertical", json!(false));
+        assert!(p["holes"].as_array().unwrap().iter().all(|h| h["vertical"] == false));
+    }
+
+    #[test]
+    fn end_plate_checks_show_ten_lines_per_plate_and_the_last() {
+        let mut checks: Vec<Value> = (0..14).map(|i| json!({"level": "warn", "text": format!("Hole {i}")})).collect();
+        checks.extend((0..12).map(|i| json!({"level": "warn", "text": format!("Face plate: Hole {i}")})));
+        checks.push(json!({"level": "info", "text": "These checks are placeholders; the standards rules come later"}));
+        let shown = shown_checks(&json!({ "checks": checks }));
+        assert_eq!(shown.iter().filter(|(_, t)| t.starts_with("Hole")).count(), 9);
+        assert_eq!(shown.iter().filter(|(_, t)| t.starts_with("Face plate: ")).count(), 10);
+        assert!(shown.last().is_some_and(|(l, t)| l == "info" && t.starts_with("These checks are placeholders")));
+    }
+
+    #[test]
+    fn a_new_end_plate_gets_the_default_plate_from_the_section() {
+        let mut p = json!({});
+        fill_plate(&mut p, &json!({"section": [[[-20.0, -30.0], [20.0, -30.0], [20.0, 30.0], [-20.0, 30.0]]]}));
+        assert_eq!(
+            (&p["plate"]["x0"], &p["plate"]["x1"], &p["plate"]["y0"], &p["plate"]["y1"]),
+            (&json!("-40 mm"), &json!("40 mm"), &json!("-50 mm"), &json!("50 mm"))
+        );
+        assert_eq!(
+            (field(&p, false, "thickness"), field(&p, false, "corner"), field(&p, false, "hole_bottom")),
+            ("10 mm".into(), "0 mm".into(), "0 mm".into())
+        );
+        assert_eq!((field(&p, false, "bolt"), field(&p, false, "slot")), ("16 mm".into(), "0 mm".into()));
+        // A bolt already chosen stays.
+        let mut p = json!({"bolt": "20 mm"});
+        fill_plate(&mut p, &json!({"section": [[[-20.0, -30.0], [20.0, 30.0]]]}));
+        assert_eq!(p["bolt"], "20 mm");
+    }
+}

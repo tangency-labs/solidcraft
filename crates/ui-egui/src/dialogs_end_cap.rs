@@ -135,24 +135,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
     let world = app.session.world_state().ok();
     let mut items = Vec::new();
     for (k, end) in ends.iter().enumerate() {
-        let found = items.len();
-        if let Some(anchor) = solidcraft_engine::doc::face_anchor::plane_face_anchor(&end.plane)
-            && let Some(body) = state.body(&anchor.target.body)
-        {
-            let name = app.session.doc.world_body_name(&state, &body.name, anchor.component, &anchor.path);
-            let indices = app.session.doc.configuration_face_indices(body, &anchor.target).ok();
-            if let Some(body) = world.as_ref().and_then(|w| w.body(&name)) {
-                let mesh = body.mesh();
-                if let Some((tri, index)) =
-                    mesh.triangles.iter().zip(&mesh.tri_face).find(|(_, i)| indices.as_ref().is_some_and(|is| is.contains(&(**i as usize))))
-                    && let Some([a, b, c]) = mesh.tri(tri)
-                {
-                    items.push(Sel::Face { body: name, index: *index as usize, point: (a + b + c) / 3. });
-                }
-            }
-        }
-        if items.len() == found {
-            c.unresolved.push(k + 1);
+        match face_pick(app, &state, world.as_deref(), &end.plane) {
+            Some(sel) => items.push(sel),
+            None => c.unresolved.push(k + 1),
         }
     }
     // An end not found: the user picks the ends again rather than confirming a shorter list.
@@ -162,6 +147,23 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         input.items = items;
     }
     Some((Kind::EndCap(c), inputs, Map::new()))
+}
+
+/// A saved end's face as a pick in the view (a point on its mesh), if it is still there.
+pub(crate) fn face_pick(
+    app: &SolveApp,
+    state: &solidcraft_engine::doc::ModelState,
+    world: Option<&solidcraft_engine::doc::ModelState>,
+    plane: &solidcraft_engine::doc::PlaneRef,
+) -> Option<Sel> {
+    let anchor = solidcraft_engine::doc::face_anchor::plane_face_anchor(plane)?;
+    let body = state.body(&anchor.target.body)?;
+    let name = app.session.doc.world_body_name(state, &body.name, anchor.component, &anchor.path);
+    let indices = app.session.doc.configuration_face_indices(body, &anchor.target).ok()?;
+    let mesh = world?.body(&name)?.mesh();
+    let (tri, index) = mesh.triangles.iter().zip(&mesh.tri_face).find(|(_, i)| indices.contains(&(**i as usize)))?;
+    let [a, b, c] = mesh.tri(tri)?;
+    Some(Sel::Face { body: name, index: *index as usize, point: (a + b + c) / 3. })
 }
 
 /// Which saved ends could not be found, and what to do about it.
