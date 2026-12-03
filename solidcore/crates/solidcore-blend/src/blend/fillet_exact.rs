@@ -92,9 +92,8 @@ use crate::blend::fillet_exact::class::{
 };
 pub use crate::blend::fillet_exact::class::{
     arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit, class_surface,
-    classify_ball_on_collapsed_offset,
-    classify_blend_spine, classify_supports, BlendQuadric, BlendSpine, ClassInputs, ExactBlend,
-    QuadricKind,
+    classify_ball_on_collapsed_offset, classify_blend_spine, classify_supports, BlendQuadric,
+    BlendSpine, ClassInputs, ExactBlend, QuadricKind,
 };
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
