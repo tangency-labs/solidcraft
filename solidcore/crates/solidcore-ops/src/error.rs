@@ -763,7 +763,8 @@ pub enum OffsetRefusal {
     /// In a local operation, the face (a band bounded by two faces, such as a narrow ring
     /// between a countersink's cone and the well below it) closes to nothing as the faces
     /// move: its two sides would pass over each other and turn it inside out. `largest` is
-    /// how far the faces could move before it closes.
+    /// how far the faces could move before it closes. Also names a shell opening
+    /// whose opposing tube rails meet: the wall must be less than half their separation.
     FaceCloses {
         /// How far the faces could move before the face closes.
         largest: f64,
@@ -1131,9 +1132,9 @@ pub enum FitKind {
     Scale,
     /// A chord round's width.
     Chord,
-    /// A bead's leg: from its joint to its toe (`solidcore_ops::bead`).
+    /// A bead's leg: from its joint to its toe (`solidcraft_features_weld::ops::bead`).
     Leg,
-    /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcore_ops::bead`).
+    /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcraft_features_weld::ops::bead`).
     Sagitta,
 }
 

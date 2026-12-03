@@ -5861,6 +5861,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let opacity_card = crate::opacity_menu::asking(app);
     let escape_routed_here =
         !opacity_card && (!crate::viewport_status::enabled(app) || app.escape_owner.is_none_or(|owner| owner == crate::EscapeOwner::Dialog));
+    // Editors can consume Escape while dropping focus. Keep the press for the command's
+    // late cancellation handler; escape_routed_here still gives overlays first refusal.
+    let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) && !crate::ui_kit::Menu::any_open(ctx);
     // A click in the view's corner is for the dialog open this frame, or for none.
     let corner = app.viewport.corner.take();
     app.viewport.corner_ok = false;
@@ -6199,7 +6202,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     // Keyboard: Enter applies (from a value field, or with nothing focused), Esc cancels.
-    let (enter_free, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+    let enter_free = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    let esc = escape_pressed;
     let nothing_focused = ctx.memory(|m| m.focused().is_none());
     let canvas_enter = enter_free
         && ctx

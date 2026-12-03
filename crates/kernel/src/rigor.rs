@@ -145,12 +145,12 @@ impl crate::Body {
     }
 
     /// The body's SMLib form made from its record, its unchecked faces taken as built.
-    pub(crate) fn smlib_import(&self) -> solidcore_ops::isolated::Result<solidcore_ops::isolated::Brep> {
+    pub(crate) fn smlib_import(&self) -> solidcraft_smlib::Result<solidcraft_smlib::Brep> {
         let fast = self.unchecked_faces();
         if !fast.is_empty() {
             CARRIED.with(|c| c.set(true));
         }
-        solidcore_ops::isolated::Brep::from_record_unchecked(self.record(), true, &fast)
+        solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast)
     }
 
     /// Proves the body's unchecked faces, `faces` of them (record face indices) or every one,
@@ -185,8 +185,8 @@ impl crate::Body {
             }
         }
         crate::guard("prove unchecked faces", || {
-            let fresh = solidcore_ops::isolated::Brep::from_record_unchecked(self.record(), true, &fast)
-                .map_err(|e| crate::KernelError::smlib("SMLib", e))?;
+            let fresh =
+                solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast).map_err(|e| crate::KernelError::smlib("SMLib", e))?;
             let proofs = fresh.prove_unchecked(Some(&asked)).map_err(|e| crate::KernelError::smlib("SMLib", e))?;
             Ok(Proved { faces: proofs.into_iter().map(|(f, p)| (f, certainty(p))).collect() })
         })
