@@ -569,7 +569,7 @@ fn with(mut base: Value, extra: Value) -> Value {
     base
 }
 
-fn cell_grid_clip(s: &Session) -> Option<solidcore_record::cell_grid::Clip> {
+fn cell_grid_clip(s: &Session) -> Option<solidcraft_feature_cell_grid::data::Clip> {
     s.doc.features.iter().find_map(|f| match &f.kind {
         solidcraft_doc::FeatureKind::CellGrid { clip, .. } => Some(*clip),
         _ => None,
@@ -589,7 +589,7 @@ fn a_sketched_l_cell_cut_on_a_staggered_lattice_removes_exactly_its_volume() {
     sketched(&mut s, json!({"depth": 1.5})).unwrap();
     let expect = 100.0 * 100.0 * 3.0 - 25.0 * l_area() * 1.5;
     assert!((volume(&s) - expect).abs() < 1e-3, "{} vs {expect}", volume(&s));
-    assert_eq!(cell_grid_clip(&s), Some(solidcore_record::cell_grid::Clip::Whole), "a sketched cell defaults to whole");
+    assert_eq!(cell_grid_clip(&s), Some(solidcraft_feature_cell_grid::data::Clip::Whole), "a sketched cell defaults to whole");
 }
 
 #[test]
@@ -701,7 +701,7 @@ fn snap_is_refused_for_a_sketched_cell_and_free_is_allowed() {
         assert!(e.contains("snap") && e.contains("whole or free"), "{p}: {e}");
     }
     sketched(&mut s, json!({"depth": 1, "clip": "free"})).unwrap();
-    assert_eq!(cell_grid_clip(&s), Some(solidcore_record::cell_grid::Clip::Free));
+    assert_eq!(cell_grid_clip(&s), Some(solidcraft_feature_cell_grid::data::Clip::Free));
     // No cell of this lattice crosses the field's edge, so free keeps the same 25 whole cells.
     assert!((volume(&s) - (100.0 * 100.0 * 3.0 - 25.0 * l_area())).abs() < 1e-3, "{}", volume(&s));
 }
