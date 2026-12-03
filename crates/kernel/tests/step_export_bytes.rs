@@ -95,6 +95,13 @@ const NO_READ_BACK: &[&str] = &[];
 /// whole-turn cone faces that close on their seams beside a quarter line.
 /// `bent_strip_micrometre_cuts.step` is new (#22579): SolidCraft's export of a bent strip with two
 /// cuts, which the reader reads finer than the file states.
+/// Rational B-spline surfaces of revolution are now recognised on STEP import as exact analytic
+/// surfaces (`CYLINDRICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`) instead of remaining
+/// raw B-spline surfaces (#25511): `cylinder_nurbs.step` and `1721-closed-bspline-tube-face`
+/// export as `CYLINDRICAL_SURFACE`, `dome_nurbs.step` and `3880-nurbs-hemisphere-dome` export as
+/// `SPHERICAL_SURFACE`, `discord-2026-10-30-fillet.step`'s four toroidal fillet patches export as
+/// `TOROIDAL_SURFACE`, and `torus_ring_nurbs.step` takes the revolution-derived torus placement.
+/// Every one of the six reads back with identical face count and volume within 1e-6.
 /// Entries whose export's bytes differ only on macOS's math functions, beside the pinned values
 /// above: the reader's seam split now lands on the edge's own knot, and the pcurves made beside it
 /// carry macOS libm's rounding for these fixtures (on Linux the split solves within the export's
@@ -104,7 +111,7 @@ const NO_READ_BACK: &[&str] = &[];
 #[cfg(target_os = "macos")]
 #[rustfmt::skip]
 const DIGESTS_MACOS: &[(&str, &str)] = &[
-    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "710ec80508bae43a"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f4e545e6df232736"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "ef5f1b70be16e528"),
     ("tests/kernel-cases/import/258-cone-point-vertex/input.step", "4bcaf00c71d3beca"),
     ("tests/kernel-cases/import/258-cone-to-point/input.step", "e9765615a698856d"),
@@ -112,6 +119,7 @@ const DIGESTS_MACOS: &[(&str, &str)] = &[
     ("tests/step-conformance/cone_point.step", "0345ac19b0d17681"),
     ("tests/step-conformance/cone_point_vertex.step", "96c735326c578395"),
     ("tests/step-conformance/grooved_shaft.step", "e08ae1efaaae2696"),
+    ("tests/step-conformance/torus_ring_nurbs.step", "da19bc4c96521d68"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "31fdfe6a34c0efbc"),
     ("tests/step-regressions/hole_round_revolved.step", "1749e03c3c2f194a"),
     ("tests/step-regressions/rod_doubled_edge.step", "ef5f1b70be16e528"),
@@ -138,12 +146,12 @@ fn with_macos_digests(expected: Vec<(String, String)>) -> Vec<(String, String)> 
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "2b7d457b87394f2c"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "ca6fc53bccb81942"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "0cb877702d6d2640"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "fc69a5154f525f58"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "48265d82ba693827"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "d933f881bf7cd710"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "580fd86750a6eb21"),
-    ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "30a183e14f3b58b3"),
+    ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "fdd65baea04385f7"),
     ("tests/kernel-cases/import/2043-outer-bound-opposing-surface-sense/input.step", "d8c5f6b3ce4ea3cf"),
     ("tests/kernel-cases/import/258-cone-point-vertex/input.step", "be8c91bead2f5a20"),
     ("tests/kernel-cases/import/258-cone-to-point/input.step", "112fb1ed128b8863"),
@@ -153,7 +161,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/kernel-cases/import/3352-vertex-off-its-edge-curve/input.step", "5e6454bed8d85bc3"),
     ("tests/kernel-cases/import/3730-void-oriented-shell-false/input.step", "e461e3732a479928"),
     ("tests/kernel-cases/import/3880-cylinder-seam-edge/input.step", "183935caa3bdda17"),
-    ("tests/kernel-cases/import/3880-nurbs-hemisphere-dome/input.step", "2800a82d4a03a926"),
+    ("tests/kernel-cases/import/3880-nurbs-hemisphere-dome/input.step", "6d3e604e3fe966e6"),
     ("tests/kernel-cases/import/3963-closed-spline-edge-vertex-past-start/input.step", "3bc30242fa9c3a3f"),
     ("tests/kernel-cases/import/4005-cylinder-written-as-near-zero-cone/input.step", "6f13fdd4ff99c151"),
     ("tests/kernel-cases/import/4006-plane-written-as-cone-of-nearly-right-angle/input.step", "05c07f99a56d82c1"),
@@ -161,18 +169,18 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/cone_point_vertex.step", "bc4c5fab88085533"),
     ("tests/step-conformance/cylinder.step", "e4e777124e084560"),
     ("tests/step-conformance/cylinder_inch.step", "11564eb93051bc70"),
-    ("tests/step-conformance/cylinder_nurbs.step", "6927d8cc4a4aca60"),
+    ("tests/step-conformance/cylinder_nurbs.step", "58fd3cbedb9a4db8"),
     ("tests/step-conformance/cylinder_placed.step", "54916a649b258555"),
     ("tests/step-conformance/cylinder_seam.step", "fba8ee481853a674"),
     ("tests/step-conformance/cylinder_twice.step", "0d40e99e9e7e5d6d"),
     ("tests/step-conformance/dome.step", "054949758cf68925"),
-    ("tests/step-conformance/dome_nurbs.step", "400aef72aa5eead4"),
+    ("tests/step-conformance/dome_nurbs.step", "b6562ae5224b28da"),
     ("tests/step-conformance/far_cylinder.step", "dcaaaadcc9f0ef04"),
     ("tests/step-conformance/grooved_shaft.step", "83cb26c7776bcf55"),
     ("tests/step-conformance/plate_100_holes.step", "414bd143a34716e6"),
     ("tests/step-conformance/sheet_disc.step", "a88c4d5661255edc"),
     ("tests/step-conformance/tiny_pin.step", "e86130e9cc19deff"),
-    ("tests/step-conformance/torus_ring_nurbs.step", "25b37c2f5bf478a5"),
+    ("tests/step-conformance/torus_ring_nurbs.step", "c25cd0c7ff01c91b"),
     ("tests/step-conformance/washer.step", "490ba83889e1002f"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "7455340237d821cc"),
     ("tests/step-regressions/block_edge_off_its_face.step", "8e25cc9a701de87d"),
@@ -259,7 +267,7 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     // post-#20422 Linux digest.
     if name == "solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step" {
         assert_eq!(digest(&bytes), "5545d4ee93431803", "{name}: fixed input export changed");
-        return Some("ca6fc53bccb81942".to_string());
+        return Some("0cb877702d6d2640".to_string());
     }
     Some(digest(&bytes))
 }
