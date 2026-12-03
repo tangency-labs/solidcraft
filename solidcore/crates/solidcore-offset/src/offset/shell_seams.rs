@@ -928,7 +928,7 @@ mod tests {
             panic!("expected cone after turn");
         };
         let x = turned.rev().position().x_axis();
-        let angle = x.y.atan2(x.x).rem_euclid(2.0 * crate::math::PI);
+        let angle = crate::math::det::atan2(x.y, x.x).rem_euclid(2.0 * crate::math::PI);
         let want = 1.75 * crate::math::PI; // 315°
         assert!(
             (angle - want).abs() < 1e-3,
