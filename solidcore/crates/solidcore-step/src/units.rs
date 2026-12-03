@@ -84,7 +84,9 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
 
 /// The grams in mass unit `#id` (ISO 10303-41 `mass_unit`): an `SI_UNIT` of the gram with its
 /// prefix (a kilogram is 1000), or a `CONVERSION_BASED_UNIT` of a mass unit (a pound given as
-/// 0.45359237 kg). `None` for a unit that is not a mass, or one whose size cannot be read.
+/// 0.45359237 kg). The conversion factor's value and unit are read from its measure record (the
+/// record named `...MEASURE_WITH_UNIT` that holds them), whichever record a complex factor lists
+/// first. `None` for a unit that is not a mass, or one whose size cannot be read.
 pub fn grams(ex: &Exchange, id: u64) -> Option<f64> {
     grams_at(ex, id, 0)
 }
@@ -95,7 +97,8 @@ fn grams_at(ex: &Exchange, id: u64, depth: usize) -> Option<f64> {
         return (si.get(1).and_then(Param::as_enum) == Some("GRAM")).then(|| si_prefix(si.first()));
     }
     let cb = e.record("CONVERSION_BASED_UNIT")?;
-    let mp = ex.get(cb.get(1)?.as_ref_id()?)?.params();
+    let factor = ex.get(cb.get(1)?.as_ref_id()?)?;
+    let mp = &factor.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)?.params;
     let g = mp.first()?.as_f64()? * grams_at(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
     (g.is_finite() && g > 0.0).then_some(g)
 }

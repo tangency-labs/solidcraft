@@ -95,7 +95,10 @@ fn a_material_on_a_shape_aspect_is_about_its_solids() {
     let aspect = "#40=SHAPE_ASPECT('Pin','',#13,.F.);\n#41=PROPERTY_DEFINITION('','',#40);\n\
                   #42=SHAPE_REPRESENTATION('',(#22),#5);\n#43=SHAPE_DEFINITION_REPRESENTATION(#41,#42);\n";
     let ex = part(&(aspect.to_string() + &material(100, "#40", "Brass", "", "8500.", "#60") + KG_PER_M3));
-    assert_eq!(read(&ex), vec![Stated { target: Target::Items(vec![22]), name: Some("Brass".into()), density: Some(8.5) }]);
+    assert_eq!(
+        read(&ex),
+        vec![Stated { target: Target::Items { definition: Some(12), items: vec![22] }, name: Some("Brass".into()), density: Some(8.5) }]
+    );
 }
 
 /// A name with no density and a density with no name are each kept as given; a measure that is
@@ -125,4 +128,23 @@ fn what_is_not_a_material_is_not_read() {
                         #102=REPRESENTATION('density',(#101),#5);\n#103=PROPERTY_DEFINITION_REPRESENTATION(#100,#102);\n";
     let ex = part(&(density_only.to_string() + KG_PER_M3));
     assert_eq!(read(&ex), vec![Stated { target: Target::Definition(12), name: None, density: Some(2.7) }]);
+}
+
+/// A pound given by a complex conversion factor whose first record is not the measure (here a
+/// measure that is also a representation item, its records in the alphabetical order Part 21
+/// writes them): the value and unit are its `MEASURE_WITH_UNIT` record's, 0.4536 kg, so 2.0 lb/in³
+/// is 2 × 453.6 g over 2.54³ cm³ as with a simple factor.
+#[test]
+fn a_complex_conversion_factor_is_read_from_its_measure_record() {
+    let units = "#60=DERIVED_UNIT((#61,#62));\n#61=DERIVED_UNIT_ELEMENT(#65,1.);\n#62=DERIVED_UNIT_ELEMENT(#68,-3.);\n\
+                 #63=DIMENSIONAL_EXPONENTS(0.E0,1.E0,0.E0,0.E0,0.E0,0.E0,0.E0);\n\
+                 #64=( MASS_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(MASS_MEASURE(4.536E-1),#2) REPRESENTATION_ITEM('pound') );\n\
+                 #65=( CONVERSION_BASED_UNIT('POUND',#64) MASS_UNIT() NAMED_UNIT(#63) );\n\
+                 #66=DIMENSIONAL_EXPONENTS(1.E0,0.E0,0.E0,0.E0,0.E0,0.E0,0.E0);\n\
+                 #67=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54E1),#1);\n\
+                 #68=( CONVERSION_BASED_UNIT('INCH',#67) LENGTH_UNIT() NAMED_UNIT(#66) );\n";
+    let ex = part(&(material(100, "#12", "AMS4928", "Titanium 6-4", "2.0", "#60") + units));
+    let expected = 2.0 * 453.6 / (2.54 * 2.54 * 2.54);
+    let got = read(&ex).first().and_then(|s| s.density);
+    assert!(got.is_some_and(|d| (d - expected).abs() <= 1e-12 * expected), "{got:?} vs {expected}");
 }

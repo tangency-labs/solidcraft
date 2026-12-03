@@ -1287,12 +1287,21 @@ mod tests {
         let brass = Material { name: "Brass".into(), density: 8.5 };
         let text = bodies(vec![made("A", Some(&steel)), made("B", Some(&brass)), made("C", None)], &Header::default()).unwrap();
         let ex = p21::parse(&text).unwrap();
+        let definition = ex.entities.iter().find(|(_, e)| e.name() == "PRODUCT_DEFINITION").map(|(id, _)| *id).unwrap();
         let stated = read(&ex);
         assert_eq!(
             stated,
             vec![
-                Stated { target: Target::Items(vec![solid(&ex, "A")]), name: Some("Steel".into()), density: Some(7.85) },
-                Stated { target: Target::Items(vec![solid(&ex, "B")]), name: Some("Brass".into()), density: Some(8.5) },
+                Stated {
+                    target: Target::Items { definition: Some(definition), items: vec![solid(&ex, "A")] },
+                    name: Some("Steel".into()),
+                    density: Some(7.85)
+                },
+                Stated {
+                    target: Target::Items { definition: Some(definition), items: vec![solid(&ex, "B")] },
+                    name: Some("Brass".into()),
+                    density: Some(8.5)
+                },
             ]
         );
         // One unit for both densities.

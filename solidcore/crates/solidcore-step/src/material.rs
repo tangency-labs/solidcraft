@@ -33,8 +33,16 @@ const NAME: &str = "material property";
 pub enum Target {
     /// A part: its `PRODUCT_DEFINITION` (entity id), every body of it.
     Definition(u64),
-    /// Some of a part's solids: the items (entity ids) the `SHAPE_ASPECT`'s representations list.
-    Items(Vec<u64>),
+    /// Some of a part's solids: the `PRODUCT_DEFINITION` whose shape the `SHAPE_ASPECT` is of
+    /// (`None` when it is not of a part's shape), and the items (entity ids) the aspect's
+    /// representations list. The material is theirs where that part holds them, not where
+    /// another part shares them.
+    Items {
+        /// The part whose shape the aspect is of.
+        definition: Option<u64>,
+        /// The items the aspect's shape lists.
+        items: Vec<u64>,
+    },
 }
 
 /// A material a file states, by what it is about.
@@ -65,7 +73,10 @@ pub fn read(ex: &Exchange) -> Vec<Stated> {
         let target = match part(ex, of) {
             Some(definition) => Target::Definition(definition),
             None => match aspects.get(&of) {
-                Some(items) if !items.is_empty() => Target::Items(items.clone()),
+                Some(items) if !items.is_empty() => {
+                    let definition = ex.get(of).and_then(|e| e.record("SHAPE_ASPECT")).and_then(|a| a.get(2)).and_then(Param::as_ref_id);
+                    Target::Items { definition: definition.and_then(|d| part(ex, d)), items: items.clone() }
+                }
                 _ => continue,
             },
         };
