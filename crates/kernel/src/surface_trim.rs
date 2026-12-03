@@ -86,7 +86,7 @@ pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec
         let tool = crate::native::smlib_body(sheet)?;
         let parts = match target.split_sheet(&tool) {
             Ok(parts) => parts,
-            Err(solidcraft_smlib::Error::Refused(solidcore_ops::Error::CurveDoesNotCut)) => return Ok(None),
+            Err(solidcore_ops::isolated::Error::Refused(solidcore_ops::Error::CurveDoesNotCut)) => return Ok(None),
             Err(e) => return Err(KernelError::smlib("split sheet", e)),
         };
         let counts = crate::record::counts(&[body]);
@@ -210,7 +210,7 @@ pub(crate) fn stop_extension(long: &Body, original: &Body, inside: &[Vec3], targ
 
 /// A solidcore-ops stop run under this call's cancellation, its errors as this crate's.
 fn stopped<T>(name: &str, stop: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
-    match solidcraft_smlib::stop::token() {
+    match solidcore_ops::isolated::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, stop),
         None => stop(),
     }
@@ -267,14 +267,14 @@ pub fn trim_dropped_keep(body: &Body, plane: &Plane, curves: &[Vec<Seg2>], keep:
 /// A dropped-curve trim's refusal in the user's words: curves that divide no face, and what
 /// solidcore refuses with a reason of its own (a curve that lands on no face, a point to keep
 /// on a cut line); anything else as SMLib's failure.
-fn dropped_refusal(e: solidcraft_smlib::Error) -> KernelError {
+fn dropped_refusal(e: solidcore_ops::isolated::Error) -> KernelError {
     use solidcore_ops::Error as Ops;
     match e {
-        solidcraft_smlib::Error::Refused(Ops::CurveDoesNotCut) => KernelError::Invalid(
+        solidcore_ops::isolated::Error::Refused(Ops::CurveDoesNotCut) => KernelError::Invalid(
             "a sketch curve, projected along the surface's normal, doesn't divide the surface: each curve must close, reach the surface's edges or end on another curve"
                 .into(),
         ),
-        solidcraft_smlib::Error::Refused(Ops::Unsupported(why)) => KernelError::Invalid(why.to_string()),
+        solidcore_ops::isolated::Error::Refused(Ops::Unsupported(why)) => KernelError::Invalid(why.to_string()),
         e => KernelError::smlib("SMLib trim", e),
     }
 }
