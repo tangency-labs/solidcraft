@@ -11175,6 +11175,25 @@ fn ends_of_another_profile_are_left_out_with_the_reason() {
 }
 
 #[test]
+fn end_plate_inspect_lists_the_free_ends_that_fit() {
+    // A tube post and an I-beam post; EP-1 on the tube's top.
+    let mut s = two_posts(json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7}));
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top]}));
+    let id = r["feature"].as_u64().unwrap();
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    // The tube's bottom only: not its top (EP-1 has it) nor the beam's ends (another profile).
+    let fitting = r["fitting"].as_array().unwrap();
+    assert_eq!(fitting.len(), 1, "{r}");
+    assert_eq!(fitting[0]["body"], "Post", "{r}");
+    assert!(fitting[0]["point"][2].as_f64().unwrap().abs() < 1e-6, "{r}");
+    // The listed face is a pick the command takes.
+    let pick = json!({"body": fitting[0]["body"], "index": fitting[0]["index"], "face": fitting[0]["point"]});
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [pick]}));
+    assert_eq!(r["left_out"], json!([]), "{r}");
+}
+
+#[test]
 fn an_end_another_type_has_is_refused() {
     let mut s = capped_post(tube());
     let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);

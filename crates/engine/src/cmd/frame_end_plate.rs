@@ -3,7 +3,7 @@ use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::end_cap::Direction;
 use crate::schema::end_plate::{
-    ChamfersParams, EndPlateParams, EndPlateResult, InspectCheck, InspectEnd, InspectParams, InspectResult, LeftOut, PlateSide,
+    ChamfersParams, EndPlateParams, EndPlateResult, InspectCheck, InspectEnd, InspectFit, InspectParams, InspectResult, LeftOut, PlateSide,
 };
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -30,7 +30,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&INSPECT_CONTRACT)
         .output(output_schema_for::<InspectResult>)
-        .params("feature: id|name of an Endplate Connector; plate?: end|face (the plate the editor shows; face needs a face plate) → mark, variant (the profile and cut it fits), section: the profile's section on the end face in plate mm (outline first, then holes; from the first end that resolves), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text}]"),
+        .params("feature: id|name of an Endplate Connector; plate?: end|face (the plate the editor shows; face needs a face plate) → mark, variant (the profile and cut it fits), section: the profile's section on the end face in plate mm (outline first, then holes; from the first end that resolves), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text}], fitting: [{body, index, point}] (member end faces, as the design is now, that would fit and no Endplate Connector has yet; at most 256)"),
 ];
 
 /// The highest end number a pick may give.
@@ -42,6 +42,72 @@ fn picked_normal(plane: &PlaneRef) -> Option<Vec3> {
         PlaneRef::Face { plane, .. } => Some(plane.normal()),
         _ => None,
     }
+}
+
+/// The ends the Endplate Connectors have: an end is known by its member and which way its face
+/// looks along it.
+fn taken_ends(s: &Session) -> Vec<(String, end_cap::Member, Vec3)> {
+    s.doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::FrameEndPlate { mark, ends, .. } => {
+                Some(ends.iter().filter_map(|e| Some((mark.clone(), e.member.clone(), picked_normal(&e.plane)?))))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The planar faces looked at for [`fitting`], at most.
+const MAX_FITTING_FACES: usize = 4096;
+
+/// The frame member end faces, as the design is now, that would fit `variant` and that no
+/// Endplate Connector has yet (at most [`end_plate::MAX_ENDS`]): what the editor lights.
+fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
+    let st = s.model.state();
+    let vals = s.doc.evaluation_values();
+    let taken = taken_ends(s);
+    let mut out = Vec::new();
+    let mut looked = 0usize;
+    for b in &st.bodies {
+        let Some(source) = s.doc.feature(b.feature).filter(|f| matches!(f.kind, FeatureKind::FrameMember { .. })) else { continue };
+        let Ok(Some(line)) = frame::member_of_body(&s.doc, &st, source, &b.name) else { continue };
+        let member = end_cap::Member { feature: source.id.into(), line };
+        let Ok(axis) = end_cap::member_axis(&s.doc, &st, &member) else { continue };
+        let mesh = b.mesh();
+        for index in 0..b.body.face_count() {
+            // Faces along the member are never ends: only those across its line are tried.
+            let Some(face) = b.body.planar_face(index).filter(|pl| pl.normal().dot(axis).abs() > 1e-3) else { continue };
+            looked += 1;
+            if looked > MAX_FITTING_FACES || out.len() >= end_plate::MAX_ENDS {
+                return out;
+            }
+            let Some([p, q, r]) =
+                mesh.tri_face.iter().position(|f| *f as usize == index).and_then(|t| mesh.triangles.get(t)).and_then(|t| mesh.tri(t))
+            else {
+                continue;
+            };
+            let point = (p + q + r) / 3.0;
+            let Ok(plane) = super::sketch::face::capture(
+                s,
+                &json!({"face": [point.x, point.y, point.z], "body": b.name, "index": index}),
+                "frame.end_plate.inspect",
+            ) else {
+                continue;
+            };
+            let end = End { plane, member: member.clone(), number: 0 };
+            let Ok(fr) = end_plate::end_frame(&s.doc, &vals, s.active_component, &st, &end) else { continue };
+            let out_axis = fr.plane.normal();
+            let side = |n: Vec3| n.dot(out_axis) > 0.0;
+            if taken.iter().any(|(_, m, n)| *m == member && side(*n) == side(face.normal())) || end_plate::misfit(variant, &fr.variant).is_some() {
+                continue;
+            }
+            out.push(InspectFit { body: b.name.clone(), index, point: [point.x, point.y, point.z] });
+        }
+    }
+    out
 }
 
 /// `x` mm as an expression.
@@ -87,20 +153,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         Some(mark) => mark.to_string(),
         None => (1..).map(|n| format!("EP-{n}")).find(|m| !marks.contains(m)).unwrap_or_default(),
     };
-    // The ends other Endplate Connectors have: an end is known by its member and which way its
-    // face looks along it.
-    let taken: Vec<(String, end_cap::Member, Vec3)> = s
-        .doc
-        .features
-        .iter()
-        .filter_map(|f| match &f.kind {
-            FeatureKind::FrameEndPlate { mark, ends, .. } => {
-                Some(ends.iter().filter_map(|e| Some((mark.clone(), e.member.clone(), picked_normal(&e.plane)?))))
-            }
-            _ => None,
-        })
-        .flatten()
-        .collect();
+    let taken = taken_ends(s);
     let vals = s.doc.evaluation_values();
     // A redefine fits the ends to the type being edited: `timeline.redefine` leaves it in the
     // design suppressed, its ends and mark let go.
@@ -316,6 +369,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         frame::MemberProfile::Library { profile } => profile.resolve(|_, e, kind| s.doc.eval(e, kind)).map_err(doc_err)?.description(),
         frame::MemberProfile::Sketch { .. } => "Sketch profile".into(),
     };
+    let variant_fit = variant;
     let variant = if variant.tilt < 0.05f64.to_radians() {
         format!("{profile}, square cut")
     } else {
@@ -340,6 +394,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         section,
         ends: ends.iter().enumerate().map(|(i, e)| InspectEnd { number: e.number, body: built.get(&(2 * i)).cloned() }).collect(),
         checks,
+        fitting: fitting(s, variant_fit),
     };
     serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
 }

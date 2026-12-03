@@ -25,7 +25,9 @@
     "ui.end_plate.checks": "Checks",
     "ui.end_plate.left_out": "Pick {n} left out: {reason}",
     "error.end_plate_faces": "Pick at least one end face of a frame member",
-    "error.end_plate_unresolved": "End {ends} of this type is no longer on the model. Pick the end faces again"
+    "error.end_plate_unresolved": "End {ends} of this type is no longer on the model. Pick the end faces again",
+    "ui.end_plate.placed": "Plates",
+    "ui.end_plate.skipped": "{name} (skipped)"
   },
   "ja": {
     "cmd.frame.end_plate": "エンドプレート接合",
@@ -53,7 +55,9 @@
     "ui.end_plate.checks": "チェック",
     "ui.end_plate.left_out": "選択 {n} は除外されました: {reason}",
     "error.end_plate_faces": "フレーム部材の端面を少なくとも1つ選択してください",
-    "error.end_plate_unresolved": "このタイプの端 {ends} はモデル上にありません。端面を選び直してください"
+    "error.end_plate_unresolved": "このタイプの端 {ends} はモデル上にありません。端面を選び直してください",
+    "ui.end_plate.placed": "プレート",
+    "ui.end_plate.skipped": "{name}（スキップ）"
   },
   "zh": {
     "cmd.frame.end_plate": "端板连接",
@@ -81,7 +85,9 @@
     "ui.end_plate.checks": "检查",
     "ui.end_plate.left_out": "选择 {n} 未加入：{reason}",
     "error.end_plate_faces": "至少选择一个框架构件的端面",
-    "error.end_plate_unresolved": "此类型的端部 {ends} 已不在模型上。请重新选择端面"
+    "error.end_plate_unresolved": "此类型的端部 {ends} 已不在模型上。请重新选择端面",
+    "ui.end_plate.placed": "板",
+    "ui.end_plate.skipped": "{name}（已跳过）"
   },
   "de": {
     "cmd.frame.end_plate": "Kopfplattenanschluss",
@@ -109,7 +115,9 @@
     "ui.end_plate.checks": "Prüfungen",
     "ui.end_plate.left_out": "Auswahl {n} ausgelassen: {reason}",
     "error.end_plate_faces": "Mindestens eine Endfläche eines Rahmenprofils wählen",
-    "error.end_plate_unresolved": "Ende {ends} dieses Typs ist nicht mehr im Modell. Die Endflächen erneut wählen"
+    "error.end_plate_unresolved": "Ende {ends} dieses Typs ist nicht mehr im Modell. Die Endflächen erneut wählen",
+    "ui.end_plate.placed": "Platten",
+    "ui.end_plate.skipped": "{name} (ausgelassen)"
   },
   "ko": {
     "cmd.frame.end_plate": "엔드 플레이트 연결",
@@ -137,7 +145,9 @@
     "ui.end_plate.checks": "검사",
     "ui.end_plate.left_out": "선택 {n} 제외됨: {reason}",
     "error.end_plate_faces": "프레임 부재의 끝면을 하나 이상 선택하세요",
-    "error.end_plate_unresolved": "이 타입의 끝 {ends}이(가) 더 이상 모델에 없습니다. 끝면을 다시 선택하세요"
+    "error.end_plate_unresolved": "이 타입의 끝 {ends}이(가) 더 이상 모델에 없습니다. 끝면을 다시 선택하세요",
+    "ui.end_plate.placed": "플레이트",
+    "ui.end_plate.skipped": "{name} (건너뜀)"
   },
   "ar": {
     "cmd.frame.end_plate": "وصلة صفيحة طرفية",
@@ -165,7 +175,9 @@
     "ui.end_plate.checks": "الفحوص",
     "ui.end_plate.left_out": "الاختيار {n} مستبعد: {reason}",
     "error.end_plate_faces": "اختر وجهًا طرفيًا واحدًا على الأقل لعضو إطار",
-    "error.end_plate_unresolved": "الطرف {ends} من هذا النوع لم يعد في النموذج. اختر الأوجه الطرفية مرة أخرى"
+    "error.end_plate_unresolved": "الطرف {ends} من هذا النوع لم يعد في النموذج. اختر الأوجه الطرفية مرة أخرى",
+    "ui.end_plate.placed": "الصفائح",
+    "ui.end_plate.skipped": "{name} (متخطى)"
   },
   "he": {
     "cmd.frame.end_plate": "חיבור לוח קצה",
@@ -193,7 +205,9 @@
     "ui.end_plate.checks": "בדיקות",
     "ui.end_plate.left_out": "בחירה {n} לא נכללה: {reason}",
     "error.end_plate_faces": "בחרו לפחות פאת קצה אחת של רכיב מסגרת",
-    "error.end_plate_unresolved": "קצה {ends} של סוג זה כבר לא במודל. בחרו שוב את פאות הקצה"
+    "error.end_plate_unresolved": "קצה {ends} של סוג זה כבר לא במודל. בחרו שוב את פאות הקצה",
+    "ui.end_plate.placed": "לוחות",
+    "ui.end_plate.skipped": "{name} (דולג)"
   },
   "vi": {
     "cmd.frame.end_plate": "Liên kết tấm đầu",
@@ -221,6 +235,8 @@
     "ui.end_plate.checks": "Kiểm tra",
     "ui.end_plate.left_out": "Lựa chọn {n} bị bỏ qua: {reason}",
     "error.end_plate_faces": "Chọn ít nhất một mặt đầu của thanh khung",
-    "error.end_plate_unresolved": "Đầu {ends} của kiểu này không còn trên mô hình. Hãy chọn lại các mặt đầu"
+    "error.end_plate_unresolved": "Đầu {ends} của kiểu này không còn trên mô hình. Hãy chọn lại các mặt đầu",
+    "ui.end_plate.placed": "Tấm",
+    "ui.end_plate.skipped": "{name} (bỏ qua)"
   }
 }

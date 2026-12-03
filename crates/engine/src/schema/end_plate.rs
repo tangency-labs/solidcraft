@@ -168,6 +168,15 @@ pub struct InspectCheck {
     pub text: String,
 }
 
+/// A member end face that would fit the type and no Endplate Connector has yet: its body, face
+/// index and a point on it, as a pick in the view gives them.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectFit {
+    pub body: String,
+    pub index: usize,
+    pub point: [f64; 3],
+}
+
 /// What `frame.end_plate.inspect` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct InspectResult {
@@ -178,4 +187,6 @@ pub struct InspectResult {
     pub section: Vec<Vec<[f64; 2]>>,
     pub ends: Vec<InspectEnd>,
     pub checks: Vec<InspectCheck>,
+    /// The member ends that would fit and are free (at most 256): the editor lights them.
+    pub fitting: Vec<InspectFit>,
 }

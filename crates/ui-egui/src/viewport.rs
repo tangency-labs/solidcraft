@@ -8062,6 +8062,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.preview.rolled_back.hash(&mut h);
     app.preview.corner_hover().map(|_| (app.preview.key, app.preview.hovered_corner)).hash(&mut h);
     app.viewport.refused_ring.hash(&mut h);
+    crate::dialogs_end_plate::lit_ends(app).iter().map(|(body, face, _)| (body, face)).for_each(|end| end.hash(&mut h));
     // Where a Move dialog has moved its bodies; while its triad is dragged, only that it is.
     if crate::dialogs_move::dragging(app) {
         "dragging".hash(&mut h);
@@ -8822,17 +8823,42 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     // A face the modelling kernel refuses, while the window points at it: a ring round its edges
     // in the error colour, over the shading (and dimmed where the model hides it), like the
     // selection's outline.
+    // The face itself tinted (a face whose edges are two small circles still reads as one),
+    // `fill` the mesh the body is shaded with, `m` the one its edges are drawn from.
+    let ring = |sc: &mut GpuScene,
+                fill: &solidcraft_engine::geom::Mesh,
+                m: &solidcraft_engine::geom::Mesh,
+                face: usize,
+                ink: Color32,
+                k: f32,
+                width: f32| {
+        face_tris(sc, fill, face, c4(ink.gamma_multiply(0.35 * k)), false);
+        let hidden = sc.color(c4(ink.gamma_multiply(0.45 * k)));
+        let colours = EdgeColours { halo: sc.color(c4(ink.gamma_multiply(0.5 * k))), core: sc.color(c4(ink.gamma_multiply(k))), hidden };
+        for (ei, e) in m.edges.iter().enumerate() {
+            if m.edge_faces.get(ei).is_some_and(|f| f.iter().any(|x| *x as usize == face)) && m.edge_pickable(ei) {
+                edge_lines(sc, e, colours, width, &edge_normals(m, e));
+            }
+        }
+    };
     for (body, face) in &app.viewport.refused_ring {
         let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) else { continue };
-        // The face itself tinted (a face whose edges are two small circles still reads as one).
-        face_tris(&mut sc, &shown(b), *face, c4(t.error.gamma_multiply(0.35)), false);
-        let m = drawn_mesh(app, b);
-        let hidden = sc.color(c4(t.error.gamma_multiply(0.45)));
-        let colours = EdgeColours { halo: sc.color(c4(t.error.gamma_multiply(0.5))), core: sc.color(c4(t.error)), hidden };
-        for (ei, e) in m.edges.iter().enumerate() {
-            if m.edge_faces.get(ei).is_some_and(|f| f.iter().any(|x| *x as usize == *face)) && m.edge_pickable(ei) {
-                edge_lines(&mut sc, e, colours, 3.0, &edge_normals(&m, e));
-            }
+        ring(&mut sc, &shown(b), &drawn_mesh(app, b), *face, t.error, 1.0, 3.0);
+    }
+    // The member ends an open Endplate Connector editor would fit: the same ring in the
+    // selection's colour, fainter than a pick. Their faces are numbered as the preview built the
+    // design: on a body the preview stands in for (its member's other end has a plate now) the
+    // face is found again by its point, on the body as the model has it.
+    for (body, face, at) in crate::dialogs_end_plate::lit_ends(app) {
+        let Some(b) = st.body(&body).filter(|_| crate::viewport::body_shown(app, &body)) else { continue };
+        let face = if app.preview.effective_replaced().contains(&body) {
+            let at = solidcore_record::Vec3::new(at[0], at[1], at[2]);
+            (0..b.body.face_count()).find(|i| b.body.planar_face(*i).is_some_and(|pl| (at - pl.origin).dot(pl.normal()).abs() < 1e-6))
+        } else {
+            Some(face)
+        };
+        if let Some(face) = face {
+            ring(&mut sc, &shown(b), &drawn_mesh(app, b), face, t.sel_edge, 0.7, 2.0);
         }
     }
     // A face indicated by an explicit through-pick must be visible even behind an opaque wall.

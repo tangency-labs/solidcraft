@@ -189,6 +189,43 @@ fn shown_checks(inspect: &Value) -> Vec<(String, String)> {
     out
 }
 
+/// The type's plates, as (name, built): an end's plate body, or `<mark>.<number>` while that
+/// end is skipped.
+fn placed(inspect: &Value) -> Vec<(String, bool)> {
+    let mark = inspect["mark"].as_str().unwrap_or("");
+    let ends = inspect.get("ends").and_then(Value::as_array).into_iter().flatten();
+    ends.map(|e| match e["body"].as_str() {
+        Some(body) => (body.to_string(), true),
+        None => (format!("{mark}.{}", e["number"].as_u64().unwrap_or(0)), false),
+    })
+    .collect()
+}
+
+/// An end the view lights: its body, its face's index as the preview built the design, and a
+/// point on that face.
+pub(crate) type LitEnd = (String, usize, [f64; 3]);
+
+/// The faces of an inspect reply's `fitting` ends that aren't picked: what the view lights.
+fn fitting_faces(inspect: &Value, picked: &[Sel]) -> Vec<LitEnd> {
+    let fitting = inspect.get("fitting").and_then(Value::as_array).into_iter().flatten();
+    fitting
+        .filter_map(|f| {
+            let point = [f["point"].get(0)?.as_f64()?, f["point"].get(1)?.as_f64()?, f["point"].get(2)?.as_f64()?];
+            Some((f["body"].as_str()?.to_string(), usize::try_from(f["index"].as_u64()?).ok()?, point))
+        })
+        .filter(|(body, index, _)| !picked.iter().any(|s| matches!(s, Sel::Face { body: b, index: i, .. } if b == body && i == index)))
+        .collect()
+}
+
+/// The member ends the open Endplate Connector editor would fit and has not picked: the view
+/// lights them (`viewport::build_highlight`).
+pub(crate) fn lit_ends(app: &SolveApp) -> Vec<LitEnd> {
+    match app.dialog.as_ref().map(|d| (&d.kind, &d.inputs)) {
+        Some((Kind::EndPlate(EndPlate { inspect: Some(inspect), .. }), inputs)) => fitting_faces(inspect, crate::selection::items(inputs, 0)),
+        _ => Vec::new(),
+    }
+}
+
 pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[SelInput]) -> bool {
     // The preview's reply: the last good one stays while the next computes.
     if let Some(report) = app.preview.report.as_ref().filter(|r| r.get("mark").is_some()) {
@@ -213,6 +250,13 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[SelIn
         |i| format!("{} · {}", i["mark"].as_str().unwrap_or(""), i["variant"].as_str().unwrap_or("")),
     );
     value_row(ui, tr!(app, "ui.end_plate.type"), &ty);
+    if let Some(inspect) = &k.inspect {
+        let names: Vec<String> = placed(inspect)
+            .into_iter()
+            .map(|(name, built)| if built { name } else { tr!(app, "ui.end_plate.skipped", name = &name).to_string() })
+            .collect();
+        value_row(ui, tr!(app, "ui.end_plate.placed"), &names.join(", "));
+    }
     for line in &k.left_out {
         status_line(ui, line, StatusTone::Warning);
     }
@@ -457,6 +501,19 @@ mod tests {
         assert_eq!(shown.iter().filter(|(_, t)| t.starts_with("Hole")).count(), 9);
         assert_eq!(shown.iter().filter(|(_, t)| t.starts_with("Face plate: ")).count(), 10);
         assert!(shown.last().is_some_and(|(l, t)| l == "info" && t.starts_with("These checks are placeholders")));
+    }
+
+    #[test]
+    fn end_plate_lights_the_fitting_ends_not_picked_and_lists_its_plates() {
+        let inspect = json!({
+            "mark": "EP-1",
+            "ends": [{"number": 1, "body": "EP-1.1"}, {"number": 3, "body": null}],
+            "fitting": [{"body": "Post", "index": 1, "point": [0, 0, 0]}, {"body": "Post2", "index": 4, "point": [200, 0, 0]}],
+        });
+        let picked = [Sel::Face { body: "Post2".into(), index: 4, point: solidcore_record::Vec3::new(200.0, 0.0, 0.0) }];
+        assert_eq!(fitting_faces(&inspect, &picked), vec![("Post".to_string(), 1, [0.0, 0.0, 0.0])]);
+        assert_eq!(fitting_faces(&json!({}), &[]), vec![]);
+        assert_eq!(placed(&inspect), vec![("EP-1.1".to_string(), true), ("EP-1.3".to_string(), false)]);
     }
 
     #[test]
