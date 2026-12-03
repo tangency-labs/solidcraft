@@ -63,6 +63,7 @@ fn a_second_split_and_join_keep_the_offset_of_a_saved_body() {
     let script = dir.0.join("split-and-join.json");
     let saved = dir.0.join("joined.sc");
     let mut session = solidcraft_engine::Session::default();
+    session.execute("component.create", &json!({"name": "Part"})).unwrap();
     session.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
     let mut offset = solidcraft_engine::doc::IDENTITY;
     offset[3][0] = 30.0;
