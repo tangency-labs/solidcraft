@@ -801,17 +801,11 @@ pub trait OffsetExecutive<O> {
         let _ = face;
         false
     }
-    /// Not upstream (#24625): whether original vertex `vertex` is a vertex of a face of two
-    /// edges on an open face's plane whose offset is empty (`empty_lens::open_lens`);
-    /// `false` unless the adapter says so.
+    /// Not upstream (#24625): whether original vertex `vertex` is an end of an edge where an
+    /// open face's tangent step and another neighbour part (`open_lens::open_lens`); `false`
+    /// unless the adapter says so.
     fn is_open_lens_vertex(&self, vertex: O) -> bool {
         let _ = vertex;
-        false
-    }
-    /// Not upstream (#24625): whether original face `face` is such a face; `false` unless
-    /// the adapter says so.
-    fn is_open_lens_face(&self, face: O) -> bool {
-        let _ = face;
         false
     }
     /// Not upstream (#24992): whether original vertex `vertex` is one where a moved face's
@@ -5752,17 +5746,6 @@ impl OffsetGeometryCreation {
         if start == end
             || !executive.is_open_lens_vertex(start)
             || !executive.is_open_lens_vertex(end)
-        {
-            return Ok(None);
-        }
-        let mut faces = vec![brep.edgeuse_face(base_edgeuse)?];
-        if let Some(radial) = brep.edgeuse_radial(base_edgeuse)? {
-            faces.push(brep.edgeuse_face(radial)?);
-        }
-        if faces
-            .into_iter()
-            .flatten()
-            .any(|f| executive.is_open_lens_face(f))
         {
             return Ok(None);
         }

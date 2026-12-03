@@ -1413,15 +1413,6 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
-    fn is_open_lens_face(&self, face: Handle) -> bool {
-        match face.object {
-            Object::Topology(Arena::Original, EntityRef::Face(f)) => {
-                self.inner.open_lenses.contains(&f)
-            }
-            _ => false,
-        }
-    }
-
     fn is_eliminated_face(&self, face: Handle) -> bool {
         match face.object {
             Object::Topology(Arena::Original, EntityRef::Face(f)) => {

@@ -304,20 +304,16 @@ pub struct OffsetExecutive {
     /// Not upstream: the original faces of two edges whose offset is empty, their
     /// neighbours' offsets mated across them (`eliminate_empty_lenses`).
     pub(super) eliminated_lenses: BTreeSet<FaceId>,
-    /// Not upstream (#24625): the original faces of two edges on an open face's plane whose
-    /// offset is empty (`find_open_lenses`): their offsets are deleted.
-    pub(super) open_lenses: BTreeSet<FaceId>,
-    /// Not upstream (#24625): the vertices of those faces, where an edge of the open face's
-    /// neighbours ends at both its ends runs on across the lens: its offset is its whole
-    /// closed curve.
+    /// Not upstream (#24625): the ends of the edges where an open face's tangent step and
+    /// another neighbour part (`open_lens`): an edge of the open face's neighbours between two
+    /// of them runs on across the edge, its offset the whole of its closed curve.
     pub(super) open_lens_vertices: BTreeSet<VertexId>,
-    /// Not upstream (#24625): each of those faces, with its open face and its two neighbours:
-    /// the open face's edges with either neighbour run on across the lens, and those along a
-    /// tangent neighbour step down to it all round (`open_lens_steps`).
-    pub(super) open_lens_rings: Vec<(FaceId, FaceId, [FaceId; 2])>,
-    /// Not upstream (#24625): the source use pairs of the open face's tangent edges around a
-    /// lens on its plane whose offset is empty: their step is one ring along the whole
-    /// tangent circle, built once they are all known, not piece by piece.
+    /// Not upstream (#24625): each of those edges, with its open face and its two neighbours
+    /// (`rebuild_around_open_lenses`).
+    pub(super) open_lens_rings: Vec<(EdgeId, FaceId, [FaceId; 2])>,
+    /// Not upstream (#24625): the source use pairs of the open face's tangent edges beside
+    /// such an edge: their step is built with the stretch across it, once they are all known,
+    /// not piece by piece.
     pub(super) open_lens_steps: Vec<(EdgeuseId, EdgeuseId)>,
     /// Not upstream (#24992): the vertices where a moved face's boundary touches itself that
     /// a local operation keeps whole, the walls of both sides meeting the face's new surface at
@@ -396,7 +392,6 @@ impl OffsetExecutive {
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),
             dropped_ends: BTreeSet::new(),
-            open_lenses: BTreeSet::new(),
             open_lens_vertices: BTreeSet::new(),
             open_lens_rings: Vec::new(),
             open_lens_steps: Vec::new(),

@@ -2070,8 +2070,8 @@ impl OffsetExecutive {
                 )?;
             }
 
-            // (not upstream, #24625) a lens on the open face's plane whose offset is empty:
-            // the edges between its vertices run on across it, trimmed once its edges are
+            // (not upstream, #24625) an edge where an open face's tangent step and another
+            // neighbour part: the edges between its ends run on past it, trimmed once it is
             self.note_open_lenses(original, &open_lenses)?;
             for (edgeuse, radial) in after_open_lenses {
                 kernel.check_cancelled(OP_EXTENDED)?;
@@ -2151,8 +2151,8 @@ impl OffsetExecutive {
             // (not upstream) a face of two edges whose offset is empty is taken out, its
             // neighbours' offsets mated across it (the offset eliminates it)
             self.eliminate_empty_lenses(kernel, original, mark_type, &marked, notifications)?;
-            // (not upstream, #24625) round a lens on an open face's plane whose offset is
-            // empty, the offsets rebuilt with the circle it interrupted whole
+            // (not upstream, #24625) past an edge where an open face's tangent step and
+            // another neighbour part, the offsets rebuilt with the step carried on
             self.rebuild_around_open_lenses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since

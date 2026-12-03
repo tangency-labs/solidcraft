@@ -1,35 +1,44 @@
-//! Not upstream (#24625): the offset round a face on an open face's plane whose offset is
-//! empty, rebuilt with the circle it interrupted whole.
+//! Not upstream (#24625): an inset shell's step along a round tangent to an open face, carried
+//! on past an edge where the round's offset and another neighbour's part.
 //!
 //! Upstream: none (solidcore-native).
 //!
 //! | Rust | Upstream |
 //! |------|----------|
+//! | [`OffsetExecutive::open_lens_candidates`] | none |
+//! | [`OffsetExecutive::note_open_lenses`] | none |
 //! | [`OffsetExecutive::rebuild_around_open_lenses`] | none |
 //!
-//! **The event.** A face P on an open face O's plane, facing the other way, bounded by two
-//! runs of edges, one along a neighbour N1 tangent to O, one along another neighbour N2 (a
-//! boss's underside where the boss overhangs a round falling away from the top it stands on;
-//! `empty_lens::open_lens`), whose inset offset is empty (`note_open_lenses`). P's offset has
-//! no corners: the step down from O to N1's offset runs on under P all round the circle that
-//! O's edges with N1 and P's edge with N1 make, and O's edges with N2 close on themselves
-//! (their trim takes their whole curve, `whole_across_open_lens`): O's offset has two loops
-//! where O had one.
+//! **The event.** An open face O, a neighbour N1 tangent to it along their edges (a round on
+//! a top's edge; the shell steps down from O to N1's offset along them), and a neighbour N2
+//! that meets N1 along an edge E whose two ends A and B are where O, N1 and N2 meet, and only
+//! they (a boss on the top that crosses the round's tangent edge, its wall meeting the round).
+//! Where the shell moves N1 and N2 in by the wall, their offsets no longer meet: E has no
+//! offset (its two offsets part, `note_open_lenses`). The offset has no corner at A or B:
+//! the step from O down to N1's offset runs on past E along the tangent curve, and O's edges
+//! with N2 close on themselves (their trim takes their whole curve, `whole_across_open_lens`):
+//! O's offset has a loop more than O has. This is the "loops touch or cross" event of an
+//! offset (`docs/offset-and-shell.md` §5.1) at an opening: the tangent curve and N2's foot
+//! crossed in the input and are apart in the offset.
+//!
+//! **How it is decided.** From the topology (`open_lens`) and E's own mating: E's offsets
+//! were not mated, or both its trim's ends were the drops of A and B (no neighbour's offset
+//! reaches it at either end).
 //!
 //! **What is built.** Once every edge is mated (O's edges with N1 hold their step for this,
-//! `open_lens_steps`; P's offsets are gone, `eliminate_empty_lenses`):
-//! - O's offset rebuilt: its loop through the lens with O's edges with N1 and P's edges with
-//!   N1 in place of O's edges with N2, which make a loop of their own;
-//! - N1's offset rebuilt: its loop through the lens with those edges' arcs moved to N1's
-//!   offset (by the offset distance along O's normal, which is N1's along a tangent edge);
-//! - N2's offset rebuilt: its loop through the lens without P's edges with N2, O's edge with
-//!   N2 the whole of its closed curve;
-//! - the step: one face per arc, swept from the arc on O's plane down to its copy on N1's
-//!   offset, as the step along a tangent edge between an open face and a kept face is.
+//! `open_lens_steps`; O's edges with N2, held until E is decided, take their whole curves):
+//! - O's offset rebuilt: its loop through A and B with the tangent curve's stretch from A to
+//!   B in place of O's edges with N2, which make a loop of their own;
+//! - N1's offset rebuilt: E replaced by that stretch, and O's edges with N1 by their own
+//!   curves, moved to N1's offset (by the wall along O's normal, which is N1's along a
+//!   tangent edge);
+//! - N2's offset rebuilt without E;
+//! - the step: one face per stretch, swept from O's plane down to N1's offset, as the step
+//!   along a tangent edge between an open face and a kept face is.
 //!
 //! Each offset face is rebuilt on its own surface from its loops' curves
-//! (`make_face_with_curve_owners`), as a face whose loops cross is
-//! (`crossing_loops`), and takes the old face's places in the maps. The merge joins them.
+//! (`make_face_with_curve_owners`), as a face whose loops cross is (`crossing_loops`), and
+//! takes the old face's places in the maps. The merge joins them.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; every loop is bounded by its
 //! face's edge uses.
@@ -45,19 +54,21 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
-use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::offset::offset_geometry_creation::b_spline_with_nurb;
+use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
+use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::{delete_face_with_body_identity, DeleteFaceOptions};
 use crate::topology::brep::p7::{make_face_with_curve_owners, FaceCurvesInput};
 use crate::topology::edge::{self, NotificationStores, NotifyState};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::face::p2 as face2;
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "offset::offset_executive::open_lens";
 
@@ -77,7 +88,20 @@ struct Slot {
     /// The UV curve of the edge this slot's curve replaces, where it runs along a
     /// periodic surface's seam: the branch of its drop on that side is taken.
     near: Option<Curve>,
+    /// The whole of the closed curve the slot's edge lies on (an offset edge's), where it is
+    /// closed.
+    whole: Option<Curve>,
+    /// The points of the slot's edge's two vertices (an offset edge's), where its curve may
+    /// not reach them yet (an edge whose trim was held).
+    vertices: Option<[Point3; 2]>,
 }
+
+/// An offset face's loop as it stands: each edge use a slot, with the source edge it is the
+/// offset of.
+type OffsetLoop = Vec<(Slot, Option<EdgeId>)>;
+
+/// Each edge a rebuilt face was made with, and the source edge uses it stands for.
+type EdgeSources = Vec<(EdgeId, Vec<EdgeuseId>)>;
 
 /// The curve of edge `e` of `b` trimmed to the edge's interval.
 fn edge_arc(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Curve> {
@@ -150,8 +174,8 @@ fn carried_to_plane(k: &Kernel, c: &Curve, on: Point3, n: Vec3) -> Result<Curve>
     {
         return Err(SolidError::Unsupported {
             operation: OP,
-            reason: "an edge cut short by a lens on an open face's plane that is not straight is \
-                     not carried on to the plane yet",
+            reason: "an edge cut short past a parted edge that is not straight is not carried on \
+                     to the plane yet",
         });
     }
     let da = (a - on).dot(n);
@@ -160,7 +184,7 @@ fn carried_to_plane(k: &Kernel, c: &Curve, on: Point3, n: Vec3) -> Result<Curve>
     if run.abs() <= f64::EPSILON * (1.0 + da.abs().max(db.abs())) {
         return Err(SolidError::Unsupported {
             operation: OP,
-            reason: "an edge cut short by a lens on an open face's plane runs along the plane",
+            reason: "an edge cut short past a parted edge runs along the plane",
         });
     }
     // the point where the line through a and b meets the plane
@@ -188,10 +212,192 @@ fn between(faces: &[FaceId], a: FaceId, b: FaceId) -> bool {
     faces.len() == 2 && faces.contains(&a) && faces.contains(&b)
 }
 
+/// Not upstream (#24625): an edge where an open face's tangent step and another neighbour may
+/// part (see the module notes).
+pub(super) struct OpenLens {
+    /// The edge E.
+    pub(super) edge: EdgeId,
+    /// The open face.
+    pub(super) open: FaceId,
+    /// E's two ends.
+    pub(super) vertices: [VertexId; 2],
+    /// E's two faces.
+    pub(super) neighbours: [FaceId; 2],
+}
+
+impl OpenLens {
+    /// Whether `edge` of `original` runs between E's two ends and is not E: its trim waits
+    /// for E's to be decided.
+    pub(super) fn spans(&self, original: &Brep, edge: EdgeId) -> Result<bool> {
+        if edge == self.edge {
+            return Ok(false);
+        }
+        let (Some(a), Some(b)) = (
+            edge::start_vertex(original, edge)?,
+            edge::end_vertex(original, edge)?,
+        ) else {
+            return Ok(false);
+        };
+        Ok(a != b && self.vertices.contains(&a) && self.vertices.contains(&b))
+    }
+}
+
+/// The faces of `original` at vertex `v`, sorted, each once.
+fn faces_at(original: &Brep, v: VertexId) -> Result<Vec<FaceId>> {
+    let mut faces = vertex::faces(original, v)?;
+    faces.sort_unstable();
+    faces.dedup();
+    Ok(faces)
+}
+
+/// The plane face `f` of `b` lies on, by a point and its unit normal facing out of the body;
+/// `None` for a face on any other surface.
+fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+    let Some(surface) = face2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(None);
+    };
+    let (point, normal, _) = plane.is_planar();
+    let Ok(normal) = normal.unitize() else {
+        return Ok(None);
+    };
+    let Some(fu) = face2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let out = match eu::faceuse_orientation(b, fu)? {
+        OrientType::Same => normal,
+        _ => normal * -1.0,
+    };
+    Ok(Some((point, out)))
+}
+
+/// Edge `e` of `original` as an [`OpenLens`]: an open edge between two faces neither of which
+/// is in `open`, whose two ends are each where those two faces and one face of `open` on a
+/// plane meet, and only they, the same open face at both. `None` for any other edge.
+fn open_lens(original: &Brep, e: EdgeId, open: &[FaceId]) -> Result<Option<OpenLens>> {
+    let faces = edge::faces(original, e, None)?;
+    let [n1, n2] = faces.as_slice() else {
+        return Ok(None);
+    };
+    if n1 == n2 || open.contains(n1) || open.contains(n2) {
+        return Ok(None);
+    }
+    let (Some(a), Some(b)) = (
+        edge::start_vertex(original, e)?,
+        edge::end_vertex(original, e)?,
+    ) else {
+        return Ok(None);
+    };
+    if a == b {
+        return Ok(None);
+    }
+    let mut o = None;
+    for v in [a, b] {
+        let at = faces_at(original, v)?;
+        let others: Vec<FaceId> = at.iter().copied().filter(|f| f != n1 && f != n2).collect();
+        let ([one], 3) = (others.as_slice(), at.len()) else {
+            return Ok(None);
+        };
+        if !open.contains(one) || o.is_some_and(|o| o != *one) {
+            return Ok(None);
+        }
+        o = Some(*one);
+    }
+    let Some(o) = o else {
+        return Ok(None);
+    };
+    if outward_plane(original, o)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(OpenLens {
+        edge: e,
+        open: o,
+        vertices: [a, b],
+        neighbours: [*n1, *n2],
+    }))
+}
+
 impl OffsetExecutive {
-    /// Not upstream (#24625): rebuilds the offsets round every lens on an open face's plane
-    /// whose offset is empty (see the module notes). Run once every edge is mated and the
-    /// lenses' offsets are gone, before the loop gaps are closed.
+    /// Not upstream (#24625): the edges of `original` that may be [`OpenLens`]es, in an inset
+    /// shell, whose two faces both move: decided once they are mated (`note_open_lenses`).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    pub(super) fn open_lens_candidates(&self, original: &Brep) -> Result<Vec<OpenLens>> {
+        let mut found = Vec::new();
+        if !self.inset() || self.shell_faces().is_empty() {
+            return Ok(found);
+        }
+        let open = self.shell_faces().to_vec();
+        for e in bp1::edges(original, None)? {
+            let Some(lens) = open_lens(original, e, &open)? else {
+                continue;
+            };
+            if lens.neighbours.iter().any(|n| self.is_collapsed_face(*n)) {
+                continue;
+            }
+            found.push(lens);
+        }
+        Ok(found)
+    }
+
+    /// Not upstream (#24625): notes each of `candidates` whose two offsets part: E's offsets
+    /// were not mated, or both ends of its trim were the drops of its ends. Its ends and its
+    /// ring are kept for the edges between them and for the rebuild. Run once the candidates
+    /// are mated, before the edges between their ends.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    pub(super) fn note_open_lenses(
+        &mut self,
+        original: &Brep,
+        candidates: &[OpenLens],
+    ) -> Result<()> {
+        for lens in candidates {
+            let uses = edge::edgeuses(original, lens.edge, None, None)?;
+            let parted = uses.iter().all(|u| !self.mated_edgeuses.contains(u));
+            let [a, b] = lens.vertices;
+            let dropped = |v: VertexId| uses.iter().any(|u| self.dropped_ends.contains(&(*u, v)));
+            if !(parted || (dropped(a) && dropped(b))) {
+                continue;
+            }
+            self.open_lens_vertices.extend(lens.vertices);
+            self.open_lens_rings
+                .push((lens.edge, lens.open, lens.neighbours));
+        }
+        Ok(())
+    }
+
+    /// Not upstream (#24625): whether the edge of source uses `edgeuse` and `radial` lies
+    /// between the open face of a noted [`OpenLens`] and one of its neighbours.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    pub(super) fn around_open_lens(
+        &self,
+        original: &Brep,
+        edgeuse: EdgeuseId,
+        radial: EdgeuseId,
+    ) -> Result<bool> {
+        if self.open_lens_rings.is_empty() {
+            return Ok(false);
+        }
+        let (Some(a), Some(b)) = (eu::face(original, edgeuse)?, eu::face(original, radial)?) else {
+            return Ok(false);
+        };
+        Ok(self
+            .open_lens_rings
+            .iter()
+            .any(|(_, o, ns)| (a == *o && ns.contains(&b)) || (b == *o && ns.contains(&a))))
+    }
+
+    /// Not upstream (#24625): rebuilds the offsets round every noted [`OpenLens`] (see the
+    /// module notes). Run once every edge is mated, before the loop gaps are closed.
     ///
     /// # Errors
     ///
@@ -215,7 +421,7 @@ impl OffsetExecutive {
         &mut self,
         kernel: &mut Kernel,
         original: &mut Brep,
-        lens: FaceId,
+        lens: EdgeId,
         open: FaceId,
         neighbours: [FaceId; 2],
         notifications: &mut OffsetNotifications<'_>,
@@ -240,8 +446,8 @@ impl OffsetExecutive {
         } else {
             neighbours[0]
         };
-        let (on_open, out) = super::empty_lens::outward_plane(original, open)?
-            .ok_or_else(|| missing("open face not on a plane"))?;
+        let (on_open, out) =
+            outward_plane(original, open)?.ok_or_else(|| missing("open face not on a plane"))?;
         let down = out * (-self.offset_distance().abs());
 
         // the arcs round the circle on the open face's plane: the open face's edges with the
@@ -256,16 +462,15 @@ impl OffsetExecutive {
                 column_edges.insert(e);
             }
         }
-        let mut lens_arcs: BTreeSet<EdgeId> = BTreeSet::new();
-        let mut lens_column: BTreeSet<EdgeId> = BTreeSet::new();
-        for e in crate::topology::face::p4::edges(original, lens, None, false, None)? {
-            let fs = edge::faces(original, e, None)?;
-            if between(&fs, lens, tangent) {
-                lens_arcs.insert(e);
-            } else if between(&fs, lens, column) {
-                lens_column.insert(e);
-            }
-        }
+        let (Some(a), Some(b)) = (
+            edge::start_vertex(original, lens)?,
+            edge::end_vertex(original, lens)?,
+        ) else {
+            return Err(missing("edge without vertex"));
+        };
+        let gap = gap_between(kernel, original, &arc_edges, a, b)?;
+        let zero = Vec3::new(0.0, 0.0, 0.0);
+        let mut stretches: Vec<(EdgeId, Curve)> = Vec::new();
 
         // the open face's offset: the arcs, with the lens's in place of the column's edges,
         // and the column's edges a loop of their own
@@ -285,8 +490,9 @@ impl OffsetExecutive {
             for (slot, e) in slots {
                 match e {
                     Some(e) if arc_edges.contains(&e) => {
-                        let curve = edge_arc(kernel, original, e)?;
+                        let curve = piece_stretch(kernel, original, e, &slot, [a, b], zero)?;
                         let orientation = orient_like(kernel, &curve, &slot)?;
+                        stretches.push((e, curve.copy(kernel)?));
                         outer.push(Slot {
                             curve,
                             uv: None,
@@ -298,16 +504,16 @@ impl OffsetExecutive {
                         inner.push(slot);
                         if !lens_put {
                             lens_put = true;
-                            for &le in &lens_arcs {
-                                outer.push(Slot {
-                                    curve: edge_arc(kernel, original, le)?,
-                                    uv: None,
-                                    orientation: OrientType::Same,
-                                    sources: Vec::new(),
-                                    chain: true,
-                                    near: None,
-                                });
-                            }
+                            outer.push(Slot {
+                                curve: gap.copy(kernel)?,
+                                uv: None,
+                                orientation: OrientType::Same,
+                                sources: Vec::new(),
+                                chain: true,
+                                near: None,
+                                whole: None,
+                                vertices: None,
+                            });
                         }
                     }
                     _ => outer.push(slot),
@@ -316,31 +522,43 @@ impl OffsetExecutive {
             chain_orientations(kernel, &mut outer)?;
             o_loops.push(outer);
         }
+        if inner.len() > 1 {
+            inner = vec![whole_of(kernel, inner, original.tolerance())?];
+        }
         if inner.len() != 1 {
             return Err(SolidError::Unsupported {
                 operation: OP,
-                reason: "a lens on an open face's plane whose column side is more than one edge \
-                         of the open face is not built yet",
+                reason:
+                    "an open face whose edges with the neighbour across a parted edge are more \
+                         than one is not built yet",
             });
         }
         o_loops.push(inner);
         self.replace_offset_face(kernel, o_face, o_loops, notifications)?;
 
-        // the tangent neighbour's offset: the arcs moved down to it, the lens's ones included
+        // the tangent neighbour's offset: the arcs moved down to it, the stretch across E in
+        // E's place
         let t_face = self.offset_face_of(original, tangent)?;
         let mut t_loops = Vec::new();
         for slots in self.offset_loops(kernel, original, t_face)? {
             let mut out_slots = Vec::new();
             for (slot, e) in slots {
                 match e {
-                    Some(e) if arc_edges.contains(&e) || lens_arcs.contains(&e) => {
-                        let curve = moved(kernel, &edge_arc(kernel, original, e)?, down)?;
+                    Some(e) if arc_edges.contains(&e) => {
+                        let curve = piece_stretch(kernel, original, e, &slot, [a, b], down)?;
                         let orientation = orient_like(kernel, &curve, &slot)?;
                         out_slots.push(Slot {
                             curve,
                             uv: None,
                             orientation,
-                            chain: lens_arcs.contains(&e),
+                            ..slot
+                        });
+                    }
+                    Some(e) if e == lens => {
+                        out_slots.push(Slot {
+                            curve: moved(kernel, &gap, down)?,
+                            uv: None,
+                            chain: true,
                             ..slot
                         });
                     }
@@ -352,38 +570,30 @@ impl OffsetExecutive {
         }
         self.replace_offset_face(kernel, t_face, t_loops, notifications)?;
 
-        // the column neighbour's offset: without the lens's edges, the open face's edge whole,
-        // and its edges that ended on the lens's column side (at a vertex of the column's own,
-        // a seam's end, where the lens's offset cut them) carried on to the open face's plane
-        let mut lens_ends: BTreeSet<VertexId> = BTreeSet::new();
-        for &e in &lens_arcs {
-            lens_ends.extend(edge::start_vertex(original, e)?);
-            lens_ends.extend(edge::end_vertex(original, e)?);
-        }
-        let mut cut_on_lens: BTreeSet<VertexId> = BTreeSet::new();
-        for &e in &lens_column {
-            for v in [
-                edge::start_vertex(original, e)?,
-                edge::end_vertex(original, e)?,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if !lens_ends.contains(&v) {
-                    cut_on_lens.insert(v);
-                }
-            }
-        }
+        // the column neighbour's offset: without E, the open face's edges with it whole, and
+        // its edges that ended at a vertex of E's own (none where E runs from A to B alone)
+        // carried on to the open face's plane
+        let lens_column: BTreeSet<EdgeId> = [lens].into_iter().collect();
+        let cut_on_lens: BTreeSet<VertexId> = BTreeSet::new();
         let c_face = self.offset_face_of(original, column)?;
         let mut c_loops = Vec::new();
         for slots in self.offset_loops(kernel, original, c_face)? {
             let mut kept: Vec<Slot> = Vec::new();
+            let mut pieces: Vec<Slot> = Vec::new();
+            let mut pieces_at: Option<usize> = None;
             for (slot, e) in slots {
                 let Some(e) = e else {
                     kept.push(slot);
                     continue;
                 };
                 if lens_column.contains(&e) {
+                    continue;
+                }
+                if column_edges.contains(&e) {
+                    pieces.push(slot);
+                    if pieces_at.is_none() {
+                        pieces_at = Some(kept.len());
+                    }
                     continue;
                 }
                 let at_cut = [
@@ -405,6 +615,20 @@ impl OffsetExecutive {
                     kept.push(slot);
                 }
             }
+            if let Some(at) = pieces_at {
+                let one = if pieces.len() == 1 {
+                    pieces
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| missing("no piece"))?
+                } else {
+                    whole_of(kernel, pieces, original.tolerance())?
+                };
+                if at > kept.len() {
+                    return Err(missing("piece slot out of its loop"));
+                }
+                kept.insert(at, one);
+            }
             start_closed_curves_at_neighbours(kernel, &mut kept)?;
             c_loops.push(kept);
         }
@@ -412,8 +636,8 @@ impl OffsetExecutive {
 
         // the step: one face per arc, from the open face's plane down to the tangent
         // neighbour's offset
-        for &e in arc_edges.iter().chain(lens_arcs.iter()) {
-            let arc = edge_arc(kernel, original, e)?;
+        stretches.push((lens, gap));
+        for (e, arc) in stretches {
             let mut spline =
                 b_spline_with_nurb(kernel, &arc)?.ok_or_else(|| missing("arc with no B-spline"))?;
             let surface = Surface::from(BSplineSurface::create_linear_sweep(&mut spline, down)?);
@@ -461,7 +685,7 @@ impl OffsetExecutive {
         kernel: &mut Kernel,
         original: &Brep,
         g: FaceId,
-    ) -> Result<Vec<Vec<(Slot, Option<EdgeId>)>>> {
+    ) -> Result<Vec<OffsetLoop>> {
         let mut uses_by_loop = Vec::new();
         {
             let b = self
@@ -499,6 +723,21 @@ impl OffsetExecutive {
                     .ok_or_else(|| missing("no offset B-rep"))?;
                 let e = eu::edge(b, ou)?.ok_or_else(|| missing("offset edge use without edge"))?;
                 let curve = edge_arc(kernel, b, e)?;
+                let whole = match edge::curve(b, e)? {
+                    Some(c) => {
+                        let ivl = c.natural_interval();
+                        if c.is_closed(kernel, &ivl, b.tolerance())? {
+                            Some(c.copy(kernel)?)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                let vertices = match (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) {
+                    (Some(v0), Some(v1)) => Some([b.vertex(v0)?.point, b.vertex(v1)?.point]),
+                    _ => None,
+                };
                 eu3::get_or_create_uv_trim_curve(kernel, b, ou, false, false, true)?.status?;
                 let mut uv = eu::uv_trim_curve(b, ou)?
                     .0
@@ -514,6 +753,8 @@ impl OffsetExecutive {
                         sources,
                         chain: false,
                         near: None,
+                        whole,
+                        vertices,
                     },
                     source_edge,
                 ));
@@ -535,7 +776,7 @@ impl OffsetExecutive {
         let mut b = self
             .take_offset_brep()
             .ok_or_else(|| missing("no offset B-rep"))?;
-        let r = self.rebuild_face_in(kernel, &mut b, old, loops, notifications);
+        let r = rebuild_face_in(kernel, &mut b, old, loops, notifications);
         self.set_offset_brep(b);
         let (new_face, owned) = r?;
 
@@ -606,92 +847,126 @@ impl OffsetExecutive {
         r?;
         Ok(())
     }
+}
 
-    /// Builds in `b` the face on `old`'s surface with `loops`, dropping onto that surface
-    /// each slot's curve that has no UV curve; the face, and each edge made with the
-    /// source edge uses it stands for.
-    fn rebuild_face_in(
-        &mut self,
-        kernel: &mut Kernel,
-        b: &mut Brep,
-        old: FaceId,
-        loops: Vec<Vec<Slot>>,
-        notifications: &mut OffsetNotifications<'_>,
-    ) -> Result<(FaceId, Vec<(EdgeId, Vec<EdgeuseId>)>)> {
-        let surface = b
-            .face(old)?
-            .surface
-            .as_ref()
-            .ok_or_else(|| missing("offset face without surface"))?
-            .copy(kernel)?;
-        let uv_domain = b.face(old)?.uv_domain;
-        let tol = b.tolerance();
-        let mut input = FaceCurvesInput::default();
-        let mut curves_3d = Vec::new();
-        let mut uv_curves = Vec::new();
-        let mut sources = Vec::new();
-        for slots in loops {
-            input.loops.push(slots.len());
-            for slot in slots {
-                let uv = match slot.uv {
-                    Some(uv) => uv,
-                    None => {
-                        let ivl = slot.curve.natural_interval();
-                        let dropped = surface.drop_curve::<NoObject>(
-                            kernel,
-                            &uv_domain,
-                            &slot.curve,
-                            &ivl,
-                            tol,
-                            false,
-                            None,
-                            true,
-                        )?;
-                        nearest_branch(kernel, dropped.uv_curves, slot.near.as_ref())?
-                    }
-                };
-                curves_3d.push(Some(slot.curve));
-                uv_curves.push(uv);
-                input.orientations.push(slot.orientation);
-                sources.push(slot.sources);
-            }
-        }
-        input.curves_3d = Some(curves_3d);
-        input.uv_curves = Some(uv_curves);
-        let region = b.infinite_region();
-        let key_of = notifications.result_key_of;
-        let mut stores = NotificationStores {
-            records: &mut *notifications.records,
-            attributes: &mut *notifications.attributes,
-            key_of,
+/// The stretch of the curve of `original`'s edge `e` (an open face's edge along the tangent
+/// neighbour) that its offset `slot` stands for, moved by `shift`: at an end of `e` that is one
+/// of `lens_ends` the curve runs to that end (moved), at its other end to where `slot` ends
+/// there (its offset vertex, settled by the faces beside it). Each end is placed on the curve
+/// by its drop.
+///
+/// # Errors
+///
+/// Those of the drops, the trim and the move; [`SolidError::InvalidInput`] for an edge
+/// without its curve or vertices.
+fn piece_stretch(
+    k: &Kernel,
+    original: &Brep,
+    e: EdgeId,
+    slot: &Slot,
+    lens_ends: [VertexId; 2],
+    shift: Vec3,
+) -> Result<Curve> {
+    let c = edge::curve(original, e)?.ok_or_else(|| missing("edge without curve"))?;
+    let (Some(v0), Some(v1)) = (
+        edge::start_vertex(original, e)?,
+        edge::end_vertex(original, e)?,
+    ) else {
+        return Err(missing("edge without vertex"));
+    };
+    let (s0, s1) = match slot.vertices {
+        Some([p, q]) => (p, q),
+        None => ends(k, &slot.curve, OrientType::Same)?,
+    };
+    let mut params = Vec::new();
+    for v in [v0, v1] {
+        let at = original.vertex(v)?.point;
+        let target = if lens_ends.contains(&v) {
+            at
+        } else {
+            // the slot's vertex nearer the vertex's own place moved, brought back to the curve
+            let moved_at = at + shift;
+            let near = if s0.distance(moved_at) <= s1.distance(moved_at) {
+                s0
+            } else {
+                s1
+            };
+            near - shift
         };
-        let mut owners = Vec::new();
-        let made = NotifyState::from_kernel_stores(&mut stores).with_kernel_env(
-            kernel,
-            |kernel, env| {
-                make_face_with_curve_owners(
-                    kernel,
-                    b,
-                    region,
-                    input,
-                    surface,
-                    &uv_domain,
-                    OrientType::Same,
-                    Some(true),
-                    &|face| key_of(EntityRef::Face(face)),
-                    &mut owners,
-                    env,
-                )
-            },
+        let ivl = c.natural_interval();
+        let dropped = c.drop_point(
+            k,
+            &ivl,
+            target,
+            None,
+            f64::MAX,
+            None,
+            SolverOperation::Minimize,
         )?;
-        let face = made.face.ok_or_else(|| missing("no face made"))?;
-        let owned = owners
-            .into_iter()
-            .zip(sources)
-            .filter_map(|(o, s)| o.map(|e| (e, s)))
-            .collect();
-        Ok((face, owned))
+        if !dropped.success {
+            return Err(missing("a stretch's end does not drop onto its curve"));
+        }
+        params.push(dropped.parameter);
     }
+    let (lo, hi) = match params.as_slice() {
+        [p, q] => (p.min(*q), p.max(*q)),
+        _ => return Err(missing("a stretch without two ends")),
+    };
+    let mut stretch = c.copy(k)?;
+    let mut ivl = Extent1d::from_min_max(lo, hi);
+    stretch.trim(k, &mut ivl, TrimMode::Notify)?;
+    moved(k, &stretch, shift)
+}
+
+/// One slot for `pieces`, offset edges that lie on one closed curve (the column's edges with
+/// the open face, cut at a vertex of the column's own): that whole curve (an arc's whole
+/// circle, within `tol`), run the way the first piece runs, standing for all their sources.
+///
+/// # Errors
+///
+/// [`SolidError::Unsupported`] where the pieces' curve is not closed; those of the tangents.
+fn whole_of(k: &Kernel, pieces: Vec<Slot>, tol: f64) -> Result<Slot> {
+    let mut iter = pieces.into_iter();
+    let Some(first) = iter.next() else {
+        return Err(missing("no pieces"));
+    };
+    let whole = match first.whole.as_ref() {
+        Some(c) => Some(c.copy(k)?),
+        // an arc's whole circle
+        None => match first.curve.is_arc(k, 10, tol)? {
+            Some((frame, radius, _, _)) => Some(Curve::from(BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                radius,
+                0.0,
+                360.0,
+                NurbCircleParam::Quadratic,
+            )?)),
+            None => None,
+        },
+    };
+    let Some(whole) = whole else {
+        return Err(SolidError::Unsupported {
+            operation: OP,
+            reason: "an open face's edges with the neighbour across a parted edge do not lie \
+                     on one closed curve",
+        });
+    };
+    let orientation = orient_like(k, &whole, &first)?;
+    let mut sources = first.sources.clone();
+    for p in iter {
+        sources.extend(p.sources);
+    }
+    Ok(Slot {
+        curve: whole,
+        uv: None,
+        orientation,
+        sources,
+        chain: false,
+        near: first.near,
+        whole: None,
+        vertices: None,
+    })
 }
 
 /// The one UV curve of `branches`, a curve's drop onto a surface; where it drops to more
@@ -704,8 +979,8 @@ impl OffsetExecutive {
 fn nearest_branch(k: &Kernel, branches: Vec<Curve>, near: Option<&Curve>) -> Result<Curve> {
     let unsupported = || SolidError::Unsupported {
         operation: OP,
-        reason: "an arc round a lens on an open face's plane does not drop onto its offset \
-                 surface in one piece",
+        reason: "a stretch carried past a parted edge does not drop onto its offset surface \
+                 in one piece",
     };
     if branches.len() == 1 {
         return branches.into_iter().next().ok_or_else(unsupported);
@@ -726,6 +1001,122 @@ fn nearest_branch(k: &Kernel, branches: Vec<Curve>, near: Option<&Curve>) -> Res
         }
     }
     best.map(|(_, c)| c).ok_or_else(unsupported)
+}
+
+/// The stretch from `a` to `b` (E's ends) of the tangent curve that the open face's edges
+/// with the tangent neighbour, `arc_edges`, lie on: a straight segment where they are
+/// straight.
+///
+/// # Errors
+///
+/// [`SolidError::Unsupported`] where they are not straight (a circle's stretch is not
+/// built yet); those of the evaluations and of the segment's construction.
+fn gap_between(
+    k: &Kernel,
+    original: &Brep,
+    arc_edges: &BTreeSet<EdgeId>,
+    a: VertexId,
+    b: VertexId,
+) -> Result<Curve> {
+    let pa = original.vertex(a)?.point;
+    let pb = original.vertex(b)?.point;
+    let Some(&first) = arc_edges.iter().next() else {
+        return Err(missing(
+            "open face without edges along the tangent neighbour",
+        ));
+    };
+    let c = edge::curve(original, first)?.ok_or_else(|| missing("edge without curve"))?;
+    let tol = original.tolerance();
+    if c.is_line(k, 10, tol)?.is_none() {
+        return Err(SolidError::Unsupported {
+            operation: OP,
+            reason: "a step along a curved tangent edge carried on past an edge where the \
+                     offsets part is not built yet",
+        });
+    }
+    Ok(Curve::from(BSplineCurve::create_line_segment(3, pa, pb)?))
+}
+
+/// Builds in `b` the face on `old`'s surface with `loops`, dropping onto that surface
+/// each slot's curve that has no UV curve; the face, and each edge made with the
+/// source edge uses it stands for.
+fn rebuild_face_in(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    old: FaceId,
+    loops: Vec<Vec<Slot>>,
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<(FaceId, EdgeSources)> {
+    let surface = b
+        .face(old)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| missing("offset face without surface"))?
+        .copy(kernel)?;
+    let uv_domain = b.face(old)?.uv_domain;
+    let tol = b.tolerance();
+    let mut input = FaceCurvesInput::default();
+    let mut curves_3d = Vec::new();
+    let mut uv_curves = Vec::new();
+    let mut sources = Vec::new();
+    for slots in loops {
+        input.loops.push(slots.len());
+        for slot in slots {
+            let uv = if let Some(uv) = slot.uv {
+                uv
+            } else {
+                let ivl = slot.curve.natural_interval();
+                let dropped = surface.drop_curve::<NoObject>(
+                    kernel,
+                    &uv_domain,
+                    &slot.curve,
+                    &ivl,
+                    tol,
+                    false,
+                    None,
+                    true,
+                )?;
+                nearest_branch(kernel, dropped.uv_curves, slot.near.as_ref())?
+            };
+            curves_3d.push(Some(slot.curve));
+            uv_curves.push(uv);
+            input.orientations.push(slot.orientation);
+            sources.push(slot.sources);
+        }
+    }
+    input.curves_3d = Some(curves_3d);
+    input.uv_curves = Some(uv_curves);
+    let region = b.infinite_region();
+    let key_of = notifications.result_key_of;
+    let mut stores = NotificationStores {
+        records: &mut *notifications.records,
+        attributes: &mut *notifications.attributes,
+        key_of,
+    };
+    let mut owners = Vec::new();
+    let made =
+        NotifyState::from_kernel_stores(&mut stores).with_kernel_env(kernel, |kernel, env| {
+            make_face_with_curve_owners(
+                kernel,
+                b,
+                region,
+                input,
+                surface,
+                &uv_domain,
+                OrientType::Same,
+                Some(true),
+                &|face| key_of(EntityRef::Face(face)),
+                &mut owners,
+                env,
+            )
+        })?;
+    let face = made.face.ok_or_else(|| missing("no face made"))?;
+    let owned = owners
+        .into_iter()
+        .zip(sources)
+        .filter_map(|(o, s)| o.map(|e| (e, s)))
+        .collect();
+    Ok((face, owned))
 }
 
 /// Orients each slot of `slots` marked `chain` (a lens's arc put in a loop) so that it
@@ -811,6 +1202,8 @@ fn start_closed_curves_at_neighbours(k: &Kernel, slots: &mut Vec<Slot>) -> Resul
                         sources: slot.sources.clone(),
                         chain: false,
                         near: None,
+                        whole: None,
+                        vertices: None,
                     });
                 }
                 prev_end = Some(at);
