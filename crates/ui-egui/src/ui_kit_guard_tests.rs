@@ -1001,10 +1001,12 @@ mod checkbox_in_use {
             "config" => ui_kit::scope(ui, |ui| {
                 let id = ui.make_persistent_id("rule_editor");
                 ui.ctx().data_mut(|d| d.insert_persisted(id, true));
-                crate::dialogs_motion::rows(app, ui, editor, &mut []);
+                crate::dialogs_motion::window_rows(app, ui, editor);
             }),
             "appearance" => ui_kit::scope(ui, |ui| {
-                crate::dialogs_appearance::rows(app, ui, appearance, inputs, &mut Default::default());
+                crate::dialogs::tool_body::desktop_fields(ui, |host| {
+                    crate::dialogs_appearance::rows(app, host, appearance, inputs, &mut Default::default())
+                });
             }),
             "preferences" => crate::prefs::show(app, ui.ctx()),
             "menu" => {
@@ -1650,9 +1652,24 @@ struct ToolDefinitionGuard {
 
 impl<'ast> Visit<'ast> for ToolDefinitionGuard {
     fn visit_ident(&mut self, ident: &'ast syn::Ident) {
-        if named("egui ui_kit solidcraft_ui_kit kit render Painter Ui", ident) || (!self.controller && ident == "SolveApp") {
+        if named("egui ui_kit solidcraft_ui_kit kit Painter painter Ui", ident) || (!self.controller && named("render SolveApp", ident)) {
             self.violations.push(ident.to_string());
         }
+    }
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        if self.controller
+            && let Some(last) = path.segments.last()
+        {
+            let parent = path.segments.iter().rev().nth(1).map(|s| &s.ident);
+            // Shared number parsing is independent of the desktop control that uses it.
+            if last.ident == "parse_number" && parent.is_some_and(|p| p == "ui_kit") {
+                return;
+            }
+            if last.ident == "render" && parent.is_some_and(|p| p == "tool_form") || named("desktop_fields DesktopToolBody", &last.ident) {
+                self.violations.push(path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join("::"));
+            }
+        }
+        visit::visit_path(self, path);
     }
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         for expr in vec_fields(mac).into_iter().flatten() {
@@ -1706,37 +1723,173 @@ fn tool_panel_definitions_only_describe_fields() {
     }
 }
 
+/// Type bounds identify producers even when they live beside a viewport overlay or a manager window.
+struct PortableProducers<'a> {
+    dense: bool,
+    guard: &'a mut ToolDefinitionGuard,
+}
+
+impl PortableProducers<'_> {
+    fn check(&mut self, sig: &syn::Signature, body: &syn::Block) {
+        #[derive(Default)]
+        struct HasHost(bool);
+        impl<'ast> Visit<'ast> for HasHost {
+            fn visit_trait_bound(&mut self, bound: &'ast syn::TraitBound) {
+                self.0 |= bound.path.segments.last().is_some_and(|s| s.ident == "ToolBody");
+            }
+        }
+        let mut host = HasHost::default();
+        host.visit_signature(sig);
+        if host.0 || self.dense && sig.ident != "rows" {
+            self.guard.visit_signature(sig);
+            self.guard.visit_block(body);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for PortableProducers<'_> {
+    fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
+        if !test_only(&module.attrs) {
+            visit::visit_item_mod(self, module);
+        }
+    }
+    fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
+        if !test_only(&function.attrs) {
+            self.check(&function.sig, &function.block);
+        }
+    }
+    fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
+        if !test_only(&function.attrs) {
+            self.check(&function.sig, &function.block);
+        }
+    }
+}
+
 #[test]
 fn complete_tool_bodies_are_independent_of_desktop_widgets() {
+    let mut files = Vec::new();
+    source_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), "", &mut files);
+    for (path, relative) in files {
+        if !relative.ends_with(".rs") || relative.ends_with("_tests.rs") || relative == "dialogs/tool_body/desktop.rs" {
+            continue;
+        }
+        let source = std::fs::read_to_string(path).unwrap();
+        if !source.contains("ToolBody") {
+            continue;
+        }
+        let module = syn::parse_file(&source).unwrap();
+        let mut guard = ToolDefinitionGuard { controller: true, ..Default::default() };
+        if relative == "dialogs/tool_body.rs" {
+            guard.visit_file(&module);
+        } else {
+            PortableProducers { dense: relative == "dialogs_dense.rs", guard: &mut guard }.visit_file(&module);
+        }
+        assert!(guard.violations.is_empty(), "{relative}: desktop widgets in a portable tool body: {:?}", guard.violations);
+    }
+
     let mut guard = ToolDefinitionGuard { controller: true, ..Default::default() };
-    guard.visit_file(&syn::parse_file(include_str!("dialogs/tool_body.rs")).unwrap());
-    for (source, producer) in [
-        (include_str!("dialogs_capture.rs"), "fields"),
-        (include_str!("dialogs_parts.rs"), "fields"),
-        (include_str!("dialogs_sheet.rs"), "flange_fields"),
-    ] {
+    let mut scan = PortableProducers { dense: false, guard: &mut guard };
+    scan.visit_file(&syn::parse_quote! {
+        fn good(host: &mut impl ToolBody) { tool_body::render(host, fields); }
+        fn viewport(ui: &mut Ui) { ui.painter(); }
+        fn bad<H: ToolBody>(host: &mut H) { crate::tool_form::render(ui, fields); ctx.painter(); }
+    });
+    assert_eq!(guard.violations, ["crate::tool_form::render", "painter"]);
+}
+
+/// Only the manager windows and native resource preparation can receive the desktop context
+/// before the command routes to its complete description.
+#[test]
+fn desktop_tool_panels_route_to_the_complete_description() {
+    #[derive(Default)]
+    struct Calls {
+        paths: Vec<String>,
+        desktop: Vec<String>,
+    }
+    impl<'ast> Visit<'ast> for Calls {
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(p) = &*call.func {
+                let name = p.path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join("::");
+                if call.args.iter().any(|arg| matches!(arg, syn::Expr::Path(p) if p.path.is_ident("ui") || p.path.is_ident("ctx"))) {
+                    self.desktop.push(name.clone());
+                }
+                self.paths.push(name);
+            }
+            visit::visit_expr_call(self, call);
+        }
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            if matches!(call.receiver.as_ref(), syn::Expr::Path(p) if p.path.is_ident("ui") || p.path.is_ident("ctx")) {
+                self.desktop.push(call.method.to_string());
+            }
+            visit::visit_expr_method_call(self, call);
+        }
+    }
+    let calls = |source: &str, function: &str| {
         let module = syn::parse_file(source).unwrap();
-        let fields = module
+        let mut calls = Calls::default();
+        let f = module
             .items
             .iter()
-            .find_map(|item| match item {
-                syn::Item::Fn(f) if f.sig.ident == producer => Some(f),
+            .find_map(|i| match i {
+                syn::Item::Fn(f) if f.sig.ident == function => Some(f),
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("missing {producer}"));
-        guard.visit_item_fn(fields);
+            .unwrap();
+        calls.visit_block(&f.block);
+        calls
+    };
+    assert!(calls(include_str!("dialogs.rs"), "show").paths.iter().any(|p| p == "dense::rows"));
+    let bridge = calls(include_str!("dialogs_dense.rs"), "rows");
+    assert!(bridge.paths.iter().any(|p| p == "super::tool_body::describe"));
+    for call in bridge.desktop {
+        assert!(
+            matches!(
+                call.as_str(),
+                "crate::dialogs_parts::prepare_preview"
+                    | "crate::dialogs_save_mesh::prepare_images"
+                    | "crate::dialogs_motion::window_rows"
+                    | "crate::material_editor::rows"
+                    | "error_rows"
+                    | "super::tool_body::DesktopToolBody::new"
+                    | "crate::tool_form::groups::stack"
+                    | "body"
+            ),
+            "native tool bypass: {call}"
+        );
     }
-    assert!(guard.violations.is_empty(), "complete bodies must present their fields through ToolBody: {:?}", guard.violations);
+}
 
-    guard.visit_file(&syn::parse_quote!(
-        use crate::ui_kit as widgets;
-        fn flange_fields(ui: &mut egui::Ui) {
-            render(ui, fields);
+/// File > Package uses the same production dispatch on a host with no desktop context.
+#[test]
+fn package_tool_description_drives_export_options_without_desktop_widgets() {
+    use crate::dialogs::tool_body::{Picks, ToolBody, describe};
+    use solidcraft_panel_layout::form::{Element, Field};
+
+    struct ExportBody;
+    impl ToolBody for ExportBody {
+        fn picks(&mut self, picks: Picks<'_>) {
+            assert!(picks.inputs().is_empty());
         }
-    ));
-    for forbidden in ["ui_kit", "egui", "Ui", "render"] {
-        assert!(guard.violations.iter().any(|id| id == forbidden), "missed {forbidden}");
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                match (field.id, field.element) {
+                    ("keep_history", Element::Toggle(_, enabled)) => *enabled = false,
+                    ("package_body:Cube", Element::Choice { selected, .. }) => *selected = 1,
+                    _ => {}
+                }
+            }
+        }
     }
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.run("solid.box", serde_json::json!({"length":10,"width":10,"height":10,"body_name":"Cube"})).unwrap();
+    crate::toolbar::run_file_row(&mut app, "package");
+    let mut dialog = app.dialog.take().unwrap();
+    describe(&mut app, &mut dialog, &mut ExportBody);
+    let crate::dialogs::Kind::Package(form) = &dialog.kind else { panic!("expected Package") };
+    assert_eq!(
+        crate::dialogs_package::params(form, "assembly.sc"),
+        serde_json::json!({"path":"assembly.sc","keep_history":false,"as_mesh":["Cube"]})
+    );
 }
 
 const WINDOW_BODIES: &str = "render_workspace render_ui/ drawing_workspace forms_prototype/ params_dialog params_named
@@ -1861,6 +2014,7 @@ impl<'ast> Visit<'ast> for ReferenceEditors {
                 }
             }
             Expr::ForLoop(f) => self.in_references |= Self::collection(&f.expr),
+            Expr::MethodCall(m) if self.in_references && m.method == "show" => self.at_output = true,
             Expr::MethodCall(m) if named("map filter_map for_each", &m.method) && Self::collection(&m.receiver) => {
                 self.in_references = true;
                 for arg in &m.args {
@@ -1907,7 +2061,10 @@ fn editable_selection_references_require_cards() {
     let naked = syn::parse_quote!(overrides.iter_mut().map(|o| Field::choice("type", "Type", &mut o.kind, kinds)));
     let read_only = syn::parse_quote!(picks.iter().map(|p| Field::value(&p.key, "Body", &p.name)));
     let card = syn::parse_quote!(picks.iter_mut().map(|p| Field::reference_card(id, title, icon, true, children)));
-    let cases = [(source, 1), (naked, 1), (read_only, 0), (card, 0)];
+    let host = syn::parse_quote!(for pick in &input.items {
+        host.show([Field::toggle("flip", "Flip", &mut pick.flip)]);
+    });
+    let cases = [(source, 1), (host, 1), (naked, 1), (read_only, 0), (card, 0)];
     for (expr, expected) in cases {
         let mut check = ReferenceEditors::default();
         check.visit_expr(&expr);

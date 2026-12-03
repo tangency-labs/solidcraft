@@ -4,7 +4,8 @@
 //! rule on the list. OK sends the list as `solid.combine`'s `placement`, with a rule whose two
 //! references are picked but not yet added; the preview shows the tool where the rules put it.
 
-use crate::tool_form::{Accessory, Content, Field, render};
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::{Accessory, Content, Field};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::CombineConstraint;
 use solidcraft_engine::doc::joints::Constraint;
@@ -115,7 +116,7 @@ fn rule_label(i: usize, rule: &Value) -> String {
 /// True when Enter was pressed in a value.
 pub(crate) fn rows(
     app: &SolveApp,
-    ui: &mut egui::Ui,
+    host: &mut impl ToolBody,
     f: &mut PlacementForm,
     inputs: &mut Vec<SelInput>,
     active: &mut usize,
@@ -166,7 +167,7 @@ pub(crate) fn rows(
             fields.push(if *warn { Field::warning("freedom", text) } else { Field::hint("freedom", text) }.target("dialog:combine_freedom"));
         }
     }
-    let enter = render(ui, [Field::section("combine_placement", tr!("ui.combine_placement"), was_on, fields)]);
+    let enter = render(host, [Field::section("combine_placement", tr!("ui.combine_placement"), was_on, fields)]);
     let shown = f.on && one;
     let had = inputs.iter().any(|i| i.label == TOOL_REFERENCE);
     drafts.pick(inputs, active, TOOL_REFERENCE, SNAPS, shown);

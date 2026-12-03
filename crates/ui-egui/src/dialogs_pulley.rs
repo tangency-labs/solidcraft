@@ -2,9 +2,9 @@
 //! command (`pulley.insert`) checks the sizes; the dialog only reads its fields.
 use crate::{
     SolveApp,
-    dialogs::Kind,
+    dialogs::{Kind, tool_body::ToolBody},
     selection::SelInput,
-    tool_form::{Field, render},
+    tool_form::Field,
 };
 use serde_json::{Value, json};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -43,10 +43,10 @@ pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     (id == "pulley.insert").then(|| (Kind::Pulley(Pulley::default()), Vec::new()))
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Pulley) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Pulley) -> bool {
     let was = k.profile;
     let names: Vec<&str> = PROFILES.iter().map(|p| p.1).collect();
-    let mut enter = render(ui, [Field::choice("pulley_profile", tr!(app, "ui.pulley.profile"), &mut k.profile, &names)]);
+    let mut enter = host.show([Field::choice("pulley_profile", tr!(app, "ui.pulley.profile"), &mut k.profile, &names)]);
     // A new profile brings its own belt width, unless one was typed.
     if k.profile != was
         && let (Some(old), Some(new)) = (PROFILES.get(was), PROFILES.get(k.profile))
@@ -56,29 +56,20 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Pulley) -> bool {
     }
     let doc = &app.session.doc;
     let eval = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
-    enter |= render(
-        ui,
-        [Field::control(
-            "teeth",
-            crate::tool_form::Control::Count { label: tr!(app, "ui.pulley.teeth"), value: &mut k.teeth, range: 10..=200, evaluate: &eval },
-        )],
-    );
-    enter |= render(
-        ui,
-        [
-            Field::positive("pulley_belt_width", tr!(app, "ui.pulley.belt_width"), &mut k.belt_width, ""),
-            Field::toggle("pulley_flanges", tr!(app, "ui.pulley.flanges"), &mut k.flanges),
-            Field::toggle("pulley_bore", tr!(app, "ui.pulley.bore"), &mut k.bore),
-        ],
-    );
+    enter |= host.show([Field::control(
+        "teeth",
+        crate::tool_form::Control::Count { label: tr!(app, "ui.pulley.teeth"), value: &mut k.teeth, range: 10..=200, evaluate: &eval },
+    )]);
+    enter |= host.show([
+        Field::positive("pulley_belt_width", tr!(app, "ui.pulley.belt_width"), &mut k.belt_width, ""),
+        Field::toggle("pulley_flanges", tr!(app, "ui.pulley.flanges"), &mut k.flanges),
+        Field::toggle("pulley_bore", tr!(app, "ui.pulley.bore"), &mut k.bore),
+    ]);
     if k.bore {
-        enter |= render(
-            ui,
-            [
-                Field::positive("pulley_bore_diameter", tr!(app, "ui.pulley.bore_diameter"), &mut k.bore_diameter, ""),
-                Field::positive("pulley_bore_offset", tr!(app, "ui.pulley.bore_offset"), &mut k.bore_offset, ""),
-            ],
-        );
+        enter |= host.show([
+            Field::positive("pulley_bore_diameter", tr!(app, "ui.pulley.bore_diameter"), &mut k.bore_diameter, ""),
+            Field::positive("pulley_bore_offset", tr!(app, "ui.pulley.bore_offset"), &mut k.bore_offset, ""),
+        ]);
     }
     enter
 }

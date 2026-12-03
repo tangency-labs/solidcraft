@@ -5,7 +5,6 @@ use crate::{
     weld_panel::{Face, Picks, WeldPanelEvent, WeldPanelState},
 };
 use serde_json::{Value, json};
-use solidcraft_theme::Tokens;
 
 #[derive(Clone, Debug, Default)]
 pub struct WeldDialog {
@@ -133,10 +132,10 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
 }
 
 /// The shared tool host owns placement, keyboard routing, validation and actions.
-pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::dialogs::tool_body::ToolBody) {
     if let Kind::Weld(state) = &mut d.kind {
         state.panel.number = next_number(app);
-        let requested = crate::weld_panel::show_body(ui, &mut state.panel, &Tokens::get());
+        let requested = crate::weld_panel::show_body(host, &mut state.panel);
         event(app, d, requested);
     }
 }

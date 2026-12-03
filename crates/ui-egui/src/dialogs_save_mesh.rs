@@ -15,10 +15,11 @@
 //! for a program and adds it at the top; "Custom…" itself is never the selection. Pressing Delete
 //! over a program the user added removes it.
 
+use crate::dialogs::tool_body::ToolBody;
 use crate::selection::SelectionExt as _;
 #[cfg(test)]
 use crate::tool_form::fitted;
-use crate::tool_form::{Accessory, CatalogItem, Field, register_image, render};
+use crate::tool_form::{Accessory, CatalogItem, Field, register_image};
 use std::collections::{BTreeMap, HashMap};
 
 #[cfg(test)]
@@ -416,7 +417,7 @@ fn preselect_format(k: &mut SaveMesh, entries: &[Entry], remembered: &BTreeMap<S
 
 /// Send to Slicer's Format row: the formats the chosen slicer takes. A slicer that takes one
 /// format only has no row.
-fn send_format_row(app: &SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
+fn send_format_row(app: &SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
     let target = app.slicer_menu.entries().into_iter().find(|e| e.key == k.slicer).map(|e| e.slicer.target());
     let offered = offered_formats(target);
     if offered.len() < 2 {
@@ -425,13 +426,10 @@ fn send_format_row(app: &SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
     let labels: Vec<&str> = offered.iter().map(|f| f.0).collect();
     let mut i = offered.iter().position(|f| f.1 == k.send_format).unwrap_or(0);
     let policy = policy_send_format(format_policy(app), &k.slicer, &app.slicer_menu.entries());
-    render(
-        ui,
-        [Field::accessory(
-            "format_policy",
-            Accessory::Managed { locked: policy.is_some(), children: vec![Field::choice("sm_format", "Format", &mut i, &labels)] },
-        )],
-    );
+    host.show([Field::accessory(
+        "format_policy",
+        Accessory::Managed { locked: policy.is_some(), children: vec![Field::choice("sm_format", "Format", &mut i, &labels)] },
+    )]);
     if let Some(f) = policy.or_else(|| offered.get(i).map(|f| f.1)) {
         k.send_format = f.to_string();
     }
@@ -464,57 +462,8 @@ fn preselect(app: &SolveApp, k: &mut SaveMesh) {
     }
 }
 
-/// The rows after the Bodies input; true when Enter was pressed in a field.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mut [SelInput]) -> bool {
-    if k.open {
-        sync_print_face(app, k, inputs);
-    }
-    // One row each: the two side by side do not fit the dialog's width.
-    let (mut all, mut visible) = (false, false);
-    render(
-        ui,
-        [
-            Field::action("all_bodies", "ui.save_mesh.select_all_bodies", true, &mut all),
-            Field::action("visible_bodies", "ui.save_mesh.select_visible_bodies", true, &mut visible),
-        ],
-    );
-    if (all || visible)
-        && let Some(input) = inputs.first_mut()
-    {
-        input.items = body_picks(app, visible);
-    }
-    if !k.open {
-        // An organization's MeshExportFormat and MeshExportQuality policies set these.
-        // Greyed out and noted; a pick in a locked row changes nothing.
-        let (format_locked, quality_locked) = (app.policy.locks("save_mesh_format"), app.policy.locks("save_mesh_quality"));
-        let (mut format, mut quality) = (k.format, k.quality);
-        render(
-            ui,
-            [
-                Field::accessory(
-                    "format_policy",
-                    Accessory::Managed {
-                        locked: format_locked,
-                        children: vec![Field::choice("sm_format", "Format", &mut format, &FORMATS.map(|f| f.0))],
-                    },
-                ),
-                Field::accessory(
-                    "quality_policy",
-                    Accessory::Managed {
-                        locked: quality_locked,
-                        children: vec![Field::choice("sm_quality", "Quality", &mut quality, &QUALITIES.map(|q| q.0))],
-                    },
-                ),
-            ],
-        );
-        if !format_locked {
-            k.format = format;
-        }
-        if !quality_locked {
-            k.quality = quality;
-        }
-        return false;
-    }
+/// Refresh installed slicers on opening and consume a custom-program selection once.
+fn prepare_menu(app: &mut SolveApp, k: &mut SaveMesh) {
     if k.stale {
         // Look at the machine once per opening, then settle on a slicer that exists.
         k.stale = false;
@@ -543,9 +492,6 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mu
         preselect(app, k);
     }
 
-    // The note goes under the whole row, as Format's and Quality's do: beside it, the panel has no
-    // room left for the combo.
-    let locked = app.policy.locks("send_slicer");
     if let Some(path) = app.slicer_menu.picked.take() {
         match add_custom(app, &path) {
             Ok(()) => {
@@ -555,21 +501,83 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mu
             Err(e) => app.set_status(e, true),
         }
     }
-    slicer_combo(app, ui, k, locked);
+}
+
+/// Register installed slicer icons for desktop catalogue rows.
+pub(crate) fn prepare_images(ctx: &egui::Context, app: &mut SolveApp, k: &mut SaveMesh) {
+    if !k.open {
+        return;
+    }
+    prepare_menu(app, k);
+    for entry in app.slicer_menu.entries() {
+        if let Some(texture) = icon(&mut app.slicer_menu, ctx, &entry) {
+            register_image(ctx, &format!("slicer:{}", entry.key), texture);
+        }
+    }
+}
+
+/// The rows after the Bodies input; true when Enter was pressed in a field.
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inputs: &mut [SelInput]) -> bool {
+    if k.open {
+        sync_print_face(app, k, inputs);
+    }
+    // One row each: the two side by side do not fit the dialog's width.
+    let (mut all, mut visible) = (false, false);
+    host.show([
+        Field::action("all_bodies", "ui.save_mesh.select_all_bodies", true, &mut all),
+        Field::action("visible_bodies", "ui.save_mesh.select_visible_bodies", true, &mut visible),
+    ]);
+    if (all || visible)
+        && let Some(input) = inputs.first_mut()
+    {
+        input.items = body_picks(app, visible);
+    }
+    if !k.open {
+        // An organization's MeshExportFormat and MeshExportQuality policies set these.
+        // Greyed out and noted; a pick in a locked row changes nothing.
+        let (format_locked, quality_locked) = (app.policy.locks("save_mesh_format"), app.policy.locks("save_mesh_quality"));
+        let (mut format, mut quality) = (k.format, k.quality);
+        host.show([
+            Field::accessory(
+                "format_policy",
+                Accessory::Managed {
+                    locked: format_locked,
+                    children: vec![Field::choice("sm_format", "Format", &mut format, &FORMATS.map(|f| f.0))],
+                },
+            ),
+            Field::accessory(
+                "quality_policy",
+                Accessory::Managed {
+                    locked: quality_locked,
+                    children: vec![Field::choice("sm_quality", "Quality", &mut quality, &QUALITIES.map(|q| q.0))],
+                },
+            ),
+        ]);
+        if !format_locked {
+            k.format = format;
+        }
+        if !quality_locked {
+            k.quality = quality;
+        }
+        return false;
+    }
+    prepare_menu(app, k);
+    let locked = app.policy.locks("send_slicer");
+    slicer_combo(app, host, k, locked);
     if k.slicer != EASYPRINT {
-        send_format_row(app, ui, k);
+        send_format_row(app, host, k);
     }
     // A browser has no folder dialog, and EasyPrint keeps no file.
     if k.slicer != EASYPRINT && app.services.pick_folder.is_some() {
-        copy_rows(app, ui, k);
+        copy_rows(app, host, k);
     }
     false
 }
 
 /// Keep the file in a folder of the user's (#18311): the choice, the folder, and whether each send
 /// replaces the file or adds a version.
-fn copy_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
-    render(ui, [Field::toggle("copy", tr!("ui.send_copy_keep"), &mut k.copy)]);
+fn copy_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
+    host.show([Field::toggle("copy", tr!("ui.send_copy_keep"), &mut k.copy)]);
     if !k.copy {
         return;
     }
@@ -577,28 +585,22 @@ fn copy_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
         k.copy_folder = folder;
     }
     let mut choose = false;
-    render(
-        ui,
-        [
-            Field::value("folder", tr!("ui.send_copy_folder"), &k.copy_folder).with_help(&k.copy_folder),
-            Field::action("choose_folder", tr!("ui.send_copy_choose"), !app.file_picker_busy(), &mut choose),
-            Field::toggle("replace", tr!("ui.send_copy_replace"), &mut k.copy_overwrite),
-        ],
-    );
+    host.show([
+        Field::value("folder", tr!("ui.send_copy_folder"), &k.copy_folder).with_help(&k.copy_folder),
+        Field::action("choose_folder", tr!("ui.send_copy_choose"), !app.file_picker_busy(), &mut choose),
+        Field::toggle("replace", tr!("ui.send_copy_replace"), &mut k.copy_overwrite),
+    ]);
     if choose {
         app.pick_folder(&k.copy_folder, |app, path| app.slicer_menu.picked_folder = path);
     }
 }
 
-fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, locked: bool) {
+fn slicer_combo(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, locked: bool) {
     const CUSTOM: &str = "action:choose_custom_slicer";
     let entries = app.slicer_menu.entries();
     let mut items = Vec::new();
     for entry in &entries {
         let image_key = format!("slicer:{}", entry.key);
-        if let Some(texture) = icon(&mut app.slicer_menu, ui.ctx(), entry) {
-            register_image(ui.ctx(), &image_key, texture);
-        }
         let tip = if entry.user {
             tr!("ui.slicer_delete_tip", program = entry.slicer.command.first().map_or("", String::as_str))
         } else {
@@ -650,10 +652,9 @@ fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, locked:
         },
     )
     .enabled(!app.file_picker_busy());
-    render(ui, [Field::accessory("slicer_policy", Accessory::Managed { locked, children: vec![picker] })]);
+    host.show([Field::accessory("slicer_policy", Accessory::Managed { locked, children: vec![picker] })]);
     if open {
-        let frame = ui.ctx().cumulative_frame_nr();
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sc_slicer_popup"), frame));
+        host.popup_visible("sc_slicer_popup");
     }
     let pick_custom = chosen.as_deref() == Some(CUSTOM);
     let chosen = chosen.filter(|key| key != CUSTOM);

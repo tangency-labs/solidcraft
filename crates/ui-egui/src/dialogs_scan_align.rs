@@ -6,7 +6,8 @@
 //! alignment with 3D source/target axis triads and RMS/max absolute fit residuals before applying
 //! in one undo step.
 
-use crate::tool_form::{Field, render};
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::Field;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -279,7 +280,7 @@ pub(crate) fn preview_cloud_transform(app: &SolveApp, cloud_id: u64) -> Option<M
 }
 
 /// Draw the `scan.align` dialog fields inside the standard dialog card.
-pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
+pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
     let Kind::ScanAlign(form_box) = &mut d.kind else { return };
 
     // Keep target_cloud valid if the cloud was deleted externally.
@@ -300,7 +301,7 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
     let selected_idx = choices.iter().position(|(id, _)| *id == form_box.target_cloud).unwrap_or(choices.len().saturating_sub(1));
     let labels: Vec<&str> = choices.iter().map(|(_, s)| s.as_str()).collect();
     let mut picked = selected_idx;
-    render(ui, [Field::choice("scan_align_target", tr!("scan_align.target_label"), &mut picked, &labels)]);
+    host.show([Field::choice("scan_align_target", tr!("scan_align.target_label"), &mut picked, &labels)]);
     if let Some((next_cloud, _)) = choices.get(picked)
         && *next_cloud != form_box.target_cloud
     {
@@ -320,7 +321,7 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
     let frame_idx = frames.iter().position(|(k, _)| *k == form_box.target_frame).unwrap_or(0);
     let frame_labels: Vec<&str> = frames.iter().map(|(_, l)| l.as_str()).collect();
     let mut picked_frame = frame_idx;
-    render(ui, [Field::choice("scan_align_frame", tr!("scan_align.target_frame_label"), &mut picked_frame, &frame_labels)]);
+    host.show([Field::choice("scan_align_frame", tr!("scan_align.target_frame_label"), &mut picked_frame, &frame_labels)]);
     if let Some((k, _)) = frames.get(picked_frame) {
         form_box.target_frame.clone_from(k);
     }
@@ -328,13 +329,10 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
     // 3. Axis reversal checkboxes (keep right-handed det = +1).
     let flip_n_lbl = tr!("scan_align.flip_normal");
     let flip_d_lbl = tr!("scan_align.flip_direction");
-    render(
-        ui,
-        [
-            Field::toggle("flip_normal", flip_n_lbl, &mut form_box.flip_normal),
-            Field::toggle("flip_direction", flip_d_lbl, &mut form_box.flip_direction),
-        ],
-    );
+    host.show([
+        Field::toggle("flip_normal", flip_n_lbl, &mut form_box.flip_normal),
+        Field::toggle("flip_direction", flip_d_lbl, &mut form_box.flip_direction),
+    ]);
 
     // 4. Sync input rows if target kind changed, then evaluate cached non-mutating preview.
     let (form_snapshot, prev_key) = (form_box.clone(), form_box.cached.as_ref().map(|(k, _)| *k));
@@ -351,30 +349,27 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
 
     let Kind::ScanAlign(form_box) = &d.kind else { return };
     if form_box.target_cloud.is_none() && crate::dialogs::align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
-        render(ui, [Field::warning("shared_warning", tr!("scan_align.shared_warning"))]);
+        host.show([Field::warning("shared_warning", tr!("scan_align.shared_warning"))]);
     }
 
     match form_box.cached.as_ref().map(|(_, r)| r) {
         Some(Ok(sol)) => {
             let moved = sol.moved_names.join(", ");
-            crate::tool_form::render(ui, [crate::tool_form::Field::hint("scan_align.will_move", &tr!("scan_align.will_move", names = &moved))]);
+            host.show([crate::tool_form::Field::hint("scan_align.will_move", &tr!("scan_align.will_move", names = &moved))]);
             if sol.plane.sample_count >= 3 {
                 let rms = crate::length_input::model_drag(&app.session.doc, sol.plane.rms_residual_mm, 0.001, 3);
                 let max = crate::length_input::model_drag(&app.session.doc, sol.plane.max_abs_residual_mm, 0.001, 3);
                 let residuals = tr!("scan_align.plane_residuals", count = &sol.plane.sample_count.to_string(), rms = &rms, max = &max);
                 let residual = if sol.plane.is_planar { Field::hint("residuals", &residuals) } else { Field::warning("residuals", &residuals) };
-                render(ui, [residual]);
+                host.show([residual]);
             }
             if sol.origin.off_plane_distance_mm > 1e-4 {
                 let off = crate::length_input::model_drag(&app.session.doc, sol.origin.off_plane_distance_mm, 0.001, 3);
-                crate::tool_form::render(
-                    ui,
-                    [crate::tool_form::Field::hint("scan_align.origin_projected", &tr!("scan_align.origin_projected", offset = &off))],
-                );
+                host.show([crate::tool_form::Field::hint("scan_align.origin_projected", &tr!("scan_align.origin_projected", offset = &off))]);
             }
         }
         Some(Err(msg)) => {
-            render(ui, [Field::warning("preview_error", msg)]);
+            host.show([Field::warning("preview_error", msg)]);
         }
         None => {}
     }

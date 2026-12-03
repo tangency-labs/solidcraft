@@ -1,6 +1,7 @@
 //! Compositions of kit controls using the weld board's spacing, expressed in theme metrics.
 use super::*;
-use crate::tool_form::{Content, Control, Field, Report, render};
+use crate::dialogs::tool_body::{FieldsSink, ToolBody};
+use crate::tool_form::{Content, Control, Field, Report};
 use crate::ui_kit::{self as kit, BackingTooltipExt as _, Button, Container};
 use crate::weld_figures::SizeFigure;
 use egui::{Sense, vec2};
@@ -19,19 +20,18 @@ fn rule(ui: &Ui, t: &Tokens, y: f32) {
     t.secondary_hline(ui.painter(), ui.max_rect().x_range(), y, t.dialog_rule);
 }
 
-fn measured_group(ui: &mut Ui, m: &mut Measurements, key: &'static str, add: impl FnOnce(&mut Ui, &mut Measurements)) {
-    let section_index = m.sections.len();
+fn group(host: &mut impl ToolBody, key: &'static str, add: impl FnOnce(&mut FieldsSink<'_>)) {
     let title = format!("ui.weld.section.{key}");
-    let rect = crate::tool_form::groups::block(ui, key, solidcraft_ui_text::tr_by_id(&title), section_index == 0, |body| add(body, m));
-    m.sections.insert(section_index, (key, rect));
+    host.block(key, solidcraft_ui_text::tr_by_id(&title), key == "type", add);
 }
 
-fn grey(ui: &mut Ui, m: &mut Measurements, key: &'static str, text: &str) {
+fn render<'a>(fields: &mut FieldsSink<'_>, items: impl IntoIterator<Item = Field<'a>>) -> bool {
+    fields(items.into_iter().collect())
+}
+
+fn grey(host: &mut impl ToolBody, key: &'static str, text: &str) {
     let target = format!("weld:inactive:{key}");
-    render(ui, [Field::accessory(key, crate::tool_form::Accessory::InactiveGroup(text)).target(&target)]);
-    if let Some(rect) = solidcraft_ui_registry::rect_of(&target) {
-        m.sections.push((key, rect));
-    }
+    host.show([Field::accessory(key, crate::tool_form::Accessory::InactiveGroup(text)).target(&target)]);
 }
 
 fn at_button(ui: &mut Ui, m: &mut Measurements, rect: Rect, key: &str, text: &str, tone: Button) -> egui::Response {
@@ -42,8 +42,8 @@ fn at_button(ui: &mut Ui, m: &mut Measurements, rect: Rect, key: &str, text: &st
     response
 }
 
-fn types(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements, event: &mut WeldPanelEvent) {
-    measured_group(ui, m, "type", |ui, m| {
+fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldPanelEvent) {
+    group(host, "type", |sink| {
         let groups = ["ui.weld.kind.line", "ui.weld.kind.hole", "ui.weld.kind.point", "ui.weld.kind.ring", "ui.weld.kind.area"];
         let items = TYPES
             .iter()
@@ -64,7 +64,7 @@ fn types(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements, event: &
             .collect();
         let mut chosen = None;
         render(
-            ui,
+            sink,
             [Field::accessory(
                 "weld_type",
                 crate::tool_form::Accessory::Palette {
@@ -81,23 +81,9 @@ fn types(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements, event: &
             state.pick_type(info.weld_type);
             *event = WeldPanelEvent::TypePicked(info.weld_type);
         }
-        m.more_button = solidcraft_ui_registry::rect_of("weld_type:more");
-        #[cfg(test)]
-        for info in TYPES.iter().filter(|info| info.visible) {
-            let key = info.icon;
-            if let (Some(button), Some(icon), Some(label), Some(lines)) = (
-                solidcraft_ui_registry::rect_of(key),
-                solidcraft_ui_registry::rect_of(&format!("{key}:icon")),
-                solidcraft_ui_registry::rect_of(&format!("{key}:label")),
-                solidcraft_ui_registry::count_of(&format!("{key}:lines")),
-            ) {
-                m.widgets.push(button);
-                m.type_choices.push(ChoiceMeasurements { button, icon, label, lines: lines as usize });
-            }
-        }
         let description = format!("{}.desc", state.weld_type.info().label);
         let rows = [Report::Note("type_description".into(), solidcraft_ui_text::tr_by_id(&description).into())];
-        render(ui, [Field::content("type_description", Content::Report(&rows))]);
+        render(sink, [Field::content("type_description", Content::Report(&rows))]);
     });
 }
 
@@ -114,11 +100,11 @@ fn picks(state: &mut WeldPanelState) -> &mut Vec<String> {
     }
 }
 
-fn where_section(ui: &mut Ui, state: &mut WeldPanelState, can_pick: bool, m: &mut Measurements, event: &mut WeldPanelEvent) {
-    measured_group(ui, m, "where", |ui, _| {
+fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick: bool, event: &mut WeldPanelEvent) {
+    group(host, "where", |sink| {
         if state.weld_type == WeldType::Tack {
             render(
-                ui,
+                sink,
                 [Field::segments(
                     "tack_mode",
                     "",
@@ -171,7 +157,7 @@ fn where_section(ui: &mut Ui, state: &mut WeldPanelState, can_pick: bool, m: &mu
         };
         let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
         render(
-            ui,
+            sink,
             [Field::accessory("pick_geometry", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target("dialog:action:pick_geometry")],
         );
         if outcome.clear {
@@ -186,41 +172,41 @@ fn where_section(ui: &mut Ui, state: &mut WeldPanelState, can_pick: bool, m: &mu
         if outcome.toggle {
             state.picks_expanded = !expanded;
         }
-        render(ui, [Field::hint("where_hint", help)]);
+        render(sink, [Field::hint("where_hint", help)]);
         if groove {
             let shape = solidcraft_engine::doc::weld::GROOVES.get(state.groove).copied().unwrap_or("v");
             let label = tr!("ui.weld.groove.detected", shape = solidcraft_ui_text::tr_by_id(&format!("ui.weld.groove.{shape}")));
-            render(ui, [Field::hint("detected_groove", &label)]);
+            render(sink, [Field::hint("detected_groove", &label)]);
         } else if kind == WhereKind::Line {
-            render(ui, [Field::toggle("tangent_chain", tr!("ui.weld.tangent_chain"), &mut state.tangent_chain)]);
+            render(sink, [Field::toggle("tangent_chain", tr!("ui.weld.tangent_chain"), &mut state.tangent_chain)]);
         } else if state.weld_type == WeldType::Spot {
-            render(ui, [Field::hint("spot_pattern_tip", tr!("ui.weld.spot.pattern_tip"))]);
+            render(sink, [Field::hint("spot_pattern_tip", tr!("ui.weld.spot.pattern_tip"))]);
         }
         if !matches!(state.weld_type, WeldType::Spot | WeldType::Stud) {
             render(
-                ui,
+                sink,
                 [Field::segments("side", "", &mut state.side, &[tr!("ui.weld.arrow"), tr!("ui.weld.other")], &["ui.weld.arrow", "ui.weld.other"])],
             );
         }
     });
 }
 
-fn face(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
+fn face(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     if state.weld_type == WeldType::Spot {
-        grey(ui, m, "face", tr!("ui.weld.face.spot"));
+        grey(host, "face", tr!("ui.weld.face.spot"));
         return;
     }
     if matches!(state.weld_type, WeldType::Surfacing | WeldType::Stud | WeldType::Seam | WeldType::Tack) {
-        grey(ui, m, "face", tr!("ui.weld.face.unused"));
+        grey(host, "face", tr!("ui.weld.face.unused"));
         return;
     }
-    measured_group(ui, m, "face", |ui, _| {
+    group(host, "face", |sink| {
         let faces = [Face::Flat, Face::Convex, Face::Concave];
         let count = if state.weld_type == WeldType::Butt { 2 } else { 3 };
         let current = faces.iter().position(|face| *face == state.face).unwrap_or(0);
         let mut selected = current;
         render(
-            ui,
+            sink,
             [Field::control(
                 "face_profile",
                 Control::Icons {
@@ -242,14 +228,14 @@ fn face(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
             let can_blend = is_butt || state.face == Face::Convex;
             let hint = if is_butt { "ui.weld.overlap_h" } else { "ui.weld.needs_convex" };
             render(
-                ui,
+                sink,
                 [Field::toggle("blend_toes", tr!("ui.weld.blend"), &mut state.blend_toes).enabled(can_blend), Field::hint("blend_hint", tr(hint))],
             );
         }
     });
 }
 
-fn extent(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
+fn extent(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     if state.where_kind() != WhereKind::Line {
         let id = if state.weld_type == WeldType::Tack {
             "ui.weld.extent.tack_points".into()
@@ -258,13 +244,13 @@ fn extent(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
         } else {
             format!("ui.weld.extent.{}", state.weld_type.info().label.trim_start_matches("ui.weld.type."))
         };
-        grey(ui, m, "extent", solidcraft_ui_text::tr_by_id(&id));
+        grey(host, "extent", solidcraft_ui_text::tr_by_id(&id));
         return;
     }
-    measured_group(ui, m, "extent", |ui, _| {
+    group(host, "extent", |sink| {
         let mut selected = usize::from(state.staggered);
         render(
-            ui,
+            sink,
             [
                 Field::hint("whole_extent_hint", tr!("ui.weld.extent.whole_hint")),
                 Field::toggle("spans", tr!("ui.weld.spans_short"), &mut state.spans),
@@ -281,7 +267,7 @@ fn extent(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
         if state.spans {
             let focus = state.focus_dimension == Some("n");
             render(
-                ui,
+                sink,
                 [Field::accessory(
                     "span_count",
                     crate::tool_form::Accessory::Dimension {
@@ -296,19 +282,22 @@ fn extent(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
             if focus {
                 state.focus_dimension = None;
             }
-            dimension_row(ui, "l", &mut state.span_length, &mut state.focus_dimension);
-            dimension_row(ui, "e", &mut state.span_pitch, &mut state.focus_dimension);
+            dimension_row(sink, "l", &mut state.span_length, &mut state.focus_dimension);
+            dimension_row(sink, "e", &mut state.span_pitch, &mut state.focus_dimension);
         }
-        render(ui, [Field::toggle("both_sides", tr!("ui.weld.both_sides"), &mut state.both_sides)]);
-        render(ui, [Field::hint("extent_corners_hint", tr!("ui.weld.extent.corners_hint")), Field::hint("corner_hint", tr!("ui.weld.corner_hint"))]);
+        render(sink, [Field::toggle("both_sides", tr!("ui.weld.both_sides"), &mut state.both_sides)]);
+        render(
+            sink,
+            [Field::hint("extent_corners_hint", tr!("ui.weld.extent.corners_hint")), Field::hint("corner_hint", tr!("ui.weld.corner_hint"))],
+        );
     });
 }
 
-fn notices(ui: &mut Ui, state: &WeldPanelState, m: &mut Measurements, event: &mut WeldPanelEvent) {
-    measured_group(ui, m, "notices", |ui, m| {
+fn notices(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPanelEvent) {
+    group(host, "notices", |sink| {
         if state.notices.is_empty() {
             let rows = [Report::Note("no_notices".into(), tr!("ui.weld.no_notices").into())];
-            render(ui, [Field::content("no_notices", Content::Report(&rows))]);
+            render(sink, [Field::content("no_notices", Content::Report(&rows))]);
         }
         // Stable sort retains source order among notices of equal severity.
         let mut order: Vec<_> = state.notices.iter().enumerate().collect();
@@ -338,7 +327,7 @@ fn notices(ui: &mut Ui, state: &WeldPanelState, m: &mut Measurements, event: &mu
             let mut inspected = false;
             let mut chosen = None;
             render(
-                ui,
+                sink,
                 [Field::accessory(
                     &key,
                     crate::tool_form::Accessory::Notice {
@@ -351,9 +340,6 @@ fn notices(ui: &mut Ui, state: &WeldPanelState, m: &mut Measurements, event: &mu
                     },
                 )],
             );
-            if let Some(rect) = solidcraft_ui_registry::rect_of(&action_key) {
-                m.notice_actions.push((index, rect));
-            }
             if inspected {
                 *event = WeldPanelEvent::InspectNotice(index);
             }
@@ -378,36 +364,33 @@ fn icon_name(kind: NoticeKind) -> &'static str {
     }
 }
 
-fn advanced(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
+fn advanced(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     // Tack has only Ends (it is a line type); point-mode tacks and Spot have no saved Advanced fields here.
     if matches!(state.weld_type, WeldType::Spot) || (state.weld_type == WeldType::Tack && state.where_kind() != WhereKind::Line) {
         return;
     }
     render(
-        ui,
+        sink,
         [Field::accessory(
             "advanced",
             crate::tool_form::Accessory::Disclosure { label: tr!("ui.weld.section.advanced"), expanded: &mut state.advanced_open },
         )
         .target("weld:advanced")],
     );
-    if let Some(rect) = solidcraft_ui_registry::rect_of("weld:advanced") {
-        m.sections.push(("advanced", rect));
-    }
     if !state.advanced_open {
         return;
     }
     // The main sketch above also carries the advanced letters and redraws with these values.
     match state.weld_type {
         WeldType::Fillet => {
-            dimension_row(ui, "z1", &mut state.size.z1, &mut state.focus_dimension);
-            dimension_row(ui, "z2", &mut state.size.z2, &mut state.focus_dimension);
-            dimension_row(ui, "s", &mut state.size.s, &mut state.focus_dimension);
+            dimension_row(sink, "z1", &mut state.size.z1, &mut state.focus_dimension);
+            dimension_row(sink, "z2", &mut state.size.z2, &mut state.focus_dimension);
+            dimension_row(sink, "s", &mut state.size.s, &mut state.focus_dimension);
         }
         WeldType::Butt => {
             let focus = state.focus_dimension == Some("o");
             render(
-                ui,
+                sink,
                 [Field::accessory(
                     "overlap",
                     crate::tool_form::Accessory::Dimension {
@@ -425,7 +408,7 @@ fn advanced(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
             let was_below = state.face == Face::Concave;
             let mut below = was_below;
             render(
-                ui,
+                sink,
                 [
                     Field::toggle("add_fillet", tr!("ui.weld.add_fillet"), &mut state.add_fillet),
                     Field::choice(
@@ -441,27 +424,27 @@ fn advanced(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
                 state.face = if below { Face::Concave } else { Face::Flat };
             }
             if below {
-                render(ui, [Field::warning("concave_warning", tr!("ui.weld.butt.concave_warning"))]);
+                render(sink, [Field::warning("concave_warning", tr!("ui.weld.butt.concave_warning"))]);
             }
         }
         WeldType::Seam => {
-            dimension_row(ui, "l", &mut state.size.l, &mut state.focus_dimension);
+            dimension_row(sink, "l", &mut state.size.l, &mut state.focus_dimension);
         }
         WeldType::Plug | WeldType::Stud => {
-            dimension_row(ui, "e", &mut state.size.e, &mut state.focus_dimension);
+            dimension_row(sink, "e", &mut state.size.e, &mut state.focus_dimension);
         }
         WeldType::Surfacing => {
-            dimension_row(ui, "w", &mut state.size.w, &mut state.focus_dimension);
-            dimension_row(ui, "o", &mut state.overlap, &mut state.focus_dimension);
+            dimension_row(sink, "w", &mut state.size.w, &mut state.focus_dimension);
+            dimension_row(sink, "o", &mut state.overlap, &mut state.focus_dimension);
         }
         WeldType::Edge | WeldType::Tack | WeldType::Spot => {}
     }
     if matches!(state.weld_type, WeldType::Fillet | WeldType::Butt) {
-        dimension_row(ui, "b", &mut state.root_gap, &mut state.focus_dimension);
+        dimension_row(sink, "b", &mut state.root_gap, &mut state.focus_dimension);
     }
     if matches!(state.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Plug) {
         render(
-            ui,
+            sink,
             [Field::accessory(
                 "density",
                 crate::tool_form::Accessory::Dimension {
@@ -473,11 +456,11 @@ fn advanced(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
                 },
             )],
         );
-        render(ui, [Field::hint("no_mass_hint", tr!("ui.weld.no_mass_hint"))]);
+        render(sink, [Field::hint("no_mass_hint", tr!("ui.weld.no_mass_hint"))]);
     }
     if state.where_kind() == WhereKind::Line {
         render(
-            ui,
+            sink,
             [
                 Field::choice("ends", tr!("ui.weld.ends"), &mut state.ends, &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")]),
                 Field::choice("reference_plane", tr!("ui.weld.reference_plane"), &mut state.reference_plane, &[tr!("ui.weld.sketch_plane_off")]),
@@ -487,11 +470,11 @@ fn advanced(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
     }
 }
 
-fn dimension_row(ui: &mut Ui, letter: &'static str, value: &mut String, focus: &mut Option<&'static str>) {
+fn dimension_row(sink: &mut FieldsSink<'_>, letter: &'static str, value: &mut String, focus: &mut Option<&'static str>) {
     let requested = *focus == Some(letter);
     let label = if letter == "b" { "ui.weld.root_gap".into() } else { format!("ui.weld.dim.{letter}") };
     render(
-        ui,
+        sink,
         [Field::accessory(
             letter,
             crate::tool_form::Accessory::Dimension {
@@ -507,20 +490,76 @@ fn dimension_row(ui: &mut Ui, letter: &'static str, value: &mut String, focus: &
         *focus = None;
     }
 }
-pub(super) fn show_body_measured(ui: &mut Ui, state: &mut WeldPanelState, can_pick: bool) -> (WeldPanelEvent, Measurements) {
+pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick: bool) -> WeldPanelEvent {
     let mut event = WeldPanelEvent::None;
-    let mut measured = Measurements::default();
+    types(host, state, &mut event);
+    where_section(host, state, can_pick, &mut event);
+    size::show(host, state);
+    face(host, state);
+    extent(host, state);
+    look::process(host, state);
+    look::show(host, state);
+    notices(host, state, &mut event);
+    event
+}
+
+/// The standalone visual specimen records only the geometry emitted by its current pass.
+/// Production tool definitions never read screen rectangles.
+fn show_body_measured(ui: &mut Ui, state: &mut WeldPanelState, can_pick: bool) -> (WeldPanelEvent, Measurements) {
+    #[cfg(test)]
+    let start = solidcraft_ui_registry::rects("").len();
+    let mut event = WeldPanelEvent::None;
     crate::tool_form::groups::stack(ui, |ui| {
-        types(ui, state, &mut measured, &mut event);
-        where_section(ui, state, can_pick, &mut measured, &mut event);
-        size::show(ui, state, &mut measured);
-        face(ui, state, &mut measured);
-        extent(ui, state, &mut measured);
-        look::process(ui, state, &mut measured);
-        look::show(ui, state, &mut measured);
-        notices(ui, state, &mut measured, &mut event);
+        event = crate::dialogs::tool_body::desktop_fields(ui, |host| fields(host, state, can_pick));
     });
-    (event, measured)
+    #[cfg(test)]
+    let m = measure_body(&solidcraft_ui_registry::rects("")[start..]);
+    #[cfg(not(test))]
+    let m = Measurements::default();
+    (event, m)
+}
+
+#[cfg(test)]
+fn measure_body(rects: &[(String, Rect)]) -> Measurements {
+    let find = |key: &str| rects.iter().rev().find(|(k, _)| k == key).map(|(_, rect)| *rect);
+    let mut m = Measurements {
+        content: find("weld:size:content"),
+        figure: find("weld:size:figure"),
+        field_column: find("weld:size:column"),
+        more_button: find("weld_type:more"),
+        ..Default::default()
+    };
+    for key in ["type", "where", "size", "advanced", "face", "extent", "process", "look", "notices"] {
+        let rect = if key == "advanced" {
+            find("weld:advanced")
+        } else {
+            find(&format!("dialog:group:{key}")).or_else(|| find(&format!("weld:inactive:{key}")))
+        };
+        if let Some(rect) = rect {
+            m.sections.push((key, rect));
+        }
+    }
+    for info in TYPES.iter().filter(|info| info.visible) {
+        let key = info.icon;
+        if let (Some(button), Some(icon), Some(label), Some(lines)) =
+            (find(key), find(&format!("{key}:icon")), find(&format!("{key}:label")), solidcraft_ui_registry::count_of(&format!("{key}:lines")))
+        {
+            m.widgets.push(button);
+            m.type_choices.push(ChoiceMeasurements { button, icon, label, lines: lines as usize });
+        }
+    }
+    for (name, rect) in rects {
+        if name.starts_with("weld:size:row:") {
+            m.fields.push(*rect);
+        }
+        if name.starts_with("weld:size:input:") || name.strip_prefix("weld:look:").is_some_and(|id| id.parse::<usize>().is_ok()) {
+            m.widgets.push(*rect);
+        }
+        if let Some(index) = name.strip_prefix("weld_notice_").and_then(|id| id.strip_suffix(":action")).and_then(|id| id.parse().ok()) {
+            m.notice_actions.push((index, *rect));
+        }
+    }
+    m
 }
 
 pub(super) fn show_measured(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens) -> (WeldPanelEvent, Measurements) {

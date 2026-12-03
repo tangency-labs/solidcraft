@@ -1,6 +1,6 @@
 //! Process textures and the six spot appearance specimens.
 use super::*;
-use crate::tool_form::{Content, Control, Field, Report, render};
+use crate::tool_form::{Content, Control, Field, Report};
 
 // Name, stable ISO 4063 number, process family. Checked-only proposals are excluded.
 const PROCESSES: &[(&str, &str, &str)] = &[
@@ -38,8 +38,8 @@ pub(in crate::weld_panel) fn numbers(kind: WeldType) -> &'static [&'static str] 
     }
 }
 
-pub(super) fn process(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
-    measured_group(ui, m, "process", |ui, _| {
+pub(super) fn process(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    group(host, "process", |sink| {
         let allowed = numbers(state.weld_type);
         let current = PROCESSES.iter().find(|(_, number, _)| *number == state.process).map_or(state.process.as_str(), |(name, _, _)| tr(name));
         // Keep the process family visible within the common searchable picker.
@@ -51,7 +51,7 @@ pub(super) fn process(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measureme
         let options = names.iter().map(|(number, name)| (*number, name.as_str(), None)).collect();
         let mut chosen = None;
         render(
-            ui,
+            sink,
             [Field::control(
                 "process",
                 Control::Search {
@@ -85,8 +85,8 @@ fn texture_index(number: &str) -> Option<usize> {
     }
 }
 
-pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
-    measured_group(ui, m, "look", |ui, m| {
+pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    group(host, "look", |sink| {
         if state.weld_type == WeldType::Spot {
             let looks = [
                 "ui.weld.spot.marks",
@@ -97,15 +97,15 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements
                 "ui.weld.spot.dent",
             ];
             let labels = looks.map(tr);
-            render(ui, [Field::accessory("spot_looks", crate::tool_form::Accessory::SpotLooks { labels: &labels, selected: &mut state.spot_look })]);
-            for index in 0..looks.len() {
-                m.widgets.extend(solidcraft_ui_registry::rect_of(&format!("weld:look:{index}")));
-            }
+            render(
+                sink,
+                [Field::accessory("spot_looks", crate::tool_form::Accessory::SpotLooks { labels: &labels, selected: &mut state.spot_look })],
+            );
             let notes = [Report::Note("ui.weld.spot.two_sheets".to_owned(), tr!("ui.weld.spot.two_sheets").to_owned())];
-            render(ui, [Field::content("spot_notes", Content::Report(&notes))]);
+            render(sink, [Field::content("spot_notes", Content::Report(&notes))]);
         } else {
             render(
-                ui,
+                sink,
                 [Field::accessory(
                     "weld_texture",
                     crate::tool_form::Accessory::WeldTexture {
@@ -116,7 +116,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements
                 )],
             );
             render(
-                ui,
+                sink,
                 [
                     Field::toggle("passes", tr!("ui.weld.passes"), &mut state.passes_shown),
                     Field::toggle("penetration", tr!("ui.weld.penetration"), &mut state.penetration_shown),

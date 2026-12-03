@@ -1,6 +1,6 @@
 //! Approved figure-left, expression-column-right size layout.
 use super::*;
-use crate::tool_form::{Content, Field, Report, render};
+use crate::tool_form::{Content, Field, Report};
 
 use solidcraft_panel_layout::form::weld::SizeRow;
 
@@ -16,18 +16,18 @@ pub(in crate::weld_panel) fn leg_hint(state: &WeldPanelState) -> Option<String> 
     Some(tr!("ui.weld.size.equal_leg", letter = letter, value = &format!("{value:.3}")))
 }
 
-pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
-    measured_group(ui, m, "size", |ui, m| {
+pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    group(host, "size", |sink| {
         if state.weld_type == WeldType::Fillet {
             render(
-                ui,
+                sink,
                 [Field::binary("size_by_leg", tr!("ui.weld.section.size"), &mut state.size_by_leg, [tr!("ui.weld.dim.a"), tr!("ui.weld.dim.z")])],
             );
         }
         if state.weld_type == WeldType::Butt {
             let keys: Vec<_> = solidcraft_engine::doc::weld::GROOVES.iter().map(|shape| format!("ui.weld.groove.{shape}")).collect();
             let labels: Vec<_> = keys.iter().map(|key| tr(key)).collect();
-            render(ui, [Field::choice("groove", tr!("ui.weld.groove"), &mut state.groove, &labels)]);
+            render(sink, [Field::choice("groove", tr!("ui.weld.groove"), &mut state.groove, &labels)]);
             let mut selected = usize::from(state.partial_penetration);
             let options = [tr!("ui.weld.penetration.full"), tr!("ui.weld.penetration.partial")];
             let shape_notice = [Report::Note("ui.weld.symbol.shape_unavailable".into(), tr!("ui.weld.symbol.shape_unavailable").into())];
@@ -35,7 +35,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements
             if state.groove > 1 {
                 fields.push(Field::content("shape_unavailable", Content::Report(&shape_notice)));
             }
-            render(ui, fields);
+            render(sink, fields);
             state.partial_penetration = selected == 1;
         }
         let figure_state = crate::weld_figures::from_panel(state);
@@ -94,10 +94,9 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements
                 SizeFigure::Seam
             }
         };
-        let count = rows.len();
         let mut selected = None;
         render(
-            ui,
+            sink,
             [Field::accessory(
                 "size_figure",
                 crate::tool_form::Accessory::WeldSize(solidcraft_panel_layout::form::weld::SizeSection {
@@ -124,20 +123,13 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements
         {
             state.size_by_leg = letter == "z";
         }
-        m.content = solidcraft_ui_registry::rect_of("weld:size:content");
-        m.figure = solidcraft_ui_registry::rect_of("weld:size:figure");
-        m.field_column = solidcraft_ui_registry::rect_of("weld:size:column");
-        for index in 0..count {
-            m.widgets.extend(solidcraft_ui_registry::rect_of(&format!("weld:size:input:{index}")));
-            m.fields.extend(solidcraft_ui_registry::rect_of(&format!("weld:size:row:{index}")));
-        }
         if state.weld_type == WeldType::Fillet
             && let Some(hint) = leg_hint(state)
         {
             let rows = [Report::Note("equal_leg".into(), hint)];
-            render(ui, [Field::content("equal_leg", Content::Report(&rows))]);
+            render(sink, [Field::content("equal_leg", Content::Report(&rows))]);
         }
-        advanced(ui, state, m);
+        advanced(sink, state);
         let mut notices = Vec::new();
         if !matches!(state.weld_type, WeldType::Fillet | WeldType::Butt) {
             let id = "ui.weld.symbol.type_unavailable";
@@ -158,7 +150,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements
             notices.push(Report::Note(id.into(), tr(id).into()));
         }
         if !notices.is_empty() {
-            render(ui, [Field::content("symbol_notices", Content::Report(&notices))]);
+            render(sink, [Field::content("symbol_notices", Content::Report(&notices))]);
         }
     });
 }

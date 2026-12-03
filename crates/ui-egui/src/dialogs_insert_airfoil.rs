@@ -3,7 +3,8 @@
 //! the position, the angle, and whether it is mirrored) with a live preview, and OK adds it
 //! (#14202).
 
-use crate::tool_form::{Field, Numeric, render};
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::{Field, Numeric};
 use serde_json::{Value, json};
 
 use crate::SolveApp;
@@ -41,23 +42,20 @@ pub fn title() -> &'static str {
     "INSERT AIRFOIL"
 }
 
-pub fn rows(ui: &mut egui::Ui, a: &mut Airfoil) {
+pub fn rows(host: &mut impl ToolBody, a: &mut Airfoil) {
     let name = std::path::Path::new(&a.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| a.path.clone());
-    render(
-        ui,
-        [
-            Field::value("file", tr!("ui.file"), &name).with_help(&a.path),
-            Field::numeric("chord", Numeric::Number(tr!("insert_airfoil.chord"), &mut a.chord, 0.001..=MAX_CHORD, 1.0, " mm"))
-                .target("dialog:insert_airfoil:chord"),
-            Field::numeric("pivot", Numeric::Number(tr!("insert_airfoil.pivot"), &mut a.pivot, -10.0..=10.0, 0.01, ""))
-                .with_help(tr!("insert_airfoil.pivot_help"))
-                .target("dialog:insert_airfoil:pivot"),
-            Field::numeric("x", Numeric::Number("X", &mut a.x, -1e9..=1e9, 0.5, " mm")).target("dialog:insert_airfoil:x"),
-            Field::numeric("y", Numeric::Number("Y", &mut a.y, -1e9..=1e9, 0.5, " mm")).target("dialog:insert_airfoil:y"),
-            Field::numeric("angle", Numeric::Number(tr!("ui.angle"), &mut a.angle, -360.0..=360.0, 1.0, "°")).target("dialog:insert_airfoil:angle"),
-            Field::toggle("flip", tr!("ui.flip"), &mut a.flip).target("dialog:insert_airfoil:flip"),
-        ],
-    );
+    host.show([
+        Field::value("file", tr!("ui.file"), &name).with_help(&a.path),
+        Field::numeric("chord", Numeric::Number(tr!("insert_airfoil.chord"), &mut a.chord, 0.001..=MAX_CHORD, 1.0, " mm"))
+            .target("dialog:insert_airfoil:chord"),
+        Field::numeric("pivot", Numeric::Number(tr!("insert_airfoil.pivot"), &mut a.pivot, -10.0..=10.0, 0.01, ""))
+            .with_help(tr!("insert_airfoil.pivot_help"))
+            .target("dialog:insert_airfoil:pivot"),
+        Field::numeric("x", Numeric::Number("X", &mut a.x, -1e9..=1e9, 0.5, " mm")).target("dialog:insert_airfoil:x"),
+        Field::numeric("y", Numeric::Number("Y", &mut a.y, -1e9..=1e9, 0.5, " mm")).target("dialog:insert_airfoil:y"),
+        Field::numeric("angle", Numeric::Number(tr!("ui.angle"), &mut a.angle, -360.0..=360.0, 1.0, "°")).target("dialog:insert_airfoil:angle"),
+        Field::toggle("flip", tr!("ui.flip"), &mut a.flip).target("dialog:insert_airfoil:flip"),
+    ]);
 }
 
 /// The command OK runs (and the preview shows).

@@ -6,8 +6,9 @@
 //! `structure` and `flexible` and never meets this panel.
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
-use crate::tool_form::{Field, render};
+use crate::tool_form::Field;
 
 /// The design being inserted and how it comes in.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -30,20 +31,17 @@ pub fn title() -> &'static str {
     "INSERT DESIGN"
 }
 
-pub fn rows(ui: &mut egui::Ui, f: &mut InsertDesign) {
+pub fn rows(host: &mut impl ToolBody, f: &mut InsertDesign) {
     let name = std::path::Path::new(&f.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.path.clone());
     let keep = f.keep;
-    render(
-        ui,
-        [
-            Field::value("file", tr!("ui.file"), &name).with_help(&f.path),
-            Field::toggle("keep_components", tr!("insert_design.keep_components"), &mut f.keep).target("dialog:insert_design:keep"),
-            Field::toggle("flexible", tr!("insert_design.flexible"), &mut f.flexible)
-                .enabled(keep)
-                .with_help(tr!("insert_design.flexible_help"))
-                .target("dialog:insert_design:flexible"),
-        ],
-    );
+    host.show([
+        Field::value("file", tr!("ui.file"), &name).with_help(&f.path),
+        Field::toggle("keep_components", tr!("insert_design.keep_components"), &mut f.keep).target("dialog:insert_design:keep"),
+        Field::toggle("flexible", tr!("insert_design.flexible"), &mut f.flexible)
+            .enabled(keep)
+            .with_help(tr!("insert_design.flexible_help"))
+            .target("dialog:insert_design:flexible"),
+    ]);
 }
 
 /// OK: insert the design, read beside the window, as these options ask

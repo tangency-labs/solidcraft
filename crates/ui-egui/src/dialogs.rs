@@ -876,6 +876,9 @@ pub struct Dialog {
     revolve_second_angle: Option<String>,
     mode_drafts: ModeDrafts,
     saved_section_draft: dense::SavedSectionDraft,
+    pub(crate) boundary_groups: crate::boundary_curves::Groups,
+    pub(crate) personal_presets: Option<Box<crate::tool_form::presets::PersonalState>>,
+    pub(crate) standard_sheet_rules: Option<Box<crate::sheet_rule_library::PanelState>>,
     /// A spacing-and-extent option for each independent rectangular pattern direction.
     rect_copy_at_end: [Option<bool>; 2],
     pattern_drafts: std::collections::BTreeMap<usize, PatternDraft>,
@@ -1262,6 +1265,9 @@ impl Dialog {
             revolve_second_angle: None,
             mode_drafts: ModeDrafts::default(),
             saved_section_draft: Default::default(),
+            boundary_groups: Default::default(),
+            personal_presets: None,
+            standard_sheet_rules: None,
             rect_copy_at_end: [None; 2],
             pattern_drafts: Default::default(),
             other_hole_placement: None,
@@ -4212,7 +4218,7 @@ fn is_pattern(k: &Kind) -> bool {
 
 /// The Object Type row of a pattern: bodies (picked in the view), features (picked in the
 /// timeline, e.g. a hole), or, for a pattern (not a mirror), components (placed again).
-fn object_type_row(d: &mut Dialog, ui: &mut egui::Ui, s: &Session) {
+fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Session) {
     let components = !matches!(d.kind, Kind::Mirror);
     let Some(inp) = d.inputs.first_mut() else { return };
     let cur = match inp.accept {
@@ -4223,8 +4229,8 @@ fn object_type_row(d: &mut Dialog, ui: &mut egui::Ui, s: &Session) {
     let mut ty = cur;
     let choices: &[&str] = if components { &["Bodies", "Features", "Components"] } else { &["Bodies", "Features"] };
     // What the kinds are, and that a sketch is neither (#10057).
-    crate::tool_form::render(
-        ui,
+    tool_body::render(
+        host,
         [crate::tool_form::Field::choice("pat_obj", "Object Type", &mut ty, choices).with_help(tr!("ui.pattern_object_type_tip"))],
     );
     if ty != cur {
@@ -4266,16 +4272,16 @@ fn object_type_row(d: &mut Dialog, ui: &mut egui::Ui, s: &Session) {
         d.error = None;
     }
     if components && ty == 0 {
-        crate::pattern_components::offer_row(d, ui, s);
+        crate::pattern_components::offer_row(d, host, s);
     }
 }
 
-fn align_object_type_row(d: &mut Dialog, ui: &mut egui::Ui) {
+fn align_object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
     let Kind::Align { components, .. } = &mut d.kind else { return };
     let Some(inp) = d.inputs.first_mut() else { return };
     let cur = usize::from(*components);
     let mut ty = cur;
-    crate::tool_form::render(ui, [crate::tool_form::Field::choice("align_obj", "Object Type", &mut ty, &["Bodies", "Components"])]);
+    tool_body::render(host, [crate::tool_form::Field::choice("align_obj", "Object Type", &mut ty, &["Bodies", "Components"])]);
     if ty != cur {
         *components = ty == 1;
         inp.label = if *components { "Components" } else { "Bodies" };
@@ -4291,18 +4297,18 @@ fn align_object_type_row(d: &mut Dialog, ui: &mut egui::Ui) {
 
 /// Rows above the selection inputs: the pattern type and object type, the Hole placement (one
 /// face point, or sketch points).
-fn placement_row(d: &mut Dialog, ui: &mut egui::Ui, app: &SolveApp) {
+fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &SolveApp) {
     let session = &app.session;
     if matches!(d.kind, Kind::Mirror) {
-        object_type_row(d, ui, session);
+        object_type_row(d, host, session);
         return;
     }
     if matches!(d.kind, Kind::Align { .. }) {
-        align_object_type_row(d, ui);
+        align_object_type_row(d, host);
         return;
     }
     if matches!(d.kind, Kind::Move { .. }) {
-        crate::dialogs_move::object_row(app, d, ui);
+        crate::dialogs_move::object_row(app, d, host);
         return;
     }
     let current = match d.kind {
@@ -4313,20 +4319,20 @@ fn placement_row(d: &mut Dialog, ui: &mut egui::Ui, app: &SolveApp) {
     };
     if let Some(cur) = current {
         let mut ty = cur;
-        crate::tool_form::render(ui, [crate::tool_form::Field::choice("pat_type", "Type", &mut ty, &["Rectangular", "Circular", "Path"])]);
+        tool_body::render(host, [crate::tool_form::Field::choice("pat_type", "Type", &mut ty, &["Rectangular", "Circular", "Path"])]);
         if ty != cur {
             switch_pattern_type(d, session, cur, ty);
         }
-        object_type_row(d, ui, session);
+        object_type_row(d, host, session);
         return;
     }
     if crate::hole_folder::active(d) {
-        crate::hole_folder::note(app, d, ui);
+        crate::hole_folder::note(app, d, host);
         return;
     }
     let Kind::Hole { opts, .. } = &mut d.kind else { return };
     let mut m = usize::from(opts.multiple);
-    crate::tool_form::render(ui, [crate::tool_form::Field::choice("hole_place", "Placement", &mut m, &["Single", "Multiple"])]);
+    tool_body::render(host, [crate::tool_form::Field::choice("hole_place", "Placement", &mut m, &["Single", "Multiple"])]);
     if (m == 1) != opts.multiple {
         set_hole_placement(d, m == 1);
     }
@@ -4607,10 +4613,6 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
 
 /// Selection input rows: label, "N selected" (or a hint) and a clear button; clicking a row
 /// makes it the active input.
-fn input_rows(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, names: crate::prefs::OriginPlaneNames) {
-    input_rows_range(d, ui, s, names, 0..d.inputs.len());
-}
-
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
 fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> {
     if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && index == 1 {
@@ -4813,8 +4815,10 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         };
         let clearable = !inp.items.is_empty() || stored_reference.is_some();
         let expanded = inp.multi.then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i)));
-        let show_list =
-            inp.multi && d.listed == Some(i) && !inp.items.is_empty() && !crate::boundary_curves::lists_curves(ui.ctx(), s, &d.kind, &d.inputs, i);
+        let show_list = inp.multi
+            && d.listed == Some(i)
+            && !inp.items.is_empty()
+            && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i);
         let faces = if i == 0 && show_list { shell.as_deref() } else { None };
         let listing = (show_list && faces.is_none()).then(|| pick_list::Listing::get(d, s, i, inp));
         let item_at = |index: usize| faces.and_then(|rows| rows.get(index)).or_else(|| listing.as_ref()?.item(index, &inp.items));
@@ -4873,9 +4877,8 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     }
     // The row under the pointer lights its item in the view; rows of inputs drawn elsewhere
     // keep theirs.
-    let ctx = ui.ctx().clone();
     let ours = |h: &Option<(usize, Sel)>| {
-        h.as_ref().is_some_and(|(i, _)| range.contains(i) && !crate::boundary_curves::lists_curves(&ctx, s, &d.kind, &d.inputs, *i))
+        h.as_ref().is_some_and(|(i, _)| range.contains(i) && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, *i))
     };
     if hovered.is_some() || ours(&d.list_hover) {
         if d.list_hover != hovered {
@@ -5001,7 +5004,7 @@ fn spacing_list_text(doc: &solidcraft_engine::doc::Document, list: &[solidcraft_
 }
 
 /// Solid patterns use the same source-fixed slot ordering and controls as sketch patterns.
-fn solid_pattern_alignment_row(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, Value>, index: usize) {
+fn solid_pattern_alignment_row(host: &mut impl tool_body::ToolBody, extra: &mut serde_json::Map<String, Value>, index: usize) {
     use solidcraft_engine::sketch::PatternAlignment;
     let (label, alignment_key, reversed_key) =
         if index == 0 { ("Alignment", "alignment", "reversed") } else { ("Alignment 2", "alignment2", "reversed2") };
@@ -5010,8 +5013,8 @@ fn solid_pattern_alignment_row(ui: &mut egui::Ui, extra: &mut serde_json::Map<St
     // Retain programmatic Left placement until the user changes its alignment.
     let mut centered = alignment == PatternAlignment::Center;
     let was_centered = centered;
-    crate::tool_form::render(
-        ui,
+    tool_body::render(
+        host,
         [crate::tool_form::Field::control(
             alignment_key,
             crate::tool_form::Control::Toggles {
@@ -5912,7 +5915,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
-    crate::op_auto::update(app, &mut d, ctx);
+    crate::op_auto::update(app, &mut d);
     d.sync_thread(&app.session);
     d.sync_material(&app.session);
     update_measure(app, &mut d);
@@ -6082,10 +6085,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
-                crate::hole_presets::rows(ui, d, &mut app.preferences.hole_presets, &app.session.doc, reset_scroll);
-                let can_export = !app.preferences.personal_sheet_rules.is_empty();
-                crate::sheet_rule_library::rows(ui, d, &app.session.doc, can_export, reset_scroll);
-                crate::personal_sheet_rules::rows(ui, d, &mut app.preferences.personal_sheet_rules, &app.session.doc, reset_scroll);
                 let (accepted, fields) = crate::ui_kit::value_fields(ctx, || dense::rows(app, ctx, d, ui));
                 enter |= accepted;
                 value_fields = fields;
@@ -6210,7 +6209,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let preset_prompt = crate::hole_presets::name_prompt(ctx, &mut d, &mut app.preferences.hole_presets, &app.session.doc)
         | crate::personal_sheet_rules::name_prompt(ctx, &mut d, &mut app.preferences.personal_sheet_rules, &app.session.doc)
         | opacity_card;
-    crate::sheet_rule_library::run_request(ctx, app);
+    crate::sheet_rule_library::run_request(app, &mut d);
     if preset_prompt {
         enter = false;
         ok = false;
@@ -7068,11 +7067,18 @@ fn with_object(d: &mut Dialog, s: &Session, label: &'static str, to: Option<Vec3
 
 /// A choice row stored in the dialog's extra parameters as `key: value` (the first choice, the
 /// command's default, is stored as no key at all).
-fn extra_choice(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, Value>, label: &str, id: &str, key: &str, choices: &[(&str, &str)]) -> usize {
+fn extra_choice(
+    host: &mut impl tool_body::ToolBody,
+    extra: &mut serde_json::Map<String, Value>,
+    label: &str,
+    id: &str,
+    key: &str,
+    choices: &[(&str, &str)],
+) -> usize {
     let cur = extra.get(key).and_then(Value::as_str).and_then(|v| choices.iter().position(|(_, x)| *x == v)).unwrap_or(0);
     let mut i = cur;
     let labels: Vec<&str> = choices.iter().map(|(l, _)| *l).collect();
-    crate::tool_form::render(ui, [crate::tool_form::Field::choice(id, label, &mut i, &labels)]);
+    tool_body::render(host, [crate::tool_form::Field::choice(id, label, &mut i, &labels)]);
     if i != cur {
         match choices.get(i) {
             Some((_, v)) if i > 0 => {
@@ -7934,6 +7940,14 @@ pub(crate) fn section_ring_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo:
 
 /// The Section Analysis dialog on a plane's actual geometry: its distance from the parallel
 /// plane through the origin, as the Section status shows it, and no plane picked.
+/// Keep the draft in sync when the section list shows a saved cut.
+pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog) {
+    let planes = app.session.section.iter().chain(&app.session.section_hidden);
+    let Some(plane) = planes.max_by_key(|plane| plane.id) else { return };
+    let edit = (app.session.section.len() + app.session.section_hidden.len() > 1).then_some(plane.id);
+    section_from_geometry(d, *plane, app.session.section_hatch, edit);
+}
+
 fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane, hatch: bool, edit: Option<u64>) {
     let o = [plane.origin.x, plane.origin.y, plane.origin.z];
     let n = [plane.normal.x, plane.normal.y, plane.normal.z];

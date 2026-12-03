@@ -381,15 +381,22 @@ pub(super) struct ChoiceMeasurements {
 #[derive(Default)]
 pub(super) struct Measurements {
     pub card: Option<Rect>,
+    #[cfg(test)]
     pub sections: Vec<(&'static str, Rect)>,
+    #[cfg(test)]
     pub content: Option<Rect>,
+    #[cfg(test)]
     pub figure: Option<Rect>,
+    #[cfg(test)]
     pub fields: Vec<Rect>,
+    #[cfg(test)]
     pub field_column: Option<Rect>,
     pub widgets: Vec<Rect>,
+    #[cfg(test)]
     pub notice_actions: Vec<(usize, Rect)>,
     #[cfg(test)]
     pub type_choices: Vec<ChoiceMeasurements>,
+    #[cfg(test)]
     pub more_button: Option<Rect>,
     pub header: Option<Rect>,
     pub body: Option<Rect>,
@@ -402,8 +409,8 @@ pub(super) struct Measurements {
 }
 
 /// Scrollable content only; the host supplies the shared tool-panel chrome.
-pub fn show_body(ui: &mut Ui, state: &mut WeldPanelState, _tokens: &Tokens) -> WeldPanelEvent {
-    sections::show_body_measured(ui, state, false).0
+pub(crate) fn show_body(host: &mut impl crate::dialogs::tool_body::ToolBody, state: &mut WeldPanelState) -> WeldPanelEvent {
+    sections::fields(host, state, false)
 }
 
 /// Bounded tool card, 344 points wide in the standard app metrics.

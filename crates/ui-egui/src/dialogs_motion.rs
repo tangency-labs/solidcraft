@@ -13,9 +13,10 @@ use solidcraft_engine::{AutomaticExplode, Session};
 use solidcraft_panel_layout::form::CardDelete;
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
 use crate::selection::{BODIES, SelInput};
-use crate::tool_form::{Control, Field, Numeric, render};
+use crate::tool_form::{Control, Field, Numeric};
 #[cfg(test)]
 use solidcraft_theme::Tokens;
 
@@ -779,16 +780,22 @@ fn joints_moving(app: &SolveApp) -> Vec<(u64, &str, JointKind)> {
     app.session.doc.assembly.joints.iter().filter(|j| j.kind != JointKind::Rigid).map(|j| (j.id, j.name.as_str(), j.kind)).collect()
 }
 
+pub fn window_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo) {
+    if let Mo::Configurations { new_row, error, rule_editor } = k {
+        configurations_rows(app, ui, new_row, error, rule_editor);
+    }
+}
+
 /// The dialog's rows; true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
     let mut enter = false;
     match k {
         Mo::ContactSet { name, check } => {
             let list = app.session.execute("contact.list", &json!({})).unwrap_or(Value::Null);
             let was_enabled = list.get("enabled").and_then(Value::as_bool).unwrap_or(false);
             let mut enabled = was_enabled;
-            render(ui, [Field::text("contact_name", "Name", name, "")]);
-            render(ui, [Field::toggle("contact_enabled", "Contact", &mut enabled)]);
+            host.show([Field::text("contact_name", "Name", name, "")]);
+            host.show([Field::toggle("contact_enabled", "Contact", &mut enabled)]);
             if enabled != was_enabled {
                 let _ = app.run("contact.enable_sets", json!({ "enabled": enabled }));
             }
@@ -811,14 +818,11 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
                     Field::hint("components_count", &count_label),
                     Field::action(&suppress_id, if off { "Unsuppress" } else { "Suppress" }, true, &mut suppress).target(&suppress_id),
                 ];
-                render(
-                    ui,
-                    [Field::reference_card(&section_id, name, "contact_sets", true, children).with_card_delete(CardDelete {
-                        tooltip: delete_help,
-                        target: &delete_id,
-                        clicked: &mut delete,
-                    })],
-                );
+                host.show([Field::reference_card(&section_id, name, "contact_sets", true, children).with_card_delete(CardDelete {
+                    tooltip: delete_help,
+                    target: &delete_id,
+                    clicked: &mut delete,
+                })]);
                 if suppress {
                     let _ = app.run("contact.edit", json!({"set": id, "suppressed": !off}));
                 }
@@ -827,12 +831,12 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
                 }
             }
             let mut check_collisions = false;
-            render(ui, [Field::action("contact_check", "Check collisions", true, &mut check_collisions)]);
+            host.show([Field::action("contact_check", "Check collisions", true, &mut check_collisions)]);
             if check_collisions {
                 *check = Some(app.session.execute("contact.check", &json!({})).unwrap_or_else(|e| json!({"error": e.to_string()})));
             }
             if let Some(c) = check
-                && crate::tool_form::expanded(ui, "contact_collisions", "Collisions", true)
+                && host.expanded("contact_collisions", "Collisions", true)
             {
                 let hits = c.get("collisions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
                 use solidcraft_panel_layout::form::{ResultGroup, ResultRow, ResultSeverity};
@@ -863,32 +867,32 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
                         },
                     )
                 };
-                render(ui, [body]);
+                host.show([body]);
             }
         }
-        Mo::MotionStudy { .. } => enter = motion_study_rows(app, ui, k, inputs),
+        Mo::MotionStudy { .. } => enter = motion_study_rows(app, host, k, inputs),
         Mo::Explode { name, scale, preview, saved, error } => {
-            render(
-                ui,
-                [Field::text("explode_name", "Name", name, ""), Field::numeric("explode_scale", Numeric::Continuous("Explode", scale, 0.0..=2.0))],
-            );
+            host.show([
+                Field::text("explode_name", "Name", name, ""),
+                Field::numeric("explode_scale", Numeric::Continuous("Explode", scale, 0.0..=2.0)),
+            ]);
             let revision = app.session.revision;
             preview_explode(app, *scale, preview, saved, error);
             if revision != app.session.revision {
-                ui.ctx().request_repaint();
+                host.request_frame_after(std::time::Duration::ZERO);
             }
             if let Some(e) = error {
-                render(ui, [Field::error_status("explode_error", solidcraft_ui_text::tr_label(e))]);
+                host.show([Field::error_status("explode_error", solidcraft_ui_text::tr_label(e))]);
             }
         }
-        Mo::Configurations { new_row, error, rule_editor } => configurations_rows(app, ui, new_row, error, rule_editor),
+        Mo::Configurations { .. } => {}
     }
     let _ = inputs;
     enter
 }
 
 /// The Motion Study rows; true when Enter was pressed in a value.
-fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
+fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
     let Mo::MotionStudy {
         name,
         study,
@@ -917,7 +921,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         let labels: Vec<&str> = std::iter::once("New study").chain(studies.iter().map(|(_, n)| n.as_str())).collect();
         let was = study.as_ref().and_then(|id| studies.iter().position(|(x, _)| x == id)).map_or(0, |i| i + 1);
         let mut pick = was;
-        render(ui, [Field::choice("ms_study", "Study", &mut pick, &labels)]);
+        host.show([Field::choice("ms_study", "Study", &mut pick, &labels)]);
         if pick != was {
             match pick.checked_sub(1).and_then(|i| studies.get(i)).map(|(id, _)| study_tracks(&app.session, id, true)) {
                 Some(Ok((id, n, st, t))) => {
@@ -938,11 +942,11 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
             }
         }
     }
-    enter |= render(ui, [Field::text("ms_name", "Name", name, ""), Field::expr("ms_steps", "Steps", steps, "")]);
+    enter |= host.show([Field::text("ms_name", "Name", name, ""), Field::expr("ms_steps", "Steps", steps, "")]);
     let total = steps.trim().parse::<u32>().unwrap_or(100).clamp(1, 100_000);
     let moving = joints_moving(app);
     if moving.is_empty() {
-        render(ui, [Field::hint("ms_no_moving_joints", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
+        host.show([Field::hint("ms_no_moving_joints", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
         if tracks.is_empty() {
             return enter;
         }
@@ -951,19 +955,16 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
     use solidcraft_panel_layout::form::Transport;
     let mut action = None;
     let speeds = SPEEDS.map(|(_, label)| label);
-    render(
-        ui,
-        [Field::section(
-            "motion_playback",
-            "Playback",
-            true,
-            vec![
-                Field::control("transport", Control::Playback { playing: *playing, action: &mut action }),
-                Field::toggle("ms_loop", "Loop", looping),
-                Field::choice("ms_speed", "", speed, &speeds),
-            ],
-        )],
-    );
+    host.show([Field::section(
+        "motion_playback",
+        "Playback",
+        true,
+        vec![
+            Field::control("transport", Control::Playback { playing: *playing, action: &mut action }),
+            Field::toggle("ms_loop", "Loop", looping),
+            Field::choice("ms_speed", "", speed, &speeds),
+        ],
+    )]);
     let last = f64::from(total);
     if let Some(action) = action {
         *step = match action {
@@ -978,29 +979,26 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
     }
     let mut whole = step.round().min(last);
     let (mut changed, mut dragged) = (false, false);
-    render(
-        ui,
-        [Field::control(
-            "ms_step",
-            Control::TimeSlider { label: "Step", value: &mut whole, last: total, changed: &mut changed, dragged: &mut dragged },
-        )],
-    );
+    host.show([Field::control(
+        "ms_step",
+        Control::TimeSlider { label: "Step", value: &mut whole, last: total, changed: &mut changed, dragged: &mut dragged },
+    )]);
     if changed {
         *step = whole;
     }
     if dragged {
         *playing = false;
     }
-    render(ui, [Field::value("ms_step_caption", "Step", &format!("{} / {total}", step.round() as u32))]);
+    host.show([Field::value("ms_step_caption", "Step", &format!("{} / {total}", step.round() as u32))]);
     if *playing {
-        let dt = f64::from(ui.input(|i| i.stable_dt).min(0.1));
+        let dt = host.frame_delta_seconds().min(0.1);
         let fps = STEPS_PER_S * SPEEDS.get(*speed).map_or(1.0, |(rate, _)| *rate);
         (*step, *playing) = advance(*step, dt * fps, total, *looping);
-        ui.ctx().request_repaint();
+        host.request_frame_after(std::time::Duration::ZERO);
     }
     // The chart and the collision check, by the timeline.
     let study_now = study_params(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
-    plot::rows(app, ui, analysis, &study_now, step, playing, total, inputs);
+    plot::rows(app, host, analysis, &study_now, step, playing, total, inputs);
     // Each keyed joint value owns a track card and its strip of keyframes.
     let now = step.round() as u32;
     let mut remove: Option<usize> = None;
@@ -1035,14 +1033,11 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
             Field::action("add_key", "Key here", resolved, &mut add_key).with_help(add_help),
             Field::action("delete_key", "Delete key", true, &mut delete_key),
         ]);
-        enter |= render(
-            ui,
-            [Field::reference_card(&card, &title, "motion_link", true, fields).with_card_delete(CardDelete {
-                tooltip: remove_help,
-                target: "dialog:widget:×",
-                clicked: &mut remove_track,
-            })],
-        );
+        enter |= host.show([Field::reference_card(&card, &title, "motion_link", true, fields).with_card_delete(CardDelete {
+            tooltip: remove_help,
+            target: "dialog:widget:×",
+            clicked: &mut remove_track,
+        })]);
 
         if remove_track {
             remove = Some(ti);
@@ -1066,15 +1061,12 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
     }
     let mut add_track = false;
     let mut export = false;
-    render(
-        ui,
-        [
-            Field::action("ms_add_track", "Add Key", !moving.is_empty(), &mut add_track)
-                .with_help(solidcraft_ui_text::tr_label("Key a joint's value at this step")),
-            Field::action("ms_export_animation", "Export Animation…", true, &mut export)
-                .with_help(solidcraft_ui_text::tr_label("Save the study as an animated GIF, seen as the viewport shows it")),
-        ],
-    );
+    host.show([
+        Field::action("ms_add_track", "Add Key", !moving.is_empty(), &mut add_track)
+            .with_help(solidcraft_ui_text::tr_label("Key a joint's value at this step")),
+        Field::action("ms_export_animation", "Export Animation…", true, &mut export)
+            .with_help(solidcraft_ui_text::tr_label("Save the study as an animated GIF, seen as the viewport shows it")),
+    ]);
     if add_track && let Some((ji, _, kind)) = moving.first() {
         let unit = if kind.is_angle(0) { "deg" } else { crate::length_input::unit(&app.session.doc) };
         tracks.push(Track {
@@ -1136,7 +1128,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         *shown = Some((u64::from(now), key));
     }
     if let Some(e) = error {
-        render(ui, [Field::error_status("motion_error", solidcraft_ui_text::tr_label(e))]);
+        host.show([Field::error_status("motion_error", solidcraft_ui_text::tr_label(e))]);
     }
     enter
 }

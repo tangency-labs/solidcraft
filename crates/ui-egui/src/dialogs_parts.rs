@@ -10,7 +10,7 @@ use solidcraft_engine::{Sel, Session};
 use crate::SolveApp;
 use crate::dialogs::Kind;
 use crate::selection::{EDGES, FACES, SelInput};
-use crate::tool_form::{Field, render};
+use crate::tool_form::Field;
 
 /// One family of the library.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,11 +29,7 @@ pub struct Family {
 
 /// The Modeled thread checkbox, for a family with a metric thread: ticked, the thread is cut
 /// into the body; unticked, it is cosmetic.
-pub(crate) fn thread_row(ui: &mut egui::Ui, f: &Family, modeled: &mut bool) {
-    render(ui, thread_fields(f, modeled));
-}
-
-fn thread_fields<'a>(f: &Family, modeled: &'a mut bool) -> Vec<Field<'a>> {
+pub(crate) fn thread_fields<'a>(f: &Family, modeled: &'a mut bool) -> Vec<Field<'a>> {
     if !f.threaded {
         *modeled = false;
         return vec![];
@@ -391,14 +387,14 @@ mod tests {
         part.name = "Mounting screw".into();
         part.flip = true;
         let mut host = Host { next_size: Some(1), ..Default::default() };
-        assert!(describe(&mut app, &mut dialog, &mut host));
+        describe(&mut app, &mut dialog, &mut host);
         let Kind::Part(part) = &dialog.kind else { panic!("expected Insert Part") };
         let args = &commands(&app, part, &dialog.inputs).unwrap()[0].1;
         assert_eq!(
             (&args["size"], &args["length"], &args["name"], &args["flip"]),
             (&json!("M6"), &json!(20.), &json!("Mounting screw"), &json!(true))
         );
-        assert!(describe(&mut app, &mut dialog, &mut host));
+        describe(&mut app, &mut dialog, &mut host);
         assert_eq!(
             host.recipes,
             [

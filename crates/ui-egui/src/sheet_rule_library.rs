@@ -13,18 +13,19 @@ use solidcraft_engine::doc::sheet_library::{self as library, BendMethod, PackRul
 use solidcraft_ui_text::tr_by_id;
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::render;
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_sheet::{RULE_FIELDS, Sm, design_rules};
-use crate::tool_form::{Content, Control, Field, render};
+use crate::tool_form::{Content, Control, Field};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Request {
     Import,
     Export,
 }
 
-#[derive(Clone, Default)]
-struct PanelState {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PanelState {
     /// The material picked: its name, or empty for none.
     material: String,
     /// Which sizes the thickness menu lists: gauges (0) or metric thicknesses (1); until picked,
@@ -40,10 +41,6 @@ struct PanelState {
 }
 
 const METHOD_KEYS: [&str; 3] = ["sheet.library.method_air", "sheet.library.method_bottoming", "sheet.library.method_coining"];
-
-fn panel_id() -> egui::Id {
-    egui::Id::unique("sheet_rule_library_panel")
-}
 
 /// A gauge as its row in the menu reads: the gauge, whose chart it is, and its thickness.
 fn gauge_label(r: &PackRule) -> String {
@@ -177,16 +174,15 @@ fn method_index(method: BendMethod) -> usize {
 }
 
 /// One section above the Sheet Metal Rules manager's fields.
-pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, doc: &Document, can_export: bool, reset: bool) {
+pub(crate) fn rows(host: &mut impl crate::dialogs::tool_body::ToolBody, d: &mut Dialog, doc: &Document, can_export: bool) {
     let Kind::Sheet(sm @ Sm::Rules { .. }) = &mut d.kind else { return };
-    let id = panel_id();
-    let mut state = if reset { PanelState::default() } else { ui.ctx().data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default() };
-    if crate::tool_form::expanded(ui, "sheet_rule_library", "sheet.library.title", false) {
-        render(ui, [Field::hint("sheet_library_scope", tr!("sheet.library.scope"))]);
+    if host.expanded("sheet_rule_library", "sheet.library.title", false) {
+        let state = d.standard_sheet_rules.get_or_insert_with(Default::default);
+        render(host, [Field::hint("sheet_library_scope", tr!("sheet.library.scope"))]);
         let materials = materials();
         let display = if state.material.is_empty() { tr!("sheet.library.select_material") } else { &state.material };
         let chosen = crate::tool_form::presets::pick(
-            ui,
+            host,
             "sheet_library_material",
             "sheet.library.material",
             display,
@@ -209,7 +205,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, doc: &Document, can_export
             let series = state.series.unwrap_or(if inches { 0 } else { 1 });
             let names = SERIES_KEYS.map(tr_by_id);
             let chosen_series = crate::tool_form::presets::pick(
-                ui,
+                host,
                 "sheet_library_series",
                 "sheet.library.series",
                 names.get(series).copied().unwrap_or_default(),
@@ -230,9 +226,10 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, doc: &Document, can_export
             // The closed field shows only the gauge; the open list also formats its thickness.
             let active = gauges.iter().position(|r| r.rule.name == state.picked);
             let display = active.and_then(|index| gauges.get(index)).map_or(tr!("sheet.library.select_gauge"), |r| r.gauge.as_str());
-            let chosen = crate::tool_form::presets::pick(ui, "sheet_library_gauge", "sheet.library.gauge", display, active, gauges.len(), |index| {
-                gauges.get(index).map(|rule| gauge_label(rule).into())
-            });
+            let chosen =
+                crate::tool_form::presets::pick(host, "sheet_library_gauge", "sheet.library.gauge", display, active, gauges.len(), |index| {
+                    gauges.get(index).map(|rule| gauge_label(rule).into())
+                });
             let method = BendMethod::ALL.get(state.method).copied().unwrap_or_default();
             if let Some(entry) = chosen.and_then(|index| gauges.get(index)) {
                 state.picked.clone_from(&entry.rule.name);
@@ -240,7 +237,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, doc: &Document, can_export
             }
             let methods = METHOD_KEYS.map(tr_by_id);
             let chosen = crate::tool_form::presets::pick(
-                ui,
+                host,
                 "sheet_library_method",
                 "sheet.library.method",
                 methods.get(state.method).copied().unwrap_or_default(),
@@ -259,12 +256,12 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, doc: &Document, can_export
                 let key = format!("sheet_library_note_{index}");
                 let target = format!("dialog:report:{key}");
                 let field = if *warning { Field::content(&key, Content::Error(note)) } else { Field::hint(&key, note) };
-                render(ui, [field.target(&target)]);
+                render(host, [field.target(&target)]);
             }
         }
         let (mut import, mut export) = (false, false);
         render(
-            ui,
+            host,
             [
                 Field::control(
                     "pack_files",
@@ -284,14 +281,12 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, doc: &Document, can_export
             state.request = Some(Request::Export);
         }
     }
-    ui.ctx().data_mut(|data| data.insert_temp(id, state));
 }
 
 /// The import or export a button of [`rows`] asked for, run once the dialog has drawn: it asks
 /// for a local file and reports in the status line.
-pub(crate) fn run_request(ctx: &egui::Context, app: &mut SolveApp) {
-    let id = panel_id();
-    let Some(request) = ctx.data_mut(|data| data.get_temp_mut_or_default::<PanelState>(id).request.take()) else { return };
+pub(crate) fn run_request(app: &mut SolveApp, d: &mut Dialog) {
+    let Some(request) = d.standard_sheet_rules.as_mut().and_then(|state| state.request.take()) else { return };
     match request {
         Request::Import => app.pick_file(tr!("sheet.library.pack_kind"), &["json", "csv"], |app, path| {
             if let Some(path) = path {

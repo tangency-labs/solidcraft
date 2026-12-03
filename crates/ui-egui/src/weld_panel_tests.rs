@@ -816,6 +816,49 @@ fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
 }
 
 #[test]
+fn weld_body_exposes_dimension_edits_to_a_host_without_a_canvas() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Accessory, Element, Field};
+
+    #[derive(Default)]
+    struct Host {
+        groups: Vec<String>,
+        dimensions: Vec<String>,
+    }
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                match field.element {
+                    Element::Content(crate::tool_form::Content::Caption(_)) => self.groups.push(field.id.into()),
+                    Element::Accessory(Accessory::WeldSize(section)) => {
+                        for row in section.rows {
+                            self.dimensions.push(row.name.into());
+                            if row.name == "a" {
+                                *row.value = "10".into();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    crate::i18n::install();
+    let mut state = WeldPanelState::default();
+    let mut host = Host::default();
+    assert_eq!(show_body(&mut host, &mut state), WeldPanelEvent::None);
+    assert_eq!(host.groups, ["type", "where", "size", "face", "extent", "process", "look", "notices"]);
+    assert_eq!(host.dimensions, ["a"]);
+    state.size_by_leg = true;
+    assert_eq!(
+        symbol::record(&state).unwrap().arrow_side.unwrap().size,
+        Some(solidcraft_feature_weld::symbol_drawing::Size::Leg(10.0 * std::f64::consts::SQRT_2))
+    );
+}
+
+#[test]
 fn weld_equal_leg_hint_uses_the_parsed_number_and_hides_for_expressions() {
     crate::i18n::install();
     let mut state = WeldPanelState::default();
@@ -832,7 +875,7 @@ fn weld_equal_leg_hint_uses_the_parsed_number_and_hides_for_expressions() {
 
 #[test]
 fn editing_fillet_size_preserves_the_physical_weld_when_switching_dimension() {
-    use solidcraft_engine::geom::weld::Size;
+    use solidcraft_feature_weld::symbol_drawing::Size;
     let ctx = context();
     let mut state = WeldPanelState::default();
     let type_dimension = |state: &mut WeldPanelState, letter, input: &str| {

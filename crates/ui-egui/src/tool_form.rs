@@ -23,13 +23,6 @@ pub(crate) use solidcraft_panel_layout::form::{Accessory, CatalogItem, Content, 
 
 use crate::ui_kit as kit;
 
-/// Read disclosure state for sections whose actions update their contents in the same frame.
-pub(crate) fn expanded(ui: &mut egui::Ui, id: &str, label: &str, default_open: bool) -> bool {
-    let mut expanded = false;
-    render(ui, [Field::content(id, Content::Disclosure { label, default_open, expanded: &mut expanded })]);
-    expanded
-}
-
 /// The host can scroll the entire validation message and its recovery actions into view.
 pub(crate) fn render_region<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'a>>) -> egui::Rect {
     ui.scope(|ui| render(ui, fields)).response.rect

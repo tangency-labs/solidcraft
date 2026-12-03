@@ -402,43 +402,18 @@ fn shown_name(sm: &Sm, doc: &Document) -> String {
     design_rules(doc).get(*pick).map_or_else(|| name.trim().to_string(), |rule| rule.name.clone())
 }
 
-#[derive(Clone)]
-struct NamePrompt {
-    name: String,
-    renaming: bool,
-}
-
-#[derive(Clone, Default)]
-struct PanelState {
-    selected: String,
-    prompt: Option<NamePrompt>,
-    confirming_delete: bool,
-    error: Option<&'static str>,
-}
-
-fn panel_id() -> egui::Id {
-    egui::Id::unique("personal_sheet_rules_panel")
-}
-
-fn rule_manager(d: &mut Dialog) -> Option<&mut Sm> {
-    match &mut d.kind {
-        Kind::Sheet(sm @ Sm::Rules { .. }) => Some(sm),
-        _ => None,
-    }
-}
+use crate::tool_form::presets::{NamePrompt, PersonalState};
 
 /// One section above the Sheet Metal Rules manager's fields. Only the library is kept in the
 /// preferences; the selection, errors and the naming prompt belong to this dialog.
-pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc: &Document, reset: bool) {
-    let Some(sm) = rule_manager(d) else { return };
-    let id = panel_id();
-    let mut state = if reset { PanelState::default() } else { ui.ctx().data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default() };
-    if !crate::tool_form::expanded(ui, "personal_sheet_rules", "sheet.personal_rules.title", false) {
-        ui.ctx().data_mut(|data| data.insert_temp(id, state));
+pub(crate) fn rows(host: &mut impl crate::dialogs::tool_body::ToolBody, d: &mut Dialog, library: &mut Library, doc: &Document) {
+    let Kind::Sheet(sm @ Sm::Rules { .. }) = &mut d.kind else { return };
+    if !host.expanded("personal_sheet_rules", "sheet.personal_rules.title", false) {
         return;
     }
+    let state = d.personal_presets.get_or_insert_with(Default::default);
     let intent = crate::tool_form::presets::personal(
-        ui,
+        host,
         crate::tool_form::presets::Personal {
             prefix: "sheet.personal_rules",
             label: "rule",
@@ -476,27 +451,25 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
         if let Some(index) = library.find(&state.selected) {
             library.0.remove(index);
         }
-        state = PanelState::default();
+        **state = PersonalState::default();
     } else if intent.cancel {
         state.confirming_delete = false;
     }
-    ui.ctx().data_mut(|data| data.insert_temp(id, state));
 }
 
 /// Global shortcuts run before dialogs. A pending name prompt owns their keyboard even when
 /// Escape has already left its text field. Stale state cannot block other tools.
-pub(crate) fn name_prompt_open(ctx: &egui::Context, dialog: Option<&Dialog>) -> bool {
-    dialog.is_some_and(|d| matches!(&d.kind, Kind::Sheet(Sm::Rules { .. })))
-        && ctx.data_mut(|data| data.get_temp::<PanelState>(panel_id())).is_some_and(|state| state.prompt.is_some())
+pub(crate) fn name_prompt_open(dialog: Option<&Dialog>) -> bool {
+    dialog
+        .is_some_and(|d| matches!(&d.kind, Kind::Sheet(Sm::Rules { .. })) && d.personal_presets.as_ref().is_some_and(|state| state.prompt.is_some()))
 }
 
 /// Drawn after the manager's card, so the prompt owns input and its footer handles. `true` also
 /// covers the prompt's frame: its Enter and Cancel never reach the manager.
 pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Library, doc: &Document) -> bool {
-    let Some(sm) = rule_manager(d) else { return false };
-    let id = panel_id();
-    let mut state = ctx.data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default();
-    let Some(mut prompt) = state.prompt.take() else { return false };
+    let Kind::Sheet(sm @ Sm::Rules { .. }) = &mut d.kind else { return false };
+    let Some(mut prompt) = d.personal_presets.as_mut().and_then(|state| state.prompt.take()) else { return false };
+    let state = d.personal_presets.get_or_insert_with(Default::default);
     let title = tr_by_id(if prompt.renaming { "sheet.personal_rules.rename" } else { "sheet.personal_rules.save" });
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("personal_sheet_rule_name"), "save", title)
         .actions(if prompt.renaming { tr!("sheet.personal_rules.rename") } else { solidcraft_ui_text::tr_label("Save") }, "Cancel", None)
@@ -529,7 +502,7 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
     } else {
         state.prompt = Some(prompt);
     }
-    ctx.data_mut(|data| data.insert_temp(id, state));
+
     true
 }
 

@@ -1,5 +1,6 @@
 //! Shared controls for personal Hole presets and Sheet Rules. Storage stays with each tool.
-use super::{Accessory, Content, Control, Field, render};
+use super::{Accessory, Content, Control, Field};
+use crate::dialogs::tool_body::{ToolBody, render};
 use solidcraft_ui_text::tr_by_id;
 use std::borrow::Cow;
 
@@ -14,7 +15,7 @@ fn captions<'a>(get: impl Fn(usize) -> Option<Cow<'a, str>>) -> impl Fn(usize, &
 
 /// The open list may describe options in more detail than the selected value.
 pub(crate) fn pick<'a>(
-    ui: &mut egui::Ui,
+    host: &mut impl ToolBody,
     id: &str,
     label: &str,
     display: &str,
@@ -25,7 +26,7 @@ pub(crate) fn pick<'a>(
     let target = format!("dialog:{label}");
     let mut selected = None;
     render(
-        ui,
+        host,
         [Field::accessory(
             id,
             Accessory::SavedChoice { label, display, count, with_caption: &captions(caption), active, selected: &mut selected, save: None },
@@ -33,6 +34,20 @@ pub(crate) fn pick<'a>(
         .target(&target)],
     );
     selected
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NamePrompt {
+    pub name: String,
+    pub renaming: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PersonalState {
+    pub selected: String,
+    pub prompt: Option<NamePrompt>,
+    pub confirming_delete: bool,
+    pub error: Option<&'static str>,
 }
 
 pub(crate) struct Personal<'a> {
@@ -58,10 +73,10 @@ pub(crate) struct PersonalIntent {
     pub cancel: bool,
 }
 
-pub(crate) fn personal(ui: &mut egui::Ui, spec: Personal<'_>) -> PersonalIntent {
+pub(crate) fn personal(host: &mut impl ToolBody, spec: Personal<'_>) -> PersonalIntent {
     let mut intent = PersonalIntent::default();
     let text = |name| format!("{}.{name}", spec.prefix);
-    render(ui, [Field::hint("scope", tr_by_id(&text("scope")))]);
+    render(host, [Field::hint("scope", tr_by_id(&text("scope")))]);
     let empty_key = text("select");
     let empty = tr_by_id(&empty_key);
     let chosen = spec.active.is_some();
@@ -77,7 +92,7 @@ pub(crate) fn personal(ui: &mut egui::Ui, spec: Personal<'_>) -> PersonalIntent 
     let caption = |index: usize| if index == 0 { Some(Cow::Borrowed(empty)) } else { (spec.name)(index - 1).map(Cow::Borrowed) };
     let mut selected = None;
     render(
-        ui,
+        host,
         [Field::accessory(
             "selection",
             Accessory::SavedChoice {
@@ -104,12 +119,12 @@ pub(crate) fn personal(ui: &mut egui::Ui, spec: Personal<'_>) -> PersonalIntent 
         .zip([&mut intent.save, &mut intent.rename, &mut intent.delete])
         .map(|(((target, label), enabled), clicked)| (target.as_str(), tr_by_id(label), enabled, clicked))
         .collect();
-    render(ui, [Field::control("preset_actions", Control::Actions { buttons })]);
+    render(host, [Field::control("preset_actions", Control::Actions { buttons })]);
     if spec.confirming {
         let confirm = format!("dialog:{}:confirm_delete", spec.prefix);
         let cancel = format!("dialog:{}:cancel_delete", spec.prefix);
         render(
-            ui,
+            host,
             [
                 Field::hint("confirmation", tr_by_id(&text("delete_prompt"))),
                 Field::control(
@@ -125,7 +140,7 @@ pub(crate) fn personal(ui: &mut egui::Ui, spec: Personal<'_>) -> PersonalIntent 
         );
     }
     if let Some(error) = spec.error {
-        render(ui, [Field::content("preset_error", Content::Error(tr_by_id(error)))]);
+        render(host, [Field::content("preset_error", Content::Error(tr_by_id(error)))]);
     }
     intent
 }

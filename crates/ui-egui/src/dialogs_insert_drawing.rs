@@ -2,7 +2,8 @@
 //! its middle or the file's origin goes, its size in millimetres or as a factor, and an angle)
 //! with a live preview, and OK adds it (#2605, #3443, #22057).
 
-use crate::tool_form::{Accessory, Field, Numeric, render};
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::{Accessory, Field, Numeric};
 use serde_json::{Value, json};
 use solidcore_record::{Seg2, Vec2};
 use solidcraft_engine::geom::{Seg2Geom as _, Similarity2};
@@ -311,7 +312,7 @@ pub fn title(p: &Place) -> &'static str {
     if p.command.ends_with("dxf") { "INSERT DXF" } else { "INSERT SVG" }
 }
 
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, p: &mut Place) {
     let name = std::path::Path::new(&p.path).file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| p.path.as_str().into());
     let mut selected = usize::from(p.align == Align::Origin);
     let labels = [tr!("ui.insert_drawing.middle"), tr!("ui.insert_drawing.file_origin")];
@@ -351,7 +352,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
         number("dialog:insert:simplify", tr!("ui.insert_simplify"), &mut p.simplify, 0.0..=MAX_SIMPLIFY_MM, 0.01, " mm", true)
             .with_help(tr!("ui.insert_simplify_tip")),
     );
-    render(ui, fields);
+    host.show(fields);
 
     p.align = if selected == 1 { Align::Origin } else { Align::Middle };
     for ((value, old), length) in size.into_iter().zip(initial_size).zip(natural) {
@@ -367,7 +368,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
     if svg {
         remeasure(app, p);
         if app.insert_remeasure.is_some() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            host.request_frame_after(std::time::Duration::from_millis(50));
         }
     }
 }

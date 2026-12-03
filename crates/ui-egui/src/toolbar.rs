@@ -3096,8 +3096,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         || ui_kit::Menu::any_open(ctx)
         || crate::dialogs_save_mesh::popup_open(ctx)
         || crate::opacity_menu::asking(app)
-        || crate::hole_presets::name_prompt_open(ctx, app.dialog.as_ref())
-        || crate::personal_sheet_rules::name_prompt_open(ctx, app.dialog.as_ref());
+        || crate::hole_presets::name_prompt_open(app.dialog.as_ref())
+        || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref());
     let inline_editor = crate::dim_view::editing();
     if !popup_owner
         && app.viewport_status.open_key.is_some()

@@ -1,11 +1,12 @@
 //! Tab and Slot (`solid.tab_slot`): tabs on the edge of one plate through slots in the plate it
 //! meets at a right angle. Two plate picks and one field per row; an empty field is auto (the
 //! command's default). The command checks the values.
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::{
     SolveApp,
     dialogs::Kind,
     selection::{BODIES, SelInput, SelectionExt as _},
-    tool_form::{Content, Field, Report, render},
+    tool_form::{Content, Field, Report},
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{Sel, doc::FeatureKind};
@@ -63,7 +64,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     })
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot, _inputs: &mut [SelInput]) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, t: &mut TabSlot, _inputs: &mut [SelInput]) -> bool {
     let by_count = t.layout == 0;
     let mut clicked = false;
     let mut fields = vec![Field::choice("tab_slot_layout", "ui.tab_slot.layout", &mut t.layout, &["ui.tab_slot.by_count", "ui.tab_slot.by_spacing"])];
@@ -84,11 +85,11 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot, _inputs: &mut [S
         Field::expr("seed", "ui.tab_slot.seed", &mut t.seed, "").with_help(tr!("ui.tab_slot.seed_tip")),
         Field::action("tab_slot_new_seed", "ui.tab_slot.new_seed", true, &mut clicked).with_help(tr!("ui.tab_slot.new_seed_tip")),
     ]);
-    let mut enter = render(ui, fields);
+    let mut enter = render(host, fields);
     if clicked {
         t.seed = fresh_seed(&t.seed).to_string();
     }
-    enter |= relief_rows(app, ui, t);
+    enter |= relief_rows(app, host, t);
     if let Some(reply) = &app.preview.report {
         let locale = solidcraft_ui_text::locale();
         let lines: Vec<_> = summary_args(reply)
@@ -96,17 +97,17 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot, _inputs: &mut [S
             .chain(relief_summary(t))
             .map(|(id, args)| Report::line(id, locale.format(id, &args.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())))
             .collect();
-        render(ui, [Field::content("summary", Content::Report(&lines))]);
+        render(host, [Field::content("summary", Content::Report(&lines))]);
     }
     enter
 }
 
 /// The router relief rows: the style; with a relief, the bit's diameter, the T-bone side (T-bone
 /// only) and the tab roots. A relief picked with no bit typed starts from Dogbone's bit.
-fn relief_rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot) -> bool {
+fn relief_rows(app: &SolveApp, host: &mut impl ToolBody, t: &mut TabSlot) -> bool {
     let before = t.relief;
     render(
-        ui,
+        host,
         [Field::choice(
             "tab_slot_relief",
             "ui.tab_slot.relief",
@@ -133,7 +134,7 @@ fn relief_rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot) -> bool {
         Field::toggle("tab_slot_relief_tab_roots", "ui.tab_slot.relief_tab_roots", &mut t.relief_tab_roots)
             .with_help(tr!(app, "ui.tab_slot.relief_tab_roots_tip")),
     );
-    render(ui, fields)
+    render(host, fields)
 }
 
 /// The router relief keys as the command takes them: none at all without a relief (so the

@@ -154,6 +154,13 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
             });
         }
+        Control::Slider { label, value, range, logarithmic, format, changed } => {
+            ui_kit::row(ui, label, |ui| {
+                let response = ui_kit::slider(ui, value, range, ui_kit::Slider { format, logarithmic, ..Default::default() });
+                crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+                *changed = response.changed();
+            });
+        }
         Control::Scrub { value, range, target, changed } => {
             let response = ui_kit::slider(ui, value, range, ui_kit::Slider { show_value: false, ..Default::default() });
             crate::scenario::publish_handle(target, response.rect.center());

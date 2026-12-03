@@ -107,7 +107,7 @@ fn weld_dialog_host_fills_available_tool_height_with_pinned_actions() {
     let ok = crate::scenario::rect_of("dialog:ok").expect("OK");
     let cancel = crate::scenario::rect_of("dialog:cancel").expect("Cancel");
     let apply = crate::scenario::rect_of("dialog:apply").expect("New weld bead");
-    let t = Tokens::get();
+    let t = solidcraft_theme::Tokens::get();
     let vp = crate::agent_chat::tool_space(&h.app, crate::shell::content_rect(&h.app, h.app.viewport.rect.unwrap()));
     let drag_bounds = crate::shell::tool_drag_rect(&h.app, vp);
     let gap = crate::ui_kit::Container::new(&h.ctx, crate::ui_kit::Surface::Feature).gap();
@@ -129,6 +129,9 @@ fn weld_dialog_host_fills_available_tool_height_with_pinned_actions() {
     assert!(!define.intersects(cancel));
     assert!(apply.right() <= cancel.left(), "New weld bead is at the left of the normal Cancel / OK pair");
     assert!(!cancel.intersects(ok));
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_WELD_PANEL_EVIDENCE") {
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+    }
     println!(
         "live dialog headless host: card {card:?}; header {header:?}; body {body:?}; footer {footer:?}; Define {define:?}; Cancel {cancel:?}; OK {ok:?}"
     );

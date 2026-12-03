@@ -13,9 +13,10 @@ use solidcraft_engine::{
 };
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
 use crate::selection::SelInput;
-use crate::tool_form::{Control, Field, render};
+use crate::tool_form::{Control, Field};
 
 /// Field rows after the text: position, height (lengths), angle, letter spacing (a length) and
 /// line spacing (a factor).
@@ -502,7 +503,7 @@ fn font_has_bold_face(name: &str) -> bool {
 
 /// The dialog's rows; true when Enter was pressed in a value field or in the text (Shift+Enter
 /// starts a new line there). `inputs` and `active`: the dialog's Path input.
-pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], active: &mut usize) -> bool {
+pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput], active: &mut usize) -> bool {
     const VERTICAL: [TextVerticalAlign; 4] =
         [TextVerticalAlign::Baseline, TextVerticalAlign::Top, TextVerticalAlign::Middle, TextVerticalAlign::Bottom];
     const HORIZONTAL: [TextAlign; 3] = [TextAlign::Left, TextAlign::Center, TextAlign::Right];
@@ -514,7 +515,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
 
     let builtin = tr!("sketch_text.builtin_font", family = solidcraft_engine::sketch::DEFAULT_FONT_FAMILY);
     let current = if k.font.trim().is_empty() { &builtin } else { &k.font };
-    let families = families(ui.ctx());
+    let families = host.font_families();
     let mut fonts = vec![("", builtin.as_str(), Some("dialog:Font built-in"))];
     if let Some(list) = &families {
         fonts.extend(list.iter().map(|name| (name.as_str(), name.as_str(), None)));
@@ -610,7 +611,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
     if on_path {
         fields.push(Field::section("path_options", "Options", true, vec![Field::toggle("reverse", "Reverse", &mut k.style.reverse)]));
     }
-    let enter = render(ui, fields);
+    let enter = render(host, fields);
     if let Some(font) = chosen_font {
         k.font = font;
         k.font_filter.clear();

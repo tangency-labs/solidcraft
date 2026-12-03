@@ -2,7 +2,8 @@
 //! Plastic Rules and Assign Plastic Rule. Values left empty take the body's plastic rule.
 
 use crate::dialogs::put;
-use crate::tool_form::{Field, render};
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::Field;
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
@@ -156,7 +157,7 @@ fn face_normal(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec3> {
 }
 
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInput]) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[SelInput]) -> bool {
     let mut enter = false;
     let unit = crate::length_input::unit(&app.session.doc);
     let inherited = |unit: &str, fallback: &str| format!("{unit}, {}", solidcraft_ui_text::tr_label(fallback));
@@ -180,7 +181,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInpu
                 ]);
             }
             enter |= render(
-                ui,
+                host,
                 [
                     Field::expr("diameter", "Diameter", diameter, unit),
                     Field::expr("height", "Height", height, unit),
@@ -201,7 +202,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInpu
             let mut kind = usize::from(*groove);
             let mut side = usize::from(*outside);
             enter |= render(
-                ui,
+                host,
                 [
                     Field::choice("pl_lip", "Type", &mut kind, &["Lip", "Groove"]),
                     Field::choice("pl_side", "Rim Edge", &mut side, &["Inside", "Outside"]),
@@ -212,7 +213,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInpu
             *groove = kind == 1;
             *outside = side == 1;
             if *groove {
-                enter |= render(ui, [Field::expr("gap", "Clearance", gap, &inherited(unit, "from the rule"))]);
+                enter |= render(host, [Field::expr("gap", "Clearance", gap, &inherited(unit, "from the rule"))]);
             }
         }
         Pl::SnapFit { hook, length, thickness, width, catch_depth, catch_length, base_height, new_body } => {
@@ -233,12 +234,12 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInpu
                 Field::expr("base_height", "Base Height", base_height, &base_hint),
                 Field::choice("pl_snap_body", "Body", &mut op, &["Join", "New Body"]),
             ]);
-            enter |= render(ui, fields);
+            enter |= render(host, fields);
             *new_body = op == 1;
         }
         Pl::Rest { round, diameter, width, length, height, draft, thickness } => {
             let mut shape = usize::from(!*round);
-            enter |= render(ui, [Field::choice("pl_rest", "Shape", &mut shape, &["Round", "Rectangular"])]);
+            enter |= render(host, [Field::choice("pl_rest", "Shape", &mut shape, &["Round", "Rectangular"])]);
             *round = shape == 0;
             let mut fields = if *round {
                 vec![Field::expr("diameter", "Diameter", diameter, unit)]
@@ -256,12 +257,12 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInpu
                     vec![Field::expr("draft", "Draft Angle", draft, &draft_hint), Field::expr("thickness", "Wall Thickness", thickness, &wall_hint)],
                 ),
             ]);
-            enter |= render(ui, fields);
+            enter |= render(host, fields);
         }
         Pl::Rules { pick, name, values, active, loaded } => {
             let rules = app.session.doc.plastic_rules();
             crate::rule_editor::rule_editor! {
-                ui, "pl_rules", rules, pick, name, active, loaded;
+                host, "pl_rules", rules, pick, name, active, loaded;
                 new_name: format!("Plastic Rule{}", app.session.doc.plastic.rules.len() + 1),
                 load: {
                     let base = rules.get(*pick).or(rules.first()).cloned();
@@ -283,9 +284,9 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInpu
                     for (i, v) in values.iter_mut().enumerate() {
                         let label = if i == 0 { "Material".to_string() } else { keys.get(i - 1).map(|k| label_of(k)).unwrap_or_default() };
                         if i == 0 {
-                            enter |= render(ui, [Field::text("material", &label, v, "")]);
+                            enter |= render(host, [Field::text("material", &label, v, "")]);
                         } else if let Some(key) = keys.get(i - 1) {
-                            enter |= render(ui, [Field::expr(key, &label, v, "")]);
+                            enter |= render(host, [Field::expr(key, &label, v, "")]);
                         }
                     }
                 }
@@ -295,7 +296,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInpu
             let mut names: Vec<String> = vec!["(no rule)".into()];
             names.extend(app.session.doc.plastic_rules().into_iter().map(|r| r.name));
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            enter |= render(ui, [Field::choice("pl_assign", "Rule", rule, &refs)]);
+            enter |= render(host, [Field::choice("pl_assign", "Rule", rule, &refs)]);
         }
     }
     enter

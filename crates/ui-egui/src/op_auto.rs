@@ -34,6 +34,8 @@ pub const CUT: usize = 2;
 pub struct OpAuto {
     /// The operation was picked by hand: the window no longer chooses.
     pub manual: bool,
+    /// A manual pick may explicitly reselect the current operation.
+    picked: bool,
     /// The operation this window last chose (one that differs now was picked by hand).
     set: Option<usize>,
     /// Extrude: the additive operation the last finished check chose, held while the next runs.
@@ -220,11 +222,11 @@ fn check_commands(cmds: &[(String, Value)], revision: u64) -> (Vec<(String, Valu
 
 /// Bring the window's operation in step with its material (once per frame, after Extrude's own
 /// choice and before the window is drawn).
-pub fn update(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
+pub fn update(app: &mut SolveApp, d: &mut Dialog) {
     d.op_auto.pending = false;
     // A check still running is taken in whatever the window does now, so it never looks busy.
     app.op_check.poll();
-    let picked = ctx.data_mut(|m| m.remove_temp::<bool>(picked_id())).unwrap_or(false);
+    let picked = std::mem::take(&mut d.op_auto.picked);
     // A window that doesn't choose (or no longer does) has no check running for it.
     let Some(rule) = rule(&d.kind) else {
         app.op_check.abandon();
@@ -293,18 +295,10 @@ pub fn update(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
 }
 
 /// Where a pick in an Operation row is noted for the next [`update`].
-pub(crate) fn picked_id() -> egui::Id {
-    egui::Id::unique("op_auto_picked")
-}
-
-/// The Operation row of a window that chooses by itself: any pick there, the shown option
-/// included, is the user's, and the window stops choosing. Returns whether there was one.
-pub fn op_row(ui: &mut egui::Ui, id: &str, operation: &mut usize) -> bool {
+pub fn op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, operation: &mut usize, auto: &mut OpAuto) -> bool {
     let mut picked = false;
-    crate::tool_form::render(ui, [crate::tool_form::Field::pick_choice(id, "Operation", operation, &crate::dialogs::OP_LABELS, &mut picked)]);
-    if picked {
-        ui.ctx().data_mut(|d| d.insert_temp(picked_id(), true));
-    }
+    host.show([crate::tool_form::Field::pick_choice(id, "Operation", operation, &crate::dialogs::OP_LABELS, &mut picked)]);
+    auto.picked |= picked;
     picked
 }
 

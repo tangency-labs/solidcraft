@@ -507,23 +507,17 @@ pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
 /// A new Hole dialog's Options: Remember the last hole's settings (`hole_remember`), a mode of
 /// the Hole tool kept for the next time. An edit, or Edit Holes on a folder, changes holes already
 /// made, so its dialog has no such option.
-pub(crate) fn options(app: &mut crate::SolveApp, ui: &mut egui::Ui, d: &Dialog) {
+pub(crate) fn options(app: &mut crate::SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody, d: &Dialog) {
     if !matches!(d.kind, Kind::Hole { .. }) || d.editing.is_some() {
         return;
     }
-    use crate::tool_form::{Field, render};
-    render(
-        ui,
-        [Field::section(
-            "hole_options",
-            "Options",
-            true,
-            vec![
-                Field::toggle("remember_hole", tr!("hole.remember_last"), &mut app.preferences.hole_remember)
-                    .with_help(tr!("hole.remember_last_tip")),
-            ],
-        )],
-    );
+    use crate::tool_form::Field;
+    host.show([Field::section(
+        "hole_options",
+        "Options",
+        true,
+        vec![Field::toggle("remember_hole", tr!("hole.remember_last"), &mut app.preferences.hole_remember).with_help(tr!("hole.remember_last_tip"))],
+    )]);
 }
 
 /// A new Hole dialog, with `hole_remember` on, starts from the last hole's settings: its picks
@@ -545,34 +539,20 @@ pub(crate) fn recall_last(app: &crate::SolveApp, d: &mut Dialog) {
     }
 }
 
-#[derive(Clone)]
-struct NamePrompt {
-    name: String,
-    renaming: bool,
-}
-
-#[derive(Clone, Default)]
-struct PanelState {
-    selected: String,
-    prompt: Option<NamePrompt>,
-    confirming_delete: bool,
-    error: Option<&'static str>,
-}
+use crate::tool_form::presets::{NamePrompt, PersonalState};
 
 /// One hook above the existing Hole form. Only the library is persisted in preferences;
 /// selection, errors and the naming prompt belong to this dialog's temporary UI state.
-pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc: &Document, reset: bool) {
+pub(crate) fn rows(host: &mut impl crate::dialogs::tool_body::ToolBody, d: &mut Dialog, library: &mut Library, doc: &Document) {
     if !matches!(d.kind, Kind::Hole { .. }) {
         return;
     }
-    let id = egui::Id::unique("personal_hole_presets_panel");
-    let mut state = if reset { PanelState::default() } else { ui.ctx().data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default() };
-    if !crate::tool_form::expanded(ui, "personal_hole_presets", "hole_presets.title", false) {
-        ui.ctx().data_mut(|data| data.insert_temp(id, state));
+    if !host.expanded("personal_hole_presets", "hole_presets.title", false) {
         return;
     }
+    let mut state = d.personal_presets.take().unwrap_or_default();
     let intent = crate::tool_form::presets::personal(
-        ui,
+        host,
         crate::tool_form::presets::Personal {
             prefix: "hole_presets",
             label: "preset",
@@ -610,20 +590,17 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
         if let Some(index) = library.find(&state.selected) {
             library.0.remove(index);
         }
-        state = PanelState::default();
+        *state = PersonalState::default();
     } else if intent.cancel {
         state.confirming_delete = false;
     }
-    ui.ctx().data_mut(|data| data.insert_temp(id, state));
+    d.personal_presets = Some(state);
 }
 
 /// Global shortcuts run before dialogs. A pending name modal owns their keyboard even
 /// when Escape has already blurred its text field. Stale state cannot block other tools.
-pub(crate) fn name_prompt_open(ctx: &egui::Context, dialog: Option<&Dialog>) -> bool {
-    dialog.is_some_and(|d| matches!(&d.kind, Kind::Hole { .. }))
-        && ctx
-            .data_mut(|data| data.get_temp::<PanelState>(egui::Id::unique("personal_hole_presets_panel")))
-            .is_some_and(|state| state.prompt.is_some())
+pub(crate) fn name_prompt_open(dialog: Option<&Dialog>) -> bool {
+    dialog.is_some_and(|d| matches!(&d.kind, Kind::Hole { .. }) && d.personal_presets.as_ref().is_some_and(|state| state.prompt.is_some()))
 }
 
 /// Draw after the Hole card so the modal owns input and its footer handles. `true` also
@@ -632,9 +609,8 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
     if !matches!(d.kind, Kind::Hole { .. }) {
         return false;
     }
-    let id = egui::Id::unique("personal_hole_presets_panel");
-    let mut state = ctx.data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default();
-    let Some(mut prompt) = state.prompt.take() else { return false };
+    let Some(mut prompt) = d.personal_presets.as_mut().and_then(|state| state.prompt.take()) else { return false };
+    let mut state = d.personal_presets.take().unwrap_or_default();
     let title = tr_by_id(if prompt.renaming { "hole_presets.rename" } else { "hole_presets.save" });
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("personal_hole_preset_name"), "save", title)
         .actions(if prompt.renaming { tr!("hole_presets.rename") } else { solidcraft_ui_text::tr_label("Save") }, "Cancel", None)
@@ -665,7 +641,7 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
     } else {
         state.prompt = Some(prompt);
     }
-    ctx.data_mut(|data| data.insert_temp(id, state));
+    d.personal_presets = Some(state);
     true
 }
 

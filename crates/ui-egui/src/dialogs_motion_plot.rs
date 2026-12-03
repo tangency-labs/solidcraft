@@ -13,8 +13,9 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::joints::JointKind;
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::ToolBody;
 use crate::selection::SelInput;
-use crate::tool_form::{Control, Field, render};
+use crate::tool_form::{Control, Field};
 
 /// Most samples the chart takes (each is a solve).
 const SAMPLES: u64 = 201;
@@ -160,7 +161,7 @@ pub fn collision_bands(v: &Value) -> Vec<[f64; 2]> {
 #[allow(clippy::too_many_arguments)]
 pub fn rows(
     app: &SolveApp,
-    ui: &mut egui::Ui,
+    host: &mut impl ToolBody,
     a: &mut Analysis,
     study: &Result<Value, String>,
     step: &mut f64,
@@ -169,15 +170,15 @@ pub fn rows(
     inputs: &[SelInput],
 ) {
     // The collision check first: the chart below it shades what it finds.
-    collision_rows(app, ui, a, study, step, playing, inputs);
-    plot_rows(app, ui, a, study, step, playing, total, inputs);
+    collision_rows(app, host, a, study, step, playing, inputs);
+    plot_rows(app, host, a, study, step, playing, total, inputs);
 }
 
 /// The Collisions rows: Check collisions and what it found (a click on a pair shows its first step).
 #[allow(clippy::too_many_arguments)]
 fn collision_rows(
     app: &SolveApp,
-    ui: &mut egui::Ui,
+    host: &mut impl ToolBody,
     a: &mut Analysis,
     study: &Result<Value, String>,
     step: &mut f64,
@@ -215,12 +216,12 @@ fn collision_rows(
                 if c.key == key && c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
                     a.collisions = Some((key, r));
                 }
-                ui.ctx().request_repaint();
+                host.request_frame_after(std::time::Duration::ZERO);
             }
             // Still running: it comes in a later frame.
             Ok(None) => {
                 a.check = Some(c);
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                host.request_frame_after(std::time::Duration::from_millis(100));
             }
             // A poisoned lock (its thread panicked) leaves nothing.
             Err(()) => {}
@@ -241,7 +242,7 @@ fn collision_rows(
     } else {
         fields.push(Field::action("check_collisions", "Check collisions", check.is_some(), &mut run).target("motion:check"));
     }
-    render(ui, [Field::section("motion_collisions", "Collisions", true, fields)]);
+    host.show([Field::section("motion_collisions", "Collisions", true, fields)]);
     if checking && cancelled {
         a.check = None;
     }
@@ -253,7 +254,7 @@ fn collision_rows(
         Some(Ok(v)) => {
             let hits = v["collisions"].as_array().cloned().unwrap_or_default();
             if hits.is_empty() {
-                render(ui, [Field::hint("motion_no_collisions", tr!("motion.no_collisions"))]);
+                host.show([Field::hint("motion_no_collisions", tr!("motion.no_collisions"))]);
             }
             for (i, c) in hits.iter().enumerate() {
                 let steps: Vec<String> = c["steps"]
@@ -269,18 +270,18 @@ fn collision_rows(
                 let text = tr!("motion.collision", a = &name("a"), b = &name("b"), steps = &steps.join(", "));
                 // A click shows where they first collide.
                 let mut seek = false;
-                render(ui, [Field::action(&format!("collision_{i}"), &text, true, &mut seek).target(&format!("motion:collision:{i}"))]);
+                host.show([Field::action(&format!("collision_{i}"), &text, true, &mut seek).target(&format!("motion:collision:{i}"))]);
                 if seek && let Some(first) = c["first_step"].as_f64() {
                     (*step, *playing) = (first, false);
                 }
             }
             if v["truncated"] == true {
                 let to = v["checked_to"].as_f64().map(|x| x.round().to_string()).unwrap_or_default();
-                render(ui, [Field::hint("collision_truncated", &tr!("motion.checked_to", step = &to))]);
+                host.show([Field::hint("collision_truncated", &tr!("motion.checked_to", step = &to))]);
             }
         }
         Some(Err(e)) => {
-            render(ui, [Field::error_status("collision_error", solidcraft_ui_text::tr_label(e))]);
+            host.show([Field::error_status("collision_error", solidcraft_ui_text::tr_label(e))]);
         }
         None => {}
     }
@@ -333,7 +334,7 @@ fn check_now(mut sc: Session, st: &Value, mut p: Value) -> Result<Value, String>
 #[allow(clippy::too_many_arguments)]
 fn plot_rows(
     app: &SolveApp,
-    ui: &mut egui::Ui,
+    host: &mut impl ToolBody,
     a: &mut Analysis,
     study: &Result<Value, String>,
     step: &mut f64,
@@ -354,17 +355,14 @@ fn plot_rows(
         }
     }
     let labels: Vec<_> = list.iter().map(|(l, _)| l.as_str()).collect();
-    render(ui, [Field::choice("ms_plot", "Plot", &mut a.what, &labels)]);
+    host.show([Field::choice("ms_plot", "Plot", &mut a.what, &labels)]);
     let what = list.get(a.what).map_or(Plotted::Nothing, |(_, w)| *w);
     let bands = a.collisions.as_ref().and_then(|(_, r)| r.as_ref().ok()).map(collision_bands).unwrap_or_default();
     if what != Plotted::Nothing {
-        render(
-            ui,
-            [
-                Field::choice("ms_quantity", "motion.plot_quantity", &mut a.quantity, &QUANTITIES),
-                Field::expr("duration", "Duration", &mut a.duration, "motion.duration_hint"),
-            ],
-        );
+        host.show([
+            Field::choice("ms_quantity", "motion.plot_quantity", &mut a.quantity, &QUANTITIES),
+            Field::expr("duration", "Duration", &mut a.duration, "motion.duration_hint"),
+        ]);
         let token = s.design_token();
         let params = study.clone().and_then(|st| plot_params(s, what, &st, &a.duration, inputs).map(|p| (st, p)));
         let key = key_of((&params, &token.document_id, &token.revision));
@@ -380,23 +378,20 @@ fn plot_rows(
             Some(Ok(v)) => {
                 if let Some((xs, ys, unit)) = line(v, what, a.quantity) {
                     let mut seek = None;
-                    render(
-                        ui,
-                        [Field::control(
-                            "plot",
-                            Control::Plot { xs: &xs, ys: &ys, unit: &unit, last: total, now: *step, bands: &bands, seek: &mut seek },
-                        )],
-                    );
+                    host.show([Field::control(
+                        "plot",
+                        Control::Plot { xs: &xs, ys: &ys, unit: &unit, last: total, now: *step, bands: &bands, seek: &mut seek },
+                    )]);
                     if let Some(to) = seek {
                         (*step, *playing) = (to, false);
                     }
                 }
                 if let Some(why) = stop_text(v) {
-                    render(ui, [Field::hint("plot_stopped", &why)]);
+                    host.show([Field::hint("plot_stopped", &why)]);
                 }
             }
             Some(Err(e)) => {
-                render(ui, [Field::error_status("plot_error", solidcraft_ui_text::tr_label(e))]);
+                host.show([Field::error_status("plot_error", solidcraft_ui_text::tr_label(e))]);
             }
             None => {}
         }

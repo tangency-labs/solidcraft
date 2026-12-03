@@ -16,8 +16,9 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Document, FeatureKind};
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
-use crate::tool_form::{Field, render};
+use crate::tool_form::Field;
 
 /// A feature dialog that drew (or is drawing) its own sketch.
 pub struct InlineSketch {
@@ -63,13 +64,13 @@ pub fn plane_starts_sketch(d: &Dialog) -> bool {
 }
 
 /// The New Sketch button, under the dialog's selection inputs.
-pub fn offer_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+pub fn offer_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     if profile_input(d).is_none() || app.applying.is_some() {
         return;
     }
     let label = solidcraft_ui_text::tr_label("New Sketch");
     let mut create = false;
-    render(ui, [Field::action("new_sketch", label, true, &mut create).with_help(tr!("dialog.new_sketch_hint")).target("dialog:new_sketch")]);
+    render(host, [Field::action("new_sketch", label, true, &mut create).with_help(tr!("dialog.new_sketch_hint")).target("dialog:new_sketch")]);
     d.new_sketch |= create;
 }
 

@@ -3,7 +3,8 @@
 //! Fair Surface, Match Surface and Split Face. Each has a live preview and Edit Feature.
 
 use crate::dialogs::put;
-use crate::tool_form::{Field, Numeric, render};
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::{Field, Numeric};
 
 use serde_json::{Map, Value, json};
 pub(crate) use solidcore_record::Vec3;
@@ -194,16 +195,16 @@ impl Surf {
 /// `allowed` (what the construction builds, `Construction::offered`). Its labels are the orders'
 /// plain words and its hover text a line per order naming its code, both from the kernel's one
 /// table of orders; a value not in `allowed` shows the first. Tokens: `row, dropdown`.
-pub(crate) fn continuity_row(ui: &mut egui::Ui, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity]) {
-    continuity_row_explained(ui, label, id, value, allowed, &continuity_tip(allowed))
+pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity]) {
+    continuity_row_explained(host, label, id, value, allowed, &continuity_tip(allowed))
 }
 
 /// [`continuity_row`] whose hover text says what each order builds there (`tip`, which names
 /// each order's code), for a choice whose orders stand for constructions (a fillet's corners).
-pub(crate) fn continuity_row_explained(ui: &mut egui::Ui, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity], tip: &str) {
+pub(crate) fn continuity_row_explained(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity], tip: &str) {
     let labels: Vec<_> = allowed.iter().map(|order| order.label_id()).collect();
     let mut index = allowed.iter().position(|order| order == value).unwrap_or(0);
-    render(ui, [Field::choice(id, label, &mut index, &labels).with_help(tip)]);
+    render(host, [Field::choice(id, label, &mut index, &labels).with_help(tip)]);
     if let Some(selected) = allowed.get(index) {
         *value = *selected;
     }
@@ -369,25 +370,31 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 
 /// The rows after the inputs; true when Enter was pressed in a field. A choice that adds or
 /// removes a pick input (To Object of Extend and Surface Extrude) changes `inputs` and `active`.
-pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, active: &mut usize, drafts: &mut crate::dialogs::ModeDrafts) -> bool {
+pub(crate) fn rows(
+    host: &mut impl ToolBody,
+    k: &mut Surf,
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    drafts: &mut crate::dialogs::ModeDrafts,
+) -> bool {
     let mut enter = false;
     match k {
         Surf::Fair { strength, iterations, keep_edges, tolerance } => {
-            enter |= render(ui, [Field::numeric("strength", Numeric::Number("ui.fair_strength", strength, f64::MIN_POSITIVE..=1.0, 0.01, ""))]);
-            enter |= render(ui, [Field::numeric("iterations", Numeric::Unsigned("ui.fair_iterations", iterations, 1..=1000, 1.0, ""))]);
-            enter |= render(ui, [Field::expr("tolerance", "Tolerance", tolerance, solidcraft_ui_text::tr_label("ui.fair_tolerance_default"))]);
-            render(ui, [Field::section("fair_options", "Options", true, vec![Field::toggle("keep_edges", "ui.fair_keep_edges", keep_edges)])]);
+            enter |= render(host, [Field::numeric("strength", Numeric::Number("ui.fair_strength", strength, f64::MIN_POSITIVE..=1.0, 0.01, ""))]);
+            enter |= render(host, [Field::numeric("iterations", Numeric::Unsigned("ui.fair_iterations", iterations, 1..=1000, 1.0, ""))]);
+            enter |= render(host, [Field::expr("tolerance", "Tolerance", tolerance, solidcraft_ui_text::tr_label("ui.fair_tolerance_default"))]);
+            render(host, [Field::section("fair_options", "Options", true, vec![Field::toggle("keep_edges", "ui.fair_keep_edges", keep_edges)])]);
         }
         Surf::Match { order } => {
-            enter |= render(ui, [Field::choice("match_order", "Continuity", order, &MATCH_CONTINUITY.map(|(label, _)| label))]);
+            enter |= render(host, [Field::choice("match_order", "Continuity", order, &MATCH_CONTINUITY.map(|(label, _)| label))]);
         }
         Surf::Morph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original } => {
             enter |=
-                render(ui, [Field::choice("morph_map_mode", "ui.morph_map_mode", map_mode, &["ui.morph_normal_to_normal", "ui.morph_translate"])]);
-            enter |= render(ui, [Field::expr("scale", "ui.morph_scale", scale, "")]);
-            enter |= render(ui, [Field::expr("tolerance", "Tolerance", tolerance, "")]);
+                render(host, [Field::choice("morph_map_mode", "ui.morph_map_mode", map_mode, &["ui.morph_normal_to_normal", "ui.morph_translate"])]);
+            enter |= render(host, [Field::expr("scale", "ui.morph_scale", scale, "")]);
+            enter |= render(host, [Field::expr("tolerance", "Tolerance", tolerance, "")]);
             render(
-                ui,
+                host,
                 [Field::section(
                     "morph_options",
                     "Options",
@@ -402,44 +409,44 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, 
             );
         }
         Surf::Stitch { tolerance } => {
-            enter |= render(ui, [Field::expr("tolerance", "Tolerance", tolerance, tr!("ui.stitch_tolerance_hint"))]);
+            enter |= render(host, [Field::expr("tolerance", "Tolerance", tolerance, tr!("ui.stitch_tolerance_hint"))]);
         }
         Surf::Thicken { thickness, symmetric, operation } => {
-            enter |= render(ui, [Field::expr("thickness", "Thickness", thickness, "")]);
+            enter |= render(host, [Field::expr("thickness", "Thickness", thickness, "")]);
             let mut dir = usize::from(*symmetric);
-            render(ui, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
+            render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
-            enter |= render(ui, [Field::choice("th_op", "Operation", operation, &OP_LABELS)]);
+            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS)]);
         }
         Surf::Extend { distance, to_object } => {
             let mut extent = usize::from(*to_object);
-            render(ui, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS)]);
+            render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS)]);
             *to_object = extent == 1;
             drafts.pick(inputs, active, EXTEND_TO, EXTEND_TARGETS, *to_object);
             if !*to_object {
-                enter |= render(ui, [Field::expr("distance", "Distance", distance, "")]);
+                enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
             }
         }
         Surf::Revolve { angle, symmetric, .. } => {
-            enter |= render(ui, [Field::expr("angle", "Angle", angle, "")]);
+            enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
             let mut dir = usize::from(*symmetric);
-            render(ui, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
+            render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
         }
         Surf::Offset { distance, chain } => {
-            enter |= render(ui, [Field::expr("distance", "Distance", distance, "")]);
-            render(ui, [Field::section("offset_options", "Options", true, vec![Field::toggle("chain", "Tangent chain", chain)])]);
+            enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
+            render(host, [Field::section("offset_options", "Options", true, vec![Field::toggle("chain", "Tangent chain", chain)])]);
         }
         Surf::Ruled { distance, mode, angle, flip, round } => {
-            enter |= render(ui, [Field::expr("distance", "Distance", distance, "")]);
-            enter |= render(ui, [Field::choice("ru_mode", "Type", mode, &RULED_MODES.map(|(label, _)| label))]);
+            enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
+            enter |= render(host, [Field::choice("ru_mode", "Type", mode, &RULED_MODES.map(|(label, _)| label))]);
             if RULED_MODES.get(*mode).is_some_and(|(_, m)| *m == "angle") {
-                enter |= render(ui, [Field::expr("angle", "Angle", angle, "")]);
+                enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
             }
             let mut corner = usize::from(*round);
-            render(ui, [Field::segments("round", "Corners", &mut corner, &["Mitre", "Round"], &[])]);
+            render(host, [Field::segments("round", "Corners", &mut corner, &["Mitre", "Round"], &[])]);
             *round = corner == 1;
-            render(ui, [Field::section("ruled_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)])]);
+            render(host, [Field::section("ruled_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)])]);
         }
         Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present } => {
             let mut extent = if *to_object {
@@ -450,7 +457,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, 
                 0
             };
             let old_extent = extent;
-            render(ui, [Field::choice("se_ext", "Extent Type", &mut extent, &EXTRUDE_EXTENTS)]);
+            render(host, [Field::choice("se_ext", "Extent Type", &mut extent, &EXTRUDE_EXTENTS)]);
             *to_object = extent == 1;
             *to_next = extent == 2;
             // The To Object input, the same one Extrude picks its object in.
@@ -466,12 +473,12 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, 
             }
             if *to_object {
                 // To Object goes one way, toward the object.
-                enter |= render(ui, [Field::expr("to_offset", "To Offset", to_offset, "")]);
+                enter |= render(host, [Field::expr("to_offset", "To Offset", to_offset, "")]);
             } else if *to_next {
                 // To Next goes one way, along the normal or flipped: no length to type.
                 let mut side = usize::from(*direction == 2);
                 render(
-                    ui,
+                    host,
                     [Field::segments(
                         "next_direction",
                         "Direction",
@@ -482,13 +489,13 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, 
                 );
                 *direction = TO_NEXT_SIDES.get(side).copied().unwrap_or(0);
             } else {
-                enter |= render(ui, [Field::expr("distance", "Distance", distance, "")]);
-                render(ui, [Field::segments("direction", "Direction", direction, &EXTRUDE_SIDES.map(|(label, _)| label), &[])]);
+                enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
+                render(host, [Field::segments("direction", "Direction", direction, &EXTRUDE_SIDES.map(|(label, _)| label), &[])]);
                 // A taper leans the walls of one side, as Extrude's does.
                 if extrude_tapers(*direction) {
                     let before = taper.clone();
                     enter |= render(
-                        ui,
+                        host,
                         [Field::step("taper", "Taper Angle", taper, "", "1 deg", &|value, delta| {
                             crate::dialogs::angle_step(value, delta, 1.0, None)
                         })],
@@ -500,9 +507,9 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, 
             }
         }
         Surf::Untrim { holes, outer, in_place } => {
-            enter |= render(ui, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
+            enter |= render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
             render(
-                ui,
+                host,
                 [Field::section(
                     "untrim_options",
                     "Options",
@@ -512,16 +519,16 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, 
             );
         }
         Surf::Patch { continuity } => {
-            continuity_row_explained(ui, "Continuity", "pa_cont", continuity, &patch_orders(), &patch_continuity_tip());
+            continuity_row_explained(host, "Continuity", "pa_cont", continuity, &patch_orders(), &patch_continuity_tip());
         }
         Surf::Blend { continuity, bulge, stitch } => {
             let [from, to] = continuity;
             let [from_bulge, to_bulge] = bulge;
-            continuity_row(ui, "Start continuity", "bl_cont0", from, &blend_orders());
-            enter |= render(ui, [Field::numeric("from_bulge", Numeric::Number("Start bulge", from_bulge, -0.9..=3.0, 0.01, ""))]);
-            continuity_row(ui, "End continuity", "bl_cont1", to, &blend_orders());
-            enter |= render(ui, [Field::numeric("to_bulge", Numeric::Number("End bulge", to_bulge, -0.9..=3.0, 0.01, ""))]);
-            render(ui, [Field::section("blend_options", "Options", true, vec![Field::toggle("stitch", "Stitch to both bodies", stitch)])]);
+            continuity_row(host, "Start continuity", "bl_cont0", from, &blend_orders());
+            enter |= render(host, [Field::numeric("from_bulge", Numeric::Number("Start bulge", from_bulge, -0.9..=3.0, 0.01, ""))]);
+            continuity_row(host, "End continuity", "bl_cont1", to, &blend_orders());
+            enter |= render(host, [Field::numeric("to_bulge", Numeric::Number("End bulge", to_bulge, -0.9..=3.0, 0.01, ""))]);
+            render(host, [Field::section("blend_options", "Options", true, vec![Field::toggle("stitch", "Stitch to both bodies", stitch)])]);
         }
         Surf::Boundary { continuity, join, .. } => {
             // Every curve on a body's edges takes this row's continuity, except a curve whose own
@@ -529,14 +536,14 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, 
             // Patch keeps an edge's own continuity beside its one for all. Choosing this row's
             // value for such a curve in the list makes it follow this row again
             // (`boundary_curves::chosen`).
-            continuity_row(ui, "Continuity", "bo_cont", continuity, &boundary_orders());
+            continuity_row(host, "Continuity", "bo_cont", continuity, &boundary_orders());
             let mut op = usize::from(*join);
-            render(ui, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
+            render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
             *join = op == 1;
         }
         Surf::Trim { extend, stitch, .. } => {
             render(
-                ui,
+                host,
                 [Field::section(
                     "trim_options",
                     "Options",
@@ -545,8 +552,8 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, 
                 )],
             );
         }
-        Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(ui, opts, "ss"),
-        Surf::Loft { rail_fit } => crate::dialogs_sweep::rail_fit_row(ui, "sl", rail_fit),
+        Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
+        Surf::Loft { rail_fit } => crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit),
         Surf::SplitFace | Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
     }
     enter

@@ -5,8 +5,9 @@
 //! file stay as they are. A script, the control channel or MCP calls the command directly.
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
-use crate::tool_form::{Field, render};
+use crate::tool_form::Field;
 use serde_json::{Value, json};
 
 /// How the design is packaged.
@@ -24,17 +25,17 @@ pub fn open(app: &mut SolveApp) {
     app.dialog = Some(Dialog::new(Kind::Package(Package { keep_history: true, bodies }), Vec::new()));
 }
 
-pub fn rows(ui: &mut egui::Ui, f: &mut Package) {
-    render(ui, [Field::toggle("keep_history", "package.keep_history", &mut f.keep_history).target("dialog:package:keep_history")]);
+pub fn rows(host: &mut impl ToolBody, f: &mut Package) {
+    host.show([Field::toggle("keep_history", "package.keep_history", &mut f.keep_history).target("dialog:package:keep_history")]);
     if f.keep_history {
-        render(ui, [Field::hint("package_history", tr!("package.history_help"))]);
+        host.show([Field::hint("package_history", tr!("package.history_help"))]);
         return;
     }
-    render(ui, [Field::hint("package_bodies", tr!("package.bodies_help"))]);
+    host.show([Field::hint("package_bodies", tr!("package.bodies_help"))]);
     let kinds = ["package.brep", "package.mesh"];
     for (name, mesh) in &mut f.bodies {
         let mut selected = usize::from(*mesh);
-        render(ui, [Field::choice(&format!("package_body:{name}"), name, &mut selected, &kinds)]);
+        host.show([Field::choice(&format!("package_body:{name}"), name, &mut selected, &kinds)]);
         *mesh = selected == 1;
     }
 }

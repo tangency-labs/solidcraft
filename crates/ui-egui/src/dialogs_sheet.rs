@@ -4,7 +4,8 @@
 //! its bend lines, the bend table and DXF export).
 
 use crate::dialogs::put;
-use crate::tool_form::{Accessory, Content, Control, Field, Report, render};
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::{Accessory, Content, Control, Field, Report};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, pos2, vec2};
 use serde_json::{Map, Value, json};
 use solidcore_record::{Vec2, Vec3};
@@ -199,7 +200,7 @@ pub(crate) fn dxf_profile_changes(profile: &DxfExportProfile) -> Vec<(DxfRole, O
 /// or go back to the standard layers, and why a profile cannot be used. What a profile changes
 /// is listed by `dxf_profile_change_rows`, below the export buttons.
 /// True when the profile was dropped here: what the last export said no longer applies.
-fn dxf_profile_rows(app: &mut SolveApp, ui: &mut egui::Ui, profile: &mut Option<DxfProfileChoice>) -> bool {
+fn dxf_profile_rows(app: &mut SolveApp, host: &mut impl ToolBody, profile: &mut Option<DxfProfileChoice>) -> bool {
     let mut choose = false;
     let mut dropped = false;
     let label = tr!("sheet.dxf_profile.label");
@@ -216,7 +217,7 @@ fn dxf_profile_rows(app: &mut SolveApp, ui: &mut egui::Ui, profile: &mut Option<
     if profile.is_some() {
         fields.push(Field::action("sheet_dxf_profile_clear", tr!("sheet.dxf_profile.clear"), true, &mut dropped));
     }
-    render(ui, fields);
+    render(host, fields);
     if choose {
         app.pick_file(label, &["json"], |app, path| {
             if let Some(path) = path {
@@ -229,7 +230,7 @@ fn dxf_profile_rows(app: &mut SolveApp, ui: &mut egui::Ui, profile: &mut Option<
     }
     if let Some(DxfProfileChoice { read: Err(e), .. }) = profile.as_ref() {
         let rows = [Report::Error(tr!("sheet.dxf_profile.error", error = e.as_str()).to_string())];
-        render(ui, [Field::content("sheet_dxf_profile_error", Content::Report(&rows))]);
+        render(host, [Field::content("sheet_dxf_profile_error", Content::Report(&rows))]);
     }
     dropped
 }
@@ -237,12 +238,12 @@ fn dxf_profile_rows(app: &mut SolveApp, ui: &mut egui::Ui, profile: &mut Option<
 /// What the chosen profile changes, one row for each role it writes otherwise than the standard
 /// layers do. A foldable section drawn below the export buttons: however long the list, it never
 /// pushes Export DXF… out of reach.
-fn dxf_profile_change_rows(ui: &mut egui::Ui, profile: Option<&DxfProfileChoice>) {
+fn dxf_profile_change_rows(host: &mut impl ToolBody, profile: Option<&DxfProfileChoice>) {
     use solidcraft_ui_text::tr;
     let Some(DxfProfileChoice { read: Ok(read), .. }) = profile else { return };
     let changes = dxf_profile_changes(read);
     if changes.is_empty() {
-        render(ui, [Field::hint("sheet_dxf_profile_same", tr!("sheet.dxf_profile.same"))]);
+        render(host, [Field::hint("sheet_dxf_profile_same", tr!("sheet.dxf_profile.same"))]);
         return;
     }
     let values: Vec<_> = changes
@@ -265,7 +266,7 @@ fn dxf_profile_change_rows(ui: &mut egui::Ui, profile: Option<&DxfProfileChoice>
         .collect();
     let children = values.iter().map(|(id, text)| Field::value(id, solidcraft_ui_text::tr_by_id(id), text)).collect();
     render(
-        ui,
+        host,
         [Field::accessory(
             "dxf_profile_changes",
             Accessory::CountedSection { label: tr!("sheet.dxf_profile.changes"), expanded: true, count: values.len(), children },
@@ -667,10 +668,10 @@ fn rule_names(app: &SolveApp) -> Vec<String> {
     std::iter::once("(active rule)".to_string()).chain(rule_list(app).into_iter().map(|r| r.name)).collect()
 }
 
-fn rule_combo(app: &SolveApp, ui: &mut egui::Ui, id: &str, rule: &mut usize) {
+fn rule_combo(app: &SolveApp, host: &mut impl ToolBody, id: &str, rule: &mut usize) {
     let names = rule_names(app);
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    render(ui, [Field::choice(id, "Rule", rule, &refs)]);
+    render(host, [Field::choice(id, "Rule", rule, &refs)]);
 }
 
 /// The flange type the picks make: edges an edge flange, sketch lines a contour, else base.
@@ -1395,7 +1396,7 @@ pub(crate) fn flange_fields(app: &mut SolveApp, k: &mut Sm, inputs: &[SelInput],
 }
 
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<SelInput>, extra: &Map<String, Value>) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &mut Vec<SelInput>, extra: &Map<String, Value>) -> bool {
     let mut enter = false;
     let join = matches!(k, Sm::CornerJoin { .. });
     let saved_body = matches!(k, Sm::CornerJoin { saved: Some(_), .. }).then(|| extra.get("body").and_then(Value::as_str)).flatten();
@@ -1406,13 +1407,13 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
             if let Some(names) = saved.as_ref() {
                 let names: Vec<_> = names.iter().map(ToString::to_string).collect();
                 let sources = [("sm_corner_covering", "ui.surface_corner_covering"), ("sm_corner_covered", "ui.surface_corner_covered")];
-                render(ui, sources.into_iter().zip(&names).map(|((id, label), name)| Field::value(id, label, name).with_help(name)));
+                render(host, sources.into_iter().zip(&names).map(|((id, label), name)| Field::value(id, label, name).with_help(name)));
             }
             let can_swap =
                 saved.is_some() || matches!(inputs.as_slice(), [covering, covered] if !covering.items.is_empty() && !covered.items.is_empty());
             let error = corner_overlap_error(&app.session.doc, *kind, overlap, thickness);
             let mut swapped = false;
-            enter |= render(ui, corner_fields(kind, overlap, gap, error.as_deref(), can_swap, *flipped, &mut swapped));
+            enter |= render(host, corner_fields(kind, overlap, gap, error.as_deref(), can_swap, *flipped, &mut swapped));
             if swapped {
                 swap_corner(saved, inputs);
                 *flipped = !*flipped;
@@ -1421,7 +1422,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
         Sm::Flange { .. } => {} // The shared tool body emits the complete Flange declaration.
         Sm::Perforate { diameter, pitch, margin, pattern, cut } => {
             enter |= render(
-                ui,
+                host,
                 [
                     Field::expr("sm_perforate_diameter", "ui.diameter", diameter, ""),
                     Field::expr("sm_perforate_pitch", "ui.perforate_pitch", pitch, ""),
@@ -1438,7 +1439,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
         }
         Sm::Hem { length, gap, flip } => {
             enter |= render(
-                ui,
+                host,
                 [
                     Field::value("sm_hem_type", "Type", solidcraft_ui_text::tr_label("Flat")),
                     Field::expr("sm_hem_length", "Length", length, ""),
@@ -1449,7 +1450,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
         }
         Sm::Fold { angle, radius, position, flip, stays } => {
             enter |= render(
-                ui,
+                host,
                 [
                     Field::choice("sm_fold_pos", "Bend Line Position", position, &FOLD_POSITION_LABELS),
                     Field::expr("sm_fold_angle", "Angle", angle, ""),
@@ -1470,7 +1471,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
             });
             let mut swapped = false;
             render(
-                ui,
+                host,
                 std::iter::once(Field::value("sm_fold_stays", "Stationary Side", stationary_side))
                     .chain((!picked && *stays > 0).then(|| Field::action("sm_fold_swap", solidcraft_ui_text::tr_label("Swap"), true, &mut swapped))),
             );
@@ -1488,18 +1489,18 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                 let each: Vec<String> = lengths.iter().map(|l| format!("{l:.1}")).collect();
                 format!("{} mm", each.join(" · "))
             };
-            render(ui, [Field::value("sm_path_flanges", "Flanges", &flanges)]);
-            render(ui, [Field::hint("sm_flange_path_hint", solidcraft_ui_text::tr_label("set by the sketch's lines"))]);
-            enter |= render(ui, [Field::expr("sm_path_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule"))]);
+            render(host, [Field::value("sm_path_flanges", "Flanges", &flanges)]);
+            render(host, [Field::hint("sm_flange_path_hint", solidcraft_ui_text::tr_label("set by the sketch's lines"))]);
+            enter |= render(host, [Field::expr("sm_path_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule"))]);
         }
         Sm::Hardware { kind, thread, length } => {
-            render(ui, [Field::choice("sm_hardware_kind", "Type", kind, &HARDWARE_LABELS)]);
+            render(host, [Field::choice("sm_hardware_kind", "Type", kind, &HARDWARE_LABELS)]);
             let which = HARDWARE_KINDS.get(*kind).copied().unwrap_or(HardwareKind::Nut);
             // The sizes the table has for the kind: a thread it lacks falls back to the first.
             let sizes = hardware_sizes_of(which);
             let names: Vec<&str> = sizes.iter().map(|size| size.thread).collect();
             let mut at = names.iter().position(|name| *name == thread.as_str()).unwrap_or(0);
-            render(ui, [Field::choice("sm_hardware_thread", "ui.hardware_thread", &mut at, &names)]);
+            render(host, [Field::choice("sm_hardware_thread", "ui.hardware_thread", &mut at, &names)]);
             if let Some(name) = names.get(at).filter(|name| **name != thread.as_str()) {
                 *thread = (*name).to_string();
             }
@@ -1508,7 +1509,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                 tr!("ui.hardware_limits", hole = hole.as_str(), sheet = sheet.as_str(), edge = edge.as_str())
             });
             enter |= render(
-                ui,
+                host,
                 which
                     .has_length()
                     .then(|| Field::expr("sm_hardware_length", "Length", length, ""))
@@ -1518,18 +1519,18 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
             // What the sheet cannot hold is said as it is previewed: a sheet too thin is refused (the
             // preview's error, shown with the dialog's), a centre too near an edge or a bend warns.
             if let Some(warning) = app.preview.warning.as_deref() {
-                render(ui, [Field::warning("sheet_warning", warning)]);
+                render(host, [Field::warning("sheet_warning", warning)]);
             }
         }
         Sm::Tab {} => {
             // No thickness to set: the tab takes the sheet's own.
-            render(ui, [Field::value("sm_tab_thickness", "Thickness", solidcraft_ui_text::tr_label("from the rule"))]);
+            render(host, [Field::value("sm_tab_thickness", "Thickness", solidcraft_ui_text::tr_label("from the rule"))]);
         }
         Sm::Unfold { .. } => {}
         Sm::Convert { rule, side, thin } => {
-            rule_combo(app, ui, "sm_conv_rule", rule);
+            rule_combo(app, host, "sm_conv_rule", rule);
             let labels = MATERIAL_SIDES.map(|(_, label)| label);
-            render(ui, [Field::choice("sm_conv_side", "Material", side, &labels)]);
+            render(host, [Field::choice("sm_conv_side", "Material", side, &labels)]);
             // A solid that is sheet metal already: Recognize keeps its own sides. Never shown
             // for a surface body, which is surfaces only.
             if let Some(name) = picked_body(inputs)
@@ -1540,7 +1541,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
             }
             if let Some((_, Some(t))) = thin.as_ref() {
                 let hint = tr!("sheet.convert_thin_hint", thickness = &format!("{t:.3}"));
-                render(ui, [Field::hint("sm_convert_thin_hint", &hint)]);
+                render(host, [Field::hint("sm_convert_thin_hint", &hint)]);
             }
         }
         Sm::Recognize { rule, new_rule, measured } => {
@@ -1554,20 +1555,20 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
             }
             match measured.as_ref() {
                 Some((_, Ok(text))) => {
-                    render(ui, [Field::hint("sm_recognize_measurement", text)]);
+                    render(host, [Field::hint("sm_recognize_measurement", text)]);
                 }
                 Some((_, Err(why))) => {
-                    render(ui, [Field::warning("sheet_warning", why)]);
+                    render(host, [Field::warning("sheet_warning", why)]);
                 }
                 None => {}
             }
-            rule_combo(app, ui, "sm_rec_rule", rule);
-            enter |= render(ui, [Field::expr("sm_rec_new_rule", "New Rule", new_rule, solidcraft_ui_text::tr_label("none: the rule above"))]);
+            rule_combo(app, host, "sm_rec_rule", rule);
+            enter |= render(host, [Field::expr("sm_rec_new_rule", "New Rule", new_rule, solidcraft_ui_text::tr_label("none: the rule above"))]);
         }
         Sm::Rules { pick, name, values, relief, bend_relief, angles, unfold, active, loaded, material } => {
             let rules = rule_list(app);
             crate::rule_editor::rule_editor! {
-                ui, "sm_rules", rules, pick, name, active, loaded;
+                host, "sm_rules", rules, pick, name, active, loaded;
                 new_name: format!("Rule{}", rules.len() + 1),
                 load: {
                     // A new rule starts from the first rule.
@@ -1595,7 +1596,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                     material.clone_from(&base.material);
                 },
                 fields: {
-                    render(ui, [Field::text("sm_rule_material", "Material", material, "Material")]);
+                    render(host, [Field::text("sm_rule_material", "Material", material, "Material")]);
                     // The 90° value (the last field) takes the K Factor row's place when the rule
                     // unfolds by bend deduction or allowance.
                     let split = values.len().min(RULE_FIELDS.len() - 1);
@@ -1604,31 +1605,31 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                     for ((key, label), v) in RULE_FIELDS.iter().zip(main.iter_mut()) {
                         if *key == "relief_width" {
                             // The bend relief's shape goes with its size, the two rows below.
-                            render(ui, [Field::choice("sm_bend_relief_shape", "Bend Relief Shape", bend_relief, &BEND_RELIEF_SHAPE_LABELS)]);
+                            render(host, [Field::choice("sm_bend_relief_shape", "Bend Relief Shape", bend_relief, &BEND_RELIEF_SHAPE_LABELS)]);
                         }
                         if *key == "corner_relief" {
                             // The shape goes with its size, the row below.
-                            render(ui, [Field::choice("sm_relief_shape", "Corner Relief Shape", relief, &RELIEF_SHAPE_LABELS)]);
+                            render(host, [Field::choice("sm_relief_shape", "Corner Relief Shape", relief, &RELIEF_SHAPE_LABELS)]);
                         }
                         if *key == "k_factor" {
                             switched_from = Some(*unfold);
-                            render(ui, [Field::choice("sm_unfold_method", "Unfold", unfold, &UNFOLD_METHOD_LABELS)]);
+                            render(host, [Field::choice("sm_unfold_method", "Unfold", unfold, &UNFOLD_METHOD_LABELS)]);
                             if let (Some(value_label), Some(value)) = (UNFOLD_VALUE_LABELS.get(*unfold).filter(|l| !l.is_empty()), extra.first_mut()) {
-                                enter |= render(ui, [Field::expr("sm_unfold_value", value_label, value, "")]);
+                                enter |= render(host, [Field::expr("sm_unfold_value", value_label, value, "")]);
                                 continue;
                             }
                         }
-                        enter |= render(ui, [Field::expr(key, label, v, "")]);
+                        enter |= render(host, [Field::expr(key, label, v, "")]);
                     }
                     if let Some(before) = switched_from.filter(|before| before != unfold) {
                         switch_unfold(&app.session.doc, main, extra, before, *unfold);
                     }
-                    render(ui, [Field::choice("sm_angle_display", "Angle Display", angles, &ANGLE_DISPLAY_LABELS)]);
+                    render(host, [Field::choice("sm_angle_display", "Angle Display", angles, &ANGLE_DISPLAY_LABELS)]);
                 }
             }
             let mut delete = false;
             if *pick < rules.len() && !app.session.doc.sheet.rules.is_empty() {
-                render(ui, [Field::action("sm_delete_rule", solidcraft_ui_text::tr_label("Delete rule"), true, &mut delete)]);
+                render(host, [Field::action("sm_delete_rule", solidcraft_ui_text::tr_label("Delete rule"), true, &mut delete)]);
             }
             if delete {
                 let n = rules.get(*pick).map(|r| r.name.clone()).unwrap_or_default();
@@ -1641,7 +1642,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                 }
             }
         }
-        Sm::ExportDxf { options, .. } => dxf_options_rows(ui, options),
+        Sm::ExportDxf { options, .. } => dxf_options_rows(host, options),
         Sm::FlatPattern { data, key, status, export, hardware_notes, profile } => {
             let body = inputs.first().and_then(|i| i.items.first()).and_then(|x| if let Sel::Body { name } = x { Some(name.clone()) } else { None });
             let want = (app.session.revision, body.clone());
@@ -1662,7 +1663,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                     let bends = v["bends"].as_array().cloned().unwrap_or_default();
                     let bend_count = bends.len().to_string();
                     render(
-                        ui,
+                        host,
                         [
                             Field::value("sm_flat_body", "Body", v["body"].as_str().unwrap_or("")),
                             Field::value("sm_flat_size_x", "Flat size X", &size_x),
@@ -1680,7 +1681,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                             b["angle_deg"].as_f64().unwrap_or(0.0),
                             crate::prefs::show_mm(app, b["radius"].as_f64().unwrap_or(0.0), 1)
                         );
-                        render(ui, [Field::value(&format!("bend_{number}"), &format!("  Bend {number}"), &value)]);
+                        render(host, [Field::value(&format!("bend_{number}"), &format!("  Bend {number}"), &value)]);
                     }
                     // Rolls (#6748), each as a bend has its row: how far it turns, its inside
                     // radius (a cone's runs along it), and how wide it lies in the flat.
@@ -1705,7 +1706,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                             })
                             .collect();
                         render(
-                            ui,
+                            host,
                             std::iter::once(Field::value("sm_flat_roll_count", "Rolls", &roll_count))
                                 .chain(roll_values.iter().map(|(id, label, value)| Field::value(id, label, value))),
                         );
@@ -1713,7 +1714,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                     // Only a sheet with press-in hardware has notes to ask for.
                     if v["hardware"].as_array().is_some_and(|h| !h.is_empty()) {
                         render(
-                            ui,
+                            host,
                             [Field::section(
                                 "sheet_flat_options",
                                 "Options",
@@ -1722,15 +1723,15 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                             )],
                         );
                     }
-                    if dxf_profile_rows(app, ui, profile) {
+                    if dxf_profile_rows(app, host, profile) {
                         *status = None;
                     }
                     if let Some(options) = export {
-                        dxf_options_rows(ui, options);
+                        dxf_options_rows(host, options);
                         let mut save = false;
                         let mut cancel = false;
                         render(
-                            ui,
+                            host,
                             [
                                 Field::action("sm_flat_dxf_save", solidcraft_ui_text::tr_label("Export DXF…"), true, &mut save)
                                     .target("dialog:sheet_dxf:save"),
@@ -1751,7 +1752,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                         if save || cancel {
                             *export = None;
                         }
-                    } else if export_button(ui, "dialog:sheet_dxf:options") {
+                    } else if export_button(host, "dialog:sheet_dxf:options") {
                         match dxf_profile_checked(profile) {
                             Err(refusal) => *status = Some(refusal),
                             Ok(_) => *export = Some(DxfExportOptions::default()),
@@ -1759,7 +1760,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                     }
                     let mut export_bend_table = false;
                     render(
-                        ui,
+                        host,
                         [Field::action(
                             "sm_flat_export_bend_table",
                             solidcraft_ui_text::tr_label("Export Bend Table…"),
@@ -1771,13 +1772,13 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                         *status = Some(export_flat(app, v["body"].as_str().unwrap_or(""), None));
                     }
                     if let Some(s) = status {
-                        render(ui, [Field::hint("sm_flat_export_status", s.as_str())]);
+                        render(host, [Field::hint("sm_flat_export_status", s.as_str())]);
                     }
-                    dxf_profile_change_rows(ui, profile.as_ref());
+                    dxf_profile_change_rows(host, profile.as_ref());
                 }
                 Some(Err(e)) => {
                     let rows = [Report::Error(e.to_string())];
-                    render(ui, [Field::content("sm_flat_error", Content::Report(&rows))]);
+                    render(host, [Field::content("sm_flat_error", Content::Report(&rows))]);
                 }
                 None => {}
             }
@@ -1786,16 +1787,16 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
     enter
 }
 
-fn export_button(ui: &mut egui::Ui, handle: &str) -> bool {
+fn export_button(host: &mut impl ToolBody, handle: &str) -> bool {
     let mut clicked = false;
-    render(ui, [Field::action("sm_export_dxf", solidcraft_ui_text::tr_label("Export DXF…"), true, &mut clicked).target(handle)]);
+    render(host, [Field::action("sm_export_dxf", solidcraft_ui_text::tr_label("Export DXF…"), true, &mut clicked).target(handle)]);
     clicked
 }
 
-fn dxf_options_rows(ui: &mut egui::Ui, options: &mut DxfExportOptions) {
+fn dxf_options_rows(host: &mut impl ToolBody, options: &mut DxfExportOptions) {
     let units = [tr!("unit.mm.short"), tr!("unit.inch.short")];
     render(
-        ui,
+        host,
         [
             Field::choice("sheet_dxf_units", tr!("ui.units"), &mut options.units, &units).target("dialog:sheet_dxf:units"),
             Field::toggle("sheet_dxf_bend_lines", tr!("sheet.dxf.bend_lines"), &mut options.bend_lines).target("dialog:sheet_dxf:bend_lines"),

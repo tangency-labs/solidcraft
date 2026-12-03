@@ -1,9 +1,10 @@
 //! The first local appearance-library consumer, inside the existing Appearance panel.
+use crate::dialogs::tool_body::ToolBody;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::dialogs_appearance::selected_params;
+use crate::tool_form::Field;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tool_form::{Accessory, CatalogItem, Content};
-use crate::tool_form::{Field, render};
 use crate::{SolveApp, dialogs_appearance::Ap, selection::SelInput};
 use serde_json::json;
 use solidcraft_engine::io::catalog::Catalog;
@@ -184,14 +185,14 @@ fn export_fields<'a>(overwrite: &'a mut bool, save: &'a mut bool) -> Vec<Field<'
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, _: &[SelInput]) {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, _: &[SelInput]) {
     let mut save = false;
     let mut fields = vec![Field::hint(
         "library_platform",
         solidcraft_ui_text::tr_label("Open local libraries in the desktop app. You can export this design's library here."),
     )];
     fields.extend(export_fields(&mut k.local.overwrite, &mut save));
-    render(ui, [Field::section("local_library", "Local library", true, fields)]);
+    host.show([Field::section("local_library", "Local library", true, fields)]);
     if save {
         export_selected(app, k);
     }
@@ -206,7 +207,7 @@ fn export_selected(app: &mut SolveApp, k: &mut Ap) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelInput]) {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[SelInput]) {
     restore(app, k);
     let local = &k.local;
     let path = local.path.clone();
@@ -307,7 +308,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelInpu
         fields.push(Field::action("apply", "Apply library appearance", entry.is_some() && selected.is_some(), &mut apply).target("library:apply"));
     }
     fields.extend(export_fields(&mut k.local.overwrite, &mut save));
-    render(ui, [Field::section("local_library", "Local library", true, fields)]);
+    host.show([Field::section("local_library", "Local library", true, fields)]);
     if k.local.path != path {
         k.local.catalog = None;
         k.local.selected = None;

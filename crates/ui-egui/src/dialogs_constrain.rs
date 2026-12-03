@@ -6,7 +6,8 @@
 //! it (through `assembly.constraint.edit`), suppressed or deleted. Center adds a face pair
 //! in place of a single reference. A line says how free the moving part is with the previewed rule.
 
-use crate::tool_form::{Control, Field, render};
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::{Control, Field};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
@@ -304,7 +305,7 @@ fn editing(f: &ConstrainForm, inputs: &[SelInput]) -> Option<u64> {
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut enter = false;
     let was = (f.center, f.center_pair);
     let now = (!f.center).then(|| refs(app, f, inputs)).flatten();
@@ -312,12 +313,12 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
     if !fit.is_empty() {
         let mut pos = f.rule.and_then(|r| fit.iter().position(|c| *c == r)).unwrap_or(0);
         let labels: Vec<&str> = fit.iter().map(|c| label(*c)).collect();
-        render(ui, [Field::choice("constrain_type", tr!("constrain.type"), &mut pos, &labels)]);
+        host.show([Field::choice("constrain_type", tr!("constrain.type"), &mut pos, &labels)]);
         f.rule = fit.get(pos).copied();
         match f.rule {
-            Some(Constraint::Angle) => enter |= render(ui, [Field::expr("f_angle", tr!("constrain.angle"), &mut f.angle, "")]),
+            Some(Constraint::Angle) => enter |= host.show([Field::expr("f_angle", tr!("constrain.angle"), &mut f.angle, "")]),
             Some(Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent) => {
-                enter |= render(ui, [Field::expr("f_offset", tr!("constrain.offset"), &mut f.offset, "")])
+                enter |= host.show([Field::expr("f_offset", tr!("constrain.offset"), &mut f.offset, "")])
             }
             _ => {}
         }
@@ -329,7 +330,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
     } else if !fit.is_empty() {
         options.push(Field::toggle("flip", "constrain.flip", &mut f.flip));
     }
-    render(ui, [Field::section("constrain_options", "Options", true, options)]);
+    host.show([Field::section("constrain_options", "Options", true, options)]);
     if was != (f.center, f.center_pair) {
         switch_inputs(app, f, inputs, active, was);
         f.editing = None;
@@ -340,7 +341,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
         Ok(cmds) => {
             let apply_label = if editing(f, inputs).is_some() { tr!("constrain.change") } else { tr!("constrain.apply") };
             let mut apply = false;
-            render(ui, [Field::action("apply", apply_label, true, &mut apply).target("dialog:Apply")]);
+            host.show([Field::action("apply", apply_label, true, &mut apply).target("dialog:Apply")]);
             if apply {
                 let (id, params) = cmds;
                 f.error = app.run(&id, params).err();
@@ -359,14 +360,14 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
             let waiting = ["constrain.pick_hint", "constrain.center_hint", "constrain.center_part_hint"]
                 .into_iter()
                 .any(|id| message == solidcraft_ui_text::tr_by_id(id));
-            render(ui, [if waiting { Field::hint("waiting", &message) } else { Field::error_status("problem", &message) }]);
+            host.show([if waiting { Field::hint("waiting", &message) } else { Field::error_status("problem", &message) }]);
         }
     }
     // The rules already between the two parts, and how free the moving one is.
     if let Some((a, b)) = parts.or(f.pair) {
         let rules = between(&app.session.doc, (a, b));
         if !rules.is_empty() {
-            render(ui, [Field::hint("between", tr!("constrain.between"))]);
+            host.show([Field::hint("between", tr!("constrain.between"))]);
         }
         let mut load_id = None;
         for (id, name, rule, suppressed) in rules {
@@ -374,22 +375,19 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
             let text = format!("{name} ({})", label(rule));
             let (mut edit, mut toggle, mut delete) = (false, false, false);
             let targets = ["edit", "suppress", "delete"].map(|action| format!("dialog:{action}:{name}"));
-            render(
-                ui,
-                [
-                    Field::hint(&format!("constraint_{id}_label"), &text),
-                    Field::control(
-                        &format!("constraint_{id}_actions"),
-                        Control::Actions {
-                            buttons: vec![
-                                (&targets[0], solidcraft_ui_text::tr_label("Edit"), true, &mut edit),
-                                (&targets[1], solidcraft_ui_text::tr_label(if suppressed { "Unsuppress" } else { "Suppress" }), true, &mut toggle),
-                                (&targets[2], solidcraft_ui_text::tr_label("Delete"), true, &mut delete),
-                            ],
-                        },
-                    ),
-                ],
-            );
+            host.show([
+                Field::hint(&format!("constraint_{id}_label"), &text),
+                Field::control(
+                    &format!("constraint_{id}_actions"),
+                    Control::Actions {
+                        buttons: vec![
+                            (&targets[0], solidcraft_ui_text::tr_label("Edit"), true, &mut edit),
+                            (&targets[1], solidcraft_ui_text::tr_label(if suppressed { "Unsuppress" } else { "Suppress" }), true, &mut toggle),
+                            (&targets[2], solidcraft_ui_text::tr_label("Delete"), true, &mut delete),
+                        ],
+                    },
+                ),
+            ]);
             if edit {
                 load_id = Some(id);
             }
@@ -409,10 +407,10 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
             Some(reply) => freedom(&app.session.doc, reply, moving),
             None => saved_freedom(app, f, moving),
         };
-        render(ui, [if warn { Field::error_status("freedom", &text) } else { Field::hint("freedom", &text) }.target("dialog:constrain_status")]);
+        host.show([if warn { Field::error_status("freedom", &text) } else { Field::hint("freedom", &text) }.target("dialog:constrain_status")]);
     }
     if let Some(e) = &f.error {
-        render(ui, [Field::error_status("constraint_error", e)]);
+        host.show([Field::error_status("constraint_error", e)]);
     }
     enter
 }

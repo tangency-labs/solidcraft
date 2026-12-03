@@ -1,9 +1,10 @@
 //! Thin gusset form; exact support and fabrication validation live in the command.
+use crate::dialogs::tool_body::ToolBody;
 use crate::{
     SolveApp,
     dialogs::{Kind, shown_expr},
     selection::{PLANAR_FACES, SelInput},
-    tool_form::{Field, render},
+    tool_form::Field,
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
@@ -45,9 +46,9 @@ pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     })
 }
 /// Draw the dimensions and side icons; report Enter from the expression fields.
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, g: &mut Gusset) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, g: &mut Gusset) -> bool {
     let profile_options = [tr!(app, "ui.gusset.triangle"), tr!(app, "ui.gusset.clipped")];
-    render(ui, [Field::choice("gusset_profile", tr!(app, "ui.gusset.profile"), &mut g.profile, &profile_options)]);
+    host.show([Field::choice("gusset_profile", tr!(app, "ui.gusset.profile"), &mut g.profile, &profile_options)]);
     let mut dimensions = vec![
         Field::expr("gusset_leg1", tr!(app, "ui.gusset.leg1"), &mut g.leg1, ""),
         Field::expr("gusset_leg2", tr!(app, "ui.gusset.leg2"), &mut g.leg2, ""),
@@ -60,7 +61,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, g: &mut Gusset) -> bool {
         Field::expr("gusset_relief", tr!(app, "ui.gusset.relief"), &mut g.relief, ""),
         Field::expr("gusset_offset", tr!(app, "ui.gusset.offset"), &mut g.offset, ""),
     ]);
-    let enter = render(ui, dimensions);
+    let enter = host.show(dimensions);
     // Visual order follows the two sides around the joint plane; stored placement values
     // retain the command's center/positive/negative order.
     let mut selected = match g.placement {
@@ -68,19 +69,16 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, g: &mut Gusset) -> bool {
         1 => 2,
         _ => 1,
     };
-    render(
-        ui,
-        [Field::control(
-            "gusset_placement",
-            crate::tool_form::Control::Icons {
-                leading: None,
-                label: tr!(app, "ui.gusset.placement"),
-                selected: &mut selected,
-                labels: &[tr!(app, "ui.gusset.negative"), tr!(app, "ui.gusset.center"), tr!(app, "ui.gusset.positive")],
-                icons: &["gusset_side_negative", "gusset_side_center", "gusset_side_positive"],
-            },
-        )],
-    );
+    host.show([Field::control(
+        "gusset_placement",
+        crate::tool_form::Control::Icons {
+            leading: None,
+            label: tr!(app, "ui.gusset.placement"),
+            selected: &mut selected,
+            labels: &[tr!(app, "ui.gusset.negative"), tr!(app, "ui.gusset.center"), tr!(app, "ui.gusset.positive")],
+            icons: &["gusset_side_negative", "gusset_side_center", "gusset_side_positive"],
+        },
+    )]);
     g.placement = match selected {
         0 => 2,
         2 => 1,

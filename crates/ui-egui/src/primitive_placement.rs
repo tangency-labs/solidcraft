@@ -16,8 +16,9 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::{EDGES, EXTERNAL_POINTS, FACES, ORIGIN, POINTS, SNAP_POINTS, SelInput, VERTICES};
-use crate::tool_form::{Field, render};
+use crate::tool_form::Field;
 use solidcraft_engine::Sel;
 
 /// The placement keys a primitive's dialog offers, the choice's first option first.
@@ -82,14 +83,20 @@ fn store(cmd: &str, extra: &mut Map<String, Value>, index: usize, coords: &[Stri
 
 /// The placement rows (shown while no pre-selected face or vertex places the primitive). True
 /// when Enter was pressed in a field.
-pub(crate) fn rows(ui: &mut egui::Ui, s: &Session, cmd: &str, extra: &mut Map<String, Value>, other_position: &mut Option<[String; 3]>) -> bool {
+pub(crate) fn rows(
+    host: &mut impl ToolBody,
+    s: &Session,
+    cmd: &str,
+    extra: &mut Map<String, Value>,
+    other_position: &mut Option<[String; 3]>,
+) -> bool {
     let Some((index, mut coords)) = current(s, cmd, extra) else { return false };
     let mut choice = index;
     if keys(cmd).len() > 1 {
-        render(ui, [Field::choice("pr_place", "Placement", &mut choice, &BOX_PLACEMENTS)]);
+        render(host, [Field::choice("pr_place", "Placement", &mut choice, &BOX_PLACEMENTS)]);
     } else {
         let point = if keys(cmd) == ["center"] { tr!("ui.center") } else { tr!("Base Center") };
-        render(ui, [Field::value("placement", "Placement", point)]);
+        render(host, [Field::value("placement", "Placement", point)]);
     }
     let before = coords.clone();
     if choice != index {
@@ -98,7 +105,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, s: &Session, cmd: &str, extra: &mut Map<St
     let mut enter = false;
     for (label, value) in ["X", "Y", "Z"].into_iter().zip(coords.iter_mut()) {
         let key = format!("{}_{}", keys(cmd).get(choice).copied().unwrap_or("point"), label);
-        enter |= render(ui, [Field::expr(&key, label, value, "")]);
+        enter |= render(host, [Field::expr(&key, label, value, "")]);
     }
     if choice != index || coords != before {
         store(cmd, extra, choice, &coords);

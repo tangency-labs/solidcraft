@@ -4,8 +4,9 @@
 //! schematic: its widths follow the diameters loosely, its heights line up with the fields.
 //! Hovering a field, or typing in it, lights its dimension.
 
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{HoleOpts, Kind};
-use crate::tool_form::{Accessory, Field, render};
+use crate::tool_form::{Accessory, Field};
 #[cfg(test)]
 use crate::ui_kit::hole_figure::paint;
 #[cfg(test)]
@@ -106,7 +107,7 @@ impl RecessDrafts {
 /// diameter, and `second`, the counterbore's depth or the countersink's angle) with the head's and
 /// its gap, which stay editable; OK then sends `head`, and a field only when it was changed. A head
 /// of the other Hole Type (chosen before the type changed) counts as none.
-pub(crate) fn head_row(ui: &mut egui::Ui, opts: &mut HoleOpts, kind: usize, top: &mut String, second: &mut String) {
+pub(crate) fn head_row(host: &mut impl ToolBody, opts: &mut HoleOpts, kind: usize, top: &mut String, second: &mut String) {
     // The heads this Hole Type lists, by their place in `SCREW_HEADS`: None first.
     let listed: Vec<usize> =
         (0..SCREW_HEADS.len()).filter(|i| SCREW_HEADS.get(*i).and_then(|h| h.1).is_none_or(|s| head_hole_kind(s) == kind)).collect();
@@ -123,7 +124,7 @@ pub(crate) fn head_row(ui: &mut egui::Ui, opts: &mut HoleOpts, kind: usize, top:
     }
     let labels: Vec<_> = listed.iter().filter_map(|i| SCREW_HEADS.get(*i).map(|h| h.0)).collect();
     let mut selected = listed.iter().position(|i| *i == opts.head).unwrap_or(0);
-    render(ui, [Field::choice("hole_screw_head", "ui.screw_head", &mut selected, &labels)]);
+    render(host, [Field::choice("hole_screw_head", "ui.screw_head", &mut selected, &labels)]);
     opts.head = listed.get(selected).copied().unwrap_or(0);
     opts.recess_drafts.selected.insert(kind, opts.head);
     let active = (kind, opts.head, if opts.head == 0 { String::new() } else { opts.clearance_size.trim().to_owned() });
@@ -148,21 +149,21 @@ pub(crate) fn head_row(ui: &mut egui::Ui, opts: &mut HoleOpts, kind: usize, top:
         opts.head_filled = Some(key);
     }
     if let Some(problem) = head_problem_for(opts, kind) {
-        render(ui, [Field::warning("screw_head_problem", &problem)]);
+        render(host, [Field::warning("screw_head_problem", &problem)]);
     }
 }
 
 /// The Clearance tap type's rows: the bolt size, the fit, and the hole's diameter, the table's
 /// as an editable default (as the tap drill is for a tapped hole). A new size or fit goes back
 /// to its own diameter. Returns whether Enter was accepted in the diameter field.
-pub(crate) fn clearance_rows(ui: &mut egui::Ui, opts: &mut HoleOpts) -> bool {
+pub(crate) fn clearance_rows(host: &mut impl ToolBody, opts: &mut HoleOpts) -> bool {
     let sizes = solidcraft_engine::cmd::clearance_sizes();
     let labels: Vec<&str> = sizes.iter().map(String::as_str).collect();
     let before = (opts.clearance_size.clone(), opts.clearance_fit);
     let mut selected = sizes.iter().position(|s| s.eq_ignore_ascii_case(opts.clearance_size.trim())).unwrap_or(0);
     let fits: Vec<_> = CLEARANCE_FITS.iter().map(|f| f.0).collect();
     render(
-        ui,
+        host,
         [
             Field::choice("hole_clearance_size", "Size", &mut selected, &labels),
             Field::choice("hole_clearance_fit", "ui.clearance_fit", &mut opts.clearance_fit, &fits),
@@ -181,14 +182,14 @@ pub(crate) fn clearance_rows(ui: &mut egui::Ui, opts: &mut HoleOpts) -> bool {
         opts.clearance_diameter = opts.clearance_drafts.get(&current).cloned();
     }
     let Some(d) = clearance_table_diameter(opts) else {
-        return render(ui, [Field::value("missing_size", "ui.clearance_diameter", tr!("thread.select_size"))]);
+        return render(host, [Field::value("missing_size", "ui.clearance_diameter", tr!("thread.select_size"))]);
     };
     let default = format!("{d} mm");
     let fit = CLEARANCE_FITS.get(opts.clearance_fit).map_or("", |fit| solidcraft_ui_text::tr_by_id(fit.0));
     let tip = tr!("hole.clearance_tip", size = opts.clearance_size.as_str(), fit = fit, diameter = &d.to_string());
     let mut text = opts.clearance_diameter.clone().unwrap_or_else(|| default.clone());
     let previous = text.clone();
-    let enter = render(ui, [Field::text("clearance_diameter", "ui.clearance_diameter", &mut text, &default).with_help(&tip)]);
+    let enter = render(host, [Field::text("clearance_diameter", "ui.clearance_diameter", &mut text, &default).with_help(&tip)]);
     if previous != text {
         opts.clearance_diameter = (!text.trim().is_empty() && text.trim() != default).then_some(text);
     }
@@ -366,7 +367,7 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
 /// fields beside it. Returns whether Enter was accepted in a field.
 pub(crate) fn rows(
     doc: &solidcraft_engine::doc::Document,
-    ui: &mut egui::Ui,
+    host: &mut impl ToolBody,
     k: &mut Kind,
     to_object: bool,
     eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
@@ -411,7 +412,7 @@ pub(crate) fn rows(
         fields.push((Dim::FarDiameter.label(far), &mut opts.far_diameter));
     }
     let dimensions = dims.into_iter().zip(fields).map(|(key, (label, value))| (key, label, value)).collect();
-    let entered = render(ui, [Field::accessory("hole_section", Accessory::HoleFigure { section, dimensions })]);
+    let entered = render(host, [Field::accessory("hole_section", Accessory::HoleFigure { section, dimensions })]);
     if let Kind::Hole { kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts, .. } = k {
         match *kind {
             1 => opts.recess_drafts.remember(*kind, cb_diameter, cb_depth),

@@ -13,15 +13,16 @@
 //! are numbered in the order first picked too, so the merged curve takes the setting of the
 //! lower-numbered curve that had one.
 //!
-//! While a list is open its picks are grouped into curves once per frame ([`grouped_once`]).
+//! The panel and viewport reuse curve groups until the selection or document revision changes.
 //! Picks that make no curves (the command says why) list as picks, as every dialog lists them,
 //! so each can still be removed.
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_surface::{Chain, Surf, Vec3};
 use crate::selection::{SelInput, items};
-use crate::tool_form::{Accessory, Field, render};
+use crate::tool_form::{Accessory, Field};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Continuity;
@@ -67,32 +68,43 @@ pub(crate) struct Listed {
     pub picks: Vec<usize>,
 }
 
-/// Input `i`'s picks grouped into curves ([`crate::dialogs_surface::grouped`]), worked out once
-/// per frame for a session and its picks: the list, the generic list's check and the tags all
-/// read it.
-fn grouped_once(ctx: &egui::Context, s: &Session, inputs: &[SelInput], i: usize) -> Result<Vec<(Chain, Vec<usize>)>, String> {
-    type Memo = (u64, u64, Vec<Sel>, Result<Vec<(Chain, Vec<usize>)>, String>);
-    let picks = items(inputs, i);
-    let (pass, id) = (ctx.cumulative_pass_nr(), egui::Id::unique(("boundary_grouped", i)));
-    if let Some((p, uid, held, r)) = ctx.data(|d| d.get_temp::<Memo>(id))
-        && p == pass
-        && uid == s.uid
-        && held == picks
-    {
-        return r;
+type Grouping = Result<Vec<(Chain, Vec<usize>)>, String>;
+type Memo = (u64, u64, Vec<Sel>, Grouping);
+type GroupCache = std::sync::Arc<std::sync::Mutex<[Option<Memo>; 2]>>;
+
+/// Viewport tags and panel references share the grouping for this revision and selection.
+/// Only a dialog that actually presents a boundary network allocates the cache.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Groups(std::sync::OnceLock<GroupCache>);
+
+impl Groups {
+    fn grouped(&self, s: &Session, inputs: &[SelInput], i: usize) -> Grouping {
+        let picks = items(inputs, i);
+        let entries = self.0.get_or_init(Default::default);
+        if let Ok(cache) = entries.lock()
+            && let Some(Some((uid, revision, held, result))) = cache.get(i)
+            && (*uid, *revision) == (s.uid, s.revision)
+            && held == picks
+        {
+            return result.clone();
+        }
+        let result = crate::dialogs_surface::grouped(s, picks);
+        if let Ok(mut cache) = entries.lock()
+            && let Some(slot) = cache.get_mut(i)
+        {
+            *slot = Some((s.uid, s.revision, picks.to_vec(), result.clone()));
+        }
+        result
     }
-    let r = crate::dialogs_surface::grouped(s, picks);
-    ctx.data_mut(|d| d.insert_temp::<Memo>(id, (pass, s.uid, picks.to_vec(), r.clone())));
-    r
 }
 
 /// Whether input `i` lists its curves (a Boundary Surface's network) instead of its picks. A loop
 /// patch lists its picks as every dialog does: the command names its curves by their ids. Picks
 /// that make no curves list as picks too, so each can be removed.
-pub(crate) fn lists_curves(ctx: &egui::Context, s: &Session, kind: &Kind, inputs: &[SelInput], i: usize) -> bool {
+pub(crate) fn lists_curves(groups: &Groups, s: &Session, kind: &Kind, inputs: &[SelInput], i: usize) -> bool {
     match kind {
         Kind::Surface(Surf::Boundary { join, .. }) => {
-            i < 2 && crate::dialogs_surface::boundary_loop(s, *join, inputs).is_none() && grouped_once(ctx, s, inputs, i).is_ok()
+            i < 2 && crate::dialogs_surface::boundary_loop(s, *join, inputs).is_none() && groups.grouped(s, inputs, i).is_ok()
         }
         _ => false,
     }
@@ -100,9 +112,10 @@ pub(crate) fn lists_curves(ctx: &egui::Context, s: &Session, kind: &Kind, inputs
 
 /// The curves of input `i`, in the order the command numbers them: none while its picks make no
 /// curves (the command says why).
-pub(crate) fn curves(ctx: &egui::Context, s: &Session, inputs: &[SelInput], i: usize) -> Vec<Listed> {
+pub(crate) fn curves(groups: &Groups, s: &Session, inputs: &[SelInput], i: usize) -> Vec<Listed> {
     let prefix = if i == 0 { "U" } else { "V" };
-    grouped_once(ctx, s, inputs, i)
+    groups
+        .grouped(s, inputs, i)
         .unwrap_or_default()
         .into_iter()
         .enumerate()
@@ -154,24 +167,23 @@ pub(crate) fn restored(input: usize, edges: &[Sel], continuity: Continuity, glob
 
 /// The selection inputs of a Boundary Surface, each with its list of curves under it while it is
 /// open. Whether Enter was pressed in a strength.
-pub(crate) fn input_rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> bool {
+pub(crate) fn input_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     let mut enter = false;
     for i in 0..d.inputs.len() {
-        crate::dialogs::input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, i..i + 1);
-        enter |= rows(app, d, ui, i);
+        picks_range(host, d, &app.session, i..i + 1, PickLayout::Inline);
+        enter |= rows(app, d, host, i);
     }
     // A pick that joins a curve takes the setting the curve reads, so the curve keeps it when
     // the pick it was read from is taken out. Then a pick that is gone takes what was set on it
     // along.
-    let ctx = ui.ctx().clone();
     let s = &app.session;
     let has_settings = matches!(&d.kind, Kind::Surface(Surf::Boundary { curves, .. }) if !curves.is_empty());
     let joined: Vec<(usize, Vec<Sel>)> = if has_settings {
         (0..d.inputs.len().min(2))
-            .filter(|&i| lists_curves(&ctx, s, &d.kind, &d.inputs, i))
+            .filter(|&i| lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i))
             .flat_map(|i| {
                 let picks = items(&d.inputs, i);
-                curves(&ctx, s, &d.inputs, i)
+                curves(&d.boundary_groups, s, &d.inputs, i)
                     .into_iter()
                     .map(|c| (i, c.picks.iter().filter_map(|k| picks.get(*k).cloned()).collect()))
                     .collect::<Vec<_>>()
@@ -208,13 +220,12 @@ pub(crate) fn spread(settings: &mut Vec<CurveSetting>, input: usize, picks: &[&S
 /// Input `i`'s open list: a row per curve with its remove button and, under a curve on a body's
 /// edges, its continuity and (tangent or curvature) its tangent strength. Whether Enter was
 /// pressed in a strength.
-fn rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui, i: usize) -> bool {
+fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> bool {
     let s = &app.session;
-    let ctx = ui.ctx().clone();
-    if d.listed != Some(i) || !lists_curves(&ctx, s, &d.kind, &d.inputs, i) {
+    if d.listed != Some(i) || !lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i) {
         return false;
     }
-    let listed = curves(&ctx, s, &d.inputs, i);
+    let listed = curves(&d.boundary_groups, s, &d.inputs, i);
     let picks: Vec<Sel> = items(&d.inputs, i).to_vec();
     let label = d.inputs.get(i).map_or("", |inp| inp.label);
     let Kind::Surface(Surf::Boundary { continuity: global, curves: settings, .. }) = &mut d.kind else { return false };
@@ -287,7 +298,7 @@ fn rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui, i: usize) -> bool {
             ));
         }
     }
-    let enter = render(ui, [Field::accessory(&format!("boundary_curves_{i}"), Accessory::Scroll { visible_rows: 10, children: fields })]);
+    let enter = render(host, [Field::accessory(&format!("boundary_curves_{i}"), Accessory::Scroll { visible_rows: 10, children: fields })]);
     let mut hovered = None;
     let mut remove = None;
     for (draft, curve) in drafts.into_iter().zip(&listed) {
@@ -310,7 +321,7 @@ fn rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui, i: usize) -> bool {
     if hovered.is_some() || d.list_hover.as_ref().is_some_and(|(j, _)| *j == i) {
         let hover = hovered.map(|x| (i, x));
         if d.list_hover != hover {
-            ui.ctx().request_repaint();
+            host.request_repaint();
         }
         d.list_hover = hover;
     }
@@ -359,15 +370,14 @@ struct CurveDraft {
 pub(crate) fn draw_tags(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     let Some(d) = app.dialog.as_ref() else { return };
     let s = &app.session;
-    let ctx = painter.ctx();
-    if !d.listed.is_some_and(|i| lists_curves(ctx, s, &d.kind, &d.inputs, i)) {
+    if !d.listed.is_some_and(|i| lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i)) {
         return;
     }
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_small);
     for i in 0..d.inputs.len().min(2) {
         let picks = items(&d.inputs, i);
-        for c in curves(ctx, s, &d.inputs, i) {
+        for c in curves(&d.boundary_groups, s, &d.inputs, i) {
             let sels: Vec<&Sel> = c.picks.iter().filter_map(|k| picks.get(*k)).collect();
             let Some(at) = middle(s, &sels).and_then(|p| proj.to_screen(p)) else { continue };
             let galley = painter.layout_no_wrap(c.name.clone(), font.clone(), t.accent);

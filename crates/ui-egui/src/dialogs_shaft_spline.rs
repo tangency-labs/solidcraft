@@ -10,7 +10,8 @@
 //! refuses, in the same words. A double-click on the feature in the History opens it again filled
 //! in ([`reopen`]).
 
-use crate::tool_form::{Accessory, Field as ToolField, render};
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::{Accessory, Field as ToolField};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -1195,10 +1196,10 @@ pub fn title() -> &'static str {
 }
 
 /// A number row: its field, flagged when the refusal names its key. Returns accepted Enter.
-fn number_row(ui: &mut egui::Ui, s: &mut Spline, f: Field, flagged: bool) -> bool {
+fn number_row(host: &mut impl ToolBody, s: &mut Spline, f: Field, flagged: bool) -> bool {
     let text = s.text_mut(f.key);
     render(
-        ui,
+        host,
         [ToolField::accessory(f.key, Accessory::Checked { label: f.label, value: text, hint: "", flagged })
             .with_help(tr_by_id(f.help))
             .target(&format!("dialog:shaft_spline:{}", f.key))],
@@ -1207,10 +1208,10 @@ fn number_row(ui: &mut egui::Ui, s: &mut Spline, f: Field, flagged: bool) -> boo
 
 /// The row a picked shaft's diameter sets while the spline keeps it: the number that fits (a dash
 /// while the rows make none), shown in a field that cannot be typed in.
-fn fitted_row(ui: &mut egui::Ui, f: Field, shown: Option<String>, flagged: bool) {
+fn fitted_row(host: &mut impl ToolBody, f: Field, shown: Option<String>, flagged: bool) {
     let mut text = shown.unwrap_or_else(|| "\u{2013}".to_string());
     render(
-        ui,
+        host,
         [ToolField::accessory(f.key, Accessory::Checked { label: f.label, value: &mut text, hint: "", flagged })
             .enabled(false)
             .target(&format!("dialog:shaft_spline:{}", f.key))],
@@ -1218,9 +1219,9 @@ fn fitted_row(ui: &mut egui::Ui, f: Field, shown: Option<String>, flagged: bool)
 }
 
 /// A choice row. Returns whether the choice changed.
-fn choice(ui: &mut egui::Ui, label: &str, id: &str, selected: &mut usize, options: &[&str]) -> bool {
+fn choice(host: &mut impl ToolBody, label: &str, id: &str, selected: &mut usize, options: &[&str]) -> bool {
     let before = *selected;
-    render(ui, [ToolField::choice(id, label, selected, options)]);
+    render(host, [ToolField::choice(id, label, selected, options)]);
     *selected != before
 }
 
@@ -1232,7 +1233,14 @@ enum SectionInput<'a> {
     Toggle(&'static str, &'static str, &'a mut bool, &'static str),
 }
 
-fn render_number_section(ui: &mut egui::Ui, id: &str, title: &str, open: bool, inputs: &mut [SectionInput<'_>], flagged: Option<&str>) -> bool {
+fn render_number_section(
+    host: &mut impl ToolBody,
+    id: &str,
+    title: &str,
+    open: bool,
+    inputs: &mut [SectionInput<'_>],
+    flagged: Option<&str>,
+) -> bool {
     let targets: Vec<_> = inputs
         .iter()
         .map(|input| {
@@ -1262,7 +1270,7 @@ fn render_number_section(ui: &mut egui::Ui, id: &str, title: &str, open: bool, i
             SectionInput::Toggle(key, label, value, help) => ToolField::toggle(key, tr_by_id(label), value).with_help(tr_by_id(help)).target(target),
         })
         .collect();
-    render(ui, [ToolField::section(id, title, open, children)])
+    render(host, [ToolField::section(id, title, open, children)])
 }
 
 fn section_number(s: &Spline, field: Field) -> SectionInput<'static> {
@@ -1282,7 +1290,7 @@ fn store_section_numbers(s: &mut Spline, inputs: Vec<SectionInput<'_>>) {
 /// The dialog's rows (under the pick inputs, which the dialog shows itself): the drawing, the
 /// selections, the numbers, the sections and the read-outs. Returns whether Enter was accepted in
 /// a value.
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInput]) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, s: &mut Spline, inputs: &[SelInput]) -> bool {
     let doc = &app.session.doc;
     let picks = Picks::of(inputs);
     s.sync_picks(&app.session, picks);
@@ -1291,7 +1299,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInpu
     if picks.shaft.is_some() {
         let fitted = s.fitted(doc, picks);
         render(
-            ui,
+            host,
             [ToolField::toggle("fit_shaft", tr!("shaft_spline.fit_shaft"), &mut s.fit)
                 .with_help(tr!("shaft_spline.fit_shaft_help"))
                 .target("dialog:shaft_spline:fit")],
@@ -1307,23 +1315,23 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInpu
     // The rows that go to the command only (the cutter's diameter, the chamfers) are refused in words like the
     // rest: their row is marked, and the line under the drawing says why.
     s.command_bad = if s.worked.as_ref().is_some_and(|w| w.result.is_ok()) { s.command_params(doc, picks).err() } else { None };
-    drawing(ui, doc, s);
+    drawing(host, doc, s);
     let flagged = s.refusal().and_then(|b| b.key.clone());
     let is = |key: &str| flagged.as_deref() == Some(key);
     let mut enter = false;
     let kinds: Vec<&str> = TYPES.iter().map(|t| t.1).collect();
-    choice(ui, "shaft_spline.type", "ss_type", &mut s.kind, &kinds);
+    choice(host, "shaft_spline.type", "ss_type", &mut s.kind, &kinds);
     // A picked face says what is cut: Make is for a new part only.
     if !picks.any() {
         let makes: Vec<&str> = MAKES.iter().map(|m| m.1).collect();
-        choice(ui, "shaft_spline.make", "ss_make", &mut s.make, &makes);
+        choice(host, "shaft_spline.make", "ss_make", &mut s.make, &makes);
     }
     let eval = |text: &str| crate::length_input::eval(doc, text, ValueKind::Unitless).ok();
     // Involute teeth take three or more, the others two or more.
     let least_teeth = if s.kind == 0 { 3 } else { 2 };
     let teeth = s.text_mut("teeth");
     enter |= render(
-        ui,
+        host,
         [ToolField::control(
             "teeth",
             crate::tool_form::Control::Count { label: TEETH_LABEL, value: teeth, range: least_teeth..=2000, evaluate: &eval },
@@ -1347,16 +1355,16 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInpu
     let fit_key = s.fit_field().key;
     for f in std::iter::once(&LENGTH).chain(sizes) {
         if fitting && f.key == fit_key {
-            fitted_row(ui, *f, fitted.map(|v| crate::length_input::shown(doc, v)), is(f.key));
+            fitted_row(host, *f, fitted.map(|v| crate::length_input::shown(doc, v)), is(f.key));
             continue;
         }
-        enter |= number_row(ui, s, *f, is(f.key));
+        enter |= number_row(host, s, *f, is(f.key));
     }
     let straight = s.kind != 0;
     let fit: &[Field] = if straight { &FIT_STRAIGHT } else { &FIT_INVOLUTE };
     for (id, title, definitions) in [("ss_form", "shaft_spline.tooth_form", form), ("ss_fit", "shaft_spline.fit", fit)] {
         let mut rows: Vec<_> = definitions.iter().map(|f| section_number(s, *f)).collect();
-        enter |= render_number_section(ui, id, title, true, &mut rows, flagged.as_deref());
+        enter |= render_number_section(host, id, title, true, &mut rows, flagged.as_deref());
         store_section_numbers(s, rows);
     }
     if straight {
@@ -1367,7 +1375,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInpu
         if show_size {
             rows.push(section_number(s, TIP_SIZE));
         }
-        enter |= render_number_section(ui, "ss_corners", "shaft_spline.tip_corners", false, &mut rows, flagged.as_deref());
+        enter |= render_number_section(host, "ss_corners", "shaft_spline.tip_corners", false, &mut rows, flagged.as_deref());
         store_section_numbers(s, rows);
         if let Some(value) = s.corner.get_mut(s.kind) {
             *value = corner;
@@ -1393,7 +1401,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInpu
         }
     }
     if !chamfers.is_empty() {
-        enter |= render_number_section(ui, "ss_chamfers", "shaft_spline.chamfers", false, &mut chamfers, flagged.as_deref());
+        enter |= render_number_section(host, "ss_chamfers", "shaft_spline.chamfers", false, &mut chamfers, flagged.as_deref());
     }
     store_section_numbers(s, chamfers);
     *s.chamfer_type_mut(false) = end_type;
@@ -1405,7 +1413,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInpu
         if show_diameter {
             rows.push(section_number(s, CUTTER));
         }
-        enter |= render_number_section(ui, "ss_groove", "shaft_spline.groove_end", false, &mut rows, flagged.as_deref());
+        enter |= render_number_section(host, "ss_groove", "shaft_spline.groove_end", false, &mut rows, flagged.as_deref());
         store_section_numbers(s, rows);
         s.cutter = cutter;
     }
@@ -1418,26 +1426,26 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInpu
         rows.push(SectionInput::Choice("master_form", "shaft_spline.master_form", &mut master_form, &options, None));
         rows.push(section_number(s, MASTER_ANGLE));
     }
-    enter |= render_number_section(ui, "ss_master", "shaft_spline.master", false, &mut rows, flagged.as_deref());
+    enter |= render_number_section(host, "ss_master", "shaft_spline.master", false, &mut rows, flagged.as_deref());
     store_section_numbers(s, rows);
     s.master = master;
     s.form = master_form;
     if s.make != 0 && !picks.any() {
         let mut rows = vec![section_number(s, HUB_DIAMETER)];
-        enter |= render_number_section(ui, "ss_hub", "shaft_spline.hub", true, &mut rows, flagged.as_deref());
+        enter |= render_number_section(host, "ss_hub", "shaft_spline.hub", true, &mut rows, flagged.as_deref());
         store_section_numbers(s, rows);
     }
-    readouts(ui, doc, s);
+    readouts(host, doc, s);
     // A changed value is worked out on the next frame, which this asks for.
     if s.stale(doc, picks) {
-        ui.ctx().request_repaint();
+        host.request_repaint();
     }
     enter
 }
 
 /// The numbers the values make, under the rows: in how many positions the hub goes on, how far it
 /// turns, and the clearances as they come out.
-fn readouts(ui: &mut egui::Ui, doc: &Document, s: &Spline) {
+fn readouts(host: &mut impl ToolBody, doc: &Document, s: &Spline) {
     let preview = s.preview();
     let n = preview.map(|p| &p.numbers);
     let none = || "\u{2013}".to_string();
@@ -1453,7 +1461,7 @@ fn readouts(ui: &mut egui::Ui, doc: &Document, s: &Spline) {
         rows.push(("shaft_spline.form_gap", length(n.and_then(|n| n.form_gap))));
     }
     let fields = rows.iter().map(|(key, value)| ToolField::value(key, key, value)).collect();
-    render(ui, [ToolField::section("ss_numbers", "shaft_spline.as_made", true, fields)]);
+    render(host, [ToolField::section("ss_numbers", "shaft_spline.as_made", true, fields)]);
 }
 
 /// A number with at most `places` decimals and no trailing zeros.
@@ -1464,26 +1472,26 @@ pub(crate) fn plain(v: f64, places: usize) -> String {
 }
 
 /// The Show choice, the drawing and its caption line.
-fn drawing(ui: &mut egui::Ui, doc: &Document, s: &mut Spline) {
+fn drawing(host: &mut impl ToolBody, doc: &Document, s: &mut Spline) {
     let shows: Vec<&str> = if s.master { SHOWS.to_vec() } else { SHOWS.iter().take(2).copied().collect() };
     if s.show >= shows.len() {
         s.show = 0;
     }
-    choice(ui, "shaft_spline.show", "ss_show", &mut s.show, &shows);
+    choice(host, "shaft_spline.show", "ss_show", &mut s.show, &shows);
     let refused = s.refusal().cloned();
     let shown = s.preview().or(s.good.as_ref()).cloned();
     let unit = crate::length_input::unit(doc).to_string();
     let scale = solidcraft_engine::doc::expr::unit_info(&unit).map_or(1.0, |(_, scale)| scale);
     let view = View::from_index(s.show);
     let look = Look { dim: refused.is_some(), unit: (&unit, scale) };
-    crate::tool_form::shaft_figure::show(ui, "dialog:shaft_spline:drawing", shown.as_deref(), view, &look);
+    host.shaft_figure("dialog:shaft_spline:drawing", shown.as_deref(), view, &look);
     let caption = match (&refused, &shown) {
         (Some(b), _) => b.words.clone(),
         (None, Some(p)) => caption(doc, p, view),
         (None, None) => String::new(),
     };
     let message = if refused.is_some() { ToolField::warning("caption", &caption) } else { ToolField::hint("caption", &caption) };
-    render(ui, [message.target("dialog:shaft_spline:caption")]);
+    render(host, [message.target("dialog:shaft_spline:caption")]);
 }
 
 /// The caption under the drawing: what the view shows, in numbers.

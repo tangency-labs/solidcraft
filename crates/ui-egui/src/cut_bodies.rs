@@ -13,8 +13,9 @@
 use serde_json::{Value, json};
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind, OPS};
-use crate::tool_form::{Field, render};
+use crate::tool_form::Field;
 
 /// Where the window keeps the bodies the user ticked, once they change one (removed before the
 /// commands are built). Absent: the list is untouched.
@@ -71,7 +72,7 @@ fn untouched(app: &SolveApp, list: &[(String, String)]) -> Vec<String> {
 }
 
 /// The "Bodies to Cut" section, below the Operation row.
-pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     if d.editing.is_some() || !cutting(&d.kind) {
         return;
     }
@@ -88,7 +89,7 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
         })
         .collect();
     let fields = choices.iter_mut().map(|(body, label, on)| Field::toggle(body, label, on)).collect();
-    render(ui, [Field::section("cut_bodies", "ui.cut_bodies", true, fields)]);
+    render(host, [Field::section("cut_bodies", "ui.cut_bodies", true, fields)]);
     let mut changed = false;
     for (body, _, on) in choices {
         if on != ticked.contains(body) {

@@ -36,9 +36,10 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{PatternAlignment, PatternDistance, VariableUnit};
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{CHAMFER_TYPES, Dialog, Kind};
 use crate::selection::{AXES, CURVES, PROFILES, SKETCH_POINTS, SelInput};
-use crate::tool_form::{Control, Field, render};
+use crate::tool_form::{Control, Field};
 use crate::tool_modifiers::{Audit, Scope, ToolModifiers};
 use crate::viewport::{Hit, Proj};
 
@@ -768,7 +769,7 @@ impl PatternRowUi {
     /// The direction's Distance Type, then the values that type takes, in the order the solid
     /// Rectangular Pattern shows them (#23878), then its Alignment. True when a field accepts
     /// Enter.
-    fn show(&self, ui: &mut egui::Ui, doc: &Document, fields: PatternRowFields<'_>) -> bool {
+    fn show(&self, host: &mut impl ToolBody, doc: &Document, fields: PatternRowFields<'_>) -> bool {
         let PatternRowFields { distance, count, spacing, extent, list, copy_at_end, alignment: align, reversed } = fields;
         let [quantity_label, spacing_label, align_label, type_label, extent_label, list_label, end_label] = self.labels;
         let types = crate::dialogs::PATTERN_DISTANCES;
@@ -794,7 +795,7 @@ impl PatternRowUi {
             fields.push(Field::toggle("copy_at_end", end_label, copy_at_end));
         }
         fields.push(alignment(align_label, &mut centered, reversed));
-        let entered = render(ui, [Field::section(self.key, self.title, true, fields)]);
+        let entered = render(host, [Field::section(self.key, self.title, true, fields)]);
         *distance = types.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
         if previous_center != centered {
             *align = if centered { PatternAlignment::Center } else { PatternAlignment::Right };
@@ -826,10 +827,10 @@ pub(crate) fn picks_two_parallel_lines(app: &SolveApp, inputs: &[SelInput]) -> b
     lu > 1e-12 && lv > 1e-12 && ((u.x * v.y - u.y * v.x) / (lu * lv)).abs() < 1e-9
 }
 
-pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: bool) -> bool {
+pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_lines: bool) -> bool {
     let evaluate = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
     match k {
-        Mod::Scale { factor } => render(ui, [Field::expr("factor", "Factor", factor, "")]),
+        Mod::Scale { factor } => render(host, [Field::expr("factor", "Factor", factor, "")]),
         Mod::Offset { distance, distance2, instances, mode, chain, flip } => {
             let two_sides = *mode == TWO_SIDES;
             let mut options = Vec::new();
@@ -849,7 +850,7 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
             }
             fields.push(quantity("instances", "Instances", instances, 1, MAX_OFFSET_INSTANCES, &evaluate));
             fields.push(Field::section("offset_options", "Options", true, options));
-            render(ui, fields)
+            render(host, fields)
         }
         Mod::Mirror => false,
         Mod::Move { x, y, z, angle, copy, three_d } => {
@@ -859,10 +860,10 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
             }
             fields.push(Field::expr("rotation", "Angle", angle, ""));
             fields.push(Field::section("move_options", "Options", true, vec![Field::toggle("copy", "Create Copy", copy)]));
-            render(ui, fields)
+            render(host, fields)
         }
         Mod::Transform { x, y, factor, angle, frame } => {
-            let mut entered = render(ui, [position(x, y)]);
+            let mut entered = render(host, [position(x, y)]);
             if let Some((_, size)) = frame {
                 for (id, label, natural) in [("width", "Width", size[0]), ("height", "Height", size[1])] {
                     if natural <= 1e-9 {
@@ -870,7 +871,7 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
                     }
                     let k = evaluate(factor).filter(|k| k.is_finite() && *k > 0.0).unwrap_or(1.0);
                     let mut shown = format!("{} mm", crate::sketch_transform_ui::plain(natural * k));
-                    if render(ui, [Field::expr(id, label, &mut shown, "")])
+                    if render(host, [Field::expr(id, label, &mut shown, "")])
                         && let Ok(mm) = crate::length_input::eval(doc, &shown, ValueKind::Length)
                         && mm.is_finite()
                         && mm > 0.0
@@ -879,7 +880,7 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
                     }
                 }
             }
-            entered |= render(ui, [Field::expr("scale", "Scale", factor, ""), Field::expr("rotation", "Angle", angle, "")]);
+            entered |= render(host, [Field::expr("scale", "Scale", factor, ""), Field::expr("rotation", "Angle", angle, "")]);
             entered
         }
         Mod::PatternRect {
@@ -933,9 +934,9 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
                 type_key: "sketch_pattern_distance2",
                 left: left2,
             };
-            let mut enter = first.show(ui, doc, PatternRowFields { distance, count, spacing, extent, list, copy_at_end, alignment: a, reversed });
+            let mut enter = first.show(host, doc, PatternRowFields { distance, count, spacing, extent, list, copy_at_end, alignment: a, reversed });
             enter |= second.show(
-                ui,
+                host,
                 doc,
                 PatternRowFields {
                     distance: distance2,
@@ -948,13 +949,13 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
                     reversed: reversed2,
                 },
             );
-            enter | render(ui, [pattern_hint()])
+            enter | render(host, [pattern_hint()])
         }
         Mod::PatternCirc { count, angle, alignment: a, reversed } => {
             let mut centered = *a == PatternAlignment::Center;
             let previous_center = centered;
             let entered = render(
-                ui,
+                host,
                 [
                     quantity("quantity", "Quantity", count, 2, MAX_COPIES as i64, &evaluate),
                     Field::expr("total_angle", "Total angle", angle, ""),
@@ -968,7 +969,7 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
             entered
         }
         Mod::Divide { count } => {
-            render(ui, [quantity("segments", "Segments", count, 2, DIVIDE_MAX, &evaluate), Field::hint("divide", tr!("sketch.divide_hint"))])
+            render(host, [quantity("segments", "Segments", count, 2, DIVIDE_MAX, &evaluate), Field::hint("divide", tr!("sketch.divide_hint"))])
         }
         Mod::Equation {
             form,
@@ -1008,7 +1009,7 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
             if uses_range_unit {
                 fields.push(Field::hint("equation_range", tr!("ui.equation_note_range")));
             }
-            render(ui, fields)
+            render(host, fields)
         }
         Mod::Corner { chamfer, ctype, size, distance2, angle, flip } => {
             let mode = *ctype;
@@ -1031,7 +1032,7 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
             } else if !*chamfer && two_parallel_lines {
                 fields.push(Field::section("corner_options", "Options", true, vec![Field::toggle("other_end", "Other end", flip)]));
             }
-            render(ui, fields)
+            render(host, fields)
         }
     }
 }

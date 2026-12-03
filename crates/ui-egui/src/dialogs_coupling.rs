@@ -4,7 +4,8 @@
 //! face also picks the joint it turns on. Play turns the driving joint so the coupling shows its
 //! motion before OK.
 
-use crate::tool_form::{Field, render};
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::Field;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
@@ -118,21 +119,21 @@ fn size(s: &Session, f: &CouplingForm, inputs: &[SelInput], i: usize) -> Option<
 }
 
 /// A joint row: the joints `list` offers, `sel` the chosen id.
-fn joint_row(ui: &mut egui::Ui, label: &str, salt: &str, list: &[(u64, String)], sel: &mut u64) {
+fn joint_row(host: &mut impl ToolBody, label: &str, salt: &str, list: &[(u64, String)], sel: &mut u64) {
     let labels: Vec<&str> = list.iter().map(|j| j.1.as_str()).collect();
     let mut pos = list.iter().position(|j| j.0 == *sel).unwrap_or(0);
-    render(ui, [Field::choice(salt, label, &mut pos, &labels)]);
+    host.show([Field::choice(salt, label, &mut pos, &labels)]);
     *sel = list.get(pos).map(|j| j.0).unwrap_or(0);
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut CouplingForm, inputs: &[SelInput]) -> bool {
+pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut CouplingForm, inputs: &[SelInput]) -> bool {
     let s = &app.session;
     let ([role_a, role_b], turn_b) = roles(f.command);
     let (la, lb) = (joints_that(s, true), joints_that(s, turn_b));
     if la.is_empty() || lb.is_empty() {
         let need = if turn_b { "needs two joints that turn" } else { "needs a joint that turns and one that slides" };
-        return render(ui, [Field::hint("coupling_needs_joints", solidcraft_ui_text::tr_label(need))]);
+        return host.show([Field::hint("coupling_needs_joints", solidcraft_ui_text::tr_label(need))]);
     }
     // A face picked on a part chooses the joint that part turns on, once.
     for (i, slot) in [&mut f.a, &mut f.b].into_iter().enumerate() {
@@ -157,29 +158,29 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut CouplingForm, inputs:
     let mut pos_b = lb.iter().position(|j| j.0 == f.b).unwrap_or(0);
     let joint_a = Field::choice("cp_a", role_a, &mut pos_a, &labels_a);
     let joint_b = Field::choice("cp_b", role_b, &mut pos_b, &labels_b);
-    let radius_row = |ui: &mut egui::Ui, i, id, label, value: &mut String| {
+    let radius_row = |host: &mut H, i, id, label, value: &mut String| {
         if let Some(radius) = picked_radius(s, inputs, i) {
             let text = format!("{} mm  ({})", trim(radius), solidcraft_ui_text::tr_label("picked"));
-            render(ui, [Field::value(id, label, &text)])
+            host.show([Field::value(id, label, &text)])
         } else if pick(inputs, i).is_some() {
-            render(ui, [Field::value(id, label, solidcraft_ui_text::tr_label("not a round face"))])
+            host.show([Field::value(id, label, solidcraft_ui_text::tr_label("not a round face"))])
         } else {
-            render(ui, [Field::expr(id, label, value, "")])
+            host.show([Field::expr(id, label, value, "")])
         }
     };
     let [s0, s1] = &mut f.sizes;
-    let mut enter = render(ui, [joint_a]);
+    let mut enter = host.show([joint_a]);
     match f.command {
         "joint.gear" => {
-            enter |= radius_row(ui, 0, "radius_1", "Radius 1", s0);
-            enter |= render(ui, [joint_b]);
-            enter |= radius_row(ui, 1, "radius_2", "Radius 2", s1);
+            enter |= radius_row(host, 0, "radius_1", "Radius 1", s0);
+            enter |= host.show([joint_b]);
+            enter |= radius_row(host, 1, "radius_2", "Radius 2", s1);
         }
         "joint.rack_pinion" => {
-            enter |= radius_row(ui, 0, "radius", "Radius", s0);
-            enter |= render(ui, [joint_b]);
+            enter |= radius_row(host, 0, "radius", "Radius", s0);
+            enter |= host.show([joint_b]);
         }
-        _ => enter |= render(ui, [joint_b, Field::expr("pitch", "Pitch", s0, "")]),
+        _ => enter |= host.show([joint_b, Field::expr("pitch", "Pitch", s0, "")]),
     }
     f.a = la.get(pos_a).map(|j| j.0).unwrap_or(0);
     f.b = lb.get(pos_b).map(|j| j.0).unwrap_or(0);
@@ -187,7 +188,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut CouplingForm, inputs:
     if f.command == "joint.gear" {
         options.insert(0, Field::toggle("internal", "Internal gear", &mut f.internal));
     }
-    render(ui, [Field::section("coupling_options", "Options", true, options)]);
+    host.show([Field::section("coupling_options", "Options", true, options)]);
     // What the coupling does, as joint.list gives a link's ratio.
     let sign = |neg: bool| if neg { -1.0 } else { 1.0 };
     let shown = match f.command {
@@ -197,23 +198,20 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut CouplingForm, inputs:
         "joint.rack_pinion" => size(s, f, inputs, 0).map(|r| format!("{} mm / deg", trim(r.to_radians() * sign(f.reverse)))),
         _ => size(s, f, inputs, 0).map(|p| format!("{} mm / deg", trim(p / 360.0 * sign(f.reverse)))),
     };
-    render(ui, [Field::value("ratio", "Ratio", shown.as_deref().unwrap_or("-"))]);
+    host.show([Field::value("ratio", "Ratio", shown.as_deref().unwrap_or("-"))]);
     let mut toggle_animation = false;
     let label = if f.animate { tr!("ui.joint_stop") } else { tr!("ui.joint_play") };
-    render(
-        ui,
-        [Field::labeled_action("animate", "Animate", label, true, &mut toggle_animation)
-            .target("dialog:Animate")
-            .with_help(solidcraft_ui_text::tr_label("Play the joint's motion in the view"))],
-    );
+    host.show([Field::labeled_action("animate", "Animate", label, true, &mut toggle_animation)
+        .target("dialog:Animate")
+        .with_help(solidcraft_ui_text::tr_label("Play the joint's motion in the view"))]);
     if toggle_animation {
         f.animate = !f.animate;
     }
     if f.animate {
-        let now = ui.input(|i| i.time);
+        let now = host.time_seconds();
         // 48 steps over 4 s: each one a preview.
         f.phase = ((now / 4.0).fract() * 48.0).floor() / 48.0;
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+        host.request_frame_after(std::time::Duration::from_millis(30));
     }
     enter
 }

@@ -1,6 +1,7 @@
 //! Reviewable sketch-plane rebinding. Saved lost planes are repair guides, never model geometry.
 
-use crate::tool_form::{Control, Field, render};
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::{Control, Field};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::face_anchor::plane_face_anchor;
@@ -235,9 +236,7 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let mut draft = app.tree.redefine_draft.take().filter(|draft| draft.sketch == sketch).unwrap_or_else(|| Draft::new(app, sketch));
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
-    let status = attachment(app, sketch);
     let name = app.session.doc.feature(sketch).map(|feature| feature.name.as_str()).unwrap_or("Sketch");
-    let selected = app.session.selection.iter().find(|selection| matches!(selection, Sel::Face { .. })).cloned();
     // A face or plane picked in the view while the panel is open fills the Plane field (#12540).
     let picked = picked_plane(app);
     if picked != draft.taken {
@@ -272,156 +271,7 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let response = host.panel.window(ctx).show(ctx, |ui| {
         painted = ui.is_visible() && !ui.is_sizing_pass();
         let (closed, action) = host.show(ui, None, |ui| {
-            const HELP: &str = "Choose a new plane. Sketch geometry and dimensions stay unchanged in its two-dimensional coordinates.";
-            render(ui, [Field::hint("tool", solidcraft_ui_text::tr_label(HELP))]);
-            let saved_plane = match &status {
-                FaceAttachmentStatus::Healthy { plane, target, path } => {
-                    let attached = tr!("sketch_panel.attached", body = &target.body, path = &path_label(app, path));
-                    render(ui, [Field::value("attachment", "Attachment", &attached)]);
-                    Some(*plane)
-                }
-                FaceAttachmentStatus::Lost { message, repair_plane } => {
-                    let repair_hint = if repair_plane.is_some() {
-                        "The dashed sketch is a saved plane guide. Select a new face to repair the attachment."
-                    } else {
-                        "The saved author occurrence is missing. Select a valid author placement before rebinding."
-                    };
-                    render(
-                        ui,
-                        [
-                            Field::error_status("attachment_error", solidcraft_ui_text::tr_label("Face attachment lost")),
-                            Field::hint("attachment_reason", message),
-                            Field::hint("repair", solidcraft_ui_text::tr_label(repair_hint)),
-                        ],
-                    );
-                    *repair_plane
-                }
-                FaceAttachmentStatus::Legacy { plane } => {
-                    render(
-                        ui,
-                        [Field::hint(
-                            "legacy_attachment",
-                            solidcraft_ui_text::tr_label("Legacy face attachment. Rebinding to a certified face creates an exact attachment."),
-                        )],
-                    );
-                    *plane
-                }
-                FaceAttachmentStatus::Fixed { plane } => {
-                    if let Some(FeatureKind::Sketch { plane: on, .. }) = app.session.doc.feature(sketch).map(|f| &f.kind) {
-                        render(ui, [Field::value("current_plane", "Current plane", &plane_description(&app.session.doc, on))]);
-                    }
-                    render(ui, [Field::hint("fixed_attachment", solidcraft_ui_text::tr_label("Sketch plane has no body-face attachment."))]);
-                    *plane
-                }
-            };
-            if matches!(&status, FaceAttachmentStatus::Lost { repair_plane: None, .. }) {
-                let available = app.session.doc.feature(sketch).map(|feature| feature.component) == Some(app.session.active_component);
-                let mut choose_author = false;
-                render(
-                    ui,
-                    [Field::action("choose_author", solidcraft_ui_text::tr_label("Use active author placement"), available, &mut choose_author)],
-                );
-                if choose_author {
-                    draft.author_path = Some(app.session.active_occurrence_path.clone().unwrap_or_default());
-                    draft.error = None;
-                }
-                if available && let Some(path) = &draft.author_path {
-                    render(ui, [Field::hint("author", &tr!("sketch_panel.author", path = &path_label(app, path)))]);
-                }
-            }
-            let filled = draft.candidate.is_some();
-            let text = if filled { draft.label.as_str() } else { tr!("dialog.select") };
-            let (mut pick_plane, mut clear) = (false, false);
-            render(
-                ui,
-                [Field::control(
-                    "plane",
-                    Control::Pick {
-                        label: "Plane",
-                        text,
-                        active: true,
-                        filled,
-                        tip: solidcraft_ui_text::tr_label(HELP),
-                        clear_tip: "",
-                        handles: ["dialog:Plane", ""],
-                        pick: &mut pick_plane,
-                        clear: &mut clear,
-                    },
-                )],
-            );
-            if pick_plane && let Some((plane, label)) = picked.as_ref().and_then(|selection| pick(app, selection)) {
-                draft.choose(plane, label);
-            }
-            for plane in crate::prefs::OriginPlaneNames::PLANES {
-                let label = app.preferences.origin_plane_names.label(plane);
-                let mut choose = false;
-                render(ui, [Field::action(plane, &tr!("sketch_panel.use_plane", plane = label), true, &mut choose)]);
-                if choose {
-                    draft.choose(json!(plane), label.into());
-                }
-            }
-            for feature in &app.session.doc.features {
-                if matches!(feature.kind, FeatureKind::ConstructionPlane { .. }) {
-                    let mut choose = false;
-                    render(ui, [Field::action(&format!("construction_plane_{}", feature.id), &feature.name, true, &mut choose)]);
-                    if choose {
-                        draft.choose(json!(feature.name), feature.name.clone());
-                    }
-                }
-            }
-            let on_face = draft.candidate.as_ref().is_some_and(is_face);
-            let options =
-                [tr!("sketch_panel.flip_auto"), tr!("sketch_panel.flip_vertical"), tr!("sketch_panel.flip_horizontal"), tr!("sketch_panel.flip_off")];
-            let mut chosen = Flip::ALL.iter().position(|flip| *flip == draft.flip).unwrap_or(0);
-            let before = chosen;
-            let hint = if on_face { tr!("sketch_panel.flip_on_face") } else { tr!("sketch_panel.flip_hint") };
-            render(
-                ui,
-                [Field::choice("redefine_flip", tr!("sketch_panel.flip"), &mut chosen, &options).enabled(!on_face), Field::hint("flip", hint)],
-            );
-            if chosen != before
-                && let Some(flip) = Flip::ALL.get(chosen)
-            {
-                draft.flip = *flip;
-                draft.error = None;
-            }
-            let (mut attach, mut saved, mut fixed) = (false, false, false);
-            render(
-                ui,
-                [
-                    Field::action("reattach", solidcraft_ui_text::tr_label("Reattach selected face"), selected.is_some(), &mut attach),
-                    Field::action("saved", solidcraft_ui_text::tr_label("Use saved fixed plane"), saved_plane.is_some(), &mut saved),
-                    Field::action("fixed", solidcraft_ui_text::tr_label("Use selected face as fixed plane"), selected.is_some(), &mut fixed),
-                ],
-            );
-            if attach
-                && let Some(selection @ Sel::Face { .. }) = &selected
-                && let Some(plane) = face_plane(app, selection)
-            {
-                draft.choose(plane, face_label(app, selection));
-            }
-            if saved
-                && let Some(plane) = saved_plane
-                && let Err(error) = draft.choose_saved_fixed(app, plane)
-            {
-                draft.error = Some(error);
-            }
-            if fixed
-                && let Some(selection) = &selected
-                && let Some(mut plane) = face_plane(app, selection)
-            {
-                plane["fixed"] = json!(true);
-                draft.choose(plane, "Fixed plane: independent of the selected body".into());
-            }
-            if draft.candidate.is_some() {
-                render(ui, [Field::value("preview", "Preview", solidcraft_ui_text::tr_label(&draft.label))]);
-                if let Some(plane) = later_plane(&app.session.doc, sketch, draft.candidate.as_ref()) {
-                    render(ui, [Field::hint("moves_sketch", &tr!("sketch_panel.redefine_moves_sketch", sketch = name, plane = &plane))]);
-                }
-            }
-            if let Some(error) = draft.error.as_ref().or(app.preview.error.as_ref()) {
-                render(ui, [Field::error_status("error", error)]);
-            }
+            crate::dialogs::tool_body::desktop_fields(ui, |host| fields(app, &mut draft, host));
             ui_kit::ComputeStatus { text: None, busy: app.preview.busy, applying: false }
         });
         cancel |= closed || action == ui_kit::Action::Cancel;
@@ -448,6 +298,158 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         clear(app);
     } else {
         app.tree.redefine_draft = Some(draft);
+    }
+}
+
+/// The same attachment choices and draft transitions for every tool host.
+pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody) {
+    let sketch = draft.sketch;
+    let status = attachment(app, sketch);
+    let name = app.session.doc.feature(sketch).map(|feature| feature.name.as_str()).unwrap_or("Sketch");
+    let selected = app.session.selection.iter().find(|selection| matches!(selection, Sel::Face { .. })).cloned();
+    const HELP: &str = "Choose a new plane. Sketch geometry and dimensions stay unchanged in its two-dimensional coordinates.";
+    render(host, [Field::hint("tool", solidcraft_ui_text::tr_label(HELP))]);
+    let saved_plane = match &status {
+        FaceAttachmentStatus::Healthy { plane, target, path } => {
+            let attached = tr!("sketch_panel.attached", body = &target.body, path = &path_label(app, path));
+            render(host, [Field::value("attachment", "Attachment", &attached)]);
+            Some(*plane)
+        }
+        FaceAttachmentStatus::Lost { message, repair_plane } => {
+            let repair_hint = if repair_plane.is_some() {
+                "The dashed sketch is a saved plane guide. Select a new face to repair the attachment."
+            } else {
+                "The saved author occurrence is missing. Select a valid author placement before rebinding."
+            };
+            render(
+                host,
+                [
+                    Field::error_status("attachment_error", solidcraft_ui_text::tr_label("Face attachment lost")),
+                    Field::hint("attachment_reason", message),
+                    Field::hint("repair", solidcraft_ui_text::tr_label(repair_hint)),
+                ],
+            );
+            *repair_plane
+        }
+        FaceAttachmentStatus::Legacy { plane } => {
+            render(
+                host,
+                [Field::hint(
+                    "legacy_attachment",
+                    solidcraft_ui_text::tr_label("Legacy face attachment. Rebinding to a certified face creates an exact attachment."),
+                )],
+            );
+            *plane
+        }
+        FaceAttachmentStatus::Fixed { plane } => {
+            if let Some(FeatureKind::Sketch { plane: on, .. }) = app.session.doc.feature(sketch).map(|f| &f.kind) {
+                render(host, [Field::value("current_plane", "Current plane", &plane_description(&app.session.doc, on))]);
+            }
+            render(host, [Field::hint("fixed_attachment", solidcraft_ui_text::tr_label("Sketch plane has no body-face attachment."))]);
+            *plane
+        }
+    };
+    if matches!(&status, FaceAttachmentStatus::Lost { repair_plane: None, .. }) {
+        let available = app.session.doc.feature(sketch).map(|feature| feature.component) == Some(app.session.active_component);
+        let mut choose_author = false;
+        render(host, [Field::action("choose_author", solidcraft_ui_text::tr_label("Use active author placement"), available, &mut choose_author)]);
+        if choose_author {
+            draft.author_path = Some(app.session.active_occurrence_path.clone().unwrap_or_default());
+            draft.error = None;
+        }
+        if available && let Some(path) = &draft.author_path {
+            render(host, [Field::hint("author", &tr!("sketch_panel.author", path = &path_label(app, path)))]);
+        }
+    }
+    let filled = draft.candidate.is_some();
+    let text = if filled { draft.label.as_str() } else { tr!("dialog.select") };
+    let (mut pick_plane, mut clear) = (false, false);
+    render(
+        host,
+        [Field::control(
+            "plane",
+            Control::Pick {
+                label: "Plane",
+                text,
+                active: true,
+                filled,
+                tip: solidcraft_ui_text::tr_label(HELP),
+                clear_tip: "",
+                handles: ["dialog:Plane", ""],
+                pick: &mut pick_plane,
+                clear: &mut clear,
+            },
+        )],
+    );
+    if pick_plane && let Some((plane, label)) = draft.taken.as_ref().and_then(|selection| pick(app, selection)) {
+        draft.choose(plane, label);
+    }
+    for plane in crate::prefs::OriginPlaneNames::PLANES {
+        let label = app.preferences.origin_plane_names.label(plane);
+        let mut choose = false;
+        render(host, [Field::action(plane, &tr!("sketch_panel.use_plane", plane = label), true, &mut choose)]);
+        if choose {
+            draft.choose(json!(plane), label.into());
+        }
+    }
+    for feature in &app.session.doc.features {
+        if matches!(feature.kind, FeatureKind::ConstructionPlane { .. }) {
+            let mut choose = false;
+            render(host, [Field::action(&format!("construction_plane_{}", feature.id), &feature.name, true, &mut choose)]);
+            if choose {
+                draft.choose(json!(feature.name), feature.name.clone());
+            }
+        }
+    }
+    let on_face = draft.candidate.as_ref().is_some_and(is_face);
+    let options =
+        [tr!("sketch_panel.flip_auto"), tr!("sketch_panel.flip_vertical"), tr!("sketch_panel.flip_horizontal"), tr!("sketch_panel.flip_off")];
+    let mut chosen = Flip::ALL.iter().position(|flip| *flip == draft.flip).unwrap_or(0);
+    let before = chosen;
+    let hint = if on_face { tr!("sketch_panel.flip_on_face") } else { tr!("sketch_panel.flip_hint") };
+    render(host, [Field::choice("redefine_flip", tr!("sketch_panel.flip"), &mut chosen, &options).enabled(!on_face), Field::hint("flip", hint)]);
+    if chosen != before
+        && let Some(flip) = Flip::ALL.get(chosen)
+    {
+        draft.flip = *flip;
+        draft.error = None;
+    }
+    let (mut attach, mut saved, mut fixed) = (false, false, false);
+    render(
+        host,
+        [
+            Field::action("reattach", solidcraft_ui_text::tr_label("Reattach selected face"), selected.is_some(), &mut attach),
+            Field::action("saved", solidcraft_ui_text::tr_label("Use saved fixed plane"), saved_plane.is_some(), &mut saved),
+            Field::action("fixed", solidcraft_ui_text::tr_label("Use selected face as fixed plane"), selected.is_some(), &mut fixed),
+        ],
+    );
+    if attach
+        && let Some(selection @ Sel::Face { .. }) = &selected
+        && let Some(plane) = face_plane(app, selection)
+    {
+        draft.choose(plane, face_label(app, selection));
+    }
+    if saved
+        && let Some(plane) = saved_plane
+        && let Err(error) = draft.choose_saved_fixed(app, plane)
+    {
+        draft.error = Some(error);
+    }
+    if fixed
+        && let Some(selection) = &selected
+        && let Some(mut plane) = face_plane(app, selection)
+    {
+        plane["fixed"] = json!(true);
+        draft.choose(plane, "Fixed plane: independent of the selected body".into());
+    }
+    if draft.candidate.is_some() {
+        render(host, [Field::value("preview", "Preview", solidcraft_ui_text::tr_label(&draft.label))]);
+        if let Some(plane) = later_plane(&app.session.doc, sketch, draft.candidate.as_ref()) {
+            render(host, [Field::hint("moves_sketch", &tr!("sketch_panel.redefine_moves_sketch", sketch = name, plane = &plane))]);
+        }
+    }
+    if let Some(error) = draft.error.as_ref().or(app.preview.error.as_ref()) {
+        render(host, [Field::error_status("error", error)]);
     }
 }
 

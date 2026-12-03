@@ -1,11 +1,12 @@
 //! Dogbone: the inside corner edges (or the faces whose inside corners) to relieve, the router
 //! bit's diameter and where each relief sits. The command finds the inside corners and says
 //! which edges it skipped.
+use crate::dialogs::tool_body::ToolBody;
 use crate::{
     SolveApp,
     dialogs::{Kind, shown_expr},
     selection::{EDGES, PLANAR_FACES, SelInput},
-    tool_form::{Field, render},
+    tool_form::Field,
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
@@ -51,45 +52,39 @@ pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     (id == "solid.dogbone").then(|| (Kind::Dogbone(Dogbone::default()), vec![SelInput::new("ui.dogbone.corners", EDGES | PLANAR_FACES, true)]))
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Dogbone, extra: &mut Map<String, Value>) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, c: &mut Dogbone, extra: &mut Map<String, Value>) -> bool {
     // The stored picks Edit Feature could not bring back go to the command with the picked ones,
     // so the dialog says how many there are, and drops them on request: a kept point the command
     // refuses would otherwise fail every Apply of this feature.
     let kept = kept_picks(extra);
     if kept > 0 {
         let mut drop_kept = false;
-        render(
-            ui,
-            [
-                Field::hint("dogbone_kept", &tr!(app, "ui.dogbone.kept", count = &kept.to_string())),
-                Field::action("dogbone_drop_kept", tr!(app, "ui.dogbone.drop_kept"), true, &mut drop_kept),
-            ],
-        );
+        host.show([
+            Field::hint("dogbone_kept", &tr!(app, "ui.dogbone.kept", count = &kept.to_string())),
+            Field::action("dogbone_drop_kept", tr!(app, "ui.dogbone.drop_kept"), true, &mut drop_kept),
+        ]);
         if drop_kept {
             for key in [KEPT_EDGES, KEPT_FACES, KEPT_BODY] {
                 extra.remove(key);
             }
         }
     }
-    let mut enter = render(
-        ui,
-        [
-            Field::expr("dogbone_diameter", tr!(app, "ui.dogbone.diameter"), &mut c.diameter, ""),
-            Field::choice(
-                "dogbone_style",
-                tr!(app, "ui.dogbone.style"),
-                &mut c.style,
-                &[tr!(app, "ui.dogbone.normal"), tr!(app, "ui.dogbone.minimal"), tr!(app, "ui.dogbone.t_bone")],
-            ),
-        ],
-    );
+    let mut enter = host.show([
+        Field::expr("dogbone_diameter", tr!(app, "ui.dogbone.diameter"), &mut c.diameter, ""),
+        Field::choice(
+            "dogbone_style",
+            tr!(app, "ui.dogbone.style"),
+            &mut c.style,
+            &[tr!(app, "ui.dogbone.normal"), tr!(app, "ui.dogbone.minimal"), tr!(app, "ui.dogbone.t_bone")],
+        ),
+    ]);
     let sides = [tr!(app, "ui.dogbone.longer"), tr!(app, "ui.dogbone.shorter")];
     let style_field = match STYLES.get(c.style) {
         Some(DogboneStyle::Minimal) => Some(Field::expr("dogbone_gap", tr!(app, "ui.dogbone.gap"), &mut c.gap, "")),
         Some(DogboneStyle::TBone) => Some(Field::choice("dogbone_side", tr!(app, "ui.dogbone.side"), &mut c.side, &sides)),
         _ => None,
     };
-    enter |= render(ui, style_field.into_iter().chain([Field::expr("dogbone_max_angle", tr!(app, "ui.dogbone.max_angle"), &mut c.max_angle, "")]));
+    enter |= host.show(style_field.into_iter().chain([Field::expr("dogbone_max_angle", tr!(app, "ui.dogbone.max_angle"), &mut c.max_angle, "")]));
     enter
 }
 

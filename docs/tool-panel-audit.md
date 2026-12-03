@@ -4,7 +4,7 @@ A tool panel represents one active command, identifies the tool by name and icon
 
 ## Command dialogs
 
-The primary route is `SolveApp::start` → `dialogs::Dialog` → `dialogs_dense` and the family modules in `crates/ui-egui/src`. A dialog can also open for editing an existing feature. The field description must support both routes, saved values, current document units, and a draft distinct from a running preview.
+The primary route is `SolveApp::start` → `dialogs::Dialog` → `dialogs::tool_body::describe` and the family modules in `crates/ui-egui/src`. A dialog can also open for editing an existing feature. The field description must support both routes, saved values, current document units, and a draft distinct from a running preview.
 
 | Family and source | Tool bodies reached | Required content and behavior |
 | --- | --- | --- |
@@ -58,7 +58,9 @@ Use the same text field with an optional placeholder or edit notification. Use t
 
 ### Complete tool bodies
 
-Dome, Pipe, Scale, Flange, Capture Position, and Insert Part use `dialogs::tool_body::describe`. A host visits the command’s geometry roles, then receives the complete field tree for the resulting draft. The desktop host uses the shared picker and form renderer. A headless host reads the same roles and binds values and intents without creating widgets. The shared tool shell supplies the title, edit name, validation feedback, and completion actions.
+Command tools use `dialogs::tool_body::describe` to present geometry roles and bound fields to one host. Sketch plane redefinition and Material Card Review use the same host for their dedicated entry points. The desktop adapter renders the shared UI-kit controls, passes focus and pick intents to the controller, and prepares model previews. A headless host can inspect roles and values and submit the same intent without creating widgets.
+
+Tool definitions present fields in dependency order. A mode change can update later choices and the active draft in the same pass. Collapsed, expensive catalogues and reports can defer their contents through the shared disclosure. Viewport drawing, the pinned weld symbol, and native file and naming dialogs have their own presentation. Weld dimensions, motion plots, and object previews carry semantic inputs through the shared host.
 
 #### Example: Dome
 
@@ -72,7 +74,7 @@ Kind::Dome { height, spherical, reverse } => vec![
 ],
 ```
 
-Flange selects its branch from the geometry roles. Each edge and corner uses a stable reference card key. The controller acts on a split, segment removal, or swap only after the host visits the fields. Headless regression tests exercise the production command builder, including Flange reorder, segment removal, corner swap, and editing a captured joint independently of an occurrence move. Insert Part declares a model preview by resource ID. The desktop host resolves that ID to the shared object view with its grid and hover motion.
+Flange selects its branch from the geometry roles. Each edge and corner uses a stable reference card key. The controller acts on a split, segment removal, or swap only after the host visits the fields. Headless regression tests exercise the shared body and production command builder, including Flange reorder, segment removal, corner swap, and editing a captured joint independently of an occurrence move. Insert Part declares a model preview by resource ID. The desktop host resolves that ID to the shared object view with its grid and hover motion.
 
 
 ## Renderer cost

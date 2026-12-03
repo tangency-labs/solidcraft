@@ -3,7 +3,8 @@
 //! body or face in the viewport, or onto a body's row in the Browser, applies at once; Apply
 //! (and OK) gives the picked objects the current look.
 
-use crate::tool_form::{Accessory, Content, Field, Numeric, Swatch, render};
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::{Accessory, Content, Field, Numeric, Swatch};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::pbr_appearance::PbrParameters;
@@ -412,10 +413,10 @@ fn swatch_descriptor(key: String, look: &Look, selected: bool, tip: String) -> S
 }
 
 // Pass the exact appearance snapshot to the existing viewport/browser drop handler.
-fn selected_swatches(ui: &egui::Ui, k: &mut Ap, chosen: Option<String>, dragged: Option<String>, looks: &[&Look]) {
+fn selected_swatches(host: &mut impl ToolBody, k: &mut Ap, chosen: Option<String>, dragged: Option<String>, looks: &[&Look]) {
     let lookup = |key: &str| key.parse::<usize>().ok().and_then(|i| looks.get(i)).copied();
     if let Some(look) = dragged.as_deref().and_then(lookup) {
-        egui::DragAndDrop::set_payload(ui.ctx(), look.clone());
+        host.start_drag(look.clone());
     }
     if let Some(look) = chosen.as_deref().and_then(lookup)
         && let Err(error) = choose_look(k, look)
@@ -469,24 +470,27 @@ fn live_if_changed(app: &mut SolveApp, k: &mut Ap, inputs: &[SelInput], before: 
 
 /// The dialog's rows (after the Objects input); applies drops and Apply at once, and previews a
 /// changed look on the picked objects.
-pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [SelInput], drafts: &mut crate::dialogs::ModeDrafts) -> bool {
+pub(crate) fn rows(
+    app: &mut SolveApp,
+    host: &mut impl ToolBody,
+    k: &mut Ap,
+    inputs: &mut [SelInput],
+    drafts: &mut crate::dialogs::ModeDrafts,
+) -> bool {
     let before = look_state(k);
     // Apply To: bodies or faces (the input follows).
     if let Some(component) = &k.component {
         let mut switch = false;
-        render(
-            ui,
-            [
-                Field::value("target", "Apply To", &format!("Component: {component}")).target(&format!("dialog:cell:Component: {component}")),
-                Field::action("switch_target", "Select bodies or faces instead", true, &mut switch),
-            ],
-        );
+        host.show([
+            Field::value("target", "Apply To", &format!("Component: {component}")).target(&format!("dialog:cell:Component: {component}")),
+            Field::action("switch_target", "Select bodies or faces instead", true, &mut switch),
+        ]);
         if switch {
             k.component = None;
         }
     } else {
         let mut mode = usize::from(k.faces);
-        render(ui, [Field::choice("ap_mode", "Apply To", &mut mode, &["Bodies", "Faces"])]);
+        host.show([Field::choice("ap_mode", "Apply To", &mut mode, &["Bodies", "Faces"])]);
         if (mode == 1) != k.faces {
             k.faces = mode == 1;
             if let Some(input) = inputs.first_mut() {
@@ -498,13 +502,10 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &m
     let previous = (k.color, k.opacity);
     let caption = k.look.clone().unwrap_or_else(|| hex(k.color));
     let pbr = k.pbr.is_some();
-    render(
-        ui,
-        [Field::accessory(
-            "colour",
-            Accessory::Paint { label: "Colour", rgb: &mut k.color, alpha: (!pbr).then_some(&mut k.opacity), caption: &caption },
-        )],
-    );
+    host.show([Field::accessory(
+        "colour",
+        Accessory::Paint { label: "Colour", rgb: &mut k.color, alpha: (!pbr).then_some(&mut k.opacity), caption: &caption },
+    )]);
     if (k.color, k.opacity) != previous {
         detach_preset(k);
         k.look = None;
@@ -512,22 +513,19 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &m
     }
     let opacity = k.opacity;
     let mut enabled = pbr;
-    render(
-        ui,
-        [
-            Field::numeric("opacity", Numeric::Continuous("Opacity", &mut k.opacity, 0.0..=1.0)).enabled(!pbr),
-            Field::accessory(
-                "response",
-                Accessory::LabeledToggle {
-                    label: tr!(app, "appearance.surface_response"),
-                    caption: tr!(app, "appearance.pbr_opaque"),
-                    value: &mut enabled,
-                },
-            )
-            .with_help(tr!(app, "appearance.pbr_help"))
-            .target("appearance:pbr"),
-        ],
-    );
+    host.show([
+        Field::numeric("opacity", Numeric::Continuous("Opacity", &mut k.opacity, 0.0..=1.0)).enabled(!pbr),
+        Field::accessory(
+            "response",
+            Accessory::LabeledToggle {
+                label: tr!(app, "appearance.surface_response"),
+                caption: tr!(app, "appearance.pbr_opaque"),
+                value: &mut enabled,
+            },
+        )
+        .with_help(tr!(app, "appearance.pbr_help"))
+        .target("appearance:pbr"),
+    ]);
     if k.opacity != opacity {
         detach_preset(k);
         k.remove_override = false;
@@ -550,16 +548,13 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &m
         let mut metallic = parameters.metallic();
         let mut roughness = parameters.roughness();
         let mut ior = parameters.dielectric_ior();
-        render(
-            ui,
-            [
-                Field::numeric("metallic", Numeric::Number(tr!(app, "appearance.metallic"), &mut metallic, 0.0..=1.0, 0.01, ""))
-                    .target("appearance:metallic"),
-                Field::numeric("roughness", Numeric::Number(tr!(app, "appearance.roughness"), &mut roughness, 0.045..=1.0, 0.01, ""))
-                    .target("appearance:roughness"),
-                Field::numeric("ior", Numeric::Number(tr!(app, "appearance.dielectric_ior"), &mut ior, 1.0..=3.0, 0.01, "")).target("appearance:ior"),
-            ],
-        );
+        host.show([
+            Field::numeric("metallic", Numeric::Number(tr!(app, "appearance.metallic"), &mut metallic, 0.0..=1.0, 0.01, ""))
+                .target("appearance:metallic"),
+            Field::numeric("roughness", Numeric::Number(tr!(app, "appearance.roughness"), &mut roughness, 0.045..=1.0, 0.01, ""))
+                .target("appearance:roughness"),
+            Field::numeric("ior", Numeric::Number(tr!(app, "appearance.dielectric_ior"), &mut ior, 1.0..=3.0, 0.01, "")).target("appearance:ior"),
+        ]);
         if let Ok(updated) = PbrParameters::new(metallic, roughness, ior)
             && updated != parameters
         {
@@ -572,14 +567,11 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &m
     {
         let has_target = !picked.is_empty() || k.component.is_some();
         let (mut apply, mut remove) = (false, false);
-        render(
-            ui,
-            [
-                Field::action("apply_selection", "Apply to selection", has_target, &mut apply),
-                Field::action("remove_override", "Remove override", has_target, &mut remove)
-                    .with_help(solidcraft_ui_text::tr_label("Restore the inherited component or physical material appearance")),
-            ],
-        );
+        host.show([
+            Field::action("apply_selection", "Apply to selection", has_target, &mut apply),
+            Field::action("remove_override", "Remove override", has_target, &mut remove)
+                .with_help(solidcraft_ui_text::tr_label("Restore the inherited component or physical material appearance")),
+        ]);
         if apply && let Some(p) = selected_params(k, &picked) {
             k.remove_override = false;
             if k.applied.as_ref() == Some(&p) {
@@ -609,7 +601,7 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &m
         }
     }
     live_if_changed(app, k, inputs, &before);
-    crate::dialogs_library::rows(app, ui, k, inputs);
+    crate::dialogs_library::rows(app, host, k, inputs);
     let before = look_state(k);
     // In this design.
     let used = in_design(app);
@@ -628,14 +620,11 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &m
             })
             .collect();
         let grid = Field::accessory("used_swatches", Accessory::Swatches { items, chosen: &mut chosen, dragged: &mut dragged });
-        render(
-            ui,
-            [Field::accessory(
-                "in_design",
-                Accessory::CountedSection { label: "In This Design", expanded: true, count: used.len(), children: vec![grid] },
-            )],
-        );
-        selected_swatches(ui, k, chosen, dragged, &used.iter().map(|(look, _)| look).collect::<Vec<_>>());
+        host.show([Field::accessory(
+            "in_design",
+            Accessory::CountedSection { label: "In This Design", expanded: true, count: used.len(), children: vec![grid] },
+        )]);
+        selected_swatches(host, k, chosen, dragged, &used.iter().map(|(look, _)| look).collect::<Vec<_>>());
     }
     // The library, by category; after All, the looks marked as favorites (#20361).
     let lib = library(app);
@@ -646,15 +635,12 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &m
         }
     }
     let refs: Vec<&str> = cats.iter().map(String::as_str).collect();
-    render(
-        ui,
-        [
-            Field::choice("ap_cat", "Library", &mut k.category, &refs),
-            Field::content("ap_search", Content::Filter { label: "Search", query: &mut k.search, placeholder: "Appearance name" })
-                .target("appearance:search"),
-            Field::toggle("available", tr!(app, "appearance.only_available"), &mut k.only_available),
-        ],
-    );
+    host.show([
+        Field::choice("ap_cat", "Library", &mut k.category, &refs),
+        Field::content("ap_search", Content::Filter { label: "Search", query: &mut k.search, placeholder: "Appearance name" })
+            .target("appearance:search"),
+        Field::toggle("available", tr!(app, "appearance.only_available"), &mut k.only_available),
+    ]);
     let lib = if k.category == FAVORITES { favorites(app, lib, k) } else { lib };
     let want = cats.get(k.category).cloned().unwrap_or_default();
     let query = k.search.trim().to_lowercase();
@@ -664,7 +650,7 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &m
         .filter(|(_, l)| matches_library_filter(l, (k.category > FAVORITES).then_some(want.as_str()), &query, k.only_available))
         .collect();
     if shown.is_empty() {
-        render(ui, [Field::hint("appearances_empty", solidcraft_ui_text::tr_label("No matching appearances"))]);
+        host.show([Field::hint("appearances_empty", solidcraft_ui_text::tr_label("No matching appearances"))]);
     }
     let (mut chosen, mut dragged) = (None, None);
     let items = shown
@@ -677,11 +663,10 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &m
             swatch_descriptor(index.to_string(), look, k.look.as_deref() == Some(look.name.as_str()) && k.pbr == look.pbr, tip)
         })
         .collect();
-    render(ui, [Field::accessory("library_swatches", Accessory::Swatches { items, chosen: &mut chosen, dragged: &mut dragged })]);
-    selected_swatches(ui, k, chosen, dragged, &lib.iter().collect::<Vec<_>>());
+    host.show([Field::accessory("library_swatches", Accessory::Swatches { items, chosen: &mut chosen, dragged: &mut dragged })]);
+    selected_swatches(host, k, chosen, dragged, &lib.iter().collect::<Vec<_>>());
     // A swatch dropped on the model or the Browser.
-    let released = ui.input(|i| i.pointer.any_released());
-    if released && let Some(look) = egui::DragAndDrop::take_payload::<Look>(ui.ctx()) {
+    if let Some(look) = host.take_drop::<Look>() {
         if let Err(error) = choose_look(k, &look) {
             k.note = Some(error);
             return false;
@@ -709,7 +694,7 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &m
     }
     live_if_changed(app, k, inputs, &before);
     if let Some(n) = &k.note {
-        render(ui, [Field::hint("appearance_status", n)]);
+        host.show([Field::hint("appearance_status", n)]);
     }
     false
 }

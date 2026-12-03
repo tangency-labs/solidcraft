@@ -6,7 +6,8 @@
 //! Trim/Extend (`frame.trim`): members picked in the view trimmed or extended to other members
 //! (butt joints), planar faces or planes, with the end that moves and a weld gap.
 
-use crate::tool_form::{Field, render};
+use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
+use crate::tool_form::Field;
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec2;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -18,7 +19,7 @@ use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, curves_sketch, input_rows_range, profile_indices, put, shown_expr};
+use crate::dialogs::{Dialog, Kind, curves_sketch, profile_indices, put, shown_expr};
 use crate::selection::{
     AXES, BODIES, CONSTRUCTION_POINTS, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput,
     SelectionExt as _, VERTICES, is_point,
@@ -1010,14 +1011,14 @@ fn tr(text: &str) -> &str {
 /// The dialog's own rows (after the Lines and Section inputs), then under a separator the corner
 /// settings with Corner Overrides and a row for each overridden corner; true when Enter was
 /// pressed in a value.
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) -> bool {
     let Kind::Frame(m) = &mut d.kind else { return false };
-    let mut enter = member_rows(app, ui, m, &mut d.inputs, &d.extra);
-    ui.separator();
+    let mut enter = member_rows(app, host, m, &mut d.inputs, &d.extra);
+    host.separator();
     let labels = CORNER_TYPES.map(|c| c.1);
-    render(ui, [Field::choice("frame_corner", "Corner Type", &mut m.corner, &labels)]);
+    render(host, [Field::choice("frame_corner", "Corner Type", &mut m.corner, &labels)]);
     if flips(m.corner) {
-        render(ui, [Field::toggle("flip", "Flip", &mut m.flip)]);
+        render(host, [Field::toggle("flip", "Flip", &mut m.flip)]);
     }
     // Fit Ends to Earlier Frames, and Coped to the right of its box; the weld Gap under them (a row of its own: beside
     // Coped the card has no room for it). None fits, copes and welds nothing: no Fit Ends, and Coped and Gap greyed.
@@ -1029,14 +1030,14 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     }
     items.push((solidcraft_ui_text::tr_label("Coped"), &mut coped));
     render(
-        ui,
+        host,
         [Field::accessory("fit_ends", crate::tool_form::Accessory::CheckRow { label: if none { "" } else { "Fit Ends to Earlier Frames" }, items })
             .enabled(!none)],
     );
     if !none {
         m.coped = coped;
     }
-    enter |= render(ui, [Field::expr("gap", "Gap", &mut m.gap, "0 mm").enabled(!none)]);
+    enter |= render(host, [Field::expr("gap", "Gap", &mut m.gap, "0 mm").enabled(!none)]);
     // The overridden corner under the pointer in the view lights its row, or the Corner Overrides
     // line while the rows are folded.
     let hovered = match &app.viewport.hover {
@@ -1045,25 +1046,11 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     };
     let lit = hovered.and_then(|h| crate::selection::items(&d.inputs, 2).iter().position(|p| *p == h));
     let folded = matches!(&d.kind, Kind::Frame(m) if !m.overrides_open);
-    lit_rows(ui, "Corner Overrides", lit.is_some() && folded, |ui| {
-        input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 2..3);
-    });
+    let layout = if lit.is_some() && folded { PickLayout::Highlighted("Corner Overrides") } else { PickLayout::Inline };
+    picks_range(host, d, &app.session, 2..3, layout);
     let mut crossings: Vec<bool> = crate::selection::items(&d.inputs, 2).iter().map(|p| crossing(&app.session, &d.kind, &d.inputs, p)).collect();
     crossings.extend(kept_crossings(&app.session, d));
-    enter | corner_rows(ui, d, lit, &crossings)
-}
-
-/// `add`'s rows, lit as a hovered row is when `lit` (rect `dialog:lit:{name}`).
-fn lit_rows(ui: &mut egui::Ui, name: &str, lit: bool, add: impl FnOnce(&mut egui::Ui)) {
-    let behind = ui.painter().add(egui::Shape::Noop);
-    let top = ui.cursor().top();
-    add(ui);
-    if lit {
-        let t = solidcraft_theme::Tokens::get();
-        let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
-        ui.painter().set(behind, egui::Shape::rect_filled(rect, t.radius_sm, t.hover));
-        crate::scenario::publish_rect(&format!("dialog:lit:{name}"), rect);
-    }
+    enter | corner_rows(host, d, lit, &crossings)
 }
 
 /// Whether input `input` of the dialog folds rows of its own (Frame Member's Corner Overrides)
@@ -1112,7 +1099,7 @@ fn corner_label(n: usize) -> String {
 
 /// Each picked corner owns its treatment, flip and gap. Viewport hover highlights the same
 /// corner in the panel. Unmatched saved overrides remain listed until removed.
-fn corner_rows(ui: &mut egui::Ui, d: &mut Dialog, lit: Option<usize>, crossings: &[bool]) -> bool {
+fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, crossings: &[bool]) -> bool {
     let Kind::Frame(m) = &mut d.kind else { return false };
     let picks = crate::selection::items(&d.inputs, 2).to_vec();
     // A corner taken out forgets its own type and flip: picked again, it starts afresh.
@@ -1157,15 +1144,15 @@ fn corner_rows(ui: &mut egui::Ui, d: &mut Dialog, lit: Option<usize>, crossings:
             Field::toggle("flip", "Flip", &mut shown_flip).enabled(enabled),
             Field::expr("gap", "Gap", gap, &frame_gap),
         ];
-        lit_rows(ui, &label, lit == Some(n), |ui| {
-            enter |=
-                render(
-                    ui,
-                    [Field::reference_card(&card, &label, "frame_member", true, fields).with_card_delete(
-                        solidcraft_panel_layout::form::CardDelete { tooltip: remove_tip, target: &remove_target, clicked: &mut remove },
-                    )],
-                );
-        });
+        enter |= host.highlighted(
+            &label,
+            lit == Some(n),
+            [Field::reference_card(&card, &label, "frame_member", true, fields).with_card_delete(solidcraft_panel_layout::form::CardDelete {
+                tooltip: remove_tip,
+                target: &remove_target,
+                clicked: &mut remove,
+            })],
+        );
         if remove {
             drop = Some(pick.clone());
         }
@@ -1187,7 +1174,7 @@ fn corner_rows(ui: &mut egui::Ui, d: &mut Dialog, lit: Option<usize>, crossings:
         let text = kept_corner_text(o, crossings.get(picks.len() + k).copied().unwrap_or(false));
         let mut remove = false;
         render(
-            ui,
+            host,
             [Field::accessory(
                 &format!("missing_corner_{k}"),
                 crate::tool_form::Accessory::Removable {
@@ -1269,7 +1256,7 @@ fn kept_crossings(s: &Session, d: &Dialog) -> Vec<bool> {
         .collect()
 }
 
-pub(super) fn group_rows(ui: &mut egui::Ui, dialog: &mut Dialog) {
+pub(super) fn group_rows(host: &mut impl ToolBody, dialog: &mut Dialog) {
     let Kind::Frame(m) = &mut dialog.kind else { return };
     let inputs = &mut dialog.inputs;
     m.sync(crate::selection::items(inputs, 0));
@@ -1283,7 +1270,7 @@ pub(super) fn group_rows(ui: &mut egui::Ui, dialog: &mut Dialog) {
         buttons.push(("dialog:frame_group:remove", tr!("ui.frame_member.remove_group"), true, &mut remove));
     }
     render(
-        ui,
+        host,
         [
             Field::choice("frame_group", "ui.frame_member.path_group", &mut chosen, &options).target("dialog:frame_group:select"),
             Field::control("frame_group_actions", crate::tool_form::Control::Actions { buttons }),
@@ -1299,20 +1286,20 @@ pub(super) fn group_rows(ui: &mut egui::Ui, dialog: &mut Dialog) {
 }
 
 /// The Frame Member rows proper: the section, its placement and the name.
-fn member_rows(app: &SolveApp, ui: &mut egui::Ui, m: &mut Member, inputs: &mut [SelInput], extra: &Map<String, Value>) -> bool {
+fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs: &mut [SelInput], extra: &Map<String, Value>) -> bool {
     let mut enter = false;
     m.sync(crate::selection::items(inputs, 0));
     if m.groups.len() == 1 {
-        render(ui, [Field::toggle("all_lines", "All Lines", &mut m.all)]);
+        render(host, [Field::toggle("all_lines", "All Lines", &mut m.all)]);
     }
     let continuous_label = tr!(app, "ui.frame.continuous").to_string();
-    render(ui, [Field::toggle("m_continuous", &continuous_label, &mut m.continuous)]);
+    render(host, [Field::toggle("m_continuous", &continuous_label, &mut m.continuous)]);
     let picked = !crate::selection::items(inputs, 1).is_empty();
     if let Some(sketch) = m.whole.filter(|_| !picked) {
         let name = app.session.doc.feature(sketch).map(|f| f.name.clone()).unwrap_or_default();
         let mut on = true;
         render(
-            ui,
+            host,
             [Field::accessory("whole_section", crate::tool_form::Accessory::LabeledToggle { label: "Section", caption: &name, value: &mut on })],
         );
         if !on {
@@ -1321,12 +1308,12 @@ fn member_rows(app: &SolveApp, ui: &mut egui::Ui, m: &mut Member, inputs: &mut [
     } else if !picked {
         let kinds = frame::profile_kinds();
         let labels: Vec<&str> = kinds.iter().map(|k| k.label).collect();
-        render(ui, [Field::choice("frame_profile", "Profile", &mut m.kind, &labels)]);
+        render(host, [Field::choice("frame_profile", "Profile", &mut m.kind, &labels)]);
         if let (Some(k), Some(values)) = (kinds.get(m.kind), m.dims.get_mut(m.kind)) {
             for (i, (name, v)) in k.required.iter().chain(k.optional).zip(values.iter_mut()).enumerate() {
                 let id = format!("profile:{}:{name}", k.kind);
                 let hint = if i < k.required.len() { "" } else { solidcraft_ui_text::tr_label("default") };
-                enter |= render(ui, [Field::expr(&id, frame::dimension_label(name), v, hint)]);
+                enter |= render(host, [Field::expr(&id, frame::dimension_label(name), v, hint)]);
             }
         }
     }
@@ -1336,7 +1323,7 @@ fn member_rows(app: &SolveApp, ui: &mut egui::Ui, m: &mut Member, inputs: &mut [
         let title = tr!("ui.frame_member.group", number = &(m.current + 1).to_string());
         let id = group.card.key("frame_group");
         enter |= render(
-            ui,
+            host,
             [Field::reference_card(
                 &id,
                 &title,
@@ -1354,8 +1341,8 @@ fn member_rows(app: &SolveApp, ui: &mut egui::Ui, m: &mut Member, inputs: &mut [
         );
     }
     let ups: Vec<&str> = UP_AXES.iter().map(|a| a.1).collect();
-    render(ui, [Field::choice("frame_up", "Up Axis", &mut m.up, &ups)]);
-    render(ui, [Field::toggle("ghost_frame_members", "Ghost Frame Members", &mut m.ghost)]);
+    render(host, [Field::choice("frame_up", "Up Axis", &mut m.up, &ups)]);
+    render(host, [Field::toggle("ghost_frame_members", "Ghost Frame Members", &mut m.ghost)]);
     sync_offset(app, m, inputs, extra);
     enter
 }
@@ -2023,14 +2010,14 @@ pub struct Trim {
 }
 
 /// The Trim/Extend rows (after the selection inputs); true when Enter was pressed in a value.
-pub fn trim_rows(ui: &mut egui::Ui, t: &mut Trim) -> bool {
+pub fn trim_rows(host: &mut impl ToolBody, t: &mut Trim) -> bool {
     let ends: Vec<&str> = ENDS.iter().map(|e| e.1).collect();
-    render(ui, [Field::choice("frame_trim_end", "ui.frame_trim.end", &mut t.end, &ends)]);
-    let enter = render(ui, [Field::expr("gap", "Gap", &mut t.gap, "0 mm")]);
+    render(host, [Field::choice("frame_trim_end", "ui.frame_trim.end", &mut t.end, &ends)]);
+    let enter = render(host, [Field::expr("gap", "Gap", &mut t.gap, "0 mm")]);
     if !t.kept.is_empty() {
         let label = tr!("ui.frame_trim.more_targets", count = &t.kept.len().to_string());
         render(
-            ui,
+            host,
             [Field::accessory(
                 "keep_targets",
                 crate::tool_form::Accessory::LabeledToggle { label: "ui.frame_trim.keep", caption: &label, value: &mut t.keep },

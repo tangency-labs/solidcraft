@@ -1385,7 +1385,6 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
         activate: String,
         activations: usize,
         pick_count: usize,
-        body_count: usize,
     }
 
     impl Host {
@@ -1417,11 +1416,12 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
             self.paths.clear();
             self.reference_cards.clear();
             self.pick_count = 0;
-            self.body_count = 0;
             self.activations = 0;
-            assert!(describe(app, dialog, self));
+            describe(app, dialog, self);
             assert_eq!(self.pick_count, 1);
-            assert_eq!(self.body_count, 1);
+            for key in ["/flange_edges", "/flange_corners", "/name"] {
+                assert_eq!(self.paths.iter().filter(|path| *path == key).count(), 1, "{key}");
+            }
             assert_eq!(self.activations, usize::from(!self.activate.is_empty()), "{}", self.activate);
         }
 
@@ -1446,7 +1446,6 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
         }
 
         fn fields(&mut self, fields: Vec<Field<'_>>) {
-            self.body_count += 1;
             solidcraft_panel_layout::form::validate(&fields).unwrap();
             self.walk("", fields);
         }

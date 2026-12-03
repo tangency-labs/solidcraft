@@ -1,4 +1,5 @@
 //! Move/Copy changes the text source, never independent generated outlines.
+use crate::dialogs::tool_body::ToolBody;
 use crate::{SolveApp, dialogs::Kind, selection::SelInput};
 use serde_json::{Value, json};
 use solidcraft_engine::{Sel, doc::expr::Kind as ValueKind, sketch::LinkKind};
@@ -28,11 +29,12 @@ pub(crate) fn valid(app: &SolveApp, k: &TextMove) -> bool {
         && app.session.doc.sketch(k.sketch).ok().and_then(|sk| sk.link(&k.link)).is_some_and(|l| l.kind == LinkKind::Text)
 }
 
-pub(crate) fn rows(ui: &mut egui::Ui, k: &mut TextMove) -> bool {
+pub(crate) fn rows(host: &mut impl ToolBody, k: &mut TextMove) -> bool {
     let [x, y, angle] = &mut k.values;
-    use crate::tool_form::{Control, Field, render};
+    use crate::dialogs::tool_body::render;
+    use crate::tool_form::{Control, Field};
     render(
-        ui,
+        host,
         [
             Field::control(
                 "position",

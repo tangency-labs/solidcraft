@@ -2,6 +2,7 @@
 use serde_json::{Value, json};
 use solidcraft_engine::doc::physical_material::{Family, MaterialCard, PropertyData, admit_card};
 
+use crate::dialogs::tool_body::{ToolBody, desktop_fields};
 use crate::tool_form::{Content, Field, Report, render};
 use crate::{SolveApp, ui_kit};
 use solidcraft_ui_text::tr_by_id;
@@ -27,6 +28,39 @@ pub struct ReviewWindow {
 }
 
 impl ReviewWindow {
+    pub(crate) fn present(&mut self, app: &mut SolveApp, host: &mut impl ToolBody) {
+        let mut changed = false;
+        let mut review = false;
+        host.show([
+            Field::hint("manage", tr!("ui.material_review.scope")),
+            Field::content(
+                "sc_material_card_input",
+                Content::Multiline {
+                    label: tr!("ui.material_review.input"),
+                    value: &mut self.input,
+                    rows: 5,
+                    limit: MAX_BYTES,
+                    changed: &mut changed,
+                },
+            )
+            .target("review:input"),
+            Field::action("review_card", tr!("ui.material_review.review"), true, &mut review),
+        ]);
+        if changed {
+            self.reviewed = None;
+            self.error = None;
+        }
+        if review {
+            self.review(app);
+        }
+        if let Some(error) = &self.error {
+            host.show([Field::content("material_error", Content::Report(&[Report::Error(error.clone())]))]);
+        }
+        if let Some((card, report)) = &self.reviewed {
+            host.show([Field::content("material_card", Content::Report(&card_report(card, report)))]);
+        }
+    }
+
     fn review(&mut self, app: &mut SolveApp) {
         self.reviewed = None;
         let result = (|| {
@@ -77,39 +111,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut close = false;
     host.panel.window(ctx).show(ctx, |ui| {
         let (closed, action) = host.show(ui, None, |ui| {
-            let mut changed = false;
-            let mut review = false;
-            render(
-                ui,
-                [
-                    Field::hint("manage", tr!("ui.material_review.scope")),
-                    Field::content(
-                        "sc_material_card_input",
-                        Content::Multiline {
-                            label: tr!("ui.material_review.input"),
-                            value: &mut window.input,
-                            rows: 5,
-                            limit: MAX_BYTES,
-                            changed: &mut changed,
-                        },
-                    )
-                    .target("review:input"),
-                    Field::action("review_card", tr!("ui.material_review.review"), true, &mut review),
-                ],
-            );
-            if changed {
-                window.reviewed = None;
-                window.error = None;
-            }
-            if review {
-                window.review(app);
-            }
-            if let Some(error) = &window.error {
-                render(ui, [Field::content("material_error", Content::Report(&[Report::Error(error.clone())]))]);
-            }
-            if let Some((card, report)) = &window.reviewed {
-                render(ui, [Field::content("material_card", Content::Report(&card_report(card, report)))]);
-            }
+            desktop_fields(ui, |body| window.present(app, body));
             ui_kit::ComputeStatus { text: None, busy: false, applying: false }
         });
         close = closed || matches!(action, ui_kit::Action::Ok | ui_kit::Action::Cancel);

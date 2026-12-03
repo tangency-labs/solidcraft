@@ -1,6 +1,7 @@
 //! Change a placed standard part through the existing, undoable `parts.resize` command.
 
-use crate::tool_form::{Field, render};
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::Field;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -192,23 +193,23 @@ pub fn open(app: &mut SolveApp, component: u64) {
     app.start("parts.resize");
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Resize) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Resize) -> bool {
     let family = format!("{} ({})", crate::dialogs_parts::family_name(&k.family), k.family.standard);
-    render(ui, [Field::value("family", "Type", &family)]);
+    host.show([Field::value("family", "Type", &family)]);
     let sizes: Vec<&str> = k.family.sizes.iter().map(|s| s.0.as_str()).collect();
-    render(ui, [Field::choice("part_resize_size", "Size", &mut k.size, &sizes)]);
+    host.show([Field::choice("part_resize_size", "Size", &mut k.size, &sizes)]);
     if let Some(lengths) = k.lengths() {
         let mut index = k.length.and_then(|l| lengths.iter().position(|x| *x == l)).unwrap_or(0);
         let labels: Vec<String> = lengths.iter().map(|l| crate::dialogs_parts::length_label(app, &k.family.id, *l)).collect();
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-        render(ui, [Field::choice("part_resize_length", "Length", &mut index, &labels)]);
+        host.show([Field::choice("part_resize_length", "Length", &mut index, &labels)]);
         k.length = lengths.get(index).copied();
     }
-    crate::dialogs_parts::thread_row(ui, &k.family, &mut k.modeled);
+    host.show(crate::dialogs_parts::thread_fields(&k.family, &mut k.modeled));
     if let Some((size, _)) = k.family.sizes.get(k.size) {
-        render(ui, [Field::value("configuration", "Configuration", &configuration_name(&k.family.id, size, k.length))]);
+        host.show([Field::value("configuration", "Configuration", &configuration_name(&k.family.id, size, k.length))]);
     }
-    render(ui, [Field::hint("part_size_shared", tr!("ui.part_size_shared"))]);
+    host.show([Field::hint("part_size_shared", tr!("ui.part_size_shared"))]);
     false
 }
 

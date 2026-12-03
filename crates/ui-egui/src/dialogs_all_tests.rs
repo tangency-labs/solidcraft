@@ -4882,7 +4882,7 @@ fn dome_body_drives_a_command_without_desktop_widgets() {
     let index = world.body("Cylinder").unwrap().body.face_at_point(point).unwrap().unwrap();
     let mut dialog = Dialog::for_command(&app, "solid.dome").unwrap();
     let mut host = Host { face: Some(Sel::Face { body: "Cylinder".into(), index, point }), reverse: true };
-    assert!(describe(&mut app, &mut dialog, &mut host));
+    describe(&mut app, &mut dialog, &mut host);
     let [(command, parameters)]: [(String, Value); 1] = apply_commands(&app, &dialog).unwrap().try_into().unwrap();
     assert_eq!(command, "solid.dome");
     assert_eq!(parameters["height"], "3 mm");
@@ -4890,7 +4890,7 @@ fn dome_body_drives_a_command_without_desktop_widgets() {
     assert_eq!(parameters["reverse"], true);
     assert!(app.run(&command, parameters).is_err(), "the engine rejects an inward dome");
     host.reverse = false;
-    assert!(describe(&mut app, &mut dialog, &mut host));
+    describe(&mut app, &mut dialog, &mut host);
     let [(command, parameters)]: [(String, Value); 1] = apply_commands(&app, &dialog).unwrap().try_into().unwrap();
     assert_eq!(parameters["reverse"], false);
     app.run(&command, parameters).unwrap();

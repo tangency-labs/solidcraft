@@ -1,7 +1,8 @@
 //! Cell Grid (`solid.cell_grid`): the sketch's profiles to fill, the bodies to cut, the cell and
 //! the grid. The command checks the values. A row for an option the command gains later is one
 //! field here, one row in [`rows`] and one key in [`commands`] and [`for_feature`].
-use crate::tool_form::{Field, render};
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::Field;
 use crate::{
     SolveApp,
     dialogs::{Kind, shown_expr},
@@ -191,9 +192,9 @@ pub fn shown_picks(c: &CellGrid) -> std::ops::Range<usize> {
     0..if c.sketched() { CELL_INPUT + 1 } else { CELL_INPUT }
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput]) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, c: &mut CellGrid, _: &[SelInput]) -> bool {
     render(
-        ui,
+        host,
         [Field::choice(
             "cell_grid_mode",
             tr!(app, "ui.cell_grid.mode"),
@@ -202,7 +203,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput])
         )],
     );
     render(
-        ui,
+        host,
         [Field::choice(
             "cell_grid_shape",
             tr!(app, "Shape"),
@@ -220,11 +221,11 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput])
     );
     let mut enter = false;
     if SHAPES.get(c.shape) == Some(&"polygon") {
-        enter |= render(ui, [Field::expr("c_sides", tr!(app, "ui.cell_grid.sides"), &mut c.sides, "")]);
+        enter |= render(host, [Field::expr("c_sides", tr!(app, "ui.cell_grid.sides"), &mut c.sides, "")]);
     }
     if c.on_dots() {
         render(
-            ui,
+            host,
             [Field::choice(
                 "cell_grid_dot_grid",
                 tr!(app, "ui.cell_grid.dot_grid"),
@@ -234,28 +235,28 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput])
         );
     }
     if c.is_voronoi() {
-        enter |= render(ui, [Field::expr("c_seed", tr!(app, "ui.cell_grid.seed"), &mut c.seed, "")]);
-        enter |= render(ui, [Field::expr("c_irregularity", tr!(app, "ui.cell_grid.irregularity"), &mut c.irregularity, "")]);
-        enter |= render(ui, [Field::expr("c_corner_radius", tr!(app, "ui.cell_grid.corner_radius"), &mut c.corner_radius, "")]);
+        enter |= render(host, [Field::expr("c_seed", tr!(app, "ui.cell_grid.seed"), &mut c.seed, "")]);
+        enter |= render(host, [Field::expr("c_irregularity", tr!(app, "ui.cell_grid.irregularity"), &mut c.irregularity, "")]);
+        enter |= render(host, [Field::expr("c_corner_radius", tr!(app, "ui.cell_grid.corner_radius"), &mut c.corner_radius, "")]);
     }
     if c.sketched() {
-        enter |= render(ui, [Field::expr("c_pitch_x", tr!(app, "ui.cell_grid.pitch_x"), &mut c.pitch_x, "")]);
-        enter |= render(ui, [Field::expr("c_pitch_y", tr!(app, "ui.cell_grid.pitch_y"), &mut c.pitch_y, "")]);
-        enter |= render(ui, [Field::expr("c_stagger", tr!(app, "ui.cell_grid.stagger"), &mut c.stagger, "")]);
-        enter |= render(ui, [Field::expr("c_cell_angle", tr!(app, "ui.cell_grid.cell_angle"), &mut c.cell_angle, "")]);
-        render(ui, [Field::toggle("c_flip", tr!(app, "ui.cell_grid.flip"), &mut c.flip)]);
+        enter |= render(host, [Field::expr("c_pitch_x", tr!(app, "ui.cell_grid.pitch_x"), &mut c.pitch_x, "")]);
+        enter |= render(host, [Field::expr("c_pitch_y", tr!(app, "ui.cell_grid.pitch_y"), &mut c.pitch_y, "")]);
+        enter |= render(host, [Field::expr("c_stagger", tr!(app, "ui.cell_grid.stagger"), &mut c.stagger, "")]);
+        enter |= render(host, [Field::expr("c_cell_angle", tr!(app, "ui.cell_grid.cell_angle"), &mut c.cell_angle, "")]);
+        render(host, [Field::toggle("c_flip", tr!(app, "ui.cell_grid.flip"), &mut c.flip)]);
     } else {
-        enter |= render(ui, [Field::expr("c_size", tr!(app, "ui.cell_grid.size"), &mut c.size, "")]);
+        enter |= render(host, [Field::expr("c_size", tr!(app, "ui.cell_grid.size"), &mut c.size, "")]);
     }
-    enter |= render(ui, [Field::expr("c_web", tr!(app, "ui.cell_grid.web"), &mut c.web, "")]);
+    enter |= render(host, [Field::expr("c_web", tr!(app, "ui.cell_grid.web"), &mut c.web, "")]);
     if !c.raised() {
-        render(ui, [Field::toggle("c_through_all", tr!(app, "ui.cell_grid.through_all"), &mut c.through_all)]);
+        render(host, [Field::toggle("c_through_all", tr!(app, "ui.cell_grid.through_all"), &mut c.through_all)]);
     }
     if c.raised() || !c.through_all {
-        enter |= render(ui, [Field::expr("c_depth", tr!(app, "ui.depth"), &mut c.depth, "")]);
+        enter |= render(host, [Field::expr("c_depth", tr!(app, "ui.depth"), &mut c.depth, "")]);
     }
     render(
-        ui,
+        host,
         [Field::choice(
             "cell_grid_direction",
             tr!(app, "ui.direction"),
@@ -269,7 +270,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput])
         let previous_clip = usize::from(c.clip == 2);
         let mut clip = previous_clip;
         render(
-            ui,
+            host,
             [Field::choice(
                 "cell_grid_clip",
                 tr!(app, "ui.cell_grid.clip"),
@@ -286,7 +287,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput])
         };
         let mut keepout = previous_keepout;
         render(
-            ui,
+            host,
             [Field::choice(
                 "cell_grid_keepout_clip",
                 tr!(app, "ui.cell_grid.keepout_clip"),
@@ -299,7 +300,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput])
         }
     } else {
         render(
-            ui,
+            host,
             [Field::choice(
                 "cell_grid_clip",
                 tr!(app, "ui.cell_grid.clip"),
@@ -308,7 +309,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput])
             )],
         );
         render(
-            ui,
+            host,
             [Field::choice(
                 "cell_grid_keepout_clip",
                 tr!(app, "ui.cell_grid.keepout_clip"),
@@ -318,12 +319,12 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput])
         );
     }
     if c.takes_snap_inset() {
-        enter |= render(ui, [Field::expr("c_snap_inset", tr!(app, "ui.cell_grid.snap_inset"), &mut c.snap_inset, "")]);
+        enter |= render(host, [Field::expr("c_snap_inset", tr!(app, "ui.cell_grid.snap_inset"), &mut c.snap_inset, "")]);
     }
     if c.settled().takes_margin() {
-        enter |= render(ui, [Field::expr("c_margin", tr!(app, "Margin"), &mut c.margin, "")]);
+        enter |= render(host, [Field::expr("c_margin", tr!(app, "Margin"), &mut c.margin, "")]);
     }
-    enter |= render(ui, [Field::expr("c_angle", tr!(app, "ui.angle"), &mut c.angle, "")]);
+    enter |= render(host, [Field::expr("c_angle", tr!(app, "ui.angle"), &mut c.angle, "")]);
     enter
 }
 

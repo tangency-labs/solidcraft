@@ -616,6 +616,14 @@ pub enum Control<'a> {
         value: &'a mut String,
         select_all: &'a mut bool,
     },
+    Slider {
+        label: &'a str,
+        value: &'a mut f64,
+        range: RangeInclusive<f64>,
+        logarithmic: bool,
+        format: fn(f64) -> String,
+        changed: &'a mut bool,
+    },
     Scrub {
         value: &'a mut f64,
         range: RangeInclusive<f64>,

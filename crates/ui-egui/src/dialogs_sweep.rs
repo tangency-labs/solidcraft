@@ -2,8 +2,9 @@
 //! twist over the path's length, the profile's scale at the end, and guide rails with how they
 //! reshape the profile. Loft and Surface Loft take the same guide rails (#201).
 
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
-use crate::tool_form::{Field, render};
+use crate::tool_form::Field;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
@@ -208,17 +209,17 @@ pub fn rail_sels(rails: &[SweepRail], active: Option<u64>) -> Vec<Vec<Sel>> {
 }
 
 /// The option rows; true when Enter was pressed in a field.
-pub fn rows(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str) -> bool {
-    rows_with(ui, o, id, |_| {})
+pub fn rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) -> bool {
+    rows_with(host, o, id, |_| {})
 }
 
 /// [`rows`] with extra rows between the orientation and the collapsed Advanced section, so the
 /// feature's own rows (such as its operation) stay above the section.
-pub fn rows_with(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str, between: impl FnOnce(&mut egui::Ui)) -> bool {
-    render(ui, [Field::choice(&format!("{id}_orient"), "Orientation", &mut o.orientation, &ORIENTATIONS)]);
-    between(ui);
+pub fn rows_with<H: ToolBody>(host: &mut H, o: &mut SweepOpts, id: &str, between: impl FnOnce(&mut H)) -> bool {
+    render(host, [Field::choice(&format!("{id}_orient"), "Orientation", &mut o.orientation, &ORIENTATIONS)]);
+    between(host);
     render(
-        ui,
+        host,
         [Field::section(
             id,
             "Advanced",
@@ -233,8 +234,8 @@ pub fn rows_with(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str, between: impl F
 }
 
 /// The Rail Fit row: `fit` an index into [`RAIL_FITS`].
-pub fn rail_fit_row(ui: &mut egui::Ui, id: &str, fit: &mut usize) {
-    render(ui, [Field::choice(&format!("{id}_rail_fit"), "Rail Fit", fit, &RAIL_FITS)]);
+pub fn rail_fit_row(host: &mut impl ToolBody, id: &str, fit: &mut usize) {
+    render(host, [Field::choice(&format!("{id}_rail_fit"), "Rail Fit", fit, &RAIL_FITS)]);
 }
 
 /// A stored rail fit as an index into [`RAIL_FITS`].
@@ -247,8 +248,8 @@ pub fn rail_fit_index(fit: RailFit) -> usize {
 const RAIL_TYPES: [&str; 2] = ["Guide", "Centerline"];
 
 /// The Rail Type row of the Loft dialog: `rail_type` an index into [`RAIL_TYPES`].
-pub fn rail_type_row(ui: &mut egui::Ui, id: &str, rail_type: &mut usize) {
-    render(ui, [Field::choice(&format!("{id}_rail_type"), "Rail Type", rail_type, &RAIL_TYPES)]);
+pub fn rail_type_row(host: &mut impl ToolBody, id: &str, rail_type: &mut usize) {
+    render(host, [Field::choice(&format!("{id}_rail_type"), "Rail Type", rail_type, &RAIL_TYPES)]);
 }
 
 /// The index into [`RAIL_TYPES`] of a loft that has a centerline, or has none.

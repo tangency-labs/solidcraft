@@ -673,14 +673,20 @@ mod tests {
 
         struct EditJoint {
             visits: usize,
+            name: bool,
         }
         impl ToolBody for EditJoint {
             fn picks(&mut self, picks: Picks<'_>) {
                 assert!(picks.inputs().is_empty());
             }
             fn fields(&mut self, mut fields: Vec<Field<'_>>) {
-                self.visits += 1;
                 solidcraft_panel_layout::form::validate(&fields).unwrap();
+                if let [field] = fields.as_slice() {
+                    assert_eq!(field.id, "name");
+                    self.name = true;
+                    return;
+                }
+                self.visits += 1;
                 let [movement, joints] = fields.as_mut_slice() else { panic!("expected move and joints") };
                 assert!(movement.id.starts_with("occurrence:"));
                 let x = movement.children().iter().find(|f| f.id == "m_x").unwrap();
@@ -703,9 +709,10 @@ mod tests {
             commands(app, c).unwrap().remove(0).1
         };
         let before = params(&dialog, &h.app);
-        let mut edit = EditJoint { visits: 0 };
-        assert!(describe(&mut h.app, &mut dialog, &mut edit));
+        let mut edit = EditJoint { visits: 0, name: false };
+        describe(&mut h.app, &mut dialog, &mut edit);
         assert_eq!(edit.visits, 1);
+        assert!(edit.name);
         let after = params(&dialog, &h.app);
         assert_eq!(after["moves"], before["moves"]);
         assert_eq!(after["joints"][0]["exprs"][0], "60 deg");

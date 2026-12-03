@@ -2,7 +2,8 @@
 //! two values or a motion study plays. The path is computed on a scratch copy (`motion.trace`)
 //! and drawn in the viewport; OK keeps it as a 3D sketch spline (`motion.trace.keep`).
 
-use crate::tool_form::{Field, render};
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::Field;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
@@ -179,34 +180,34 @@ pub(crate) fn stop_text(v: &Value) -> Option<String> {
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
-pub fn rows(app: &mut crate::SolveApp, ui: &mut egui::Ui, f: &mut TraceForm, inputs: &[SelInput]) -> bool {
+pub fn rows(app: &mut crate::SolveApp, host: &mut impl ToolBody, f: &mut TraceForm, inputs: &[SelInput]) -> bool {
     let s = &app.session;
     let mut enter = false;
     let studies: Vec<&str> = s.doc.assembly.studies.iter().map(|m| m.name.as_str()).collect();
     f.by_study &= !studies.is_empty();
     if !studies.is_empty() {
         let mut by = usize::from(f.by_study);
-        render(ui, [Field::choice("trace_source", "Motion", &mut by, &["Joint", "Motion Study"])]);
+        host.show([Field::choice("trace_source", "Motion", &mut by, &["Joint", "Motion Study"])]);
         f.by_study = by == 1;
     }
     if f.by_study {
-        render(ui, [Field::choice("tr_study", "Study", &mut f.study, &studies)]);
+        host.show([Field::choice("tr_study", "Study", &mut f.study, &studies)]);
     } else {
         let list = movable(s);
         if list.is_empty() {
-            render(ui, [Field::hint("trace_no_joint", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
+            host.show([Field::hint("trace_no_joint", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
             return false;
         }
         let labels: Vec<&str> = list.iter().filter_map(|i| s.doc.assembly.joints.get(*i)).map(|j| j.name.as_str()).collect();
         let mut pos = list.iter().position(|i| *i == f.joint).unwrap_or(0);
-        render(ui, [Field::choice("tr_joint", "Joint", &mut pos, &labels)]);
+        host.show([Field::choice("tr_joint", "Joint", &mut pos, &labels)]);
         let joint = list.get(pos).copied().unwrap_or(0);
         let dofs = s.doc.assembly.joints.get(joint).map(|j| j.kind.dofs()).unwrap_or(&[]);
         let mut index = if joint == f.joint { f.index.min(dofs.len().saturating_sub(1)) } else { 0 };
         if dofs.len() > 1 {
             let caps: Vec<_> = dofs.iter().map(|d| capital(d)).collect();
             let refs: Vec<_> = caps.iter().map(String::as_str).collect();
-            render(ui, [Field::choice("tr_index", "  Of", &mut index, &refs)]);
+            host.show([Field::choice("tr_index", "  Of", &mut index, &refs)]);
         }
         if joint != f.joint || index != f.index {
             if let Some(old) = s.doc.assembly.joints.get(f.joint) {
@@ -216,19 +217,16 @@ pub fn rows(app: &mut crate::SolveApp, ui: &mut egui::Ui, f: &mut TraceForm, inp
             (f.from, f.to) = s.doc.assembly.joints.get(joint).and_then(|j| f.ranges.remove(&(j.id, index))).unwrap_or_else(|| range(s, joint, index));
         }
         let role = s.doc.assembly.joints.get(joint).map_or(0, |j| j.id);
-        enter |= render(
-            ui,
-            [
-                Field::expr(&format!("trace_from_{role}_{index}"), "From", &mut f.from, ""),
-                Field::expr(&format!("trace_to_{role}_{index}"), "To", &mut f.to, ""),
-            ],
-        );
+        enter |= host.show([
+            Field::expr(&format!("trace_from_{role}_{index}"), "From", &mut f.from, ""),
+            Field::expr(&format!("trace_to_{role}_{index}"), "To", &mut f.to, ""),
+        ]);
     }
     let default = match s.doc.assembly.studies.get(f.study).filter(|_| f.by_study) {
         Some(m) => (u64::from(m.steps) + 1).clamp(2, 500),
         None => 100,
     };
-    enter |= render(ui, [Field::expr("samples", "Samples", &mut f.samples, &default.to_string())]);
+    enter |= host.show([Field::expr("samples", "Samples", &mut f.samples, &default.to_string())]);
     // The preview, traced again when what it traces (or the design) changes.
     let p = params(s, f, inputs);
     let key = format!("{}:{p:?}", s.revision);
@@ -241,13 +239,13 @@ pub fn rows(app: &mut crate::SolveApp, ui: &mut egui::Ui, f: &mut TraceForm, inp
         match r {
             Ok(v) => {
                 if let Some(why) = stop_text(v) {
-                    render(ui, [Field::hint("trace_stop", &why)]);
+                    host.show([Field::hint("trace_stop", &why)]);
                 } else {
-                    render(ui, [Field::hint("trace_result", &tr!("trace.points", count = &v["samples"].to_string()))]);
+                    host.show([Field::hint("trace_result", &tr!("trace.points", count = &v["samples"].to_string()))]);
                 }
             }
             Err(error) => {
-                render(ui, [Field::error_status("trace_error", solidcraft_ui_text::tr_label(error))]);
+                host.show([Field::error_status("trace_error", solidcraft_ui_text::tr_label(error))]);
             }
         }
     }

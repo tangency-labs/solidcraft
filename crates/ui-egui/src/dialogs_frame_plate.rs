@@ -1,5 +1,6 @@
 //! Mounting plate form. Geometry and validation stay in `frame.plate`.
 
+use crate::dialogs::tool_body::ToolBody;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -10,7 +11,7 @@ use solidcraft_engine::geom::prelude::*;
 use crate::SolveApp;
 use crate::dialogs::{Kind, shown_expr};
 use crate::selection::{PLANAR_FACES, SelInput};
-use crate::tool_form::{Field, render};
+use crate::tool_form::Field;
 
 #[derive(Clone, Debug)]
 pub struct Plate {
@@ -61,9 +62,9 @@ pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 }
 
 /// The dialog's shape, size, placement and bolt pattern rows; true when Enter was pressed.
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, p: &mut Plate) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, p: &mut Plate) -> bool {
     let mut enter =
-        render(ui, [Field::choice("plate_shape", tr!(app, "ui.plate_shape"), &mut p.shape, &[tr!(app, "ui.rectangle"), tr!(app, "ui.plate_round")])]);
+        host.show([Field::choice("plate_shape", tr!(app, "ui.plate_shape"), &mut p.shape, &[tr!(app, "ui.rectangle"), tr!(app, "ui.plate_round")])]);
     let mut fields = if p.shape == 0 {
         vec![
             Field::expr("plate_width", tr!(app, "ui.plate_width"), &mut p.width, ""),
@@ -81,7 +82,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, p: &mut Plate) -> bool {
         Field::expr("angle", tr!(app, "ui.angle"), &mut p.angle, ""),
         Field::choice("plate_holes", tr!(app, "ui.plate_holes"), &mut p.pattern, &patterns),
     ]);
-    enter |= render(ui, fields);
+    enter |= host.show(fields);
     if p.pattern != 0 {
         let mut fields = vec![Field::expr("plate_hole_diameter", tr!(app, "ui.plate_hole_diameter"), &mut p.hole_diameter, "")];
         if p.pattern == 1 {
@@ -89,19 +90,16 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, p: &mut Plate) -> bool {
                 Field::expr("plate_pitch_x", tr!(app, "ui.plate_pitch_x"), &mut p.pitch_x, ""),
                 Field::expr("plate_pitch_y", tr!(app, "ui.plate_pitch_y"), &mut p.pitch_y, ""),
             ]);
-            enter |= render(ui, fields);
+            enter |= host.show(fields);
         } else {
             fields.push(Field::expr("plate_bolt_circle", tr!(app, "ui.plate_bolt_circle"), &mut p.pitch_diameter, ""));
-            enter |= render(ui, fields);
+            enter |= host.show(fields);
             let count = |text: &str| text.parse::<f64>().ok();
-            enter |= render(
-                ui,
-                [Field::control(
-                    "plate_count",
-                    crate::tool_form::Control::Count { label: tr!(app, "ui.plate_count"), value: &mut p.count, range: 2..=128, evaluate: &count },
-                )],
-            );
-            enter |= render(ui, [Field::expr("plate_pattern_angle", tr!(app, "ui.plate_pattern_angle"), &mut p.pattern_angle, "")]);
+            enter |= host.show([Field::control(
+                "plate_count",
+                crate::tool_form::Control::Count { label: tr!(app, "ui.plate_count"), value: &mut p.count, range: 2..=128, evaluate: &count },
+            )]);
+            enter |= host.show([Field::expr("plate_pattern_angle", tr!(app, "ui.plate_pattern_angle"), &mut p.pattern_angle, "")]);
         }
     }
     enter
