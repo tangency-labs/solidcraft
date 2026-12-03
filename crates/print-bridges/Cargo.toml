@@ -1,0 +1,15 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-print-bridges"
+description = "SolidCraft print bridges: where a hole's first layer would hang in the air, and the one-layer floor that lets a slicer bridge it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solidcraft-kernel = { workspace = true }
+thiserror = { workspace = true }

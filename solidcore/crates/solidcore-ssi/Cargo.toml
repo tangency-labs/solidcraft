@@ -1,6 +1,6 @@
 [package]
 name = "solidcore-ssi"
-description = "Surface/surface intersection of rational B-spline patches, and solidcore's surfaces through it: patches in, B-rep intersection curves out"
+description = "solidcore's surfaces through solidcore-ssi-core's surface/surface intersection: patches in, B-rep intersection curves out"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 solidcore = { path = "../solidcore" }
+solidcore-ssi-core = { path = "../solidcore-ssi-core" }
 
 [lints]
 workspace = true
