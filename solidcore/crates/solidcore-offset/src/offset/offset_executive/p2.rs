@@ -2151,6 +2151,9 @@ impl OffsetExecutive {
             // (not upstream) a face of two edges whose offset is empty is taken out, its
             // neighbours' offsets mated across it (the offset eliminates it)
             self.eliminate_empty_lenses(kernel, original, mark_type, &marked, notifications)?;
+            // (not upstream, #24625) round a lens on an open face's plane whose offset is
+            // empty, the offsets rebuilt with the circle it interrupted whole
+            self.rebuild_around_open_lenses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the

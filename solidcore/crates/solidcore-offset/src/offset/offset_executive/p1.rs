@@ -311,10 +311,10 @@ pub struct OffsetExecutive {
     /// neighbours ends at both its ends runs on across the lens: its offset is its whole
     /// closed curve.
     pub(super) open_lens_vertices: BTreeSet<VertexId>,
-    /// Not upstream (#24625): for each of those faces, its open face and its two neighbours:
+    /// Not upstream (#24625): each of those faces, with its open face and its two neighbours:
     /// the open face's edges with either neighbour run on across the lens, and those along a
     /// tangent neighbour step down to it all round (`open_lens_steps`).
-    pub(super) open_lens_rings: Vec<(FaceId, [FaceId; 2])>,
+    pub(super) open_lens_rings: Vec<(FaceId, FaceId, [FaceId; 2])>,
     /// Not upstream (#24625): the source use pairs of the open face's tangent edges around a
     /// lens on its plane whose offset is empty: their step is one ring along the whole
     /// tangent circle, built once they are all known, not piece by piece.
@@ -802,6 +802,11 @@ impl OffsetExecutive {
     }
 
     /// Temporarily lends ownership to another executive part, without copying topology.
+    /// The offset B-rep, to edit in place.
+    pub(super) fn offset_brep_mut(&mut self) -> Option<&mut Brep> {
+        self.offset_brep.as_mut()
+    }
+
     pub(super) fn take_offset_brep(&mut self) -> Option<Brep> {
         self.offset_brep.take()
     }

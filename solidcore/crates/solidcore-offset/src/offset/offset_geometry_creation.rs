@@ -1569,7 +1569,7 @@ fn b_spline_part(c: &Curve) -> Result<Option<BSplineCurve>> {
 /// Like [`b_spline_part`], materialising the rational NURB on a clone when an analytic
 /// conic (`Ellipse`, `Hyperbola`, `Parabola`) has cleared its lazy NURB (e.g. after
 /// [`Curve::trim`]).
-fn b_spline_with_nurb(k: &Kernel, c: &Curve) -> Result<Option<BSplineCurve>> {
+pub(crate) fn b_spline_with_nurb(k: &Kernel, c: &Curve) -> Result<Option<BSplineCurve>> {
     Ok(match c.kind() {
         CurveKind::BSpline(b) => Some(b.clone()),
         CurveKind::Line(l) => Some(l.base_with_nurb()?.into_owned()),

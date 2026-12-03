@@ -259,7 +259,7 @@ fn open_lens(original: &Brep, p: FaceId, open: &[FaceId]) -> Result<Option<OpenL
 
 /// The plane face `f` of `b` lies on, by a point and its unit normal facing out of the body;
 /// `None` for a face on any other surface.
-fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+pub(super) fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
     let Some(surface) = face2::surface(b, f)? else {
         return Ok(None);
     };
@@ -386,7 +386,8 @@ impl OffsetExecutive {
             }
             self.open_lenses.insert(lens.face);
             self.open_lens_vertices.extend(lens.vertices);
-            self.open_lens_rings.push((lens.open, lens.neighbours));
+            self.open_lens_rings
+                .push((lens.face, lens.open, lens.neighbours));
         }
         Ok(())
     }
@@ -413,7 +414,7 @@ impl OffsetExecutive {
         Ok(self
             .open_lens_rings
             .iter()
-            .any(|(o, ns)| (a == *o && ns.contains(&b)) || (b == *o && ns.contains(&a))))
+            .any(|(_, o, ns)| (a == *o && ns.contains(&b)) || (b == *o && ns.contains(&a))))
     }
 
     /// Not upstream: takes out of the offset every face of two edges whose offset is empty
