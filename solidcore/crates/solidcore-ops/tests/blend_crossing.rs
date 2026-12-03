@@ -1061,6 +1061,40 @@ fn rounds_either_side_of_a_notch_in_one_chamfered_edge_build() {
     }
 }
 
+/// SolidCraft #25137: the lower edge of the notch's -X side chamfer in [`chamfered_notch`]
+/// (gap 4.8, so the notch is 2.4 deep), at x = -2.4, z = 23, y from 17.6 to 20, rounded alone.
+/// The notch is shallower than the chamfer is wide, so the side chamfer is a triangle on that
+/// edge, and an R`r` round's rail on it runs across the triangle where it is
+/// 2.4 - 2 * 2 w_2 wide (`w_2 = 2 r / sqrt 5 - r (sqrt 5 - 1) / 2` the rail's height above
+/// the edge): 0.189 at R2, 0.079 at R2.1, 0.41 at R1.8 (which builds today, the control). The
+/// round takes off at most its section over the edge's whole length, 2.4 r^2 ((sqrt 5 - 1) /
+/// 2 - atan 2 / 2) (0.618812 at R2), and less once its ends are cut back by the faces at the
+/// notch's corners: the body is valid and between the chamfered body less that and the
+/// chamfered body.
+#[test]
+#[ignore = "#25137: R2 and R2.1 fail today ('Unable to Trim Rail Curve')"]
+#[allow(clippy::disallowed_methods)] // the test's bounds, not ops computing geometry
+fn a_round_on_a_notch_sides_chamfered_lower_edge_alone_builds() {
+    all_fixes();
+    let part = chamfered_notch(4.8);
+    let before = volume(&part);
+    let edge = edge_at(&part, [-2.4, 18.8, 23.0]);
+    for r in [1.8, 2.0, 2.1] {
+        // the section a millimetre along the edge, as the helper computes it
+        let section = round_off_chamfer_lower_edge(r, 2.0) - round_off_chamfer_lower_edge(r, 1.0);
+        let most = 2.4 * section;
+        let c = part.copy().unwrap();
+        blend(&c, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("R{r}: {e:?}"));
+        assert!(c.check(CheckLevel::All).unwrap().is_valid(), "R{r}");
+        let took = before - volume(&c);
+        assert!(
+            took > 0.0 && took < most,
+            "R{r}: took {took}, at most {most}"
+        );
+    }
+}
+
 /// The roof of SolidCraft #21345: a 10 high prism on the hexagon (-45, 0) (45, 0) (45, 13)
 /// (w, 70) (-w, 70) (-45, 13), its two slopes converging onto a cap 2w wide at y = 70 (a
 /// pentagon for w = 0), with the four edges along its slopes.
