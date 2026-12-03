@@ -697,6 +697,46 @@ fn timeline_group_name(
     true
 }
 
+/// The width a names row keeps for its eye.
+const EYE_COLUMN: f32 = 20.0;
+
+/// What the eye of a row standing for `features` shows and hides, as `browser.visibility` items,
+/// and whether any of it is shown: a sketch's lines, a construction feature itself, and the
+/// bodies any other feature made, as in the Browser. `None`: nothing to show or hide.
+fn eye_items(app: &SolveApp, features: &[u64]) -> Option<(Vec<serde_json::Value>, bool)> {
+    let (mut items, mut visible, mut makers) = (Vec::new(), false, Vec::new());
+    for feature in features.iter().filter_map(|id| app.session.doc.feature(*id)) {
+        if matches!(feature.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }) {
+            visible |= crate::browser::sketch_visible(app, feature.id);
+            items.push(serde_json::json!(feature.id));
+        } else if feature.kind.is_construction() {
+            visible |= !app.session.visibility.hidden_origin.contains(&feature.name);
+            items.push(serde_json::json!(feature.name));
+        } else {
+            makers.push(feature.id);
+        }
+    }
+    for body in app.session.feature_bodies(&makers, None) {
+        visible |= !app.session.visibility.hidden_bodies.contains(&body);
+        items.push(serde_json::json!(body));
+    }
+    (!items.is_empty()).then_some((items, visible))
+}
+
+/// The eye at the right of a names row. A click shows or hides all its items in one undo step.
+fn row_eye(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect, key: &str, items: Vec<serde_json::Value>, visible: bool) {
+    let t = Tokens::get();
+    let rect = Rect::from_min_max(pos2(row.right() - EYE_COLUMN, row.top()), row.max);
+    let response = ui.interact(rect, ui.scope_id().with(("history_eye", key)), Sense::click());
+    let side = t.space_12 + t.space_3;
+    let at = Rect::from_center_size(rect.center(), vec2(side, side));
+    icons::paint_icon(ui.painter(), at, if visible { "eye" } else { "suppress" }, if visible && !response.hovered() { 0.6 } else { 1.0 });
+    crate::scenario::publish_handle(&format!("eye:{key}"), rect.center());
+    if response.clicked() {
+        let _ = app.run("browser.visibility", serde_json::json!({ "items": items, "visible": !visible }));
+    }
+}
+
 fn vertical_group_row(
     app: &mut SolveApp,
     names: bool,
@@ -750,12 +790,17 @@ fn vertical_group_row(
     if suppressed {
         painter.line_segment([icon.left_bottom(), icon.right_top()], Stroke::new(1.5, t.text_dim));
     }
+    let eye = (names && ui.is_rect_visible(rect)).then(|| eye_items(app, contents)).flatten();
+    let trailing = if eye.is_some() { EYE_COLUMN } else { 0.0 };
     // Folded, it carries the worst mark of its features, as a feature chip marks its own (#8592).
     let (status, tip) = if open { (None, None) } else { crate::timeline::worst_status(app, contents) };
     if let Some(status) = status {
         let side = if names { t.space_12 } else { t.space_10 };
-        let at =
-            if names { pos2(rect.right() - t.space_3 - side, rect.center().y - side / 2.0) } else { icon.right_top() - vec2(side / 2.0, side / 2.0) };
+        let at = if names {
+            pos2(rect.right() - trailing - t.space_3 - side, rect.center().y - side / 2.0)
+        } else {
+            icon.right_top() - vec2(side / 2.0, side / 2.0)
+        };
         let mark = Rect::from_min_size(at, vec2(side, side));
         icons::paint_icon(ui.painter(), mark, status.icon(), 1.0);
         crate::scenario::publish_handle(&format!("timeline-folder-status:{}:{}", status.icon(), group.name), mark.center());
@@ -764,7 +809,11 @@ fn vertical_group_row(
         Some(tip) => response.backing_on_hover_status(&tip),
         None => response,
     };
-    let renaming = timeline_group_name(app, ui, group, rect, offset, names, suppressed, &t);
+    let name_rect = Rect::from_min_max(rect.min, rect.max - vec2(trailing, 0.0));
+    let renaming = timeline_group_name(app, ui, group, name_rect, offset, names, suppressed, &t);
+    if let Some((items, visible)) = eye {
+        row_eye(app, ui, rect, &format!("timeline-folder:{}", group.name), items, visible);
+    }
     crate::scenario::publish_handle(&format!("timeline-folder:{}", group.name), rect.center());
     let fold_rect = Rect::from_min_max(pos2(rect.left() + offset, rect.top()), pos2(rect.left() + offset + 18.0, rect.bottom()));
     crate::scenario::publish_handle(&format!("timeline-folder-fold:{}", group.name), fold_rect.center());
@@ -1214,6 +1263,9 @@ fn feature_row_body(
     // Dragged features take the colour of their drop bar, with the sketches listed under them.
     let dragged = matches!(&rows.drag, Some(Drag::Items(items)) if items.features.contains(&id)
         || (row_kind == RowKind::Nested && plan.host(id).is_some_and(|host| items.features.contains(&host))));
+    // A reference row points at a sketch that has its own row, and its eye, elsewhere.
+    let eye = (names && !reference).then(|| eye_items(app, &[id])).flatten();
+    let trailing = if eye.is_some() { EYE_COLUMN } else { 0.0 };
     crate::ui_kit::HistoryChip {
         icon,
         name,
@@ -1228,9 +1280,12 @@ fn feature_row_body(
         ink: sketch_state.and_then(|state| state.ink(&t)),
         accent: crate::workspace::tab_accent(&t, if dragged { "SKETCH" } else { &app.ui.tab }),
     }
-    .paint(ui.painter(), chip, style);
+    .paint_with_trailing(ui.painter(), chip, style, trailing);
     if fold.is_some() {
         crate::ui_kit::disclosure(ui.painter(), fold_rect.center(), fold_open, t.text_dim);
+    }
+    if let Some((items, visible)) = eye {
+        row_eye(app, ui, chip, &format!("timeline:{name}"), items, visible);
     }
     if response.hovered() {
         rows.hovered = Some(id);
@@ -1383,6 +1438,33 @@ mod tests {
     fn in_history(name: &str) -> Option<egui::Pos2> {
         let card = crate::scenario::rect_of("history:vertical")?;
         crate::scenario::handles(name).into_iter().filter(|(n, _)| n == name).map(|(_, at)| at).find(|at| card.contains(*at))
+    }
+
+    /// #25707: feature and folder rows of the vertical history have the Browser's show/hide eye.
+    #[test]
+    fn vertical_history_rows_show_and_hide_what_they_made() {
+        let mut h = Harness::new();
+        h.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "First", "body_name": "Block"})).unwrap();
+        h.app
+            .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new_body", "name": "Second", "body_name": "Other"}))
+            .unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"eye:timeline:First"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.visibility.hidden_bodies, ["Block"], "the feature's eye hides its body");
+        assert!(h.app.session.selection.is_empty(), "the eye does not select the row");
+        h.step(&json!({"click":{"handle":"eye:timeline:First"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.visibility.hidden_bodies.is_empty(), "and shows it again");
+
+        h.app.run("timeline.group", json!({"features": ["First", "Second"], "name": "Pair"})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"eye:timeline-folder:Pair"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.visibility.hidden_bodies, ["Block", "Other"], "the folder's eye hides all its features made");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.visibility.hidden_bodies.is_empty(), "in one undo step");
     }
 
     /// Show origin and bodies at the top (#6490): off by default; on, the vertical history starts

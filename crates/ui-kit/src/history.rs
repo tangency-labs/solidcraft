@@ -76,6 +76,12 @@ pub struct HistoryChip<'a> {
 impl HistoryChip<'_> {
     /// All strip variants use this painter; no connections are drawn between features.
     pub fn paint(&self, painter: &Painter, rect: Rect, style: HistoryStyle) {
+        self.paint_with_trailing(painter, rect, style, 0.0);
+    }
+
+    /// [`Self::paint`], keeping `trailing` points at the right of a names row free for a control
+    /// the host draws there: the name and the error or warning mark stop before them.
+    pub fn paint_with_trailing(&self, painter: &Painter, rect: Rect, style: HistoryStyle, trailing: f32) {
         let t = Tokens::get();
         let mut p = painter.clone();
         if self.dim || self.suppressed {
@@ -137,7 +143,7 @@ impl HistoryChip<'_> {
             let font = if self.selected { crate::type_face::semibold(t.font_body) } else { egui::FontId::proportional(t.font_body) };
             let text_rect = Rect::from_min_max(
                 pos2(icon.right() + t.space_6 + 1.0, rect.top()),
-                pos2(rect.right() - if self.error || self.warning { t.space_16 } else { t.space_8 }, rect.bottom()),
+                pos2(rect.right() - trailing - if self.error || self.warning { t.space_16 } else { t.space_8 }, rect.bottom()),
             );
             let galley = p.layout_no_wrap(self.name.to_owned(), font, ink);
             p.with_clip_rect(text_rect.intersect(p.clip_rect())).galley(pos2(text_rect.left(), rect.center().y - galley.size().y / 2.0), galley, ink);
@@ -147,7 +153,11 @@ impl HistoryChip<'_> {
         }
         if self.error || self.warning {
             let side = if names { t.space_12 } else { t.space_10 };
-            let at = if names { pos2(rect.right() - t.space_3 - side, rect.center().y - side / 2.0) } else { rect.right_top() - vec2(side, 0.0) };
+            let at = if names {
+                pos2(rect.right() - trailing - t.space_3 - side, rect.center().y - side / 2.0)
+            } else {
+                rect.right_top() - vec2(side, 0.0)
+            };
             icons::paint_icon(&p, Rect::from_min_size(at, vec2(side, side)), if self.error { "error" } else { "warning" }, 1.0);
         }
     }
