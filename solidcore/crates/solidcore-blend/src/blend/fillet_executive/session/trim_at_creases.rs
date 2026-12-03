@@ -108,6 +108,34 @@ use crate::topology::{edge, edgeuse::p1 as eu1, face, vertex, Brep, BrepId, Edge
 
 const OP: &str = "blend::fillet_executive::session::trim_at_creases";
 
+/// Walk the exact face adjacency graph, stopping only at imprinted edges. Once a
+/// single seed reaches every face, further curve projections cannot leave material:
+/// additional seeds only enlarge this set. Check that certificate before projecting
+/// the remaining edges or measuring gaps for sewing. Successful trims retain their
+/// original seed and deletion order.
+fn flood_removed_faces(
+    target: &Brep,
+    imprinted: &BTreeSet<EdgeId>,
+    gone: &mut BTreeSet<FaceId>,
+    order: &mut Vec<FaceId>,
+    front: &mut Vec<FaceId>,
+) -> Result<()> {
+    while let Some(f) = front.pop() {
+        for e in face::p4::edges(target, f, None, false, None)? {
+            if imprinted.contains(&e) {
+                continue;
+            }
+            for g in edge::faces(target, e, None)? {
+                if gone.insert(g) {
+                    order.push(g);
+                    front.push(g);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A face or edge the trim reads lacks `input` ([`BlendFailure::OverflowInputMissing`], the
 /// cause of the overflows' helpers, which read the same bodies): the faces and edges read are
 /// the caller's body's and the sheet's alike, so the failure names no entity.
@@ -2893,6 +2921,64 @@ impl FilletSession<'_> {
                 }
             }
         }
+        let mut gone: BTreeSet<FaceId> = BTreeSet::new();
+        let mut gone_order: Vec<FaceId> = Vec::new();
+        let mut front: Vec<FaceId> = Vec::new();
+        for &e in &target_edges {
+            let curve =
+                edge::curve(target, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+            let mid = curve.evaluate_point(k, edge::interval(target, e)?.evaluate(0.5))?;
+            let mut on_blended = false;
+            for c in &blended_curves {
+                if let Some((_, dist)) = drop_on(k, c, &c.natural_interval(), mid)? {
+                    if dist <= tol {
+                        on_blended = true;
+                        break;
+                    }
+                }
+            }
+            if !on_blended || imprinted.contains(&e) {
+                continue;
+            }
+            if gone.is_empty() {
+                let mut reachable = BTreeSet::new();
+                let mut order = Vec::new();
+                let mut pending = edge::faces(target, e, None)?;
+                reachable.extend(pending.iter().copied());
+                flood_removed_faces(target, &imprinted, &mut reachable, &mut order, &mut pending)?;
+                if reachable.len() >= crate::topology::brep::p1::num_faces(target) {
+                    return refuse(
+                        note,
+                        FilletErrorType::BadMerge,
+                        CreaseTrimStop::ReachesEveryFace,
+                        "Fillet Error: a blend past its faces reaches every face of the body (its creases and rails enclose no part of it)",
+                    );
+                }
+            }
+            for g in edge::faces(target, e, None)? {
+                if gone.insert(g) {
+                    gone_order.push(g);
+                    front.push(g);
+                }
+            }
+        }
+        flood_removed_faces(target, &imprinted, &mut gone, &mut gone_order, &mut front)?;
+        if gone.is_empty() {
+            return refuse(
+                note,
+                FilletErrorType::BadMerge,
+                CreaseTrimStop::TakesOffNothing,
+                "Fillet Error: a blend past its faces takes off nothing round its blended edges",
+            );
+        }
+        if gone.len() >= crate::topology::brep::p1::num_faces(target) {
+            return refuse(
+                note,
+                FilletErrorType::BadMerge,
+                CreaseTrimStop::ReachesEveryFace,
+                "Fillet Error: a blend past its faces reaches every face of the body (its creases and rails enclose no part of it)",
+            );
+        }
         // WR-717: a sheet edge that lies along an edge a crease stands for (the sheet not
         // split there, the crease within tolerance of its own rail too) is sewn to it across
         // the gap between them: at twice that gap, as the stitch glues within half its
@@ -2923,61 +3009,6 @@ impl FilletSession<'_> {
             if along_one {
                 sew_tol = smos_max(sew_tol, smos_min(on_tol, 2.0 * worst));
             }
-        }
-        let mut gone: BTreeSet<FaceId> = BTreeSet::new();
-        let mut gone_order: Vec<FaceId> = Vec::new();
-        let mut front: Vec<FaceId> = Vec::new();
-        for &e in &target_edges {
-            let curve =
-                edge::curve(target, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
-            let mid = curve.evaluate_point(k, edge::interval(target, e)?.evaluate(0.5))?;
-            let mut on_blended = false;
-            for c in &blended_curves {
-                if let Some((_, dist)) = drop_on(k, c, &c.natural_interval(), mid)? {
-                    if dist <= tol {
-                        on_blended = true;
-                        break;
-                    }
-                }
-            }
-            if !on_blended || imprinted.contains(&e) {
-                continue;
-            }
-            for g in edge::faces(target, e, None)? {
-                if gone.insert(g) {
-                    gone_order.push(g);
-                    front.push(g);
-                }
-            }
-        }
-        while let Some(f) = front.pop() {
-            for e in face::p4::edges(target, f, None, false, None)? {
-                if imprinted.contains(&e) {
-                    continue;
-                }
-                for g in edge::faces(target, e, None)? {
-                    if gone.insert(g) {
-                        gone_order.push(g);
-                        front.push(g);
-                    }
-                }
-            }
-        }
-        if gone.is_empty() {
-            return refuse(
-                note,
-                FilletErrorType::BadMerge,
-                CreaseTrimStop::TakesOffNothing,
-                "Fillet Error: a blend past its faces takes off nothing round its blended edges",
-            );
-        }
-        if gone.len() >= crate::topology::brep::p1::num_faces(target) {
-            return refuse(
-                note,
-                FilletErrorType::BadMerge,
-                CreaseTrimStop::ReachesEveryFace,
-                "Fillet Error: a blend past its faces reaches every face of the body (its creases and rails enclose no part of it)",
-            );
         }
         self.with_target_env(k, |k, b, env, _| {
             for f in gone_order {
@@ -3304,6 +3335,43 @@ mod tests {
     use super::*;
     use crate::nurbs::crv_basic::Curve as NlCurve;
     use crate::nurbs::math::{CPoint, NOW};
+
+    /// A box with no enclosing imprint has no retained component. One blended-edge
+    /// seed suffices to prove that; searching its other eleven edges cannot help.
+    #[test]
+    fn an_unfenced_blend_reaches_every_face_from_its_first_seed() {
+        let mut k = Kernel::default();
+        let b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0)
+                .unwrap();
+        let seed = b.edges().ids().next().unwrap();
+        let mut front = edge::faces(&b, seed, None).unwrap();
+        let mut gone: BTreeSet<_> = front.iter().copied().collect();
+        let mut order = Vec::new();
+        flood_removed_faces(&b, &BTreeSet::new(), &mut gone, &mut order, &mut front).unwrap();
+        assert_eq!(gone.len(), 6);
+        assert_eq!(gone.len(), crate::topology::brep::p1::num_faces(&b));
+        assert_eq!(
+            CreaseTrimStop::ReachesEveryFace.class(),
+            crate::error::ErrorKind::NotFound
+        );
+
+        // Fencing one face leaves it outside the removed component.
+        let retained = b
+            .faces()
+            .ids()
+            .find(|f| !edge::faces(&b, seed, None).unwrap().contains(f))
+            .unwrap();
+        let fence = face::p4::edges(&b, retained, None, false, None)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let mut front = edge::faces(&b, seed, None).unwrap();
+        let mut gone = front.iter().copied().collect();
+        flood_removed_faces(&b, &fence, &mut gone, &mut Vec::new(), &mut front).unwrap();
+        assert_eq!(gone.len(), 5);
+        assert!(!gone.contains(&retained));
+    }
 
     /// The trim tolerance the end-construction tests pass.
     const TOL: f64 = 1e-6;
