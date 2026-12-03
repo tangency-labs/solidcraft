@@ -307,7 +307,9 @@ fn a_chamfer_on_a_cut_rounded_bar_keeps_its_setbacks() {
         // farther apart than the tolerance. Solved at x = 19, z = 6 (the four are alike by
         // symmetry), the gap is 1.13e-4 at width 0.2 (about the sag, (0.2 slope)^2 / 2) and
         // 4.29e-7 at 0.0123.
-        let pieces = if slope != 0.0 {
+        let pieces = if slope == 0.0 {
+            0
+        } else {
             let vertex = Point3::new(19.0, 20.0 + 19.0 * slope, 6.0);
             let t = Vec3::new(1.0, slope, 0.0) / normal_scale;
             let on_run = vertex + width * Vec3::new(-slope, 1.0, 0.0) / normal_scale;
@@ -323,8 +325,6 @@ fn a_chamfer_on_a_cut_rounded_bar_keeps_its_setbacks() {
             } else {
                 0
             }
-        } else {
-            0
         };
         assert_eq!(body.face_list().len(), 18 + pieces);
         assert!(volume(&k, &mut body) < before);
