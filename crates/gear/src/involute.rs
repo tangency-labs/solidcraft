@@ -54,8 +54,8 @@ impl BasicRack {
     /// root radius coefficient `root_radius` (all in normal modules), every number checked: the
     /// addendum and the dedendum above 0 and at most [`MOST_RACK_HEIGHT`], the root radius from 0
     /// to [`MOST_RACK_ROOT_RADIUS`].
-    pub fn new(addendum: f64, dedendum: f64, root_radius: f64) -> solidcraft_feature_shaft_spline::Result<BasicRack> {
-        let refuse = |f| solidcraft_feature_shaft_spline::Refused::teeth("gear::involute::BasicRack::new", f);
+    pub fn new(addendum: f64, dedendum: f64, root_radius: f64) -> crate::Result<BasicRack> {
+        let refuse = |f| crate::Error::teeth("gear::involute::BasicRack::new", f);
         let addendum = in_range("addendum", addendum, 0.0, MOST_RACK_HEIGHT).map_err(refuse)?;
         let dedendum = in_range("dedendum", dedendum, 0.0, MOST_RACK_HEIGHT).map_err(refuse)?;
         let root_radius = zero_up_to("root radius", root_radius, MOST_RACK_ROOT_RADIUS).map_err(refuse)?;
@@ -831,7 +831,7 @@ impl Internal {
 
 /// One side of a ring's tooth space from its tip circle out to its root circle, as (radius,
 /// space half angle) pairs: the tooth module's lower flank, mirrored onto the upper side.
-fn space_side(spaces: &Spaces, tolerance: f64) -> solidcraft_feature_shaft_spline::Result<Vec<(f64, f64)>> {
+fn space_side(spaces: &Spaces, tolerance: f64) -> crate::Result<Vec<(f64, f64)>> {
     let outline = spaces.outline(tolerance)?;
     let lower = outline.tooth().iter().find_map(|p| match p {
         Piece::Curve { points, role: Role::Flank } => Some(points),
@@ -841,7 +841,7 @@ fn space_side(spaces: &Spaces, tolerance: f64) -> solidcraft_feature_shaft_splin
 }
 
 /// What to say of ring spaces the tooth module refused.
-fn ring_words(e: &solidcraft_feature_shaft_spline::Refused) -> &'static str {
+fn ring_words(e: &crate::Error) -> &'static str {
     match e.teeth_failure() {
         Some(TeethFailure::Invalid(Why::SpacesMeetAtTips)) => "the ring's teeth come to a point at their tips",
         Some(TeethFailure::Invalid(Why::RootRoundsOverlap | Why::SpacesAsWideAsPitch)) => "the ring's tooth spaces close before the root circle",

@@ -53,6 +53,7 @@ pub mod diff;
 pub mod drivetrain;
 pub mod elliptic;
 pub mod equations;
+pub mod error;
 pub mod face_gear;
 pub mod geom;
 pub mod hub;
@@ -73,6 +74,7 @@ pub mod strength;
 pub mod worm;
 pub mod wrap;
 
+pub use error::{Error, Result};
 pub use geom::{Outline, Region, Seg, V2};
 pub use mesh2d::{MeshPair, MeshResult, Verdict, check_mesh};
 pub use plan::{

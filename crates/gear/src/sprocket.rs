@@ -7,7 +7,7 @@
 //! Every sprocket comes from those numbers alone, never from a table of chains: an application
 //! keeps its chains as names for the numbers and hands the numbers in. [`Sprocket::new`] and
 //! [`Chain::new`] check every number before it is used and refuse, with the number named, what
-//! makes no teeth ([`solidcraft_feature_shaft_spline::Refused::teeth_failure`] reads the reason).
+//! makes no teeth ([`crate::Error::teeth_failure`] reads the reason).
 //!
 //! The rules, for pitch p, roller diameter d1 and z teeth (ISO 606's, whose A series is ANSI
 //! B29.1's): pitch diameter d = p / sin(180°/z); roller seating radius ri from 0.505·d1 to
@@ -20,8 +20,8 @@
 use crate::det;
 use std::f64::consts::{PI, TAU};
 
+use crate::Error;
 use crate::geom::{Outline, Seg, V2};
-use solidcraft_feature_shaft_spline::Refused;
 use solidcraft_feature_shaft_spline::TeethFailure;
 use solidcraft_feature_shaft_spline::{MAX_LENGTH, MAX_TEETH, in_range};
 
@@ -43,8 +43,8 @@ impl Chain {
     /// `inner_width` and transverse pitch `strand_pitch`, every number checked: the pitch above
     /// 0, the roller above 0 and smaller than the pitch, the inner width above 0 and the
     /// transverse pitch larger than the inner width.
-    pub fn new(pitch: f64, roller: f64, inner_width: f64, strand_pitch: f64) -> solidcraft_feature_shaft_spline::Result<Chain> {
-        let refuse = |f| Refused::teeth("gear::sprocket::Chain::new", f);
+    pub fn new(pitch: f64, roller: f64, inner_width: f64, strand_pitch: f64) -> crate::Result<Chain> {
+        let refuse = |f| Error::teeth("gear::sprocket::Chain::new", f);
         let (pitch, roller) = check_chain(pitch, roller).map_err(refuse)?;
         let inner_width = in_range("chain inner width", inner_width, 0.0, MAX_LENGTH).map_err(refuse)?;
         let strand_pitch = in_range("strand pitch", strand_pitch, inner_width, MAX_LENGTH).map_err(refuse)?;
@@ -87,8 +87,8 @@ impl Sprocket {
     /// The sprocket of `teeth` teeth for a chain of pitch `pitch` and roller diameter `roller`,
     /// every number checked: from 3 to [`MAX_TEETH`] teeth, the pitch above 0 and the roller above
     /// 0 and smaller than the pitch.
-    pub fn new(teeth: u32, pitch: f64, roller: f64) -> solidcraft_feature_shaft_spline::Result<Sprocket> {
-        let refuse = |f| Refused::teeth("gear::sprocket::Sprocket::new", f);
+    pub fn new(teeth: u32, pitch: f64, roller: f64) -> crate::Result<Sprocket> {
+        let refuse = |f| Error::teeth("gear::sprocket::Sprocket::new", f);
         if !(3..=MAX_TEETH).contains(&teeth) {
             return Err(refuse(TeethFailure::OutOfRange { what: "teeth", value: f64::from(teeth), above: 2.0, up_to: f64::from(MAX_TEETH) }));
         }

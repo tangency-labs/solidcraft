@@ -476,10 +476,10 @@ impl SplineForm {
         hub_addendum: f64,
         hub_dedendum: f64,
         root_radius: f64,
-    ) -> solidcraft_feature_shaft_spline::Result<SplineForm> {
+    ) -> crate::Result<SplineForm> {
         use crate::involute::{MOST_RACK_HEIGHT, MOST_RACK_ROOT_RADIUS};
         use solidcraft_feature_shaft_spline::{in_range, zero_up_to};
-        let refuse = |f| solidcraft_feature_shaft_spline::Refused::teeth("gear::plan::extras::SplineForm::new", f);
+        let refuse = |f| crate::Error::teeth("gear::plan::extras::SplineForm::new", f);
         let height = |what, v| in_range(what, v, 0.0, MOST_RACK_HEIGHT).map_err(refuse);
         Ok(SplineForm {
             reference_offset: zero_up_to("reference offset", reference_offset, MOST_RACK_HEIGHT).map_err(refuse)?,
@@ -635,7 +635,7 @@ impl Spline {
     /// its major diameter, lowered where the spaces would come to a point (to
     /// [`SPLINE_SPACE_LAND`] modules of width). A fillet root has rounds at the root corners half
     /// as wide as the space is there. Refused as the tooth module refuses it.
-    fn hub(&self, f: &ToothFlank) -> solidcraft_feature_shaft_spline::Result<SplineHub> {
+    fn hub(&self, f: &ToothFlank) -> crate::Result<SplineHub> {
         let m = self.m();
         let shaft = self.shaft();
         let r = self.pitch_diameter() / 2.0;
@@ -677,7 +677,7 @@ impl Spline {
 }
 
 /// What to say of a hub the tooth module refused.
-fn hub_words(e: &solidcraft_feature_shaft_spline::Refused) -> &'static str {
+fn hub_words(e: &crate::Error) -> &'static str {
     use solidcraft_feature_shaft_spline::{TeethFailure, Why};
     match e.teeth_failure() {
         Some(TeethFailure::Invalid(Why::HubRoundsReachTips)) => {

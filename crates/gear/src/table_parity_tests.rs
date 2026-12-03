@@ -146,7 +146,7 @@ struct SplineCase {
 }
 
 #[test]
-fn pulleys_from_numbers_match_the_belt_table() -> solidcraft_feature_shaft_spline::Result<()> {
+fn pulleys_from_numbers_match_the_belt_table() -> crate::Result<()> {
     for c in PULLEYS {
         let what = format!("pulley of pitch {} and {} teeth", c.pitch, c.teeth);
         let pulley = Pulley::new(Belt::new(c.pitch, c.pld, c.groove)?, c.teeth)?;
@@ -166,7 +166,7 @@ fn pulleys_from_numbers_match_the_belt_table() -> solidcraft_feature_shaft_splin
 }
 
 #[test]
-fn sprockets_from_numbers_match_the_chain_table() -> solidcraft_feature_shaft_spline::Result<()> {
+fn sprockets_from_numbers_match_the_chain_table() -> crate::Result<()> {
     for c in SPROCKETS {
         let [pitch, roller, inner_width, strand_pitch] = c.chain;
         let what = format!("sprocket of pitch {pitch} and {} teeth", c.teeth);
@@ -209,7 +209,7 @@ fn sprockets_from_numbers_match_the_chain_table() -> solidcraft_feature_shaft_sp
 }
 
 #[test]
-fn key_seats_from_numbers_match_the_key_table() -> solidcraft_feature_shaft_spline::Result<()> {
+fn key_seats_from_numbers_match_the_key_table() -> crate::Result<()> {
     for c in KEYS {
         let what = format!("key seat in a bore of {}", c.diameter);
         near_segs(&key_seat(c.diameter, c.width, c.depth)?.segs, c.segs, &what);
@@ -223,7 +223,7 @@ fn key_seats_from_numbers_match_the_key_table() -> solidcraft_feature_shaft_spli
 }
 
 #[test]
-fn splines_from_numbers_match_the_standards() -> solidcraft_feature_shaft_spline::Result<()> {
+fn splines_from_numbers_match_the_standards() -> crate::Result<()> {
     for c in SPLINES {
         let what = format!("spline of module {} and {} teeth", c.module, c.teeth);
         let [offset, shaft_addendum, shaft_dedendum, hub_addendum, hub_dedendum, root_radius] = c.form;
@@ -249,7 +249,7 @@ fn splines_from_numbers_match_the_standards() -> solidcraft_feature_shaft_spline
 }
 
 #[test]
-fn racks_from_numbers_match_the_rack_table() -> solidcraft_feature_shaft_spline::Result<()> {
+fn racks_from_numbers_match_the_rack_table() -> crate::Result<()> {
     // (name, addendum, dedendum, root radius) as `BasicRack::STANDARDS` held them.
     for (name, addendum, dedendum, root_radius) in
         [("iso53_a", 1.0, 1.25, 0.38), ("iso53_d", 1.0, 1.4, 0.39), ("stub", 0.8, 1.0, 0.3), ("print_fdm", 1.0, 1.3, 0.38)]
@@ -261,7 +261,7 @@ fn racks_from_numbers_match_the_rack_table() -> solidcraft_feature_shaft_spline:
 }
 
 #[test]
-fn bearing_pockets_from_numbers_match_the_bearing_table() -> solidcraft_feature_shaft_spline::Result<()> {
+fn bearing_pockets_from_numbers_match_the_bearing_table() -> crate::Result<()> {
     // (name, outside diameter, width) as `hub::BEARINGS` held them.
     for (name, od, width) in [("608", 22.0, 7.0), ("6001", 28.0, 8.0), ("MR105", 10.0, 4.0)] {
         let mut by_numbers = Hardware::default();
@@ -274,8 +274,8 @@ fn bearing_pockets_from_numbers_match_the_bearing_table() -> solidcraft_feature_
 }
 
 /// The `what` of an out-of-range refusal.
-fn refused<T>(r: &solidcraft_feature_shaft_spline::Result<T>) -> Option<&'static str> {
-    match r.as_ref().err().and_then(solidcraft_feature_shaft_spline::Refused::teeth_failure) {
+fn refused<T>(r: &crate::Result<T>) -> Option<&'static str> {
+    match r.as_ref().err().and_then(crate::Error::teeth_failure) {
         Some(TeethFailure::OutOfRange { what, .. }) => Some(*what),
         _ => None,
     }

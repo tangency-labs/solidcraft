@@ -11,8 +11,8 @@
 use crate::det;
 use std::f64::consts::{PI, TAU};
 
+use crate::Error;
 use crate::geom::{Outline, Seg, V2};
-use solidcraft_feature_shaft_spline::Refused;
 use solidcraft_feature_shaft_spline::{MAX_LENGTH, in_range};
 
 /// The shape of a bore.
@@ -76,8 +76,8 @@ pub struct Bore {
 /// into the hub beyond the bore, centred at the origin, the seat towards +y, every number
 /// checked: the diameter above 0, the width above 0 and smaller than the diameter, the depth
 /// above 0.
-pub fn key_seat(diameter: f64, width: f64, depth: f64) -> solidcraft_feature_shaft_spline::Result<Outline> {
-    let refuse = |f| Refused::teeth("gear::hub::key_seat", f);
+pub fn key_seat(diameter: f64, width: f64, depth: f64) -> crate::Result<Outline> {
+    let refuse = |f| Error::teeth("gear::hub::key_seat", f);
     let diameter = in_range("bore diameter", diameter, 0.0, MAX_LENGTH).map_err(refuse)?;
     let width = in_range("key width", width, 0.0, diameter.next_down()).map_err(refuse)?;
     let depth = in_range("key depth", depth, 0.0, MAX_LENGTH).map_err(refuse)?;
@@ -381,8 +381,8 @@ impl Default for Hardware {
 impl Hardware {
     /// Sets the bearing pocket for a bearing of outside diameter `outside_diameter` and width
     /// `width`, both checked above 0; nothing is set when one is refused.
-    pub fn set_bearing_size(&mut self, outside_diameter: f64, width: f64) -> solidcraft_feature_shaft_spline::Result<()> {
-        let refuse = |f| Refused::teeth("gear::hub::Hardware::set_bearing_size", f);
+    pub fn set_bearing_size(&mut self, outside_diameter: f64, width: f64) -> crate::Result<()> {
+        let refuse = |f| Error::teeth("gear::hub::Hardware::set_bearing_size", f);
         let od = in_range("bearing outside diameter", outside_diameter, 0.0, MAX_LENGTH).map_err(refuse)?;
         let w = in_range("bearing width", width, 0.0, MAX_LENGTH).map_err(refuse)?;
         self.bearing_od = od;
