@@ -135,3 +135,37 @@ pub struct Helix<'a> {
     /// With a law: spline walls joined across cylinder seams.
     pub continuous_flanks: bool,
 }
+
+/// A rigid motion a solid is carried along for its swept volume ([`crate::Modelling::swept_volume`]):
+/// a slide, a turn, or a screw, each at a steady rate from where the body is to where the motion
+/// ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SolidMotion {
+    /// A slide along a straight line by `by`, without turning.
+    Slide {
+        /// The move from start to end.
+        by: Vec3,
+    },
+    /// A turn by `angle` radians, right-handed about the line through `point` along `axis`,
+    /// short of a whole turn.
+    Turn {
+        /// A point on the axis.
+        point: Vec3,
+        /// The axis (any length but none).
+        axis: Vec3,
+        /// The turn, radians.
+        angle: f64,
+    },
+    /// A screw: a turn by `angle` radians (any number of turns) about the line through `point`
+    /// along `axis`, rising `rise` along it over the whole motion.
+    Screw {
+        /// A point on the axis.
+        point: Vec3,
+        /// The axis (any length but none).
+        axis: Vec3,
+        /// The turn, radians.
+        angle: f64,
+        /// The rise along the axis.
+        rise: f64,
+    },
+}

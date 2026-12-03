@@ -3,7 +3,6 @@
 //! faces, beads meeting at a vertex joined, and the refusals.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use solidcore::math::det;
 use solidcore_ops::bead::{beads, Joint};
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::{edge_faces_along, make_box, Body, Error, FitKind};
@@ -46,7 +45,7 @@ fn close(got: f64, want: f64) -> bool {
 fn segment_area(c: f64, h: f64) -> f64 {
     let h = h.abs();
     let r = (c * c / 4.0 + h * h) / (2.0 * h);
-    r * r * det::asin(c / (2.0 * r)) - (c / 2.0) * (r - h)
+    r * r * (c / (2.0 * r)).asin() - (c / 2.0) * (r - h)
 }
 
 #[test]
@@ -337,24 +336,12 @@ fn the_kernel_s_refusals_of_its_input_come_through_with_its_reasons() {
         faces: Some([web, base]),
     };
     for (joints, want) in [
-        (
-            vec![joint(0, e, [LEG, LEG]), joint(0, e, [LEG, LEG])],
-            "each edge is listed once",
-        ),
-        (
-            vec![joint(0, top, [LEG, LEG])],
-            "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge",
-        ),
-        (
-            vec![off],
-            "a bead's two faces are two different faces of its edge",
-        ),
+        (vec![joint(0, e, [LEG, LEG]), joint(0, e, [LEG, LEG])], "each edge is listed once"),
+        (vec![joint(0, top, [LEG, LEG])], "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge"),
+        (vec![off], "a bead's two faces are two different faces of its edge"),
     ] {
         let got = beads(&[&t], &joints, 0.0);
-        assert!(
-            matches!(got, Err(Error::Refused { reason, .. }) if reason == want),
-            "{want}: {got:?}"
-        );
+        assert!(matches!(got, Err(Error::Refused { reason, .. }) if reason == want), "{want}: {got:?}");
     }
     let got = beads(&[&t], &[joint(0, e, [1e-9, LEG])], 0.0);
     let Err(Error::BlendFailed {

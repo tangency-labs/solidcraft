@@ -582,7 +582,7 @@ type Split = Vec<Vec<(Cutter, Traced)>>;
 /// tool itself), so only over their overlap; a tool or cut the kernel can't make leaves the piece as it was. One piece
 /// left is a notch, in `made` as before; two or more, a split: the first from its line's drawn start stays in `made`,
 /// and the others come back in order along it, each with the tube cut at its start; a piece wholly inside the tool is
-/// gone, and so is one an earlier tube split off wholly past the member's line (it sticks out of the frame). The cut faces are named `overlap:<tube>:face:<k>`. Every override in `overrides` listed in `pending` (an
+/// gone, and so is one an earlier tube split off wholly past the member's line (it sticks out of the frame), unless every piece is. The cut faces are named `overlap:<tube>:face:<k>`. Every override in `overrides` listed in `pending` (an
 /// overlap's, [`overlap_overrides`]) must name two members that overlap.
 fn resolve_overlaps(
     made: &mut [Option<Traced>],
@@ -696,6 +696,7 @@ fn resolve_overlaps(
         }
         // A piece wholly past its line's start or end that an earlier tube split off is what a corner or a fit
         // built on through that tube and out of it: it sticks out of the frame, and is gone as one wholly inside is.
+        // When every piece lies past, all are kept: the member is never dropped whole this way.
         if pieces.len() > 1 && by.iter().any(|c| matches!(c, Cutter::Earlier(_))) {
             // Wholly before the line's start, or wholly past its end: nothing of it past the start towards the end,
             // or past the end back towards the start.
@@ -3277,12 +3278,12 @@ fn round_record(
     profile: &MemberProfile,
     at: Vec2,
     turn: f64,
-    path: &[solidcore_record::frame::PieceData],
+    path: &[solidcraft_feature_frames::frame_data::PieceData],
     straight_frame: Option<(Plane, f64)>,
 ) -> Result<Option<crate::frame_cope::RoundMember>> {
     use crate::frame_cope::{Bounds, RoundMember, Terminal};
-    use solidcore_record::frame::Segment;
-    use solidcraft_kernel::tube_cope;
+    use solidcraft_feature_frames::frame_data::Segment;
+    use solidcraft_feature_frames::tube_cope_route as tube_cope;
     let MemberProfile::Library { profile } = profile else { return Ok(None) };
     let frame::Profile::RoundTube { diameter, wall } = profile.resolve(|_, e, kind| val(vals, e, kind))? else { return Ok(None) };
     // An off-centre circular profile sweeps about a different centreline at a bend.
@@ -3308,15 +3309,15 @@ fn round_record(
         // Reuse the very plane extruded above: recomputing from the path and global turn
         // would lose both the Rotate step's seam direction and the profile-centre pivot.
         Some((plane, length)) => [plane, plane.offset(length)],
-        None => kernel::stock_terminal_planes(pieces, Vec2::ZERO, turn).map_err(|e| fail(&e))?,
+        None => solidcraft_feature_frames::frames_route::stock_terminal_planes(pieces, Vec2::ZERO, turn).map_err(|e| fail(&e))?,
     };
-    let start = match kernel::stock_line_length(first).map_err(|e| fail(&e))? {
+    let start = match solidcraft_feature_frames::frames_route::stock_line_length(first).map_err(|e| fail(&e))? {
         Some(length) => {
             Some(Terminal::new(tube_cope::terminal_at(&start_plane, length, false).map_err(|e| fail(&e))?, bounds.iter().skip(1).copied().collect()))
         }
         None => None,
     };
-    let end = match kernel::stock_line_length(last).map_err(|e| fail(&e))? {
+    let end = match solidcraft_feature_frames::frames_route::stock_line_length(last).map_err(|e| fail(&e))? {
         Some(length) => Some(Terminal::new(
             tube_cope::terminal_at(&end_plane, length, true).map_err(|e| fail(&e))?,
             bounds.iter().take(bounds.len().saturating_sub(1)).copied().collect(),
@@ -3404,7 +3405,7 @@ fn certify_stock(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st
                     return path_records.get(&id).cloned();
                 }
                 let (plane, length, _, _) = member_section(doc, vals, f, st, &id).ok()?;
-                let piece = kernel::stock_line(plane.origin, plane.offset(length).origin).ok()?;
+                let piece = solidcraft_feature_frames::frames_route::stock_line(plane.origin, plane.offset(length).origin).ok()?;
                 round_record(vals, profile, Vec2::ZERO, 0.0, &[piece], Some((plane, length))).ok().flatten()
             });
             (*index, record)

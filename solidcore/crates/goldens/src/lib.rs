@@ -45,7 +45,6 @@ mod operand_trim_rows;
 pub mod output;
 pub(crate) mod own_builder;
 pub(crate) mod own_reader;
-pub mod plan;
 pub mod rng;
 pub mod runner;
 pub mod script;
