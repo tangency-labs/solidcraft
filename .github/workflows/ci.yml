@@ -165,6 +165,8 @@ jobs:
     outputs:
       native: ${{ steps.paths.outputs.native }}
       windows: ${{ steps.paths.outputs.windows }}
+      # File Explorer COM tests (#8034): on changes to the handler, its design reader or this workflow; nightly too.
+      explorer: ${{ steps.paths.outputs.explorer }}
       # The GPU path tests run (see the rule where it is computed). The job's `if` and the `ci` job's check both read this, so they cannot disagree.
       gpu: ${{ steps.paths.outputs.gpu }}
       full: ${{ steps.paths.outputs.full }}
@@ -231,6 +233,7 @@ jobs:
         run: |
           native=false
           windows=false
+          explorer=false
           gpu_paths=false
           deps=false
           wasm=false
@@ -257,13 +260,15 @@ jobs:
           # glue, the vendored egui, winit (its Windows event loop builds only there),
           # the title bar's hit test (the window chrome and the app bar's title-bar module, which
           # the app's Windows-only window procedure answers from), their scripts, the control
-          # server (its refusals, #10967), or a lockfile change that moves the graphics stack
+          # server (its refusals, #10967), the File Explorer thumbnail handler and the design reader
+          # it uses (its COM test, #8034), or a lockfile change that moves the graphics stack
           # (wgpu, naga, egui, winit, windows). Pull requests and merge groups share it.
           windows_paths() {
             while IFS= read -r -d '' path; do
               case "$path" in
                 crates/gpu/*|crates/window-gpu/*|crates/ui-kit/src/window_chrome*|crates/ui-egui/src/titlebar.rs|vendor/winit/*|apps/solidcraft/*|crates/ui-egui/src/gpu.rs|vendor/egui/*|crates/control/src/server.rs) windows=true ;;
                 tools/windows-*.ps1|.github/workflows/ci.yml|rust-toolchain*|.cargo/*) windows=true ;;
+                apps/solidcraft-explorer/*|crates/design-preview/*) windows=true ;;
               esac
             done < "$1"
             if [ "$windows" = false ] && grep -qxz 'Cargo.lock' "$1" \
@@ -271,6 +276,15 @@ jobs:
                 | grep -Eq '^[ +-]name = "(wgpu[a-z_-]*|naga|egui[a-z_-]*|eframe|winit|windows[a-z_-]*|d3d12)"'; then
               windows=true
             fi
+          }
+          # Whether the NUL-separated paths in $1 reach the File Explorer thumbnail handler's COM
+          # tests (#8034): the handler, the design reader it uses, or this workflow.
+          explorer_paths() {
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                apps/solidcraft-explorer/*|crates/design-preview/*|.github/workflows/ci.yml) explorer=true ;;
+              esac
+            done < "$1"
           }
           # Whether the NUL-separated paths in $1 are render code: the render crate, the path
           # tracer and its shaders in the GPU crate, the render workspace UI, the render assets.
@@ -426,6 +440,7 @@ jobs:
             # the nightly runs it whatever changed. A group that can't be compared runs it.
             if git diff --no-renames --name-only -z "$GROUP_BASE_SHA...$GROUP_HEAD_SHA" > "$RUNNER_TEMP/ci-paths"; then
               windows_paths "$RUNNER_TEMP/ci-paths" "$GROUP_BASE_SHA...$GROUP_HEAD_SHA"
+              explorer_paths "$RUNNER_TEMP/ci-paths"
               gpu_paths "$RUNNER_TEMP/ci-paths"
               deps_wasm_paths "$RUNNER_TEMP/ci-paths"
               solidcore_paths "$RUNNER_TEMP/ci-paths"
@@ -436,16 +451,18 @@ jobs:
               fi
             else
               windows=true
+              explorer=true
               gpu_paths=true
               deps=true
               wasm=true
               solidcore=true
             fi
-            echo "windows=$windows gpu_paths=$gpu_paths deps=$deps wasm=$wasm solidcore=$solidcore for $GROUP_BASE_SHA...$GROUP_HEAD_SHA"
+            echo "windows=$windows explorer=$explorer gpu_paths=$gpu_paths deps=$deps wasm=$wasm solidcore=$solidcore for $GROUP_BASE_SHA...$GROUP_HEAD_SHA"
           elif [ "$EVENT_NAME" != pull_request ]; then
             # The nightly run and Run workflow: everything, Windows included.
             native=true
             windows=true
+            explorer=true
             gpu_paths=true
             # Run workflow (a fork's full run too) checks SolidCore as the merge queue does.
             if [ "$EVENT_NAME" = workflow_dispatch ]; then solidcore=true; fi
@@ -456,6 +473,7 @@ jobs:
             git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/ci-paths"
             # Computed as for a merge group, then turned off below (the fast lane).
             windows_paths "$RUNNER_TEMP/ci-paths" "$BASE_SHA...$HEAD_SHA"
+            explorer_paths "$RUNNER_TEMP/ci-paths"
             # The advisories run on the pull request itself (it builds nothing of ours: about two minutes, most of it installing cargo-deny);
             # the wasm build and browser smoke wait for the merge queue (and the nightly), so pull
             # request CI stays fast.
@@ -587,6 +605,7 @@ jobs:
             echo "native=$native"
             echo "gpu=$gpu"
             echo "windows=$windows"
+            echo "explorer=$explorer"
             echo "oracle=$oracle"
             echo "python=$python"
             echo "typescript=$typescript"
@@ -1560,6 +1579,18 @@ jobs:
       # On Windows a reset loses the reply sent before it, so only here does this test see one (#10967).
       - name: Control channel refusals on Windows
         run: cargo test -p solidcraft-control --profile ci --locked -- server::tests::a_connection_past_the_limit_reads_why
+      # The File Explorer thumbnail handler through COM, called as File Explorer calls it, in both
+      # architectures a 64-bit runner can load (#8034). Nothing is registered: the test loads the
+      # DLL that cargo test builds beside it. They run only when a change reaches the handler, its
+      # design reader or this workflow.
+      - name: File Explorer thumbnails through COM (x64)
+        if: needs.changes.outputs.explorer == 'true'
+        run: cargo test -p solidcraft-explorer --profile ci --locked
+      - name: File Explorer thumbnails through COM (x86)
+        if: needs.changes.outputs.explorer == 'true'
+        run: |
+          rustup target add i686-pc-windows-msvc
+          cargo test -p solidcraft-explorer --profile ci --locked --target i686-pc-windows-msvc
       - name: Build the app
         run: cargo build -p solidcraft --profile ci --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
