@@ -358,10 +358,15 @@ fn stored_plane(d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
 
 /// The pick the dialog's arrow sits on: the first, or for a fillet or chamfer reopened from a
 /// click on one of its faces (Press Pull), its edge nearest the click, at the point on it nearest
-/// the click (#4986).
+/// the click (#4986). Plane at Angle with Plane empty, where a sketch line (#17274) or a body
+/// edge (#20233) alone places the plane: the axis, so the angle box stands beside it.
 fn anchor_item(app: &SolveApp, d: &Dialog) -> Option<Sel> {
     let items = &d.inputs.first()?.items;
-    let first = items.first()?.clone();
+    let first = match items.first() {
+        Some(first) => first.clone(),
+        None if matches!(d.kind, Kind::AnglePlane { .. }) => d.inputs.get(1)?.items.first()?.clone(),
+        None => return None,
+    };
     let (Some(hint), Kind::Fillet { .. }) = (d.anchor_hint, &d.kind) else { return Some(first) };
     let st = crate::open_meshing::session_world(&app.session);
     let nearest = items
@@ -3240,18 +3245,28 @@ struct AngleTurn {
 /// plane or a construction plane by name, the axis a picked axis, a sketch line or an edge.
 /// A face as the base is captured by the engine in the authoring frame, so the square the
 /// preview draws is not one the handle can stand on: the angle box types the angle instead.
+/// With Plane empty, a sketch line alone places the plane (#17274): it turns from the plane
+/// through the line square to the line's sketch ([`one_line_turn`]).
 fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
     let Kind::AnglePlane { angle, direction_only, through_axis } = &d.kind else { return None };
-    // "Through the axis" moves the plane onto the axis first, so the square the preview draws
-    // is not the base's: the angle box types the angle, as for a face base.
-    if *through_axis && !*direction_only {
-        return None;
-    }
-    let base = d.inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
-        Sel::Plane { name } => crate::dialogs::plane_by_name(&app.session, name),
-        _ => None,
-    })?;
-    let (axis_origin, axis_dir) = crate::dialogs::angle_axis(app, d)?;
+    let (base, (axis_origin, axis_dir)) = if crate::dialogs::one_line_angle_plane(&app.session, d) {
+        // Use axis direction only needs a plane to project the axis onto: the command refuses it.
+        if *direction_only {
+            return None;
+        }
+        one_line_turn(app, d)?
+    } else {
+        // "Through the axis" moves the plane onto the axis first, so the square the preview draws
+        // is not the base's: the angle box types the angle, as for a face base.
+        if *through_axis && !*direction_only {
+            return None;
+        }
+        let base = d.inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
+            Sel::Plane { name } => crate::dialogs::plane_by_name(&app.session, name),
+            _ => None,
+        })?;
+        (base, crate::dialogs::angle_axis(app, d)?)
+    };
     // "Use axis direction only": the plane turns about a line in the base plane, through the
     // pivot (the base's own origin when none is picked), as the engine reads it.
     let (pivot, dir) = if *direction_only {
@@ -3279,6 +3294,23 @@ fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
     let centre = pivot + dir * (p - pivot).dot(dir);
     let e1 = (p - centre) / radius;
     Some(AngleTurn { centre, e1, e2: dir.cross(e1), axis: dir, radius, angle: rad })
+}
+
+/// Plane at Angle from one sketch line (#17274): the plane it turns from and the axis it turns
+/// about, read as the saved plane reads them (`PlaneRef::from_one_line`): at 0 degrees the plane
+/// goes through the line square to the line's sketch, and it turns about the line, pointing as
+/// a model edge does.
+fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcore_record::Plane, (Vec3, Vec3))> {
+    use solidcraft_engine::doc::construct::{GeoRef, model_axis_in, sketch_line_plane};
+    let pick = d.inputs.get(1)?.items.first()?;
+    let Sel::SketchCurve { id, sketch } = pick else { return None };
+    let sketch = sketch.or_else(|| crate::dialogs::picks_sketch(app, std::slice::from_ref(pick), None))?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let line = GeoRef::SketchCurve { sketch, curve: id.clone() };
+    let axis = model_axis_in(Some(&app.session.doc), &st, &line, 0).ok()?;
+    let square = solidcraft_engine::doc::PlaneRef::Perpendicular { plane: Box::new(sketch_line_plane(&st, &line).ok()?), line: Box::new(line) };
+    let base = app.session.doc.resolve_plane_in(&Default::default(), &square, 0, 0, Some(&st)).ok()?;
+    Some((base, axis))
 }
 
 /// The point the Plane at Angle dialog takes as the pivot, in world coordinates.

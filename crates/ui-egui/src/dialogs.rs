@@ -12560,6 +12560,50 @@ mod refused_ok_tests {
         assert!(!preview.scene.xray.is_empty(), "the preview contains the translucent construction plane");
     }
 
+    /// #17274: a sketch line alone, Plane left empty, previews the tilted plane as a picked plane
+    /// and axis do: the plane through the line, square to its sketch at 0 degrees, drawn see-through.
+    #[test]
+    fn one_sketch_line_builds_the_tilted_preview_plane() {
+        let mut session = Session::default();
+        let sketch = session.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        session.execute("sketch.line", &json!({"points":[[0,0],[30,0]],"ids":["hinge"]})).unwrap();
+        session.execute("sketch.finish", &json!({})).unwrap();
+        let app = SolveApp::new(session, Default::default());
+        let mut dialog = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
+        dialog.inputs[1].items = vec![Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) }];
+        assert!(dialog.previews());
+        let commands = preview_commands(&app, &dialog).expect("the sketch line alone forms a command");
+        let sent = json!({"axis": {"sketch": sketch, "curve": "hinge"}, "angle": "45 deg", "direction_only": false});
+        assert_eq!(commands.first().map(|(_, params)| params.clone()), Some(sent));
+        // Square to XY through the line at 0 degrees, turned 45 degrees about +X: the plane's
+        // own axes are X and (0, -1, 1)/sqrt 2, so its normal is (0, -1, -1)/sqrt 2.
+        let r = std::f64::consts::FRAC_1_SQRT_2;
+        let preview = app.session.preview(&commands).expect("the plane previews");
+        let new: Vec<_> = preview.after.construct.iter().filter(|c| !preview.before.construct.contains(c)).collect();
+        let [construct] = new.as_slice() else { panic!("one new plane: {new:?}") };
+        let solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) = construct.geom else { panic!("{construct:?}") };
+        assert!(plane.origin.len() < 1e-9 && plane.normal().dist(Vec3::new(0.0, -r, -r)) < 1e-9, "{plane:?}");
+        let colors = crate::preview::Colors {
+            body: [1; 4],
+            added: [2; 4],
+            new_body: [3; 4],
+            removed: [4; 4],
+            lost: [6; 4],
+            selected: [7; 4],
+            mirrored: [6; 4],
+            edge: [5; 4],
+            ghost: false,
+            tint_new: true,
+            cut_tint: true,
+            replaced_ghost: true,
+            glass_new: false,
+            wireframe: false,
+        };
+        let built = crate::preview::compute(&app.session, &commands, colors).expect("the tilted plane previews");
+        // Two triangles of the 20 mm square, drawn see-through as the plane from a base is.
+        assert_eq!(built.scene.xray.len(), 6 * crate::gpu::TRI_SIZE, "the preview contains the translucent construction plane");
+    }
+
     /// #20233: with only a body edge picked as the axis, Plane at Angle makes its plane without a
     /// reference plane (the command measures from a flat face along the edge); with neither a plane
     /// nor an edge it still asks for a plane.
