@@ -249,7 +249,11 @@ fn keep_whole(
             ..RepairReport::default()
         },
     });
+    // The held pieces over corners of their own, after the repaired mesh's.
     let mut at: HashMap<u32, u32> = HashMap::new();
+    let mut held_points: Vec<V3> = Vec::new();
+    let mut held_tris: Vec<Tri> = Vec::new();
+    let base = mesh.positions.len();
     for t in held.iter().filter_map(|i| triangles.get(*i)) {
         let mut out = [0; 3];
         for (slot, corner) in out.iter_mut().zip(t) {
@@ -257,22 +261,33 @@ fn keep_whole(
             *slot = match at.get(&corner) {
                 Some(id) => *id,
                 None => {
-                    let id = u32::try_from(mesh.positions.len()).map_err(|_| RepairError::Limit)?;
+                    let id =
+                        u32::try_from(base + held_points.len()).map_err(|_| RepairError::Limit)?;
                     let point = positions.get(corner as usize).ok_or(RepairError::Invalid)?;
-                    mesh.positions.push(*point);
+                    held_points.push(*point);
                     at.insert(corner, id);
                     id
                 }
             };
         }
-        mesh.triangles.push(out);
+        held_tris.push(out);
     }
+    // Each held piece turned to look out on its own: not through [`outward`], whose weld would
+    // make the needle's close corners one again and take its facets out. The repaired mesh
+    // was turned out already.
+    let base = u32::try_from(base).map_err(|_| RepairError::Limit)?;
+    let mut local: Vec<Tri> = held_tris
+        .iter()
+        .map(|t| t.map(|c| c.saturating_sub(base)))
+        .collect();
+    difference::orient(&held_points, &mut local).map_err(|_| RepairError::Invalid)?;
+    mesh.positions.extend(held_points);
+    mesh.triangles
+        .extend(local.iter().map(|t| t.map(|c| c.saturating_add(base))));
+    // The report of the mesh as it comes back.
     let uses = edge_uses(&mesh.triangles);
     report.open_edges = uses.values().filter(|n| **n == 1).count();
     report.crowded_edges = uses.values().filter(|n| **n > 2).count();
-    if report.closed() {
-        mesh = outward(&mesh).map_err(|_| RepairError::Invalid)?;
-    }
     report.triangles_after = mesh.triangles.len();
     Ok(Repaired { mesh, report })
 }
@@ -331,7 +346,7 @@ fn attempt(
     // A piece closed as given that the weld takes out whole (a needle shorter than
     // [`SAME_CORNER`]: the weld drops two of its facets and the other two are then the same
     // facet each way, both dropped) is held out and the rest repaired again.
-    let lost = lost_to_map(triangles, &given.members, &|c| {
+    let lost = lost_to_map(positions, &points, triangles, &given.members, &|c| {
         became.get(c as usize).copied().unwrap_or(c)
     });
     if !lost.is_empty() {
@@ -392,7 +407,7 @@ fn attempt(
         // piece is followed by its own facets, so no other piece can make up for it.
         let closed_before = closed_pieces(&points, &tris_before);
         let to = |c: u32| merged.get(&c).copied().unwrap_or(c);
-        if !lost_to_map(&tris_before, &closed_before.members, &to).is_empty() {
+        if !lost_to_map(&points, &points, &tris_before, &closed_before.members, &to).is_empty() {
             (tris, report) = (tris_before, report_before);
             break;
         }
@@ -1651,7 +1666,9 @@ fn weld_refused(why: &Refusal) -> RepairError {
     }
 }
 
-/// The closed pieces of some triangles (every edge of a piece has two of them).
+/// The closed pieces of some triangles (every edge of a piece has two of them) that enclose
+/// something: a sheet doubled onto its own back (a fin of no thickness, flat or bent) is closed
+/// too, but encloses nothing beyond rounding, and the repair takes it out on purpose.
 struct Closed {
     /// The triangles of each piece, by index.
     members: Vec<Vec<usize>>,
@@ -1660,9 +1677,28 @@ struct Closed {
 fn closed_pieces(points: &[V3], tris: &[Tri]) -> Closed {
     let piece = pieces(tris);
     let measured = measure(points, tris, &piece);
+    // The largest coordinate of each piece, about which its volume is rounded.
+    let mut size: BTreeMap<usize, f64> = BTreeMap::new();
+    for (t, of) in tris.iter().zip(&piece) {
+        let largest = t
+            .iter()
+            .filter_map(|c| points.get(*c as usize))
+            .flatten()
+            .fold(0.0, |m: f64, x| m.max(x.abs()));
+        let slot = size.entry(*of).or_default();
+        *slot = slot.max(largest);
+    }
+    // A piece encloses something when its volume is more than rounding can make of a sheet's:
+    // [`ROUNDING`] units in the last place of its largest coordinate, over its area.
+    let solid = |of: &usize| {
+        measured.get(of).is_some_and(|p| {
+            let size = size.get(of).copied().unwrap_or(0.0);
+            !p.open && p.volume.abs() > ROUNDING * f64::EPSILON * size * p.area
+        })
+    };
     let mut found: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (index, of) in piece.iter().enumerate() {
-        if measured.get(of).is_some_and(|p| !p.open) {
+        if solid(of) {
             found.entry(*of).or_default().push(index);
         }
     }
@@ -1679,11 +1715,17 @@ fn closed_pieces(points: &[V3], tris: &[Tri]) -> Closed {
 /// still apart, and it is the copy [`drop_doubles`] keeps (the first that looks the way the
 /// copies over its corners come to). Each facet is followed from the piece it was given in, so
 /// no other piece's facet, however its corners are moved or wherever it comes in the facets,
-/// can stand in for a piece that is gone. A piece needs four facets of its own left to enclose
-/// anything.
+/// can stand in for a piece that is gone. A piece needs four facets of its own left, and at
+/// least half the volume it enclosed over `before`, now over `after`, the same way round.
 ///
 /// One pass over the facets and one over the pieces' facets: the work grows with the facets.
-fn lost_to_map(tris: &[Tri], members: &[Vec<usize>], to: &dyn Fn(u32) -> u32) -> Vec<usize> {
+fn lost_to_map(
+    before: &[V3],
+    after: &[V3],
+    tris: &[Tri],
+    members: &[Vec<usize>],
+    to: &dyn Fn(u32) -> u32,
+) -> Vec<usize> {
     if members.is_empty() {
         return Vec::new();
     }
@@ -1728,17 +1770,46 @@ fn lost_to_map(tris: &[Tri], members: &[Vec<usize>], to: &dyn Fn(u32) -> u32) ->
             }
         }
     }
-    // Fewer than four facets enclose nothing: a piece left with fewer is gone too (what is
-    // left of it is an open scrap, which the pass takes out as debris).
+    // The volume a piece's facets enclose about `origin`, over `points`, each corner `c` taken
+    // as `name(c)`. A closed piece stays a closed chain of facets when its corners move (a
+    // facet two of whose corners become one encloses nothing), so this is the volume it holds
+    // after the map, whatever other pieces it comes to touch.
+    let enclosed = |facets: &[usize], points: &[V3], name: &dyn Fn(u32) -> u32, origin: V3| {
+        facets
+            .iter()
+            .filter_map(|i| tris.get(*i))
+            .map(|t| {
+                let [Some(a), Some(b), Some(c)] = t.map(|x| points.get(name(x) as usize)) else {
+                    return 0.0;
+                };
+                dot(sub(*a, origin), cross(sub(*b, origin), sub(*c, origin))) / 6.0
+            })
+            .sum::<f64>()
+    };
     members
         .iter()
         .enumerate()
         .filter(|(_, facets)| {
-            facets
+            // Fewer than four facets enclose nothing: a piece left with fewer is gone too (what
+            // is left of it is an open scrap, which the pass takes out as debris).
+            let own = facets
                 .iter()
                 .filter(|i| kept.get(**i).copied().unwrap_or(false))
-                .count()
-                < 4
+                .count();
+            // A piece flattened (its far corners moved onto near ones, its facets left in
+            // pairs over the same plane) keeps its facets and loses what they enclose. The
+            // map moves no corner farther than [`FOLD_MOVE`], so a piece that was a solid keeps
+            // most of its volume; one left with less than half of it, or turned inside out,
+            // was not a solid at this scale and is held as given.
+            let origin = facets
+                .first()
+                .and_then(|i| tris.get(*i))
+                .and_then(|t| before.get(t[0] as usize))
+                .copied()
+                .unwrap_or([0.0; 3]);
+            let was = enclosed(facets, before, &|c| c, origin);
+            let is = enclosed(facets, after, to, origin);
+            own < 4 || !(is * was > 0.0 && is.abs() >= was.abs() / 2.0)
         })
         .map(|(p, _)| p)
         .collect()

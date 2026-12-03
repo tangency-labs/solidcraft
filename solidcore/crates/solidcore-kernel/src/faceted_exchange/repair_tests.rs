@@ -1149,10 +1149,16 @@ fn a_closed_piece_is_followed_by_its_own_facets_through_a_merge() {
     triangles.extend([[8, 10, 9], [8, 9, 11], [8, 11, 10], [9, 10, 11]]);
     let closed = closed_pieces(&points, &triangles);
     assert_eq!(closed.members.len(), 2);
-    let lost = lost_to_map(&triangles, &closed.members, &|c| if c == 9 { 8 } else { c });
+    let lost = lost_to_map(&points, &points, &triangles, &closed.members, &|c| {
+        if c == 9 {
+            8
+        } else {
+            c
+        }
+    });
     assert_eq!(lost.len(), 1);
     assert_eq!(closed.members[lost[0]], vec![12, 13, 14, 15]);
-    assert!(lost_to_map(&triangles, &closed.members, &|c| c).is_empty());
+    assert!(lost_to_map(&points, &points, &triangles, &closed.members, &|c| c).is_empty());
 }
 
 /// The needle of `a_needle_whose_collapse_would_double_a_facet_stays` with its short edge
@@ -1282,6 +1288,38 @@ fn a_loose_facet_the_weld_lays_on_a_needle_s_facet_does_not_stand_in_for_it() {
             "the needle's facet {t:?} is gone"
         );
     }
+}
+
+#[test]
+fn a_piece_the_weld_flattens_is_kept_as_given() {
+    // A box 0.5 µm high whose top facets are given as [4, 5, 7] and [5, 6, 7]: the weld lays
+    // each top corner on the bottom one below it, and the four facets of the sides that stay
+    // pair up over the bottom's plane, each edge with two of them, enclosing nothing. The box
+    // encloses 0.0005 mm³ as given; it is kept as given, not flattened away.
+    let (points, mut triangles) = cuboid([0.0; 3], [1.0, 1.0, 0.0005]);
+    triangles[2] = [4, 5, 7];
+    triangles[3] = [5, 6, 7];
+    let whole = volume(&points, &triangles);
+    assert!((whole - 0.0005).abs() < 1e-12, "{whole}");
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 0.0005, 1e-12);
+    assert_eq!(r.mesh.triangles.len(), 12, "{:?}", r.report);
+}
+
+#[test]
+fn a_kept_needle_is_not_welded_again_when_turned_out() {
+    // The needle of `a_closed_needle_shorter_than_the_weld_is_kept_beside_a_box`, given inside
+    // out: turning it out must not weld its 0.5 µm edge again.
+    let (points, mut triangles) = needle(0.0005);
+    let whole = volume(&points, &triangles);
+    for t in &mut triangles {
+        t.swap(1, 2);
+    }
+    let r = repaired(&points, &triangles);
+    assert!(r.report.closed(), "{:?}", r.report);
+    assert_solid(&r, whole, 1e-15);
+    assert_eq!(r.mesh.triangles.len(), 4, "{:?}", r.report);
+    assert_eq!(r.report.triangles_after, 4);
 }
 
 #[test]
