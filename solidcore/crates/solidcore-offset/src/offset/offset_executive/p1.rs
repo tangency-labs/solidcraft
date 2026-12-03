@@ -1463,7 +1463,13 @@ impl OffsetExecutive {
                 &mut delete_faces,
             )?;
         }
-        self.inverted_cell_faces(kernel, original, result, &mut original_cache, &mut delete_faces)?;
+        self.inverted_cell_faces(
+            kernel,
+            original,
+            result,
+            &mut original_cache,
+            &mut delete_faces,
+        )?;
         // All candidates are gathered in first-seen order, without duplicates.
         Ok(Some(delete_faces))
     }
@@ -1471,15 +1477,16 @@ impl OffsetExecutive {
     /// Not upstream (#25013): the faces of the cells the merge keeps on the wrong side of an
     /// inset, at an edge of more than two faces. Where a face's offset splits (a band
     /// between two sides whose insets meet again across it), the pieces of the sides past the
-    /// line where they now meet and the band's piece between them bound a cell outside the
-    /// inset, a few thousandths of a millimetre across: its edges lie about the wall from the
+    /// line where they now meet bound a cell outside the inset, a few thousandths of a
+    /// millimetre across: its edges lie about the wall from the
     /// input, so the distance test above keeps them, and the cell's faces meet the sides'
     /// faces along that line. A face of the inset has one side at least the wall inside the
     /// input; one of such a cell has neither: each side is nearer the input's boundary than the
     /// wall. Each face at an edge of more than two faces is tested so, at a point within it
-    /// (the middle of its edges' middles) a step either side along its normal; then the faces
-    /// those leave as the only face along an edge go with them. Faces of more than two faces'
-    /// edges only, so an offset whose edges each have two faces is as before.
+    /// (the middle of its edges' middles) a step either side along its normal. (The band's
+    /// piece between them is gone before the merge: `crossing_loops` keeps only the pieces of
+    /// its loop that wind the right way.) Faces of more than two faces' edges only, so an
+    /// offset whose edges each have two faces is as before.
     ///
     /// # Errors
     ///
@@ -1553,32 +1560,6 @@ impl OffsetExecutive {
         }
         if excess.is_empty() {
             return Ok(());
-        }
-        // the faces they leave as the only face along an edge (the band's piece between
-        // them), until none is left so; each round takes at least one face
-        let all_faces = crate::topology::brep::p1::faces(result, None)?;
-        for _ in 0..all_faces.len() {
-            let mut more = Vec::new();
-            for &g in &all_faces {
-                if excess.contains(&g) || delete_faces.contains(&g) {
-                    continue;
-                }
-                for e in crate::topology::face::p4::edges(result, g, None, false, None)? {
-                    let others: Vec<FaceId> = edge::faces(result, e, None)?
-                        .into_iter()
-                        .filter(|f| *f != g && !excess.contains(f))
-                        .collect();
-                    let had: usize = edge::faces(result, e, None)?.len();
-                    if others.is_empty() && had > 1 {
-                        more.push(g);
-                        break;
-                    }
-                }
-            }
-            if more.is_empty() {
-                break;
-            }
-            excess.extend(more);
         }
         for f in excess {
             if !delete_faces.contains(&f) {
@@ -4206,7 +4187,7 @@ fn face_middle(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Vec3>> {
     for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
         let primary = present(eu::primary_edgeuse(b, e)?, EDGE_NO_EDGEUSE)?;
         let point = eu3::normalized_evaluate(k, b, primary, 0.5, false, false, true)?.point;
-        sum = sum + point;
+        sum += point;
         count += 1.0;
     }
     if count == 0.0 {

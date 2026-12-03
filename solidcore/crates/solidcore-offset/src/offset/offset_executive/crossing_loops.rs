@@ -298,6 +298,11 @@ struct CrossingInputs<'a> {
     /// to the angle tolerance, but passing through each other there, cross
     /// ([`crossed_again_apart`]).
     shallow_crossings: bool,
+    /// (not upstream, #25013) a face of one loop no edge's trim marked inverted: only clear
+    /// crossings of its loop with itself are taken; where it touches itself, runs along
+    /// itself or crosses at a vertex of the loop, the face is left as it is (no crossing),
+    /// not refused.
+    only_clear_crossings: bool,
 }
 
 /// (not upstream, solidcraft#18301) Whether contact `c` (at `p`) of two loops that pass
@@ -465,6 +470,9 @@ fn cut_at_crossings_refusing_touch(
                     }
                 }
                 if solution.solution_type != SolutionType::SingleValue {
+                    if inp.only_clear_crossings {
+                        return Ok(0);
+                    }
                     return Err(walls_touch(WallContact::RunAlong));
                 }
                 contacts.push(LoopContact {
@@ -516,6 +524,9 @@ fn cut_at_crossings_refusing_touch(
                 && !loop_turns_back_at(&dirs_a, &dirs_b, normal)?
                 && crossed_again_apart(kernel, b, inp, &contacts, c, p_a)?)
         {
+            if inp.only_clear_crossings {
+                return Ok(0);
+            }
             return Err(walls_touch(WallContact::Touch));
         }
     }
@@ -534,6 +545,9 @@ fn cut_at_crossings_refusing_touch(
             || p_b.distance(vertex_point(b, edge::start_vertex(b, e_b)?)?) <= tol_3d
             || p_b.distance(vertex_point(b, edge::end_vertex(b, e_b)?)?) <= tol_3d
         {
+            if inp.only_clear_crossings {
+                return Ok(0);
+            }
             return Err(unresolved(LoopCrossing::AtLoopVertex));
         }
         at_mut(cuts, c.a)?.push((c.t_a, num_crossings));
@@ -1184,10 +1198,12 @@ impl OffsetExecutive {
             return Ok(());
         }
         // (not upstream) only a face with an edge whose offset is inverted turns inside
-        // out (`TrimmedEdge`); every other face of one loop is left as it is
-        if one_loop && !self.inverted_faces.contains(&f) {
-            return Ok(());
-        }
+        // out as a whole (`TrimmedEdge`). (#25013) A face of one loop whose loop crosses
+        // itself is resolved too: where the offsets of the faces on two sides of a band meet
+        // again across it, the band's two edges with them cross, and its offset is the
+        // pieces of the loop between the crossings that wind the right way. A face of one
+        // loop that is neither is left as it is (below, where its loop crosses nowhere).
+        let inverted_edge = self.inverted_faces.contains(&f);
 
         // Every edge use, in loop order, with its UV trim curve.
         let mut loop_of: Vec<usize> = Vec::new();
@@ -1234,6 +1250,7 @@ impl OffsetExecutive {
                 // (solidcraft#18301) only the local operation cuts walls that pass through
                 // each other at a crossing (`cut_passing_walls`)
                 shallow_crossings: !one_loop && self.operation() == OffsetOperation::LocalOperation,
+                only_clear_crossings: one_loop && !inverted_edge,
                 uv_tol,
             },
             &mut cuts,
@@ -1242,6 +1259,7 @@ impl OffsetExecutive {
             // (not upstream) a loop crossing nowhere bounds the face unless it winds round
             // the other way: the whole face turned inside out
             let inverted = one_loop
+                && inverted_edge
                 && face3::compute_loop_orientation(kernel, b, f, *at(&loops, 0)?, None, false)?
                     == OrientType::Opposite;
             if !inverted {
