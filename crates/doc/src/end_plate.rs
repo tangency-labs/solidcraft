@@ -71,6 +71,11 @@ pub struct Plate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(length = "Hole Diameter")]
     pub hole: Option<Expr>,
+    /// The Hole Edge Limit: the least distance from a hole's edge to the plate's edge. A rule for
+    /// editing and the checks; it changes no geometry. None: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Hole Edge Limit")]
+    pub edge_limit: Option<Expr>,
     pub chamfer: Chamfers,
 }
 
@@ -123,7 +128,8 @@ pub struct Variant {
 
 impl crate::walk::Walk for Variant {}
 
-/// A plate's numbers, evaluated (mm). `ch` = [corner, top, bottom, hole_top, hole_bottom].
+/// A plate's numbers, evaluated (mm). `ch` = [corner, top, bottom, hole_top, hole_bottom];
+/// `limit` the Hole Edge Limit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlateNums {
     pub x0: f64,
@@ -133,6 +139,7 @@ pub struct PlateNums {
     pub t: f64,
     pub hole: f64,
     pub slot: f64,
+    pub limit: f64,
     pub ch: [f64; 5],
 }
 
@@ -174,12 +181,12 @@ fn hole_loop(a: Vec2, b: Vec2, r: f64) -> Loop2 {
 /// The plate as a region in plate coordinates: its outline with 45° corner chamfers of `ch[0]`
 /// (counter-clockwise), less a round hole of diameter `hole` at each of `holes`, or a slot
 /// `slot` long centre to centre (clockwise). Refuses a plate under 1 mm across, a corner
-/// chamfer over half its shorter side, more than [`MAX_HOLES`] holes, and holes that cross the
+/// chamfer over half its shorter side, a negative Hole Edge Limit, more than [`MAX_HOLES`] holes, and holes that cross the
 /// plate's edge or each other, naming them by number from 1.
 pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
     let invalid = DocError::Invalid;
     let sane = |v: &f64| v.is_finite() && v.abs() <= 1e6;
-    if ![p.x0, p.x1, p.y0, p.y1, p.hole, p.slot].iter().chain(&p.ch).all(sane) || !holes.iter().all(|h| sane(&h.x) && sane(&h.y)) {
+    if ![p.x0, p.x1, p.y0, p.y1, p.hole, p.slot, p.limit].iter().chain(&p.ch).all(sane) || !holes.iter().all(|h| sane(&h.x) && sane(&h.y)) {
         return Err(invalid("the plate's sizes and hole positions must be finite numbers of at most 1000000 mm".into()));
     }
     let (w, h) = (p.x1 - p.x0, p.y1 - p.y0);
@@ -201,6 +208,9 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
     }
     if p.hole <= 0.0 {
         return Err(invalid("the hole diameter must be more than 0".into()));
+    }
+    if p.limit < 0.0 {
+        return Err(invalid("the Hole Edge Limit can't be negative".into()));
     }
     let slot = if p.slot.abs() < TOL { 0.0 } else { p.slot };
     if slot < 0.0 {
@@ -492,7 +502,7 @@ pub fn clearance(bolt: f64) -> f64 {
 }
 
 /// A plate's numbers: its outline, thickness and chamfers, its hole (none: the bolt's
-/// [`clearance`]) and `slot`.
+/// [`clearance`]), its Hole Edge Limit (none: 0) and `slot`.
 pub fn nums(vals: &BTreeMap<String, Value>, plate: &Plate, bolt: &Expr, slot: &Expr) -> Result<PlateNums> {
     let len = |e: &Expr| crate::eval::val(vals, e, Kind::Length);
     let c = &plate.chamfer;
@@ -507,6 +517,7 @@ pub fn nums(vals: &BTreeMap<String, Value>, plate: &Plate, bolt: &Expr, slot: &E
             None => clearance(len(bolt)?),
         },
         slot: len(slot)?,
+        limit: plate.edge_limit.as_ref().map(len).transpose()?.unwrap_or(0.0),
         ch: [len(&c.corner)?, len(&c.top)?, len(&c.bottom)?, len(&c.hole_top)?, len(&c.hole_bottom)?],
     })
 }
@@ -723,8 +734,8 @@ pub struct Check {
     pub text: String,
 }
 
-/// A plate type's placeholder checks, with `bolt` as d: edge distances under 1.5d, spacing under
-/// 2.5d, holes that cut into the steel of `section` (the end plate's projected section, as
+/// A plate type's placeholder checks, with `bolt` as d: edge distances under 1.5d, holes nearer the
+/// edge than the plate's Hole Edge Limit, spacing under 2.5d, holes that cut into the steel of `section` (the end plate's projected section, as
 /// [`EndFrame::section`]), chamfers that don't fit and a plate that doesn't cover the section.
 /// The face plate's lines follow, prefixed "Face plate: " and without its Info lines; Info comes
 /// last.
@@ -756,6 +767,9 @@ fn plate_checks(p: &PlateNums, holes: &[HoleAt], d: f64, section: Option<&[Vec<[
     if !(p.slot >= 0.0) {
         out.push(line(Err, "The slot length can't be negative"));
     }
+    if !(p.limit >= 0.0) {
+        out.push(line(Err, "The Hole Edge Limit can't be negative"));
+    }
     let cc = cc.max(0.0);
     if cc > w.min(h) / 2.0 {
         out.push(line(Err, "The corner chamfer is more than half the plate's width or height"));
@@ -782,7 +796,11 @@ fn plate_checks(p: &PlateNums, holes: &[HoleAt], d: f64, section: Option<&[Vec<[
             .fold(f64::INFINITY, f64::min);
         if e < r {
             out.push(line(Err, &format!("Hole {} is off the plate", i + 1)));
-        } else if e < 1.5 * d {
+        } else if e - r < p.limit - 1e-3 {
+            // The hole's (or slot's) edge to the plate's: under the limit by more than rounding.
+            out.push(line(Warn, &format!("Hole {} is {} mm from the edge, under the {} mm limit", i + 1, f(e - r), f(p.limit))));
+        }
+        if e >= r && e < 1.5 * d {
             out.push(line(Warn, &format!("Hole {}: edge distance {} (from the slot end's centre) is under 1.5d = {}", i + 1, f(e), f(1.5 * d))));
         }
         if section.is_some_and(|s| cuts_steel(s, *a, *b, r)) {
@@ -846,12 +864,13 @@ mod tests {
             y1: e("80"),
             thickness: e("12"),
             hole: None,
+            edge_limit: None,
             chamfer: Chamfers { corner: e("5"), top: e("1"), bottom: e("0"), hole_top: e("0.5"), hole_bottom: e("0") },
         }
     }
 
     fn nums(slot: f64) -> PlateNums {
-        PlateNums { x0: -60.0, x1: 60.0, y0: -100.0, y1: 100.0, t: 12.0, hole: 18.0, slot, ch: [10.0, 0.0, 0.0, 0.0, 0.0] }
+        PlateNums { x0: -60.0, x1: 60.0, y0: -100.0, y1: 100.0, t: 12.0, hole: 18.0, slot, limit: 0.0, ch: [10.0, 0.0, 0.0, 0.0, 0.0] }
     }
 
     fn at(x: f64, y: f64, vertical: bool) -> HoleAt {
@@ -892,6 +911,32 @@ mod tests {
         assert!(c.iter().any(|c| c.text == "Hole 1: edge distance 20 (from the slot end's centre) is under 1.5d = 24"), "{c:?}");
         let c = checks(&nums(30.0), None, &[at(25.0, 0.0, true)], 16.0, &[]);
         assert_eq!(levels_and_texts(&c)[0], (CheckLevel::Ok, "1 hole: edge distances and spacing look fine"));
+    }
+
+    /// The Hole Edge Limit: read as the plate's (0 unset), a hole whose edge is nearer the plate's
+    /// edge (or a corner chamfer) is reported, and a negative one is an error.
+    #[test]
+    fn end_plate_hole_edge_limit_is_read_checked_and_refused_when_negative() {
+        let vals = BTreeMap::new();
+        assert_eq!(super::nums(&vals, &plate(), &e("16"), &e("0")).unwrap().limit, 0.0);
+        let p = Plate { edge_limit: Some(e("10 mm")), ..plate() };
+        assert_eq!(super::nums(&vals, &p, &e("16"), &e("0")).unwrap().limit, 10.0);
+        // Ø 18 at x 42 on a plate to x 60: its edge is 9 from the side.
+        let limited = PlateNums { limit: 10.0, ch: [0.0; 5], ..nums(0.0) };
+        let c = checks(&limited, None, &[at(42.0, 0.0, false), at(0.0, 0.0, false), at(-38.0, 0.0, false)], 4.0, &[]);
+        let warns: Vec<_> = c.iter().filter(|c| c.level == CheckLevel::Warn).map(|c| c.text.as_str()).collect();
+        assert_eq!(warns, ["Hole 1 is 9 mm from the edge, under the 10 mm limit"], "{c:?}");
+        // The corner chamfer's edge counts too.
+        let c = checks(&PlateNums { ch: [30.0, 0.0, 0.0, 0.0, 0.0], ..limited }, None, &[at(35.0, 75.0, false)], 4.0, &[]);
+        assert!(c.iter().any(|c| c.text.starts_with("Hole 1 is ") && c.text.ends_with("under the 10 mm limit")), "{c:?}");
+        // The face plate's own limit, prefixed.
+        let c = checks(&nums(0.0), Some(&limited), &[at(42.0, 0.0, false)], 4.0, &[]);
+        assert!(c.iter().any(|c| c.text == "Face plate: Hole 1 is 9 mm from the edge, under the 10 mm limit"), "{c:?}");
+        // Negative: an error line, and the plate isn't built.
+        let bad = PlateNums { limit: -1.0, ..nums(0.0) };
+        assert!(checks(&bad, None, &[], 4.0, &[]).iter().any(|c| c.level == CheckLevel::Err && c.text == "The Hole Edge Limit can't be negative"));
+        assert!(plate_region(&bad, &[]).unwrap_err().to_string().contains("Hole Edge Limit"));
+        assert!(plate_region(&PlateNums { limit: f64::NAN, ..nums(0.0) }, &[]).is_err());
     }
 
     #[test]
@@ -1020,7 +1065,7 @@ mod tests {
     }
 
     fn square(top: f64, bottom: f64) -> PlateNums {
-        PlateNums { x0: -50.0, x1: 50.0, y0: -50.0, y1: 50.0, t: 10.0, hole: 18.0, slot: 0.0, ch: [0.0, top, bottom, 0.0, 0.0] }
+        PlateNums { x0: -50.0, x1: 50.0, y0: -50.0, y1: 50.0, t: 10.0, hole: 18.0, slot: 0.0, limit: 0.0, ch: [0.0, top, bottom, 0.0, 0.0] }
     }
 
     fn volume(b: &solidcraft_kernel::Body) -> f64 {
@@ -1278,6 +1323,7 @@ mod tests {
             y1: e(&y1.to_string()),
             thickness: e(&t.to_string()),
             hole: None,
+            edge_limit: None,
             chamfer: Chamfers { corner: z(), top: z(), bottom: z(), hole_top: z(), hole_bottom: z() },
         }
     }
@@ -1635,14 +1681,17 @@ mod tests {
             holes: vec![Hole { x: e("-40"), y: e("60"), vertical: false }, Hole { x: e("40"), y: e("60"), vertical: true }],
             bolt: e("16"),
             slot: e("0"),
-            face: Some(FacePlate { plate: Plate { hole: Some(e("20")), ..plate() }, slot: e("10") }),
+            face: Some(FacePlate { plate: Plate { hole: Some(e("20")), edge_limit: Some(e("6")), ..plate() }, slot: e("10") }),
             direction: crate::end_cap::Direction::Inward,
         };
         let json = serde_json::to_value(&kind).unwrap();
+        // Saved only where it is set.
+        assert!(json.pointer("/plate/edge_limit").is_none(), "{json}");
+        assert!(json.pointer("/face/plate/edge_limit").is_some(), "{json}");
         let back: FeatureKind = serde_json::from_value(json).unwrap();
         assert_eq!(back, kind);
         let labels: Vec<_> = kind.inputs().into_iter().map(|(label, ..)| label).collect();
-        for want in ["Thickness", "Hole X", "Slot"] {
+        for want in ["Thickness", "Hole X", "Slot", "Hole Edge Limit"] {
             assert!(labels.contains(&want), "{want} missing from {labels:?}");
         }
     }

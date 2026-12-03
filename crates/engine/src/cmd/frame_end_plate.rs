@@ -23,7 +23,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EndPlateResult>)
         .at("WELDMENTS", "CREATE")
         .icon("end_plate")
-        .params("faces: [{face:[x,y,z],body,index,path?,number?}] planar end faces of frame members, picked in world mm (1–256): any flat end, square or cut about one profile axis; the first that fits sets the type's profile and cut, and ends of another profile or cut, picked twice, or already on another Endplate Connector are left out (listed in the reply's left_out with the reason; none fitting is refused); number: the end's number in the plate names (default: one past the highest); mark?: the type's mark (default the next free EP-n); plate?: {x0,x1,y0,y1 (the outline from the profile's centre along its x and y), thickness, hole? (default the bolt's clearance: M4 4.5, M5 5.5, M6 6.6, M8 9, M10 11, M12 up the bolt + 2), chamfer?: {corner?,top?,bottom?,hole_top?,hole_bottom?}} (default: the section's bounding box and 20 mm all round, 10 thick, no chamfers); holes?: [{x,y,vertical?}] (at most 64, shared by both plates; vertical: the slot runs along y); bolt? (default 16); slot?: the end plate's slot length centre to centre (default 0: round holes); face_plate?: {plate's fields, slot?} (default none; hole defaults to the end plate's); direction?: outward|inward (default inward: the member is cut back by the plates' thickness; outward: the plates stand past the end). One end plate body per end, named `<mark>.<number>`, and `<mark>.<number> FP` for its face plate. Common name/body_names fields supported. → left_out: [{index, reason}]"),
+        .params("faces: [{face:[x,y,z],body,index,path?,number?}] planar end faces of frame members, picked in world mm (1–256): any flat end, square or cut about one profile axis; the first that fits sets the type's profile and cut, and ends of another profile or cut, picked twice, or already on another Endplate Connector are left out (listed in the reply's left_out with the reason; none fitting is refused); number: the end's number in the plate names (default: one past the highest); mark?: the type's mark (default the next free EP-n); plate?: {x0,x1,y0,y1 (the outline from the profile's centre along its x and y), thickness, hole? (default the bolt's clearance: M4 4.5, M5 5.5, M6 6.6, M8 9, M10 11, M12 up the bolt + 2), edge_limit? (the Hole Edge Limit: the least distance from a hole's edge to the plate's edge, for editing and the checks; default 0), chamfer?: {corner?,top?,bottom?,hole_top?,hole_bottom?}} (default: the section's bounding box and 20 mm all round, 10 thick, no chamfers); holes?: [{x,y,vertical?}] (at most 64, shared by both plates; vertical: the slot runs along y); bolt? (default 16); slot?: the end plate's slot length centre to centre (default 0: round holes); face_plate?: {plate's fields, slot?} (default none; hole defaults to the end plate's); direction?: outward|inward (default inward: the member is cut back by the plates' thickness; outward: the plates stand past the end). One end plate body per end, named `<mark>.<number>`, and `<mark>.<number> FP` for its face plate. Common name/body_names fields supported. → left_out: [{index, reason}]"),
     CommandSpec::new("frame.end_plate.inspect", "Inspect Endplate Connector", crate::checked!("frame.end_plate.inspect", inspect))
         .icon("inspect")
         .noundo()
@@ -295,6 +295,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             y1: pl.y1.0,
             thickness: pl.thickness.0,
             hole: pl.hole.map(|v| v.0),
+            edge_limit: pl.edge_limit.map(|v| v.0),
             chamfer: chamfers(pl.chamfer),
         },
         // The section's bounding box and 20 mm all round.
@@ -313,6 +314,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 y1: mm(hi[1] + 20.0),
                 thickness: "10 mm".into(),
                 hole: None,
+                edge_limit: None,
                 chamfer: chamfers(None),
             }
         }
@@ -325,6 +327,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             y1: fp.y1.0,
             thickness: fp.thickness.0,
             hole: fp.hole.map(|v| v.0),
+            edge_limit: fp.edge_limit.map(|v| v.0),
             chamfer: chamfers(fp.chamfer),
         },
         slot: len(fp.slot, "0 mm"),
@@ -377,7 +380,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let at = end_plate::holes_at(&vals, holes).map_err(doc_err)?;
     let d = s.doc.eval(bolt, Kind::Length).map_err(doc_err)?;
     // The checks get finite numbers only.
-    let finite = |p: &PlateNums| [p.x0, p.x1, p.y0, p.y1, p.t, p.hole, p.slot].iter().chain(&p.ch).all(|v| v.is_finite());
+    let finite = |p: &PlateNums| [p.x0, p.x1, p.y0, p.y1, p.t, p.hole, p.slot, p.limit].iter().chain(&p.ch).all(|v| v.is_finite());
     if !(d.is_finite() && finite(&ep) && fp.as_ref().is_none_or(finite) && at.iter().all(|h| h.x.is_finite() && h.y.is_finite())) {
         return Err(bad(cmd, "the plate's sizes and hole positions must be finite numbers"));
     }

@@ -11339,6 +11339,28 @@ fn inspect_lists_section_and_checks() {
     assert_eq!(r["variant"], "Rect Tube 40x40x3, 45.0° about y");
 }
 
+/// The Hole Edge Limit is the plate's own, saved with it and reported by the checks; it changes no
+/// geometry.
+#[test]
+fn end_plate_edge_limit_is_saved_and_checked() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let plate = json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10, "edge_limit": "15 mm"});
+    let holes = json!([{"x": 30, "y": 0}, {"x": 0, "y": 0}]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top], "plate": plate, "holes": holes}))["feature"].clone();
+    let solidcraft_doc::FeatureKind::FrameEndPlate { plate, face, .. } = &s.doc.features.last().unwrap().kind else { panic!() };
+    assert_eq!(plate.edge_limit.as_deref(), Some("15 mm"));
+    assert!(face.is_none());
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    let texts: Vec<&str> = r["checks"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect();
+    // Ø 18 at x 30 on a plate to x 40: its edge is 1 from the side; the middle hole's is 31.
+    assert!(texts.contains(&"Hole 1 is 1 mm from the edge, under the 15 mm limit"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.starts_with("Hole 2 is")), "{texts:?}");
+    // The plate is the same solid as without the limit.
+    let plate = measured(&mut s, "EP-1.1");
+    assert!(rel(plate.1, 80.0 * 80.0 * 10.0 - 2.0 * std::f64::consts::PI * 81.0 * 10.0) < 1e-3, "{plate:?}");
+}
+
 #[test]
 fn end_plate_redefine_fits_ends_to_the_types_variant() {
     // A redefine that lists an end of another profile first keeps the type's profile: the tube
@@ -11494,6 +11516,9 @@ fn end_plate_hostile_params_never_panic() {
         json!({"faces": [{"face": [0, 0, 300], "body": "Post", "index": u64::MAX}]}),
         json!({"faces": [one, also_one]}),
         json!({"faces": [top.clone()], "face_plate": {"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 1e308}}),
+        json!({"faces": [top.clone()], "plate": {"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10, "edge_limit": -1}}),
+        json!({"faces": [top.clone()], "plate": {"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10, "edge_limit": "NaN"}}),
+        json!({"faces": [top.clone()], "face_plate": {"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10, "edge_limit": "-2 mm"}}),
     ];
     for p in bad {
         let before = s.doc.to_json();

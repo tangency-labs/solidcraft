@@ -1,6 +1,7 @@
 //! The Endplate Connector sketch's geometry, without egui: the plate and holes read from the
-//! editor's parameters, the dimensions it shows and what typing one changes, snapping, Mirror holes
-//! and Centre plate. Plate mm: x across the section, y up it, from the profile's centre.
+//! editor's parameters, the dimensions it shows and what typing one changes, snapping, the Hole
+//! Edge Limit, Mirror holes and Centre plate. Plate mm: x across the section, y up it, from the
+//! profile's centre.
 use crate::dialogs_end_plate::{mm, set_field};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{Document, expr};
@@ -45,7 +46,8 @@ pub(crate) fn plate_key(params: &Value, face: bool) -> &'static str {
     if face && params.get("face_plate").is_some() { "face_plate" } else { "plate" }
 }
 
-/// A plate's numbers: its outline, corner chamfer, edge and hole chamfers and thickness (mm).
+/// A plate's numbers: its outline, corner chamfer, edge and hole chamfers, thickness and Hole Edge
+/// Limit (mm).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Plate {
     pub x0: f64,
@@ -58,6 +60,7 @@ pub(crate) struct Plate {
     pub hole_top: f64,
     pub hole_bottom: f64,
     pub t: f64,
+    pub limit: f64,
 }
 
 pub(crate) fn plate(params: &Value, face: bool, vals: &Vals) -> Option<Plate> {
@@ -75,6 +78,7 @@ pub(crate) fn plate(params: &Value, face: bool, vals: &Vals) -> Option<Plate> {
         hole_top: ch("hole_top"),
         hole_bottom: ch("hole_bottom"),
         t: n("thickness").unwrap_or(0.0).max(0.0),
+        limit: n("edge_limit").unwrap_or(0.0).max(0.0),
     })
 }
 
@@ -378,18 +382,193 @@ fn put(v: &mut Value, ptr: &str, x: f64) -> bool {
     put_all(v, &[(ptr.to_string(), x)])
 }
 
-/// Move the plate being edited by `dx`, `dy` (mm): false when an expression drives its outline.
-pub(crate) fn shift(params: &mut Value, face: bool, dx: f64, dy: f64, vals: &Vals) -> bool {
-    let (Some(p), key) = (plate(params, face, vals), plate_key(params, face)) else { return false };
+/// Move the plate being edited by `dx`, `dy` (mm), and the holes with it: none when an expression
+/// drives its outline, else how many holes an expression places (left where they are).
+pub(crate) fn shift(params: &mut Value, face: bool, dx: f64, dy: f64, vals: &Vals) -> Option<usize> {
+    let (p, key) = (plate(params, face, vals)?, plate_key(params, face));
     let f = |field: &str, v: f64| (format!("/{key}/{field}"), v);
-    put_all(params, &[f("x0", p.x0 + dx), f("x1", p.x1 + dx), f("y0", p.y0 + dy), f("y1", p.y1 + dy)])
+    if !put_all(params, &[f("x0", p.x0 + dx), f("x1", p.x1 + dx), f("y0", p.y0 + dy), f("y1", p.y1 + dy)]) {
+        return None;
+    }
+    let all = holes(params, vals);
+    let moved = |(i, h): (usize, &Option<Hole>)| {
+        h.is_some_and(|h| put_all(params, &[(format!("/holes/{i}/x"), h.x + dx), (format!("/holes/{i}/y"), h.y + dy)]))
+    };
+    Some(all.iter().enumerate().map(moved).filter(|m| !m).count())
+}
+
+/// What a move of the plate says of the `n` holes an expression places, left where they were.
+pub(crate) fn stayed(n: usize) -> Option<String> {
+    (n > 0).then(|| tr!("error.end_plate_holes_stay", n = &n.to_string()).to_string())
+}
+
+/// A half-plane `n·c ≤ b` a hole's centre `c` keeps to.
+type Half = ([f64; 2], f64);
+
+/// Whether `c` keeps to `half` (within rounding).
+fn keeps(c: [f64; 2], (n, b): &Half) -> bool {
+    n[0] * c[0] + n[1] * c[1] <= b + 1e-3
+}
+
+/// Where on plate `p` a hole's centre may be for its edge (radius `r`, slotted `slot` long, along y
+/// when `vertical`) to keep the plate's Hole Edge Limit from its sides and corner chamfers: the
+/// four sides, then the four corners (a corner with no chamfer cuts off nothing the sides don't).
+fn room(p: &Plate, r: f64, slot: f64, vertical: bool) -> [Half; 8] {
+    let d = r + p.limit;
+    let (ax, ay) = if vertical { (0.0, slot / 2.0) } else { (slot / 2.0, 0.0) };
+    let c = p.corner.min((p.x1 - p.x0) / 2.0).min((p.y1 - p.y0) / 2.0).max(0.0);
+    let k = FRAC_1_SQRT_2;
+    let corner = |x: f64, y: f64, sx: f64, sy: f64| ([sx * k, sy * k], (sx * x + sy * y - c) * k - d - (ax + ay) * k);
+    [
+        ([1.0, 0.0], p.x1 - d - ax),
+        ([-1.0, 0.0], -(p.x0 + d + ax)),
+        ([0.0, 1.0], p.y1 - d - ay),
+        ([0.0, -1.0], -(p.y0 + d + ay)),
+        corner(p.x0, p.y0, -1.0, -1.0),
+        corner(p.x1, p.y0, 1.0, -1.0),
+        corner(p.x1, p.y1, 1.0, 1.0),
+        corner(p.x0, p.y1, -1.0, 1.0),
+    ]
+}
+
+/// What a hole slotted `vertical` keeps to on both plates (the holes are both plates'), each with
+/// its own hole size and limit.
+fn rules(params: &Value, vals: &Vals, vertical: bool) -> Vec<Half> {
+    let plates = [false, true].into_iter().filter(|&face| !face || params.get("face_plate").is_some());
+    let each = plates.filter_map(|face| {
+        let (r, slot) = hole_size(params, face, vals);
+        Some(room(&plate(params, face, vals)?, r, slot, vertical))
+    });
+    each.flatten().collect()
+}
+
+/// `c` moved into every one of `halves`, each in turn until it is in all of them: none when they
+/// leave no room.
+fn into(mut c: [f64; 2], halves: &[Half]) -> Option<[f64; 2]> {
+    for _ in 0..64 {
+        let mut moved = false;
+        for (n, b) in halves {
+            let over = n[0] * c[0] + n[1] * c[1] - b;
+            if over > 1e-9 {
+                c = [c[0] - n[0] * over, c[1] - n[1] * over];
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    halves.iter().all(|(n, b)| n[0] * c[0] + n[1] * c[1] <= b + 1e-6).then_some(c)
+}
+
+/// Where a hole slotted `vertical` nearest `at` keeps the Hole Edge Limit on both plates: none
+/// when they leave it no room.
+pub(crate) fn clamp_hole(params: &Value, vals: &Vals, at: [f64; 2], vertical: bool) -> Option<[f64; 2]> {
+    into(at, &rules(params, vals, vertical))
+}
+
+/// Why a hole isn't placed or dragged: the plates leave it no room inside the Hole Edge Limit.
+pub(crate) fn no_room() -> String {
+    tr!("error.end_plate_hole_room").into()
+}
+
+/// Whether hole `i` keeps the Hole Edge Limit on both plates (one that doesn't read does).
+fn hole_fits(params: &Value, vals: &Vals, i: usize) -> bool {
+    let h = holes(params, vals).get(i).copied().flatten();
+    h.is_none_or(|h| rules(params, vals, h.vertical).iter().all(|q| keeps([h.x, h.y], q)))
+}
+
+/// Whether holes `i` and `j` of `all` (radius `r`, slots `slot` long) stand clear of each other.
+fn apart(all: &[Option<Hole>], r: f64, slot: f64, i: usize, j: usize) -> bool {
+    match (all.get(i).copied().flatten(), all.get(j).copied().flatten()) {
+        (Some(a), Some(b)) => closest(slot_ends(&a, slot), slot_ends(&b, slot)).2 >= 2.0 * r - 1e-6,
+        _ => true,
+    }
+}
+
+/// After the plate being edited changed from `from` to what `params` has: the holes its sides and
+/// corners came in past (nearer than its Hole Edge Limit) pushed in to sit at it, each still
+/// keeping to what it kept to before on both plates. False when one can't be: an expression places
+/// it, there is no room, or it would come to overlap another hole.
+fn push(params: &mut Value, face: bool, from: &Plate, vals: &Vals) -> bool {
+    let Some(to) = plate(params, face, vals) else { return false };
+    let (r, slot) = hole_size(params, face, vals);
+    let before = holes(params, vals);
+    for (i, h) in before.iter().enumerate() {
+        let Some(h) = h else { continue };
+        let c = [h.x, h.y];
+        let (old, new) = (room(from, r, slot, h.vertical), room(&to, r, slot, h.vertical));
+        let came: Vec<Half> = old.iter().zip(&new).filter(|(o, n)| n.1 < o.1 && !keeps(c, n)).map(|(_, n)| *n).collect();
+        if came.is_empty() {
+            continue;
+        }
+        let kept: Vec<Half> = rules(params, vals, h.vertical).into_iter().filter(|q| keeps(c, q)).chain(came).collect();
+        let Some(at) = into(c, &kept) else { return false };
+        if !put_all(params, &[(format!("/holes/{i}/x"), at[0]), (format!("/holes/{i}/y"), at[1])]) {
+            return false;
+        }
+    }
+    let after = holes(params, vals);
+    let n = before.len();
+    (0..n).all(|i| (i + 1..n).all(|j| !apart(&before, r, slot, i, j) || apart(&after, r, slot, i, j)))
+}
+
+/// Why an edge stopped short: the holes it pushes can't go further.
+pub(crate) fn stopped() -> String {
+    tr!("error.end_plate_holes_stop").into()
+}
+
+/// Resize the plate being edited to `to`'s outline and corner chamfer, pushing in the holes it
+/// comes too near ([`push`]). Where they can't all be pushed, the plate stops at the last size
+/// they fit, found by halving the way there. Whether it got all the way; none (and nothing
+/// changes) when an expression of parameters drives a field it would change.
+pub(crate) fn resize(params: &mut Value, face: bool, to: &Plate, vals: &Vals) -> Option<bool> {
+    let from = plate(params, face, vals)?;
+    let key = plate_key(params, face);
+    let sides = [("x0", from.x0, to.x0), ("x1", from.x1, to.x1), ("y0", from.y0, to.y0), ("y1", from.y1, to.y1)];
+    let changed: Vec<(String, f64, f64)> = sides.into_iter().filter(|(_, a, b)| a != b).map(|(f, a, b)| (format!("/{key}/{f}"), a, b)).collect();
+    let corner = to.corner != from.corner;
+    let driven = !changed.iter().all(|(ptr, ..)| params.pointer(ptr).is_some_and(plain))
+        || (corner && params.pointer(&format!("/{key}/chamfer/corner")).is_some_and(|v| !plain(v)));
+    if driven {
+        return None;
+    }
+    let at = |t: f64| {
+        let lerp = |a: f64, b: f64| a + (b - a) * t;
+        let mut out = params.clone();
+        put_all(&mut out, &changed.iter().map(|(ptr, a, b)| (ptr.clone(), lerp(*a, *b))).collect::<Vec<_>>());
+        if corner {
+            set_field(&mut out, key == "face_plate", "corner", json!(mm(lerp(from.corner, to.corner))));
+        }
+        push(&mut out, face, &from, vals).then_some(out)
+    };
+    if let Some(out) = at(1.0) {
+        *params = out;
+        return Some(true);
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if at(mid).is_some() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    if let Some(out) = at(lo) {
+        *params = out;
+    }
+    Some(false)
 }
 
 /// Set dimension `dim` to `value` (mm; a signed one keeps its side unless `value` is negative).
-/// `w` keeps the plate's centre, `h` its top; `top` and `off` move the whole plate; `cor` sets the
-/// corner chamfer; `dia` and `slot` the plate's hole size and slot; a hole's moves that hole. A plate left under 1 mm, a value out of range, or one
-/// on a field an expression of parameters drives is refused and the parameters stay as they were.
-pub fn apply_dim(params: &mut Value, face: bool, dim: &Dim, value: f64, vals: &Vals) -> Result<(), String> {
+/// `w` keeps the plate's centre, `h` its top; `top` and `off` move the whole plate and its holes;
+/// `cor` sets the corner chamfer; `dia` and `slot` the plate's hole size and slot; a hole's moves
+/// that hole. `w`, `h` and `cor` push in the holes they come too near ([`resize`]). A plate left
+/// under 1 mm, a value out of range, one on a field an expression of parameters drives, or a hole
+/// moved nearer the edge than the Hole Edge Limit is refused and the parameters stay as they were.
+/// What it says when it did less: the plate stopped short, or holes an expression places stayed.
+pub fn apply_dim(params: &mut Value, face: bool, dim: &Dim, value: f64, vals: &Vals) -> Result<Option<String>, String> {
     if !value.is_finite() || value.abs() > 1e6 {
         return Err(tr!("error.end_plate_dim_large").into());
     }
@@ -403,24 +582,21 @@ pub fn apply_dim(params: &mut Value, face: bool, dim: &Dim, value: f64, vals: &V
     let target = if signed(dim.key) && dim.value < 0.0 { -value } else { value };
     let change = target - dim.value;
     let key = plate_key(params, face);
-    let f = |field: &str, v: f64| (format!("/{key}/{field}"), v);
     let mut out = params.clone();
     let hole = dim.hole.and_then(|i| Some((i, (*holes(params, vals).get(i)?)?)));
+    // A resize or a move: written unless an expression drives it, with what it says.
+    let mut note = None;
+    let mut said = |done: Option<Option<String>>| done.map(|n| note = n).is_some();
+    let resized = |out: &mut Value, to: Plate| resize(out, face, &to, vals).map(|full| (!full).then(stopped));
     let written = match (dim.key, hole) {
         ("w", _) => {
             let c = (p.x0 + p.x1) / 2.0;
-            put_all(&mut out, &[f("x0", c - target / 2.0), f("x1", c + target / 2.0)])
+            said(resized(&mut out, Plate { x0: c - target / 2.0, x1: c + target / 2.0, ..p }))
         }
-        ("h", _) => put_all(&mut out, &[f("y0", p.y1 - target)]),
-        ("top", _) => shift(&mut out, face, 0.0, change, vals),
-        ("off", _) => shift(&mut out, face, change, 0.0, vals),
-        ("cor", _) => {
-            let free = out.pointer(&format!("/{key}/chamfer/corner")).is_none_or(plain);
-            if free {
-                set_field(&mut out, face, "corner", json!(mm(target)));
-            }
-            free
-        }
+        ("h", _) => said(resized(&mut out, Plate { y0: p.y1 - target, ..p })),
+        ("top", _) => said(shift(&mut out, face, 0.0, change, vals).map(stayed)),
+        ("off", _) => said(shift(&mut out, face, change, 0.0, vals).map(stayed)),
+        ("cor", _) => said(resized(&mut out, Plate { corner: target, ..p })),
         ("dia" | "slot", _) => {
             // The face plate's own, else the end plate's hole and the type's slot.
             let own = key == "face_plate";
@@ -451,8 +627,13 @@ pub fn apply_dim(params: &mut Value, face: bool, dim: &Dim, value: f64, vals: &V
     if plate(&out, face, vals).is_none_or(|q| q.x1 - q.x0 < 1.0 || q.y1 - q.y0 < 1.0) {
         return Err(tr!("error.end_plate_dim_positive").into());
     }
+    if let Some((i, _)) = hole.filter(|_| !matches!(dim.key, "dia" | "slot"))
+        && !hole_fits(&out, vals, i)
+    {
+        return Err(tr!("error.end_plate_hole_limit").into());
+    }
     *params = out;
-    Ok(())
+    Ok(note)
 }
 
 /// The Edit Plate window's Snap switch: no snapping, 1 mm or 5 mm (0.1" or 0.5" in an inch
@@ -536,8 +717,9 @@ pub(crate) fn add_hole(params: &mut Value, at: [f64; 2], vertical: bool) -> Opti
 }
 
 /// Mirror holes: a copy across the section's vertical centreline of every hole off it that has
-/// none yet (within 0.5 mm). How many it added.
-pub(crate) fn mirror_holes(params: &mut Value, vals: &Vals) -> usize {
+/// none yet (within 0.5 mm), but those that would break the Hole Edge Limit. How many it added,
+/// and how many it left out for the limit.
+pub(crate) fn mirror_holes(params: &mut Value, vals: &Vals) -> (usize, usize) {
     let all: Vec<Hole> = holes(params, vals).into_iter().flatten().collect();
     let mut add: Vec<Hole> = Vec::new();
     for h in &all {
@@ -546,16 +728,26 @@ pub(crate) fn mirror_holes(params: &mut Value, vals: &Vals) -> usize {
             add.push(Hole { x: -h.x, ..*h });
         }
     }
-    add.iter().take_while(|h| add_hole(params, [h.x, h.y], h.vertical).is_some()).count()
+    let (fit, skipped): (Vec<Hole>, Vec<Hole>) = add.into_iter().partition(|h| rules(params, vals, h.vertical).iter().all(|q| keeps([h.x, h.y], q)));
+    (fit.iter().take_while(|h| add_hole(params, [h.x, h.y], h.vertical).is_some()).count(), skipped.len())
 }
 
-/// Centre plate: the plate being edited centred on the section's vertical centreline. Refused
-/// when it is centred already, or an expression drives its outline.
-pub(crate) fn centre_plate(params: &mut Value, face: bool, vals: &Vals) -> Result<(), String> {
+/// Centre plate: the plate being edited centred on the section's vertical centreline, its holes
+/// moving with it. Refused when it is centred already, or an expression drives its outline. What
+/// it says of the holes an expression places, left where they were.
+pub(crate) fn centre_plate(params: &mut Value, face: bool, vals: &Vals) -> Result<Option<String>, String> {
     let p = plate(params, face, vals).ok_or_else(driven)?;
     let dx = -(p.x0 + p.x1) / 2.0;
     if dx.abs() < 1e-6 {
         return Err(tr!("error.end_plate_centred").into());
     }
-    if shift(params, face, dx, 0.0, vals) { Ok(()) } else { Err(driven()) }
+    shift(params, face, dx, 0.0, vals).map(stayed).ok_or_else(driven)
+}
+
+/// What the Hole tool's ghost at `at` (slotted `vertical`) measures, as [`dims`] gives a selected
+/// hole's: its edge to the plate's sides (`ex`, `ey`) and to the section (`px`, `py`).
+pub(crate) fn ghost_dims(params: &Value, face: bool, section: &[Vec<[f64; 2]>], vals: &Vals, at: [f64; 2], vertical: bool, scale: f64) -> Vec<Dim> {
+    let mut p = params.clone();
+    let Some(i) = add_hole(&mut p, at, vertical) else { return Vec::new() };
+    dims(&p, face, section, vals, Some(i), scale).into_iter().filter(|d| matches!(d.key, "ex" | "ey" | "px" | "py")).collect()
 }

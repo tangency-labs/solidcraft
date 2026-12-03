@@ -5,7 +5,8 @@
 //! other plate's outline dashed and its holes dotted. The window's adds the centrelines and the
 //! dimensions ([`dims`]), each click-to-edit; the plate, its edges and its holes drag (snapped,
 //! [`Snap`]), the Hole tool places holes, R turns every slot, F switches plate, Delete removes the
-//! selected hole. Its pan and zoom go through `navigation::handle`.
+//! selected hole. The holes ride with the plate and keep its Hole Edge Limit from its edges. Its
+//! pan and zoom go through `navigation::handle`.
 //!
 //! A drag changes a copy of the parameters, drawn as it goes; the dialog's parameters change
 //! once, when the drag ends, as for a typed dimension, a new hole or a deleted one: the preview
@@ -25,8 +26,8 @@ use solidcraft_viewport::Camera;
 pub(crate) use crate::end_plate_geom::vertical;
 pub use crate::end_plate_geom::{Dim, Vals, apply_dim, dims};
 use crate::end_plate_geom::{
-    Grid, Hole, Snap, add_hole, centre_plate, driven, hole_size, holes, inset, mirror_holes, nearest_clear, outline, plain, plate, plate_key,
-    put_all, section, shift, slot_ends, slot_outline, snap_hole,
+    Grid, Hole, Snap, add_hole, centre_plate, clamp_hole, driven, ghost_dims, hole_size, holes, inset, mirror_holes, nearest_clear, no_room, outline,
+    plain, plate, plate_key, put_all, resize, section, shift, slot_ends, slot_outline, snap_hole, stayed, stopped,
 };
 
 /// How near a plate edge counts as on it, points.
@@ -204,38 +205,46 @@ fn drives_expression(params: &Value, face: bool, hit: &Hit) -> bool {
 }
 
 /// Move what `drag` holds to `at` (plate mm), snapped: a hole to the centreline, the section's
-/// sides and the other holes' centrelines, else the grid; an edge likewise, keeping the plate
-/// [`MIN_SIDE`](crate::end_plate_geom::MIN_SIDE) wide; the whole plate by grid steps from where it
-/// was grabbed (`base` is the plate before the drag). An expression of parameters is never written
-/// over.
-fn drag_to(work: &mut Value, base: &Value, face: bool, drag: (&Hit, [f64; 2]), at: [f64; 2], vals: &Vals, snap: &Snap) {
+/// sides and the other holes' centrelines, else the grid, then kept inside the Hole Edge Limit;
+/// an edge likewise, keeping the plate [`MIN_SIDE`](crate::end_plate_geom::MIN_SIDE) wide and
+/// pushing in the holes it comes too near ([`resize`]); the whole plate and its holes by grid
+/// steps from where it was grabbed (`base` is the plate before the drag). An expression of
+/// parameters is never written over. What the sketch says: no room for the hole, the edge stopped
+/// short, or holes an expression places stayed.
+fn drag_to(work: &mut Value, base: &Value, face: bool, drag: (&Hit, [f64; 2]), at: [f64; 2], vals: &Vals, snap: &Snap) -> Option<String> {
     if !at.iter().all(|v| v.is_finite() && v.abs() <= 1e6) {
-        return;
+        return None;
     }
     match drag {
         (Hit::Hole(i), _) => {
-            let [x, y] = snap_hole(work, vals, snap, at, Some(*i));
+            let spot = snap_hole(work, vals, snap, at, Some(*i));
+            let vertical = holes(work, vals).get(*i).copied().flatten().is_some_and(|h| h.vertical);
+            let Some([x, y]) = clamp_hole(work, vals, spot, vertical) else { return Some(no_room()) };
             put_all(work, &[(format!("/holes/{i}/x"), x), (format!("/holes/{i}/y"), y)]);
+            None
         }
         (Hit::Edge(side), _) => {
-            let Some(p) = plate(work, face, vals) else { return };
+            let p = plate(base, face, vals)?;
             let min = crate::end_plate_geom::MIN_SIDE;
-            let (field, v) = match side {
-                Side::X0 => ("x0", snap.at(at[0], 0, []).min(p.x1 - min)),
-                Side::X1 => ("x1", snap.at(at[0], 0, []).max(p.x0 + min)),
-                Side::Y0 => ("y0", snap.at(at[1], 1, []).min(p.y1 - min)),
-                Side::Y1 => ("y1", snap.at(at[1], 1, []).max(p.y0 + min)),
-            };
-            let key = plate_key(work, face);
-            put_all(work, &[(format!("/{key}/{field}"), v)]);
+            let mut to = p;
+            match side {
+                Side::X0 => to.x0 = snap.at(at[0], 0, []).min(p.x1 - min),
+                Side::X1 => to.x1 = snap.at(at[0], 0, []).max(p.x0 + min),
+                Side::Y0 => to.y0 = snap.at(at[1], 1, []).min(p.y1 - min),
+                Side::Y1 => to.y1 = snap.at(at[1], 1, []).max(p.y0 + min),
+            }
+            let mut out = base.clone();
+            let full = resize(&mut out, face, &to, vals)?;
+            *work = out;
+            (!full).then(stopped)
         }
         (Hit::Plate, grab) => {
             let mut moved = base.clone();
-            if shift(&mut moved, face, snap.step(at[0] - grab[0]), snap.step(at[1] - grab[1]), vals) {
-                *work = moved;
-            }
+            let left = shift(&mut moved, face, snap.step(at[0] - grab[0]), snap.step(at[1] - grab[1]), vals)?;
+            *work = moved;
+            stayed(left)
         }
-        (Hit::Dim(_), _) => {}
+        (Hit::Dim(_), _) => None,
     }
 }
 
@@ -322,9 +331,13 @@ fn act(k: &mut EndPlate, key: Key) {
 /// has one.
 fn mirror(k: &mut EndPlate, vals: &Vals) {
     let mut p = k.params.clone();
-    if mirror_holes(&mut p, vals) == 0 {
-        k.canvas.note = Some(tr!("error.end_plate_mirrored").into());
+    let (added, skipped) = mirror_holes(&mut p, vals);
+    k.canvas.note = if skipped > 0 {
+        Some(tr!("error.end_plate_mirror_skipped", n = &skipped.to_string()).to_string())
     } else {
+        (added == 0).then(|| tr!("error.end_plate_mirrored").into())
+    };
+    if added > 0 {
         commit(k, p, k.face);
     }
 }
@@ -333,7 +346,10 @@ fn mirror(k: &mut EndPlate, vals: &Vals) {
 fn centre(k: &mut EndPlate, vals: &Vals) {
     let mut p = k.params.clone();
     match centre_plate(&mut p, k.face, vals) {
-        Ok(()) => commit(k, p, k.face),
+        Ok(note) => {
+            commit(k, p, k.face);
+            k.canvas.note = note;
+        }
         Err(e) => k.canvas.note = Some(e),
     }
 }
@@ -617,7 +633,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
     if let (Some(drag), Some(at)) = (&mut k.canvas.big.drag, pointer)
         && response.dragged()
     {
-        drag_to(&mut drag.work, &k.params, k.face, (&drag.hit, drag.grab), view.plate(at), &vals, &snap);
+        k.canvas.note = drag_to(&mut drag.work, &k.params, k.face, (&drag.hit, drag.grab), view.plate(at), &vals, &snap);
     }
     if !response.dragged()
         && let Some(drag) = k.canvas.big.drag.take()
@@ -639,9 +655,14 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
                 let v = vertical(&k.params, k.canvas.vertical);
                 let mut p = k.params.clone();
                 let spot = snap_hole(&k.params, &vals, &snap, view.plate(at), None);
-                if let Some(i) = add_hole(&mut p, spot, v) {
-                    k.canvas.sel = Some(i);
-                    commit(k, p, k.face);
+                match clamp_hole(&k.params, &vals, spot, v) {
+                    None => k.canvas.note = Some(no_room()),
+                    Some(spot) => {
+                        if let Some(i) = add_hole(&mut p, spot, v) {
+                            k.canvas.sel = Some(i);
+                            commit(k, p, k.face);
+                        }
+                    }
                 }
             }
             Some(Hit::Edge(_) | Hit::Plate) | None => k.canvas.sel = None,
@@ -649,10 +670,16 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
     }
     let drag = k.canvas.big.drag.as_ref();
     let drawn = drag.map_or(&k.params, |d| &d.work);
-    // The guide: through the hole being dragged, or where the Hole tool would put one.
+    // The guide: through the hole being dragged, or where the Hole tool would put one (kept inside
+    // the Hole Edge Limit, as the click will).
+    let new_vertical = vertical(&k.params, k.canvas.vertical);
+    let ghost = |at: Pos2| {
+        let spot = snap_hole(&k.params, &vals, &snap, view.plate(at), None);
+        Guide { at: clamp_hole(&k.params, &vals, spot, new_vertical).unwrap_or(spot), hole: None }
+    };
     let guide = match drag.map(|d| &d.hit) {
         Some(Hit::Hole(i)) => holes(drawn, &vals).get(*i).copied().flatten().map(|h| Guide { at: [h.x, h.y], hole: Some(*i) }),
-        _ if k.canvas.hole_tool => response.hover_pos().map(|at| Guide { at: snap_hole(&k.params, &vals, &snap, view.plate(at), None), hole: None }),
+        _ if k.canvas.hole_tool => response.hover_pos().map(ghost),
         _ => None,
     };
     if let Some(at) = response.hover_pos() {
@@ -667,11 +694,15 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
         ui.ctx().set_cursor_icon(icon);
     }
     let sel = k.canvas.sel;
-    let dims_now = dims(drawn, k.face, &section, &vals, sel, f64::from(view.scale));
+    let scale = f64::from(view.scale);
+    let dims_now = dims(drawn, k.face, &section, &vals, sel, scale);
+    // The ghost's own distances, to look at only: they take no clicks.
+    let ghost_marks = guide.filter(|g| g.hole.is_none()).map(|g| ghost_dims(drawn, k.face, &section, &vals, g.at, new_vertical, scale));
+    let painted: Vec<Dim> = dims_now.iter().cloned().chain(ghost_marks.into_iter().flatten()).collect();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_sm, t.control_fill);
     let shown = Drawn { params: drawn, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: true };
-    paint(&painter, rect, &view, &shown, &section, &dims_now, sel, guide);
+    paint(&painter, rect, &view, &shown, &section, &painted, sel, guide);
     // The dimension being typed, over its value. Enter and Esc are its own while it is open:
     // they don't also run OK or Cancel. Clicking elsewhere takes the value too. A hole's value is
     // that hole's: with another hole (or none) selected it is dropped.
@@ -695,7 +726,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
                 let mut p = k.params.clone();
                 let applied =
                     app.session.doc.eval(&text, expr::Kind::Length).map_err(|e| e.to_string()).and_then(|v| apply_dim(&mut p, k.face, d, v, &vals));
-                k.canvas.note = applied.err();
+                k.canvas.note = applied.unwrap_or_else(Some);
                 commit(k, p, k.face);
             }
         }

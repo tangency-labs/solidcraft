@@ -70,8 +70,8 @@ fn object<'a>(v: &'a mut Value, key: &str) -> Option<&'a mut Map<String, Value>>
 }
 
 /// Apply one property edit to the params. The active plate (`face`) takes the thickness, the
-/// chamfers, `hole` and `slot`; `bolt` is the type's; `vertical` turns every hole's slot. An
-/// empty text takes the field out (its default).
+/// chamfers, `hole`, `edge_limit` and `slot`; `bolt` is the type's; `vertical` turns every hole's
+/// slot. An empty text takes the field out (its default).
 pub fn set_field(params: &mut Value, face: bool, field: &str, value: Value) {
     let clear = value.as_str().is_some_and(|s| s.trim().is_empty());
     let put = |m: &mut Map<String, Value>| {
@@ -378,6 +378,8 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[S
             None => edit(ui, &mut k.params, tr!(app, "ui.end_plate.bolts"), "bolt"),
         }
     }
+    // The plate's own, under its hole size: the least a hole's edge keeps from the plate's edge.
+    edit(ui, &mut k.params, tr!(app, "ui.end_plate.edge_limit"), "edge_limit");
     edit(ui, &mut k.params, tr!(app, "ui.end_plate.slot"), "slot");
     // With no holes yet, the direction new holes will take.
     let vertical = crate::end_plate_canvas::vertical(&k.params, k.canvas.vertical);

@@ -57,6 +57,10 @@ pub struct PlateParams {
     /// The hole diameter; default: the bolt's clearance (ISO 273 medium below M12, the bolt + 2 mm from M12).
     #[serde(default)]
     pub hole: Option<LengthExpr>,
+    /// The Hole Edge Limit: the least distance from a hole's edge to the plate's edge, for editing
+    /// and the checks (default 0).
+    #[serde(default)]
+    pub edge_limit: Option<LengthExpr>,
     #[serde(default)]
     pub chamfer: Option<ChamfersParams>,
 }
@@ -73,6 +77,10 @@ pub struct FacePlateParams {
     /// The hole diameter; default: the end plate's.
     #[serde(default)]
     pub hole: Option<LengthExpr>,
+    /// The Hole Edge Limit: the least distance from a hole's edge to the plate's edge, for editing
+    /// and the checks (default 0).
+    #[serde(default)]
+    pub edge_limit: Option<LengthExpr>,
     #[serde(default)]
     pub chamfer: Option<ChamfersParams>,
     /// The slot length, centre to centre (default 0: round holes).
