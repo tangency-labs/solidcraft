@@ -137,6 +137,7 @@ fn schemas_and_the_key_check_agree() {
             "operation",
             "participants",
             "radius",
+            "references",
             "targets",
             "top_diameter",
             "top_radius",
@@ -944,6 +945,7 @@ fn feature_result_serializes_like_the_old_reply() {
             ms,
             param_warnings: vec![],
             notice: None,
+            note: None,
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }

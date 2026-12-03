@@ -591,8 +591,8 @@ fn representative(h: &Harness, command: &str) -> Dialog {
         if command == "solid.coil" {
             continue; // an empty Profile input keeps the primitive section, which this form checks
         }
-        if command == "solid.cylinder" {
-            continue; // its face and reference edges place it (cylinder reference tests); this form checks its fields
+        if crate::hole_refs::stands(command) {
+            continue; // its face and reference edges place it (cylinder and cone reference tests); this form checks its fields
         }
         if matches!(input.label, "Rail" | "Second Rail" | "Pass through" | "Direction" | "Roller (optional)" | "Tip (optional)") {
             continue;

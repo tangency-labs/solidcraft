@@ -2,8 +2,12 @@
 //! crate's API or leaves (RFC 0021 §4), so a file is decoded and its bodies read in one place:
 //!
 //! - [`decode`]: the decoded model, for the FreeCAD history rebuild and the OpenUSD mesh import,
-//!   which read it themselves, and [`says_y_up`] for the latter. These two are the only functions
-//!   here that name a cadmpeg type.
+//!   which read it themselves, and [`says_y_up`] for the latter.
+//! - [`write_body`]: a record written into a CADIR model, for the export that builds its own model
+//!   until it moves behind this crate's API (#24807).
+//!
+//! [`decode`], [`says_y_up`] and [`write_body`] are the only functions here that name a cadmpeg
+//! type.
 //! - [`restate_as_step`]: a FreeCAD or Rhino file as STEP text, the route those files take by
 //!   default until RFC step 4 reads them straight to records.
 //! - [`step_records`]: a STEP file read with cadmpeg's STEP decoder, until #24810 leaves STEP to
@@ -18,6 +22,8 @@ use cadmpeg_ir::document::CadIr;
 
 use crate::records;
 
+pub use solidcore_cadir::Written;
+
 /// `bytes` (a file called `name`, extension `ext`) decoded with the codec cadmpeg detects from the
 /// bytes, else the one the extension names, if it is one of `codecs` (cadmpeg codec ids), under
 /// decode caps scaled with the size limit `max_bytes`. Returns the codec id and the whole model.
@@ -29,6 +35,17 @@ pub fn decode(name: &str, ext: &str, bytes: &[u8], codecs: &[&str], max_bytes: u
 /// has it (Y when the layer says nothing).
 pub fn says_y_up(ir: &CadIr) -> bool {
     crate::decode::says_y_up(ir)
+}
+
+/// `record` appended to `model` as one body named `name`, its ids `<id_prefix>:<kind>#<key>`
+/// (`solidcore-cadir`'s writer). A record CADIR cannot hold is refused with solidcore's words.
+pub fn write_body(
+    model: &mut cadmpeg_ir::document::Model,
+    record: &solidcraft_kernel::api::record::brep::Brep,
+    id_prefix: &str,
+    name: Option<&str>,
+) -> Result<Written, String> {
+    solidcore_cadir::write_body(model, record, id_prefix, name).map_err(|e| e.to_string())
 }
 
 /// A FreeCAD or Rhino file (`name`, its extension `.fcstd` or `.3dm`) restated as STEP AP214 by

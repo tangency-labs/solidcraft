@@ -113,6 +113,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::FramePlate(_) => Some("frame.plate"),
         Kind::CapturePosition(_) => Some("component.capture_position"),
         Kind::Pulley(_) => Some("pulley.insert"),
+        Kind::Generator(_) => Some("generator.insert"),
         Kind::Plastic(k) => match k {
             crate::dialogs_plastic::Pl::SnapFit { .. } => Some("plastic.snap_fit"),
             crate::dialogs_plastic::Pl::Assign { .. } => Some("plastic.assign_rule"),
@@ -1100,7 +1101,8 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             form_row(ui, "Extents", |ui| {
                 let cur = if to_object_on(&d.inputs) { 1 } else { usize::from(opts.all) * 2 };
                 let mut ext = cur;
-                ui_kit::dropdown_previews(ui, "hole_ext", &mut ext, &["Distance", "To Object", "All"], |ui, i| preview(ui, Choice::Extents(i)));
+                ui_kit::dropdown_previews(ui, "hole_ext", &mut ext, &["Distance", "To Object", "All"], |ui, i| preview(ui, Choice::Extents(i)))
+                    .backing_on_hover_text(app.tr(crate::msg!("help.solid.hole")));
                 opts.all = ext == 2;
                 set_to_object(&mut d.inputs, &mut d.active, ext == 1);
             });
@@ -1891,8 +1893,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 form_row(ui, "Position", |ui| {
                     ui.horizontal(|ui| {
                         ui.label(format!("{:.2}, {:.2}, {:.2}", p.x, p.y, p.z));
-                        // A cylinder's place is its Face pick, cleared there.
-                        if *cmd != "solid.cylinder"
+                        // A cylinder's (or a cone's) place is its Face pick, cleared there.
+                        if !crate::hole_refs::stands(cmd)
                             && ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr("Place at the origin instead")).clicked()
                         {
                             *at = None;
@@ -1966,6 +1968,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, ui, k, &d.inputs),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, ui, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, ui, k),
+        Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, ui, k),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, ui, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, ui, k, &d.inputs),
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, ui, k, &mut d.inputs),
@@ -1983,6 +1986,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
         }
         Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
+            if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
+                ui_kit::text(ui, tr!("section.plane_copy_hint"), ui_kit::Text::Hint("section_plane_copy"));
+            }
             enter |= expr_row(ui, "Distance", offset);
             enter |= expr_row(ui, "X Angle", rx);
             enter |= expr_row(ui, "Y Angle", ry);

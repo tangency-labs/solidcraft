@@ -1801,6 +1801,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         error: r.and_then(|r| r.error.clone()),
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
+        note: r.and_then(solidcraft_doc::FeatureResult::hole_start_note),
     };
     reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
 }
@@ -2109,8 +2110,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    // New reference edges for a cylinder (#6380), or reference edges re-sent: likewise.
-    if let (FeatureKind::Cylinder { references: a, base, .. }, FeatureKind::Cylinder { references: b, .. }) = (&nf.kind, &f.kind) {
+    // New reference edges for a cylinder (#6380) or a cone (#24230), or reference edges re-sent:
+    // likewise.
+    if let (FeatureKind::Cylinder { references: a, base, .. }, FeatureKind::Cylinder { references: b, .. })
+    | (FeatureKind::Cone { references: a, base, .. }, FeatureKind::Cone { references: b, .. }) = (&nf.kind, &f.kind)
+    {
         let edges = |r: &[solidcraft_doc::HoleReference]| r.iter().map(|x| x.edge.0).collect::<Vec<_>>();
         if edges(a) != edges(b) || sets_path(set, "references") {
             if a.is_empty() {
@@ -3361,7 +3365,7 @@ fn edge_of_key(key: &str) -> Option<&str> {
 
 fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcraft_doc::expr::Kind)> {
     let mut keys: Vec<_> = kind.inputs().into_iter().map(|(label, _, unit)| (label.to_string(), unit)).collect();
-    if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } = kind {
+    if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } = kind {
         // The walk emits each distance, then the two offsets for a circular reference.
         let reference_keys = references.iter().enumerate().flat_map(|(i, reference)| {
             let edge = edge_token(edge_names, i, reference.edge.0);
@@ -3484,7 +3488,7 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
                 let points: Vec<_> = references.iter().map(|reference| reference.edge.0).collect();
                 solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(old.id), position.0, &points)
             }
-            FeatureKind::Cylinder { references, base, .. } if missing(references) => {
+            FeatureKind::Cylinder { references, base, .. } | FeatureKind::Cone { references, base, .. } if missing(references) => {
                 solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(old.id), base, references)
             }
             _ => return f.edge_names.clone(),
@@ -3922,6 +3926,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("old_surface_start").or_insert_with(|| json!(true));
     }
+    if let FeatureKind::Hole { from_position: true, .. } = &old.kind
+        && cid == "solid.hole"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("from_position").or_insert_with(|| json!(true));
+    }
     // A hole saved before an explicit direction was kept still mirrors one that leaves its face.
     // A redefine that gives a different direction is the user's explicit direction: it is kept as
     // given, so the flag is not carried over. The same direction (the Hole window sends the
@@ -3932,6 +3942,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("mirror_outward").or_insert_with(|| json!(true));
+        // An edit that names no direction keeps the stored one, so a start in the air still finds
+        // the face its axis leaves (the command snaps a start only along a direction it is given).
+        if parameters.get("direction").is_none_or(Value::is_null)
+            && let Ok((_, dir)) = super::features::dir_expr_now(s, stored.clone(), "direction", "solid.hole")
+        {
+            parameters.insert("direction".into(), json!([dir.x, dir.y, dir.z]));
+        }
     }
     // The Hole window has no depth origin yet: an edit that gives none keeps a hole measured from
     // its position (#21556).

@@ -3673,6 +3673,42 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     if out.is_empty() { regions.to_vec() } else { out }
 }
 
+/// How thin a region is a hairline sliver to [`with_slivers_between`]: 5 µm (sketch units are
+/// mm), far below what a part can hold as a wall, far above the gaps profiles close by
+/// themselves.
+const HAIRLINE_WIDTH: f64 = 0.005;
+
+/// `picked` with each region of `all` that is a hairline sliver lying along them added: one
+/// thinner than [`HAIRLINE_WIDTH`] (twice its area over its boundary's length) that runs along the
+/// picked regions for at least 40 % of its boundary. A circle and an arc drawn almost on it cut
+/// the profiles beside them into halves with slivers a micron wide between; picked without the
+/// slivers, an extrude leaves walls that thin, which the kernel cannot build (#11924). Regions
+/// already picked are not added again.
+pub fn with_slivers_between(all: &[Region2], picked: &[Region2]) -> Vec<Region2> {
+    let length = |l: &Loop2| l.segs.iter().map(Seg2::length).sum::<f64>();
+    let boundary = |rs: &[Region2]| rs.iter().map(|r| length(&r.outer) + r.holes.iter().map(length).sum::<f64>()).sum::<f64>();
+    let same = |a: &Region2, b: &Region2| {
+        let size = 1.0 + a.area().abs();
+        (a.area() - b.area()).abs() <= 1e-9 * size && a.centroid().dist(b.centroid()) <= 1e-9 * size
+    };
+    let base = boundary(&merge_regions(picked));
+    let mut out = picked.to_vec();
+    for r in all {
+        let own = boundary(std::slice::from_ref(r));
+        if !(own > 0.0 && 2.0 * r.area() / own < HAIRLINE_WIDTH) || picked.iter().any(|q| same(q, r)) {
+            continue;
+        }
+        let mut with = picked.to_vec();
+        with.push(r.clone());
+        // Merged in, the boundary loses twice what the sliver shares with the picked regions and
+        // gains the rest of its own: shared >= 40 % of its own is a loss of at least -20 %.
+        if base - boundary(&merge_regions(&with)) >= -0.2 * own {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod whole_boundary_tests {
@@ -4919,5 +4955,31 @@ mod tests {
         let wavy = solidcraft_geom::bezier(&pts).unwrap();
         assert!(wavy.point_at(0.125).y.abs() > 5.0 * MERGE_TOL, "bulge at 0.125: {:?}", wavy.point_at(0.125));
         assert!(partial_overlap(straight, wavy.reversed(), ENDPOINT_JOIN_TOL, MERGE_TOL).is_none());
+    }
+
+    /// #11924: the reporter's sketch: a circle and an arc drawn almost on it (its centre 1.4 micron
+    /// off) split the profiles beside them into halves, with slivers a micron wide between the
+    /// circle and the arc. The two halves picked take those slivers along; together they cover
+    /// what the circle's half and the slivers do. A region of ordinary width is never taken.
+    #[test]
+    fn hairline_slivers_between_picked_regions_are_taken_along() {
+        let sk: Sketch = serde_json::from_str(r#"{"constraints":[{"c":0,"id":"k6","param":"d43","type":"diameter","value":1.5},{"c":1,"id":"k10","param":"d41","text":[0.7198819140348505,0.8702222874704866],"type":"diameter","value":1.5},{"id":"k11","l":2,"type":"horizontal"},{"id":"k12","l":4,"type":"horizontal"},{"id":"k13","l":3,"type":"vertical"},{"id":"k14","l":5,"type":"vertical"},{"id":"k15","l":6,"p":7,"type":"midpoint"},{"id":"k16","l":2,"param":"d42","type":"length","value":5.0},{"id":"k19","l":8,"type":"vertical"},{"id":"k20","l":8,"param":"d44","type":"length","value":1.0},{"c":0,"id":"k21","p":10,"type":"point_on_curve"},{"c":9,"id":"k22","p":10,"type":"point_on_curve"},{"c":1,"id":"k23","p":12,"type":"point_on_curve"},{"c":10,"id":"k24","p":12,"type":"point_on_curve"}],"counters":{"a":2,"c":2,"k":24,"l":11,"p":7},"curves":[{"c":1,"construction":false,"id":"c1","r":0.75,"type":"circle"},{"c":2,"construction":false,"id":"c2","r":0.75,"type":"circle"},{"a":3,"b":4,"construction":false,"id":"l4","type":"line"},{"a":4,"b":5,"construction":false,"id":"l5","type":"line"},{"a":5,"b":6,"construction":false,"id":"l6","type":"line"},{"a":6,"b":3,"construction":false,"id":"l7","type":"line"},{"a":3,"b":5,"construction":true,"id":"l8","type":"line"},{"a":4,"b":6,"construction":true,"id":"l9","type":"line"},{"a":8,"b":9,"construction":false,"id":"l11","type":"line"},{"a":3,"b":6,"c":11,"construction":false,"id":"a1","reversed":true,"type":"arc"},{"a":5,"b":4,"c":13,"construction":false,"id":"a2","type":"arc"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"c1.center","pos":[32.45,7.698628719231746]},{"fixed":false,"id":"c2.center","pos":[37.45,7.698628719231746]},{"fixed":false,"id":"p1","pos":[32.45,6.95]},{"fixed":false,"id":"p2","pos":[37.45,6.95]},{"fixed":false,"id":"p3","pos":[37.45,8.447257438463492]},{"fixed":false,"id":"p4","pos":[32.45,8.447257438463492]},{"fixed":false,"id":"p5","pos":[34.95,7.698628719231746]},{"fixed":false,"id":"l11.start","pos":[34.95,5.95]},{"fixed":false,"id":"l11.end","pos":[34.95,6.95]},{"fixed":false,"id":"p6","pos":[33.19982864156647,7.682597241240228]},{"fixed":false,"id":"a1.center","pos":[32.451370340253256,7.6986287192317295]},{"fixed":false,"id":"p7","pos":[36.7006805684385,7.6666851833544944]},{"fixed":false,"id":"a2.center","pos":[37.44862872851365,7.69862871923171]}]}"#).unwrap();
+        let all: Vec<Region2> = find_profiles(&sk).into_iter().map(|p| p.region).collect();
+        assert_eq!(all.len(), 15);
+        let near = |r: &Region2, x: f64| (r.centroid().x - x).abs() < 1e-3 && (r.area() - 0.883).abs() < 1e-3;
+        let halves: Vec<Region2> = [37.768, 37.132].iter().map(|&x| all.iter().find(|r| near(r, x)).unwrap().clone()).collect();
+        let with = with_slivers_between(&all, &halves);
+        let slivers = &with[2..];
+        assert!(!slivers.is_empty() && slivers.iter().all(|r| r.area() < 1e-3), "{:?}", slivers.iter().map(Region2::area).collect::<Vec<_>>());
+        let merged = merge_regions(&with);
+        assert_eq!(merged.len(), 1);
+        let picked: f64 = with.iter().map(Region2::area).sum();
+        assert!((merged[0].area() - picked).abs() < 1e-9, "{} {picked}", merged[0].area());
+        // Picked again, a sliver is not added twice, and a pick of everything adds nothing.
+        assert_eq!(with_slivers_between(&all, &with).len(), with.len());
+        assert_eq!(with_slivers_between(&all, &all).len(), all.len());
+        // The 0.88 mm² halves are no slivers: picking one sliver takes neither along.
+        let one = [slivers[0].clone()];
+        assert!(with_slivers_between(&all, &one).iter().all(|r| r.area() < 1e-3));
     }
 }

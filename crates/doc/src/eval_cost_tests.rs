@@ -2909,6 +2909,8 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         mirror_outward: false,
         measure_from: Default::default(),
         hardware: None,
+        from_position: false,
+        position_in_component: false,
         far: None,
     }
 }
@@ -3469,6 +3471,8 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         hardware: None,
+        from_position: false,
+        position_in_component: false,
         far: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -3620,6 +3624,8 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         hardware: None,
+        from_position: false,
+        position_in_component: false,
         far: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -4704,7 +4710,7 @@ fn a_shortened_run_on_checks_its_first_piece() {
     }
     let vals = Default::default();
     let depth = Some("2".into());
-    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[]).unwrap();
+    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false).unwrap();
     assert!((reach.top - 0.125).abs() < 1e-6);
     assert_eq!(reach.above.len(), 1);
     let work = counted(|| {
@@ -9511,6 +9517,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 mirror_outward: false,
                 measure_from: Default::default(),
                 hardware: None,
+                from_position: false,
+                position_in_component: false,
                 face_as_drawn: false,
                 far: None,
             },
@@ -11378,6 +11386,8 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     mirror_outward: false,
                     measure_from: Default::default(),
                     hardware: None,
+                    from_position: false,
+                    position_in_component: false,
                     face_as_drawn: false,
                     far: None,
                 },
