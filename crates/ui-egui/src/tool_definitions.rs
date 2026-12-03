@@ -39,6 +39,38 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
+        Kind::Lighten {
+            wall_offset,
+            depth,
+            draft_angle,
+            corner_radius,
+            auto_fillet_enabled,
+            auto_fillet_radius,
+            auto_fillet_loc,
+            auto_chamfer_enabled,
+            auto_chamfer_size,
+            auto_chamfer_loc,
+        } => {
+            let show_fillet = *auto_fillet_enabled;
+            let show_chamfer = *auto_chamfer_enabled;
+            let mut fields = vec![
+                Field::expr("wall_offset", "Wall Offset", wall_offset, "").with_quantity(Quantity::Length),
+                Field::expr("depth", "Pocket Depth", depth, "").with_quantity(Quantity::Length),
+                Field::expr("draft_angle", "Draft Angle", draft_angle, "").with_quantity(Quantity::Angle),
+                Field::expr("corner_radius", "Corner Radius", corner_radius, "").with_quantity(Quantity::Length),
+                Field::toggle("auto_fillet", "Auto Fillet", auto_fillet_enabled),
+            ];
+            if show_fillet {
+                fields.push(Field::expr("fillet_radius", "Fillet Radius", auto_fillet_radius, "").with_quantity(Quantity::Length));
+                fields.push(Field::choice("lighten_fillet_loc", "Location", auto_fillet_loc, &["Bottom", "Top", "All"]));
+            }
+            fields.push(Field::toggle("auto_chamfer", "Auto Chamfer", auto_chamfer_enabled));
+            if show_chamfer {
+                fields.push(Field::expr("chamfer_size", "Chamfer Size", auto_chamfer_size, "").with_quantity(Quantity::Length));
+                fields.push(Field::choice("lighten_chamfer_loc", "Location", auto_chamfer_loc, &["Top", "Bottom", "All"]));
+            }
+            fields
+        }
         Kind::Rib { thickness, depth, flip, normal, extend, .. } => {
             let mut options = vec![Field::toggle("flip", "Flip", flip)];
             if !*normal {
