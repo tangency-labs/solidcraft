@@ -318,6 +318,71 @@ fn a_weight_reaching_zero_is_refused_naming_the_distance_that_works() {
     assert!(b.gw_nurb().unwrap().rows().flatten().all(|c| c.w > 0.0));
 }
 
+/// A circle of radius 10 about z turning `turn` degrees from the x axis along u, in four
+/// rational quadratic spans (no analytic label), extruded along z over `[0, 10]` in v.
+fn band(turn: f64) -> Surface {
+    let half = (turn / 8.0).to_radians();
+    let w = det::cos(half);
+    let row = |a: f64, r: f64, w: f64| {
+        let (x, y) = (r * det::cos(a), r * det::sin(a));
+        vec![[w * x, w * y, 0.0, w], [w * x, w * y, 10.0 * w, w]]
+    };
+    let mut rows = vec![row(0.0, 10.0, 1.0)];
+    for i in 0..4 {
+        let a = f64::from(2 * i + 1) * half;
+        rows.push(row(a, 10.0 / w, w));
+        rows.push(row(a + half, 10.0, 1.0));
+    }
+    spline(
+        &rows,
+        2,
+        1,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        true,
+    )
+}
+
+/// A band of a circle turning 350 degrees, continued Natural past either end, stays on its
+/// circle up to the 10 degrees it leaves open and is refused past them as over a full turn,
+/// naming that arc (10 of radius 10), which builds (tangency-labs/solidcore#3481: it ran on
+/// over its own start). One turning 90 degrees has a reach its circle never closes on.
+#[test]
+fn natural_past_a_full_turn_of_a_circle_band_is_refused_naming_the_arc_to_it() {
+    let s = band(350.0);
+    let room = 10.0 * 10f64.to_radians();
+    for side in [BoxSide::UMax, BoxSide::UMin] {
+        let e = s
+            .extended_by_distance(&k(), &dom(&s), side, Continuity::Natural, 1.0)
+            .unwrap()
+            .expect("extended");
+        meets(&e, 1.0);
+        let err = s
+            .extended_by_distance(&k(), &dom(&s), side, Continuity::Natural, 3.0)
+            .unwrap_err();
+        let SolidError::ExtendRefused {
+            refusal: ExtendRefusal::OverATurn,
+            distance: Some(named),
+            ..
+        } = err
+        else {
+            panic!("{side:?}: {err:?}");
+        };
+        assert!((named - room).abs() <= 1e-9 * room, "{side:?}: {named} vs {room}");
+        let e = s
+            .extended_by_distance(&k(), &dom(&s), side, Continuity::Natural, named)
+            .unwrap()
+            .expect("extended");
+        meets(&e, named);
+    }
+    let s = band(90.0);
+    let e = s
+        .extended_by_distance(&k(), &dom(&s), BoxSide::UMax, Continuity::Natural, 20.0)
+        .unwrap()
+        .expect("extended");
+    meets(&e, 20.0);
+}
+
 #[test]
 fn analytic_kinds_widen_and_keep_their_kind() {
     let kk = k();
