@@ -1814,20 +1814,27 @@ pub fn prove_setback_feet_reading(
     // each span split where the edge's projection on a support crosses one of its knot lines
     // along the edge (across the section, a face-side piece is continued instead), so that the
     // projection meets a line only at a span's end; its pieces are compared just inside the
-    // ends, so a span ending on a line is not split again
+    // ends, so a span ending on a line is not split again: a net's end 1e-9 of the span in,
+    // a cut's end at the bisection's last point on that side of the crossing (#25530: a cut
+    // read 1e-9 of a span of 1.6e-8 in, below the rounding of s, read the crossing's own
+    // piece again and cut the span once more, a rounding-size sliver no proof holds on)
     let mut split: Vec<(f64, f64)> = Vec::new();
-    let mut work: Vec<(f64, f64)> = stack;
+    let mut work: Vec<(f64, f64, f64, f64)> = stack
+        .into_iter()
+        .map(|(lo, hi)| (lo, hi, 0.0, 0.0))
+        .collect();
     let mut budget = PROOF_SPANS;
-    while let Some((lo, hi)) = work.pop() {
+    while let Some((lo, hi, lo_in, hi_in)) = work.pop() {
         k.check_cancelled(OP)?;
         let inside = 1e-9 * (hi - lo);
+        let (lo_at, hi_at) = (lo + inside.max(lo_in), hi - inside.max(hi_in));
         let mut cut = None;
         for (face, seed) in faces.iter().zip(&d.seeds) {
             let at = |s: f64| -> Result<Option<[f64; 2]>> {
                 let w = seed.evaluate_point(s)?;
                 projection_at(face, &edge, s, [w.x, w.y])
             };
-            let (Some(pl), Some(ph)) = (at(lo + inside)?, at(hi - inside)?) else {
+            let (Some(pl), Some(ph)) = (at(lo_at)?, at(hi_at)?) else {
                 continue;
             };
             let Some(ia) = along_axis(face, &edge, 0.5 * (lo + hi), pl)? else {
@@ -1847,7 +1854,7 @@ pub fn prove_setback_feet_reading(
                 continue;
             }
             // the crossing, by bisection on the projection's piece
-            let (mut a, mut b) = (lo + inside, hi - inside);
+            let (mut a, mut b) = (lo_at, hi_at);
             for _ in 0..64 {
                 let m = 0.5 * (a + b);
                 let Some(pm) = at(m)? else {
@@ -1862,14 +1869,14 @@ pub fn prove_setback_feet_reading(
             if kl.1 != kh.1 {
                 reads.seam_cuts += 1;
             }
-            cut = Some(0.5 * (a + b));
+            cut = Some((a, b));
             break;
         }
-        match cut {
-            Some(m) if m > lo && m < hi && budget > 0 => {
+        match cut.map(|(a, b)| (a, 0.5 * (a + b), b)) {
+            Some((a, m, b)) if m > lo && m < hi && budget > 0 => {
                 budget -= 1;
-                work.push((lo, m));
-                work.push((m, hi));
+                work.push((lo, m, lo_in, m - a));
+                work.push((m, hi, b - m, hi_in));
             }
             _ => split.push((lo, hi)),
         }
