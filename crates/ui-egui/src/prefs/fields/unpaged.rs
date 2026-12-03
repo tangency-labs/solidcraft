@@ -69,6 +69,10 @@ macro_rules! unpaged_preferences {
             /// Model Parameters are listed under the component each feature belongs to (#20648); off keeps
             /// the flat list in listing order. Its check box is in the Parameters window, next to the list.
             params_group_by_component: bool = false;
+            /// What each pen button does, once the user has set any (`pen_buttons`). One set for every
+            /// pen: a browser can't tell two pens apart. Kept, like the 3D mouse's buttons, when settings are reset.
+            #[serde(deserialize_with = "crate::pen_buttons::jobs_that_read")]
+            pen_buttons: std::collections::BTreeMap<crate::pen_buttons::PenButton, crate::pen_buttons::PenJob> = Default::default();
             /// The first-pen offer of Pencil mode (`pen_offer`) was answered, by its button or its close (×).
             /// A pen has no identity to remember, so it is offered once. Kept when settings are reset, like
             /// `space_mouse_offered`.
