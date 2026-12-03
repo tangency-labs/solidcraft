@@ -717,6 +717,56 @@ fn a_collapse_that_would_take_a_corner_past_the_limit_is_not_made() {
     assert!((reach[4] - 0.005).abs() < 1e-12, "{}", reach[4]);
 }
 
+/// A comb-shaped rim with `teeth` teeth: each tooth's tip is a convex corner, and each gap
+/// between teeth turns back, so reading the rim checks every tip against every gap.
+fn comb(teeth: u32) -> (Vec<V3>, Vec<u32>) {
+    let top = 2 * teeth;
+    let mut points = vec![[0.0, 0.0, 0.0], [f64::from(top), 0.0, 0.0]];
+    for x in (0..top).rev() {
+        let y = if x % 2 == 1 { 10.0 } else { 1.0 };
+        points.push([f64::from(x), y, 0.0]);
+    }
+    let hole = (0..u32::try_from(points.len()).unwrap()).collect();
+    (points, hole)
+}
+
+#[test]
+fn reading_a_large_rim_is_held_to_the_work_limit_and_cancel_as_it_goes() {
+    let (points, hole) = comb(1_000);
+    let edges = HashMap::new();
+    let go = || Ok(());
+    // Left alone, the comb is filled; reading it costs a million checks and more.
+    let mut work = 0;
+    let fill = by_ears(&points, &hole, &edges, &mut work, &go).unwrap();
+    assert_eq!(fill.len(), hole.len() - 2);
+    assert!(work > 1_000_000, "{work}");
+    // Cancel is checked every 65,536 checks: cancelled at its second check, it stops there,
+    // while the rim is still being read.
+    let checks = std::cell::Cell::new(0);
+    let stop = || {
+        checks.set(checks.get() + 1);
+        if checks.get() >= 3 {
+            Err(RepairError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    let mut work = 0;
+    assert_eq!(
+        by_ears(&points, &hole, &edges, &mut work, &stop),
+        Err(RepairError::Cancelled)
+    );
+    // One check before the rim is read, then one at 65,536 and the last at 131,072.
+    assert_eq!((checks.get(), work), (3, 2 * 65_536));
+    // Near the limit, it refuses before it makes a check past it.
+    let mut work = MOST_FILL_WORK - 1_000;
+    assert_eq!(
+        by_ears(&points, &hole, &edges, &mut work, &go),
+        Err(RepairError::Limit)
+    );
+    assert_eq!(work, MOST_FILL_WORK + 1);
+}
+
 #[test]
 fn the_weld_counts_toward_the_limit_on_how_far_a_corner_is_taken() {
     // A needle 9.5 µm long from corner 8 to corner 4: within the limit, it is collapsed.

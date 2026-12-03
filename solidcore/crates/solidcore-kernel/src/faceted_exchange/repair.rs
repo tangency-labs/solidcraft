@@ -642,6 +642,9 @@ fn untangle(
     Ok(gone.len())
 }
 
+/// Containment checks [`by_ears`] makes between two checks for Cancel (a power of two).
+const POLL_CHECKS: u64 = 1 << 16;
+
 /// Pairs [`untangle`] weighs between two checks for Cancel (a power of two).
 const POLL_PAIRS: usize = 1 << 16;
 
@@ -1145,38 +1148,46 @@ fn by_ears(
             twice(q(b), q(*i), q(a)) <= tiny
         })
         .collect();
-    // The angle of corner `i` as an ear, if it is one.
-    let ear =
-        |i: usize, before: &[usize], after: &[usize], back: &BTreeSet<usize>, work: &mut u64| {
-            let (b, a) = around(i, before, after);
-            let (pb, pi, pa) = (q(b), q(i), q(a));
-            if twice(pb, pi, pa) <= tiny || edges.contains_key(&key(corner(b), corner(a))) {
-                return None;
-            }
-            *work = work.saturating_add(back.len() as u64 + 1);
-            let blocked = back.iter().any(|m| {
-                *m != b
-                    && *m != a
-                    && *m != i
-                    && twice(pb, pi, q(*m)) >= 0.0
-                    && twice(pi, pa, q(*m)) >= 0.0
-                    && twice(pa, pb, q(*m)) >= 0.0
-            });
-            (!blocked).then(|| angle(b, i, a))
-        };
-    // Ears by angle (an angle in [0, π] orders as its bits do), then corner.
-    let mut ears: BTreeSet<(u64, usize)> = BTreeSet::new();
-    let mut ear_of: Vec<Option<u64>> = vec![None; n];
-    for i in 0..n {
-        // A rim that turns back often costs a containment check per corner it turns back at:
-        // the work limit and Cancel are checked as it is read, not only after.
-        if i % 1024 == 0 {
-            stop()?;
+    // The angle of corner `i` as an ear, if it is one. Each containment check is one unit of
+    // `work`, charged before it is made: past the limit the fill refuses, and Cancel is
+    // checked every `POLL_CHECKS` units, however the checks fall between corners.
+    let ear = |i: usize,
+               before: &[usize],
+               after: &[usize],
+               back: &BTreeSet<usize>,
+               work: &mut u64|
+     -> Result<Option<f64>, RepairError> {
+        let (b, a) = around(i, before, after);
+        let (pb, pi, pa) = (q(b), q(i), q(a));
+        if twice(pb, pi, pa) <= tiny || edges.contains_key(&key(corner(b), corner(a))) {
+            return Ok(None);
+        }
+        for m in back {
+            *work = work.saturating_add(1);
             if *work > MOST_FILL_WORK {
                 return Err(RepairError::Limit);
             }
+            if *work & (POLL_CHECKS - 1) == 0 {
+                stop()?;
+            }
+            if *m != b
+                && *m != a
+                && *m != i
+                && twice(pb, pi, q(*m)) >= 0.0
+                && twice(pi, pa, q(*m)) >= 0.0
+                && twice(pa, pb, q(*m)) >= 0.0
+            {
+                return Ok(None);
+            }
         }
-        if let Some(angle) = ear(i, &before, &after, &back, work) {
+        Ok(Some(angle(b, i, a)))
+    };
+    // Ears by angle (an angle in [0, π] orders as its bits do), then corner.
+    let mut ears: BTreeSet<(u64, usize)> = BTreeSet::new();
+    let mut ear_of: Vec<Option<u64>> = vec![None; n];
+    stop()?;
+    for i in 0..n {
+        if let Some(angle) = ear(i, &before, &after, &back, work)? {
             ears.insert((angle.to_bits(), i));
             if let Some(slot) = ear_of.get_mut(i) {
                 *slot = Some(angle.to_bits());
@@ -1223,7 +1234,7 @@ fn by_ears(
             if let Some(old) = ear_of.get(c).copied().flatten() {
                 ears.remove(&(old, c));
             }
-            let now = ear(c, &before, &after, &back, work).map(f64::to_bits);
+            let now = ear(c, &before, &after, &back, work)?.map(f64::to_bits);
             if let Some(bits) = now {
                 ears.insert((bits, c));
             }
