@@ -23,7 +23,7 @@ use super::drawing_dimension::{alone_scene, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_note_paper::{note_group, note_tips};
 use crate::drawing_scene::sheet_note_line_mm;
-use crate::drawing_view::on_its_sheet;
+use crate::drawing_view::view_on_sheet;
 use crate::params::bad;
 use crate::schema::drawing_balloon::AtEdge;
 use crate::schema::drawing_dimension::ArrowResult;
@@ -313,10 +313,10 @@ fn off_paper(d: &solidcraft_doc::drawing::Drawing, note: &Note, text: &str, at: 
 /// none, with why when its status doesn't say it, in the sheet's words: its view isn't drawn, or its
 /// group alone fails the paper scene's checks; or its text still waits for a font. A text that can't
 /// be set has no box, and a leader too near its text none, and say why. It measures the view as the
-/// dimension's inspect does ([`on_its_sheet`]) and reads the model as it is evaluated.
+/// dimension's inspect does ([`view_on_sheet`]) and reads the model as it is evaluated.
 fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &str, at: usize) -> (Option<NoteLayoutResult>, Option<String>) {
     let (tips, centre, size, line_mm) = match note.anchor.view() {
-        Some(view) => match on_its_sheet(s, d, view, INSPECT) {
+        Some(view) => match view_on_sheet(s, d, view, INSPECT) {
             Ok(on) => (note_tips(s, d, note, r, &on.frame, INSPECT), on.centre, on.size, LineKind::Thin.width_mm(on.line_group)),
             Err(why) => return (None, Some(why.to_string())),
         },
