@@ -100,11 +100,16 @@ pub(super) fn heal_partial_coincidence_and_loops(
     for _ in 0..rounds {
         k.check_cancelled(OP)?;
         let trims_rebuilt = rebuild_degenerate_trims_on_valid_edges(k, b, healed)?;
+        let poles_repaired = repair_trim_pole_spans_on_valid_edges(k, b, healed)?;
         let collapsed_two = collapse_certified_two_edge_faces_round(k, b, env, healed)?;
         let folded = fold_hairpins_round(k, b, env, healed)?;
-        if !trims_rebuilt && !collapsed_two && !folded {
+        if !trims_rebuilt && !poles_repaired && !collapsed_two && !folded {
             break;
         }
+        any = true;
+    }
+    if tighten_oversized_tolerances_for_partial_and_loop(k, b)? {
+        healed.tightened_tolerances = true;
         any = true;
     }
     Ok(any)
@@ -962,6 +967,7 @@ fn re_ended_any(
 
 /// Builds a midpoint blend curve running from `p_start` to `p_end` between `c1` (oriented over
 /// `r1 = [r1_start, r1_end]`) and `c2` (oriented over `r2 = [r2_start, r2_end]`).
+#[cfg(test)]
 fn midline_curve(
     k: &Kernel,
     c1: &Curve,
@@ -970,6 +976,22 @@ fn midline_curve(
     r2: [f64; 2],
     p_start: Point3,
     p_end: Point3,
+) -> Result<Option<Curve>> {
+    midline_curve_with_blend(k, c1, r1, c2, r2, p_start, p_end, 0.5)
+}
+
+/// Builds a blend curve running from `p_start` to `p_end` shifting the template control polygon by
+/// `blend * (other - template)`. For degree >= 2 clamped Bézier spans whose interior basis value is
+/// `< 1`, `blend > 0.5` compensates for control-point shrinkage near the midpoint.
+fn midline_curve_with_blend(
+    k: &Kernel,
+    c1: &Curve,
+    r1: [f64; 2],
+    c2: &Curve,
+    r2: [f64; 2],
+    p_start: Point3,
+    p_end: Point3,
+    blend: f64,
 ) -> Result<Option<Curve>> {
     if matches!(c1.kind(), CurveKind::Line(_)) && matches!(c2.kind(), CurveKind::Line(_)) {
         return Ok(Line::create_line_segment(3, p_start, p_end, None)
@@ -1052,7 +1074,7 @@ fn midline_curve(
                 .unwrap_or_else(|| 0.5 * (o_lo + o_nat.max()));
             o_lo = clamp_range(ot, o_lo, o_nat.max());
             let op = other.evaluate_point(k, ot)?;
-            let delta = (op - tp) * 0.5;
+            let delta = (op - tp) * blend;
             Point3::new(q.x / w + delta.x, q.y / w + delta.y, q.z / w + delta.z)
         };
         if q.w == NOW {
@@ -1570,6 +1592,7 @@ fn plan_three_face_stitch(
     e_a: EdgeId,
     e_b: EdgeId,
     allow_midline: bool,
+    pair_tol_limit: Option<f64>,
 ) -> Result<Option<ThreeFaceStitchPlan>> {
     if e_a == e_b {
         return Ok(None);
@@ -1648,6 +1671,7 @@ fn plan_three_face_stitch(
         }
 
         let keep_tol = edge::tolerance(b, keep)?;
+        let pair_limit = pair_tol_limit.unwrap_or(keep_tol).max(keep_tol);
         let ivl_k = if keep == e_a { ivl_a } else { ivl_b };
         let ivl_g = if gone == e_a { ivl_a } else { ivl_b };
         let rk = [ivl_k.min(), ivl_k.max()];
@@ -1659,11 +1683,12 @@ fn plan_three_face_stitch(
 
         let c_keep = curve_of(b, keep)?.clone();
         let c_gone = curve_of(b, gone)?.clone();
-        let Some(pair_dist) = bounded_curve_distance_within(k, &c_keep, rk, &c_gone, rg, keep_tol)?
+        let Some(pair_dist) =
+            bounded_curve_distance_within(k, &c_keep, rk, &c_gone, rg, pair_limit)?
         else {
             continue;
         };
-        if !within(pair_dist, keep_tol) {
+        if !within(pair_dist, pair_limit) {
             continue;
         }
 
@@ -1708,19 +1733,30 @@ fn plan_three_face_stitch(
                         }
                     }
                     if allow_midline {
-                        if let Some(mid_c) = midline_curve(k, &c_keep, rk, &c_gone, rg, p_s, p_e)? {
-                            candidate_curves.push(mid_c);
+                        let blends: &[f64] = if matches!(c_keep.kind(), CurveKind::Line(_))
+                            && matches!(c_gone.kind(), CurveKind::Line(_))
+                        {
+                            &[0.5]
+                        } else {
+                            &[0.5, 1.0, 0.85, 0.25]
+                        };
+                        for &blend in blends {
+                            if let Some(mid_c) = midline_curve_with_blend(
+                                k, &c_keep, rk, &c_gone, rg, p_s, p_e, blend,
+                            )? {
+                                candidate_curves.push(mid_c);
+                            }
                         }
                     }
                     for cand in candidate_curves {
                         let c_nat = cand.natural_interval();
                         let rc = [c_nat.min(), c_nat.max()];
                         let d1 =
-                            bounded_curve_distance_within(k, &cand, rc, &c_keep, rk, keep_tol)?;
+                            bounded_curve_distance_within(k, &cand, rc, &c_keep, rk, pair_limit)?;
                         let d2 =
-                            bounded_curve_distance_within(k, &cand, rc, &c_gone, rg, keep_tol)?;
+                            bounded_curve_distance_within(k, &cand, rc, &c_gone, rg, pair_limit)?;
                         if let (Some(d1), Some(d2)) = (d1, d2) {
-                            if within(d1.max(d2), keep_tol) {
+                            if within(d1.max(d2), pair_limit) {
                                 if let Some(gaps) = face_gaps_for_curve(
                                     k,
                                     b,
@@ -1834,7 +1870,7 @@ fn fold_three_face_equal_pair(
     else {
         return Ok(None);
     };
-    let Some(plan) = plan_three_face_stitch(k, b, face, e_a, e_b, allow_midline)? else {
+    let Some(plan) = plan_three_face_stitch(k, b, face, e_a, e_b, allow_midline, None)? else {
         return Ok(None);
     };
     let bound = plan.bound;
@@ -1882,7 +1918,26 @@ fn collapse_certified_two_edge_faces_round(
         let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
             continue;
         };
-        let Some(plan) = plan_three_face_stitch(k, b, f, e_a, e_b, true)? else {
+        let coincident = crate::topology::face::assert_tests::has_coincident_edges(k, b, f, true)
+            .is_ok_and(|c| c.found);
+        let pair_tol_limit = if coincident {
+            let ta = edge::tolerance(b, e_a)?;
+            let tb = edge::tolerance(b, e_b)?;
+            let (sa, ea) = edge::start_end_vertices(b, e_a)?;
+            let v_tol = [sa, ea]
+                .into_iter()
+                .flatten()
+                .filter_map(|v| vertex::tolerance(b, v).ok())
+                .fold(0.0_f64, f64::max);
+            Some(
+                ta.max(tb)
+                    .max(v_tol)
+                    .max(crate::geom::tol::xsect_tol_3d_from_zones(k, ta, tb)),
+            )
+        } else {
+            None
+        };
+        let Some(plan) = plan_three_face_stitch(k, b, f, e_a, e_b, true, pair_tol_limit)? else {
             continue;
         };
         let bound = plan.bound;
@@ -2518,17 +2573,603 @@ fn fold_hairpins_round(
     Ok(any)
 }
 
+/// Computes `(multiplicity, last_index)` for each knot in `u`.
+fn knot_multiplicities(u: &[f64]) -> Vec<(usize, usize)> {
+    let mut sorted: Vec<(f64, usize)> = u.iter().copied().zip(0..).collect();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut out: Vec<(usize, usize)> = (0..u.len()).map(|i| (0, i)).collect();
+    let mut start = 0;
+    while let Some(&(v, _)) = sorted.get(start) {
+        let len = sorted
+            .get(start..)
+            .map_or(0, |rest| rest.iter().take_while(|(x, _)| *x == v).count());
+        let group = sorted.get(start..start + len).unwrap_or(&[]);
+        let first = group.iter().map(|&(_, i)| i).min().unwrap_or(0);
+        for &(_, i) in group {
+            if let Some(slot) = out.get_mut(i) {
+                *slot = (len, first + len.saturating_sub(1));
+            }
+        }
+        start += len.max(1);
+    }
+    out
+}
+
+/// Cuts one degenerate Bézier pole span (first, last, or interior) whose control polygon on
+/// `surface` fits inside `pole_tol` in 3D, returning the updated 2D trim curve and its certified
+/// 3D move bound.
+fn cut_one_trim_pole_piece(
+    k: &Kernel,
+    surface: &crate::surface::surface::Surface,
+    bs: &BSplineCurve,
+    pole_tol: f64,
+) -> Result<Option<(Curve, f64)>> {
+    let Ok(nurb) = bs.nurb_ref() else {
+        return Ok(None);
+    };
+    let (p, u, pw) = (nurb.degree(), nurb.knots(), nurb.cpts());
+    if p == 0 || pw.len() <= p + 1 || u.len() != pw.len() + p + 1 {
+        return Ok(None);
+    }
+    let mut pts3 = Vec::new();
+    let mut max_coord = 0.0_f64;
+    for q in pw {
+        let w = if q.w == NOW { 1.0 } else { q.w };
+        if !positive(w) {
+            return Ok(None);
+        }
+        let Ok(p3) = surface.evaluate_point(k, Point2::new(q.x / w, q.y / w)) else {
+            return Ok(None);
+        };
+        max_coord = max_coord.max(p3.x.abs() + p3.y.abs() + p3.z.abs());
+        pts3.push(p3);
+    }
+    let end = u.len().saturating_sub(p + 1);
+    let table = knot_multiplicities(u);
+    let mult_at = |idx: usize| table.get(idx).copied().unwrap_or((0, idx));
+    let rational = nurb.is_rational();
+    let mut i = p;
+    while i < end {
+        let (mult_a, last_a) = mult_at(i);
+        let Some(next) = last_a.checked_add(1) else {
+            break;
+        };
+        if next > end {
+            break;
+        }
+        let (mult_b, last_b) = mult_at(next);
+        let Some(first) = last_a.checked_sub(p) else {
+            break;
+        };
+        let is_first = i == p && mult_a > p && mult_b == p && last_b < end;
+        let is_last = last_b == end && i > p && mult_a == p && mult_b > p;
+        let is_interior = i > p && last_b < end && mult_a == p && mult_b == p;
+        if is_first || is_last || is_interior {
+            let anchor_idx = if is_first { last_a } else { first };
+            let Some(&anchor_pt) = pts3.get(anchor_idx) else {
+                break;
+            };
+            let mut max_d = 0.0_f64;
+            for j in first..=last_a {
+                let Some(&pt) = pts3.get(j) else {
+                    max_d = f64::INFINITY;
+                    break;
+                };
+                max_d = max_d.max(bounds::points(anchor_pt, pt)?);
+            }
+            if max_d <= pole_tol {
+                let (Some(&a_val), Some(&b_val)) = (u.get(last_a), u.get(next)) else {
+                    break;
+                };
+                let u_orig_min = u.first().copied().unwrap_or(0.0);
+                let u_orig_max = u.last().copied().unwrap_or(1.0);
+                let (cpts, mut knots): (Vec<CPoint>, Vec<f64>) = if is_first {
+                    let Some(c_slice) = pw.get(last_a..) else {
+                        break;
+                    };
+                    let Some(k_slice) = u.get(next..) else {
+                        break;
+                    };
+                    (
+                        c_slice.to_vec(),
+                        std::iter::once(b_val)
+                            .chain(k_slice.iter().copied())
+                            .collect(),
+                    )
+                } else if is_last {
+                    let Some(c_slice) = pw.get(..=first) else {
+                        break;
+                    };
+                    let Some(k_slice) = u.get(..=last_a) else {
+                        break;
+                    };
+                    (
+                        c_slice.to_vec(),
+                        k_slice
+                            .iter()
+                            .copied()
+                            .chain(std::iter::once(a_val))
+                            .collect(),
+                    )
+                } else {
+                    let len = b_val - a_val;
+                    let c_vec = pw
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| j <= first || j > last_a)
+                        .map(|(_, q)| *q)
+                        .collect();
+                    let k_vec = u
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| j < next || j > last_b)
+                        .map(|(j, &t)| if j > last_b { t - len } else { t })
+                        .collect();
+                    (c_vec, k_vec)
+                };
+                // Remap knots back onto `[u_orig_min, u_orig_max]` so `UVTrimCurve->Ivl == Edge->Ivl`
+                // (`SmEdgeuse::Test #25`) holds identically after dropping a degenerate span.
+                let k_lo = knots.first().copied().unwrap_or(u_orig_min);
+                let k_hi = knots.last().copied().unwrap_or(u_orig_max);
+                let k_span = k_hi - k_lo;
+                let orig_span = u_orig_max - u_orig_min;
+                if positive(k_span)
+                    && positive(orig_span)
+                    && ((k_lo - u_orig_min).abs() > 0.0 || (k_hi - u_orig_max).abs() > 0.0)
+                {
+                    let k_len = knots.len();
+                    for (idx, kv) in knots.iter_mut().enumerate() {
+                        if idx <= p {
+                            *kv = u_orig_min;
+                        } else if idx + p + 1 >= k_len {
+                            *kv = u_orig_max;
+                        } else {
+                            *kv = u_orig_min + (*kv - k_lo) / k_span * orig_span;
+                        }
+                    }
+                }
+                let cut = Nurbs::new(cpts, p, knots)?;
+                let curve = Curve::from(BSplineCurve::from_nurb(cut, 2, rational));
+                let bound = crate::geom::certified::next_up(
+                    max_d
+                        + if rational {
+                            4.0 * f64::EPSILON * max_coord
+                        } else {
+                            0.0
+                        },
+                );
+                return Ok(Some((curve, bound)));
+            }
+        }
+        i = next;
+    }
+    Ok(None)
+}
+
+/// Repairs 2D UV trims that fail `SmBSplineCurve::Test #15` (degenerate Bézier pole spans
+/// produced by trimming just before/after an internal knot) without growing tolerances.
+fn repair_trim_pole_spans_on_valid_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    healed: &mut Healed,
+) -> Result<bool> {
+    use crate::topology::brep::validation::{check_brep_local, CheckLevel, FailureClass};
+
+    let pole_tol = 2.0 * (crate::geom::tol::ZONE_TOL_3D / 10.0);
+    let mut repaired_any = false;
+    for e in p1::edges(b, None)? {
+        k.check_cancelled(OP)?;
+        if b.edge(e).is_err() {
+            continue;
+        }
+        let e_tol = edge::tolerance(b, e)?;
+        let (vs, ve) = edge::start_end_vertices(b, e)?;
+        let mut max_move_cap = GAP_SHARE * e_tol;
+        for v in [vs, ve].into_iter().flatten() {
+            max_move_cap = max_move_cap.min(vertex::tolerance(b, v)?);
+        }
+        for eu in edge::edgeuses(b, e, None, None)? {
+            if b.edgeuse(eu).is_err() {
+                continue;
+            }
+            let Some(f) = eu1::face(b, eu)? else {
+                continue;
+            };
+            let (Some(trim), _) = eu1::uv_trim_curve(b, eu)? else {
+                continue;
+            };
+            let Some(bs) = b_spline_of(trim) else {
+                continue;
+            };
+            let Some(surf) = b.face(f)?.surface.clone() else {
+                continue;
+            };
+            let mut cur_bs = bs.clone();
+            let mut cur_curve = trim.clone();
+            let mut total_move = 0.0_f64;
+            let mut changed = false;
+            for _ in 0..8 {
+                let Some((next_c, step_move)) =
+                    cut_one_trim_pole_piece(k, &surf, &cur_bs, pole_tol)?
+                else {
+                    break;
+                };
+                total_move = crate::geom::certified::next_up(total_move + step_move);
+                if !within(total_move, max_move_cap) {
+                    changed = false;
+                    break;
+                }
+                let Some(next_bs) = b_spline_of(&next_c) else {
+                    changed = false;
+                    break;
+                };
+                cur_bs = next_bs.clone();
+                cur_curve = next_c;
+                changed = true;
+            }
+            if !changed {
+                continue;
+            }
+            let use_local_check = b.naming() != NamingScheme::Unknown;
+            let before_local = if use_local_check {
+                let rep = check_brep_local(k, b, CheckLevel::Level2, &[f], &[e])?;
+                let before_15 = rep.failures().filter(|r| r.test_index == 15).count();
+                if before_15 == 0 {
+                    continue;
+                }
+                Some((rep, before_15))
+            } else {
+                None
+            };
+            let mut replaced_trim = Some(cur_curve);
+            let done = try_with_rollback(k, b, 0.0, 0.0, &[f], |k, b| {
+                let Some(new_trim) = replaced_trim.take() else {
+                    return Ok(false);
+                };
+                eu1::set_uv_trim_curve(
+                    b,
+                    eu,
+                    eu1::UvTrimCurveArg::New(Box::new(new_trim)),
+                    0.0,
+                    true,
+                    None,
+                )?;
+                if let Some((ref before_rep, before_15)) = before_local {
+                    let after_local = check_brep_local(k, b, CheckLevel::Level2, &[f], &[e])?;
+                    let after_15 = after_local
+                        .failures()
+                        .filter(|r| r.test_index == 15)
+                        .count();
+                    let regressed =
+                        after_local
+                            .failures_beyond(before_rep)
+                            .into_iter()
+                            .any(|(cls, _)| {
+                                !matches!(cls, FailureClass::Report { test_index: 15, .. })
+                            });
+                    Ok(after_15 < before_15 && !regressed)
+                } else {
+                    Ok(true)
+                }
+            })?;
+            if done {
+                healed.rebuilt_trims += 1;
+                repaired_any = true;
+            }
+        }
+    }
+    Ok(repaired_any)
+}
+
+type FailureCounts = (
+    usize,
+    std::collections::BTreeMap<(i64, u64, u64, i64), usize>,
+);
+
+fn assert_failure_counts(arr: &crate::geom::assert_array::AssertArray) -> FailureCounts {
+    let mut total = 0usize;
+    let mut counts = std::collections::BTreeMap::new();
+    for r in arr.reports() {
+        if !r.ok && !r.is_warning() {
+            total += 1;
+            let key = (r.reporting_type, r.list_index, r.test_index, r.owner_type);
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    (total, counts)
+}
+
+/// Tightens oversized uniform/imported tolerances using certified gap bounds (`validate_and_update_tolerances`)
+/// when `SmFace::Test #34` (partially coincident edges) or `SmLoop::Test #2` (bad loop orientation)
+/// still fails solely because tolerances exceed real geometric feature spacing. Never grows any tolerance.
+fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
+    use crate::geom::assert_array::AssertArray;
+    use crate::topology::brep::validation::{
+        assert_test_face34, assert_valid_scoped, validate_and_update_tolerances, ValidityScope,
+    };
+
+    let mut failing_34_faces = Vec::new();
+    let mut failing_2_loops = Vec::new();
+    let mut has_wide_tol = b.tolerance() > 1e-2;
+    for f in p1::faces(b, None)? {
+        k.check_cancelled(OP)?;
+        let f_wide = face2::tolerance(b, f)? > 1e-2;
+        if f_wide {
+            has_wide_tol = true;
+        }
+        if !assert_test_face34(k, b, f)? {
+            failing_34_faces.push(f);
+        }
+        for l in face2::loops(b, f, false, None)? {
+            let Some(lu0) = b.loop_(l)?.loopuse else {
+                continue;
+            };
+            if !crate::topology::loopuse::is_loopuse_side_in_surface(k, b, lu0, None, None)?
+                .in_surface
+            {
+                failing_2_loops.push(l);
+            }
+        }
+    }
+    if (failing_34_faces.is_empty() && failing_2_loops.is_empty()) || !has_wide_tol {
+        return Ok(false);
+    }
+
+    let before_brep_tol = b.tolerance();
+    if !before_brep_tol.is_finite() || before_brep_tol <= 1e-2 {
+        return Ok(false);
+    }
+    let before_faces: Vec<(FaceId, f64)> = p1::faces(b, None)?
+        .into_iter()
+        .map(|f| Ok((f, face2::tolerance(b, f)?)))
+        .collect::<Result<_>>()?;
+    let before_edges: Vec<(EdgeId, f64)> = p1::edges(b, None)?
+        .into_iter()
+        .map(|e| Ok((e, edge::tolerance(b, e)?)))
+        .collect::<Result<_>>()?;
+    let before_verts: Vec<(VertexId, f64)> = p1::vertices(b, None)?
+        .into_iter()
+        .map(|v| Ok((v, vertex::tolerance(b, v)?)))
+        .collect::<Result<_>>()?;
+
+    let naming = match b.naming() {
+        NamingScheme::Unknown => NamingScheme::Arena,
+        other => other,
+    };
+    let recorded = b.geometry_owner_keys().clone();
+    let key_fn = |e: EntityRef| owner_identity_of(naming, recorded.get(&e).copied(), e);
+
+    let mut before_ptr_arr = AssertArray::new();
+    let before_ptr = validate_pointers(k, b, Some(&mut before_ptr_arr), 0, false, &key_fn)?;
+    if before_ptr != PointerCheck::Passed {
+        return Ok(false);
+    }
+    let (_, before_ptr_classes) = assert_failure_counts(&before_ptr_arr);
+    let mut before_rep = AssertArray::new();
+    let prev_memo = std::mem::replace(&mut k.memoize_curve_caches, false);
+    let before_av = assert_valid_scoped(
+        k,
+        b,
+        Some(&mut before_rep),
+        2,
+        true,
+        &key_fn,
+        ValidityScope::Body,
+    );
+    k.memoize_curve_caches = prev_memo;
+    before_av?;
+    let (before_fail_count, before_classes) = assert_failure_counts(&before_rep);
+    for scale in [0.5, 0.25, 0.1] {
+        let floor = (before_brep_tol * scale).max(1e-4).min(before_brep_tol);
+        let ok = try_with_rollback(k, b, 0.0, 0.0, &[], |k, b| {
+            b.set_tolerance(floor);
+            for &(f, old) in &before_faces {
+                face3::set_tolerance(b, f, floor.min(old), false, false)?;
+            }
+            for &(e, old) in &before_edges {
+                edge::set_tolerance(b, e, floor.min(old), false, false)?;
+            }
+            for &(v, old) in &before_verts {
+                vertex::set_tolerance(b, v, floor.min(old), false, false)?;
+            }
+            for &(v, _) in &before_verts {
+                for vu in vertex::vertexuses(b, v)? {
+                    b.vertexuse_mut(vu)?.vertex_face_gap.reset();
+                }
+            }
+
+            validate_and_update_tolerances(k, b, false, None, 2)?;
+
+            let mut size = 0.0_f64;
+            if let Ok(bbox) = crate::query::brep::calculate_bounding_box(
+                k,
+                &*b,
+                crate::query::brep::BoundingBoxOptions::default(),
+            ) {
+                size = bbox.size().length();
+            }
+            let skip_thresh = if size > 0.0 { size / 800.0 } else { f64::MAX };
+            for &(e, _) in &before_edges {
+                let mut max_ef = 0.0_f64;
+                for eu in edge::edgeuses(b, e, None, None)? {
+                    if let Some(g) = eu1::max_edge_face_gap(k, b, eu, false)? {
+                        max_ef = max_ef.max(g.gap_3d);
+                    }
+                }
+                if max_ef > edge::tolerance(b, e)? && max_ef >= skip_thresh {
+                    let grown = crate::geom::tol::zone_tol3d(k, 2.0 * max_ef);
+                    edge::set_tolerance(b, e, grown.max(floor), true, true)?;
+                }
+            }
+
+            for &(e, old) in &before_edges {
+                if edge::tolerance(b, e)? > old {
+                    edge::set_tolerance(b, e, old, false, false)?;
+                }
+            }
+            for &(v, old) in &before_verts {
+                if vertex::tolerance(b, v)? > old {
+                    vertex::set_tolerance(b, v, old, false, false)?;
+                }
+            }
+
+            let mut max_ent = floor;
+            let mut min_ent = f64::INFINITY;
+            for &(e, _) in &before_edges {
+                let t = edge::tolerance(b, e)?;
+                max_ent = max_ent.max(t);
+                min_ent = min_ent.min(t);
+            }
+            for &(v, _) in &before_verts {
+                let t = vertex::tolerance(b, v)?;
+                max_ent = max_ent.max(t);
+                min_ent = min_ent.min(t);
+            }
+            let mut face_tols = Vec::new();
+            for &(f, old) in &before_faces {
+                let mut max_inc = 0.0_f64;
+                for e in crate::topology::topology_traverser::face_edges(b, f)? {
+                    if let Ok(t) = edge::tolerance(b, e) {
+                        max_inc = max_inc.max(t);
+                    }
+                }
+                let ft = floor.max(0.6 * max_inc).min(old);
+                max_ent = max_ent.max(ft);
+                min_ent = min_ent.min(ft);
+                face_tols.push((f, old, ft));
+            }
+            for (f, _, ft) in face_tols {
+                face3::set_tolerance(b, f, ft, false, false)?;
+            }
+
+            let brep_tol = min_ent.max(max_ent / 950.0).min(before_brep_tol);
+            b.set_tolerance(brep_tol);
+            let ratio_floor = brep_tol * 1.005;
+            for &(f, old) in &before_faces {
+                let cur = face2::tolerance(b, f)?;
+                if cur < ratio_floor {
+                    face3::set_tolerance(b, f, ratio_floor.min(old), false, false)?;
+                }
+            }
+            for &(e, old) in &before_edges {
+                if edge::tolerance(b, e)? < ratio_floor {
+                    edge::set_tolerance(b, e, ratio_floor.min(old), false, false)?;
+                }
+            }
+            for &(v, old) in &before_verts {
+                if vertex::tolerance(b, v)? < ratio_floor {
+                    vertex::set_tolerance(b, v, ratio_floor.min(old), false, false)?;
+                }
+            }
+
+            // Explicit endpoint-to-vertex and ratio guards matching pointer validation.
+            for &(e, _) in &before_edges {
+                let et = edge::tolerance(b, e)?;
+                if et >= brep_tol * 1000.0 || et <= brep_tol * 0.99 {
+                    return Ok(false);
+                }
+                let c = curve_of(b, e)?;
+                let ivl = edge::interval(b, e)?;
+                let (vs, ve) = edge::start_end_vertices(b, e)?;
+                if let Some(v) = vs {
+                    let d = c
+                        .evaluate_point(k, ivl.min())?
+                        .distance(vertex::point(b, v)?);
+                    if d > vertex::tolerance(b, v)? + et {
+                        return Ok(false);
+                    }
+                }
+                if let Some(v) = ve {
+                    let d = c
+                        .evaluate_point(k, ivl.max())?
+                        .distance(vertex::point(b, v)?);
+                    if d > vertex::tolerance(b, v)? + et {
+                        return Ok(false);
+                    }
+                }
+            }
+
+            let mut after_ptr_arr = AssertArray::new();
+            let after_ptr = validate_pointers(k, b, Some(&mut after_ptr_arr), 0, false, &key_fn)?;
+            if after_ptr != PointerCheck::Passed {
+                return Ok(false);
+            }
+            let (_, after_ptr_classes) = assert_failure_counts(&after_ptr_arr);
+            if after_ptr_classes
+                .into_iter()
+                .any(|(cls, n)| n > before_ptr_classes.get(&cls).copied().unwrap_or(0))
+            {
+                return Ok(false);
+            }
+            // Fast target check: only pay for full `assert_valid_scoped` when at least one target
+            // `#34` or `#2` defect was actually resolved by this scale.
+            let mut fixed_any = false;
+            for &f in &failing_34_faces {
+                if assert_test_face34(k, b, f)? {
+                    fixed_any = true;
+                    break;
+                }
+            }
+            if !fixed_any {
+                for &l in &failing_2_loops {
+                    if let Some(lu0) = b.loop_(l)?.loopuse {
+                        if crate::topology::loopuse::is_loopuse_side_in_surface(
+                            k, b, lu0, None, None,
+                        )?
+                        .in_surface
+                        {
+                            fixed_any = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !fixed_any {
+                return Ok(false);
+            }
+            let mut after_rep = AssertArray::new();
+            let prev_m = std::mem::replace(&mut k.memoize_curve_caches, false);
+            let after_av = assert_valid_scoped(
+                k,
+                b,
+                Some(&mut after_rep),
+                2,
+                true,
+                &key_fn,
+                ValidityScope::Body,
+            );
+            k.memoize_curve_caches = prev_m;
+            after_av?;
+
+            let (after_fail_count, after_classes) = assert_failure_counts(&after_rep);
+            let regressed = after_classes
+                .into_iter()
+                .any(|(cls, n)| n > before_classes.get(&cls).copied().unwrap_or(0));
+            Ok(!regressed && after_fail_count < before_fail_count)
+        })?;
+        if ok {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{bounded_curve_distance_within, closest_interior_param, midline_curve};
+    use super::{
+        bounded_curve_distance_within, closest_interior_param, cut_one_trim_pole_piece,
+        midline_curve, midline_curve_with_blend,
+    };
     use crate::curve::curve::Curve;
     use crate::curve::line::Line;
     use crate::geom::extent1d::Extent1d;
     use crate::kernel::Kernel;
-    use crate::math::Point3;
+    use crate::math::{Point3, Vec3};
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::crv_basic::Curve as Nurbs;
     use crate::nurbs::math::{CPoint, NOW};
+    use crate::surface::plane::Plane;
+    use crate::surface::surface::Surface;
 
     fn cubic_through(pts: [[f64; 3]; 4]) -> Curve {
         let cpts: Vec<CPoint> = pts
@@ -2657,5 +3298,120 @@ mod tests {
             mid_pt.distance(a_pt) <= 8.0e-5,
             "mid_pt={mid_pt:?} a_pt={a_pt:?}"
         );
+    }
+
+    #[test]
+    fn cut_one_trim_pole_piece_removes_degenerate_end_spans_preserving_domain() {
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ));
+        // Quadratic 2D NURBS on [3.99999995, 5.0] with a tiny leading span before multiplicity-2
+        // knot `4.0` whose control points collapse within 5e-8 mm.
+        let cpts = vec![
+            CPoint {
+                x: 0.5 - 5.0e-8,
+                y: 0.0,
+                z: 0.0,
+                w: 0.99999995,
+            },
+            CPoint {
+                x: 0.5 - 2.5e-8,
+                y: 0.0,
+                z: 0.0,
+                w: 0.99999998,
+            },
+            CPoint {
+                x: 0.5,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            CPoint {
+                x: 1.0,
+                y: 0.5,
+                z: 0.0,
+                w: 1.0,
+            },
+            CPoint {
+                x: 1.5,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            },
+        ];
+        let u0 = 3.99999995;
+        let knots = vec![u0, u0, u0, 4.0, 4.0, 5.0, 5.0, 5.0];
+        let bs = BSplineCurve::from_nurb(Nurbs::new(cpts, 2, knots).expect("nurb"), 2, true);
+        assert!(bs.has_internal_pole(&k, 1e-6).expect("pole check"));
+
+        let (cut_curve, bound) = cut_one_trim_pole_piece(&k, &plane, &bs, 2e-6)
+            .expect("ok")
+            .expect("cut leading pole span");
+        assert!(bound <= 1e-6, "bound={bound}");
+        let cut_bs = super::b_spline_of(&cut_curve).expect("bspline");
+        assert!(!cut_bs.has_internal_pole(&k, 1e-6).expect("no pole"));
+        let cut_nurb = cut_bs.nurb_ref().expect("nurb");
+        assert_eq!(cut_nurb.knots().first().copied(), Some(u0));
+        assert_eq!(cut_nurb.knots().last().copied(), Some(5.0));
+    }
+
+    #[test]
+    fn midline_curve_with_blend_reaches_geometric_midpoint_on_quadratic_arc() {
+        let k = Kernel::default();
+        let line = Curve::from(
+            Line::create_line_segment(
+                3,
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                None,
+            )
+            .expect("line"),
+        );
+        let arc_nurb = Nurbs::new(
+            vec![
+                CPoint {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: NOW,
+                },
+                CPoint {
+                    x: 5.0,
+                    y: 6.0e-3,
+                    z: 0.0,
+                    w: NOW,
+                },
+                CPoint {
+                    x: 10.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: NOW,
+                },
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .expect("arc");
+        let arc = Curve::from(BSplineCurve::from_nurb(arc_nurb, 3, false));
+        let livl = line.natural_interval();
+        let mid = midline_curve_with_blend(
+            &k,
+            &line,
+            [livl.min(), livl.max()],
+            &arc,
+            [0.0, 1.0],
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            1.0,
+        )
+        .expect("ok")
+        .expect("mid");
+        let m_ivl = mid.natural_interval();
+        let m_mid = mid
+            .evaluate_point(&k, 0.5 * (m_ivl.min() + m_ivl.max()))
+            .expect("eval");
+        assert!((m_mid.y - 1.5e-3).abs() < 1e-6, "m_mid={m_mid:?}");
     }
 }

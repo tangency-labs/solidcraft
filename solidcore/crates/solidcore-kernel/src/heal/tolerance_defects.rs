@@ -188,6 +188,8 @@ pub struct Healed {
     pub rebuilt_trims: usize,
     /// Largest certified curve or gap bound accepted by partial-coincidence healing, mm.
     pub largest_partial_bound: f64,
+    /// Whether oversized imported tolerances were tightened using certified gap bounds.
+    pub tightened_tolerances: bool,
 }
 
 impl Healed {
@@ -201,6 +203,7 @@ impl Healed {
             || self.folded_hairpins > 0
             || self.collapsed_sliver_vertices > 0
             || self.rebuilt_trims > 0
+            || self.tightened_tolerances
     }
 }
 
