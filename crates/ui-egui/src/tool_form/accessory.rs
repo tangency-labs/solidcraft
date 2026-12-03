@@ -263,11 +263,6 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::GroupHeading(label) => {
             kit::section_heading(ui, label);
         }
-        Accessory::RemovableHeading { title, action_name, tooltip, removed } => {
-            let response = kit::removable_heading(ui, title, action_name, tooltip);
-            *removed = response.clicked();
-            *control_rect = Some(response.rect);
-        }
         Accessory::InactiveGroup(text) => {
             let t = solidcraft_theme::Tokens::get();
             let top = ui.cursor().top();

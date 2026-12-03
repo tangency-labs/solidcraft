@@ -600,22 +600,25 @@ fn variable_fillet_rows(
     let n = mids.len();
     let mut removed = vec![false; n];
     station_ids.resize_with(n, Default::default);
-    let ids: Vec<_> = station_ids.iter().map(|id| ["mid_heading", "mid_position", "mid_radius"].map(|role| id.key(role))).collect();
-    for (((position, value), [heading, position_id, radius_id]), remove) in mids.iter_mut().zip(&ids).zip(&mut removed) {
-        fields.extend([
-            Field::accessory(
-                heading,
-                crate::tool_form::Accessory::RemovableHeading {
-                    title: "Mid Radius",
-                    action_name: heading,
-                    tooltip: solidcraft_ui_text::tr_label("Remove this point"),
-                    removed: remove,
-                },
-            ),
-            Field::numeric(position_id, crate::tool_form::Numeric::Number("Position", position, 0.01..=0.99, 0.01, ""))
-                .with_help(solidcraft_ui_text::tr_label("Position along the edge, 0 at the start end, 1 at the other")),
-            Field::positive(radius_id, "Mid Radius", value, ""),
-        ]);
+    let identities: Vec<_> = station_ids
+        .iter()
+        .map(|id| {
+            let id = id.key("mid_heading");
+            let target = format!("dialog:button:{id}:Delete");
+            (id, target)
+        })
+        .collect();
+    for (((position, value), (id, target)), remove) in mids.iter_mut().zip(&identities).zip(&mut removed) {
+        fields.push(Field::removable_group(
+            id,
+            "Mid Radius",
+            vec![
+                Field::numeric("position", crate::tool_form::Numeric::Number("Position", position, 0.01..=0.99, 0.01, ""))
+                    .with_help(solidcraft_ui_text::tr_label("Position along the edge, 0 at the start end, 1 at the other")),
+                Field::positive("radius", "Mid Radius", value, ""),
+            ],
+            solidcraft_panel_layout::form::CardDelete { tooltip: solidcraft_ui_text::tr_label("Remove this point"), target, clicked: remove },
+        ));
     }
     let mut add = false;
     let previous_smooth = extra.get("smooth").and_then(Value::as_bool).unwrap_or(false);

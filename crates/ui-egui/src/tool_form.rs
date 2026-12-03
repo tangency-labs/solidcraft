@@ -59,11 +59,12 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
     let short_group = fields.size_hint().1.is_some_and(|count| count <= 4);
     let mut first = true;
     while let Some(Field { id, mut element, help, target, enabled }) = fields.next() {
-        if let Element::Reference { default_open, attention, .. } = &mut element {
-            default_open.get_or_insert_with(|| match attention {
+        if let Element::Reference { attention, .. } = &mut element {
+            *attention = ReferenceAttention::Fixed(match *attention {
                 ReferenceAttention::Edited => true,
                 ReferenceAttention::Review => short_group,
                 ReferenceAttention::None => first && fields.peek().is_none(),
+                ReferenceAttention::Fixed(open) => open,
             });
         }
         first = false;
@@ -248,27 +249,21 @@ fn show(
             }
             kit::section_with_key(ui, host_id, label, expanded, |ui| render_fields(ui, children, scoped)).unwrap_or(false)
         }
-        Element::Advanced { children } => {
-            kit::section_with_key(ui, host_id, "Advanced", false, |ui| render_fields(ui, children, scoped)).unwrap_or(false)
-        }
         Element::Group { label, children, delete } => {
-            if let Some(action) = delete {
-                let response = kit::removable_heading(ui, label, label, action.tooltip);
-                *action.clicked = response.clicked();
-                visible_target(ui, action.target, response.rect);
-            } else {
-                kit::section_heading(ui, label);
-            }
+            let name = delete.target.strip_prefix("dialog:button:").and_then(|target| target.strip_suffix(":Delete")).unwrap_or(label);
+            let response = kit::removable_heading(ui, label, name, delete.tooltip);
+            *delete.clicked = response.clicked();
+            visible_target(ui, delete.target, response.rect);
             *control_rect = solidcraft_ui_registry::rect_of(&format!("dialog:heading:{label}"));
             render_fields(ui, children, scoped)
         }
-        Element::Reference { label, icon, default_open, hovered, children, delete, .. } => {
+        Element::Reference { label, icon, attention, hovered, children, delete } => {
             let delete_target = delete.as_ref().map(|action| action.target);
             let enter = kit::card_section_with_trailing(
                 ui,
                 id,
                 label,
-                default_open.unwrap_or(false),
+                matches!(attention, ReferenceAttention::Fixed(true)),
                 (icon, delete.map(|action| kit::CardDelete { tooltip: action.tooltip, target: action.target, clicked: action.clicked })),
                 |over| {
                     if let Some(hovered) = hovered {

@@ -31,6 +31,8 @@ pub enum ReferenceAttention {
     None,
     Edited,
     Review,
+    /// Preserve the initial disclosure of an existing definition.
+    Fixed(bool),
 }
 
 /// The complete vocabulary a host handles. Every editable control borrows an explicit draft
@@ -91,7 +93,6 @@ pub enum Element<'a> {
         label: &'a str,
         icon: Option<&'a str>,
         attention: ReferenceAttention,
-        default_open: Option<bool>,
         hovered: Option<&'a mut bool>,
         children: Vec<Field<'a>>,
         delete: Option<CardDelete<'a>>,
@@ -100,10 +101,7 @@ pub enum Element<'a> {
     Group {
         label: &'a str,
         children: Vec<Field<'a>>,
-        delete: Option<CardDelete<'a>>,
-    },
-    Advanced {
-        children: Vec<Field<'a>>,
+        delete: CardDelete<'a>,
     },
     Accessory(Accessory<'a>),
     Numeric(Numeric<'a>),
@@ -210,7 +208,7 @@ impl<'a> Field<'a> {
         Self::section(id, "Options", true, children)
     }
     pub fn advanced(id: &'a str, children: Vec<Self>) -> Self {
-        Self::new(id, Element::Advanced { children })
+        Self::section(id, "Advanced", false, children)
     }
     /// Open a disclosure once when a command specifically requests its contents.
     pub fn reveal(mut self, requested: bool) -> Self {
@@ -228,21 +226,18 @@ impl<'a> Field<'a> {
     /// Retain the requested initial disclosure of an existing reference definition.
     pub fn reference_card(id: &'a str, label: &'a str, icon: &'a str, expanded: bool, children: Vec<Self>) -> Self {
         let mut field = Self::reference(id, label, children).with_reference_icon(icon);
-        if let Element::Reference { default_open, .. } = &mut field.element {
-            *default_open = Some(expanded);
+        if let Element::Reference { attention, .. } = &mut field.element {
+            *attention = ReferenceAttention::Fixed(expanded);
         }
         field
     }
 
     pub fn reference(id: &'a str, label: &'a str, children: Vec<Self>) -> Self {
-        Self::new(
-            id,
-            Element::Reference { label, icon: None, attention: ReferenceAttention::None, default_open: None, children, hovered: None, delete: None },
-        )
+        Self::new(id, Element::Reference { label, icon: None, attention: ReferenceAttention::None, children, hovered: None, delete: None })
     }
 
-    pub fn subgroup(id: &'a str, label: &'a str, children: Vec<Self>) -> Self {
-        Self::new(id, Element::Group { label, children, delete: None })
+    pub fn removable_group(id: &'a str, label: &'a str, children: Vec<Self>, delete: CardDelete<'a>) -> Self {
+        Self::new(id, Element::Group { label, children, delete })
     }
 
     pub fn with_reference_icon(mut self, summary: &'a str) -> Self {
@@ -278,7 +273,7 @@ impl<'a> Field<'a> {
 
     /// Show the shared delete affordance in this card's header.
     pub fn with_card_delete(mut self, action: CardDelete<'a>) -> Self {
-        if let Element::Reference { delete, .. } | Element::Group { delete, .. } = &mut self.element {
+        if let Element::Reference { delete, .. } = &mut self.element {
             *delete = Some(action);
         }
         self
@@ -524,12 +519,6 @@ pub enum Accessory<'a> {
         selected: &'a mut usize,
     },
     GroupHeading(&'a str),
-    RemovableHeading {
-        title: &'a str,
-        action_name: &'a str,
-        tooltip: &'a str,
-        removed: &'a mut bool,
-    },
     InactiveGroup(&'a str),
     Disclosure {
         label: &'a str,
@@ -837,7 +826,6 @@ impl<'a> Field<'a> {
             Element::Section { children, .. }
             | Element::Reference { children, .. }
             | Element::Group { children, .. }
-            | Element::Advanced { children }
             | Element::Accessory(
                 Accessory::Scroll { children, .. } | Accessory::CountedSection { children, .. } | Accessory::Managed { children, .. },
             ) => children,
@@ -875,13 +863,13 @@ pub fn validate(fields: &[Field<'_>]) -> Result<(), String> {
                     same_length(field.id, options.len(), targets.len(), "targets")?;
                     unique(targets.iter().copied(), field.id)?;
                 }
-                Element::Reference { label, delete, .. } | Element::Group { label, delete, .. } => {
-                    if label.trim().is_empty() {
-                        return Err(format!("reference {:?} needs a label", field.id));
-                    }
-                    if delete.as_ref().is_some_and(|action| action.target.trim().is_empty() || action.tooltip.trim().is_empty()) {
-                        return Err(format!("reference {:?} needs a named delete action", field.id));
-                    }
+                Element::Reference { label, .. } | Element::Group { label, .. } if label.trim().is_empty() => {
+                    return Err(format!("group {:?} needs a label", field.id));
+                }
+                Element::Reference { delete: Some(action), .. } | Element::Group { delete: action, .. }
+                    if action.target.trim().is_empty() || action.tooltip.trim().is_empty() =>
+                {
+                    return Err(format!("group {:?} needs a named delete action", field.id));
                 }
                 Element::Control(Control::Icons { labels, icons, leading, .. }) => {
                     same_length(field.id, labels.len(), icons.len(), "icons")?;

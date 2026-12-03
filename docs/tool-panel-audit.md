@@ -57,6 +57,8 @@ An illustrated choice selects one value. A secondary operation on that choice oc
 
 Use the same text field with an optional placeholder or edit notification. Use the shared numeric, checkbox and status controls for ordinary inputs and feedback. A reference card requests hover feedback only when it can highlight viewport geometry. The Hole, Shaft and Weld diagrams and the Motion Study timeline carry data the ordinary controls cannot express.
 
+A specialized visual describes its data and the actions available in it. Its renderer can place labels and interactive targets where they make sense in the figure. Ordinary inputs alongside the visual use the shared fields. Three-dimensional previews use the standard object view.
+
 ### Complete tool bodies
 
 Command tools use `dialogs::tool_body::describe` to present geometry roles and bound fields to one host. Sketch plane redefinition and Material Card Review use the same host for their dedicated entry points. The desktop adapter renders the shared UI-kit controls, passes focus and pick intents to the controller, and prepares model previews. A headless host can inspect roles and values and submit the same intent without creating widgets.
@@ -89,13 +91,12 @@ let range = Field::control("range", Control::TextPair {
     names: [from_name, to_name],
     hints: ["0", "1"],
 });
-let segment = Field::subgroup(&segment_key, &segment_title, vec![range, angle, height, way])
-    .with_card_delete(remove_segment);
+let segment = Field::removable_group(&segment_key, &segment_title, vec![range, angle, height, way], remove_segment);
 let edge = Field::reference(edge_key, edge_title, vec![angle_override, height_override, split, segment])
     .with_reference_attention(has_authored_values);
 ```
 
-The desktop host presents a reference as a disclosure. An edited reference initially opens. A reference marked for review initially opens when its group has at most four entries. An ordinary reference initially opens when it is the sole entry. The user's disclosure choice then persists for that reference. A subgroup keeps its children together and exposes its optional removal action in its heading. `Field::advanced` declares secondary settings whose standard desktop disclosure starts closed.
+The desktop host presents a reference as a disclosure. An edited reference initially opens. A reference marked for review initially opens when its group has at most four entries. An ordinary reference initially opens when it is the sole entry. The user's disclosure choice then persists for that reference. A removable group owns its children and its heading action. Flange segments, further bends, and variable-radius stations use that same group. `Field::advanced` supplies the standard initially closed section.
 
 The range's available editor width is the row width less its label column and the label-to-editor gap. When this leaves room for two editors each as wide as the control-height and 24-point spacing tokens combined, plus an eight-point gap, the host puts the endpoints side by side. Below that threshold it places them on successive rows with their individual captions. Both layouts bind the same two strings in the same order. Each endpoint keeps its keyboard identity within the range.
 

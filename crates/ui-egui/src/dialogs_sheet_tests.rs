@@ -1403,12 +1403,12 @@ fn split_flange_keeps_its_bindings_when_the_panel_narrows() {
     let expected = commands(&h);
     assert_eq!(expected[0].1["params"]["edges"][0]["height"], "24 mm");
     let rect = |name| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}"));
-    let mut layouts = Vec::new();
-    for (width, name) in [(1280, "regular"), (240, "compact")] {
+    let mut previous_focus = None;
+    let [(from, to), (narrow_from, narrow_to)] = [(1280, "regular"), (240, "compact")].map(|(width, name)| {
         h.call("ui.resize", json!({"width":width,"height":720}));
         h.frames(5);
-        if let Some((_, _, previous_focus)) = layouts.last() {
-            assert_eq!(h.ctx.memory(|m| m.focused()), Some(*previous_focus), "resizing keeps the active endpoint");
+        if previous_focus.is_some() {
+            assert_eq!(h.ctx.memory(|m| m.focused()), previous_focus, "resizing keeps the active endpoint");
         }
         h.step(&json!({"widget":"Segment 1 from"})).unwrap();
         let body = rect("dialog:body:viewport");
@@ -1427,15 +1427,15 @@ fn split_flange_keeps_its_bindings_when_the_panel_narrows() {
         assert!(rect("dialog:Edge 1 height").bottom() <= rect("dialog:heading:Segment 1").top());
         assert!(rect("dialog:heading:Segment 1").bottom() <= from.top());
         assert!(to.bottom() <= rect("dialog:widget:Segment 1 angle").top());
-        layouts.push((from, to, h.ctx.memory(|m| m.focused()).expect("the selected range editor")));
+        let focused = h.ctx.memory(|m| m.focused()).expect("the selected range editor");
+        assert_eq!(*previous_focus.get_or_insert(focused), focused, "the same endpoint keeps its editor ID");
         assert_eq!(commands(&h), expected);
         evidence(&mut h, name);
-    }
+        (from, to)
+    });
     h.run(&json!([{"key":"A","cmd":true},{"text":"0.00"}])).unwrap();
     assert_eq!(restored_stretches(&h)[0][0], ("0.00".to_owned(), "0.3".to_owned()));
     assert_eq!(commands(&h), expected);
-    let [(from, to, focus), (narrow_from, narrow_to, narrow_focus)] = layouts[..] else { unreachable!() };
-    assert_eq!(focus, narrow_focus, "the same endpoint keeps its editor ID");
     assert_eq!(from.center().y, to.center().y, "regular: {from:?}, {to:?}");
     assert!(from.right() < to.left());
     assert!(narrow_from.bottom() <= narrow_to.top(), "compact: {narrow_from:?}, {narrow_to:?}");
@@ -1466,14 +1466,14 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
                 let activate = field.enabled && path == self.activate;
                 self.paths.push(path.clone());
                 match field.element {
-                    Element::Section { children, .. } | Element::Advanced { children } => self.walk(&path, children),
+                    Element::Section { children, .. } => self.walk(&path, children),
                     Element::Reference { children, .. } => {
                         self.reference_cards.push((parent.into(), path.clone()));
                         self.walk(&path, children);
                     }
                     Element::Group { children, delete, .. } => {
                         if activate {
-                            *delete.expect("deletable segment").clicked = true;
+                            *delete.clicked = true;
                             self.activations += 1;
                         }
                         self.walk(&path, children);
