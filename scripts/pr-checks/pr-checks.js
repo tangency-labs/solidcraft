@@ -3,7 +3,7 @@
 //   2. defaults: the template line `Changes a default: no | yes - <what>, old behaviour kept behind
 //      preference <name>` must be present and well formed; `yes` earns the `changes-default` label;
 //   3. picture: a PR adding to the showcase or docs/screenshots shows a picture in its description.
-//   4. test change: a PR that changes kernel source (solidcore/, crates/smlib/) and also changes or
+//   4. test change: a PR that changes kernel source (solidcore/) and also changes or
 //      deletes existing lines of a test or golden expectation says why on a `Test change: <reason>`
 //      line. Added tests are fine; a fix that edits the test it is judged by needs a reason.
 // The parsing is pure and tested in scripts/pr-checks/pr-checks.test.js; the functions that talk to
@@ -162,8 +162,8 @@ async function checkPicture({ github, context, core }) {
   return { shown };
 }
 
-// Kernel source: the Rust under solidcore/ and crates/smlib/ that is not a test or a golden.
-const KERNEL_ROOT = /^(solidcore|crates\/smlib)\//;
+// Kernel source: the Rust under solidcore/ that is not a test or a golden.
+const KERNEL_ROOT = /^solidcore\//;
 // Test files and golden expectations, anywhere: a tests/test/goldens/fixtures/snapshots directory
 // (or one named `*_tests`), a `tests.rs`, `test.rs`, `*_tests.rs`, `*_test.rs`, a `*.test.js`, a
 // `.snap`, an `expected*.json`.

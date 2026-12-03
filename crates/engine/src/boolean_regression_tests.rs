@@ -3598,7 +3598,7 @@ fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
 /// and the join and the intersection add up to the cradle and the box. The cut leaves the cradle
 /// apart at y 20 and 70 (two pieces); the intersection fills the box's box. Volumes are SMLib's,
 /// integrated on the exact faces to within 2e-7 of a primitive's closed form
-/// (`solidcraft_smlib::MEASURE_ACCURACY`), the bound below.
+/// (`solidcore_ops::isolated::MEASURE_ACCURACY`), the bound below.
 #[test]
 fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
     const MEASURED: f64 = 2e-7;
@@ -4368,4 +4368,62 @@ fn ribbed_tube_and_ring_volume(z: f64, tr: f64) -> f64 {
     let lz = ((z - 14.0).min(0.0) - (z - 20.0).max(-80.0)).max(0.0);
     let bore_overlap = 4.0 * lz * area(22.0, 19.5, 1.5);
     v_ann + v_tube_ribs + v_ring + v_rr - ring_in_ring - ring_in_wall - bore_overlap
+}
+
+/// #25609: picking two adjacent regions split by a line that crosses a fit-point spline between
+/// two of its fit points extrudes cleanly as one valid solid (both `new` and `join` onto a base
+/// body), matching the combined volume of extruding the two regions separately.
+#[test]
+fn extruding_two_regions_split_across_a_fit_spline_between_fit_points() {
+    let build_sketch = |s: &mut Session| {
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.fit_point", &json!({"points": [[-6, 1], [0, 0], [10, 3], [20, 4.5], [30, 3], [39, 0.5], [41, -0.5], [44, -2]]}))
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[44, -2], [49, -2], [49, 20], [-11, 20], [-6, 1]]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [41, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+    };
+
+    // Baseline: extrude each region alone and sum their volumes.
+    let mut sum_vol = 0.0;
+    for pt in [[20.0, 12.0], [20.0, 2.0]] {
+        let mut s = Session::default();
+        build_sketch(&mut s);
+        s.execute("solid.extrude", &json!({"profiles": [{"point": pt}], "distance": 10, "operation": "new", "body_name": "Part"})).unwrap();
+        sum_vol += volume(&s, "Part");
+    }
+
+    // Joint pick as `new` (exact #25609 repro).
+    let mut s_new = Session::default();
+    build_sketch(&mut s_new);
+    s_new
+        .execute(
+            "solid.extrude",
+            &json!({"profiles": [{"point": [20, 12]}, {"point": [20, 2]}], "distance": 10, "operation": "new", "body_name": "Part"}),
+        )
+        .unwrap();
+    let state = s_new.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = state.body("Part").unwrap();
+    assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+    let vol_new = volume(&s_new, "Part");
+    assert!((vol_new - sum_vol).abs() < 1e-4, "new volume {vol_new} vs separate sum {sum_vol}");
+
+    // Joint pick as `join` onto a base plate under the sketch.
+    let mut s_join = Session::default();
+    s_join.execute("solid.box", &json!({"length": 80, "width": 40, "height": 5, "corner": [-20, -10, -5], "body_name": "Base"})).unwrap();
+    let base_vol = 80.0 * 40.0 * 5.0;
+    build_sketch(&mut s_join);
+    s_join
+        .execute(
+            "solid.extrude",
+            &json!({"profiles": [{"point": [20, 12]}, {"point": [20, 2]}], "distance": 10, "operation": "join", "targets": ["Base"]}),
+        )
+        .unwrap();
+    let state_join = s_join.model.state();
+    assert_eq!(state_join.bodies.len(), 1);
+    let joined = state_join.body("Base").unwrap();
+    assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
+    let vol_join = volume(&s_join, "Base");
+    assert!((vol_join - (base_vol + sum_vol)).abs() < 1e-4, "join volume {vol_join} vs {}", base_vol + sum_vol);
 }

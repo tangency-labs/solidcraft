@@ -525,6 +525,28 @@ fn a_ball_cut_flat_imports_as_the_sphere_less_the_cap_its_one_loop_bounds() {
     }
 }
 
+/// A tube of radii 10 and 8, 10 high about z, with two windows through its wall (#25089): one from
+/// −100° to 100° at z 2 to 4, one from 80° to 280° at z 6 to 8, their sides in planes through the
+/// axis. Each wall is one cylinder face bounded by its two rims and the two windows, with no seam.
+/// The windows overlap in angle, so no ruling from rim to rim misses both; the walls were left
+/// out ("a band whose other loops leave its seam no angle") and the solid came in open. It reads
+/// as one closed body of the file's 12 faces. Its edges are the file's 28 (four rims, and twelve
+/// of each window: four on each wall, four along its sides) and, on each wall, a seam through one
+/// window: the rims and the window's two arcs there split, and two seam edges, so 28 + 2·6 = 40;
+/// its vertices the file's 20 and the four splits on each wall, 28. Its volume is the tube's, π·(10² − 8²)·10 = 360π,
+/// less each window's, a 200° sector of the ring 2 high, (200/360)·36π·2 = 40π: 280π.
+#[test]
+fn a_tube_whose_windows_together_cover_every_angle_imports_closed() {
+    use std::f64::consts::PI;
+    let imp = step_import(include_str!("../../../../tests/step-regressions/tube_windows_covering_every_angle.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("surfaces")), "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.edges, m.vertices, m.shells), (12, 40, 28, 1));
+    assert!(rel(m.volume, 280.0 * PI) < 1e-6, "volume {} vs {}", m.volume, 280.0 * PI);
+}
+
 /// A ball of radius 5 and the plane z = 3 written as two faces sharing the plane's circle of
 /// radius 4 about +z (run counter-clockwise about +z): the flat, on the plane with normal
 /// `normal`, its loop the circle run `flat`; the sphere about `axis` (x axis `reference`), its
@@ -1691,7 +1713,7 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     let body = &imp.bodies[0].body;
     assert!(body.smlib_refusal().is_none(), "SMLib takes the part");
     assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 13, 9), "the block's topology as the file writes it");
-    let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    let check = body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
     assert!(!check.is_valid(), "the check fails it");
     let summary = crate::validation::CheckFailure::of(&check).unwrap().to_string();
     let issue = imp.report.issues.iter().find(|i| i.kind == IssueKind::NeedsRepair).unwrap_or_else(|| panic!("{:?}", imp.warnings));
@@ -1708,7 +1730,7 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert_eq!(clean.bodies.len(), 1, "{:?}", clean.warnings);
     let b = &clean.bodies[0].body;
     assert_eq!((b.face_count(), b.edge_count(), b.vertex_count()), (6, 13, 9), "the same topology with the edge on its face");
-    assert!(clean.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
+    assert!(clean.bodies[0].body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap().is_valid());
     assert!(clean.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", clean.warnings);
 }
 
@@ -1904,7 +1926,7 @@ fn checked_blocks() -> (Body, Body) {
 fn a_stopped_import_stops_in_the_check() {
     let (fails, _) = checked_blocks();
     let jobs = || vec![check_job(&fails, "Bloco", 1), check_job(&fails, "Bloco", 1)];
-    let stop = solidcraft_smlib::stop::Stop::new();
+    let stop = solidcore_ops::isolated::stop::Stop::new();
     stop.stop();
     assert!(stop.within(|| jobs().iter().all(|j| matches!(checks::check(j), checks::Outcome::Stopped))), "the check stops with the work");
     assert_eq!(ImportChecks::start(jobs(), checks::Heals::default(), 2, Some(stop)).wait(), None, "checks stopped by the caller's token say so");
@@ -3752,6 +3774,40 @@ fn faces_with_too_many_bounds_are_refused() {
 }
 
 /// Independent boxes as one STEP file (about 3 KB a box).
+/// Times making SMLib's body of a block with nine cavities read from STEP, keeping the file's
+/// order of its shells ([`solidcore_ops::isolated::Brep::from_record_enclosing_first`]) and, alternating,
+/// proving it again by casting rays ([`solidcore_ops::isolated::Brep::from_record`]). Run by hand, without
+/// other builds running:
+/// `cargo test -p solidcraft-kernel --profile ci benchmark_declared_void_order -- --ignored --nocapture`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn benchmark_declared_void_order() {
+    let mut w = Synthetic::default();
+    let block = w.voided_block([0.0, 0.0], 10, [200, 8], [4, 0]);
+    let text = w.file(&[block]);
+    let ex = p21::parse(&text).unwrap();
+    let solid = solidcore_step::topology::read_solid_with(&ex, block, Units::default(), &solidcore_ops::isolated::pcurves::SmlibImportTrims).unwrap();
+    assert!(solid.enclosing_shell_first);
+    for run in 0..5 {
+        for keep in if run % 2 == 0 { [true, false] } else { [false, true] } {
+            let start = std::time::Instant::now();
+            let body = if keep {
+                solidcore_ops::isolated::Brep::from_record_enclosing_first(&solid.brep, true)
+            } else {
+                solidcore_ops::isolated::Brep::from_record(&solid.brep, true)
+            }
+            .unwrap();
+            let elapsed = start.elapsed();
+            println!(
+                "STEP_BENCH keep_declared_order={keep} run={run} proven={} ms={:.1}",
+                body.enclosing_shell_order_proven(),
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+    }
+}
+
 fn boxes_step(count: usize, name: &str) -> String {
     let bodies: Vec<_> = (0..count)
         .map(|i| {
@@ -4522,7 +4578,7 @@ fn a_closed_spline_wall_with_a_curved_seam_keeps_all_faces() {
         assert_eq!(m.faces, 3);
         assert!(rel(m.volume, 100.0 * std::f64::consts::PI) < 1e-6, "{}", m.volume);
         assert_periodic_trim_domains_and_seams(&imp.bodies[0].body);
-        let check = imp.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        let check = imp.bodies[0].body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
         assert!(check.is_valid(), "start {start}: {check}");
     }
 }
@@ -4739,7 +4795,7 @@ fn a_tube_with_a_fitted_edge_across_its_closed_splines_start_reads_closed() {
         assert!(imp.bodies[0].closed, "first {first}");
         let m = measure(&imp.bodies[0].body).unwrap();
         assert!(rel(m.volume, volume) < 1e-9, "first {first}: volume {}, {volume} expected", m.volume);
-        let check = imp.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        let check = imp.bodies[0].body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
         assert!(check.is_valid(), "first {first}: {check}");
     }
 }
@@ -4776,7 +4832,7 @@ fn a_swept_tube_wall_with_its_seam_on_the_knots_start_reads_whole() {
         .collect();
     assert_eq!(ranges, vec![(Some((0.0, 1.0)), 1.0)]);
     assert_periodic_trim_domains_and_seams(&imp.bodies[0].body);
-    let check = imp.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    let check = imp.bodies[0].body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{check}");
 }
 
@@ -4856,7 +4912,7 @@ fn assert_periodic_trim_domains_and_seams(body: &Body) {
 /// measured as the body of that record.
 pub(super) fn schema_4_volume(text: &str) -> f64 {
     let ex = solidcore_step::p21::parse(text).unwrap();
-    let r = solidcore_step::topology::read_solids_with(&ex, &solidcraft_smlib::pcurves::SmlibImportTrims);
+    let r = solidcore_step::topology::read_solids_with(&ex, &solidcore_ops::isolated::pcurves::SmlibImportTrims);
     assert!(r.failures.is_empty() && r.solids.len() == 1, "{:?}", r.failures);
     measure(&Body::from_record(r.solids[0].brep.clone()).unwrap()).unwrap().volume
 }
@@ -6388,7 +6444,7 @@ fn a_solid_with_edges_shorter_than_the_stated_tolerance_is_read_at_its_own() {
     assert_eq!(imp.warnings, [note]);
     let body = &imp.bodies[0].body;
     assert_eq!(body.record().tolerance, 1e-3);
-    let report = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    let report = body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
     let m = measure(body).unwrap();
     assert!(rel(m.volume, 0.4) < 1e-9, "volume {}", m.volume);
@@ -6750,7 +6806,7 @@ fn a_stopped_heal_changes_nothing() {
     let hair = hair_step_body(3e-4, 1e-3);
     let source = hair.record().clone();
     assert!(crate::validation::failing_check(&hair).unwrap().is_some());
-    let stop = solidcraft_smlib::stop::Stop::new();
+    let stop = solidcore_ops::isolated::stop::Stop::new();
     stop.stop();
     assert_eq!(stop.within(|| crate::heal_tolerance_defects(&hair)).err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
     let part = Part { closed: true, file_faces: 8, face_origin: (0..8).collect(), refused: None, split_edges: 0, body: hair.clone() };
@@ -6932,7 +6988,7 @@ fn the_instance_a_part_is_read_at_never_decides_its_heal() {
 fn a_stopped_heal_at_a_stretched_placement_stops_the_import() {
     let stretch: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 3.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
     let ring = torus(Vec3::new(0.0, 0.0, 0.0), 10.0, 2.0).unwrap();
-    let stop = solidcraft_smlib::stop::Stop::new();
+    let stop = solidcore_ops::isolated::stop::Stop::new();
     stop.stop();
     for part in [ring, hair_step_body(3e-4, 1e-3)] {
         let (jobs, heals) = part_jobs(&part, &[stretch]);
@@ -7067,7 +7123,7 @@ fn a_token_stopped_after_the_heals_stops_the_run() {
     let hair = hair_step_body(3e-4, 1e-3);
     let (jobs, heals) = part_jobs(&hair, &[IDENTITY]);
     let outcomes = || vec![checks::Outcome::CouldNotRun("SMLib's check could not run".into())];
-    let stop = solidcraft_smlib::stop::Stop::new();
+    let stop = solidcore_ops::isolated::stop::Stop::new();
     stop.stop();
     let run = stop.within(|| ImportChecks::ran(&jobs, outcomes(), &heals));
     assert!(run.stopped());
@@ -7099,7 +7155,7 @@ fn a_heal_stopped_with_one_worker_fails_the_import_uncached() {
     };
     let cached = |key: ImportKey| RECENT.lock().unwrap().iter().any(|r| r.key == key && r.import.strong_count() > 0);
     let (key, read) = reading("stopped heal, one worker");
-    let stop = solidcraft_smlib::stop::Stop::new();
+    let stop = solidcore_ops::isolated::stop::Stop::new();
     stop.stop();
     let err = stop.within(|| read.finish_shared()).expect_err("the stopped heal stops the import");
     assert!(err.to_string().contains("cancelled"), "{err}");
@@ -9037,4 +9093,163 @@ fn hidden_bodies_and_reads_of_one_body_are_not_checked() {
     let one = step_import_selection_shared(&off, Some(0)).unwrap();
     assert_eq!(one.bodies.len(), 1);
     assert!(!one.warnings.iter().any(|w| w.contains("the file states")), "{:?}", one.warnings);
+}
+
+/// STEP text written entity by entity for the import benchmarks: shells of planes and extruded
+/// cubic B-splines, every face's normal out of its material (a void is its shell written `.F.`).
+#[derive(Default)]
+struct Synthetic {
+    text: String,
+    next: u64,
+}
+
+impl Synthetic {
+    fn add(&mut self, body: impl std::fmt::Display) -> u64 {
+        use std::fmt::Write as _;
+        self.next += 1;
+        let _ = writeln!(self.text, "#{}={body};", self.next);
+        self.next
+    }
+
+    fn point(&mut self, p: [f64; 3]) -> u64 {
+        self.add(format_args!("CARTESIAN_POINT('',({:.9},{:.9},{:.9}))", p[0], p[1], p[2]))
+    }
+
+    fn direction(&mut self, d: [f64; 3]) -> u64 {
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        self.add(format_args!("DIRECTION('',({:.12},{:.12},{:.12}))", d[0] / l, d[1] / l, d[2] / l))
+    }
+
+    fn plane(&mut self, at: [f64; 3], normal: [f64; 3], x: [f64; 3]) -> u64 {
+        let (o, z, x) = (self.point(at), self.direction(normal), self.direction(x));
+        let frame = self.add(format_args!("AXIS2_PLACEMENT_3D('',#{o},#{z},#{x})"));
+        self.add(format_args!("PLANE('',#{frame})"))
+    }
+
+    fn vertex(&mut self, p: [f64; 3]) -> u64 {
+        let p = self.point(p);
+        self.add(format_args!("VERTEX_POINT('',#{p})"))
+    }
+
+    fn line_edge(&mut self, (va, pa): (u64, [f64; 3]), (vb, pb): (u64, [f64; 3])) -> u64 {
+        let d = self.direction([pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]]);
+        let v = self.add(format_args!("VECTOR('',#{d},1.)"));
+        let o = self.point(pa);
+        let l = self.add(format_args!("LINE('',#{o},#{v})"));
+        self.add(format_args!("EDGE_CURVE('',#{va},#{vb},#{l},.T.)"))
+    }
+
+    /// A clamped cubic B-spline through `poles` as its control points, uniform knots.
+    fn spline(&mut self, poles: &[[f64; 3]]) -> u64 {
+        let ps: Vec<String> = poles.iter().map(|p| format!("#{}", self.point(*p))).collect();
+        let spans = poles.len() - 3;
+        let mults: Vec<String> = (0..=spans).map(|i| if i == 0 || i == spans { "4" } else { "1" }.to_string()).collect();
+        let knots: Vec<String> = (0..=spans).map(|i| format!("{i}.")).collect();
+        self.add(format_args!(
+            "B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.)",
+            ps.join(","),
+            mults.join(","),
+            knots.join(",")
+        ))
+    }
+
+    fn face(&mut self, uses: &[(u64, bool)], surface: u64) -> u64 {
+        let oes: Vec<String> = uses
+            .iter()
+            .map(|(e, forward)| format!("#{}", self.add(format_args!("ORIENTED_EDGE('',*,*,#{e},{})", if *forward { ".T." } else { ".F." }))))
+            .collect();
+        let l = self.add(format_args!("EDGE_LOOP('',({}))", oes.join(",")));
+        let b = self.add(format_args!("FACE_OUTER_BOUND('',#{l},.T.)"));
+        self.add(format_args!("ADVANCED_FACE('',(#{b}),#{surface},.T.)"))
+    }
+
+    /// A closed shell over `sides` pieces round (`cx`, `cy`) from `z0` to `z1`: each side a plane
+    /// (`poles` 0) or an extruded cubic B-spline of `poles` control points, its outline `radius`
+    /// out with `waves` waves of a tenth of it.
+    fn prism(&mut self, [cx, cy]: [f64; 2], radius: f64, sides: usize, poles: usize, waves: f64, [z0, z1]: [f64; 2]) -> u64 {
+        let at = |t: f64, z: f64| {
+            let r = radius * (1.0 + 0.1 * (waves * t).sin());
+            [cx + r * t.cos(), cy + r * t.sin(), z]
+        };
+        let corner = |i: usize| std::f64::consts::TAU * i as f64 / sides as f64;
+        let bottom: Vec<(u64, [f64; 3])> = (0..sides).map(|i| (self.vertex(at(corner(i), z0)), at(corner(i), z0))).collect();
+        let top: Vec<(u64, [f64; 3])> = (0..sides).map(|i| (self.vertex(at(corner(i), z1)), at(corner(i), z1))).collect();
+        let ring = |s: &mut Self, ends: &[(u64, [f64; 3])], z: f64| -> Vec<(u64, Option<u64>)> {
+            (0..sides)
+                .map(|i| {
+                    let (a, b) = (ends[i], ends[(i + 1) % sides]);
+                    if poles == 0 {
+                        (s.line_edge(a, b), None)
+                    } else {
+                        let pts: Vec<[f64; 3]> =
+                            (0..poles).map(|m| at(corner(i) + (corner(i + 1) - corner(i)) * m as f64 / (poles - 1) as f64, z)).collect();
+                        let c = s.spline(&pts);
+                        (s.add(format_args!("EDGE_CURVE('',#{},#{},#{c},.T.)", a.0, b.0)), Some(c))
+                    }
+                })
+                .collect()
+        };
+        let low = ring(self, &bottom, z0);
+        let high = ring(self, &top, z1);
+        let up: Vec<u64> = (0..sides).map(|i| self.line_edge(bottom[i], top[i])).collect();
+        let mut faces = Vec::new();
+        for i in 0..sides {
+            let j = (i + 1) % sides;
+            let surface = match low[i].1 {
+                Some(c) => {
+                    let d = self.direction([0.0, 0.0, 1.0]);
+                    let v = self.add(format_args!("VECTOR('',#{d},{:.9})", z1 - z0));
+                    self.add(format_args!("SURFACE_OF_LINEAR_EXTRUSION('',#{c},#{v})"))
+                }
+                None => {
+                    let (p, q) = (bottom[i].1, bottom[j].1);
+                    let mid = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1]), z0];
+                    self.plane(mid, [q[1] - p[1], p[0] - q[0], 0.0], [0.0, 0.0, 1.0])
+                }
+            };
+            faces.push(self.face(&[(low[i].0, true), (up[j], true), (high[i].0, false), (up[i], false)], surface));
+        }
+        let lid = self.plane([cx, cy, z1], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let uses: Vec<(u64, bool)> = high.iter().map(|e| (e.0, true)).collect();
+        faces.push(self.face(&uses, lid));
+        let floor = self.plane([cx, cy, z0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let uses: Vec<(u64, bool)> = low.iter().rev().map(|e| (e.0, false)).collect();
+        faces.push(self.face(&uses, floor));
+        let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+        self.add(format_args!("CLOSED_SHELL('',({}))", list.join(",")))
+    }
+
+    /// A solid with `n` × `n` cavities 10 mm apart: its outer shell a prism of `outer` sides and
+    /// control points per side, `n` × 10 mm out from the grid's middle; each cavity one of
+    /// `cavity`'s, 3 mm out ([`Synthetic::prism`]; 0 control points for planes).
+    fn voided_block(&mut self, at: [f64; 2], n: usize, outer: [usize; 2], cavity: [usize; 2]) -> u64 {
+        let size = 10.0 * n as f64;
+        let shell = self.prism([at[0] + 0.5 * size, at[1] + 0.5 * size], size, outer[0], outer[1], 11.0, [0.0, 20.0]);
+        let mut voids = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                let centre = [at[0] + 10.0 * (i as f64 + 0.5), at[1] + 10.0 * (j as f64 + 0.5)];
+                let inner = self.prism(centre, 3.0, cavity[0], cavity[1], 7.0, [5.0, 15.0]);
+                voids.push(format!("#{}", self.add(format_args!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"))));
+            }
+        }
+        self.add(format_args!("BREP_WITH_VOIDS('',#{shell},({}))", voids.join(",")))
+    }
+
+    /// The file: every item in one shape representation, in millimetres.
+    fn file(mut self, items: &[u64]) -> String {
+        let l = self.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        let a = self.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
+        let s = self.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())");
+        let u = self.add(format_args!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#{l},'distance_accuracy_value','')"));
+        let c = self.add(format_args!(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{u}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{l},#{a},#{s}))REPRESENTATION_CONTEXT('',''))"
+        ));
+        let list: Vec<String> = items.iter().map(|i| format!("#{i}")).collect();
+        self.add(format_args!("ADVANCED_BREP_SHAPE_REPRESENTATION('',({}),#{c})", list.join(",")));
+        format!(
+            "ISO-10303-21;\nHEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('synthetic','',(''),(''),'','','');FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n",
+            self.text
+        )
+    }
 }

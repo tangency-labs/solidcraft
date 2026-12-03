@@ -172,7 +172,7 @@ target/release/solidcraft-cli --known-failing tests/kernel-cases/<area>/KNOWN_FA
   doc evaluation and kernel files its commands go through. Only the area's own files: never a
   file `PATHS-ALL` covers, nor a whole crate (the self-test fails on either).
 - `PATHS-ALL`: the shared core, whose change reruns every area: the kernel's wrapper
-  (`crates/smlib/**`), `crates/geom/**`, the kernel's core (bodies, extrude and
+  (`solidcore/crates/solidcore-ops/src/isolated/**`), `crates/geom/**`, the kernel's core (bodies, extrude and
   revolve, booleans, the kernel bridge, tessellation, what the grader measures), timeline
   evaluation, the solid feature commands, the grader, the runner and the workflow.
 - A change under `<area>/` (a case, its `KNOWN_FAILING`, its `PATHS`) reruns that area.

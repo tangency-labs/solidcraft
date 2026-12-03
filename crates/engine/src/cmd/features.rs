@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::{
-    AxisRef, Direction, Expr, Extent, FeatureKind, LoftTip, OffsetEdges, Operation, PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail,
-    ThinSide, ThinWall, Touching, expr::Kind, point_expr,
+    AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PointExpr,
+    ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
 use solidcraft_doc::{BodyName, FeatureName, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -139,6 +139,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; one or two to an apex); ",
         "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way); ",
         "centerline?: {sketch, curves: [ids in order]} (one chain of lines and arcs meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
+        "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
+        "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
         "operation?, touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
     )),
     CommandSpec::new("solid.box", "Box", crate::checked!("solid.box", prim_box)).begins_edit()
@@ -6530,6 +6532,139 @@ pub(crate) fn rail_fit_form(v: &Value) -> std::result::Result<RailFit, &'static 
     }
 }
 
+/// The most connectors a loft takes (#16528).
+pub(crate) const MAX_LOFT_CONNECTORS: usize = 64;
+
+/// A loft's `connectors` as given (not `null`; #16528), checked as far as they can be without the
+/// design: a list of at most [`MAX_LOFT_CONNECTORS`], each a list of 2…50 points (one a section,
+/// in order) `{curve: id, at}`, `at` a number from 0 to 1. The error is the
+/// message without the command's name.
+pub(crate) fn loft_connectors_form(v: &Value) -> std::result::Result<Vec<LoftConnector>, String> {
+    let list = v.as_array().ok_or("`connectors` must be a list of connectors, each a list of points {curve, at}, one on each section in order")?;
+    if list.len() > MAX_LOFT_CONNECTORS {
+        return Err(format!("a loft takes at most {MAX_LOFT_CONNECTORS} `connectors`"));
+    }
+    list.iter()
+        .enumerate()
+        .map(|(c, points)| {
+            let points = points
+                .as_array()
+                .filter(|a| (2..=50).contains(&a.len()))
+                .ok_or_else(|| format!("`connectors[{c}]` must list 2…50 points, one on each section in order"))?;
+            let points = points
+                .iter()
+                .enumerate()
+                .map(|(s, point)| loft_connector_point(point).map_err(|why| format!("`connectors[{c}][{s}]` {why}")))
+                .collect::<std::result::Result<Vec<_>, String>>()?;
+            Ok(LoftConnector { points })
+        })
+        .collect()
+}
+
+/// One point of a loft connector as given. The error says what is wrong with it.
+fn loft_connector_point(v: &Value) -> std::result::Result<LoftConnectorPoint, &'static str> {
+    let o = v.as_object().ok_or("must be {curve: id, at: 0…1}")?;
+    if o.keys().any(|k| !matches!(k.as_str(), "curve" | "at")) {
+        return Err("takes only `curve` and `at` (a section picked from a body's edges takes no connector yet)");
+    }
+    let at = o.get("at").and_then(Value::as_f64).filter(|x| x.is_finite() && (0.0..=1.0).contains(x)).ok_or("needs `at`: a number from 0 to 1")?;
+    let curve = match o.get("curve") {
+        Some(Value::String(id)) if !id.is_empty() && id.len() <= 256 => id.clone(),
+        _ => return Err("needs `curve`: the id of a curve of the section's sketch"),
+    };
+    Ok(LoftConnectorPoint { curve, at })
+}
+
+/// A loft's `leave` as given (not `null`; #16528): two entries, the first section's and the
+/// last's, each `null` or `{angle?, strength?}` (degrees within 85 either way, default 0; above 0
+/// and below 3, default 1). Angle 0 and strength 1 is no value, as a loft without it saves. The
+/// error is the message without the command's name.
+pub(crate) fn loft_leave_form(v: &Value) -> std::result::Result<[Option<LoftEndLeave>; 2], String> {
+    let list = v
+        .as_array()
+        .filter(|a| a.len() == 2)
+        .ok_or("`leave` must be two entries, the first section's and the last's, each null or {angle, strength}")?;
+    let one = |end: usize| -> std::result::Result<Option<LoftEndLeave>, String> {
+        let name = if end == 0 { "first" } else { "last" };
+        match list.get(end) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Object(o)) => {
+                if o.keys().any(|k| k != "angle" && k != "strength") {
+                    return Err(format!("the {name} `leave` entry takes only `angle` and `strength`"));
+                }
+                let number = |key: &str, default: f64| match o.get(key) {
+                    None | Some(Value::Null) => Some(default),
+                    Some(x) => x.as_f64(),
+                };
+                let angle = number("angle", 0.0)
+                    .filter(|a| a.is_finite() && a.abs() <= 85.0)
+                    .ok_or_else(|| format!("the {name} section's `angle` must be a number of degrees within 85 either way"))?;
+                let strength = number("strength", 1.0)
+                    .filter(|x| x.is_finite() && *x > 0.0 && *x < 3.0)
+                    .ok_or_else(|| format!("the {name} section's `strength` must be a number above 0 and below 3"))?;
+                Ok((angle != 0.0 || strength != 1.0).then_some(LoftEndLeave { angle, strength }))
+            }
+            Some(_) => Err(format!("the {name} `leave` entry must be null or {{angle, strength}}")),
+        }
+    };
+    Ok([one(0)?, one(1)?])
+}
+
+/// A loft's `connectors` and `leave` (#16528), checked against its `count` sections.
+pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(Vec<LoftConnector>, [Option<LoftEndLeave>; 2])> {
+    let connectors = match p.get("connectors") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => loft_connectors_form(v).map_err(|e| bad(cmd, e))?,
+    };
+    if let Some((c, k)) = connectors.iter().enumerate().find(|(_, k)| k.points.len() != count) {
+        return Err(bad(cmd, format!("`connectors[{c}]` has {} points: it needs one on each of the {count} sections, in order", k.points.len())));
+    }
+    let leave = match p.get("leave") {
+        None | Some(Value::Null) => [None, None],
+        Some(v) => loft_leave_form(v).map_err(|e| bad(cmd, e))?,
+    };
+    Ok((connectors, leave))
+}
+
+/// What the app draws to edit a loft's shape (#16528, [`solidcraft_doc::loft_handles`]): for the
+/// loft `command` (`solid.loft` or `surface.loft`) would make with `params`, worked out on a
+/// scratch copy of the session, so a dialog's preview and an existing feature's parameters both
+/// give it. Nothing in `s` changes.
+pub(crate) fn loft_handles(
+    s: &Session,
+    command: &str,
+    params: &Value,
+    at: Option<&solidcraft_doc::LoftHandleAt>,
+) -> Result<solidcraft_doc::LoftHandles> {
+    let mut scratch = s.scratch();
+    let kind = match command {
+        "solid.loft" => loft_kind(&mut scratch, params)?,
+        "surface.loft" => super::surface::surface_loft_kind(&mut scratch, params)?,
+        _ => return Err(EngineError::Other("loft handles are for solid.loft or surface.loft".into())),
+    };
+    // A section given as a body face is a sketch the copy made: evaluate it.
+    scratch.refresh();
+    let st = scratch.model.state();
+    let component = scratch.active_component;
+    let handles = solidcraft_doc::loft_handles(&scratch.doc, &st, &kind, component, at)?;
+    Ok(handles.placed(&shown_frame(&scratch, component)))
+}
+
+/// [`loft_handles`] of the existing loft or surface loft named `feature`, as it is stored.
+pub(crate) fn loft_handles_of(s: &Session, feature: &str, at: Option<&solidcraft_doc::LoftHandleAt>) -> Result<solidcraft_doc::LoftHandles> {
+    let f = s.doc.find_feature(feature).ok_or_else(|| EngineError::Other(format!("no feature `{feature}`")))?;
+    let st = s.model.state();
+    let handles = solidcraft_doc::loft_handles(&s.doc, &st, &f.kind, f.component, at)?;
+    Ok(handles.placed(&shown_frame(s, f.component)))
+}
+
+/// Where the viewport shows the frame of `component`: the placement the active component is
+/// worked on at, else the component's own placement in the document as shown (uncaptured moves
+/// and previewed poses included), as a mirror reads a named plane's frame.
+fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
+    if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
+}
+
 /// A point section's `tip` as given (not `null`): pointed or tangent, in any case. The error is
 /// the message without the command's name.
 fn loft_tip_form(v: &Value) -> std::result::Result<LoftTip, &'static str> {
@@ -6541,6 +6676,12 @@ fn loft_tip_form(v: &Value) -> std::result::Result<LoftTip, &'static str> {
 }
 
 fn loft(s: &mut Session, p: &Value) -> Result<Value> {
+    let kind = loft_kind(s, p)?;
+    add_feature(s, p, kind)
+}
+
+/// The Loft feature `solid.loft` makes with `p` (a face section adds its sketch to `s`).
+pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     let cmd = "solid.loft";
     let list = p.get("sections").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`sections` must be a list"))?;
     if list.len() < 2 || list.len() > 50 {
@@ -6640,7 +6781,8 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    add_feature(s, p, FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline })
+    let (connectors, leave) = loft_shape_params(p, cmd, sections.len())?;
+    Ok(FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline, connectors, leave })
 }
 
 /// A loft's `centerline` (`{sketch, curves}`): one chain of curves of one sketch, saved as a
