@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::{
-    AxisRef, Direction, Expr, Extent, FeatureKind, OffsetEdges, Operation, PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide,
-    ThinWall, Touching, expr::Kind, point_expr,
+    AxisRef, Direction, Expr, Extent, FeatureKind, LoftTip, OffsetEdges, Operation, PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail,
+    ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
 use solidcraft_doc::{BodyName, FeatureName, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -89,7 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "start_offset?: expr (along the sketch normal, also with direction: negative); ",
             "symmetric_offset?: bool (with direction: symmetric and start_offset: offset both sides symmetrically away from the sketch plane, leaving a clearance gap); ",
             "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or construction point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} (ends on the plane through it, parallel to the sketch); ",
-            "to_body_apart?: bool (Join To Object: keep the body the To Object pick is on apart, so the join changes only the bodies in `targets`; a call that names its targets keeps that body apart, and `false` takes it too); ",
+            "to_body_apart?: bool (Join To Object: keep the bodies the To Object picks (`to`, and `to2` on the second side) are on apart, so the join changes only the bodies in `targets`; a call that names its targets keeps them apart, and `false` takes them too); ",
             "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or a plane or construction point, as for `to`; ",
             "operation?: new|join|cut|intersect|auto (cut into a body, otherwise join existing solids; new in an empty component); ",
             "touching?: separate|one_body (what a join makes of pieces that share no face: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); ",
@@ -135,9 +135,10 @@ pub static COMMANDS: &[CommandSpec] = &[
             "operation?, touching?, targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.loft", "Loft", loft).begins_edit().at("SOLID", "CREATE").icon("loft").params(concat!(
-        "sections: [{sketch, profiles?} | {sketch, point: id} (an apex) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
+        "sections: [{sketch, profiles?} | {sketch, point: id, tip?: pointed|tangent} (the loft closes at the sketch point: pointed, the default, in an apex; tangent in a dome that reaches the point tangent to the plane through it parallel to the profile's sketch plane, not with rails) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
         "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; one or two to an apex); ",
         "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way); ",
+        "centerline?: {sketch, curves: [ids in order]} (one chain of lines and arcs meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
         "operation?, touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
     )),
     CommandSpec::new("solid.box", "Box", crate::checked!("solid.box", prim_box)).begins_edit()
@@ -159,7 +160,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "radius | diameter, height: expr; ",
             "base?: [x,y,z] (centre of the bottom: numbers in mm or length expressions; default: the origin); ",
             "axis?: X|Y|Z|[x,y,z] (default Z); ",
-            "references?: [{edge: [x,y,z] on a straight edge of the face it stands on, distance: expr}] (at most two, as solid.hole's: the base centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric base only); ",
+            "references?: [{edge: [x,y,z] on a straight edge of the face it stands on, distance: expr}] (at most two, as solid.hole's: the base centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric base only), or [{circle: [x,y,z], offset?: [x,y]}] (as solid.hole's: on the centre of a circle or arc edge square to the axis); ",
             "operation?, touching?, targets?: [body], name?, body_name?",
         )),
     CommandSpec::new("solid.sphere", "Sphere", crate::checked!("solid.sphere", prim_sphere)).begins_edit()
@@ -261,7 +262,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names] | components: [names]; ",
-            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
+            "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "dir1: [x,y,z]; ",
             "count1; ",
             "spacing1; ",
@@ -285,7 +286,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names] | components: [names]; ",
-            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
+            "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "axis: X|Y|Z | construction axis name (followed when edited) | {origin, dir} (origin coordinates may be length expressions; the pattern follows them) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); ",
             "count; ",
             "angle? (default 360 deg; partial arcs include both ends); ",
@@ -300,7 +301,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names]; ",
-            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
+            "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "path_sketch: sketch; ",
             "path: [curve ids in order]; ",
             "path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves, starting at the chain's end nearest the first point, or a closed chain at its point nearest the first point); ",
@@ -317,7 +318,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
-            "plane: XY|XZ|YZ|construction plane name or id|{origin, normal}|{origin, x_dir, y_dir} (origin coordinates may be length expressions; the mirror follows them, or a construction plane)",
+            "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin)",
         )),
     CommandSpec::new("solid.hole", "Hole", hole).begins_edit()
         .at("SOLID", "CREATE")
@@ -327,23 +328,27 @@ pub static COMMANDS: &[CommandSpec] = &[
             "position: [x,y,z] on a face of a body (numbers, or length expressions the hole follows; a position on no face is refused: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
-            "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is mirrored into it; ignored with sketch points unless single); ",
-            "diameter | thread (a tapped hole, drilled with the tap maker's tabulated drill: ISO metric (a custom metric size: major minus pitch), UNC/UNF, G, Rp, Rc 1/16 to 4, NPT 1/16 to 3; a `diameter` given with it chooses another drill, from the thread's minor diameter to 5% over the tap maker's) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
+            "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is kept: the hole removes nothing and says so; ignored with sketch points unless single); ",
+            "diameter | thread (a tapped hole: any thread the thread service reads that has an internal side, drilled with the service's drill: the standard's table drill (ISO 2306 for ISO metric, UNC, UNF, G and Rp; the federal handbook H28's for classes 1B and 2B nearest 75% of thread for the Unified series; the Pg rule), else the thread's internal minor diameter to 0.001 mm, a taper thread's at its small end; a `diameter` given with it chooses another drill, one the thread takes as its standards give it: the drilled hole is the internal thread's minor diameter, so within the minor diameter limits of `thread_class` where the class gives them (M8 in 6H: 6.647 to 6.912 mm, ISO 965-1), else from the thread's basic minor diameter to the service's drill (M8: 6.647 to 6.8 mm), a taper thread's from its drill to its minor diameter at the gauge plane) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
-            "depth? (default through all; from where the hole starts, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane) | to?: [x,y,z] (To Object: drill to that face or point); ",
-            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only); ",
+            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point); ",
+            "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
+            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
-            "cb_diameter?, cb_depth? (from where the hole starts, as depth), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
+            "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
             "cs_diameter?, cs_angle?; ",
-            "thread?: \"M6\", \"1/4-20 UNC\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\" or \"1/4-18 NPT\" (cosmetic unless modeled); ",
+            "far?: {type: counterbore, cb_diameter, cb_depth} | {type: countersink, cs_diameter, cs_angle? (default 90°)} | \"same\" (the type's own counterbore or countersink) (a seat on the far side, cut into the face where the hole comes out of the part for the last time along its axis; needs Through All, or a depth or `to` that ends on that face); ",
+            "thread?: the tapped thread's designation as the thread service reads it, of any of its series: \"M6\", \"M7x0.9\", \"1/4-20 UNC\", \"1/4-32 UNEF\", \"1/4-20 BSW\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\", \"1/4-18 NPT\", \"Pg 9\", \"Tr20x4\", \"1/2-10 ACME\", or a custom thread off the standards' lists, \"Custom <d>x<P>x<angle>\" for a V (20 to 90 degrees) or \"Custom <symbol><d>x<P>\" for Tr, Acme, S, Butt or Square, in mm (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\"), drilled to its basic minor diameter (cosmetic unless modeled; a designation without a class suffix: the class is `thread_class`); ",
+            "series?: the series the thread is of, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Custom\"); with it the designation must name a thread of that series; needs thread; ",
             "hand?: right|left (the tapped thread's hand; default right; needs thread); ",
-            "thread_class?: the tapped thread's tolerance class, saved for drawings and changing no geometry (ISO metric: 6H, 5H, 7G, or a pitch and minor diameter class such as 5H6H; UNC/UNF: 1B, 2B or 3B; G, Rp, Rc and NPT take none; needs thread);thread_depth?: positive length independent of drill depth (default: full useful cylindrical wall; must fit that wall); ",
-            "modeled?: bool (needs thread: the tapped thread cut into the wall, the groove between its teeth, as solid.thread's modelled one; default false: listed only); ",
+            "thread_class?: the tapped thread's tolerance class, saved for drawings, bounding a `diameter` given (within its minor diameter limits) and, with modeled, the size the thread is made at (the middle of its tolerances): one of the internal classes the thread service gives the thread (ISO metric: 4H, 5G, 5H, 6G, 6H, 7G, 7H, 8G or 8H where ISO 965 gives the size them; Unified: 2B and 3B, and 1B for UNC and UNF from 1/4 in; Acme: 2G, 3G, 4G and, from 1/2 in, 2C to 6C); a thread the service gives no class (G, Rp, Rc, NPT, Pg, BA, the knuckle thread) takes none; empty for none; needs thread); thread_depth?: positive length independent of drill depth (default: full useful cylindrical wall; must fit that wall); ",
+            "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the wall first set to the thread's minor diameter (the middle of thread_class's limits, else the basic one; a taper thread's wall stays as drilled), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
-            "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited)",
+            "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited); ",
+            "mirror_outward?: bool (a direction that leaves the face the hole starts on is mirrored into it, as designs saved before an explicit direction was kept drilled; set on those holes, keeps them as they were when edited)",
         )),
     CommandSpec::new("solid.pipe", "Pipe", crate::checked!("solid.pipe", pipe)).begins_edit()
         .at("SOLID", "CREATE")
@@ -401,35 +406,25 @@ pub static COMMANDS: &[CommandSpec] = &[
             "single_face_selection?: bool (default false; true requires exactly one entry in faces and keeps single-face replacement when editing); ",
             "shared options apply to every face, automatic size fits each independently; ",
             "cosmetic replies include threads for faces and retain thread as the first; ",
-            "form?: metric|unified|trapezoidal|acme|buttress|buttress_asme|bspp|rp|bspt|npt (default: the one `designation` names, else metric; square is refused: no current standard defines it); ",
-            "designation?: the size, as its standard writes it: metric \"M8\", \"M8x1\", \"M16xPh3P1.5\" (ISO 68-1, ISO 261, ISO 965-1), optionally then an ISO 965-1 tolerance class after a hyphen, \"M8-6g\", \"M8x1-6H\", \"M10x1.25-5g6g\" (e, f, g or h on a shaft, G or H in a hole; kept in the callout, refused on the wrong side, changes no geometry); ",
-            "unified \"1/4-20 UNC-2A\", \"#10-32 UNF\" (ASME B1.1, 60 degrees; <size>-<TPI> UNC|UNF|UNEF|UN, optional -1A/-2A/-3A external or -1B/-2B/-3B internal, class retained; size #0..#12 or fractional/decimal inches, major from size, pitch exactly 25.4/TPI; automatic unified uses nearest catalogued UNC, default automatic remains metric); ",
-            "trapezoidal \"Tr20x4\", \"Tr40x14(P7)\" (ISO 2904, ISO 2903); ",
-            "buttress \"S20x4\", \"S40x14(P7)\" (DIN 513, 3°/30°); ",
-            "acme \"1/2-10 ACME\" (ASME B1.5); ",
-            "buttress_asme \"2.5-8 BUTT\" (ASME B1.9, 7°/45°, basic profile; no size table); ",
-            "custom \"C10x1.5x90\" (not a standard: C<major diameter>x<pitch>x<included angle> in mm and degrees, the ISO 68-1 basic profile at that angle, 20° to 90°; no size table; no chamfered tip); ",
-            "bspp \"G 1/2\" (ISO 228-1, 55° parallel); ",
-            "rp \"Rp 1/2\" (ISO 7-1's parallel internal thread, 55°, an R screws into it; internal only); ",
-            "bspt \"R 1/2\" external, \"Rc 1/2\" internal (ISO 7-1, 55°, taper 1 in 16); ",
-            "npt \"1/2-14 NPT\" (ASME B1.20.1, 60°, taper 1 in 16) — a taper thread starts at a free end (the pipe end or the hole mouth) with its standard diameter there, and an external one runs its standard length unless `length` or `up_to` says otherwise (default: the standard size that fits the face, a shaft its major diameter, a hole its nominal diameter (a 12 mm hole is M12) or else the size whose tap drill it is); ",
+            "series?: the thread's series, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Stub Acme\", \"Custom\"); without a designation the face is sized from the series' catalogue sizes (custom lists none: it needs its designation); with one the designation must name a thread of that series (default: the series the designation names, else iso_metric_coarse); ",
+            "class?: the thread's tolerance class: one the thread service gives the thread on the face's side (a shaft's 6g or 2A, a hole's 6H or 2B); a modelled thread is made at the middle of its tolerances, a cosmetic one carries it for drawings; a class the designation writes after the size (\"1/4-20 UNC-2A\", \"M8x1-6g\") is its class too, and the two must agree; a thread the service gives no class takes none; needs designation; ",
+            "designation?: the size, as the thread service reads it, of any series, kept as given: metric \"M8\", \"M8x1\", a custom \"M7x0.9\", \"M16xPh3P1.5\" (lead 3, pitch 1.5), \"M8x1-LH\" (left-handed); Unified \"1/4-20 UNC\", \"1/4-20 UNC-2A\" (with its class), \"#10-32 UNF\", \"0.390-27 UNS\"; Whitworth \"1/4 BSW\" or \"1/4-20 BSW\", \"7/32 BSF\", \"2BA\"; pipe \"G 1/2\", \"R 1/2\" (external taper), \"Rc 1/2\" (internal taper), \"Rp 1/2\" (internal parallel), \"1/2-14 NPT\", \"Pg 9\"; power \"Tr20x4\", \"Tr40x14(P7)\", \"1/2-10 ACME\", \"1/2-10 Stub ACME\", \"S20x4\", \"2.5-8 BUTT\"; the knuckle thread \"Rd 40 x 1/6\" (cosmetic only: its round form is no polygon to cut); a custom thread off the standards' lists, series custom, \"Custom <d>x<P>x<angle>\" in mm and degrees for a V (a symmetric V, ISO 68-1's construction at 20 to 90 degrees), or \"Custom <symbol><d>x<P>\" in mm for Tr (30 degrees, ISO 2904), Acme (29 degrees, ASME B1.5), S (3/30 degree buttress, DIN 513), Butt (7/45 degree buttress) or Square, in any case (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\", \"Custom Acme25.4x5.08\"), no class, its hand and starts this command's — a taper thread starts at a free end (the pipe end or the hole mouth) with its standard diameter there, and an external one runs its standard length unless `length` or `up_to` says otherwise (default: the size of the series that fits the face, from its catalogue sizes: a shaft the size whose major diameter is nearest, a hole the size whose major diameter it is (a 12 mm hole is M12) or else the size whose drill is nearest; a face past the series' largest size takes the sizes its family lists beyond it at their coarsest pitch, ISO 261's for ISO metric (a 100 mm shaft is M100x6, a 150 mm one M150x8, up to M300); a face past every size is refused); ",
             "hand?: right|left|both (default right; both: a right- and a left-handed groove crossing); ",
             "old_auto_size?: bool (an automatic size keeps the rule of designs saved before a hole was sized by its nominal diameter: a 12 mm hole is M14; set on those threads, keeps them as they were when edited); ",
-            "steep_flank?: start|end (buttress only, default end: the steep flank of the screw's teeth faces the thread's end, the way its axis points); ",
+            "steep_flank?: start|end (buttress threads only: the series buttress_metric and buttress_inch, and a custom S or Butt profile; default end: the steep flank of the screw's teeth faces the thread's end, the way its axis points); ",
             "starts?: 1..8 (lead = starts x pitch: that many grooves, each a turn's starts-th further round; a designation that gives the lead gives the starts); ",
             "ease_out?: expr|standard|short (modelled threads: the inner end, away from where the thread starts, fades out over this length (shorter than a turn too), its section moving out of the material as it turns; standard 2.5 P, short 1.25 P per ISO 3508; it lies past the full-form length, up to a shoulder's clearance; at a free end, inside the face; without it the groove stops square there, ending in its own profile; the start never fades: it runs off its free end, plain or chamfered (`tip`)); ",
-            "tip?: none|start|both (modelled external threads: start chamfers the end the thread starts from, which must be free, both each free end the thread reaches, ISO 4753's chamfered end, the last teeth tapering into the cone; chamfer_angle?: angle expr to the axis, default 45 deg; chamfer_depth?: expr, radial from the major diameter, default for a metric thread down to the external minor diameter d3 = d - 1.226869 P (ISO 724), the largest ISO 4753 allows; other forms give it); ",
+            "tip?: none|start|both (any thread, cosmetic or modelled: start chamfers the end the thread starts from, which must be free, both each free end the thread reaches; on a shaft ISO 4753's chamfered end, the last teeth tapering into the cone, in a hole a countersunk entry; chamfer_angle?: angle expr to the axis, default 45 deg; chamfer_depth?: expr, radial, on a shaft from the major diameter, in a hole from the minor; default for a metric shaft down to the external minor diameter d3 = d - 1.226869 P (ISO 724), the largest ISO 4753 allows, for every other thread as far past its root in proportion to its depth (1.226869 / 1.082532 of it)); ",
             "extent?: full|length|up_to (default: length when `length` is given, up_to when `up_to` is, else full: the whole face); ",
             "length?: expr (from where the thread starts: the end it starts at, or `offset` in from it); ",
             "offset?: length expr (default 0: how far in from the end it starts at (`from`) the thread starts, leaving that much of the face plain, a lead-in on a bolt or a plain stretch below a hole's mouth; `length` and `up_to` are measured from there, a length past the face's far end stops there, and the runout stays at the inner end; 0 or more and shorter than the face; not with `tip: start`, whose chamfer needs a free end, and not on a taper pipe thread, whose standard diameter is set at the pipe's end or the hole's mouth); ",
             "up_to?: [x,y,z] (a point, such as on a shoulder face: the thread runs to its place along the axis) | plane name or {origin, normal} (to where the plane crosses the axis); ",
             "from?: [x,y,z] near the end of the face the thread starts at (default: the face's only free end, the one with no material past it; else the end the `face` point lies within a third of the face of; a pick in the middle of a face whose ends are alike is refused); ",
-            "modeled?: bool (default false); ",
+            "modeled?: bool (default false; the face is first set to the thread's own size, a shaft's to its major diameter and a hole's to its minor, the middle of the class's limits with a class, else the basic size (a taper thread's shaft thinner than its pipe, its major diameter, is set to the pipe and its hole wider than its tap drill to the drill, so its crests follow its taper; a thicker pipe or a narrower hole stays as it is), and the thread service's groove of the series, at the middle of the class with one, is cut there; a knuckle thread is refused: its round form is no polygon); ",
             "to_bottom?: bool (modelled internal threads, default false: at a blind hole's bottom the groove runs down to the bottom, its last turn trimmed at the bottom's plane, rather than stopping clear of it, as a printed part wants; a square end only, not with `ease_out`; a bottom that rises back along the hole, or one the kernel can't check, keeps the stop clear of it and the reply's warning says so); ",
             "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
             "at a shoulder, a head or a blind hole's bottom it stops with its section clear of it, never cutting into it; ",
-            "a hole as wide as the thread or wider is narrowed to the thread's minor diameter first, and the reply's warning says so, unless its wall is open along the thread (a cross hole, a cut through the side, a slanted end), which is refused with the drill to use; ",
-            "a shaft thicker than the thread is refused with the size to make it, never turned down",
+            "the face is set to the thread's size with the kernel's face move, so what opens in it (a cross hole, a slot) stays open: a 6.2 mm shaft threaded M6 is an M6 shaft, a 12 mm hole threaded M12 is narrowed to M12's minor diameter; a face that can't be set to it is refused, saying why",
         )),
     CommandSpec::new("solid.shell", "Shell", crate::checked!("solid.shell", shell)).begins_edit()
         .at("SOLID", "MODIFY")
@@ -742,7 +737,7 @@ fn inside_box(body: &solidcraft_kernel::Body) -> Option<solidcraft_geom::Aabb3> 
     if body.is_mesh() || body.held_body().is_some() {
         return None;
     }
-    let bx = body.exact_bounds().ok()?.inflated(2.0 * body.record().tolerance);
+    let bx = body.exact_bounds().ok()?.inflated(2.0 * body.tolerance());
     // A box with a coordinate that is not a number would hold no point: classify every one instead.
     [bx.min.x, bx.min.y, bx.min.z, bx.max.x, bx.max.y, bx.max.z].iter().all(|c| !c.is_nan()).then_some(bx)
 }
@@ -1341,8 +1336,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         check_plane_name(n, "construct.plane")?;
     }
     let profile_frame = cross_component_profile_frame(s, &kind);
+    // A Frame Member made now names its tube faces by what each was built from (#23812).
+    let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     let id = s.doc_mut().add_feature(kind, name)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
+        f.section_face_order = section_face_order;
         f.participants = participants;
         f.touching = touching;
         f.edge_refs = refs;
@@ -1576,14 +1574,16 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         operation(p, cmd)?
     };
     let mut targets = string_list(cmd, p, "targets")?;
-    // Only a Join takes the body it runs to, so only a Join can keep it apart (#19671).
-    if extent.to_body_apart && (operation != Operation::Join || extent.to.is_none()) {
-        return Err(bad(cmd, "`to_body_apart: true` needs a Join that runs to an object (`to`)"));
+    // Only a Join takes the body it runs to, so only a Join can keep it apart (#19671). Either
+    // side can run to one: `to`, or the second side's `to2`, and the choice is for both.
+    let to_object = extent.to.is_some() || extent.to2.is_some();
+    if extent.to_body_apart && (operation != Operation::Join || !to_object) {
+        return Err(bad(cmd, "`to_body_apart: true` needs a Join that runs to an object (`to` or `to2`)"));
     }
-    // A Join To Object joins the bodies named in Target Bodies, and no other: the body it runs
-    // to stays its own body, unless the call names no targets at all (then it is the scope the
-    // app picks, as it was since 0.24.1, #6424) or asks for it (#19671).
-    if extent.to.is_some() && operation == Operation::Join && p.get("to_body_apart").is_none() {
+    // A Join To Object joins the bodies named in Target Bodies, and no other: the bodies it runs
+    // to stay their own bodies, unless the call names no targets at all (then it is the scope the
+    // app picks, as it was since 0.24.1, #6424) or asks for them (#19671).
+    if to_object && operation == Operation::Join && p.get("to_body_apart").is_none() {
         extent.to_body_apart = named;
     }
     let mut p = std::borrow::Cow::Borrowed(p);
@@ -2063,12 +2063,14 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to2: to2.and_then(vec3).map(FacePick),
         to_offset2,
         from_level: false,
+        pick_clamped: false,
         from_curved_level: false,
         picked_placements: Vec::new(),
         one_sided_direction: None,
         to_ref,
         from_ref,
         extend_to_face: extend,
+        to_snapped_face: false,
     })
 }
 
@@ -2390,6 +2392,18 @@ fn hole_direction_param(s: &Session, v: &Value, cmd: &str) -> Result<(solidcraft
     dir_expr_now(s, d, "direction", cmd)
 }
 
+/// Whether a hole redefined with `given` as its `direction` points another way than the
+/// `stored` one, both as they evaluate now. Two directions are the same when their unit vectors
+/// point one way to within the kernel's `same_direction` (about 0.008 degrees): a direction sent
+/// back as stored is the same, one the user typed differently is not. No direction, or one that
+/// cannot be read (the command refuses it itself), is not a change.
+pub(super) fn hole_direction_changed(s: &Session, stored: &solidcraft_doc::DirExpr, given: Option<&Value>) -> bool {
+    let Some(given) = given.filter(|v| !v.is_null()) else { return false };
+    let Ok((_, new)) = hole_direction_param(s, given, "solid.hole") else { return false };
+    let Ok((_, old)) = dir_expr_now(s, stored.clone(), "direction", "solid.hole") else { return false };
+    !solidcraft_kernel::points::same_direction([new.x, new.y, new.z], [old.x, old.y, old.z])
+}
+
 /// The direction `d` gives with the parameters now, each component a number without a unit;
 /// `key` names it in a refusal. One that uses no parameter is kept as numbers, normalized.
 fn dir_expr_now(s: &Session, d: solidcraft_doc::DirExpr, key: &str, cmd: &str) -> Result<(solidcraft_doc::DirExpr, Vec3)> {
@@ -2434,7 +2448,7 @@ fn prim_box(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(c)) => (c, true),
         _ => (point_expr(Vec3::ZERO), false),
     };
-    add_feature(s, p, FeatureKind::Box { corner, length: l, width: w, height: h, operation: operation(p, cmd)?, centred })
+    add_feature(s, p, FeatureKind::Box { corner, length: l, width: w, height: h, operation: operation(p, cmd)?, centred, turn: None })
 }
 
 fn prim_cylinder(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2528,7 +2542,9 @@ struct RowHit {
     d: f64,
     edge: Option<usize>,
     edge_like: bool,
-    near: Vec<(f64, bool, Option<Vec3>)>,
+    /// Each edge near the pick: how far, whether a seam, the way it leaves the pick when it
+    /// ends there, and its index.
+    near: Vec<(f64, bool, Option<Vec3>, usize)>,
 }
 
 /// How many bodies a refusal names before "and N more".
@@ -2702,7 +2718,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                     // Decided only for the edges near the pick: it reads the faces' normals.
                     let seam =
                         seams.get(i).copied().unwrap_or(false) || mesh.as_ref().is_some_and(|m| m.tangent_join(i, solidcraft_geom::TANGENT_CHAIN));
-                    near.push((d, seam, leaving(points, q)));
+                    near.push((d, seam, leaving(points, q), i));
                     candidates.push((i, d, seam));
                 }
             }
@@ -2778,9 +2794,19 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         // halves of a circle) are one edge to whoever picked it, and seams and tangent joins don't
         // count. Directions come from the polylines' end chords, which lean off a curve's
         // tangent: within about 45° of opposite counts as carrying on (edges at a real corner are
-        // far from opposite).
-        let nearest = hit.near.iter().map(|(d, _, _)| *d).fold(f64::INFINITY, f64::min);
-        let mut meeting: Vec<Option<Vec3>> = hit.near.iter().filter(|(d, seam, _)| !seam && *d <= nearest + 1e-3).map(|(_, _, dir)| *dir).collect();
+        // far from opposite). The pieces a seam splits one edge into are one edge, decided from
+        // the exact record ([`solidcraft_doc::ModelBody::whole_edge`]): on a large body a short
+        // piece is a single chord, which can lean far from the curve's tangent (#24659).
+        let nearest = hit.near.iter().map(|(d, ..)| *d).fold(f64::INFINITY, f64::min);
+        let mut meeting: Vec<Option<Vec3>> = Vec::new();
+        let mut wholes: Vec<Vec<usize>> = Vec::new();
+        for (_, _, dir, i) in hit.near.iter().filter(|(d, seam, ..)| !seam && *d <= nearest + 1e-3) {
+            if wholes.iter().any(|w| w.contains(i)) {
+                continue;
+            }
+            wholes.push(st.bodies.get(row.body).map_or_else(|| vec![*i], |b| b.whole_edge(*i)));
+            meeting.push(*dir);
+        }
         let mut chains = 0usize;
         while let Some(dir) = meeting.pop() {
             chains += 1;
@@ -2873,9 +2899,8 @@ pub(crate) fn and_list(names: &[String], most: usize) -> String {
 pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -> Option<(f64, Vec3)> {
     const SAMPLES: usize = 32;
     const STEPS: usize = 40;
-    let e = body.record().edges.get(index)?;
-    let c = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
-    let [t0, t1] = e.interval;
+    let c = body.edge_curve(index)?;
+    let [t0, t1] = c.interval();
     if !(t0.is_finite() && t1.is_finite()) {
         return None;
     }
@@ -3851,7 +3876,14 @@ fn mirror_plane_into(s: &Session, kind: &mut FeatureKind, target: &solidcraft_do
 /// (the root, say) would otherwise build local geometry about a world plane or axis.
 /// `kind` is in the world, or in the active component's frame when `frames` mapped it. Features
 /// of two components are refused.
-fn add_copy_of_features(s: &mut Session, p: &Value, mut kind: FeatureKind, features: &[solidcraft_doc::FeatureId], cmd: &str) -> Result<Value> {
+fn add_copy_of_features(
+    s: &mut Session,
+    p: &Value,
+    mut kind: FeatureKind,
+    features: &[solidcraft_doc::FeatureId],
+    cmd: &str,
+    captured_plane: bool,
+) -> Result<Value> {
     let mut owners: Vec<u64> = features.iter().filter_map(|f| s.doc.feature(f.0)).map(|f| f.component).collect();
     owners.sort_unstable();
     owners.dedup();
@@ -3859,35 +3891,56 @@ fn add_copy_of_features(s: &mut Session, p: &Value, mut kind: FeatureKind, featu
         [] => s.active_component,
         [one] => *one,
         // Features of several components keep the replay's own mapping, as before.
-        _ => return add_feature(s, p, kind),
+        _ => return add_feature_in(s, p, kind, !captured_plane),
     };
     if !crate::frames::placed(s) {
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     if owner == s.active_component {
         // Authored in the active component's frame, where `frames` leaves a named plane as it is.
         let target = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
         mirror_plane_into(s, &mut kind, &target);
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     // Only features that make bodies of their own are copied in their component's frame. A join,
     // cut or round acts on bodies that may belong to other components, which replay maps itself.
     let own_bodies = features.iter().all(|f| s.model.state().bodies.iter().any(|b| b.feature == f.0));
     if !own_bodies {
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     let owner_frame = s.placed_document().component_transform(owner);
     let to_owner = solidcraft_doc::mat_inverse(&owner_frame)
         .ok_or_else(|| bad(cmd, "the component holding the features to copy is in a singular frame, so the copy cannot be placed"))?;
     // From the frame the kind is in to the owner's.
     let from = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
-    kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
-    mirror_plane_into(s, &mut kind, &owner_frame);
+    if !captured_plane {
+        kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
+        mirror_plane_into(s, &mut kind, &owner_frame);
+    }
     let saved = (s.active_component, s.active_occurrence_path.take());
     s.active_component = owner;
-    let reply = add_feature_in(s, p, kind, false);
+    // A face attachment carries its author occurrence path as well as its
+    // plane. Recapture in the new owner rather than just moving the plane.
+    let reply = (|| {
+        if captured_plane && let FeatureKind::Mirror { plane, .. } = &mut kind {
+            let pick = p.get("plane").ok_or_else(|| bad(cmd, "missing mirror face"))?;
+            *plane = super::sketch::face::capture(s, pick, cmd)?;
+            super::sketch::face::capture_positions(s, plane)?;
+        }
+        add_feature_in(s, p, kind, false)
+    })();
     (s.active_component, s.active_occurrence_path) = saved;
     reply
+}
+
+fn pattern_occurrences_of(s: &Session, reply: &Value) -> Vec<u64> {
+    s.doc
+        .feature(reply["feature"].as_u64().unwrap_or(0))
+        .and_then(|f| match &f.kind {
+            FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
@@ -3914,17 +3967,31 @@ fn finish_pattern(
         Some(Value::String(template)) if !template.trim().is_empty() => Some(template.clone()),
         Some(_) => return Err(bad("pattern", "body_name_template must be a nonempty string")),
     };
-    if body_name_template.is_some() && (bodies.is_empty() || !comps.is_empty() || !paths.is_empty() || join) {
+    if body_name_template.is_some() && (!comps.is_empty() || !paths.is_empty() || join) {
         return Err(bad("pattern", "body_name_template requires separate body copies (join: false)"));
     }
+    let body_name_start = match p.get("body_name_start") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad("pattern", "body_name_start must be an integer >= 0 within the u64 range"))?),
+    };
     if body_name_template.is_some() && p.get("body_names").is_some_and(|v| !v.is_null()) {
         return Err(bad("pattern", "give either body_names or body_name_template, not both"));
     }
     if comps.is_empty() && paths.is_empty() {
+        let is_comp_pattern = bodies.is_empty()
+            && !features.is_empty()
+            && s.doc.classify_pattern_features(&features, s.doc.marker).map_err(|e| bad("pattern", e.to_string()))?;
+        if join && is_comp_pattern {
+            return Err(bad("pattern", "`join` joins bodies: a pattern of components places occurrences, which are not joined"));
+        }
+        if body_name_template.is_some() && is_comp_pattern {
+            return Err(bad("pattern", "body_name_template requires separate body copies (join: false)"));
+        }
         let copied = bodies.clone();
         let sources = features.clone();
         let kind = FeatureKind::Pattern {
-            body_name_template,
+            body_name_template: body_name_template.clone(),
+            body_name_start,
             features,
             pattern,
             bodies: bodies.into_iter().map(BodyName).collect(),
@@ -3933,12 +4000,21 @@ fn finish_pattern(
             occurrences: Vec::new(),
             join,
         };
-        let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern")?;
+        let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern", false)?;
+        if let Some(template) = body_name_template {
+            reply["body_name_template"] = json!(template);
+        }
+        if let Some(start) = body_name_start {
+            reply["body_name_start"] = json!(start);
+        }
         // The pattern is added either way: when it made no copies (the feature failed to
         // evaluate) or an uneven number of them, there is nothing to tell the copies apart by
         // and they keep no look, as before. (Appearance copy from main.)
         if !copied.is_empty() && (!join || copied.len() == 1) {
             let _ = copy_keeps_appearance(s, &reply, &copied, "pattern");
+        }
+        if is_comp_pattern {
+            reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
         }
         if let Some(note) = warning {
             append_reply_warning(&mut reply, &note);
@@ -3971,6 +4047,7 @@ fn finish_pattern(
             p,
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features,
                 pattern,
                 bodies: Vec::new(),
@@ -3980,15 +4057,7 @@ fn finish_pattern(
                 join: false,
             },
         )?;
-        let made = s
-            .doc
-            .feature(reply["feature"].as_u64().unwrap_or(0))
-            .and_then(|f| match &f.kind {
-                FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        reply["occurrences"] = json!(made);
+        reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
         return Ok(reply);
     }
     // A placement picked by its path is placed again beside itself, in the component holding it,
@@ -4313,8 +4382,17 @@ fn pattern_path(s: &mut Session, p: &Value) -> Result<Value> {
         start,
         start_fraction,
         follow_frame: true,
+        from_seed: true,
     };
     finish_pattern(s, p, features, pattern, bodies)
+}
+
+/// Read the same plane in Mirror execution and its read-only body-contact preview.
+fn mirror_plane(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::PlaneRef> {
+    match p.get("plane").filter(|value| value.get("face").is_some()) {
+        Some(face) => super::sketch::face::capture(s, face, cmd),
+        None => plane_param(s, p.get("plane"), cmd),
+    }
 }
 
 fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4325,16 +4403,20 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`placements` requires `bodies`"));
     }
     let features = if bodies.is_empty() { source_features(s, p, cmd)? } else { Vec::new() };
-    let plane = plane_param(s, p.get("plane"), cmd)?;
+    let picked_face = p.get("plane").filter(|value| value.get("face").is_some());
+    let plane = mirror_plane(s, p, cmd)?;
     let combine = bool_(p, "combine").unwrap_or(false);
     let ResolvedBodies { bodies, placements, warning } = if explicit_placements.is_empty() {
         placed_bodies(s, bodies, cmd)?
     } else {
         resolve_explicit_placements(s, bodies, explicit_placements, cmd)?
     };
+    if picked_face.is_some() {
+        super::sketch::face::capture_positions(s, &plane)?;
+    }
     let sources = features.clone();
     let kind = FeatureKind::Mirror { features, plane, bodies: bodies.iter().cloned().map(BodyName).collect(), combine, placements };
-    let mut reply = add_copy_of_features(s, p, kind, &sources, cmd)?;
+    let mut reply = add_copy_of_features(s, p, kind, &sources, cmd, picked_face.is_some())?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
         copies_keep_looks(s, &reply, &bodies)?;
@@ -4436,7 +4518,7 @@ impl Session {
         if sources.is_empty() {
             return Ok(None);
         }
-        let plane = plane_param(self, p.get("plane"), cmd)?;
+        let plane = mirror_plane(self, p, cmd)?;
         let state = self.model.state();
         let (vals, _) = self.doc.param_values();
         let pl = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&state))?;
@@ -4469,7 +4551,7 @@ impl Session {
                     (bb.min.z, bb.max.z)
                 }
             };
-            let tol = 2.0 * b.body.record().tolerance;
+            let tol = 2.0 * b.body.tolerance();
             if low <= level + tol && high >= level - tol {
                 return Ok(Some(true));
             }
@@ -5021,7 +5103,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
         let direction = match p.get("direction").filter(|v| !v.is_null()) {
             None => None,
             Some(v) => {
-                let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
+                let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
                 if !(d.len() > 1e-12) {
                     return Err(bad(cmd, "`direction` must not be zero"));
                 }
@@ -5384,56 +5466,6 @@ fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> 
     }))
 }
 
-/// The pitches to try for a plain `M<d>` that has no ISO coarse pitch, `None` for anything else.
-fn fine_only_hint(t: &str) -> Option<String> {
-    let diameter = t.trim().strip_prefix(['M', 'm']).and_then(|d| d.trim().parse::<f64>().ok());
-    diameter.and_then(solidcraft_doc::thread_forms::no_coarse_pitch)
-}
-
-/// Largest nominal diameter automatic thread sizing knows (the last ISO coarse size).
-const LARGEST_COARSE: f64 = 56.0;
-
-/// The size the Thread dialog fills in for a cylinder past the coarse table (`M150x4` for a Ø150
-/// shaft), where automatic sizing has none to give. `None` for any other face.
-pub fn large_thread_size(st: &solidcraft_doc::ModelState, face: Vec3) -> Option<String> {
-    beyond_coarse_sizes(st, face)?.2.into_iter().next()
-}
-
-/// The refusal for automatic sizing on a cylinder too big for the coarse table (a Ø75 shaft):
-/// `None` when sizing finds a thread, or the cylinder is not past the table's end (the feature's
-/// own error then explains). It suggests sizes with a pitch to type, scaled to the diameter.
-fn beyond_coarse_range(st: &solidcraft_doc::ModelState, face: Vec3) -> Option<String> {
-    let (dia, kind, sizes) = beyond_coarse_sizes(st, face)?;
-    Some(format!(
-        "a {dia:.2} mm {kind} is beyond the coarse thread range (up to M{LARGEST_COARSE}): type a size with its pitch, e.g. {}",
-        sizes.join(" or ")
-    ))
-}
-
-/// The diameter, kind (`cylinder` or `hole`) and sizes with a pitch for a cylinder past the coarse
-/// table, `None` when sizing finds a thread or the cylinder is not past the table's end.
-fn beyond_coarse_sizes(st: &solidcraft_doc::ModelState, face: Vec3) -> Option<(f64, &'static str, Vec<String>)> {
-    if solidcraft_doc::suggested_thread(st, face).is_ok() {
-        return None;
-    }
-    let cyl = st.bodies.iter().filter_map(|b| solidcraft_doc::kernel::cylinder_face_at(&b.body, face)).min_by(|a, b| {
-        let dist =
-            |c: &solidcraft_doc::kernel::CylinderFace| ((face - c.axis_point - c.axis * (face - c.axis_point).dot(c.axis)).len() - c.radius).abs();
-        dist(a).total_cmp(&dist(b))
-    })?;
-    let dia = cyl.radius * 2.0;
-    if !dia.is_finite() || dia <= LARGEST_COARSE * 0.9 || dia > 1e4 {
-        return None;
-    }
-    // ISO fine pitches for large sizes: the largest up to about a 25th of the diameter, then the
-    // next finer one. A hole's major diameter is about its bore plus one pitch.
-    const PITCHES: [f64; 4] = [4.0, 3.0, 2.0, 1.5];
-    let first = PITCHES.iter().position(|p| *p <= dia / 25.0 + 1e-6).unwrap_or(PITCHES.len() - 1);
-    let sizes: Vec<String> =
-        PITCHES.iter().skip(first).take(2).map(|p| format!("M{}x{p}", if cyl.internal { dia + p } else { dia }.round())).collect();
-    Some((dia, if cyl.internal { "hole" } else { "cylinder" }, sizes))
-}
-
 fn hole(s: &mut Session, p: &Value) -> Result<Value> {
     hole_with(s, p, "solid.hole", None)
 }
@@ -5454,13 +5486,12 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             let st = s.model.state();
             let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
             for id in &ids {
-                if !ss.sketch.points.iter().any(|q| &q.id == id) {
+                if ss.sketch.point_by_ref(id).is_none() {
                     return Err(bad(cmd, format!("no point `{id}` in the sketch")));
                 }
             }
             let n = ss.plane.normal();
-            let first =
-                ids.first().and_then(|id| ss.sketch.points.iter().find(|q| &q.id == id)).map(|q| ss.plane.to_world(q.pos)).unwrap_or_default();
+            let first = ids.first().and_then(|id| ss.sketch.point_by_ref(id)).map(|q| ss.plane.to_world(q.pos)).unwrap_or_default();
             let flip = p.get("flip").and_then(Value::as_bool).unwrap_or(false);
             // A Single hole at one sketch point (#2110): it follows the point, drilled into the
             // face there rather than across the sketch.
@@ -5473,7 +5504,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         _ => None,
     };
     let thread = str_(p, "thread").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    // The size the tapped thread comes to now: a text parameter or expression evaluated, a
+    // designation as written.
     let evaluated_thread = thread.as_deref().map(|t| s.doc.eval_thread_designation(t, &s.doc.param_values().0));
+    // The series the tapped thread is of: its key or the catalogue's name for it (blank: left
+    // out). The designation must name a thread of it.
+    let series = match str_(p, "series").map(str::trim).filter(|t| !t.is_empty()) {
+        Some(named) => Some(super::threads::series_named(named).ok_or_else(|| bad(cmd, super::threads::unknown_series(named)))?),
+        None => None,
+    };
+    if series.is_some() && thread.is_none() {
+        return Err(bad(cmd, "`series` needs `thread` (the tapped hole's size)"));
+    }
     let hand = match str_(p, "hand") {
         None | Some("right") => solidcraft_doc::thread_forms::ThreadHand::Right,
         Some("left") => solidcraft_doc::thread_forms::ThreadHand::Left,
@@ -5482,28 +5524,43 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if thread.is_none() && hand != solidcraft_doc::thread_forms::ThreadHand::Right {
         return Err(bad(cmd, "`hand` needs `thread` (a tapped hole)"));
     }
-    if let Some(t) = &evaluated_thread
-        && solidcraft_doc::parse_tapped_thread(t).is_none()
-    {
-        return Err(bad(
-            cmd,
-            fine_only_hint(t)
-                .or_else(|| solidcraft_doc::untabulated_taper_tap(t))
-                .unwrap_or_else(|| format!("unknown tapped thread `{t}` (ISO metric or a catalogued UNC/UNF, G, Rp, Rc or NPT size)")),
-        ));
-    }
-    // The tolerance class the thread's standard gives (#16336): checked here, saved as written.
-    let thread_class = str_(p, "thread_class").map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
-    match (&thread_class, evaluated_thread.as_deref().and_then(solidcraft_doc::parse_tapped_thread)) {
+    // The tapped thread as the thread service reads it (one with an internal side), of the series
+    // asked for: the size the thread comes to now.
+    let tapped = match &evaluated_thread {
+        Some(t) => {
+            let tapped = super::threads::tapped_thread(t).map_err(|e| bad(cmd, e))?;
+            if let Some(asked) = series {
+                super::threads::check_series(&tapped, asked, t).map_err(|e| bad(cmd, e))?;
+            }
+            Some(tapped)
+        }
+        None => None,
+    };
+    // The tolerance class the thread service gives the thread's internal side (#16336): checked
+    // here, saved as written; a class that isn't text is refused. The thread names its size alone
+    // ([`super::threads::tapped_thread`]).
+    let thread_class = match p.get("thread_class") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c)) => Some(c.trim().to_string()).filter(|c| !c.is_empty()),
+        Some(_) => return Err(bad(cmd, "`thread_class` must be text, such as \"6H\"")),
+    };
+    match (&thread_class, &tapped) {
         (None, _) => {}
         (Some(_), None) => return Err(bad(cmd, "`thread_class` needs `thread` (a tapped hole)")),
-        (Some(class), Some(tapped)) => tapped.check_class(class).map_err(|e| bad(cmd, e))?,
+        (Some(class), Some(tapped)) => tapped.check_tapped_class(class).map_err(|e| bad(cmd, e))?,
     }
     let thread_depth = match p.get("thread_depth") {
         None | Some(Value::Null) => None,
         Some(_) => Some(req_expr(cmd, p, "thread_depth")?),
     };
     let old_surface_start = p.get("old_surface_start").and_then(Value::as_bool).unwrap_or(false);
+    let mirror_outward = p.get("mirror_outward").and_then(Value::as_bool).unwrap_or(false);
+    let measure_from = match p.get("measure_from") {
+        None | Some(Value::Null) => solidcraft_doc::HoleMeasure::EntryFace,
+        Some(Value::String(m)) if m == "entry_face" => solidcraft_doc::HoleMeasure::EntryFace,
+        Some(Value::String(m)) if m == "position" => solidcraft_doc::HoleMeasure::Position,
+        Some(_) => return Err(bad(cmd, "`measure_from` must be \"entry_face\" or \"position\"")),
+    };
     let modeled = p.get("modeled").and_then(Value::as_bool).unwrap_or(false);
     if modeled && thread.is_none() {
         return Err(bad(cmd, "`modeled` needs `thread` (a tapped hole)"));
@@ -5552,14 +5609,19 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if !references.is_empty() && (points.is_some() || at.is_some()) {
         return Err(bad(cmd, "`references` place a hole by its `position` given as numbers, not at sketch points or length expressions"));
     }
+    if !references.is_empty() && measure_from == solidcraft_doc::HoleMeasure::Position {
+        return Err(bad(cmd, "`references` put the hole's centre on its face's plane, so they can't go with `measure_from: \"position\"`"));
+    }
     let position = match (&points, at_value.or_else(|| p.get("position").and_then(vec3))) {
         (Some((_, first, _)), None) => *first,
         (_, Some(x)) => x,
         (None, None) => return Err(bad(cmd, "`position` must be [x, y, z], numbers or length expressions (or give `sketch` and `points`)")),
     };
     // A hole starts on a face: a point off every face (past a body's edge) would drill a hole
-    // nobody picked, and cutting across an edge that way is slow.
-    if points.is_none() && !super::face::on_a_face(s, position) {
+    // nobody picked, and cutting across an edge that way is slow. Measuring from the position
+    // (#21556) lets it lie off the face, above it or inside the body: the hole still starts at the
+    // face its axis meets, `direction` saying which way it points.
+    if points.is_none() && measure_from == solidcraft_doc::HoleMeasure::EntryFace && !super::face::on_a_face(s, position) {
         return Err(bad(
             cmd,
             format!("`position` [{}, {}, {}] is not on a face of a body; pick a point on the face to drill", position.x, position.y, position.z),
@@ -5605,16 +5667,17 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // Placed by its reference edges: drilled where their distances put it, which `position`
     // then keeps. The edges must be straight edges at the given points, and cross.
     let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction)? };
-    // The diameter: given, or a metric-estimate/Unified-table tap drill, or an ISO 273
-    // clearance hole for a bolt size (close, normal or loose fit).
+    // The diameter: given, or the tapped thread's drill as the thread service gives it, or an ISO
+    // 273 clearance hole for a bolt size (close, normal or loose fit).
     // A diameter number out of range says so, rather than that none was given (#9625).
     if matches!(p.get("diameter"), Some(Value::Number(_))) && expr(p, "diameter").is_none() {
         return Err(bad(cmd, format!("`diameter` {}", expr_problem(p.get("diameter")))));
     }
-    let auto_thread_diameter = expr(p, "diameter").is_none()
-        && str_(p, "clearance").is_none()
-        && thread.as_deref().is_some_and(|t| solidcraft_doc::parse_tapped_thread(t).is_none());
-    let diameter = match (expr(p, "diameter"), &evaluated_thread, str_(p, "clearance")) {
+    // A drill left to a thread given as a text parameter or expression follows the size the
+    // thread comes to on every rebuild; a drill given, or a literal size's, stays as saved.
+    let auto_thread_diameter =
+        expr(p, "diameter").is_none() && str_(p, "clearance").is_none() && thread.as_deref().is_some_and(|t| solidcraft_doc::read_thread(t).is_err());
+    let diameter = match (expr(p, "diameter"), &tapped, str_(p, "clearance")) {
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
             let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
@@ -5625,20 +5688,19 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             let d = clearance_diameter(c, &fit).ok_or_else(|| bad(cmd, format!("no clearance hole for `{c}` ({fit} fit): M1.6 to M64")))?;
             Expr::new(format!("{d} mm"))
         }
-        (None, Some(t), None) => {
-            let size = solidcraft_doc::parse_tapped_thread(t).ok_or_else(|| bad(cmd, "thread"))?;
-            Expr::new(format!("{} mm", size.tap_drill))
-        }
+        (None, Some(tapped), None) => Expr::new(format!("{} mm", tapped.tap_drill().map_err(|e| bad(cmd, e))?)),
         (None, None, None) => return Err(bad(cmd, "needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)")),
     };
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
-    // A tapped hole drilled to another size than the tap maker's: from the thread's minor
-    // diameter to 5% over that drill.
-    if let (Some(t), Some(_)) = (&evaluated_thread, expr(p, "diameter"))
-        && let Some(size) = solidcraft_doc::parse_tapped_thread(t)
+    // A tapped hole drilled to another size than the thread service's drill, a `diameter` given or
+    // a bolt's `clearance` hole: one the thread takes in the hole's tolerance class, the drills the
+    // thread service gives it (the internal thread's minor diameter: the class's limits of it, else
+    // from the basic minor diameter to the drill).
+    if let Some(tapped) = &tapped
+        && (expr(p, "diameter").is_some() || str_(p, "clearance").is_some())
     {
         let given = s.doc.eval(&diameter, Kind::Length).map_err(|e| bad(cmd, format!("`diameter`: {e}")))?;
-        size.check_drill(given).map_err(|e| bad(cmd, e))?;
+        tapped.check_drill(given, thread_class.as_deref()).map_err(|e| bad(cmd, e))?;
     }
     let depth = expr(p, "depth");
     if let Some(d) = &depth {
@@ -5709,6 +5771,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (_, Some(_)) => return Err(bad(cmd, "`bridge` needs `type: counterbore`")),
         _ => {}
     }
+    let far = hole_far_seat(s, cmd, p, &kind)?;
     let to = match p.get("to") {
         Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`to` must be a point [x, y, z] on the face to drill to"))?),
         None => None,
@@ -5764,13 +5827,66 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             thread_class,
             modeled,
             ease_out,
+            // Never given: a hole made or redefined now sets its modelled thread's wall to the
+            // thread's size. Only the format note keeps an older design's as drilled.
+            face_as_drawn: false,
             to: to.map(FacePick),
             references,
             old_surface_start,
+            mirror_outward,
+            measure_from,
             auto_thread_diameter,
+            // Never given: a hole made now is drilled as the command decides. Only the format note
+            // marks an older design's drill, and `timeline.redefine` keeps it through an edit that
+            // keeps the hole's size and gives that drill.
+            saved_drill_for: None,
             hardware,
+            far,
         },
     )
+}
+
+/// A hole's seat on its far side, where it comes out of the part (#17908): `far` as
+/// `{type: counterbore, cb_diameter, cb_depth}` or `{type: countersink, cs_diameter, cs_angle?}`
+/// (90° unless given), or `"same"` for the entry's own counterbore or countersink. None: no far
+/// seat.
+fn hole_far_seat(s: &Session, cmd: &str, p: &Value, near: &solidcraft_doc::HoleKind) -> Result<Option<solidcraft_doc::HoleSeat>> {
+    use solidcraft_doc::{HoleKind, HoleSeat};
+    let seat = match p.get("far") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(t)) if t == "same" => match near {
+            HoleKind::Counterbore { cb_diameter, cb_depth, .. } => {
+                HoleSeat::Counterbore { cb_diameter: cb_diameter.clone(), cb_depth: cb_depth.clone() }
+            }
+            HoleKind::Countersink { cs_diameter, cs_angle, .. } => {
+                HoleSeat::Countersink { cs_diameter: cs_diameter.clone(), cs_angle: cs_angle.clone() }
+            }
+            _ => return Err(bad(cmd, "`far: \"same\"` needs `type: counterbore` or `type: countersink`")),
+        },
+        Some(f @ Value::Object(_)) => match f.get("type").and_then(Value::as_str) {
+            Some("counterbore") => HoleSeat::Counterbore { cb_diameter: req_expr(cmd, f, "cb_diameter")?, cb_depth: req_expr(cmd, f, "cb_depth")? },
+            Some("countersink") => HoleSeat::Countersink {
+                cs_diameter: req_expr(cmd, f, "cs_diameter")?,
+                cs_angle: match f.get("cs_angle") {
+                    None | Some(Value::Null) => "90 deg".into(),
+                    Some(_) => req_expr(cmd, f, "cs_angle")?,
+                },
+            },
+            _ => return Err(bad(cmd, "`far.type` must be counterbore or countersink")),
+        },
+        Some(_) => return Err(bad(cmd, "`far` must be \"same\" or {type: counterbore|countersink, …}")),
+    };
+    match &seat {
+        HoleSeat::Counterbore { cb_diameter, cb_depth } => {
+            check_expr(s, cb_diameter, Kind::Length, cmd, "far.cb_diameter")?;
+            check_expr(s, cb_depth, Kind::Length, cmd, "far.cb_depth")?;
+        }
+        HoleSeat::Countersink { cs_diameter, cs_angle } => {
+            check_expr(s, cs_diameter, Kind::Length, cmd, "far.cs_diameter")?;
+            check_expr(s, cs_angle, Kind::Angle, cmd, "far.cs_angle")?;
+        }
+    }
+    Ok(Some(seat))
 }
 
 /// A thread's runout parameter: a length, `standard` (ISO 3508's 2.5 P) or `short` (1.25 P);
@@ -5794,6 +5910,17 @@ fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<s
 /// given points, and cross.
 fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleReference], at: Vec3, dir: Vec3) -> Result<Vec3> {
     let st = s.model.state();
+    // A reference circle (#18047): on its centre, moved by the offset.
+    if let [r] = references
+        && let Some(o) = &r.circle
+    {
+        let mut offset = [0.0; 2];
+        for (v, e) in offset.iter_mut().zip([&o.x, &o.y]) {
+            *v = s.doc.eval(e, Kind::Length).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
+        }
+        let frame = solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true).map_err(|e| bad(cmd, e.to_string()))?;
+        return frame.place(offset).map_err(|e| bad(cmd, e.to_string()));
+    }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
         distances.push(s.doc.eval(&r.distance, Kind::Length).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
@@ -5819,13 +5946,42 @@ fn hole_reference_params(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidc
     }
     let mut out = Vec::with_capacity(list.len());
     for (i, r) in list.iter().enumerate() {
+        // A reference circle (#18047): `{circle: [x, y, z], offset?: [x, y]}`, the only one.
+        if let Some(c) = r.get("circle") {
+            let edge = vec3(c).ok_or_else(|| bad(cmd, format!("`references[{i}].circle` must be a point [x, y, z] on a circle or arc edge")))?;
+            if list.len() > 1 {
+                return Err(bad(cmd, "a reference circle is the only reference: give no other `references` with it"));
+            }
+            let zero = || Value::from(0);
+            let offset = match r.get("offset") {
+                None | Some(Value::Null) => [zero(), zero()],
+                Some(v) => match v.as_array().map(Vec::as_slice) {
+                    Some([x, y]) => [x.clone(), y.clone()],
+                    _ => return Err(bad(cmd, format!("`references[{i}].offset` must be [x, y], each a length"))),
+                },
+            };
+            let mut axes = Vec::with_capacity(2);
+            for (v, axis) in offset.iter().zip(["x", "y"]) {
+                let holder = serde_json::json!({ "v": v });
+                let e = expr(&holder, "v").ok_or_else(|| bad(cmd, format!("`references[{i}].offset` {axis} {}", expr_problem(Some(v)))))?;
+                check_expr(s, &e, Kind::Length, cmd, "references")?;
+                axes.push(e);
+            }
+            let [x, y]: [solidcraft_doc::Expr; 2] = axes.try_into().map_err(|_| bad(cmd, "`references` offset"))?;
+            out.push(solidcraft_doc::HoleReference {
+                edge: Position(edge),
+                distance: "0".into(),
+                circle: Some(solidcraft_doc::CircleOffset { x, y }),
+            });
+            continue;
+        }
         let edge = r
             .get("edge")
             .and_then(vec3)
             .ok_or_else(|| bad(cmd, format!("`references[{i}].edge` must be a point [x, y, z] on a straight edge of the face")))?;
         let distance = expr(r, "distance").ok_or_else(|| bad(cmd, format!("`references[{i}].distance` {}", expr_problem(r.get("distance")))))?;
         check_expr(s, &distance, Kind::Length, cmd, "references")?;
-        out.push(solidcraft_doc::HoleReference { edge: Position(edge), distance });
+        out.push(solidcraft_doc::HoleReference { edge: Position(edge), distance, circle: None });
     }
     Ok(out)
 }
@@ -5840,7 +5996,7 @@ fn body_of_other_component_at(s: &Session, p: Vec3, picked: Option<&[String]>) -
 
 /// The bodies of the model a pick at `p` met, when the running command picked it on the placed
 /// model (as a face pick reads them, #419); `None` otherwise.
-fn picked_bodies(s: &Session, p: Vec3) -> Option<Vec<String>> {
+pub(super) fn picked_bodies(s: &Session, p: Vec3) -> Option<Vec<String>> {
     let names = crate::frames::picked(p)?;
     let st = s.model.state();
     let bodies: Vec<String> = st.bodies.iter().filter(|b| names.iter().any(|n| n == b.definition_name())).map(|b| b.name.clone()).collect();
@@ -6287,7 +6443,8 @@ pub(super) fn sweep_rails(s: &Session, p: &Value, cmd: &str, path_sketch: Option
 }
 
 /// A sweep's or a loft's (`what`) `rails` (a sweep's one or two, a loft's 1…16 `{sketch?, curves}`, each rail's sketch
-/// `default_sketch` when it names none) and `rail_fit` (scale | stretch).
+/// `default_sketch` when it names none) and `rail_fit` (scale | stretch). A rail's curve is an id
+/// of the rail's sketch, or `{sketch, curve}` for a piece drawn in another sketch (#15267).
 pub(super) fn guide_rails(s: &Session, p: &Value, cmd: &str, what: &str, default_sketch: Option<u64>) -> Result<(Vec<SweepRail>, RailFit)> {
     let rail_fit = match p.get("rail_fit") {
         None | Some(Value::Null) => RailFit::Scale,
@@ -6313,13 +6470,43 @@ pub(super) fn guide_rails(s: &Session, p: &Value, cmd: &str, what: &str, default
             (None, None) => return Err(bad(cmd, "each rail needs the `sketch` its curves are in")),
             (Some(_), _) => sketch_id(s, rail.get("sketch"), cmd, "rails[].sketch")?,
         };
-        let curves = string_list(cmd, rail, "curves")?;
-        if curves.is_empty() || curves.len() > 1000 {
-            return Err(bad(cmd, "each rail's `curves` must list 1…1000 curve ids in order"));
-        }
+        let curves = rail_curves_form(cmd, rail)?
+            .into_iter()
+            .map(|(of, curve)| match of {
+                None => Ok(solidcraft_doc::PathEntry::OfPathSketch(curve)),
+                Some(of) => match sketch_id(s, Some(of), cmd, "rails[].curves[].sketch")? {
+                    other if other == sketch => Ok(solidcraft_doc::PathEntry::OfPathSketch(curve)),
+                    other => Ok(solidcraft_doc::PathEntry::OfSketch { sketch: SketchId(other), curve }),
+                },
+            })
+            .collect::<Result<Vec<_>>>()?;
         rails.push(SweepRail { sketch: SketchId(sketch), curves });
     }
     Ok((rails, rail_fit))
+}
+
+/// One rail's `curves` as given, before a sketch is looked up: 1…1000 curves in order, each its
+/// id and, for a curve of another sketch (`{sketch, curve}`, #15267), that sketch as given.
+pub(crate) fn rail_curves_form<'a>(cmd: &str, rail: &'a Value) -> Result<Vec<(Option<&'a Value>, String)>> {
+    let curves: Vec<(Option<&Value>, String)> = match rail.get("curves") {
+        Some(Value::Array(pieces)) if pieces.iter().any(Value::is_object) => pieces
+            .iter()
+            .map(|piece| match piece {
+                Value::String(id) => Ok((None, id.clone())),
+                Value::Object(o) => match (o.get("curve").and_then(Value::as_str), o.get("sketch")) {
+                    (Some(curve), sketch) if sketch_key(sketch).is_some() => Ok((sketch, curve.to_string())),
+                    (Some(_), _) => Err(bad(cmd, "`rails[].curves[].sketch` must be a sketch id or name")),
+                    (None, _) => Err(bad(cmd, "each rail curve must be a curve id or {sketch, curve}")),
+                },
+                _ => Err(bad(cmd, "each rail curve must be a curve id or {sketch, curve}")),
+            })
+            .collect::<Result<_>>()?,
+        _ => string_list(cmd, rail, "curves")?.into_iter().map(|id| (None, id)).collect(),
+    };
+    if curves.is_empty() || curves.len() > 1000 {
+        return Err(bad(cmd, "each rail's `curves` must list 1…1000 curve ids in order"));
+    }
+    Ok(curves)
 }
 
 /// Guide rails' `rail_fit` as given (not `null`): scale or stretch, in any case. The error is
@@ -6329,6 +6516,16 @@ pub(crate) fn rail_fit_form(v: &Value) -> std::result::Result<RailFit, &'static 
         Value::String(f) if f.eq_ignore_ascii_case("scale") => Ok(RailFit::Scale),
         Value::String(f) if f.eq_ignore_ascii_case("stretch") => Ok(RailFit::Stretch),
         _ => Err("`rail_fit` must be scale or stretch"),
+    }
+}
+
+/// A point section's `tip` as given (not `null`): pointed or tangent, in any case. The error is
+/// the message without the command's name.
+fn loft_tip_form(v: &Value) -> std::result::Result<LoftTip, &'static str> {
+    match v {
+        Value::String(t) if t.eq_ignore_ascii_case("pointed") => Ok(LoftTip::Pointed),
+        Value::String(t) if t.eq_ignore_ascii_case("tangent") => Ok(LoftTip::Tangent),
+        _ => Err("`sections[].tip` must be pointed or tangent"),
     }
 }
 
@@ -6366,10 +6563,14 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
             })?;
             s.active_sketch = None;
             s.sketching_view = None;
+            if sec.get("tip").is_some_and(|v| !v.is_null()) {
+                return Err(bad(cmd, "`tip` goes with a section's `point`"));
+            }
             sections.push(solidcraft_doc::LoftSection {
                 sketch: SketchId(sketch),
                 profiles: ProfileSel::Points { points: vec![inside] },
                 point: None,
+                tip: LoftTip::Pointed,
             });
             continue;
         }
@@ -6377,19 +6578,36 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
         // A sketch point closes the loft to an apex.
         if let Some(pt) = str_(sec, "point") {
             let st = s.model.state();
-            if !st.sketch(sketch).is_some_and(|ss| ss.sketch.points.iter().any(|q| q.id == pt)) {
+            if !st.sketch(sketch).is_some_and(|ss| ss.sketch.point_by_ref(pt).is_some()) {
                 return Err(bad(cmd, format!("no point `{pt}` in the section's sketch")));
             }
+            let tip = match sec.get("tip") {
+                None | Some(Value::Null) => LoftTip::Pointed,
+                Some(v) => loft_tip_form(v).map_err(|e| bad(cmd, e))?,
+            };
             sections.push(solidcraft_doc::LoftSection {
                 sketch: SketchId(sketch),
                 profiles: solidcraft_doc::ProfileSel::All,
                 point: Some(pt.to_string()),
+                tip,
             });
             continue;
         }
-        sections.push(solidcraft_doc::LoftSection { sketch: SketchId(sketch), profiles: profiles_or_default(s, sec, sketch, cmd)?, point: None });
+        if sec.get("tip").is_some_and(|v| !v.is_null()) {
+            return Err(bad(cmd, "`tip` goes with a section's `point`"));
+        }
+        sections.push(solidcraft_doc::LoftSection {
+            sketch: SketchId(sketch),
+            profiles: profiles_or_default(s, sec, sketch, cmd)?,
+            point: None,
+            tip: LoftTip::Pointed,
+        });
     }
     let (rails, rail_fit) = guide_rails(s, p, cmd, "loft", None)?;
+    let centerline = loft_centerline(s, p, cmd)?;
+    if !rails.is_empty() && sections.iter().any(|sec| sec.tip == LoftTip::Tangent) {
+        return Err(bad(cmd, "not supported yet: a tangent `tip` on a loft that follows `rails`"));
+    }
     let operation = operation(p, cmd)?;
     let sketches: Vec<u64> = sections.iter().map(|sec| sec.sketch.0).collect();
     let mut targets = face_join_targets(s, p, operation, &sketches, cmd)?;
@@ -6411,7 +6629,27 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    add_feature(s, p, FeatureKind::Loft { sections, operation, targets, rails, rail_fit })
+    add_feature(s, p, FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline })
+}
+
+/// A loft's `centerline` (`{sketch, curves}`): one chain of curves of one sketch, saved as a
+/// guide rail is. What the chain must be (lines and arcs, crossing every section's plane) is the
+/// design's evaluation to check.
+fn loft_centerline(s: &Session, p: &Value, cmd: &str) -> Result<Option<SweepRail>> {
+    let given = match p.get("centerline") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v @ Value::Object(_)) => v,
+        Some(_) => return Err(bad(cmd, "`centerline` must be one chain of curves: {sketch, curves: [ids]}")),
+    };
+    if given.get("sketch").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "the centerline needs the `sketch` its curves are in"));
+    }
+    let sketch = sketch_id(s, given.get("sketch"), cmd, "centerline.sketch")?;
+    let curves = string_list(cmd, given, "curves")?;
+    if curves.is_empty() || curves.len() > 1000 {
+        return Err(bad(cmd, "the centerline's `curves` must list 1…1000 curve ids in order"));
+    }
+    Ok(Some(SweepRail { sketch: SketchId(sketch), curves: curves.into_iter().map(solidcraft_doc::PathEntry::OfPathSketch).collect() }))
 }
 
 fn thread(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6473,31 +6711,55 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
             target_bodies.push(body.name.clone().into());
         }
     }
-    use solidcraft_doc::thread_forms::{SteepFlank, ThreadForm, ThreadHand, ThreadTip};
+    use solidcraft_doc::thread_forms::{SteepFlank, ThreadHand, ThreadItem, ThreadTip};
+    use solidcraft_kernel::threads as kernel_threads;
+    use solidcraft_kernel::threads::ThreadProfile;
+    // The designation, kept as given: the thread service reads it, with a class it writes after the
+    // size (`1/4-20 UNC-2A`). The tolerance class may be given as `class` instead.
     let designation = str_(p, "designation").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    // The size the designation comes to now: a text parameter or expression evaluated, a
+    // designation as written.
     let evaluated_designation = designation.as_deref().map(|text| s.doc.eval_thread_designation(text, &s.doc.param_values().0));
-    // Resolve and store the form at creation or redefinition, including an inferred Unified
-    // designation. Evaluation must not reinterpret an older Thread that saved no form.
-    let form = match str_(p, "form") {
-        Some(f) => ThreadForm::from_name(f).ok_or_else(|| {
-            bad(
-                cmd,
-                format!(
-                    "unknown thread form `{f}` (metric, unified, trapezoidal, acme, buttress, buttress_asme, bspp, rp, bspt, npt, custom or square)"
-                ),
-            )
-        })?,
-        None => evaluated_designation.as_deref().and_then(ThreadForm::of_designation).unwrap_or_default(),
-    };
-    if let Some(why) = form.refused() {
-        return Err(bad(cmd, why));
+    let class = str_(p, "class").map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    if class.is_some() && designation.is_none() {
+        return Err(bad(cmd, "`class` needs `designation` (the size it is a class of)"));
     }
+    // `form`, the older name of `series`, is gone: a call names the series itself.
+    if p.get("form").is_some() {
+        return Err(bad(cmd, super::threads::FORM_IS_GONE));
+    }
+    // The series asked for (blank: left out).
+    let asked = match str_(p, "series").map(str::trim).filter(|t| !t.is_empty()) {
+        Some(named) => Some(super::threads::series_named(named).ok_or_else(|| bad(cmd, super::threads::unknown_series(named)))?),
+        None => None,
+    };
     let starts = match p.get("starts") {
         None | Some(Value::Null) => 1,
         Some(v) => v.as_u64().filter(|n| (1..=8).contains(n)).ok_or_else(|| bad(cmd, "`starts` must be a whole number from 1 to 8"))? as u32,
     };
-    if let Some(t) = &evaluated_designation {
-        form.parse(t, starts).map_err(|e| bad(cmd, e))?;
+    // The thread the designation names, as the thread service reads it, of the series asked for,
+    // and with no other class written in it than `class`.
+    let named = match &evaluated_designation {
+        Some(t) => {
+            let thread = super::threads::read_thread(t).map_err(|e| bad(cmd, e))?;
+            if let Some(asked) = asked {
+                super::threads::check_series(&thread, asked, t).map_err(|e| bad(cmd, e))?;
+            }
+            if let (Some(given), Some(written)) = (&class, &thread.class)
+                && given != written
+            {
+                return Err(bad(cmd, format!("`{t}` writes class {written}, not {}", brief(given))));
+            }
+            Some(thread)
+        }
+        None => None,
+    };
+    // Stored at creation or redefinition: the designation's series, else the one asked for (its
+    // sizes are those automatic sizing picks from), else ISO metric coarse. The Custom series lists
+    // no sizes: a custom thread is its designation.
+    let series = named.as_ref().map(|t| t.series).or(asked).unwrap_or_else(solidcraft_doc::thread_forms::default_series);
+    if designation.is_none() && series == ThreadItem::Custom {
+        return Err(bad(cmd, solidcraft_doc::thread_forms::CUSTOM_NEEDS_DESIGNATION));
     }
     let hand = match str_(p, "hand") {
         None | Some("right") => ThreadHand::Right,
@@ -6510,8 +6772,15 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         Some("start") => SteepFlank::Start,
         Some(h) => return Err(bad(cmd, format!("unknown steep_flank `{h}` (start or end)"))),
     };
-    if p.get("steep_flank").is_some() && !matches!(form, ThreadForm::Buttress | ThreadForm::ButtressAsme) {
-        return Err(bad(cmd, "`steep_flank` is for the buttress forms"));
+    // A buttress profile's teeth have a steep flank: the series' profile, as the thread service's
+    // catalogue gives it, or a custom thread's, its designation's (`S`, `Butt`).
+    let profile = match &named {
+        Some(t) if t.series == ThreadItem::Custom => kernel_threads::find(&t.designation).ok().map(|found| found.form.profile),
+        _ => Some(kernel_threads::item(series).profile),
+    };
+    let buttress = profile == Some(ThreadProfile::Buttress);
+    if p.get("steep_flank").is_some() && !buttress {
+        return Err(bad(cmd, "`steep_flank` is for a buttress thread (buttress_metric, buttress_inch, or a custom `S` or `Butt` profile)"));
     }
     let tip = match str_(p, "tip") {
         None | Some("none") => ThreadTip::None,
@@ -6520,9 +6789,6 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         Some("chamfer") => return Err(bad(cmd, "tip `chamfer` is now `both` (every free end) or `start` (the end the thread starts from)")),
         Some(t) => return Err(bad(cmd, format!("unknown tip `{t}` (none, start or both)"))),
     };
-    if tip != ThreadTip::None && form == ThreadForm::Custom {
-        return Err(bad(cmd, solidcraft_doc::thread_forms::CUSTOM_TIP));
-    }
     let angled = |key: &str, kind: Kind| -> Result<Option<Expr>> {
         let e = expr(p, key);
         if let Some(e) = &e {
@@ -6598,26 +6864,6 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     if to_bottom && ease_out.is_some() {
         return Err(bad(cmd, "`to_bottom` runs the groove square down to the bottom: give it or `ease_out`, not both"));
     }
-    // The coarse metric range bounds only a metric thread with no designation given.
-    if designation.is_none() && form == ThreadForm::Metric {
-        let state = s.model.state();
-        for (index, face) in faces.iter().enumerate() {
-            let scoped;
-            let input = if let Some(body) = target_bodies.get(index) {
-                scoped = {
-                    let mut input = solidcraft_doc::ModelState::default();
-                    input.bodies = state.bodies.iter().filter(|b| b.name == body.as_ref()).cloned().collect();
-                    input
-                };
-                &scoped
-            } else {
-                &*state
-            };
-            if let Some(msg) = beyond_coarse_range(input, *face) {
-                return Err(bad(cmd, msg));
-            }
-        }
-    }
     let designation_is_none = designation.is_none();
     let continuous_flanks = match p.get("continuous_flanks") {
         None => true,
@@ -6627,13 +6873,14 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = FeatureKind::Thread {
         face: FacePick(*face),
         designation,
+        class,
         length,
         offset,
         modeled,
         continuous_flanks,
         from,
         up_to,
-        form,
+        series,
         hand,
         starts,
         ease_out,
@@ -6644,6 +6891,12 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         steep_flank,
         // Only a thread saved before holes were sized by nominal diameter, edited by `timeline.redefine`.
         old_auto_size: designation_is_none && bool_(p, "old_auto_size").unwrap_or(false),
+        // Never given: a thread made or redefined now sets its face to the thread's size. Only the
+        // format note keeps an older design's modelled thread's face as drawn.
+        face_as_drawn: false,
+        // Never given either: a thread made or redefined now saves its series. Only the format note
+        // has an older design's Thread take its series from its designation's words.
+        series_from_designation: false,
         additional_faces: additional_faces.iter().copied().map(FacePick).collect(),
         target_bodies,
         single_face_selection,
@@ -6658,7 +6911,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         name: name.to_string(),
         thread: st.threads.iter().find(|t| t.feature == feature).map(ModelThread::from),
         threads: grouped.then_some(threads),
-        // A hole narrowed to the thread's minor diameter says so.
+        // A groove that could not be run down to a shoulder says so.
         warning: v.get("warning").and_then(Value::as_str).map(str::to_string),
         param_warnings: Vec::new(),
     };
@@ -6767,7 +7020,18 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(c)) if c == "centre" || c == "center" => Some(solidcraft_doc::ScaleAbout::Centre),
         Some(v) => Some(solidcraft_doc::ScaleAbout::Pick { at: super::construct::geo(s, Some(v), cmd, "about")? }),
     };
-    add_feature(s, p, FeatureKind::Scale { bodies: bodies.into_iter().map(BodyName).collect(), origin: Position(origin), about, factor, factors })
+    add_feature(
+        s,
+        p,
+        FeatureKind::Scale {
+            bodies: bodies.into_iter().map(BodyName).collect(),
+            origin: Position(origin),
+            about,
+            factor,
+            factors,
+            keeps_thread_records: false,
+        },
+    )
 }
 
 fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6849,6 +7113,10 @@ mod prism_local_tests;
 #[cfg(test)]
 #[path = "loft_rails_tests.rs"]
 mod loft_rails_tests;
+
+#[cfg(test)]
+#[path = "loft_centerline_tests.rs"]
+mod loft_centerline_tests;
 
 #[cfg(test)]
 #[path = "revolve_axis_sketch_tests.rs"]

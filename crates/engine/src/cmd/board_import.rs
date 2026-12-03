@@ -22,9 +22,9 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_io::{Drills, Geom2, GerberSet, MAX_DRAWING_BYTES, SetRole};
+use solidcraft_kernel::api::record::Vec2;
 
 use super::CommandSpec;
 use super::board_layers::{self, Finish, Layer};

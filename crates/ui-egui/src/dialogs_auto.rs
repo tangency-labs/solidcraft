@@ -88,8 +88,11 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
         }
     }
     let tool = a.tool;
-    let was = std::mem::replace(d, Dialog::new(Kind::ConstructAuto { command: tool }, Vec::new()));
+    let mut was = std::mem::replace(d, Dialog::new(Kind::ConstructAuto { command: tool }, Vec::new()));
+    let undo = std::mem::take(&mut was.drag_undo);
     *d = choose(app, tool, picks, Some(&was));
+    // The same window, chosen again: its drags and picks still go back with Undo.
+    d.drag_undo = undo;
 }
 
 /// Whether `inp` can hold `sel` too, as a pre-selection fills it.

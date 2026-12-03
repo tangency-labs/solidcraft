@@ -487,6 +487,9 @@ pub struct LinkFailure {
     pub name: String,
     /// Why the design could not be read.
     pub error: String,
+    /// If the update would form a cycle, the source paths in order, ending at the repeated file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<Vec<String>>,
 }
 
 /// Replace the source of a linked component with another saved design, for all its occurrences,
@@ -712,6 +715,11 @@ pub struct BreakLinkResult {
     pub notices: Vec<String>,
     /// What went wrong: a linked file that could not be read, so its history did not come in.
     pub warnings: Vec<String>,
+    /// Those of `warnings` that say a link's history did not come in (File → Package reports
+    /// them apart). Not part of the reply.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub missed: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

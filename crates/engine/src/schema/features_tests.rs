@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     BoundingSolidParams, BoxParams, ChamferParams, CombineParams, CombineResult, ConeParams, CylinderParams, DraftParams, ExtrudeParams,
@@ -231,6 +232,7 @@ fn combine_schema_and_the_key_check_agree() {
         &[
             "chamfer_angle",
             "chamfer_depth",
+            "class",
             "continuous_flanks",
             "designation",
             "ease_in",
@@ -247,6 +249,7 @@ fn combine_schema_and_the_key_check_agree() {
             "offset",
             "old_auto_size",
             "participants",
+            "series",
             "single_face_selection",
             "starts",
             "steep_flank",
@@ -408,8 +411,8 @@ fn strict_keeps_todays_errors() {
         ("solid.thread", json!({"face": [3, 0, 5], "faces": [{"body": "A", "point": [3, 0, 5]}]})),
         ("solid.thread", json!({"face": [3, 0, 5], "single_face_selection": "yes"})),
         ("solid.thread", json!({"face": [3, 0, 5], "single_face_selection": true})),
-        ("solid.thread", json!({"face": [3, 0, 5], "form": "whitworth"})),
-        ("solid.thread", json!({"face": [3, 0, 5], "form": "square"})),
+        ("solid.thread", json!({"face": [3, 0, 5], "series": "whitworth"})),
+        ("solid.thread", json!({"face": [3, 0, 5], "series": "square"})),
         ("solid.thread", json!({"face": [3, 0, 5], "designation": "M8x"})),
         ("solid.thread", json!({"face": [3, 0, 5], "starts": 9})),
         ("solid.thread", json!({"face": [3, 0, 5], "starts": 1.5})),
@@ -1406,6 +1409,7 @@ fn circular_pattern_schema_and_the_key_check_agree() {
             "axis",
             "bodies",
             "body_name",
+            "body_name_start",
             "body_name_template",
             "body_names",
             "components",
@@ -1539,6 +1543,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "alignment2",
             "bodies",
             "body_name",
+            "body_name_start",
             "body_name_template",
             "body_names",
             "components",
@@ -1569,6 +1574,7 @@ fn pattern_schemas_and_the_key_check_agree() {
         &[
             "bodies",
             "body_name",
+            "body_name_start",
             "body_name_template",
             "body_names",
             "components",
@@ -2062,7 +2068,7 @@ fn thread_replies_match_its_output_schema() {
         s
     };
     let calls = [
-        json!({"face": [3, 0, 5], "designation": "M6", "form": "metric", "hand": "left", "starts": 2, "extent": "length", "length": 5, "from": [3, 0, 0], "name": "Left"}),
+        json!({"face": [3, 0, 5], "designation": "M6", "series": "iso_metric_coarse", "hand": "left", "starts": 2, "extent": "length", "length": 5, "from": [3, 0, 0], "name": "Left"}),
         json!({"face": {"point": [3, 0, 5]}, "designation": " ", "continuous_flanks": true, "old_auto_size": false, "participants": ["A"]}),
         json!({"faces": [{"body": "A", "point": [3, 0, 5]}, {"body": "B", "point": [23, 0, 5]}], "designation": "M6"}),
         json!({"faces": [{"body": "A", "point": [3, 0, 5]}], "single_face_selection": true, "designation": "M6x0.75"}),

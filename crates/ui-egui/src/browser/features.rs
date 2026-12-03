@@ -412,9 +412,12 @@ fn pass_over(app: &mut SolveApp, rows: &mut Rows<'_>, here: &Here, index: usize,
 fn write_order_key(here: &Here, id: u64, key: &mut String) {
     use std::fmt::Write as _;
     key.clear();
+    // A component placed twice lists its features under each placement: each row needs a key of
+    // its own, or a click on the second placement's row is taken by the first's.
     let _ = match here.body_row {
         Some(row) => write!(key, "{row}/s:{id}"),
-        None => write!(key, "f:{id}"),
+        None if here.path.is_empty() => write!(key, "f:{id}"),
+        None => write!(key, "{}/f:{id}", here.scope),
     };
 }
 
@@ -751,6 +754,9 @@ fn feature_row(
     let scope = here.scope;
     if let Some(rect) = r.rect {
         crate::scenario::publish_handle(&format!("row:browser-feature:{scope}:{id}"), rect.center());
+        if let Some(at) = r.eye_at {
+            crate::scenario::publish_handle(&format!("eye:browser-feature:{scope}:{id}"), at);
+        }
         acknowledge_reveals(app, rows.ui(), path, id, rect);
     }
     if r.slow_rename {

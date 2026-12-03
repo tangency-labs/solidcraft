@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::json;
 use solidcore_record::{Vec2, Vec3};
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::drawing_view::NamedView;
@@ -52,6 +52,7 @@ fn drawn_from(mut s: Session, named: NamedView) -> (Session, u64) {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -1764,6 +1765,67 @@ fn an_ambiguous_length_is_repaired_to_one_piece() {
     assert_eq!(s.undo.len(), steps + 1, "one undo step");
 }
 
+/// A face split into pieces names each piece after the faces around it, up to 512 bytes, and an
+/// edge after the faces on its sides, so an edge of such a piece has a longer name (#24361). A
+/// 100 x 20 x 10 block with 25 notches along its top front edge, then a slot that splits its top in
+/// two, names the left piece in 509 bytes and that piece's end edge in more than 512. A length and
+/// a note on that edge, a note on its corner and a linear dimension from the corner are taken, and
+/// after a save and an open each finds the same edge and corner again: the same value, the same
+/// place on the sheet. The right piece's end edge, whose name is short, is the control.
+#[test]
+fn an_edge_whose_name_is_past_512_bytes_is_dimensioned_and_found_again_after_reopening() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 10, "body_name": "Block"}));
+    for i in 0..25 {
+        let corner = [2.0 + 1.5 * f64::from(i), -1.0, 9.0];
+        run(&mut s, "solid.box", json!({"length": 1, "width": 2, "height": 2, "corner": corner, "operation": "cut", "body_name": "Block"}));
+    }
+    run(&mut s, "solid.box", json!({"length": 2, "width": 30, "height": 4, "corner": [49, -5, 8], "operation": "cut", "body_name": "Block"}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let drawing = s.drawing("test").unwrap().id;
+    let left = add(&mut s, view, json!({"length": {"edge": [0, 10, 10]}}));
+    reads(&left, 20.0, "20.00");
+    let long = left["record"]["kind"]["length"]["edge"]["name"].as_str().unwrap().len();
+    assert!(long > 512, "the left end edge's name is {long} bytes");
+    let right = add(&mut s, view, json!({"length": {"edge": [100, 10, 10]}}));
+    reads(&right, 20.0, "20.00");
+    let short = right["record"]["kind"]["length"]["edge"]["name"].as_str().unwrap().len();
+    assert!(short < 512, "the right end edge's name is {short} bytes");
+    let across = add(&mut s, view, json!({"linear": {"a": [0, 20, 10], "b": [100, 20, 10], "direction": "horizontal"}}));
+    reads(&across, 100.0, "100.00");
+    let corner = across["record"]["kind"]["linear"]["a"]["edges"].as_array().unwrap();
+    assert!(corner.iter().any(|edge| edge.as_str().unwrap().len() > 512), "the left corner names the long edge: {corner:?}");
+    let note = |s: &mut Session, anchor: Value| {
+        let added = s.execute("drawing.note.add", &json!({"anchor": anchor, "at": [100, 250], "content": "Deburr"})).unwrap();
+        assert_eq!(added["status"], "ok", "{added}");
+        added["note"].clone()
+    };
+    let on_edge = note(&mut s, json!({"edge": {"view": ids::encode(view), "edge": [0, 10, 10]}}));
+    let on_corner = note(&mut s, json!({"corner": {"view": ids::encode(view), "corner": [0, 20, 10]}}));
+    let dimensions = [&left, &right, &across].map(|d| ids::decode(d["dimension"].as_str().unwrap()).unwrap());
+    let found = |s: &mut Session| {
+        let dimensions = dimensions.map(|d| {
+            let read = inspect_of(s, d);
+            assert_eq!(read["status"], "ok", "{read}");
+            // A save keeps the value it last read beside the record.
+            let mut record = read["record"].clone();
+            record.as_object_mut().unwrap().remove("last_good");
+            [read["value"].clone(), read["text"].clone(), read["exact"].clone(), read["layout"].clone(), record]
+        });
+        let notes = [&on_edge, &on_corner].map(|n| {
+            let read = s.execute("drawing.note.inspect", &json!({"note": n})).unwrap();
+            assert_eq!(read["status"], "ok", "{read}");
+            [&read["point"], &read["exact"], &read["record"]].map(Value::clone)
+        });
+        (dimensions, notes)
+    };
+    let before = found(&mut s);
+    let [x, y, z] = [0, 1, 2].map(|i| before.1[1][0][i].as_f64().unwrap());
+    assert!(Vec3::from([x, y, z]).dist(Vec3::from([0.0, 20.0, 10.0])) < 1e-9, "the corner note points at the left corner: {:?}", before.1[1][0]);
+    let mut opened = reopened(&mut s, drawing, "long-edge-names.sc");
+    assert_eq!(found(&mut opened), before, "each finds what it found before the save");
+}
+
 /// Each slot reaches its own reference of each kind of dimension, and every other slot is refused:
 /// `slot` on records made up for it, with no model.
 #[test]
@@ -3119,6 +3181,43 @@ fn a_drag_keeps_its_place_when_the_view_moves() {
     assert!(box_centre(&read).dist(Vec2::new(227.0, 178.0)) < 1e-9, "{read}");
 }
 
+/// A drag on a turned view lands where it is dropped, and saves what the same drag saves on the view
+/// unturned (#13044): the offset and the text's place are kept on the view's own axes. The front view
+/// turned a quarter turn about its centre (200, 150): the top front edge then runs up at x 185, from
+/// y 110 to 190. Its line dragged through (160, 150), where the turn takes (200, 190), runs from
+/// (160, 110) to (160, 190) with offset 25; its text dragged to (165, 165), where the turn takes
+/// (215, 185), is centred there. Both are saved as the unturned drags save them.
+#[test]
+fn a_drag_on_a_turned_view_saves_what_it_saves_unturned() {
+    let drags = |turn: f64, line: [f64; 2], text: [f64; 2]| {
+        let (mut s, view) = front_view();
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": turn}}));
+        let added = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+        let (_, along) = drag_to(&mut s, &added, json!({"line_through_mm": line}));
+        let (_, read) = drag_to(&mut s, &added, json!({"text_to_mm": text}));
+        (along, read)
+    };
+    let (_, flat) = drags(0.0, [200.0, 190.0], [215.0, 185.0]);
+    let (along, turned) = drags(90.0, [160.0, 150.0], [165.0, 165.0]);
+    let lines = layout_lines(&along, "dimension_lines");
+    let ends = |line: &Vec<Vec2>| line.iter().all(|q| (q.x - 160.0).abs() < 1e-9) && line.iter().any(|q| (q.y - 110.0).abs() < 1e-9);
+    assert!(lines.len() == 1 && ends(&lines[0]) && lines[0].iter().any(|q| (q.y - 190.0).abs() < 1e-9), "{along}");
+    assert!(box_centre(&turned).dist(Vec2::new(165.0, 165.0)) < 1e-9, "{turned}");
+    fn close(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => (x.as_f64().unwrap() - y.as_f64().unwrap()).abs() < 1e-9,
+            (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| close(x, y)),
+            (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| close(v, w))),
+            _ => a == b,
+        }
+    }
+    for field in ["offset_mm", "text"] {
+        assert!(close(&turned["record"][field], &flat["record"][field]), "{field}: turned {turned}, unturned {flat}");
+    }
+    // The line drag alone saves the 25 mm on paper; the text drag then moves the line to the text, turned or not.
+    assert!((along["record"]["offset_mm"].as_f64().unwrap() - 25.0).abs() < 1e-9, "{along}");
+}
+
 /// A drag lands where an exploded view draws its dimension (#13048): from the bolt's top corner, lifted
 /// 50 by Apart, across to the plate's top corner, horizontal; its line dragged through (300, 200)
 /// runs through it there, not 25 higher, where the design's own bolt would put it.
@@ -3179,6 +3278,52 @@ fn a_drag_that_cant_place_is_refused_and_changes_nothing() {
     run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
     let lost = json!(ids::encode(dimension));
     refuses(&mut s, &[(&lost, json!({"line_through_mm": [200, 190]}), "what it measures has no place to draw on its view")]);
+}
+
+/// A dimension on a view turned 90° keeps reading the same value (#13044's acceptance): the box's 80
+/// mm width, measured horizontally on the view's own axes. Its line turns with the view, so it runs up
+/// the sheet, and its text reads along it, up. Turned 180°, its line is horizontal again on the other
+/// side of the view's centre, as the box turned, and its text still reads left to right, not upside
+/// down. Turned back, it lays out exactly as before.
+#[test]
+fn a_turned_views_dimension_reads_the_same_and_turns_with_it() {
+    let (mut s, view) = front_view();
+    let added = add(&mut s, view, json!({"linear": {"a": [0, 0, 0], "b": [80, 0, 0], "direction": "horizontal"}}));
+    let id = added["dimension"].clone();
+    let layout = |s: &mut Session| run(s, INSPECT, json!({"dimension": id}));
+    let line = |v: &Value| -> (Vec2, Vec2) {
+        let points = v["layout"]["dimension_lines"][0].as_array().unwrap();
+        let at = |p: &Value| Vec2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap());
+        (at(&points[0]), at(points.last().unwrap()))
+    };
+    let reads_along = |v: &Value| {
+        let corners = &v["layout"]["text_boxes"][0];
+        let at = |i: usize| Vec2::new(corners[i][0].as_f64().unwrap(), corners[i][1].as_f64().unwrap());
+        (at(1) - at(0)).normalized().unwrap()
+    };
+    let before = layout(&mut s);
+    let (a, b) = line(&before);
+    assert!((a.y - b.y).abs() < 1e-9 && a.y < 150.0, "horizontal, below the view's centre: {before}");
+    let turn = |s: &mut Session, degrees: f64| {
+        s.execute("drawing.view.edit", &json!({"view": ids::encode(view), "set": {"rotation": degrees}})).unwrap();
+    };
+
+    turn(&mut s, 90.0);
+    let upright = layout(&mut s);
+    reads(&upright, 80.0, "80.00");
+    let (a, b) = line(&upright);
+    assert!((a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() > 70.0, "it runs up the sheet: {upright}");
+    assert!((reads_along(&upright) - Vec2::new(0.0, 1.0)).len() < 1e-9, "its text reads up: {upright}");
+
+    turn(&mut s, 180.0);
+    let half = layout(&mut s);
+    reads(&half, 80.0, "80.00");
+    let (a, b) = line(&half);
+    assert!((a.y - b.y).abs() < 1e-9 && a.y > 150.0, "horizontal, above the view's centre: {half}");
+    assert!((reads_along(&half) - Vec2::X).len() < 1e-9, "its text reads left to right: {half}");
+
+    turn(&mut s, 0.0);
+    assert_eq!(layout(&mut s), before, "turned back, as before");
 }
 
 /// An edit of a set's targets is read where its view draws its parts, as add reads the set
@@ -3463,4 +3608,82 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
         assert!(e.contains("its view isn't drawn"), "{p}: {e}");
     }
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
+}
+
+/// A drawing whose units are micrometres spelled with Greek mu (`\u{3bc}m`) scales dimension
+/// numbers, `{value}` templates, layout boxes, undo/redo and saved drawings identically to `\u{b5}m`
+/// and `um`: 25.4 mm reads 25400.00 and a 6 mm hole reads Ø6000.00.
+#[test]
+fn dimensions_follow_greek_mu_drawing_units_across_templates_undo_and_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 25.4, "width": 20, "height": 10, "body_name": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 22, "base": [12.7, -1, 5], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+
+    let plain_length = add(&mut s, view, json!({"length": {"edge": [12.7, 0, 10]}}))["dimension"].clone();
+    let templated_linear = run(
+        &mut s,
+        ADD,
+        json!({
+            "view": ids::encode(view),
+            "kind": {"linear": {"a": [0, 0, 0], "b": [25.4, 0, 0], "direction": "horizontal"}},
+            "override_text": "L = {value}",
+        }),
+    )["dimension"]
+        .clone();
+    let hole = json!({"body": "Box", "index": round_index(&s, [12.7, 0.0, 5.0], 3.0)});
+    let templated_radial = run(
+        &mut s,
+        ADD,
+        json!({
+            "view": ids::encode(view),
+            "kind": {"radial": {"edge": hole}},
+            "override_text": "2× {value} THRU",
+        }),
+    )["dimension"]
+        .clone();
+
+    let assert_texts = |s: &mut Session, plain: &str, linear: &str, radial_num: &str, radial: &str| {
+        let len_reply = run(s, INSPECT, json!({"dimension": plain_length}));
+        reads(&len_reply, 25.4, plain);
+        assert_eq!(len_reply["measured_text"], json!(plain), "{len_reply}");
+
+        let lin_reply = run(s, INSPECT, json!({"dimension": templated_linear}));
+        reads(&lin_reply, 25.4, linear);
+        assert_eq!(lin_reply["measured_text"], json!(plain), "{lin_reply}");
+
+        let rad_reply = run(s, INSPECT, json!({"dimension": templated_radial}));
+        reads(&rad_reply, 6.0, radial);
+        assert_eq!(rad_reply["measured_text"], json!(radial_num), "{rad_reply}");
+    };
+
+    assert_texts(&mut s, "25.40", "L = 25.40", "Ø6.00", "2× Ø6.00 THRU");
+
+    for unit in ["\u{3bc}m", "\u{b5}m", "um"] {
+        run(&mut s, "drawing.set", json!({"units": unit}));
+        assert_eq!(run(&mut s, "drawing.inspect", json!({}))["units"], json!({"fixed": {"unit": unit}}));
+        assert_texts(&mut s, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
+    }
+
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    assert_texts(&mut s, "25.40", "L = 25.40", "Ø6.00", "2× Ø6.00 THRU");
+
+    run(&mut s, "drawing.set", json!({"units": "\u{3bc}m"}));
+    let microns = run(&mut s, INSPECT, json!({"dimension": plain_length}));
+    let corners = &layout_boxes(&microns)[0];
+    assert!(((corners[1].x - corners[0].x) - measured("25400.00")).abs() < 1e-9, "{microns}");
+    assert_texts(&mut s, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_texts(&mut s, "25.40", "L = 25.40", "Ø6.00", "2× Ø6.00 THRU");
+
+    run(&mut s, "edit.redo", json!({}));
+    assert_texts(&mut s, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
+
+    let mut opened = reopened(&mut s, drawing, "greek-mu-units.solidcraft");
+    assert_eq!(run(&mut opened, "drawing.inspect", json!({}))["units"], json!({"fixed": {"unit": "\u{3bc}m"}}));
+    assert_texts(&mut opened, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
 }

@@ -284,6 +284,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.ground_shadow"
             | "view.navigation_bar"
             | "view.browser"
+            | "view.timeline"
             | "view.parts_library"
             | "view.ribbon_tabs_only"
             | "view.toolbar_reset_all"
@@ -1589,7 +1590,12 @@ fn ui_start(app: &mut SolveApp, q: params::Start) -> Outcome {
     let preset = match (id, q.params) {
         (_, Value::Null) => None,
         ("joint.drive" | "motion.study", params) => Some(params),
-        _ => return err(format!("`{id}` takes no ui.start params yet (joint.drive takes joint, values; motion.study takes study)")),
+        ("solid.extrude" | "solid.revolve", params) => return start_on_sketch(app, id, &params),
+        _ => {
+            return err(format!(
+                "`{id}` takes no ui.start params yet (joint.drive takes joint, values; motion.study takes study; solid.extrude and solid.revolve take sketch)"
+            ));
+        }
     };
     app.start(id);
     let Some(params) = preset else { return ok(started(app)) };
@@ -1612,6 +1618,26 @@ fn ui_start(app: &mut SolveApp, q: params::Start) -> Outcome {
         crate::dialogs::cancel(app);
         return err(e);
     }
+    ok(started(app))
+}
+
+/// `ui.start {command: "solid.extrude" | "solid.revolve", params: {sketch}}`: what Extrude and
+/// Revolve on a sketch's menu in the history tree do (#6940). The sketch, by id or name, starts
+/// with its profiles picked and stays shown while the dialog is open, even when an earlier
+/// feature uses it.
+fn start_on_sketch(app: &mut SolveApp, id: &str, params: &Value) -> Outcome {
+    let Some(o) = params.as_object() else { return err("params must be an object: {sketch}") };
+    if let Some(key) = o.keys().find(|k| k.as_str() != "sketch") {
+        return err(format!("unknown param `{key}` ({id} takes sketch)"));
+    }
+    let key = match o.get("sketch") {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(name)) => name.clone(),
+        _ => return err("`sketch` must be a sketch id or name"),
+    };
+    let sketch = app.session.doc.find_feature(&key).filter(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }));
+    let Some(sketch) = sketch.map(|f| f.id) else { return err(format!("no sketch `{key}`")) };
+    crate::dialogs::start_from_sketch(app, id, sketch);
     ok(started(app))
 }
 
@@ -2084,9 +2110,14 @@ pub(crate) fn fit_background_camera(session: &solidcraft_engine::Session, cam: &
     }
 }
 
-/// Execute an admitted per-tab agent chat control request directly against a background `DocSlot`,
+/// Execute an admitted agent chat control request directly against a background `DocSlot`,
 /// never switching tabs or touching the foreground tab's session, camera, viewport, or undo stack.
-pub(crate) fn handle_background_slot(slot: &mut crate::documents::DocSlot, bg: &mut BackgroundContext<'_>, req: &ControlRequest) -> Value {
+pub(crate) fn handle_background_slot(
+    slot: &mut crate::documents::DocSlot,
+    bg: &mut BackgroundContext<'_>,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
+    req: &ControlRequest,
+) -> Value {
     if chat_turn_cancelled(req.chat_turn.as_deref()) {
         return cancelled_chat_response();
     }
@@ -2094,13 +2125,14 @@ pub(crate) fn handle_background_slot(slot: &mut crate::documents::DocSlot, bg: &
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
+    let chat = shared_chat.unwrap_or(agent_chat);
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
-    let reply = crate::agent_chat::with_tool_request_on(agent_chat, session, req.chat_turn.as_ref(), |session| {
+    let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
         handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
     });
-    agent_chat.clear_model_changes();
+    chat.clear_model_changes();
     session.set_background_checks(background);
     reply
 }
@@ -2352,6 +2384,7 @@ fn execute_background(
     crate::plugins::apply_policy(session, bg.preferences);
     session.set_validation(bg.preferences.validation);
     crate::print_face_ui::sync(session, bg.preferences);
+    crate::dialogs_library::sync(session, bg.preferences);
 
     let fit_command = !matches!(id, "view.fit" | "view.home" | "view.navigate" | "select.mode");
     let history_may_fit = session.undo.len() <= 2 || matches!(id, "edit.undo" | "edit.restore_checkpoint" | "sketch.finish");
@@ -5514,11 +5547,15 @@ pub(crate) mod tests {
             assert_eq!(r["ok"], false, "{bad}: {r}");
             assert!(h.app.dialog.is_none(), "{bad}");
         }
-        for command in ["solid.extrude", "sketch.create", "inspect.zebra"] {
+        for command in ["solid.fillet", "sketch.create", "inspect.zebra"] {
             let r = h.call("ui.start", json!({"command": command, "params": {"distance": 5}}));
             assert!(r["ok"] == false && r["error"].as_str().unwrap().contains("takes no ui.start params"), "{r}");
             assert!(h.app.dialog.is_none() && h.app.tool.is_none() && h.app.session.analysis.is_none(), "{command} started nothing");
         }
+        // Extrude takes a sketch (#6940) and nothing else: an unknown param is refused by name.
+        let r = h.call("ui.start", json!({"command": "solid.extrude", "params": {"distance": 5}}));
+        assert!(r["ok"] == false && r["error"].as_str().unwrap().contains("unknown param `distance`"), "{r}");
+        assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "Extrude started nothing");
     }
 
     /// #9087: the dialog is reported as data (its command, inputs and what OK runs), not as the
