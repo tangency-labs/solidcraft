@@ -1268,8 +1268,10 @@ impl OffsetExecutive {
             else {
                 continue;
             };
+            // (with "Certify geometry" off the net is sampled, not proved: the shell's and the
+            // thicken's sheets are its main cost)
             let (approximation, _) =
-                certified_offset_surface(kernel, offset, approximation_tol_3d)?;
+                offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified())?;
             // remember face/surface pair
             fix.push((f, approximation));
         }
@@ -3669,6 +3671,24 @@ pub fn certified_offset_surface(
     offset: &OffsetSurface,
     tolerance: f64,
 ) -> Result<(Surface, f64)> {
+    offset_sheet_surface(kernel, offset, tolerance, false)
+}
+
+/// [`certified_offset_surface`], or with `sampled` (a shell or a thicken with "Certify geometry"
+/// off, [`Kernel::uncertified`]) the net refined by sampling the exact offset instead of proving
+/// it (`sheets::sampled_offset`), its sampled bound stated and the sheet marked unproved
+/// ([`solidcore::surface::offset_definition::sampled_sheet_surface`]); a net sampling does not
+/// settle is the certified one, as [`certified_offset_surface`] builds it.
+///
+/// # Errors
+///
+/// Those of [`certified_offset_surface`].
+fn offset_sheet_surface(
+    kernel: &Kernel,
+    offset: &OffsetSurface,
+    tolerance: f64,
+    sampled: bool,
+) -> Result<(Surface, f64)> {
     // get SmOffsetSurface base (use extended surface if there is one)
     let base = offset
         .extended_base_surface()
@@ -3683,12 +3703,22 @@ pub fn certified_offset_surface(
         "the base's B-spline form has no NURB, though `with_nurb` makes it from the \
          surface's own exact definition where it is missing",
     )?;
-    let made = crate::offset::construction::sheets::certified_offset(
-        kernel,
-        base_nurb,
-        offset.offset_distance(),
-        tolerance,
-    )?;
+    let (made, unproved) = if sampled {
+        crate::offset::construction::sheets::sampled_offset(
+            kernel,
+            base_nurb,
+            offset.offset_distance(),
+            tolerance,
+        )?
+    } else {
+        let made = crate::offset::construction::sheets::certified_offset(
+            kernel,
+            base_nurb,
+            offset.offset_distance(),
+            tolerance,
+        )?;
+        (made, false)
+    };
     // the sheet keeps its definition: the base it was certified on, offset by the distance. Its
     // bound is the one a reader proves from the stored numbers, so a written sheet reads back with
     // the bound it was stored with.
@@ -3698,6 +3728,16 @@ pub fn certified_offset_surface(
     let net =
         crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface.clone(), false);
     let distance = offset.offset_distance();
+    if unproved {
+        // the bound sampled, stated as it is: nothing proved to remember
+        let sheet = crate::surface::offset_definition::sampled_sheet_surface(
+            made.surface,
+            base_surface,
+            distance,
+            made.bound,
+        )?;
+        return Ok((sheet, made.bound));
+    }
     // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
     // not proved again on the sheet
     let bound = if kernel.uncertified() {
