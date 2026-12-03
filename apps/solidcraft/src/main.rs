@@ -1816,6 +1816,8 @@ fn main() -> eframe::Result {
     solidcraft_engine::kernel::rigor::follow_designs();
     // The kernel SOLIDCRAFT_KERNEL names, of those this build has (none in shipped builds).
     solidcraft_cli::install_kernel();
+    // Designs that hold STEP files open from the converted imports this build kept.
+    solidcraft_engine::use_step_import_store();
     // A large importer plugin compiles once per version, not at the first file of every session.
     solidcraft_engine::plugin::configure_compile_cache();
     solidcraft_ui_egui::i18n::install();
