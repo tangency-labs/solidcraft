@@ -761,7 +761,7 @@ fn gear_union_loops_classified(z: u32) -> u64 {
     .unwrap()];
     for j in 0..z {
         let at = 2.0 * PI * f64::from(j) / zf;
-        let polar = |r: f64, a: f64| Point2::new(r * (at + a).cos(), r * (at + a).sin());
+        let polar = |r: f64, a: f64| Point2::new(r * det::cos(at + a), r * det::sin(at + a));
         let tooth = polygon(&[polar(r0, -wr), polar(ra, -wt), polar(ra, wt), polar(r0, wr)]);
         bodies.push(
             extrude_region(
@@ -787,8 +787,8 @@ fn gear_union_loops_classified(z: u32) -> u64 {
     // circular segment over the rim between those crossings
     let flank_crossing = |a0: f64, a1: f64| {
         let (p, q) = (
-            (r0 * a0.cos(), r0 * a0.sin()),
-            (ra * a1.cos(), ra * a1.sin()),
+            (r0 * det::cos(a0), r0 * det::sin(a0)),
+            (ra * det::cos(a1), ra * det::sin(a1)),
         );
         let d = (q.0 - p.0, q.1 - p.1);
         let (aa, bb, cc) = (
@@ -809,19 +809,19 @@ fn gear_union_loops_classified(z: u32) -> u64 {
     };
     let (c0, c1) = (flank_crossing(-wr, -wt), flank_crossing(wr, wt));
     let quad = shoelace(&[
-        (r0 * (-wr).cos(), r0 * (-wr).sin()),
-        (ra * (-wt).cos(), ra * (-wt).sin()),
-        (ra * wt.cos(), ra * wt.sin()),
-        (r0 * wr.cos(), r0 * wr.sin()),
+        (r0 * det::cos(-wr), r0 * det::sin(-wr)),
+        (ra * det::cos(-wt), ra * det::sin(-wt)),
+        (ra * det::cos(wt), ra * det::sin(wt)),
+        (r0 * det::cos(wr), r0 * det::sin(wr)),
     ]);
     let inside_polygon = shoelace(&[
-        (r0 * (-wr).cos(), r0 * (-wr).sin()),
+        (r0 * det::cos(-wr), r0 * det::sin(-wr)),
         c0,
         c1,
-        (r0 * wr.cos(), r0 * wr.sin()),
+        (r0 * det::cos(wr), r0 * det::sin(wr)),
     ]);
-    let theta = c1.1.atan2(c1.0) - c0.1.atan2(c0.0);
-    let segment = 0.5 * rf * rf * (theta - theta.sin());
+    let theta = det::atan2(c1.1, c1.0) - det::atan2(c0.1, c0.0);
+    let segment = 0.5 * rf * rf * (theta - det::sin(theta));
     let exact = thickness * (PI * rf * rf + zf * (quad - inside_polygon - segment));
     let volume = brep_volume_default(&k, &mut gear, 1e-9).unwrap();
     println!("gear with {z} teeth: {seconds:.3} s, {loops} inner loops classified");
