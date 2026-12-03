@@ -54,7 +54,7 @@ pub trait App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &Frame<'_>);
 
     /// Change the main window's input before its pass sees it. Not called for a logic pass alone
-    /// ([`Waker::run_logic`]), which reads no input.
+    /// ([`Waker::run_logic`]), which reads no events.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw: &mut egui::RawInput) {}
 
     /// Whether a main-window event asks for a pass; `None` keeps egui-winit's answer.
