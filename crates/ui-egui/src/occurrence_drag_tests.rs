@@ -361,3 +361,28 @@ fn a_drag_keeps_following_the_pointer_over_a_floating_panel() {
     let want = Vec3::new((b.x - a.x) as f64 / px_per_mm as f64, 0.0, 0.0);
     assert!(origin(&h, &[free]).dist(want) < 0.5, "moved {:?}, want {want:?}", origin(&h, &[free]));
 }
+
+/// A selection box drawn from the canvas into a floating panel (the Bill of Materials) reaches
+/// the pointer there, and the release over the panel selects what the box holds (#25872).
+#[test]
+fn a_selection_box_reaches_into_a_floating_panel_and_applies_there() {
+    let (mut h, _, _) = two_parts();
+    h.call("ui.start", json!({"command": "assembly.bom"}));
+    h.frames(3);
+    run(&mut h, "select.clear", json!({}));
+    // From below left of both parts up into the panel: the box holds them both.
+    let a = screen(&mut h, Vec3::new(-40.0, -20.0, 0.0));
+    let panel = crate::shell::covered_rects(&h.app)
+        .into_iter()
+        .filter(|r| r.min.x > a.x && r.min.y < a.y)
+        .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
+        .expect("the Bill of Materials floats up and right of the parts");
+    let b = egui::pos2(panel.min.x + 40.0, panel.min.y + 10.0);
+    assert!(crate::shell::covered(&h.app, b), "the drag ends over the panel");
+    press_and_move(&mut h, a, b, Default::default());
+    let rect = h.app.viewport.boxsel.as_ref().map(|bx| bx.rect).expect("a selection box");
+    assert!(rect.right_top().distance(b) < 1.0, "the box reaches the pointer: {rect:?}, pointer {b:?}");
+    release(&mut h, b);
+    assert!(h.app.viewport.boxsel.is_none());
+    assert!(!h.app.session.selection.is_empty(), "the release over the panel applies the box");
+}

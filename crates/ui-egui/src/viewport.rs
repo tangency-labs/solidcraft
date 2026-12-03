@@ -9687,6 +9687,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
     let CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode } =
         input;
+    // A drag that began on the canvas keeps following the pointer over a floating panel
+    // (#25872): `hover` stops at the panel, and hover, picking and highlights keep it.
+    let drag_at = hover.or_else(|| {
+        (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary))
+            .then(|| ui.input(|i| i.pointer.interact_pos()))
+            .flatten()
+            .filter(|p| p.is_finite())
+    });
     app.viewport.layer = Some(ui.layer_id());
     app.viewport.axes = Some(axes);
     app.viewport.physical_scale = ui.ctx().pixels_per_point();
@@ -10580,19 +10588,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if crate::sketch3d::dragging()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             crate::sketch3d::drag_to(app, &proj, p);
         }
         if crate::sketch_text_handles::dragging(app)
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             crate::sketch_text_handles::drag_to(app, &proj, p, mods.shift);
         }
         if crate::dim_view::dragging()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(q) = hover.and_then(|p| on_plane(app, p))
+            && let Some(q) = drag_at.and_then(|p| on_plane(app, p))
         {
             crate::dim_view::drag_to(app, q);
         }
@@ -10654,7 +10662,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if let Some((id, depth, grab, offset, mirrored)) = app.viewport.point_drag.clone()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(mut q) = hover.and_then(|p| on_plane(app, p))
+            && let Some(mut q) = drag_at.and_then(|p| on_plane(app, p))
         {
             q = if mirrored { offset - q } else { q + offset };
             let from = grab.map_or(q, |point| if mirrored { offset - point } else { point + offset });
@@ -10789,18 +10797,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if crate::plane_resize::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             crate::plane_resize::drag_to(&proj, p, mods.shift);
         }
-        // A part or joint drag that began on the canvas keeps following the pointer over a
-        // floating panel (#25872), as joint handle drags do; `hover` stops at the panel.
-        let drag_at = hover.or_else(|| {
-            (crate::joint_drag::active(app) || crate::occurrence_drag::active(app))
-                .then(|| ui.input(|i| i.pointer.interact_pos()))
-                .flatten()
-                .filter(|p| p.is_finite())
-        });
         if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary))
             && let Some(p) = drag_at
         {
@@ -10835,7 +10835,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // Pulling a face or profile extrudes it; the release applies.
     if resp.dragged_by(egui::PointerButton::Primary)
-        && let Some(p) = hover
+        && let Some(p) = drag_at
     {
         crate::drag_extrude::to(app, &proj, p);
     }
@@ -10875,7 +10875,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         let origin = ui.input(|i| i.pointer.press_origin());
         if resp.dragged_by(egui::PointerButton::Primary)
-            && let (Some(a), Some(b)) = (origin, hover)
+            && let (Some(a), Some(b)) = (origin, drag_at)
             && rect.contains(a)
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
@@ -10888,8 +10888,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
         // A shell card disables its underlying widgets. The release still ends a
-        // rubber band even when egui no longer sends drag_stopped to the viewport.
-        if !primary_down && !inside {
+        // rubber band even when egui no longer sends drag_stopped to the viewport;
+        // a release over a floating panel does send it, and the box applies.
+        if !primary_down && !inside && !resp.drag_stopped() {
             app.viewport.boxsel = None;
         }
         if resp.drag_stopped()
