@@ -23055,7 +23055,8 @@ fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<kernel::mes
     // A cancelled repair stays a cancelled kernel step (the words of the kernel's own), not a
     // refusal of the mesh.
     let repaired = kernel::mesh::repair_mesh(positions, triangles).map_err(|error| {
-        if kernel::watch::cancelled() || crate::progress::cancelled() {
+        let stopped = kernel::stop_token().is_some_and(|token| token.is_cancelled());
+        if stopped || kernel::watch::cancelled() || crate::progress::cancelled() {
             DocError::Kernel(kernel::KernelError::Failed("mesh repair cancelled".into()))
         } else {
             DocError::Invalid(error.to_string())

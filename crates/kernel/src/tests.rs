@@ -2722,6 +2722,15 @@ fn a_stopped_mesh_repair_says_it_was_cancelled() {
     let repaired = crate::route::mesh::repair_mesh(&positions, &triangles).unwrap();
     assert!(repaired.closed());
     assert_eq!(repaired.triangles_added, 2);
+    // Cancelled while it runs (at its third check: past the weld, in its first pass), it stops
+    // there and says so; given time, the same token lets it finish.
+    for (polls, stops) in [(3, true), (1_000_000, false)] {
+        let (r, stopped) = crate::within_polls(polls, || crate::route::mesh::repair_mesh(&positions, &triangles));
+        assert_eq!((r.is_err(), stopped), (stops, stops), "{polls}: {r:?}");
+        if let Err(refused) = r {
+            assert!(refused.0.contains("cancel"), "{refused}");
+        }
+    }
 }
 
 /// #1989: a boolean watched by someone who cancelled (an agent's request cancelled while it

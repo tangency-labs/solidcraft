@@ -718,6 +718,84 @@ fn a_collapse_that_would_take_a_corner_past_the_limit_is_not_made() {
 }
 
 #[test]
+fn the_weld_counts_toward_the_limit_on_how_far_a_corner_is_taken() {
+    // A needle 9.5 µm long from corner 8 to corner 4: within the limit, it is collapsed.
+    let (points, triangles) = cube_with_a_flat_facet(0.00095);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+    assert_eq!(r.report.slivers_removed, 1, "{:?}", r.report);
+    // The same needle, but its facet names a point 0.9 µm beyond corner 8, which the weld makes
+    // corner 8: 0.9 + 9.5 µm is past the limit, so that point's facet keeps its corner.
+    let (mut points, mut triangles) = cube_with_a_flat_facet(0.00095);
+    points.push([0.0104, 0.0, 10.0]);
+    for t in &mut triangles {
+        if *t == [4, 5, 8] {
+            *t = [4, 5, 9];
+        }
+    }
+    let r = repaired(&points, &triangles);
+    assert!(r.report.closed(), "{:?}", r.report);
+    assert_eq!(r.report.slivers_removed, 0, "{:?}", r.report);
+}
+
+#[test]
+fn cancel_stops_the_pair_search_on_one_edge_while_it_runs() {
+    // 1,500 facets each way on one edge: 2,250,000 pairs, checked for Cancel every 65,536.
+    let mut points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let mut fan = Vec::new();
+    for i in 0..3_000u32 {
+        let a = std::f64::consts::TAU * f64::from(i) / 3_000.0;
+        points.push([0.5, det::cos(a), det::sin(a)]);
+        fan.push(if i % 2 == 0 {
+            [0, 1, i + 2]
+        } else {
+            [1, 0, i + 2]
+        });
+    }
+    // The first check (before the edge) lets it start; the next, inside the search, stops it.
+    let checks = std::cell::Cell::new(0);
+    let stop = || {
+        checks.set(checks.get() + 1);
+        if checks.get() > 1 {
+            Err(RepairError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    let mut work = 0;
+    assert_eq!(
+        untangle(&points, &mut fan, &mut work, &stop),
+        Err(RepairError::Cancelled)
+    );
+    assert_eq!(checks.get(), 2);
+    assert!(work > 0, "the search had begun");
+}
+
+#[test]
+fn a_thin_tetrahedron_keeps_its_fill_and_only_a_flat_sheet_loses_it() {
+    // A tetrahedron 0.1 µm high at one corner, its face [1, 2, 3] missing: it has volume, so
+    // the face is filled, though its mean thickness is under a sliver.
+    let points = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0001],
+    ];
+    let triangles = [[0, 3, 2], [0, 1, 3], [0, 2, 1]];
+    let mut whole = triangles.to_vec();
+    whole.push([1, 2, 3]);
+    if volume(&points, &whole) < 0.0 {
+        for t in &mut whole {
+            t.swap(1, 2);
+        }
+    }
+    let r = repaired(&points, &triangles);
+    assert!(r.report.closed(), "{:?}", r.report);
+    assert_eq!((r.report.holes_filled, r.report.triangles_after), (1, 4));
+    assert!((r.mesh.volume_mm3().abs() - volume(&points, &whole).abs()).abs() < 1e-12);
+}
+
+#[test]
 #[ignore = "reads a local STL named by REPAIR_STL"]
 fn zz_real_file() {
     let path = std::env::var("REPAIR_STL").unwrap();

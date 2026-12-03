@@ -42,9 +42,9 @@
 //! within [`FOLD_MOVE`] of each other are made one, and steps 1 to 6 run again, up to
 //! [`MOST_PASSES`] times in all.
 //!
-//! So, after the weld of step 1 (at most [`SAME_CORNER`]), no triangle uses a corner farther
-//! than [`FOLD_MOVE`] (ten micrometres, below what a printer or a mill resolves) from its own,
-//! over all collapses, merges and passes together, and only where corners were crowded; nothing
+//! So no triangle uses a corner farther than [`FOLD_MOVE`] (ten micrometres, below what a
+//! printer or a mill resolves) from its own, over the weld, collapses, merges and passes
+//! together, and only where corners were crowded; nothing
 //! is smoothed or remeshed,
 //! and new facets lie only where the mesh had no surface. Facets that cross each other are not
 //! separated.
@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::difference;
 use super::mend::outward;
-use super::mesh::{weld, Mesh};
+use super::mesh::{weld_mapped, Mesh};
 use crate::math::det;
 
 type V3 = [f64; 3];
@@ -190,12 +190,18 @@ pub fn repair(
 
     // 1. Corners a hair apart made one, and facets given twice put right; nothing else moves.
     stop()?;
-    let (points, mut tris) =
-        weld(positions, triangles, SAME_CORNER).map_err(|_| RepairError::Invalid)?;
+    let ((points, mut tris), became) =
+        weld_mapped(positions, triangles, SAME_CORNER).map_err(|_| RepairError::Invalid)?;
     // The work of all passes together, and how far each corner's triangles have been taken from
     // it, over all passes (see [`FOLD_MOVE`]).
     let mut work = 0u64;
+    // The weld's own move counts too: each corner starts as far as the farthest point welded to it.
     let mut reach = vec![0.0; points.len()];
+    for (given, to) in positions.iter().zip(&became) {
+        if let (Some(p), Some(slot)) = (points.get(*to as usize), reach.get_mut(*to as usize)) {
+            *slot = f64::max(*slot, dot(sub(*given, *p), sub(*given, *p)).sqrt());
+        }
+    }
     one_pass(
         &points,
         &mut tris,
@@ -600,8 +606,14 @@ fn untangle(
             // The pair that bends least: the greatest cosine between the normals (a facet of no
             // area bends against nothing). The first such pair wins a tie.
             let mut best: Option<(f64, usize, usize)> = None;
+            let mut weighed = 0usize;
             for &f in &forth {
                 for &g in &back {
+                    // One edge can hold many pairs: Cancel is checked as they are weighed.
+                    weighed += 1;
+                    if weighed & (POLL_PAIRS - 1) == 0 {
+                        stop()?;
+                    }
                     let cosine = match (score(f).1, score(g).1) {
                         (Some(nf), Some(ng)) => dot(nf, ng).clamp(-1.0, 1.0),
                         _ => 1.0,
@@ -629,6 +641,9 @@ fn untangle(
     });
     Ok(gone.len())
 }
+
+/// Pairs [`untangle`] weighs between two checks for Cancel (a power of two).
+const POLL_PAIRS: usize = 1 << 16;
 
 /// Most grid cells one open edge is looked up in; a longer edge is checked against every open
 /// corner.
@@ -1153,6 +1168,14 @@ fn by_ears(
     let mut ears: BTreeSet<(u64, usize)> = BTreeSet::new();
     let mut ear_of: Vec<Option<u64>> = vec![None; n];
     for i in 0..n {
+        // A rim that turns back often costs a containment check per corner it turns back at:
+        // the work limit and Cancel are checked as it is read, not only after.
+        if i % 1024 == 0 {
+            stop()?;
+            if *work > MOST_FILL_WORK {
+                return Err(RepairError::Limit);
+            }
+        }
         if let Some(angle) = ear(i, &before, &after, &back, work) {
             ears.insert((angle.to_bits(), i));
             if let Some(slot) = ear_of.get_mut(i) {
@@ -1284,22 +1307,45 @@ fn measure(points: &[V3], tris: &[Tri], piece: &[usize]) -> BTreeMap<usize, Piec
     out
 }
 
-/// Which triangles are in a piece that encloses nothing: a sheet doubled onto its own back, its
-/// mean thickness (three times its volume over its area) under [`SLIVER`]. A real solid, however
-/// thin beside its size, is thicker than that on average; a sheet given its back is thick only
-/// by rounding.
+/// Which triangles are in a piece that encloses nothing: a sheet doubled onto its own back.
+/// Such a piece is flat: every corner of it lies in the plane of its largest facet, to within
+/// [`FLAT`]. A solid, however thin, has a corner off that plane, and keeps its fill.
 fn flat_pieces(points: &[V3], tris: &[Tri]) -> Vec<bool> {
     let piece = pieces(tris);
-    let measured = measure(points, tris, &piece);
+    // Each piece's largest facet: its plane (a corner and the unit normal) and its area.
+    let mut plane: BTreeMap<usize, (f64, V3, V3)> = BTreeMap::new();
+    for (t, of) in tris.iter().zip(&piece) {
+        let doubled = area_vector(points, t[0], t[1], t[2]);
+        let area = dot(doubled, doubled);
+        let (Some(n), Some(&origin)) = (unit(doubled), points.get(t[0] as usize)) else {
+            continue;
+        };
+        if plane.get(of).is_none_or(|(a, _, _)| area > *a) {
+            plane.insert(*of, (area, origin, n));
+        }
+    }
+    let mut off: BTreeSet<usize> = BTreeSet::new();
+    for (t, of) in tris.iter().zip(&piece) {
+        let Some(&(_, origin, n)) = plane.get(of) else {
+            continue;
+        };
+        if t.iter().any(|c| {
+            points
+                .get(*c as usize)
+                .is_none_or(|p| dot(sub(*p, origin), n).abs() > FLAT)
+        }) {
+            off.insert(*of);
+        }
+    }
     piece
         .iter()
-        .map(|of| {
-            measured
-                .get(of)
-                .is_some_and(|p| 3.0 * p.volume.abs() <= SLIVER * p.area)
-        })
+        .map(|of| plane.contains_key(of) && !off.contains(of))
         .collect()
 }
+
+/// How far (mm) a corner may lie off the plane of a flat piece: rounding, a hundredth of a
+/// micrometre.
+const FLAT: f64 = 1e-5;
 
 /// Facets thinner than this (mm: their least height) are slivers: no printer or mill makes them,
 /// and a solid built over them fails its checks, as their plane is lost in rounding (#25209).
