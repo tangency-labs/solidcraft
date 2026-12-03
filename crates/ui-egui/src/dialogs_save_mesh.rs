@@ -902,7 +902,8 @@ mod tests {
         let (release, release_rx) = std::sync::mpsc::channel();
         h.app.file_load.worker_gate = Some((started_tx, release_rx));
 
-        save(&mut h.app, json!({"quality": "finest", "bodies": ["Base"]}), &out.to_string_lossy());
+        let mut params = json!({"quality": "finest", "bodies": ["Base"]});
+        save(&mut h.app, params.clone(), &out.to_string_lossy());
         assert!(h.app.file_load.busy(), "the picked file starts a background export");
         let worker = started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert_ne!(worker, std::thread::current().id());
@@ -915,9 +916,18 @@ mod tests {
         h.settle();
         assert!(h.app.file_load.idle());
         let bytes = std::fs::read(out).unwrap();
-        assert_eq!(bytes.len(), 84 + 50 * 12, "a box has two facets per side");
-        assert_eq!(&bytes[80..84], &12_u32.to_le_bytes());
+        let facets = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+        assert_eq!(bytes.len(), 84 + 50 * facets);
+        assert!(facets >= 12);
         assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &before));
+
+        // Finest can subdivide planar faces. Compare the complete file with the engine's direct export.
+        let direct = h.dir.join("direct");
+        std::fs::create_dir(&direct).unwrap();
+        let direct = direct.join("worker.stl");
+        params["path"] = json!(direct);
+        h.app.session.execute("file.save_mesh", &params).unwrap();
+        assert_eq!(bytes, std::fs::read(direct).unwrap());
     }
 
     #[test]
