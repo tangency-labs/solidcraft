@@ -7,17 +7,24 @@
 //! partially coincident edges). A part read from a file at the file's round tolerance
 //! (0.01 mm) joined by one with edges of a few microns, such as a letter read finer for its
 //! own short edges (`solidcore-step`'s feature tolerance), is the case.
+//!
+//! The same holds at one vertex: a vertex with a tolerance larger than its body's (an imported
+//! corner whose tolerance covers its gap) may hold a whole edge of the other operand, which is
+//! then one point in the result, and is squeezed before the boolean (`squeezed_into_balls`).
 
 use crate::curve::from_parameters::zone_tolerance;
 use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::size_estimate_to_zone_tol_3d;
 use crate::kernel::Kernel;
+use crate::math::Point3;
+use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::topology::brep::p3::brep_copy;
+use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
-use crate::topology::{edge, vertex, Brep};
+use crate::topology::{edge, vertex, Brep, EdgeId};
 
 /// The share of a body's shortest edge its tolerance may reach: solidcore-step reads a part
 /// at this share of its shortest edge where the file's stated tolerance cannot tell its
@@ -43,6 +50,18 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
     Ok(shortest)
 }
 
+/// `a` and `b`, the operands of a boolean, made to agree on what each one's tolerance resolves:
+/// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), then at
+/// a vertex of one whose tolerance holds a whole edge of the other ([`squeezed_into_balls`]).
+///
+/// # Errors
+/// Those of [`tightened_to_finer`] and [`squeezed_into_balls`].
+pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    tightened_to_finer(k, a, b)?;
+    squeezed_into_balls(k, b, a)?;
+    squeezed_into_balls(k, a, b)
+}
+
 /// `a` and `b`, the operands of a boolean, made to agree on a tolerance that resolves the finer
 /// one's features, where the coarser one allows it. When the coarser operand's tolerance is
 /// over [`FEATURE_MARGIN`] of the finer operand's shortest edge (or the finer one's own
@@ -57,7 +76,7 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// # Errors
 /// Those of the edge walk, the copy and the tolerance updates; a cancellation or an unported
 /// test in the check. A check that fails otherwise leaves the operands as they came.
-pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+fn tightened_to_finer(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let (coarse, fine) = match a.tolerance().partial_cmp(&b.tolerance()) {
         Some(core::cmp::Ordering::Greater) => (a, b),
         Some(core::cmp::Ordering::Less) => (b, a),
@@ -80,6 +99,130 @@ pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<
         tightened(k, coarse, need)?;
     }
     Ok(())
+}
+
+/// The edges of `into` that lie wholly within the tolerance of a vertex of `other`, each
+/// squeezed into one vertex (`CombineCoincidentVertices`, as the healer squeezes a short edge),
+/// and then every edge and vertex of `into` grown to what its own gaps need
+/// ([`update_tolerances_after_boolean`]); the squeezed operand is kept only when every squeeze
+/// was made and it passes the full check, else `into` stays as it came
+/// ([`Brep::with_rollback_untouched`]). A vertex's tolerance says its exact point lies anywhere
+/// in its ball, so an edge whose ends and curve all lie in that ball is one point at the
+/// result's tolerance. Left in, the boolean pairs the vertex with both of the edge's ends, and
+/// the grown tolerance of either pair reaches the edge's other end, a vertex it does not bound,
+/// so the imprint refuses. A part read from a file whose corner carries a tolerance that covers
+/// its gap (an imported chamfer corner 0.11 um off its edges, re-centred and covered by
+/// repair), cut with a body whose own corner there has an edge 0.16 um long, is the case.
+///
+/// # Errors
+/// Those of the entity walks and the snapshot; a cancellation or an unported step in the curve
+/// boxes, the squeeze, the tolerance update or the check. Any other failure of those leaves
+/// `into` as it came.
+fn squeezed_into_balls(k: &mut Kernel, into: &mut Brep, other: &Brep) -> Result<()> {
+    let mut balls = Vec::new();
+    for v in other.vertices().ids().collect::<Vec<_>>() {
+        let x = other.vertex(v)?;
+        balls.push((x.point, x.tolerance));
+    }
+    if edge_in_a_ball(k, into, &balls)?.is_none() {
+        return Ok(());
+    }
+    let outcome = into.with_rollback_untouched(
+        |b| {
+            if !squeeze_edges_in_balls(k, b, &balls)? {
+                return Ok(false);
+            }
+            match check_brep(k, b, CheckLevel::Level2) {
+                Ok(c) => Ok(c.is_valid()),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => Ok(false),
+            }
+        },
+        |kept| matches!(kept, Ok(true)),
+    );
+    match outcome {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+/// Squeezes each edge of `b` lying in one of `balls` ([`edge_in_a_ball`]), one at a time, since
+/// a squeeze deletes the edge and one of its vertices, and then grows every edge and vertex of
+/// `b` to what its own gaps need. False, with the squeezes made so far, when a squeeze leaves
+/// its edge in place (the edge is then no piece of one point, and `b` is not taken).
+///
+/// # Errors
+/// Those of [`edge_in_a_ball`], the squeeze and the tolerance update.
+fn squeeze_edges_in_balls(k: &mut Kernel, b: &mut Brep, balls: &[(Point3, f64)]) -> Result<bool> {
+    // each squeeze deletes an edge, so there are at most as many as edges
+    let most = b.edges().ids().count();
+    let mut squeezed = 0usize;
+    while let Some(e) = edge_in_a_ball(k, b, balls)? {
+        let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+            return Ok(false);
+        };
+        let mut deleted = None;
+        combine_coincident_vertices(k, b, s, t, &mut deleted)?;
+        squeezed += 1;
+        if deleted != Some(e) || squeezed > most {
+            return Ok(false);
+        }
+    }
+    if squeezed > 0 {
+        update_tolerances_after_boolean(k, b)?;
+    }
+    Ok(true)
+}
+
+/// The first edge of `b` (an open one, between two vertices) whose two vertices and whose curve
+/// over its interval (a bounding box of it) all lie within the tolerance of one of `balls`, each
+/// a vertex's point and tolerance; `None` when there is none.
+///
+/// # Errors
+/// Those of the entity walks; a cancellation or an unported step in a curve's box.
+fn edge_in_a_ball(k: &Kernel, b: &Brep, balls: &[(Point3, f64)]) -> Result<Option<EdgeId>> {
+    let request = BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+    let widest = balls.iter().fold(0.0f64, |w, &(_, tol)| w.max(tol));
+    for e in b.edges().ids().collect::<Vec<_>>() {
+        let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+            continue;
+        };
+        if s == t {
+            continue;
+        }
+        let (p, q) = (b.vertex(s)?.point, b.vertex(t)?.point);
+        // (no ball holds two points farther apart than its diameter, nor a NaN distance)
+        let short = p.distance(q) <= 2.0 * widest;
+        if !short {
+            continue;
+        }
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let interval = edge::interval(b, e)?;
+        let curve_box = match curve.calculate_bounding_box(k, &interval, request, true) {
+            Ok(c) => c.normal,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            // (an edge whose curve has no box is not proved to lie in a ball)
+            Err(_) => None,
+        };
+        let Some(curve_box) = curve_box else {
+            continue;
+        };
+        let held = balls.iter().any(|&(at, tol)| {
+            p.distance(at) <= tol
+                && q.distance(at) <= tol
+                && curve_box.max_distance_to_point(at) <= tol
+        });
+        if held {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
 }
 
 /// The smallest model size (the diagonal of the operands' joint box) the kernel's default

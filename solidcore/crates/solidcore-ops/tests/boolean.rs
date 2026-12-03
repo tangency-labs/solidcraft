@@ -5393,6 +5393,254 @@ fn a_short_edge_joined_onto_a_body_read_coarser_is_kept() {
     }
 }
 
+/// A closed polyhedron record from its corners and its faces, each a cycle of corner indices
+/// counter-clockwise seen from outside: planar faces (each on the plane through its first
+/// corner, its second and its last), straight edges and pcurves. An edge's line runs between
+/// its two corners, but where `curve_ends` has `(corner, other, point)` the line of the edge
+/// from `corner` to `other` ends at `point` at `corner`'s end. Every tolerance is `tolerance`,
+/// but a corner's in `corner_tolerances`.
+fn polyhedron(
+    corners: &[[f64; 3]],
+    cycles: &[&[usize]],
+    tolerance: f64,
+    corner_tolerances: &[(usize, f64)],
+    curve_ends: &[(usize, usize, [f64; 3])],
+) -> Record {
+    use solidcore_record::brep::{
+        Curve as Curve3, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region,
+        Shell, Vertex, VERSION,
+    };
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit = |a: [f64; 3]| {
+        let n = det::sqrt(dot(a, a));
+        [a[0] / n, a[1] / n, a[2] / n]
+    };
+    let end_at = |c: usize, other: usize| {
+        curve_ends
+            .iter()
+            .find(|&&(a, b, _)| (a, b) == (c, other))
+            .map_or(corners[c], |&(_, _, p)| p)
+    };
+    let mut ends: Vec<(usize, usize)> = Vec::new();
+    let mut uses: Vec<Vec<EdgeUseRef>> = Vec::new();
+    let mut faces = Vec::new();
+    for (fi, cycle) in cycles.iter().enumerate() {
+        let o = corners[cycle[0]];
+        let x = unit(sub(corners[cycle[1]], o));
+        let z = unit(cross(x, sub(corners[cycle[cycle.len() - 1]], o)));
+        let y = cross(z, x);
+        let uv = |p: [f64; 3]| [dot(sub(p, o), x), dot(sub(p, o), y)];
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        let mut edges = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let b = cycle[(k + 1) % cycle.len()];
+            let (e, forward) = if let Some(e) = ends.iter().position(|&end| end == (b, a)) {
+                (e, false)
+            } else {
+                ends.push((a, b));
+                uses.push(Vec::new());
+                (ends.len() - 1, true)
+            };
+            uses[e].push(EdgeUseRef {
+                face: fi as u32,
+                r#loop: 0,
+                position: k as u32,
+                upper: !forward,
+            });
+            let (s, t) = ends[e];
+            let (ps, pt) = (uv(end_at(s, t)), uv(end_at(t, s)));
+            for p in [ps, pt] {
+                for i in 0..2 {
+                    lo[i] = lo[i].min(p[i]);
+                    hi[i] = hi[i].max(p[i]);
+                }
+            }
+            edges.push(OrientedEdge {
+                edge: e as u32,
+                forward,
+                pcurve: Curve2::Spline {
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points: vec![ps, pt],
+                },
+            });
+        }
+        faces.push(Face {
+            nurbs: None,
+            surface: Surface::Plane {
+                origin: o,
+                u_axis: x,
+                v_axis: y,
+            },
+            domain: [[lo[0], hi[0]], [lo[1], hi[1]]],
+            loops: vec![Loop::Edges { edges }],
+        });
+    }
+    // the vertices in the order the edges first reach them (the record's canonical order)
+    let corner_tolerance = |c: usize| {
+        corner_tolerances
+            .iter()
+            .find(|&&(i, _)| i == c)
+            .map(|&(_, t)| t)
+    };
+    let mut order: Vec<usize> = Vec::new();
+    let mut number = |c: usize| {
+        if let Some(i) = order.iter().position(|&o| o == c) {
+            i as u32
+        } else {
+            order.push(c);
+            order.len() as u32 - 1
+        }
+    };
+    let edges = ends
+        .iter()
+        .zip(uses)
+        .map(|(&(s, t), uses)| Edge {
+            nurbs: None,
+            curve: Curve3::Line {
+                start: end_at(s, t),
+                end: end_at(t, s),
+            },
+            interval: [0.0, 1.0],
+            vertices: [number(s), number(t)],
+            tolerance,
+            uses,
+        })
+        .collect();
+    let vertices = order
+        .iter()
+        .map(|&c| Vertex {
+            point: corners[c],
+            tolerance: corner_tolerance(c).unwrap_or(tolerance),
+        })
+        .collect();
+    Record {
+        version: VERSION,
+        tolerance,
+        regions: vec![
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+        ],
+        shells: vec![Shell::Faces {
+            faces: (0..cycles.len() as u32)
+                .map(|face| OrientedFace {
+                    face,
+                    forward: true,
+                })
+                .collect(),
+            wires: vec![],
+        }],
+        faces,
+        edges,
+        vertices,
+    }
+}
+
+/// tangency-labs/solidcraft#4102: a part whose corner is one vertex with a tolerance wider than
+/// the body's (an imported corner off its edges' ends, its gap covered, as Repair leaves one),
+/// cut against the same part built with an edge shorter than that tolerance at the corner. The
+/// tolerance says the corner's exact point lies anywhere in its ball, and the short edge lies
+/// wholly in it: one point in the result. The boolean paired the corner with both of the
+/// edge's ends and refused the merged vertex for reaching the edge's other end ("a merged
+/// vertex needs tolerance ... which reaches a vertex it does not bound"); the short edge is now
+/// squeezed into one vertex before the boolean.
+///
+/// The part is the 10 mm cube with its top front edge (y = 10, z = 10) and its right front edge
+/// (x = 10, y = 10) chamfered 1 mm: the planes y + z = 19 and x + y = 19. Its right face leans
+/// in by `t` = 1.06e-5 (x = 10 - t z), so the right face, the top chamfer and the side chamfer
+/// meet at q = (10 - t z2, 19 - z2, z2), z2 = 10 / (1 + t), 1.5e-4 from p = (10 - 10 t, 9, 10),
+/// where the right face, the top and the top chamfer meet: built, the right face has the edge
+/// p q, 1.5e-4 long, as a chamfer leaves one. The other part has one vertex at the middle of
+/// p and q, of record tolerance 4e-4 (a zone of 2e-4, twice its 7.5e-5 gaps and more), where
+/// its four edges' lines still end at p or q and its faces lie on the same planes. The two are
+/// one part within their tolerances, so each takes the other away whole.
+#[test]
+fn a_part_less_itself_with_a_short_edge_inside_its_corners_tolerance_is_empty() {
+    all_fixes();
+    let t = 1.06e-5;
+    let z2 = 10.0 / (1.0 + t);
+    let (p, q) = ([10.0 - 10.0 * t, 9.0, 10.0], [10.0 - t * z2, 19.0 - z2, z2]);
+    let mid = [
+        0.5 * (p[0] + q[0]),
+        0.5 * (p[1] + q[1]),
+        0.5 * (p[2] + q[2]),
+    ];
+    let corners = |p: [f64; 3], q: [f64; 3]| {
+        [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 9.0, 0.0],
+            [9.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0 - 10.0 * t, 0.0, 10.0],
+            p,
+            [0.0, 9.0, 10.0],
+            [9.0, 10.0, 9.0],
+            [0.0, 10.0, 9.0],
+            q,
+        ]
+    };
+    let built = polyhedron(
+        &corners(p, q),
+        &[
+            &[0, 4, 3, 2, 1],   // bottom
+            &[5, 6, 7, 8],      // top
+            &[0, 1, 6, 5],      // back
+            &[0, 5, 8, 10, 4],  // left
+            &[4, 10, 9, 3],     // front
+            &[8, 7, 11, 9, 10], // top chamfer
+            &[3, 9, 11, 2],     // side chamfer
+            &[1, 2, 11, 7, 6],  // right
+        ],
+        2e-5,
+        &[],
+        &[],
+    );
+    // the same faces with p and q one corner (7), each face's plane through corners left as built
+    let one_corner = polyhedron(
+        &corners(mid, mid),
+        &[
+            &[0, 4, 3, 2, 1],
+            &[5, 6, 7, 8],
+            &[0, 1, 6, 5],
+            &[0, 5, 8, 10, 4],
+            &[4, 10, 9, 3],
+            &[10, 8, 7, 9],
+            &[3, 9, 7, 2],
+            &[1, 2, 7, 6],
+        ],
+        2e-5,
+        &[(7, 4e-4)],
+        &[(7, 6, p), (7, 8, p), (7, 9, q), (7, 2, q)],
+    );
+    let built = Body::from_record(&built, true).unwrap().0;
+    let one_corner = Body::from_record(&one_corner, true).unwrap().0;
+    assert_eq!(built.counts().unwrap(), [8, 18, 12]);
+    assert_eq!(one_corner.counts().unwrap(), [8, 17, 11]);
+    for (name, body) in [("built", &built), ("one corner", &one_corner)] {
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name}: {}", report.text);
+    }
+    for (a, b) in [(&one_corner, &built), (&built, &one_corner)] {
+        let r = boolean(a.copy().unwrap(), b.copy().unwrap(), BooleanOp::Subtract).unwrap();
+        assert!(r.is_none(), "{:?}", r.map(|r| volume(&r)));
+    }
+}
+
 /// The lower rim of the clipped sphere has radius sqrt(10² − 6²) = 8. A bore starting
 /// in that face opens to the exterior even when its rim is only one tolerance inside.
 /// The volume alone cannot distinguish the opening from a sealed cylindrical void.
