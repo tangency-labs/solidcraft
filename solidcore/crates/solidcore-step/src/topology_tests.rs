@@ -6863,3 +6863,33 @@ fn an_inside_out_outer_shell_is_read_facing_out() {
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
     assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
 }
+
+#[test]
+fn integer_turn_wound_cylinder_stays_open_and_valid() {
+    for (pieces, from) in [(12usize, 0.0f64), (12, PI), (56, 0.0)] {
+        let mut w = W::default();
+        let (radius, rise) = (3.0, 0.25);
+        let (low_curve, [low_start, low_end]) = rising_quarters(&mut w, radius, from, 0.0, rise, pieces);
+        let (high_curve, [high_start, high_end]) = rising_quarters(&mut w, radius, from, 0.5, rise, pieces);
+        let (ls, le, hs, he) = (w.vertex(low_start), w.vertex(low_end), w.vertex(high_start), w.vertex(high_end));
+        let low = w.add(format!("EDGE_CURVE('',#{ls},#{le},#{low_curve},.T.)"));
+        let high = w.add(format!("EDGE_CURVE('',#{hs},#{he},#{high_curve},.T.)"));
+        let start = w.line_edge((ls, low_start), (hs, high_start), true, 1.0);
+        let end = w.line_edge((le, low_end), (he, high_end), true, 1.0);
+        let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(radius)));
+        let uses = [(low, true), (end, true), (high, false), (start, false)].map(|(e, forward)| w.oe(e, forward));
+        let bound = w.bound(&uses, true, true);
+        let face = w.face(&[bound], cylinder, true);
+        let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('wound strip',(#{shell}))"));
+        let s = one_solid(&w.file(&[model]));
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        let rep = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert_eq!(rep.failures, 0, "pieces={pieces} from={from}:\n{}", rep.text);
+
+        let mut out = Writer::new();
+        crate::write::topology::brep(&mut GeomWriter::new(&mut out), &s.brep, "wound strip").unwrap();
+        assert!(out.data().contains("CYLINDRICAL_SURFACE("));
+    }
+}

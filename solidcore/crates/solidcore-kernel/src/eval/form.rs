@@ -144,11 +144,14 @@ fn wound_quarters([a0, a1]: [f64; 2], reach: f64) -> Option<((f64, usize), [f64;
     }
     let (a0, a1) = (on_quarter_line(a0, reach), on_quarter_line(a1, reach));
     let q0 = quarter_of(a0);
-    let n = ((a1 / FRAC_PI_2 - SLACK).ceil() - q0).max(1.0);
-    if !(n <= MAX_WOUND_QUARTERS as f64) {
+    let n = ((a1 / FRAC_PI_2 - SLACK).ceil() - q0).max(1.0) as usize;
+    // Never end an exact multiple of 4 quarters on from `q0`: the open multi-turn surface's
+    // end boundaries would otherwise coincide in 3D (`SmSurface` test #6 / spurious seam checks).
+    let n = if n.trailing_zeros() >= 2 { n + 1 } else { n };
+    if n > MAX_WOUND_QUARTERS {
         return None;
     }
-    let grid = (q0, n as usize);
+    let grid = (q0, n);
     Some((grid, params([a0, a1], grid)))
 }
 
@@ -1667,5 +1670,48 @@ fn ixm<T>(a: &mut [T; 2], d: usize) -> &mut T {
         x
     } else {
         y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn wound_quarters_never_ends_on_full_turn_boundary() {
+        for turns in [2usize, 3, 14, 15] {
+            for start in [0.0, FRAC_PI_2, PI] {
+                let dom = [start, start + turns as f64 * TAU];
+                let ((_, n), [u0, u1]) = wound_quarters(dom, 0.0).unwrap();
+                assert_ne!(n % 4, 0, "turns={turns} start={start} n={n}");
+                assert!(u1 - u0 > turns as f64 * 4.0 - 1e-9);
+            }
+        }
+        let cyl = Surface::Cylinder {
+            frame: Frame {
+                origin: [0.0; 3],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: 2.0,
+        };
+        let (wound, _) = wound_surface(&cyl, [[0.0, 3.0 * TAU], [0.0, 5.0]], 1e-4).unwrap();
+        let Surface::RationalSpline {
+            u_knots,
+            homogeneous,
+            ..
+        } = wound
+        else {
+            panic!("expected wound rational spline");
+        };
+        assert_eq!(
+            u_knots.last().copied().unwrap() - u_knots.first().copied().unwrap(),
+            13.0
+        );
+        let first = homogeneous.first().unwrap()[0];
+        let last = homogeneous.last().unwrap()[0];
+        let dist = det::hypot(first[0] - last[0], first[1] - last[1]);
+        assert!(dist > 1.0, "end boundaries must not coincide");
     }
 }

@@ -818,6 +818,7 @@ pub use sweep_path::sweep_path_with;
 pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;
 pub use tolerance_heal::HealPreferenceForTests;
+pub use tolerance_heal::SeamDefectHeal;
 pub use tolerance_heal::ToleranceHeal;
 pub use tolerance_heal::heal_preference_for_tests;
 pub use tolerance_heal::heal_tolerance_defects;
