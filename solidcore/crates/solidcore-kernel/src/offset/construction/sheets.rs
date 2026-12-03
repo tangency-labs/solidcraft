@@ -964,23 +964,85 @@ fn joint_meets(
     let before = at
         .checked_sub(1)
         .ok_or_else(|| invalid("a joint at the domain's end"))?;
+    patches_meet(joint_pairs(ps, along_u, before, at)?, along_u, d, tol, b)
+}
+
+/// The patches either side of the joint between patch row (`along_u`) or column `before` and
+/// `after` of `ps`, left then right, along the joint.
+fn joint_pairs(
+    ps: &[Vec<Patch>],
+    along_u: bool,
+    before: usize,
+    after: usize,
+) -> Result<Vec<(&Patch, &Patch)>> {
+    if along_u {
+        let (Some(left), Some(right)) = (ps.get(before), ps.get(after)) else {
+            return Err(invalid("no patch row at the joint"));
+        };
+        Ok(left.iter().zip(right.iter()).collect())
+    } else {
+        ps.iter()
+            .map(|row| match (row.get(before), row.get(after)) {
+                (Some(l), Some(r)) => Ok((l, r)),
+                _ => Err(invalid("no patch column at the joint")),
+            })
+            .collect()
+    }
+}
+
+/// Whether `s` closes on itself in u (`along_u`) or v: its last row (column) of control
+/// points is its first, and the joint where they meet, its last patches' high end against
+/// its first patches' low end, is proved tangent continuous as [`joint_meets`] proves an
+/// interior one (to half `tol` at the distance `d`). Its offset is then closed and tangent
+/// continuous across that seam, as the offset of any other proved joint is, and
+/// [`certified_offset`] builds it so ([`close_seam`]): the seam is the parametrisation's,
+/// not the surface's (a closed outline's sweep, drafted or not).
+///
+/// # Errors
+///
+/// Those of the joint's test.
+fn seam_meets(
+    s: &Nurb,
+    ps: &[Vec<Patch>],
+    along_u: bool,
+    d: f64,
+    tol: f64,
+    b: &Binomials,
+) -> Result<bool> {
+    let closed = if along_u {
+        match (s.rows().next(), s.rows().last()) {
+            (Some(first), Some(last)) => first == last,
+            _ => false,
+        }
+    } else {
+        s.rows().all(|row| row.first() == row.last())
+    };
+    let count = if along_u {
+        ps.len()
+    } else {
+        ps.first().map_or(0, Vec::len)
+    };
+    let Some(last) = count.checked_sub(1) else {
+        return Ok(false);
+    };
+    if !closed {
+        return Ok(false);
+    }
+    patches_meet(joint_pairs(ps, along_u, last, 0)?, along_u, d, tol, b)
+}
+
+/// [`joint_meets`]'s test of the joint's `pairs` of patches, left then right.
+fn patches_meet(
+    pairs: Vec<(&Patch, &Patch)>,
+    along_u: bool,
+    d: f64,
+    tol: f64,
+    b: &Binomials,
+) -> Result<bool> {
     let s = tol / (2.0 * core::f64::consts::SQRT_2 * d.abs());
     if !(s.is_finite() && positive(s)) {
         return Ok(false);
     }
-    let pairs: Vec<(&Patch, &Patch)> = if along_u {
-        let (Some(left), Some(right)) = (ps.get(before), ps.get(at)) else {
-            return Err(invalid("no patch row at the joint"));
-        };
-        left.iter().zip(right.iter()).collect()
-    } else {
-        ps.iter()
-            .map(|row| match (row.get(before), row.get(at)) {
-                (Some(l), Some(r)) => Ok((l, r)),
-                _ => Err(invalid("no patch column at the joint")),
-            })
-            .collect::<Result<_>>()?
-    };
     for (left, right) in pairs {
         let nl = factored_reduced_normal(left, b)?;
         let nr = factored_reduced_normal(right, b)?;
@@ -1154,10 +1216,62 @@ fn interpolate_1d(k: &[f64], params: &[f64], values: &[Vec3]) -> Result<Vec<Vec3
     Ok(x)
 }
 
+/// Closes the degree-[`DEGREE`] curve with control points `line` on the clamped knots `k`
+/// across its two ends, where it interpolates the offset of a base closed tangent
+/// continuously there ([`seam_meets`]): the two ends take one point, their mean, and the two
+/// ends' derivatives one vector, their mean (a clamped cubic's end derivative is
+/// `3 (P1 - P0) / (k[4] - k[1])` at its start, `3 (Pn - Pn-1) / (k[L-1] - k[L-4])` at its end,
+/// `L` the last knot's index), by moving the end points and their neighbours. The exact offset
+/// is closed and tangent continuous there, and the two ends' independent fits of it differ by
+/// their interpolation's error; [`certified_offset`] certifies the closed net as any other (a
+/// round that does not certify refines it).
+///
+/// # Errors
+///
+/// `InvalidInput` for a curve of fewer than [`DEGREE`] + 1 points or knots not of its length.
+fn close_seam(line: &mut [Vec3], k: &[f64]) -> Result<()> {
+    let n = line.len();
+    let last_knot = k.len().checked_sub(1);
+    let spans = |a: usize, b: usize| match (k.get(a), k.get(b)) {
+        (Some(&x), Some(&y)) if y > x => Some((y - x) / DEGREE as f64),
+        _ => None,
+    };
+    let (Some(c0), Some(c1)) = (
+        spans(1, DEGREE + 1),
+        last_knot.and_then(|l| spans(l.checked_sub(DEGREE + 1)?, l.checked_sub(1)?)),
+    ) else {
+        return Err(invalid("a seam's knots"));
+    };
+    if n < DEGREE + 1 || k.len() != n + DEGREE + 1 {
+        return Err(invalid("a seam's curve"));
+    }
+    let (Some(&p0), Some(&p1), Some(&q1), Some(&q0)) =
+        (line.first(), line.get(1), line.get(n - 2), line.last())
+    else {
+        return Err(invalid("a seam's curve"));
+    };
+    let mid = (p0 + q0) * 0.5;
+    let tangent = ((p1 - p0) * (1.0 / c0) + (q0 - q1) * (1.0 / c1)) * 0.5;
+    let ends = [
+        (0, mid),
+        (1, mid + tangent * c0),
+        (n - 2, mid - tangent * c1),
+        (n - 1, mid),
+    ];
+    for (i, p) in ends {
+        if let Some(slot) = line.get_mut(i) {
+            *slot = p;
+        }
+    }
+    Ok(())
+}
+
 /// The bicubic B-spline on the knots `ku`, `kv` interpolating `grid[i][j]` at
 /// `(gu[i], gv[j])`: columns in u, then rows in v. Any boundary in `pole_clamps` is clamped
 /// bit-identically to its exact offset pole point so floating-point back-substitution noise
-/// does not turn an exact pole boundary into an approximate one.
+/// does not turn an exact pole boundary into an approximate one. A direction in `seams`
+/// (u, then v) where the base closes on itself tangent continuously ([`seam_meets`]) is
+/// closed across its seam ([`close_seam`]) before the clamps.
 fn interpolate(
     grid: &[Vec<Vec3>],
     gu: &[f64],
@@ -1165,6 +1279,7 @@ fn interpolate(
     ku: &[f64],
     kv: &[f64],
     pole_clamps: &[(PoleSide, Vec3)],
+    seams: [bool; 2],
 ) -> Result<Nurb> {
     let m = gv.len();
     let mut cols: Vec<Vec<Vec3>> = Vec::new();
@@ -1173,7 +1288,11 @@ fn interpolate(
             .iter()
             .map(|row| row.get(j).copied().ok_or_else(|| invalid("grid")))
             .collect::<Result<_>>()?;
-        cols.push(interpolate_1d(ku, gu, &column)?);
+        let mut column = interpolate_1d(ku, gu, &column)?;
+        if seams[0] {
+            close_seam(&mut column, ku)?;
+        }
+        cols.push(column);
     }
     let mut net: Vec<Vec<CPoint>> = Vec::new();
     for i in 0..gu.len() {
@@ -1181,9 +1300,12 @@ fn interpolate(
             .iter()
             .map(|c| c.get(i).copied().ok_or_else(|| invalid("grid")))
             .collect::<Result<_>>()?;
+        let mut row = interpolate_1d(kv, gv, &row)?;
+        if seams[1] {
+            close_seam(&mut row, kv)?;
+        }
         net.push(
-            interpolate_1d(kv, gv, &row)?
-                .into_iter()
+            row.into_iter()
                 .map(|p| CPoint::new(p.x, p.y, p.z, NOW))
                 .collect(),
         );
@@ -1723,6 +1845,121 @@ pub(crate) fn offset_net_bound(
 /// in [`MAX_ROUNDS`] rounds or [`MAX_SPANS`] spans (a pole, or a fold the regularity
 /// test let through).
 pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<CertifiedOffset> {
+    offset_net(k, s, d, tol, Judge::Proved)
+}
+
+/// How [`offset_net`] judges each patch of a candidate net.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judge {
+    /// By the sheet's certificate ([`patch_bound`]).
+    Proved,
+    /// By sampling the exact offset ([`sampled_patch_bound`]).
+    Sampled,
+}
+
+/// How many times the largest distance measured on a patch's samples the bound a sampled
+/// sheet states: the factor a blend built with "Certify geometry" off states its sampled
+/// error with.
+pub const SAMPLED_BOUND_FACTOR: f64 = 2.0;
+
+/// The samples per direction [`sampled_patch_bound`] measures on each patch: the middles of
+/// this many equal parts, so no sample lies on the patch's sides (where a collapsed side's
+/// normal is only a limit, and where the net interpolates the offset at its breakpoints).
+const SAMPLES: usize = 7;
+
+/// [`certified_offset`] for "Certify geometry" off: the same net, refined until the
+/// distance from the exact offset sampled on every patch ([`SAMPLES`] by [`SAMPLES`]
+/// middles), times [`SAMPLED_BOUND_FACTOR`], is within `tol`; that is the bound it states,
+/// not proved. Where sampling does not reach `tol` in the budget, or a sample fails, the
+/// net is [`certified_offset`]'s, proved, so nothing it builds is refused here that the
+/// certified construction would build. The flag says which: `true` for a sampled net.
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank; those of [`certified_offset`].
+pub fn sampled_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<(CertifiedOffset, bool)> {
+    match offset_net(k, s, d, tol, Judge::Sampled) {
+        Ok(made) => Ok((made, true)),
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        Err(_) => Ok((certified_offset(k, s, d, tol)?, false)),
+    }
+}
+
+/// The largest distance, times [`SAMPLED_BOUND_FACTOR`], of the offset patch `gpatch` (local
+/// coordinates over `sub`) from the exact offset `S + d n` of the base (patches `ps` over
+/// the breakpoints `ub`, `vb`), at the [`SAMPLES`] by [`SAMPLES`] middles of the patch, and
+/// the split a patch above `tol` asks for: across the direction in which the exact offset
+/// bends more over the patch (the larger second difference of its sampled points), as
+/// [`patch_bound`] gives it.
+///
+/// # Errors
+///
+/// `InvalidInput` for a distance that is not finite; those of [`point_and_normal`].
+#[allow(clippy::too_many_arguments)]
+fn sampled_patch_bound(
+    ub: &[f64],
+    vb: &[f64],
+    ps: &[Vec<Patch>],
+    sub: [f64; 4],
+    gpatch: &Bernstein3,
+    d: f64,
+    tol: f64,
+    mid: (f64, f64),
+) -> Result<(f64, [Option<f64>; 2])> {
+    let [a, bb, c, e] = sub;
+    #[allow(clippy::cast_precision_loss)] // SAMPLES is small
+    let at = |i: usize| (i as f64 + 0.5) / SAMPLES as f64;
+    let mut exact = [[Vec3::default(); SAMPLES]; SAMPLES];
+    let mut worst: f64 = 0.0;
+    for (i, row) in exact.iter_mut().enumerate() {
+        let s = at(i);
+        let u = a + (bb - a) * s;
+        for (j, o) in row.iter_mut().enumerate() {
+            let t = at(j);
+            let v = c + (e - c) * t;
+            let (point, n) = point_and_normal(ub, vb, ps, u, v)?;
+            *o = point + n * d;
+            let gap = (eval3(gpatch, s, t) - *o).length();
+            if !gap.is_finite() {
+                return Err(invalid("a sampled distance is finite"));
+            }
+            worst = worst.max(gap);
+        }
+    }
+    let bound = SAMPLED_BOUND_FACTOR * worst;
+    let mut splits = [None, None];
+    if bound > tol {
+        // the second difference across each row (along u) and down each column (along v)
+        let middle = SAMPLES / 2;
+        let sag = |a: Option<&Vec3>, m: Option<&Vec3>, b: Option<&Vec3>| match (a, m, b) {
+            (Some(&a), Some(&m), Some(&b)) => (a + b - m * 2.0).length(),
+            _ => 0.0,
+        };
+        let (first_row, middle_row, last_row) = (exact.first(), exact.get(middle), exact.last());
+        let mut bend: [f64; 2] = [0.0, 0.0];
+        for k in 0..SAMPLES {
+            let along_u = sag(
+                first_row.and_then(|r| r.get(k)),
+                middle_row.and_then(|r| r.get(k)),
+                last_row.and_then(|r| r.get(k)),
+            );
+            bend[0] = bend[0].max(along_u);
+        }
+        for row in &exact {
+            bend[1] = bend[1].max(sag(row.first(), row.get(middle), row.last()));
+        }
+        if bend[0] >= bend[1] {
+            splits[0] = Some(mid.0);
+        } else {
+            splits[1] = Some(mid.1);
+        }
+    }
+    Ok((bound, splits))
+}
+
+/// [`certified_offset`] and [`sampled_offset`]: the net refined until every patch is within
+/// `tol`, judged as `judge` says.
+fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<CertifiedOffset> {
     if !positive(d.abs()) || !positive(tol) {
         return Err(invalid("a zero offset distance or tolerance"));
     }
@@ -1747,6 +1984,11 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
     };
     let smooth_u = smooth(&sub_mults, p, true)?;
     let smooth_v = smooth(&svb_mults, q, false)?;
+    // a base closed on itself tangent continuously: its offset is closed so too
+    let seams = [
+        seam_meets(s, &ps, true, d, tol, &b)?,
+        seam_meets(s, &ps, false, d, tol, &b)?,
+    ];
     // On a smooth order-1 polar cap boundary, the exact offset is one constant point
     // `pole + n_apex * d` across all patches touching that boundary; evaluating it once from
     // the common tangent plane avoids narrow-span derivative noise and spline ringing.
@@ -1788,7 +2030,7 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
             }
             grid.push(row);
         }
-        let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps)?;
+        let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps, seams)?;
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
         let gp = offset_patches(&g)?;
@@ -1810,8 +2052,14 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
                     .get(span_of(&ub, um))
                     .and_then(|r| r.get(span_of(&vb, vm)))
                     .ok_or_else(|| invalid("no base patch under an offset patch"))?;
-                let (bound, splits) =
-                    patch_bound(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?;
+                let (bound, splits) = match judge {
+                    Judge::Proved => {
+                        patch_bound(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?
+                    }
+                    Judge::Sampled => {
+                        sampled_patch_bound(&ub, &vb, &ps, [a, bb, c, e], gpatch, d, tol, (um, vm))?
+                    }
+                };
                 split_u.extend(splits[0]);
                 split_v.extend(splits[1]);
                 worst = worst.max(bound);
@@ -2654,7 +2902,7 @@ pub struct Singular {
 
 /// The face's net in the form its interval partials take ([`nurbs_partials_over_box`]):
 /// degrees, full knot vectors and homogeneous control points `(x w, y w, z w, w)`, u-major.
-pub(crate) fn witness_net(s: &Nurb) -> Result<Nurbs> {
+pub fn witness_net(s: &Nurb) -> Result<Nurbs> {
     let (p, q) = s.degrees();
     let (n, m) = (s.n(), s.m());
     let u = s.u_knots().to_vec();
@@ -3170,6 +3418,42 @@ mod tests {
                 assert!(
                     err <= made.bound * 1.000_001 + 1e-12,
                     "d {d}: {err} > {}",
+                    made.bound
+                );
+            }
+        }
+    }
+
+    /// "Certify geometry" off: the sampled net states twice the distance its samples measure,
+    /// within the tolerance, and the sheet's certificate proves it within the ceiling a blend
+    /// built off is proved within; a net sampling cannot settle is the certified one.
+    #[test]
+    fn sampled_offsets_state_twice_what_they_measure_and_prove_close_to_it() {
+        let k = Kernel::default();
+        let cases: Vec<(Nurb, f64)> = [false, true]
+            .into_iter()
+            .flat_map(|two| [2.0, -2.0, 5.0, -11.0].map(|d| (parabola(two), d)))
+            .chain([1.0, -3.0].map(|d| (quarter_cylinder(), d)))
+            .collect();
+        for (s, d) in cases {
+            for tol in [1e-7, 1e-5, 1e-3] {
+                let (made, sampled) = sampled_offset(&k, &s, d, tol).unwrap();
+                assert!(made.bound <= tol, "d {d} tol {tol}: stated {}", made.bound);
+                if !sampled {
+                    assert_eq!(made.bound, certified_offset(&k, &s, d, tol).unwrap().bound);
+                    continue;
+                }
+                let measured = sampled_error(&s, &made.surface, d);
+                let proved = offset_bound(&k, &s, &made.surface, d).unwrap();
+                assert!(
+                    measured <= proved * 1.000_001 + 1e-12,
+                    "{measured} > {proved}"
+                );
+                assert!(
+                    proved
+                        <= crate::surface::procedural_blend::UNCERTIFIED_CEILING * made.bound
+                            + 1e-12,
+                    "d {d} tol {tol}: proved {proved} past the ceiling of {}",
                     made.bound
                 );
             }
@@ -3968,6 +4252,159 @@ mod tests {
                     "ext={ext_len} i={i}"
                 );
             }
+        }
+    }
+
+    /// The bilinear net with rows `[a, p]` and `[b, q]` (u from the first row to the second,
+    /// v from `a` to `p` and from `b` to `q`): its side `v = 1` runs from `p` to `q`.
+    fn bilinear(a: [f64; 3], p: [f64; 3], b: [f64; 3], q: [f64; 3]) -> Nurb {
+        let c = |x: [f64; 3]| CPoint::new(x[0], x[1], x[2], NOW);
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        Nurb::new(
+            vec![vec![c(a), c(p)], vec![c(b), c(q)]],
+            1,
+            1,
+            knots.clone(),
+            knots,
+        )
+        .unwrap()
+    }
+
+    /// A side that is short is still a side: the stored surface turns through a right angle
+    /// over it, and its offset is not the offset of the net with the side made one point.
+    ///
+    /// Two nets, each a triangle in the plane `z = 0` but for one corner stored twice, `h`
+    /// apart in `z`, where `z` is 0: at `x = 2^40` with `h = 2^-10` (four units in the last
+    /// place of `x`), and at the origin with a side of 100 and `h = 2^-45`. On the stored net,
+    /// at the first row's end of the side, `S_u = (0, 0, h)` and `S_v` runs along `-y`, so the
+    /// normal `S_u x S_v` is exactly `+x`, square to the plane's `z`: the offset by `d` there
+    /// is `d` along `x`, where the plane's is `d` along `z`, `sqrt(2) d` away. The stored
+    /// surface also folds there at `d = 1` (below). So the side is no pole and the offset is
+    /// not certified regular, however far inside the rounding of the net's largest coordinate
+    /// `h` is (`gamma(32)` of twice it is 7.8e-3 for the first net and 7.1e-13 for the
+    /// second): read as a pole (solidcraft#24714, a wider allowance tried and withdrawn), the
+    /// certified offset of both came out at `(.., .., -1)` there with bounds of 6.1e-4 and
+    /// 3.9e-14.
+    #[test]
+    fn a_side_inside_the_rounding_of_the_nets_size_is_still_a_side() {
+        let x = 1_099_511_627_776.0_f64; // 2^40
+        let far = (
+            bilinear(
+                [x, 1.0, 0.0],
+                [x, 0.0, 0.0],
+                [x + 1.0, 1.0, 0.0],
+                [x, 0.0, 1.0 / 1024.0],
+            ),
+            1.0 / 1024.0,
+            1.0,
+        );
+        let h = 1.0 / 35_184_372_088_832.0_f64; // 2^-45
+        let near = (
+            bilinear(
+                [0.0, 100.0, 0.0],
+                [0.0; 3],
+                [100.0, 100.0, 0.0],
+                [0.0, 0.0, h],
+            ),
+            h,
+            100.0,
+        );
+        let k = Kernel::default();
+        for (s, h, side) in [far, near] {
+            // the stored net at (u, v) = (0, 1): S_u = q - p, S_v = p - a
+            let at = |i: usize, j: usize| {
+                let c = s.cpt(i, j).unwrap();
+                Vec3::new(c.x, c.y, c.z)
+            };
+            let (su, sv) = (at(1, 1) - at(0, 1), at(0, 1) - at(0, 0));
+            assert_eq!((su.x, su.y, su.z), (0.0, 0.0, h));
+            assert_eq!((sv.x, sv.y, sv.z), (0.0, -side, 0.0));
+            let n = su.cross(sv);
+            assert_eq!((n.x, n.y, n.z), (h * side, 0.0, 0.0));
+            // a bilinear net has `S_uu = S_vv = 0`, so there `K = -(S_uv . n)^2 / |S_u x S_v|^2`
+            // with `n` the unit normal, and `H = 0` as `S_u . S_v = 0`: the principal
+            // curvatures are `+-sqrt(-K)`, and `det(I - d W) = 1 + d^2 K` is negative for
+            // `d = 1`: the stored surface's offset by 1 folds at the side
+            let suv = at(0, 0) - at(0, 1) - at(1, 0) + at(1, 1);
+            assert_eq!(su.dot(sv), 0.0);
+            let gauss = -(suv.x * suv.x) / (n.x * n.x);
+            assert!(1.0 + gauss < -1.0e6, "h={h}: 1 + K = {}", 1.0 + gauss);
+
+            let (_, _, ps) = patches(&s).unwrap();
+            for patch in ps.iter().flatten() {
+                assert_eq!(detect_pole(patch), None, "h={h}");
+            }
+            for d in [-1.0, 1.0] {
+                assert_ne!(
+                    certify_regular(&k, &s, d, None).unwrap(),
+                    Regularity::Regular,
+                    "h={h} d={d}"
+                );
+            }
+        }
+    }
+
+    /// The same for a net the pole proof applies to (quadratic towards the collapsed side): a
+    /// flat triangle with corners `(-90, -80, 140)`, `(90, -80, 140)` and `(0, -30, 0)`, the
+    /// last stored twice, `e = 2.8e-14` (one unit in the last place of 140) apart in each
+    /// coordinate, as two rows computed apart leave it. The stored side runs along
+    /// `(1, -1, 1)`, which has a part along the triangle's normal `(0, 25200, 9000)`
+    /// (`cos = (-25200 + 9000) / (sqrt(3) * 26758.9..) = -0.3495`), and the stored normal is
+    /// square to the side, so it is at least `asin 0.3495 = 20.4` degrees from the triangle's:
+    /// the stored surface's `S + d n` is at least `2 d sin 10.2 deg = 0.35 d` from the
+    /// plane's offset there. The side is no pole, and the offset is not certified regular
+    /// (it was `Regular` with the wider allowance, at d = -12, 12, -1, 1).
+    #[test]
+    fn a_flat_triangle_whose_corner_is_stored_twice_is_not_certified_as_its_plane() {
+        let big = 140.0_f64;
+        let e = big.next_up() - big;
+        assert!(e > 2.8e-14 && e < 2.9e-14, "{e}");
+        let net = vec![
+            vec![
+                CPoint::new(-90.0, -80.0, 140.0, NOW),
+                CPoint::new(90.0, -80.0, 140.0, NOW),
+            ],
+            vec![
+                CPoint::new(-45.0, -55.0, 70.0, NOW),
+                CPoint::new(45.0, -55.0, 70.0, NOW),
+            ],
+            vec![
+                CPoint::new(0.0, -30.0, 0.0, NOW),
+                CPoint::new(e, -30.0 - e, e, NOW),
+            ],
+        ];
+        let s = Nurb::new(
+            net,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let at = |i: usize, j: usize| {
+            let c = s.cpt(i, j).unwrap();
+            Vec3::new(c.x, c.y, c.z)
+        };
+        // the stored net at (u, v) = (1, 0): S_u = 2 (P20 - P10), S_v = P21 - P20
+        let (su, sv) = ((at(2, 0) - at(1, 0)) * 2.0, at(2, 1) - at(2, 0));
+        let stored = su.cross(sv);
+        let plane = (at(0, 1) - at(0, 0)).cross(at(2, 0) - at(0, 0));
+        let cos = stored.dot(plane).abs() / (stored.length() * plane.length());
+        assert!(
+            cos < 0.94,
+            "the stored normal is {cos} (cosine) from the plane's"
+        );
+        let (_, _, ps) = patches(&s).unwrap();
+        for patch in ps.iter().flatten() {
+            assert_eq!(detect_pole(patch), None);
+        }
+        let k = Kernel::default();
+        for d in [-12.0, 12.0, -1.0, 1.0] {
+            assert_ne!(
+                certify_regular(&k, &s, d, None).unwrap(),
+                Regularity::Regular,
+                "d={d}"
+            );
         }
     }
 

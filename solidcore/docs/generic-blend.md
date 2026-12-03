@@ -70,9 +70,11 @@ or a law r(t).
 - **Chamfer.** The same construction with the contacts at the setback distances, joined by the chord. The
   offsets are constant along an edge, converted from its sizes at one wedge; edges of one size on a
   tangent chain are one chamfer, so their rails meet: measured at the wedge of its edges between
-  planes, where the sizes then hold all along, else at the narrowest wedge of their middles, moved
-  up as far as unequal sizes need so that no station folds at the widest wedge, enclosed along
-  each edge. Where the wedge varies, those sizes hold at the reference wedge.
+  planes, where the sizes then hold all along, else at the narrowest of their wedges (on a closed
+  chain the narrowest along each edge, not at its middle, which its vertices, a closed face's seam,
+  place, #25530; on an open chain at the edges' middles), moved up as far
+  as unequal sizes need so that no station folds at the widest wedge, enclosed along each edge.
+  Where the wedge varies, those sizes hold at the reference wedge.
   A smooth chain can also connect planar edges with different wedges. Each planar strip keeps
   its requested setbacks. For equal setbacks the curved strips solve for the rolling radius
   at each pair of support feet. The local tangent planes give the radius from their wedge and
@@ -422,6 +424,14 @@ that predates it can take a bead for a chamfer (as one that predates `ChamferRec
 **Corners (#17916).** Beads whose edges meet at a vertex are each built alone and joined; beads
 that meet no other are built together in one body, as without corners; the part is not touched.
 Each bead's end at the vertex is read from the edge's own vertices (two edges may share both).
+One weld can join several parts (`beads_among`: each joint an edge of one part, or a face of one
+part and a face of another along the line where they meet): there beads meet where their joints'
+ends lie within the weld's fit tolerance of each other (ends linked through others but not all
+within it of each other are refused at the point, whatever the joints' order), a face is a part's
+face (two beads share a floor on the same face of the same part), and the corners are built and
+refused as below. Known limits there, as for the two-body bead: a bead between two parts is not
+checked for faces beyond its toes, and its strips are proved over the whole joint at the full
+legs, not narrowed to its spans, shaped ends or wall cuts (stricter than needed, never looser).
 Where two beads share a face at the vertex (the floor of two walls), the second bead's direction
 away from the vertex on the first one's side of that face makes an inside corner, on the other
 side an outside one: a sign, decided at zero, as the smooth case below is taken out first.
@@ -639,7 +649,14 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   session, the face's seam is moved into the middle of the widest gap the chain leaves on it
   (`blend/seam_pieces.rs`; a spline surface split and joined the other way round at that
   isoline, `surface/spline_seam.rs`; a cone or a torus turned about its axis,
-  `surface/step_seam.rs`), the pieces are one edge again, and the seam is not put back. The
+  `surface/step_seam.rs`), the pieces are one edge again, and the seam is not put back. Where
+  the face crosses its seam and is split there into two faces on one cone or cylinder (a
+  boss whose seam lies just short of a pocket's side wall, leaving a short piece of the
+  pocket floor's edge along it), the two faces are given their surface turned into the
+  widest gap they leave round the axis and joined across the split, as the shell joins them
+  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). Pieces asked at different sizes,
+  or chamfered along different sides, stay apart: joined, they are one edge, which takes one
+  size and runs along one face. The
   unequal chamfer (`chamfer_sides`) and the rounds (`blend`, on a copy: a turn that fails
   leaves the body as it was) take it
   (`fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`,
@@ -803,6 +820,14 @@ Each cause is decided from its own geometry, before the construction that it wou
 - **An open end of an overflow.** An overflow's open end whose end face does not cut the blend,
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).
+- **A closed edge's law ending at another radius.** A variable round of a closed edge ends twice at
+  its one vertex: with a ball of the law's radius at the edge's start and one of its radius at the
+  edge's end. Where the two balls are not one within the body's intersection tolerance (the Join's
+  test, §3.2), no round has both radii there, and it is refused before the trace, naming the edge
+  and both radii (`blend_refusal::law_ends_apart`). Each ball's centre stands its radius off the
+  same face, so the centres stand at least the radii's difference apart whatever the faces' angle:
+  a law refused has its balls apart, and one whose radii differ by less than the tolerance is
+  traced as any other. This refusal names no size: what builds is a law whose two ends agree.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 
@@ -893,7 +918,8 @@ The rework lands in seven steps, each behind tests committed failing first.
 | 6 | overflow trimmed at the crease, in place | [#2273](https://github.com/tangency-labs/solidcore/issues/2273) |
 | 7 | the round stored as its definition, with a certified net; a round on a round; the Ball's sphere patch kept with its definition | [#2273](https://github.com/tangency-labs/solidcore/issues/2273), [#2298](https://github.com/tangency-labs/solidcore/issues/2298), [#2357](https://github.com/tangency-labs/solidcore/issues/2357); kept through the record [#2388](https://github.com/tangency-labs/solidcore/issues/2388) |
 
-The code is in `crates/solidcore-kernel/src/blend`: `blend_corner` (classification and the corner events:
+The code is in `crates/solidcore-blend/src/blend` (what the layers below name stays in
+`crates/solidcore-kernel/src/blend`): `blend_corner` (classification and the corner events:
 `ball`, `mixed`, `setback`, `swept`), `fillet_section` (the Gⁿ section generator, its definition and
 certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow` (the crease trim),
 `fillet_exact` (the exact classes) and `blend_setback` (the setback fill); the definition's surface is

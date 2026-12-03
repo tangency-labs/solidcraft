@@ -136,11 +136,14 @@ A line, arc or circle listed twice (the pieces a circle was cut into when the pi
 one curve to a pick, so a line that ends on a circle and gives it more arcs changes nothing; the
 outputs of an analytic offset take step 1 only, never step 2 (#9368). Loops of free-form offset
 curves, loops with a free curve and an analytic offset's output, and graph-span multisets of free
-curves keep their exact meaning. A pick of a region with a free curve (a conic, an ellipse, a
-spline) and no offset output is saved with one curve ID per span only where the span counts are
-what tells the region from another bounded by the same curves; else it names each curve once, so a
-parameter that changes how many spans a free curve is flattened into keeps the pick, and the pick
-falls back as a loop of lines, arcs and circles does. A free-curve pick an older version saved span
+curves keep their exact meaning. The one exception is a multiset whose other spans all still match
+one profile exactly and that lost only free curves it named once, which are still drawn (not
+offset outputs) with an end on that profile's loop: a hairline spline piece the profile search no
+longer puts in the loop (#25597). It falls back to that profile, with a note. A pick of a region
+with a free curve (a conic, an ellipse, a spline) and no offset output is saved with one curve ID
+per span only where the span counts are what tells the region from another bounded by the same
+curves; else it names each curve once, so a parameter that changes how many spans a free curve is
+flattened into keeps the pick, and the pick falls back as a loop of lines, arcs and circles does. A free-curve pick an older version saved span
 by span keeps its exact meaning: after such a change it is an error until the profile is picked
 again. Commands still check a pick with the exact rule, so a curve list that names no profile is
 refused when given.

@@ -6084,7 +6084,18 @@ dependencies = [
 name = "solidcore"
 version = "1.0.1"
 dependencies = [
+ "solidcore-blend",
  "solidcore-kernel",
+ "solidcore-offset",
+ "solidcore-sweep",
+]
+
+[[package]]
+name = "solidcore-blend"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
@@ -6116,6 +6127,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-offset"
+version = "1.0.1"
+dependencies = [
+ "solidcore-blend",
+ "solidcore-kernel",
+ "solidcore-sweep",
+]
+
+[[package]]
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
@@ -6143,6 +6163,13 @@ dependencies = [
  "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-sweep"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]
@@ -6349,6 +6376,7 @@ dependencies = [
  "backtrace",
  "craft-plugin",
  "craft-plugin-wasm",
+ "craft-script",
  "crc32fast",
  "flate2",
  "image",
@@ -6389,6 +6417,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tiny-skia",
+ "toml 1.1.8+spec-1.1.0",
  "toml_edit",
  "ureq",
  "wat",
@@ -6414,7 +6443,6 @@ dependencies = [
 name = "solidcraft-features-cam"
 version = "0.54.0"
 dependencies = [
- "solidcore",
  "thiserror 2.0.21",
 ]
 
@@ -6432,10 +6460,8 @@ dependencies = [
 name = "solidcraft-features-drawing"
 version = "0.54.0"
 dependencies = [
- "solidcore",
- "solidcore-ops",
- "solidcore-record",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "thiserror 2.0.21",
 ]
 
