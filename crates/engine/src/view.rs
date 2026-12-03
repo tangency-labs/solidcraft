@@ -16,7 +16,7 @@ pub use solidcraft_viewport::grid::{grid_ext, grid_step};
 
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
-use crate::{EngineError, Result, SectionPlane, Sel, Session, SurfaceAnalysis};
+use crate::{EngineError, Result, SectionPlane, Sel, Session};
 
 /// The automatic build plate for the visible model in one build direction.
 pub(crate) struct OverhangPlate {
@@ -34,12 +34,16 @@ pub(crate) struct OverhangPlate {
 impl Session {
     /// The requested surface shading with the current geometry it needs.
     pub fn analysis_mode(&self) -> Option<AnalysisMode> {
-        let analysis = self.analysis?;
-        let SurfaceAnalysis::Overhang { direction, angle } = analysis else { return Some(analysis.mode()) };
+        let mode = self.analysis?.mode();
+        let AnalysisMode::Overhang { direction, angle, .. } = mode else { return Some(mode) };
         Some(AnalysisMode::Overhang { direction, angle, plate_level: self.overhang_plate_level(direction) })
     }
 
-    fn overhang_plate_level(&self, direction: Vec3) -> Option<f64> {
+    pub(crate) fn overhang_body_visible(&self, b: &solidcraft_doc::ModelBody) -> bool {
+        self.body_visible(&b.name) && self.display_opacity(&b.name) > 0.0 && (b.body.is_mesh() || b.body.face_count() > 0)
+    }
+
+    pub(crate) fn overhang_plate_level(&self, direction: Vec3) -> Option<f64> {
         let world = self.world_state().ok()?;
         let key = Arc::downgrade(&world);
         let model_revision = self.model_revision();
@@ -58,7 +62,8 @@ impl Session {
             return plate.level;
         }
 
-        let level = self.measure_overhang_plate(&world, direction);
+        let visible = world.bodies.iter().filter(|b| self.overhang_body_visible(b)).map(|b| &b.body);
+        let level = overhang_plate_for_bodies(visible, direction);
         if let Ok(mut slot) = self.overhang_plate.lock() {
             *slot = Some(OverhangPlate {
                 world: key,
@@ -74,40 +79,38 @@ impl Session {
         }
         level
     }
+}
 
-    fn measure_overhang_plate(&self, world: &solidcraft_doc::ModelState, direction: Vec3) -> Option<f64> {
-        let axis = (direction.x, direction.y, direction.z);
-        let onto_z = match axis {
-            (1.0 | -1.0, 0.0, 0.0) | (0.0, 1.0 | -1.0, 0.0) | (0.0, 0.0, 1.0 | -1.0) => None,
-            _ => {
-                // Use the tight box in the build frame: projecting the corners of the world
-                // box would place the plate too low for a curved body or an oblique direction.
-                let Plane { x, y, .. } = Plane::from_normal(Vec3::ZERO, direction)?;
-                Some([[x.x, y.x, direction.x, 0.0], [x.y, y.y, direction.y, 0.0], [x.z, y.z, direction.z, 0.0], [0.0, 0.0, 0.0, 1.0]])
+/// The lowest point of the supplied bodies along a unit build direction.
+pub(crate) fn overhang_plate_for_bodies<'a>(bodies: impl Iterator<Item = &'a solidcraft_kernel::Body>, direction: Vec3) -> Option<f64> {
+    let axis = (direction.x, direction.y, direction.z);
+    let onto_z = match axis {
+        (1.0 | -1.0, 0.0, 0.0) | (0.0, 1.0 | -1.0, 0.0) | (0.0, 0.0, 1.0 | -1.0) => None,
+        _ => {
+            // Use the tight box in the build frame: projecting the corners of the world
+            // box would place the plate too low for a curved body or an oblique direction.
+            let Plane { x, y, .. } = Plane::from_normal(Vec3::ZERO, direction)?;
+            Some([[x.x, y.x, direction.x, 0.0], [x.y, y.y, direction.y, 0.0], [x.z, y.z, direction.z, 0.0], [0.0, 0.0, 0.0, 1.0]])
+        }
+    };
+    let mut level = f64::INFINITY;
+    for body in bodies {
+        let low = if let Some(onto_z) = onto_z {
+            solidcraft_kernel::transform_matrix(body, onto_z).ok()?.exact_bounds().ok()?.min.z
+        } else {
+            let bounds = body.exact_bounds().ok()?;
+            match axis {
+                (1.0, 0.0, 0.0) => bounds.min.x,
+                (-1.0, 0.0, 0.0) => -bounds.max.x,
+                (0.0, 1.0, 0.0) => bounds.min.y,
+                (0.0, -1.0, 0.0) => -bounds.max.y,
+                (0.0, 0.0, -1.0) => -bounds.max.z,
+                _ => bounds.min.z,
             }
         };
-        let mut level = f64::INFINITY;
-        for b in &world.bodies {
-            if !self.body_visible(&b.name) || self.display_opacity(&b.name) <= 0.0 || (!b.body.is_mesh() && b.body.face_count() == 0) {
-                continue;
-            }
-            let low = if let Some(onto_z) = onto_z {
-                solidcraft_kernel::transform_matrix(&b.body, onto_z).ok()?.exact_bounds().ok()?.min.z
-            } else {
-                let bounds = b.body.exact_bounds().ok()?;
-                match axis {
-                    (1.0, 0.0, 0.0) => bounds.min.x,
-                    (-1.0, 0.0, 0.0) => -bounds.max.x,
-                    (0.0, 1.0, 0.0) => bounds.min.y,
-                    (0.0, -1.0, 0.0) => -bounds.max.y,
-                    (0.0, 0.0, -1.0) => -bounds.max.z,
-                    _ => bounds.min.z,
-                }
-            };
-            level = level.min(low);
-        }
-        level.is_finite().then_some(level)
+        level = level.min(low);
     }
+    level.is_finite().then_some(level)
 }
 
 /// Colours (shared with the GPU viewport).

@@ -301,6 +301,7 @@ inspect.hole_stacks               read-only query: tested in crates/engine/src/c
 inspect.holes                     read-only query: tested in crates/engine/src/cmd/holes_tests.rs
 inspect.machinability             read-only query: tested in crates/engine/src/cmd/machinability_tests.rs (and solidcore's eval machinability unit tests)
 inspect.overhang                  display analysis: tested in crates/engine/src/schema/surface_analysis_tests.rs
+inspect.overhang.report           read-only query: tested in crates/engine/src/schema/surface_analysis_tests.rs
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/src/cmd/parameter_sweep_tests.rs
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs

@@ -1121,12 +1121,14 @@ mod tests {
         };
         const SIDE: u32 = 192;
         const RADIUS: f64 = 4.0;
+        // A nominal 45° limit and the 0.05° tolerance supplied by the analysis.
+        const EFFECTIVE_LIMIT: f64 = 45.05;
         let picture = |mesh, cam: &Camera, level| {
             let scene = Scene {
                 meshes: vec![SceneMesh::sheet(Arc::new(mesh), Rgb(45, 85, 180))],
                 radius: RADIUS,
                 analysis: Some(SceneAnalysis {
-                    mode: AnalysisMode::Overhang { direction: Vec3::Z, angle: 45.0, plate_level: Some(level) },
+                    mode: AnalysisMode::Overhang { direction: Vec3::Z, angle: EFFECTIVE_LIMIT, plate_level: Some(level) },
                     colors: solidcraft_color::AnalysisColors::DEFAULT,
                 }),
                 ..Default::default()
@@ -1141,19 +1143,27 @@ mod tests {
         let warning = |[r, g, _, _]: [u8; 4]| r > g.saturating_add(45);
         let unchanged = |[r, _, b, _]: [u8; 4]| b > r.saturating_add(45);
 
-        // A planar seat at exactly 45°, to the left of an underside that curves from 0° to 80°.
-        let root = std::f64::consts::FRAC_1_SQRT_2;
-        let mut mesh = Mesh {
-            positions: vec![Vec3::new(-3.0, 1.0, -1.0), Vec3::new(-1.0, 1.0, -1.0), Vec3::new(-1.0, -1.0, 1.0), Vec3::new(-3.0, -1.0, 1.0)],
-            normals: vec![Vec3::new(0.0, -root, -root); 4],
-            triangles: vec![[0, 1, 2], [0, 2, 3]],
-            tri_face: vec![0, 0],
-            ..Default::default()
-        };
+        // Planar seats around the effective limit, beside an underside that curves from 0° to 80°.
+        let seats: [(f64, f64, bool); 4] = [(-2.75, 45.0, false), (-2.20, 45.01, false), (-1.65, 45.05, false), (-1.10, 45.06, true)];
         let underside = |angle: f64| {
             let (sine, cosine) = angle.to_radians().sin_cos();
             Vec3::new(0.0, -cosine, -sine)
         };
+        let mut mesh = Mesh::default();
+        for (face, (x, angle, _)) in seats.into_iter().enumerate() {
+            let [left, right] = [x - 0.22, x + 0.22];
+            let slope = angle.to_radians().tan();
+            let at = mesh.positions.len() as u32;
+            mesh.positions.extend([
+                Vec3::new(left, slope, -1.0),
+                Vec3::new(right, slope, -1.0),
+                Vec3::new(right, -slope, 1.0),
+                Vec3::new(left, -slope, 1.0),
+            ]);
+            mesh.normals.extend([underside(angle); 4]);
+            mesh.triangles.extend([[at, at + 1, at + 2], [at, at + 2, at + 3]]);
+            mesh.tri_face.extend([face as u32; 2]);
+        }
         for angle in (0..=80_u32).step_by(2) {
             let normal = underside(f64::from(angle));
             let at = mesh.positions.len() as u32;
@@ -1161,16 +1171,18 @@ mod tests {
             mesh.normals.extend([normal; 2]);
             if angle > 0 {
                 mesh.triangles.extend([[at - 2, at, at + 1], [at - 2, at + 1, at - 1]]);
-                mesh.tri_face.extend([1, 1]);
+                mesh.tri_face.extend([seats.len() as u32; 2]);
             }
         }
         let mut cam = Camera { distance: 11.0, ..Default::default() };
         cam.set_view(StandardView::Front);
         let rgba = picture(mesh, &cam, -1.0);
-        let seat = sample(&rgba, &cam, Vec3::new(-2.0, 0.0, 0.0));
+        for (x, angle, should_warn) in seats {
+            let seat = sample(&rgba, &cam, Vec3::new(x, 0.0, 0.0));
+            assert!(if should_warn { warning(seat) } else { unchanged(seat) }, "seat at {angle}°: {seat:?}");
+        }
         let curve_at = |angle| sample(&rgba, &cam, underside(angle) + Vec3::new(2.0, 0.0, 0.0));
         let (shallower, steeper) = (curve_at(30.0), curve_at(59.0));
-        assert!(unchanged(seat), "45° at the limit: {seat:?}");
         assert!(unchanged(shallower), "the 30° part of the curve: {shallower:?}");
         assert!(warning(steeper), "the 59° part of the same curve: {steeper:?}");
 

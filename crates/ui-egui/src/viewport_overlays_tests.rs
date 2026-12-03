@@ -50,18 +50,22 @@ fn overhang_details_keep_an_arbitrary_direction_when_the_angle_is_edited() {
     use solidcraft_engine::SurfaceAnalysis;
 
     let mut h = Harness::new();
-    h.app.run("inspect.overhang", json!({"direction":[1,-2,3]})).unwrap();
+    h.app.run("inspect.overhang", json!({"direction":[1,-2,3],"angle_tolerance_deg":0.05})).unwrap();
     let before = h.app.session.analysis.unwrap();
     let effect = h.app.session.status_items().remove(0);
     let details = crate::viewport_details::description(&h.app, &effect);
     assert_eq!(details.key.len(), 1);
+    assert!(details.key[0].label.contains("45.05"), "the key uses the effective angle");
     let params =
         crate::viewport_details::edit_params(&h.app, &effect, "angle", &V::Number { value: 60.0, min: 0.0, max: 90.0, suffix: "°".into() }).unwrap();
     h.app.run(&effect.command, params).unwrap();
     let SurfaceAnalysis::Overhang { direction, .. } = before else { panic!("expected Overhang Analysis") };
     assert!(
-        matches!(h.app.session.analysis, Some(SurfaceAnalysis::Overhang { direction: after, angle: 60.0 }) if (after - direction).len() < 1e-12),
-        "changing the angle keeps the direction"
+        matches!(
+            h.app.session.analysis,
+            Some(SurfaceAnalysis::Overhang { direction: after, angle: 60.0, angle_tolerance_deg: 0.05 }) if (after - direction).len() < 1e-12
+        ),
+        "changing the angle keeps the direction and tolerance"
     );
 
     let effect = h.app.session.status_items().remove(0);
@@ -73,8 +77,11 @@ fn overhang_details_keep_an_arbitrary_direction_when_the_angle_is_edited() {
     let params = crate::viewport_details::edit_params(&h.app, &effect, "direction", &V::Choice { options, selected }).unwrap();
     h.app.run(&effect.command, params).unwrap();
     assert!(
-        matches!(h.app.session.analysis, Some(SurfaceAnalysis::Overhang { direction, angle: 60.0 }) if direction == Vec3::new(0.0, 0.0, -1.0)),
-        "the build direction can be reversed without changing the angle"
+        matches!(
+            h.app.session.analysis,
+            Some(SurfaceAnalysis::Overhang { direction, angle: 60.0, angle_tolerance_deg: 0.05 }) if direction == Vec3::new(0.0, 0.0, -1.0)
+        ),
+        "reversing the build direction keeps the angle and tolerance"
     );
 }
 

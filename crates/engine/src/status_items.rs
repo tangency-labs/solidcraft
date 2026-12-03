@@ -44,6 +44,9 @@ pub enum StatusSetting {
         direction: [f64; 3],
         /// Overhang limit in degrees from vertical.
         angle_deg: f64,
+        /// Additional degrees allowed above the overhang limit.
+        #[serde(default)]
+        angle_tolerance_deg: f64,
     },
     Environment,
     Accessibility {
@@ -207,8 +210,8 @@ impl Session {
             .map(|a| match a {
                 SurfaceAnalysis::Zebra { stripes } => ("inspect.zebra", StatusSetting::Zebra { stripes }, false),
                 SurfaceAnalysis::Draft { pull, angle } => ("inspect.draft", StatusSetting::Draft { pull: pull.into(), angle_deg: angle }, true),
-                SurfaceAnalysis::Overhang { direction, angle } => {
-                    ("inspect.overhang", StatusSetting::Overhang { direction: direction.into(), angle_deg: angle }, true)
+                SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
+                    ("inspect.overhang", StatusSetting::Overhang { direction: direction.into(), angle_deg: angle, angle_tolerance_deg }, true)
                 }
                 SurfaceAnalysis::Environment => ("inspect.environment_map", StatusSetting::Environment, false),
                 SurfaceAnalysis::Access { dir } => ("inspect.accessibility", StatusSetting::Accessibility { direction: dir.into() }, true),

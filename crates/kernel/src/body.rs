@@ -15,6 +15,27 @@ mod planar_sources;
 #[path = "shell_groups.rs"]
 pub(crate) mod shell_groups;
 
+struct TrimmedFace<'a, 'kernel>(&'a mut solidcore_ops::measure::TrimmedFace<'kernel>);
+
+impl solidcraft_kernel_api::TrimmedFace for TrimmedFace<'_, '_> {
+    fn uv_bounds(&self) -> [[f64; 2]; 2] {
+        self.0.uv_bounds()
+    }
+
+    fn v_spans(&mut self, u: f64) -> Option<Vec<[f64; 2]>> {
+        self.0.v_spans(u)
+    }
+
+    fn sample(&self, uv: [f64; 2]) -> Option<solidcraft_kernel_api::FaceSurfaceSample> {
+        let sample = self.0.sample(uv)?;
+        Some(solidcraft_kernel_api::FaceSurfaceSample { point: sample.point, normal: sample.normal, jacobian: sample.jacobian })
+    }
+
+    fn boundary_samples(&mut self, samples_per_curve: u16) -> Option<Vec<[f64; 2]>> {
+        self.0.boundary_samples(samples_per_curve)
+    }
+}
+
 /// A body's record ([`Body::record`]): its own, or another body's record moved by a rigid motion,
 /// moved the first time it is read ([`crate::ops::transform_matrix`]). A part placed many times
 /// keeps one record until a placement's own geometry is needed (an operation on it, a measure,
@@ -3678,6 +3699,20 @@ impl Body {
             Err(solidcore_ops::Error::Argument) => Ok(None),
             Err(e) => Err(KernelError::Failed(format!("face normal angle: {e}"))),
         }
+    }
+
+    /// Read the surface and trims of one B-rep face while holding the body once. Inside the
+    /// callback, use the supplied face for queries without reentering the kernel.
+    /// Returns `None` for mesh bodies, missing faces, and faces without an outward use.
+    pub fn with_trimmed_face<R>(&self, face: usize, measure: impl FnOnce(&mut dyn solidcraft_kernel_api::TrimmedFace) -> R) -> Result<Option<R>> {
+        if self.is_mesh() || face >= self.face_count() {
+            return Ok(None);
+        }
+        let form = self.exact_form("trimmed face")?;
+        let (body, order) = &*form;
+        guard("trimmed face", || {
+            body.with_trimmed_face(order, face, |trimmed| measure(&mut TrimmedFace(trimmed))).map_err(|e| ops_failure("trimmed face", e))
+        })
     }
 
     /// The body's exact form for `what`, which a mesh body and a record the kernel refuses have

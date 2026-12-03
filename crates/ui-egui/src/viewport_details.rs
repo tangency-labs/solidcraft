@@ -85,7 +85,7 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
             details.caption = Some(tr(msg!("ui.details_draft_caption")));
             details.settings = vec![field("pull", "ui.details_pull", axis(pull)), field("angle", "ui.details_angle", DetailValue::Angle(angle_deg))];
         }
-        StatusSetting::Overhang { direction, angle_deg } => {
+        StatusSetting::Overhang { direction, angle_deg, .. } => {
             details.caption = Some(tr(msg!("ui.details_overhang_caption")));
             details.settings = vec![
                 field("direction", "ui.details_build_direction", build_direction(direction)),
@@ -244,14 +244,14 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
         StatusSetting::Draft { pull, angle_deg } => {
             Some(json!({"pull":if id=="pull" { axis_value(value)? } else {pull},"angle":if id=="angle"{scalar(value)?}else{angle_deg}}))
         }
-        StatusSetting::Overhang { direction, angle_deg } => match (id, value) {
-            ("direction", DetailValue::Choice { selected, .. }) => {
-                let direction = BUILD_AXES.get(*selected).map_or(direction, |(axis, _)| *axis);
-                Some(json!({"direction":direction,"angle":angle_deg}))
-            }
-            ("angle", value) => Some(json!({"direction":direction,"angle":scalar(value)?})),
-            _ => None,
-        },
+        StatusSetting::Overhang { direction, angle_deg, angle_tolerance_deg } => {
+            let (direction, angle) = match (id, value) {
+                ("direction", DetailValue::Choice { selected, .. }) => (BUILD_AXES.get(*selected).map_or(direction, |(axis, _)| *axis), angle_deg),
+                ("angle", value) => (direction, scalar(value)?),
+                _ => return None,
+            };
+            Some(json!({"direction":direction,"angle":angle,"angle_tolerance_deg":angle_tolerance_deg}))
+        }
         StatusSetting::Zebra { stripes } => Some(json!({"stripes":if id=="stripes"{scalar(value)?}else{stripes}})),
         StatusSetting::Accessibility { direction } => Some(json!({"direction":if id=="direction"{axis_value(value)?}else{direction}})),
         StatusSetting::Curvature { radius_mm } => Some(json!({"radius":if id=="radius"{scalar(value)?}else{radius_mm}})),
