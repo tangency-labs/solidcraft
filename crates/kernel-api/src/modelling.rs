@@ -1,11 +1,11 @@
 //! The body-making operations: primitives, extrude and revolve, booleans, blends and offsets
 //! ([`Modelling`]), with their inputs.
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::Backend;
-use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
+use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SolidMotion, SweepOptions};
 
 /// Which boolean: the names are saved in designs, so they never change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,6 +388,9 @@ pub trait Modelling: Backend {
     fn sweep_points(&self, plane: &Plane, region: &Region2, path: &PointPath, options: &SweepOptions) -> Result<Self::Form, Self::Error>;
     /// A planar region's outer loop swept along a helix.
     fn sweep_helix(&self, plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Self::Form, Self::Error>;
+    /// Everything `body` passes through as `motion` carries it (its swept volume), the body
+    /// unchanged. A cut, a join or a new body is the caller's boolean on the result.
+    fn swept_volume(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Self::Form, Self::Error>;
     /// A solid through closed planar sections in order, following 0 to 16 guide `rails`
     /// (polylines from the first section to the last), `fit` saying how they reshape the
     /// sections between.

@@ -88,8 +88,6 @@ mod params;
 pub mod persistent_name;
 pub mod physical_material;
 mod piece_names;
-pub mod pipe_thread_catalog;
-pub mod pipe_thread_sizes;
 pub mod plugin_data;
 pub mod point_cloud;
 mod point_cloud_complex;
@@ -98,16 +96,12 @@ mod point_expr;
 mod points;
 mod profile_refs;
 pub mod progress;
-mod thread_catalog;
 pub mod worker_scope;
-pub use thread_catalog::DRILL_ALLOWANCE;
-pub use thread_catalog::TaperDrill;
-pub use thread_catalog::TappedThread;
-pub use thread_catalog::TappedThreadFamily;
-pub use thread_catalog::metric_tap_drill;
-pub use thread_catalog::parse_tapped_thread;
-pub use thread_catalog::tapped_thread_sizes;
-pub use thread_catalog::untabulated_taper_tap;
+pub use thread_forms::ScrewThread;
+pub use thread_forms::read_thread;
+pub use thread_forms::series_sizes;
+pub use thread_forms::tapped_thread;
+pub use thread_forms::thread_series;
 mod walk;
 pub mod weld;
 pub use profile_refs::WHOLE_PROFILE_TOO_MANY_CURVES;
@@ -226,9 +220,12 @@ pub use eval::FeatureChecksProgress;
 pub use eval::FeatureResult;
 pub use eval::KeptResults;
 pub use eval::KeptSeparate;
+pub use eval::MAX_PATTERN_INSTANCES;
 pub use eval::Model;
 pub use eval::ModelBody;
 pub use eval::ModelState;
+pub use eval::ObjectEnd;
+pub use eval::PatternBodyLayout;
 pub use eval::PatternRow;
 pub use eval::PatternRowValues;
 pub use eval::PendingChecks;
@@ -256,6 +253,7 @@ pub use eval::emboss_placement;
 pub use eval::face_point_names;
 pub use eval::face_point_state;
 pub use eval::feature_operation;
+pub use eval::feature_pattern_matrices;
 pub use eval::from_slope_height;
 pub use eval::hole_direction_at;
 pub use eval::hole_on_surface;
@@ -263,11 +261,16 @@ pub use eval::hole_start;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
+pub use eval::loft_shape::{
+    LoftHandleAt, LoftHandleConnector, LoftHandleEnd, LoftHandleLabel, LoftHandlePoint, LoftHandleSection, LoftHandles, loft_handles,
+};
 pub use eval::map_wire;
-pub use eval::metric_thread_sizes;
 pub use eval::object_height;
-pub use eval::parse_metric_thread;
+pub use eval::on_a_face_exactly;
+pub use eval::pattern_instance_markers;
+pub use eval::pattern_marker_info;
 pub use eval::pattern_matrices;
+pub use eval::pattern_member_catalogue;
 pub use eval::pattern_row;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
@@ -325,7 +328,7 @@ pub use shaft_spline::SplineMaster;
 pub use shaft_spline::SplineNumbers;
 pub use shaft_spline::SplinePlan;
 pub use shaft_spline::SplineRefusal;
-pub use solidcraft_develop as develop;
+pub use solidcraft_feature_sheet_metal as develop;
 pub use solidcraft_kernel as kernel;
 pub use solidcraft_sketch as sketch;
 
@@ -357,6 +360,12 @@ pub enum DocError {
     /// more: the sketch fails, naming them as the user sees them. `feature` as for `Reselect`.
     #[error("{}", lost_projections_message(feature, links))]
     LostProjections { feature: String, links: Vec<LostProjection> },
+    /// A loft connector's point on a section names a curve or an edge the section no longer has
+    /// (deleted, or no longer part of the section): the loft fails rather than drop the
+    /// connector, and the user moves or removes it (#16528). `connector` and `section` count from
+    /// 0; `what` is the curve or edge, as the user sees it.
+    #[error("loft connector {} has no point on section {}: {what} is not on the section any more; move the connector or remove it", .connector + 1, .section + 1)]
+    LoftConnectorLost { connector: usize, section: usize, what: String },
 }
 
 /// A projection of a sketch whose named face or edge is gone ([`DocError::LostProjections`]).

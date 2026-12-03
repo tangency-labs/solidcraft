@@ -74,7 +74,17 @@ fn front_and_top_of(mut s: Session) -> (Session, u64, [u64; 2]) {
     let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
     let mut add = |d: &mut Drawing, kind: ViewKind, place: ViewPlace, settings: ViewOverrides| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None })]);
+        d.add_views([Arc::new(View {
+            id,
+            sheet,
+            kind,
+            place,
+            settings,
+            reference_shown_percent: 0.0,
+            centre_marks: None,
+            label: None,
+            rotation: 0.0,
+        })]);
         id
     };
     let half = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
@@ -476,6 +486,7 @@ fn sheet_sketch_strokes_refuse_hostile_geometry_without_a_polyline_fallback() {
             curve: s.sketch.curves[0].id.clone(),
             x: None,
             y: "x".into(),
+            z: None,
             start: "0".into(),
             end: "1".into(),
             tolerance: 0.01,
@@ -1432,6 +1443,7 @@ fn two_assembled_one_apart() -> (Session, u64, [u64; 3], u64) {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         })]);
         id
     };
@@ -2037,6 +2049,7 @@ fn each_dimension_on_a_sheet_takes_its_own_views_answer() {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         })]);
     }
     d.validate().unwrap();
@@ -2161,6 +2174,7 @@ fn a_held_deferred_drawing_exports_the_same_from_a_scratch_copy() {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -4070,6 +4084,25 @@ fn a_job_beside_the_window_draws_as_a_step_does() {
     let end = extract(&mut s, sheet).unwrap();
     assert_eq!((end.stale.len(), bytes(&end.scene), s.drawing_scenes.projections), (0, bytes(&built(&s, sheet).scene), 2));
     assert_eq!((s.doc.to_json(), s.undo.len(), s.revision), (doc, undo, revision));
+}
+
+/// A sheet's views drawn beside the window prepare each body for exact lines once between them, as
+/// a built sheet's do (#25781): the front view's job prepares the block and lends it to the top
+/// view's. Once no view waits nothing is kept, and views of a changed model prepare its bodies anew.
+#[test]
+fn views_drawn_beside_the_window_prepare_each_body_once() {
+    let (mut s, sheet, _) = front_and_top();
+    let prepared = |s: &mut Session| -> Vec<usize> {
+        extract(s, sheet).unwrap();
+        while let Some(job) = begin(s) {
+            assert!(finish(s, job.run()));
+        }
+        assert!(s.drawing_scenes.prepared.is_none(), "kept only while a view waits");
+        extract(s, sheet).unwrap().views.iter().filter_map(|view| view.stats).map(|stats| stats.prepared).collect()
+    };
+    assert_eq!(prepared(&mut s), [1, 0]);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "Cube", "operation": "new"}));
+    assert_eq!(prepared(&mut s), [2, 0]);
 }
 
 /// Only the latest request's lines are taken: asking again leaves the earlier result to be
@@ -6421,6 +6454,38 @@ fn a_views_sketch_is_drawn_through_its_view_and_goes_with_it_without_solving_aga
     assert_eq!(s.drawing_scenes.sketch_solves, solves, "a move or a new scale solves nothing again");
 }
 
+/// A view turned on its sheet (#13044) turns its sketch with it, about the view's plane origin as its
+/// lines turn, so the sketch keeps to the model it was drawn over: 50 mm along the plane's x at 1:2
+/// runs 25 mm up the sheet at 90°, and at 30° along 30°. Turned back, the sketch is drawn as it was.
+#[test]
+fn a_turned_views_sketch_turns_with_it() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(front)}));
+    let id = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[50,0]],"infer":false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch_of = |s: &mut Session| serde_json::to_string(cached_sketch_group(&settled(s, sheet).scene, id)).unwrap();
+    let unturned = sketch_of(&mut s);
+    for degrees in [90.0_f64, 30.0] {
+        run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"rotation":degrees}}));
+        let shown = settled(&mut s, sheet);
+        assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+        let d = s.drawing("test").unwrap().clone();
+        let centre = views_on(&s, &d, sheet).unwrap().into_iter().find(|(view, ..)| *view == front).unwrap().2;
+        let frame = s.drawing_scenes.views[&front].drawn.frame.unwrap();
+        let resolved = d.resolve_view(front).unwrap();
+        // The model point at the plane's (50, 0), on its unturned axes, where the turned view draws it.
+        let at = |u: f64| frame.to_paper(resolved.basis.origin + resolved.basis.x * u) + centre;
+        let (path, _, _) = stroke_path(&cached_sketch_group(&shown.scene, id).items[0]);
+        let (start, end) = (path[0].start(), path[0].end());
+        assert!(start.dist(at(0.0)) < 1e-9 && end.dist(at(50.0)) < 1e-9, "{degrees}: over the model: {start:?} {end:?}");
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        assert!((end - start).dist(Vec2::new(cos, sin) * 25.0) < 1e-9, "{degrees}: {:?}", end - start);
+    }
+    run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"rotation":0}}));
+    assert_eq!(sketch_of(&mut s), unturned, "turned back, as it was");
+}
+
 /// A view's sketch whose view isn't drawn on the sheet says so; the sheet's own sketch still draws.
 #[test]
 fn a_views_sketch_whose_view_isnt_drawn_says_so_and_the_sheets_own_still_draws() {
@@ -7577,7 +7642,7 @@ fn centre_line_gap_follows_measured_dimension_text_and_deferred_publication() {
 
 #[test]
 fn centre_gap_pieces_keep_the_original_dash_phase() {
-    use solidcraft_kernel::drawing_centre_mark::GapObstacles;
+    use solidcraft_feature_drawing::drawing_centre_mark::GapObstacles;
     let original = marks::group(42, Vec2::ZERO, 5.0, 2.0).unwrap();
     let obstacles = GapObstacles { lines: vec![(Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0))], boxes: Vec::new() };
     let cut = marks::cut_gaps(original.clone(), &obstacles).unwrap();
@@ -7946,8 +8011,17 @@ fn an_uncut_section_view_draws_no_picture() {
     let ends = vec![solidcore_record::Vec2::new(-60.0, 0.0), solidcore_record::Vec2::new(60.0, 0.0)];
     let line = CuttingLine::new(SectionKind::Full, ends, ArrowSide::Right).unwrap();
     let (kind, place) = (ViewKind::Section { parent: front, line }, ViewPlace::At([200.0, 60.0]));
-    let view =
-        View { id: cut, sheet, kind, place, settings: ViewOverrides::default(), reference_shown_percent: 0.0, label: None, centre_marks: None };
+    let view = View {
+        id: cut,
+        sheet,
+        kind,
+        place,
+        settings: ViewOverrides::default(),
+        reference_shown_percent: 0.0,
+        label: None,
+        centre_marks: None,
+        rotation: 0.0,
+    };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));

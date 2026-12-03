@@ -2,7 +2,9 @@
 //! (docs/sdf.md): whether gravity pulls on the links. It is asked for each export, and off unless
 //! ticked, so a simulated panel's parts stay where their joints hold them.
 use crate::SolveApp;
+use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
+use crate::tool_form::{Content, Field};
 use serde_json::{Value, json};
 
 /// The form.
@@ -18,10 +20,11 @@ pub fn open(app: &mut SolveApp) {
     app.dialog = Some(Dialog::new(Kind::SdfExport(SdfExport::default()), Vec::new()));
 }
 
-pub fn rows(ui: &mut egui::Ui, f: &mut SdfExport) {
-    let r = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("sdf_export.gravity"), &mut f.gravity);
-    crate::scenario::publish_handle("dialog:sdf:gravity", r.rect.center());
-    crate::ui_kit::text(ui, solidcraft_ui_text::tr_label("sdf_export.gravity_help"), crate::ui_kit::Text::Note("sdf_gravity"));
+pub fn rows(host: &mut impl ToolBody, f: &mut SdfExport) {
+    host.show([
+        Field::toggle("gravity", solidcraft_ui_text::tr_label("sdf_export.gravity"), &mut f.gravity).target("dialog:sdf:gravity"),
+        Field::content("sdf_gravity", Content::Note(solidcraft_ui_text::tr_label("sdf_export.gravity_help"))),
+    ]);
 }
 
 /// The parameters of `file.export` for the model folder `path`: the assembly with its links and

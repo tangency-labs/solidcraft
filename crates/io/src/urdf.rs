@@ -272,13 +272,7 @@ impl CollisionGeom {
     }
 }
 
-/// Mass (kg), centre of mass (mm, link frame) and inertia about it (kg m², link axes).
-#[derive(Clone, Copy, Debug)]
-pub struct Inertial {
-    pub mass: f64,
-    pub com: Vec3,
-    pub inertia: [[f64; 3]; 3],
-}
+pub use solidcraft_geom::inertia::Inertial;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -562,7 +556,7 @@ impl Names {
 }
 
 /// One body's mass properties in its component's frame: (mass kg, centre mm, inertia kg mm²).
-pub(crate) type BodyMass = (f64, Vec3, [[f64; 3]; 3]);
+pub(crate) type BodyMass = solidcraft_geom::inertia::BodyMass;
 
 /// Match the assembly mass measurement: exact volume and centroid, with gyration
 /// from the standard inertia mesh. Export tessellation only affects visual/collision geometry.
@@ -1800,7 +1794,7 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
         visual: root_parts.and_then(|p| p.visual.clone()),
         collision: root_parts.map(|p| p.collision.clone()).unwrap_or_default(),
         color: root_parts.and_then(|p| p.color),
-        inertial: root_parts.and_then(|p| inertial(&p.masses, &IDENTITY)),
+        inertial: root_parts.and_then(|p| solidcraft_geom::inertia::combine(&p.masses, &IDENTITY)),
         decals: root_parts.map(|p| p.decals.clone()).unwrap_or_default(),
     };
     tree.model.links.push(root_link);
@@ -2068,41 +2062,9 @@ pub(crate) fn token() -> Inertial {
     Inertial { mass: TOKEN_MASS, com: Vec3::ZERO, inertia: [[TOKEN_INERTIA, 0.0, 0.0], [0.0, TOKEN_INERTIA, 0.0], [0.0, 0.0, TOKEN_INERTIA]] }
 }
 
-/// Bodies' masses (component frame) combined in the link frame (`to_link`: component to link).
-pub(crate) fn inertial(masses: &[BodyMass], to_link: &Mat) -> Option<Inertial> {
-    let mass: f64 = masses.iter().map(|m| m.0).sum();
-    if !(mass > 0.0) {
-        return None;
-    }
-    let com = masses.iter().fold(Vec3::ZERO, |acc, m| acc + apply_point(to_link, m.1) * m.0) * (1.0 / mass);
-    let r = |i: usize, j: usize| to_link.get(j).and_then(|c| c.get(i)).copied().unwrap_or(0.0);
-    let mut total = [[0.0f64; 3]; 3];
-    for (m, c, inertia) in masses {
-        // R I Rᵀ, then the parallel-axis term about the link's centre of mass.
-        let d = apply_point(to_link, *c) - com;
-        let dv = [d.x, d.y, d.z];
-        let d2 = d.dot(d);
-        for (i, (row_out, di)) in total.iter_mut().zip(dv).enumerate() {
-            for (j, (cell, dj)) in row_out.iter_mut().zip(dv).enumerate() {
-                let mut v = 0.0;
-                for (a, row) in inertia.iter().enumerate() {
-                    for (b, x) in row.iter().enumerate() {
-                        v += r(i, a) * x * r(j, b);
-                    }
-                }
-                *cell += v + m * (if i == j { d2 } else { 0.0 } - di * dj);
-            }
-        }
-    }
-    // kg mm² to kg m².
-    let inertia = total.map(|row| row.map(|x| x * 1e-6));
-    let finite = mass.is_finite() && [com.x, com.y, com.z].iter().all(|x| x.is_finite()) && inertia.iter().flatten().all(|x| x.is_finite());
-    finite.then_some(Inertial { mass, com, inertia })
-}
-
 /// What a part's link weighs: its bodies' values, or the override in their place.
 fn link_inertial(part: &Part, to_link: &Mat) -> Option<Inertial> {
-    let computed = inertial(&part.masses, to_link);
+    let computed = solidcraft_geom::inertia::combine(&part.masses, to_link);
     let Some(o) = part.physical_override else { return computed };
     let com = match (o.com, computed) {
         (Some([x, y, z]), _) => apply_point(to_link, Vec3::new(x, y, z)),
