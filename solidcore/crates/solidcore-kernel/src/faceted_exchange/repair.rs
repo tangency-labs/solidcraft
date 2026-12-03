@@ -1364,8 +1364,9 @@ fn flat_pieces(points: &[V3], tris: &[Tri]) -> Vec<bool> {
 
 /// How far a corner of a flat piece may lie off its plane, in units in the last place of the
 /// largest coordinate in play: what rounding the corners, the plane's normal and the distance
-/// to it can add up to, with room to spare.
-const ROUNDING: f64 = 1024.0;
+/// to it can add up to. The conversion resolves about as much: at 10⁸ mm (an ulp of 15 nm) it
+/// builds a tetrahedron 1 µm high as four faces, and one 0.1 µm high as three.
+const ROUNDING: f64 = 16.0;
 
 /// Facets thinner than this (mm: their least height) are slivers: no printer or mill makes them,
 /// and a solid built over them fails its checks, as their plane is lost in rounding (#25209).
