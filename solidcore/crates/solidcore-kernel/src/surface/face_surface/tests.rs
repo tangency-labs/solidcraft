@@ -892,4 +892,27 @@ fn recognise_revolved_classifies_analytics_and_barrel() {
         matches!(barrel, Some((Record::PlacedRevolution { .. }, _))),
         "{barrel:?}"
     );
+
+    // An axially folded half-cylinder (z controls [0, 4, 1]) must NOT be promoted to an analytic
+    // cylinder, whereas a monotone [0, 0.5, 1] half-cylinder promotes cleanly.
+    let folded = recognise_revolved(
+        &k,
+        &half_surface([([20.0, 0.0], 1.0), ([20.0, 4.0], 1.0), ([20.0, 1.0], 1.0)]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        !matches!(folded, Some((Record::Cylinder { .. }, _))),
+        "folded cylinder must not promote: {folded:?}"
+    );
+    let monotone = recognise_revolved(
+        &k,
+        &half_surface([([20.0, 0.0], 1.0), ([20.0, 0.5], 1.0), ([20.0, 1.0], 1.0)]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        matches!(monotone, Some((Record::Cylinder { radius, .. }, _)) if (radius - 20.0).abs() < 1e-6),
+        "{monotone:?}"
+    );
 }

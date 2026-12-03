@@ -442,8 +442,10 @@ pub fn same_surface(
         .map_err(crate::error::status)
 }
 
-/// Whether two `PlacedRevolution` face surfaces are the same surface of revolution with the same
-/// outward side (`a_out`, `b_out`) within `tol` (`solidcore::query::same_surface::same_revolution`).
+/// Whether two revolved face surfaces (`PlacedRevolution` or `RationalSpline` recognised as a
+/// revolution, adjusting outward-normal parity when recognition reverses the natural normal) lie
+/// on the same surface of revolution with the same outward side (`a_out`, `b_out`) within `tol`
+/// (`solidcore::query::same_surface::same_revolution`).
 ///
 /// # Errors
 ///

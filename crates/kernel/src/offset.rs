@@ -202,10 +202,9 @@ pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
             }
             let mine = edges.get(i).map(Vec::as_slice).unwrap_or(&[]);
             let joins = out.iter().any(|j| {
-                same_pair(i, *j)
-                    && edges.get(*j).is_some_and(|theirs| {
-                        theirs.iter().any(|e| mine.binary_search(e).is_ok() && (keep.is_empty() || !crate::heal::on_split_line(&points(*e), keep)))
-                    })
+                edges.get(*j).is_some_and(|theirs| {
+                    theirs.iter().any(|e| mine.binary_search(e).is_ok() && (keep.is_empty() || !crate::heal::on_split_line(&points(*e), keep)))
+                }) && same_pair(i, *j)
             });
             if joins {
                 out.push(i);

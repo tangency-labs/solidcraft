@@ -9256,15 +9256,31 @@ fn rational_bspline_revolution_halves_merge_as_one_surface() {
         let b = &imp.bodies[0].body;
         let mesh = b.mesh(&crate::MeshTolerance::display(0.1)).unwrap();
         let seams = crate::topo::seam_flags(b, &mesh);
-        assert_eq!(seams.iter().filter(|&&s| s).count(), 2, "{name}: both meridian edges between halves must be seams: {seams:?}");
         let non_planar: Vec<usize> = (0..b.face_count())
             .filter(|&f| !matches!(crate::face_surface_kind(b, f), crate::FaceSurfaceKind::Analytic(crate::FaceSurface::Plane { .. })))
             .collect();
         assert_eq!(non_planar.len(), 2, "{name}: expected 2 curved wall faces");
-        let patch = mesh.surface_patch(non_planar[0]);
-        assert_eq!(patch.len(), 2, "{name}: surface_patch must merge both halves, got {patch:?}");
-        let same = crate::offset::with_same_surface(b, &[non_planar[0]]);
-        assert_eq!(same.len(), 2, "{name}: with_same_surface must merge both halves, got {same:?}");
+        let rec = b.record();
+        let mut wall_edges = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
+        for (slot, &fi) in non_planar.iter().enumerate() {
+            for l in &rec.faces[fi].loops {
+                if let solidcore_record::brep::Loop::Edges { edges } = l {
+                    for u in edges {
+                        wall_edges[slot].insert(u.edge as usize);
+                    }
+                }
+            }
+        }
+        let shared_meridians: Vec<usize> = wall_edges[0].intersection(&wall_edges[1]).copied().collect();
+        assert_eq!(shared_meridians.len(), 2, "{name}: expected 2 shared meridian edges, got {shared_meridians:?}");
+        let flagged: Vec<usize> = seams.iter().enumerate().filter_map(|(i, &s)| s.then_some(i)).collect();
+        assert_eq!(flagged, shared_meridians, "{name}: seam_flags must flag exactly the two shared meridian edges");
+        let mut patch = mesh.surface_patch(non_planar[0]);
+        patch.sort_unstable();
+        assert_eq!(patch, non_planar, "{name}: surface_patch must merge exactly the two wall halves");
+        let mut same = crate::offset::with_same_surface(b, &[non_planar[0]]);
+        same.sort_unstable();
+        assert_eq!(same, non_planar, "{name}: with_same_surface must merge exactly the two wall halves");
         for &f in &non_planar {
             let kind = crate::face_surface_kind(b, f);
             match expected_kind {

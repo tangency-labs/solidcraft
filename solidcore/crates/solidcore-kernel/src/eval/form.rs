@@ -1128,6 +1128,11 @@ fn extent_raw(
     // Where the face's turn round each periodic direction starts: the lower use of its seam, or
     // the lower of the two rulings it goes once round between.
     let mut seam: [Option<f64>; 2] = [None; 2];
+    // Whether the face is bounded in u by a 1-turn seam whose endpoints share one ruling angle
+    // (within rounding) while only the seam edge's interior bows across it and every other edge
+    // stays within that single turn. Distinguishes a slightly bowed internal seam from a genuine
+    // helical/winding seam whose endpoints advance around the axis.
+    let mut bowed_ruling_seam = false;
     for l in loops {
         // A loop is unwrapped from its own first point, so it can come out whole periods away
         // from the loops before it (a hole beside the seam projects to the seam's other side),
@@ -1486,6 +1491,16 @@ fn extent_raw(
                         .find(|b| b.1 == d)
                         .map(|b| placed(b.0, b.2))
                 };
+                let last_of = |k: usize| {
+                    let from = starts.get(k).copied()?;
+                    let to = starts.get(k + 1).copied().unwrap_or(bounds.len());
+                    bounds
+                        .get(from..to)?
+                        .iter()
+                        .rev()
+                        .find(|b| b.1 == d)
+                        .map(|b| placed(b.0, b.2))
+                };
                 let mut start: Option<f64> = None;
                 for (i, (c, t, f)) in l.iter().enumerate() {
                     for (j, (c2, t2, f2)) in l.iter().enumerate().skip(i + 1) {
@@ -1498,6 +1513,22 @@ fn extent_raw(
                         if ((b - a) / per).round().abs() == 1.0 {
                             let low = a.min(b);
                             start = Some(start.map_or(low, |s| s.min(low)));
+                            if d == 0 {
+                                let rounding = per * TURN_ROUNDING;
+                                let ends_aligned = last_of(i)
+                                    .is_some_and(|la| (la - a).abs() <= rounding)
+                                    && last_of(j).is_some_and(|lb| (lb - b).abs() <= rounding);
+                                let others_in_turn = ranges.iter().enumerate().all(|(k, r)| {
+                                    k == i
+                                        || k == j
+                                        || r.is_none_or(|(r0, r1)| {
+                                            r0 >= low - rounding && r1 <= low + per + rounding
+                                        })
+                                });
+                                if ends_aligned && others_in_turn {
+                                    bowed_ruling_seam = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -1579,7 +1610,7 @@ fn extent_raw(
                 || d != 0
                 || span <= per + room
                 || back <= per + room
-                || (ix(&seam, d).is_some() && span < 1.5 * per)
+                || (bowed_ruling_seam && ix(&seam, d).is_some() && span < 1.5 * per)
             {
                 // More than a turn wide, the box is the turn between the two edges that bound
                 // it (its seam's two uses, or the two rulings it goes round between): the other

@@ -279,18 +279,38 @@ pub(crate) mod form {
 /// Recognise a rational B-spline surface that is exactly an analytic surface (cylinder, cone,
 /// sphere, ring torus) or a surface of revolution (`Surface::PlacedRevolution`), returning the
 /// recognised surface and whether its natural normal opposes the B-spline's.
-pub(crate) fn recognise_revolved_bspline(mapped: &Surface) -> Option<(Surface, bool)> {
+///
+/// Propagates cancellation, fuel stop, and unported errors from the kernel via the caller's active
+/// cancel token.
+pub(crate) fn recognise_revolved_bspline(mapped: &Surface) -> Result<Option<(Surface, bool)>, String> {
     let Surface::RationalSpline { u_knots, v_knots, .. } = mapped else {
-        return None;
+        return Ok(None);
     };
     let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (u_knots.first(), u_knots.last(), v_knots.first(), v_knots.last()) else {
-        return None;
+        return Ok(None);
     };
     if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u0 < u1 && v0 < v1) {
-        return None;
+        return Ok(None);
     }
-    let ksurf = c::surface(mapped).ok()?;
-    let kernel = solidcore::kernel::Kernel::default();
-    let (rec, flip) = solidcore::surface::face_surface::recognise_revolved(&kernel, &ksurf, [[u0, u1], [v0, v1]]).ok()??;
-    Some((c::record_surface(rec).ok()?, flip))
+    let Ok(ksurf) = c::surface(mapped) else {
+        return Ok(None);
+    };
+    let mut kernel = solidcore::kernel::Kernel::default();
+    if let Some(token) = solidcore_ops::cancel::current() {
+        token.check("STEP B-spline recognition").map_err(|e| e.to_string())?;
+        kernel.set_cancel_token(token);
+    }
+    let Some((rec, flip)) = (match solidcore::surface::face_surface::recognise_revolved(&kernel, &ksurf, [[u0, u1], [v0, v1]]) {
+        Ok(found) => found,
+        Err(e @ (solidcore::SolidError::Cancelled { .. } | solidcore::SolidError::OutOfFuel { .. } | solidcore::SolidError::Unported { .. })) => {
+            return Err(e.to_string());
+        }
+        Err(_) => return Ok(None),
+    }) else {
+        return Ok(None);
+    };
+    let Ok(rec) = c::record_surface(rec) else {
+        return Ok(None);
+    };
+    Ok(Some((rec, flip)))
 }

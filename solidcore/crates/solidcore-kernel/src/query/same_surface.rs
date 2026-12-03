@@ -273,16 +273,19 @@ fn kind(s: &Analytic, tol: f64) -> Result<Kind> {
     })
 }
 
-/// Whether two `PlacedRevolution` record surfaces are the same surface of revolution with the same
-/// outward side (`a_out`, `b_out`) within `tol`: collinear axes (over their profiles' axial span),
-/// meridian profiles that coincide over their entire span when rotated into one meridian half-plane
+/// Whether two revolved record surfaces (`PlacedRevolution`, or `RationalSpline` recognised as a
+/// revolution with outward-normal parity adjusted when recognition reverses the natural normal)
+/// are the same surface of revolution with the same outward side (`a_out`, `b_out`) within `tol`:
+/// collinear axes over the profiles' actual axial region, meridian profiles measured from their
+/// own axes that coincide within the remaining tolerance budget
 /// ([`crate::curve::curve::Curve::proved_together`]), and agreeing outward normals. Returns
-/// `Ok(false)` for surfaces that are not both `PlacedRevolution` or have non-rigid placements.
+/// `Ok(false)` for surfaces that are neither `PlacedRevolution` nor recognisable `RationalSpline`
+/// revolutions, or that have non-rigid placements.
 ///
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] when `tol` is negative or not finite; propagates kernel errors
-/// from [`crate::curve::curve::Curve::proved_together`].
+/// from recognition and [`crate::curve::curve::Curve::proved_together`].
 #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
 pub fn same_revolution(
     a: &crate::eval::Surface,
@@ -339,42 +342,89 @@ pub fn same_revolution(
         return Ok(false);
     }
     let axis_flipped = axis_dot < 0.0;
-    let delta = origin_b - origin_a;
-    let foot_gap = (delta - axis_a * delta.dot(axis_a)).length();
-    if !(foot_gap <= tol) {
-        return Ok(false);
-    }
+    let axis_b_aligned = if axis_flipped { -axis_b } else { axis_b };
 
-    let seed = if axis_a.x.abs() < 0.9 {
-        Vec3::new(1.0, 0.0, 0.0)
-    } else {
-        Vec3::new(0.0, 1.0, 0.0)
-    };
-    let Ok(x_ref) = (seed - axis_a * seed.dot(axis_a)).unitize() else {
+    // Measure each profile in its own axis's meridian half-plane so radial distances come from
+    // each revolution's true axis, and bound axis separation symmetrically over the profiles'
+    // actual axial and radial region rather than at an arbitrary axis origin.
+    let Some(e_a) = meridian_direction(origin_a, axis_a, &prof_a) else {
         return Ok(false);
     };
-    let y_ref = axis_a.cross(x_ref);
-
-    let project_meridian = |prof: &RecordCurve| -> Option<(RecordCurve, f64, f64)> {
-        let e = meridian_direction(origin_a, axis_a, prof)?;
-        let y_m = axis_a.cross(e);
-        let (h_min, h_max) = meridian_bounds(origin_a, axis_a, e, y_m, prof, tol)?;
-        let rot_vec = |v: Vec3| x_ref * v.dot(e) + y_ref * v.dot(y_m) + axis_a * v.dot(axis_a);
-        let rot_pt = |p: Vec3| origin_a + rot_vec(p - origin_a);
-        let moved = transform_record_curve(prof, &rot_pt, &rot_vec)?;
-        Some((moved, h_min, h_max))
+    let y_a = axis_a.cross(e_a);
+    let Some((ha0, ha1, ra_max)) = meridian_bounds(origin_a, axis_a, e_a, y_a, &prof_a, tol) else {
+        return Ok(false);
     };
-
-    let (Some((ca_rec, ha0, ha1)), Some((cb_rec, hb0, hb1))) =
-        (project_meridian(&prof_a), project_meridian(&prof_b))
+    let Some(e_b) = meridian_direction(origin_b, axis_b_aligned, &prof_b) else {
+        return Ok(false);
+    };
+    let y_b = axis_b_aligned.cross(e_b);
+    let Some((hb0, hb1, rb_max)) =
+        meridian_bounds(origin_b, axis_b_aligned, e_b, y_b, &prof_b, tol)
     else {
         return Ok(false);
     };
 
-    let axial_span = ha1.max(hb1) - ha0.min(hb0);
-    if !(axis_a.cross(axis_b).length() * axial_span <= tol) {
+    let Ok(axis_mid) = (axis_a + axis_b_aligned).unitize() else {
+        return Ok(false);
+    };
+    let o_a_mid = origin_a + axis_a * (0.5 * (ha0 + ha1));
+    let o_b_mid = origin_b + axis_b_aligned * (0.5 * (hb0 + hb1));
+    let o_mid = (o_a_mid + o_b_mid) * 0.5;
+    let a_lo = origin_a + axis_a * ha0;
+    let a_hi = origin_a + axis_a * ha1;
+    let b_lo = origin_b + axis_b_aligned * hb0;
+    let b_hi = origin_b + axis_b_aligned * hb1;
+    let h_min = [a_lo, a_hi, b_lo, b_hi]
+        .iter()
+        .map(|p| (*p - o_mid).dot(axis_mid))
+        .fold(f64::INFINITY, f64::min);
+    let h_max = [a_lo, a_hi, b_lo, b_hi]
+        .iter()
+        .map(|p| (*p - o_mid).dot(axis_mid))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let axis_pt = |o: Vec3, ax: Vec3, h: f64| -> Vec3 {
+        let off = (o - o_mid).dot(axis_mid);
+        let denom = ax.dot(axis_mid);
+        o + ax * ((h - off) / denom)
+    };
+    let sep_lo =
+        (axis_pt(o_a_mid, axis_a, h_min) - axis_pt(o_b_mid, axis_b_aligned, h_min)).length();
+    let sep_hi =
+        (axis_pt(o_a_mid, axis_a, h_max) - axis_pt(o_b_mid, axis_b_aligned, h_max)).length();
+    let axis_sep = sep_lo.max(sep_hi);
+    let r_max = ra_max.max(rb_max);
+    let axis_drift = axis_sep + axis_a.cross(axis_b_aligned).length() * r_max;
+    if !(axis_drift.is_finite() && axis_drift <= tol) {
         return Ok(false);
     }
+    let meridian_tol = (tol - axis_drift).max(0.0);
+
+    // Map each profile from its own `(axis_origin_at_o_mid, e, y_m, axis)` into one canonical 2D
+    // half-plane `(x_ref, y_ref, axis_mid)` anchored at `o_mid`, preserving exact radial and
+    // axial coordinates relative to each revolution's own axis.
+    let seed = if axis_mid.x.abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let Ok(x_ref) = (seed - axis_mid * seed.dot(axis_mid)).unitize() else {
+        return Ok(false);
+    };
+    let y_ref = axis_mid.cross(x_ref);
+
+    let to_canonical = |o: Vec3, ax: Vec3, e: Vec3, y_m: Vec3, prof: &RecordCurve| {
+        let base = axis_pt(o, ax, 0.0);
+        let rot_vec = |v: Vec3| x_ref * v.dot(e) + y_ref * v.dot(y_m) + axis_mid * v.dot(ax);
+        let rot_pt = |p: Vec3| o_mid + rot_vec(p - base);
+        transform_record_curve(prof, &rot_pt, &rot_vec)
+    };
+
+    let (Some(ca_rec), Some(cb_rec)) = (
+        to_canonical(o_a_mid, axis_a, e_a, y_a, &prof_a),
+        to_canonical(o_b_mid, axis_b_aligned, e_b, y_b, &prof_b),
+    ) else {
+        return Ok(false);
+    };
 
     let (Some(ia), Some(ib)) = (curve_interval(&ca_rec), curve_interval(&cb_rec)) else {
         return Ok(false);
@@ -392,14 +442,14 @@ pub fn same_revolution(
     };
     let want_same_dir = (a_out == b_out) == ((*fa == *fb) ^ axis_flipped);
     let ends_match = if want_same_dir {
-        (a0 - b0).length() <= tol && (a1 - b1).length() <= tol
+        (a0 - b0).length() <= meridian_tol && (a1 - b1).length() <= meridian_tol
     } else {
-        (a0 - b1).length() <= tol && (a1 - b0).length() <= tol
+        (a0 - b1).length() <= meridian_tol && (a1 - b0).length() <= meridian_tol
     };
     if !ends_match {
         return Ok(false);
     }
-    if (a0 - a1).length() <= tol {
+    if (a0 - a1).length() <= meridian_tol {
         let Some((_, da)) = ea.derivs(0.5 * (ia[0] + ia[1])) else {
             return Ok(false);
         };
@@ -412,7 +462,7 @@ pub fn same_revolution(
         }
     }
 
-    if same_meridian_control_net(&ca_rec, &cb_rec, want_same_dir, tol) {
+    if same_meridian_control_net(&ca_rec, &cb_rec, want_same_dir, meridian_tol) {
         return Ok(true);
     }
 
@@ -423,7 +473,7 @@ pub fn same_revolution(
         return Ok(false);
     };
     ka.curve
-        .proved_together(&k, &ka.interval, &kb.curve, &kb.interval, tol, &[])
+        .proved_together(&k, &ka.interval, &kb.curve, &kb.interval, meridian_tol, &[])
 }
 
 /// Resolve a `PlacedRevolution` directly or recognise a `RationalSpline` as one, adjusting
@@ -511,10 +561,15 @@ fn same_meridian_control_net(
     if ka.len() != kb.len() || pa.len() != pb.len() || pa.is_empty() {
         return false;
     }
-    if !ka.iter().zip(&kb).all(|(x, y)| (x - y).abs() <= 1e-9) {
+    let max_knot_diff = ka
+        .iter()
+        .zip(&kb)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f64, f64::max);
+    if !(max_knot_diff.is_finite() && max_knot_diff <= 1e-12) {
         return false;
     }
-    let Some((_, wa0)) = pa.first().copied() else {
+    let Some((p0, wa0)) = pa.first().copied() else {
         return false;
     };
     let Some((_, wb0)) = pb.first().copied() else {
@@ -523,11 +578,24 @@ fn same_meridian_control_net(
     if !(wa0 > 0.0 && wb0 > 0.0) {
         return false;
     }
-    pa.iter().zip(&pb).all(|((p, wa), (q, wb))| {
+    let mut max_pt_diff = 0.0_f64;
+    let mut max_weight_rel_diff = 0.0_f64;
+    let mut max_span = 0.0_f64;
+    for (&(p, wa), &(q, wb)) in pa.iter().zip(&pb) {
         let ra = wa / wa0;
         let rb = wb / wb0;
-        (*p - *q).length() <= tol && (ra - rb).abs() <= 1e-9 * (1.0 + ra.abs().max(rb.abs()))
-    })
+        let denom = ra.min(rb);
+        if !(denom.is_finite() && denom > 0.0) {
+            return false;
+        }
+        max_pt_diff = max_pt_diff.max((p - q).length());
+        max_weight_rel_diff = max_weight_rel_diff.max((ra - rb).abs() / denom);
+        max_span = max_span.max((p - p0).length()).max((q - p0).length());
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let deg = ka.len().saturating_sub(pa.len() + 1).max(1) as f64;
+    let param_budget = max_span * (2.0 * max_weight_rel_diff + deg * max_knot_diff);
+    param_budget.is_finite() && max_pt_diff.is_finite() && max_pt_diff + param_budget <= tol
 }
 
 /// Apply a proper rigid 4×4 matrix to a revolution's origin, axis and profile.
@@ -571,7 +639,7 @@ fn placed_revolution_world(
 }
 
 /// Verify that `prof` lies in the meridian half-plane `(e, axis)` within `tol` and return its
-/// axial range `(h_min, h_max)`.
+/// axial range `(h_min, h_max)` and maximum radial distance `r_max` from the axis.
 fn meridian_bounds(
     origin: Vec3,
     axis: Vec3,
@@ -579,9 +647,9 @@ fn meridian_bounds(
     y_m: Vec3,
     prof: &crate::eval::Curve,
     tol: f64,
-) -> Option<(f64, f64)> {
+) -> Option<(f64, f64, f64)> {
     use crate::eval::Curve as RecordCurve;
-    let (mut h_min, mut h_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut h_min, mut h_max, mut r_max) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
     let mut check = |p: [f64; 3]| -> bool {
         let d = Vec3::new(p[0], p[1], p[2]) - origin;
         if !(d.x.is_finite() && d.y.is_finite() && d.z.is_finite()) {
@@ -595,6 +663,7 @@ fn meridian_bounds(
         let h = d.dot(axis);
         h_min = h_min.min(h);
         h_max = h_max.max(h);
+        r_max = r_max.max(rad.max(0.0));
         true
     };
     match prof {
@@ -654,10 +723,10 @@ fn meridian_bounds(
         }
         RecordCurve::SurfaceIntersection { .. } => return None,
     }
-    if !(h_min.is_finite() && h_max.is_finite()) {
+    if !(h_min.is_finite() && h_max.is_finite() && r_max.is_finite()) {
         return None;
     }
-    Some((h_min, h_max))
+    Some((h_min, h_max, r_max))
 }
 
 /// Natural parameter interval of a record curve.
@@ -1100,5 +1169,98 @@ mod tests {
         assert!(!same_revolution(&half_pos, true, &half_neg, false, 1e-6).unwrap());
         // Distinct profile bulge must not merge.
         assert!(!same_revolution(&half_pos, true, &thicker, true, 1e-6).unwrap());
+
+        // Axis-gap check must be symmetric when origins sit far apart along the axis.
+        let tilt = 1e-6_f64;
+        let rev_origin = |origin: [f64; 3], axis: [f64; 3], pts: Vec<[f64; 3]>| {
+            RecordSurface::PlacedRevolution {
+                profile: Box::new(RecordCurve::Spline {
+                    knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    points: pts,
+                }),
+                origin,
+                axis,
+                matrix: identity,
+                forward: false,
+            }
+        };
+        let high_a = rev_origin(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            vec![
+                [20.0, 0.0, 1000.0],
+                [20.0, 0.0, 1000.5],
+                [20.0, 0.0, 1001.0],
+            ],
+        );
+        let high_b = rev_origin(
+            [0.0, 0.0, 1000.0],
+            [tilt, 0.0, (1.0 - tilt * tilt).sqrt()],
+            vec![
+                [20.0, 0.0, 1000.0],
+                [20.0, 0.0, 1000.5],
+                [20.0, 0.0, 1001.0],
+            ],
+        );
+        assert_eq!(
+            same_revolution(&high_a, true, &high_b, true, 1e-4).unwrap(),
+            same_revolution(&high_b, true, &high_a, true, 1e-4).unwrap()
+        );
+
+        // Parallel axes offset by 0.75 * tol sharing a world-space line differ by 1.5 * tol on the
+        // opposite side and must not merge.
+        let tol = 1e-3;
+        let off_a = rev_origin(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            vec![[20.0, 0.0, 0.0], [20.0, 0.0, 15.0], [20.0, 0.0, 30.0]],
+        );
+        let off_b = rev_origin(
+            [0.75 * tol, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            vec![[20.0, 0.0, 0.0], [20.0, 0.0, 15.0], [20.0, 0.0, 30.0]],
+        );
+        assert!(!same_revolution(&off_a, true, &off_b, true, tol).unwrap());
+
+        // Profiles far from the origin with a small axis tilt drift by ~1.0 at z = 1e6 and must
+        // not merge at tol = 1e-3.
+        let far_a = rev_origin(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            vec![
+                [20.0, 0.0, 1e6],
+                [20.0, 0.0, 1e6 + 15.0],
+                [20.0, 0.0, 1e6 + 30.0],
+            ],
+        );
+        let far_b = rev_origin(
+            [0.0, 0.0, 0.0],
+            [tilt, 0.0, (1.0 - tilt * tilt).sqrt()],
+            vec![
+                [20.0, 0.0, 1e6],
+                [20.0, 0.0, 1e6 + 15.0],
+                [20.0, 0.0, 1e6 + 30.0],
+            ],
+        );
+        assert!(!same_revolution(&far_a, true, &far_b, true, 1e-3).unwrap());
+
+        // A small middle-weight perturbation shifts the barrel's midpoint past tol = 1e-12 and
+        // must not pass the control-net fast path.
+        let w1 = 1.0 + f64::from_bits(0x3E00_0000_0000_0000); // 1 + 2^-31
+        let rat_b = RecordSurface::PlacedRevolution {
+            profile: Box::new(RecordCurve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![
+                    [20.0, 0.0, 0.0, 1.0],
+                    [24.0 * w1, 0.0, 15.0 * w1, w1],
+                    [20.0, 0.0, 30.0, 1.0],
+                ],
+            }),
+            origin: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            matrix: identity,
+            forward: false,
+        };
+        assert!(!same_revolution(&half_pos, true, &rat_b, true, 1e-12).unwrap());
     }
 }

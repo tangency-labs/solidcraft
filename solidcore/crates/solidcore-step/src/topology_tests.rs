@@ -6771,4 +6771,40 @@ fn rational_bspline_revolution_halves_recognise_cylinder_torus_and_barrel() {
     assert_eq!(barrel_walls.len(), 2, "{:?}", barrel.brep.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
     let (barrel_body, _) = solidcore_ops::body::Body::from_record(&barrel.brep, false).unwrap();
     assert!(barrel_body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+
+    // 6. OFFSET_SURFACE of a rational B-spline barrel must still succeed at both distance 0
+    // (returning the recognised PlacedRevolution) and non-zero distance (offsetting the basis
+    // spline instead of refusing PlacedRevolution).
+    let mut w = W::default();
+    let dir_xy = [(1.0, 0.0, 1.0), (1.0, 1.0, s2), (0.0, 1.0, 1.0), (-1.0, 1.0, s2), (-1.0, 0.0, 1.0)];
+    let prof = [([20.0, 0.0], 1.0), ([24.0, 15.0], 1.0), ([20.0, 30.0], 1.0)];
+    let mut rows = Vec::new();
+    let mut wrows = Vec::new();
+    for (ux, uy, wu) in dir_xy {
+        let mut rpts = Vec::new();
+        let mut rwts = Vec::new();
+        for ([r, z], wv) in prof {
+            let pid = w.pt([ux * r, uy * r, z]);
+            rpts.push(format!("#{pid}"));
+            rwts.push(real(wu * wv));
+        }
+        rows.push(format!("({})", rpts.join(",")));
+        wrows.push(format!("({})", rwts.join(",")));
+    }
+    let sf = w.add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,3),(3,3),(0.,0.5,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+        rows.join(","),
+        wrows.join(",")
+    ));
+    let off0 = w.add(format!("OFFSET_SURFACE('',#{sf},0.,.F.)"));
+    let off1 = w.add(format!("OFFSET_SURFACE('',#{sf},1.,.F.)"));
+    let ex = parse(&w.s);
+    let mut r = crate::read::Reader::new(&ex, crate::read::Units::default());
+    let s0 = r.surface(off0).unwrap();
+    let s1 = r.surface(off1).unwrap();
+    let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
+    let (m0, _) = swept::map_surface(&s0, &ext, 1e-3).unwrap();
+    assert!(matches!(m0, BSurface::PlacedRevolution { .. }), "{m0:?}");
+    let (m1, _) = swept::map_surface(&s1, &ext, 1e-3).unwrap();
+    assert!(matches!(m1, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "{m1:?}");
 }

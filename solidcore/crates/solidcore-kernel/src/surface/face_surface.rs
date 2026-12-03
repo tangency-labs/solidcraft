@@ -949,9 +949,9 @@ fn non_overlapping_sweep(net: &BSplineSurface, support: &AnalyticSupport) -> boo
         return false;
     }
 
+    let meridian = if u_turn >= v_turn { v_seq } else { &u_seq };
     if let Some(major) = torus_major {
         // Check the tube sweep along the meridian direction (the one with smaller axis turn).
-        let meridian = if u_turn >= v_turn { v_seq } else { &u_seq };
         let Some(e_r) = meridian.iter().find_map(|&p| {
             let d = p - origin;
             (d - axis * d.dot(axis)).unitize().ok()
@@ -964,6 +964,44 @@ fn non_overlapping_sweep(net: &BSplineSurface, support: &AnalyticSupport) -> boo
             return false;
         };
         if !(tube_turn <= TAU + 1e-6) {
+            return false;
+        }
+    } else {
+        // Check that the generator direction never folds back on itself (axial monotonicity for
+        // cylinders/cones, latitude monotonicity for spheres).
+        let monotone_scalar = |vals: &[f64]| -> bool {
+            let mut sign = 0.0_f64;
+            for (&a, &b) in vals.iter().zip(vals.iter().skip(1)) {
+                let step = b - a;
+                if !step.is_finite() {
+                    return false;
+                }
+                if step.abs() > 1e-9 {
+                    if sign == 0.0 {
+                        sign = step.signum();
+                    } else if step * sign < -1e-9 {
+                        return false;
+                    }
+                }
+            }
+            sign != 0.0
+        };
+        let coords: Vec<f64> = match support {
+            AnalyticSupport::Cylinder { .. } | AnalyticSupport::Cone { .. } => {
+                meridian.iter().map(|&p| (p - origin).dot(axis)).collect()
+            }
+            AnalyticSupport::Sphere { .. } => meridian
+                .iter()
+                .map(|&p| {
+                    let d = p - origin;
+                    let z = d.dot(axis);
+                    let r = (d - axis * z).length();
+                    crate::math::det::atan2(z, r)
+                })
+                .collect(),
+            _ => return false,
+        };
+        if !monotone_scalar(&coords) {
             return false;
         }
     }
