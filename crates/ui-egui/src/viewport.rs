@@ -5516,10 +5516,11 @@ pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> 
     pick_hits(app, proj, pos, PickOptions::default()).unwrap_or_default()
 }
 
-/// Like [`pick`], passing the active `tool` explicitly while `tools::on_click` has taken it out
-/// of `app.tool` (#25717).
+/// Like [`pick_for_tool`], passing the active `tool` explicitly while `tools::on_click` has taken
+/// it out of `app.tool` (#25717). Excludes idle MID selection, matching hover while the tool is
+/// active.
 pub(crate) fn pick_with_tool(app: &SolveApp, tool: Option<&crate::tools::Tool>, proj: &Proj, pos: Pos2) -> Vec<Hit> {
-    pick_hits(app, proj, pos, PickOptions { include_midpoints: true, tool, ..PickOptions::default() }).unwrap_or_default()
+    pick_hits(app, proj, pos, PickOptions { tool, ..PickOptions::default() }).unwrap_or_default()
 }
 
 /// Like [`pick`], but also returns points of every visible sketch: only for the 3D drawing snap,
@@ -5750,7 +5751,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // MID is an idle sketch selection target. Tools and dialogs keep their existing picks.
     // Put it before a materialized helper point so later constraints still refer to the edge.
     if include_midpoints
-        && app.tool.is_none()
+        && active_tool.is_none()
         && app.dialog.is_none()
         && let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid))
     {
@@ -5794,7 +5795,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // A face place (the Single hole's) snaps only to points their sketches show, so a nearer
     // point that isn't shown (a letter's outline) neither takes the pick nor hides a shown one.
     let snapping = app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| crate::dialogs::snaps_to_points(i.accept));
-    let prefer_free = app.preferences.prefer_free_sketch_points && include_midpoints && app.tool.is_none() && app.dialog.is_none();
+    let prefer_free = app.preferences.prefer_free_sketch_points && include_midpoints && active_tool.is_none() && app.dialog.is_none();
     let mut best = Near::new(all);
     // A woken centre's extra reach (past the usual 8) yields to a curve under the pointer, so a
     // click on a small circle's edge still takes the circle.
