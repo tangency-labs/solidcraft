@@ -3845,10 +3845,11 @@ mod glyph_zoom_tests {
         let default_center = sp + egui::vec2(12.0, -24.0) + egui::vec2(glyph * 0.5, glyph * 0.5);
         super::GLYPHS.with(|g| g.borrow_mut().push((placed[0].0.clone(), default_center)));
         let ctx = crate::fonts::test_context();
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view_rect), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(view_rect), ..Default::default() }, |ui| {
             let painter = ui.ctx().layer_painter(egui::LayerId::background());
             super::paint_snap_badges(&h.app, &painter, view_rect, sp, &["V", "Mid"], true);
-        });
+        })
+        .drop_without_applying_deltas();
         let preview_rect = crate::scenario::rect_of("viewport:snap_hint").expect("snap_hint rect");
         let obstacle = egui::Rect::from_center_size(default_center, egui::vec2(glyph, glyph));
         assert!(!preview_rect.intersects(obstacle), "preview {preview_rect:?} overlaps obstacle glyph {obstacle:?} (orig {glyph_center:?})");

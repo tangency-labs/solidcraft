@@ -5274,7 +5274,10 @@ fn measuring_mesh_edges(app: &SolveApp) -> bool {
 /// Unsupported dialogs must not let wire nodes displace usable planar point hits.
 /// The same policy participates in the pick cache when the active dialog changes.
 fn dialog_accepts_3d_curve_points(app: &SolveApp) -> bool {
-    app.dialog.as_ref().is_none_or(|d| matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. }))
+    app.dialog.as_ref().is_none_or(|d| {
+        matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. })
+            || d.active_input().is_some_and(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS)
+    })
 }
 
 fn picking_3d_curve_points(app: &SolveApp) -> bool {
@@ -5643,6 +5646,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // while idle or projecting, and while 3D drawing snaps to points on other visible sketches).
     let accept = app.dialog.as_ref().and_then(|d| d.active_input()).map_or(0, |i| i.accept);
     let wants_points = accept & crate::selection::POINTS != 0;
+    let move_points = accept == crate::dialogs_move::PLACEMENT_POINTS;
+    let wire_nodes = picking_3d_curve_points(app);
     // An input that takes only points of other sketches (Project, #13246) is offered those and
     // not the active sketch's own, which it can't take.
     let only_other_points = !wants_points && accept & crate::selection::EXTERNAL_POINTS != 0 && accept & crate::selection::SKETCH_POINTS == 0;
@@ -5681,13 +5686,15 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
     }
     for ss in point_sketches.iter().filter_map(|sid| st.sketch(*sid)) {
+        if move_points && ss.sketch.view.hide_points {
+            continue;
+        }
         let sid = ss.feature;
         let shown = snapping.then(|| crate::dialogs::SnapPoints::of(&ss.sketch));
         let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
         if dialog_accepts_3d_curve_points(app) && !ss.sketch.view.hide_points {
-            let pick_fit = picking_3d_curve_points(app);
             for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
-                if pick_fit {
+                if wire_nodes || (move_points && wire.fit.len() == 1) {
                     for (index, at) in wire.fit.iter().enumerate() {
                         if let Some(sp) = proj.to_screen(*at) {
                             let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
@@ -5716,7 +5723,11 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let (_, selected_handles) = selected_spline_handles(&ss.sketch, &s.selection);
         let locked_points = ss.sketch.locked_points();
         for (index, (p, locked)) in ss.sketch.points.iter().zip(locked_points.iter().copied()).enumerate() {
-            if (!visible.takes(p) && !selected_handles.contains(&index)) || shown.as_ref().is_some_and(|f| !f.takes(p)) {
+            // A finished sketch does not draw its own origin point.
+            if (move_points && p.id == "origin")
+                || (!visible.takes(p) && !selected_handles.contains(&index))
+                || shown.as_ref().is_some_and(|f| !f.takes(p))
+            {
                 continue;
             }
             if let Some(sp) = proj.to_screen(ss.plane.to_world(p.pos)) {
@@ -10419,6 +10430,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             } else if crate::dialogs_frame::open_menu(app, p) {
                 // A centreline of the Frame Member being made: its Remove Tube menu (#15705).
+            } else if crate::loft_handles::open_menu(app, p) {
+                // A section's outline in a loft dialog: its Add Connector menu (#16528).
             } else if app.preferences.right_click_confirms {
                 crate::dialogs::right_click(app);
             }
@@ -12551,6 +12564,7 @@ fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32) {
 pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
     let st = crate::open_meshing::shown_world(app);
     let own: std::collections::HashSet<u64> = visible_sketches(app).into_iter().collect();
+    let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS));
     let mut out = Vec::new();
     for ss in &st.sketches {
         let sid = ss.feature;
@@ -12567,9 +12581,14 @@ pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
             continue;
         }
         let mut points = Vec::new();
-        if app.preferences.select_3d_curve_points {
-            points.extend(sk.wires.iter().filter(|wire| wire.ink_diameter.is_none()).flat_map(|wire| wire.fit.iter().copied()));
-        }
+        // A lone drawn 3D point is a point Move/Copy can take (#14473), with or without the
+        // preference that offers every 3D curve's points.
+        points.extend(
+            sk.wires
+                .iter()
+                .filter(|wire| wire.ink_diameter.is_none() && (app.preferences.select_3d_curve_points || (move_points && wire.fit.len() == 1)))
+                .flat_map(|wire| wire.fit.iter().copied()),
+        );
         if !sk.view.hide_projected {
             points.extend(
                 sk.wires
@@ -16216,17 +16235,19 @@ mod tests {
         let mut cached_ms = 0.0;
         let mut built_before = 0;
         let mut built_after = 0;
-        let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = crate::timeline_fold::cached(&h.app, ui, &strip);
-            built_before = crate::timeline_fold::plan_built_count();
-            let t1 = std::time::Instant::now();
-            for _ in 0..iters {
-                let kept = crate::timeline_fold::cached(&h.app, ui, &strip);
-                std::hint::black_box(kept.entries.len());
-            }
-            cached_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-            built_after = crate::timeline_fold::plan_built_count();
-        });
+        h.ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                let _ = crate::timeline_fold::cached(&h.app, ui, &strip);
+                built_before = crate::timeline_fold::plan_built_count();
+                let t1 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let kept = crate::timeline_fold::cached(&h.app, ui, &strip);
+                    std::hint::black_box(kept.entries.len());
+                }
+                cached_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                built_after = crate::timeline_fold::plan_built_count();
+            })
+            .drop_without_applying_deltas();
         assert_eq!(built_after, built_before, "steady frames must never rebuild History grouping");
         eprintln!(
             "[wt112] History grouping (3,324 features): before={uncached_ms:.4} ms/frame, after={cached_ms:.4} ms/frame ({:.1}x)",
