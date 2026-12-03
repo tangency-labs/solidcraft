@@ -1660,3 +1660,56 @@ fn a_thin_ring_with_one_long_outer_arc_is_not_turned_over() {
     assert_eq!(solid.brep.faces.len(), 1);
     assert!(solid.turned.is_empty(), "the face keeps its side: {:?}", solid.turned);
 }
+
+/// A ball of radius 10 about the origin cut flat at x = 6 (#25090), its flat face holed by a
+/// polygon of `sides` chords of the circle of radius 2 about the flat's centre: the sphere face is
+/// all of the sphere but the cap past the cut, its one loop the cut's circle run clockwise about
+/// the sphere's outward normal, and the flat runs that circle counter-clockwise about its own, so
+/// it settles the loop's way round. Returns the assembly and the sphere face, the two faces in
+/// one shell with their own sides.
+fn ball_cut_flat(sides: usize) -> (Assembly<'static>, usize) {
+    let mut asm = Assembly::new(1e-6, None);
+    let rim = asm.add_vertex([6.0, 8.0, 0.0]).unwrap();
+    let cut = BCurve::Circle { frame: Frame { origin: [6.0, 0.0, 0.0], x_axis: [0.0, 1.0, 0.0], y_axis: [0.0, 0.0, 1.0] }, radius: 8.0 };
+    let (circle, along) = asm.add_edge(1, cut, [0.0, std::f64::consts::TAU], [rim, rim]).unwrap();
+    // The hole runs clockwise about the flat's normal (+x): its angle in (y, z) falls.
+    let at = |k: usize| {
+        let (sin, cos) = det::sin_cos(-std::f64::consts::TAU * k as f64 / sides as f64);
+        [6.0, 2.0 * cos, 2.0 * sin]
+    };
+    let corners: Vec<u32> = (0..sides).map(|k| asm.add_vertex(at(k)).unwrap()).collect();
+    let hole: Vec<(u32, bool)> = (0..sides)
+        .map(|k| {
+            let line = BCurve::Line { start: at(k), end: at((k + 1) % sides) };
+            let (e, along) = asm.add_edge(2 + k as u64, line, [0.0, 1.0], [corners[k], corners[(k + 1) % sides]]).unwrap();
+            (e, along)
+        })
+        .collect();
+    let sphere = BSurface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 };
+    let ball = asm.add_face(1, sphere, vec![Bound::Edges(vec![(circle, !along)])], Some(0), true).unwrap();
+    let plane = BSurface::Plane { origin: [6.0, 0.0, 0.0], u_axis: [0.0, 1.0, 0.0], v_axis: [0.0, 0.0, 1.0] };
+    asm.add_face(2, plane, vec![Bound::Edges(vec![(circle, along)]), Bound::Edges(hole)], Some(0), true).unwrap();
+    (asm, ball as usize)
+}
+
+/// The check that a flat settles the loop's way round only decides whether a face is completed,
+/// so a flat whose exact pcurves can't be made leaves the face as read instead of failing the
+/// pass (#25133). The pcurve maker takes at most 100 000 edge uses on a face (`MAX_USES` in
+/// `solidcore::eval::pcurve`); a hole of 100 001 sides puts the flat past it, and its pcurves
+/// come back `TooLarge`. A flat with a bound on an edge the assembly doesn't have settles
+/// nothing either. The same ball with a square hole is completed, so the check is reached.
+#[test]
+fn a_ball_cut_flat_whose_flat_has_no_pcurves_is_left_as_read() {
+    let shells = vec![vec![(0, true), (1, true)]];
+    let (mut asm, _) = ball_cut_flat(4);
+    assert_eq!(asm.complete_outsides(&shells), Ok(1), "a square hole: the flat settles the loop");
+    let (mut asm, ball) = ball_cut_flat(4);
+    asm.faces[1].loops.push(Bound::Edges(vec![(u32::MAX, true)]));
+    let before = (asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone());
+    assert_eq!(asm.complete_outsides(&shells), Ok(0), "an edge missing on the flat: nothing completed, nothing refused");
+    assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
+    let (mut asm, ball) = ball_cut_flat(100_001);
+    let before = (asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone());
+    assert_eq!(asm.complete_outsides(&shells), Ok(0), "no pcurves on the flat: nothing completed, nothing refused");
+    assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
+}
