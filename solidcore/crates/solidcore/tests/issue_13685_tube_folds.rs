@@ -188,3 +188,39 @@ fn the_ridges_decision_cost() {
         eprintln!("TUBECOST ridge d {d} {r:?} {:?}", start.elapsed());
     }
 }
+
+/// A sphere of radius 5 drilled by a radius-3 cylinder has rim circles at z = +/-4.
+/// Their curvature is 1/3, so a radius-1 tube is regular in every normal direction,
+/// independently of whether the sphere's pcurve normal can be certified.
+#[test]
+fn napkin_ring_rim_tubes_are_regular() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::{create_cylinder, create_sphere};
+    use solidcore::query::tangent_edge::{tube_regularity, TubeRegularity};
+    use solidcore::topology::edgeuse::p1::primary_edgeuse;
+
+    let mut k = Kernel::default();
+    let ball = create_sphere(&mut k, Vec3::ZERO, 5.0).unwrap();
+    let drill = create_cylinder(&mut k, Vec3::new(0.0, 0.0, -6.0), 3.0, 12.0).unwrap();
+    let mut part = boolean_difference(&mut k, ball, drill).unwrap();
+    let mut rims = 0;
+    for edge in part.edge_list().to_vec() {
+        let bx = edge_bounding_box(&k, &part, edge, true).unwrap();
+        if (bx.max().z - bx.min().z).abs() > 1e-6
+            || (bx.max().z.abs() - 4.0).abs() > 1e-6
+        {
+            continue;
+        }
+        rims += 1;
+        let eu = primary_edgeuse(&part, edge).unwrap().unwrap();
+        for outward in [false, true] {
+            assert_eq!(
+                tube_regularity(&k, &mut part, eu, 1.0, outward).unwrap(),
+                TubeRegularity::Regular
+            );
+        }
+    }
+    assert!(rims >= 2, "both rim circles must be checked");
+    let mut grown = outset(&mut k, &mut part, 1.0).unwrap();
+    assert!(sound(&mut grown));
+}
