@@ -1267,8 +1267,8 @@ fn extend_with_nothing_in_the_way_adds_the_line_the_preview_shows() {
     let end = sk.point(sk.resolve_point(&format!("{line}.end")).expect("the line's end")).expect("a point");
     assert!(end.dist(Vec2::new(60.0, 0.0)) < 1e-6, "{end:?}");
 
-    // An end joined to other geometry stays where it is, so the same click adds a new line out to
-    // the preview's end.
+    // An end shared with the next line moves with it, out to the preview's end. The next line's
+    // start is that same point, so it comes along and no second line is added (#25534).
     let mut s = new_sketch();
     let lines = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[10,10]],"connect":false,"infer":false}))["curves"]);
     let sk = sketch(&s);
@@ -1277,17 +1277,18 @@ fn extend_with_nothing_in_the_way_adds_the_line_the_preview_shows() {
     assert!(preview.dist(Vec2::new(60.0, 0.0)) < 1e-9, "{preview:?}");
     run(&mut s, "sketch.extend", json!({"curve": lines[0], "at": [10.0, 0.0]}));
     let sk = sketch(&s);
-    assert_eq!(sk.curves.len(), 3);
-    let added = sk.curves.len() - 1;
-    assert!(sk.shape(added).is_some_and(|sh| sh.dist(Vec2::new(60.0, 0.0)) < 1e-6), "{added}");
-    assert!(sk.shape(ci).is_some_and(|sh| sh.dist(Vec2::new(10.0, 0.0)) < 1e-6), "the line being extended stays put");
+    assert_eq!(sk.curves.len(), 2, "the line itself lengthens");
+    let end = sk.resolve_point(&format!("{}.end", lines[0])).expect("the line's end");
+    assert!(sk.point(end).is_some_and(|p| p.dist(Vec2::new(60.0, 0.0)) < 1e-6), "{:?}", sk.point(end));
+    let bend = sk.resolve_point(&format!("{}.start", lines[1])).expect("the next line's start");
+    assert_eq!(bend, end, "the shared corner moves with the end");
 }
 
 #[test]
 fn line_extend_joins_a_stop_that_is_another_curves_end() {
-    // The end being extended already carries geometry (a horizontal line meets it there), so the
-    // extension is a new line. The first stop on the way is the end of another line: the new line
-    // joins that point instead of refusing or laying a second point over it.
+    // The end being extended is shared with a horizontal stub. The first stop on the way is
+    // another line's end: the shared point moves there and is held to it, instead of a new line
+    // (#25534).
     let mut s = new_sketch();
     let vertical = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[0,45],[15,45]],"connect":false,"infer":false}))["curves"])[0].clone();
     let top = ids(&run(&mut s, "sketch.line", json!({"points":[[0,47],[10,47]],"connect":false,"infer":false}))["curves"])[0].clone();
@@ -1303,9 +1304,14 @@ fn line_extend_joins_a_stop_that_is_another_curves_end() {
     assert!(preview.is_some_and(|q| q.dist(Vec2::new(0.0, 47.0)) < 1e-6), "the preview shows the line to the stop: {preview:?}");
 
     let sk = sketch(&s);
-    assert_eq!(sk.curves.len(), curves + 1, "the extension is a new line");
-    assert_eq!(sk.points.len(), points, "the extension joins the point that is there");
-    assert!(matches!(sk.curves[sk.curves.len() - 1].kind, CurveKind::Line { b, .. } if b == stop), "the new line ends on the existing point");
+    assert_eq!(sk.curves.len(), curves, "the line itself reaches the stop");
+    assert_eq!(sk.points.len(), points, "the end joins the point that is there");
+    let end = sk.resolve_point(&format!("{vertical}.end")).expect("the vertical line's end");
+    assert!(sk.point(end).is_some_and(|p| p.dist(Vec2::new(0.0, 47.0)) < 1e-6), "{:?}", sk.point(end));
+    assert!(
+        sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p, q) == (end, stop) || (p, q) == (stop, end))),
+        "the end is held to the point that was already there"
+    );
 
     // A free end moves onto the point that is there, and is held to it instead of doubling it.
     let mut s = new_sketch();
@@ -1455,6 +1461,64 @@ fn extend_lengthens_a_line_whose_end_is_only_held_on_a_circle() {
 }
 
 #[test]
+fn extend_lengthens_a_line_whose_end_is_coincident_with_another_curves_end() {
+    // #25534: the end is its own point, held coincident with another line's end. Both can move,
+    // so the line reaches the wall and the other end comes with it. No second line.
+    let mut s = new_sketch();
+    let wall = ids(&run(&mut s, "sketch.line", json!({"points":[[20,-10],[20,10]],"connect":false,"infer":false}))["curves"])[0].clone();
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]],"connect":false,"infer":false}))["curves"])[0].clone();
+    let l2 = ids(&run(&mut s, "sketch.line", json!({"points":[[10,0],[10,10]],"connect":false,"infer":false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{l1}.end"), "b": format!("{l2}.start")}));
+    let curves = sketch(&s).curves.len();
+    run(&mut s, "sketch.extend", json!({"curve": l1, "at": [9, 0]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.curves.len(), curves, "no second line");
+    let end = sk.resolve_point(&format!("{l1}.end")).expect("l1's end");
+    let other = sk.resolve_point(&format!("{l2}.start")).expect("l2's start");
+    assert!(sk.point(end).is_some_and(|p| p.dist(Vec2::new(20.0, 0.0)) < 1e-6), "{:?}", sk.point(end));
+    assert!(sk.point(other).is_some_and(|p| p.dist(Vec2::new(20.0, 0.0)) < 1e-6), "the coincident end moves along: {:?}", sk.point(other));
+    let walli = sk.curve_index(&wall).expect("the wall");
+    assert!(
+        sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { p, c } if p == end && c == walli)),
+        "the end is held on the wall"
+    );
+}
+
+#[test]
+fn extend_lengthens_a_line_off_a_fixed_corner_another_curve_keeps() {
+    // #25534: the end is fixed and is also the next line's start. The line reaches the wall.
+    // The fixed point stays, and the other line stays on it.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[20,-10],[20,10]],"connect":false,"infer":false}));
+    let joined = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[10,10]],"connect":false,"infer":false}))["curves"]);
+    let l1 = joined[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [format!("{l1}.end")]}));
+    let before = sketch(&s);
+    let old = before.resolve_point(&format!("{l1}.end")).expect("the shared end");
+    run(&mut s, "sketch.extend", json!({"curve": l1, "at": [9, 0]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.curves.len(), before.curves.len(), "no second line");
+    let end = sk.resolve_point(&format!("{l1}.end")).expect("l1's end");
+    assert!(sk.point(end).is_some_and(|p| p.dist(Vec2::new(20.0, 0.0)) < 1e-6), "{:?}", sk.point(end));
+    assert!(sk.point(old).is_some_and(|p| p.dist(Vec2::new(10.0, 0.0)) < 1e-6) && old != end, "the fixed point stays");
+    let other = sk.curve_index(&joined[1]).expect("the other line");
+    assert!(matches!(sk.curves[other].kind, CurveKind::Line { a, .. } if a == old), "the other line keeps the fixed point");
+}
+
+#[test]
+fn extend_names_the_length_dimension_that_holds_a_shared_end() {
+    // #25534: a length dimension stops the line from lengthening. Extend says so and changes nothing.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[20,-10],[20,10]],"connect":false,"infer":false}));
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[10,10]],"connect":false,"infer":false}))["curves"])[0].clone();
+    run(&mut s, "sketch.dimension", json!({"entities": [l1.clone()], "value": 10}));
+    let before = serde_json::to_value(sketch(&s)).unwrap();
+    let e = s.execute("sketch.extend", &json!({"curve": l1, "at": [9, 0]})).unwrap_err().to_string();
+    assert!(e.contains("length dimension") && e.contains("cannot extend"), "{e}");
+    assert_eq!(serde_json::to_value(sketch(&s)).unwrap(), before, "a refused extend changes nothing");
+}
+
+#[test]
 fn extend_lengthens_a_line_ending_on_a_fixed_point_and_leaves_the_point() {
     // #25266: a line from the origin to a fixed point is itself lengthened; the point stays.
     let mut s = new_sketch();
@@ -1474,23 +1538,22 @@ fn extend_lengthens_a_line_ending_on_a_fixed_point_and_leaves_the_point() {
 
 #[test]
 fn extend_from_a_held_end_is_pinned_to_the_curve_it_stops_on() {
-    // The end being extended carries geometry (another line meets it there), so the extension is
-    // a new line. It stops in the middle of a third curve: the new end point is held on that
-    // curve, as the free-end path holds its end, instead of lying loose over it.
+    // The end being extended is shared with another line. The line itself lengthens to the
+    // middle of a third curve, and that end is held on it (#25534).
     let mut s = new_sketch();
     let both = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[10,10]],"connect":false,"infer":false}))["curves"]);
     let l1 = both[0].clone();
     let wall = ids(&run(&mut s, "sketch.line", json!({"points":[[20,-10],[20,10]],"connect":false,"infer":false}))["curves"])[0].clone();
+    let before = sketch(&s).curves.len();
     run(&mut s, "sketch.extend", json!({"curve": l1, "at": [10,0]}));
     let sk = sketch(&s);
-    assert_eq!(sk.curves.len(), 4, "the held end stays and a new line is added");
-    let new_line = sk.curves.last().expect("the new line");
-    let CurveKind::Line { b, .. } = new_line.kind else { panic!("the new curve is a line: {new_line:?}") };
-    assert!(sk.point(b).is_some_and(|p| p.dist(Vec2::new(20.0, 0.0)) < 1e-6), "the new line stops on the wall: {:?}", sk.point(b));
+    assert_eq!(sk.curves.len(), before, "the shared end moves, so no new line is added");
+    let end = sk.resolve_point(&format!("{l1}.end")).expect("l1's end");
+    assert!(sk.point(end).is_some_and(|p| p.dist(Vec2::new(20.0, 0.0)) < 1e-6), "the line stops on the wall: {:?}", sk.point(end));
     let walli = sk.curve_index(&wall).expect("the wall");
     assert!(
-        sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { p, c } if p == b && c == walli)),
-        "the new end point is held on the curve it stops on"
+        sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { p, c } if p == end && c == walli)),
+        "the end is held on the curve it stops on"
     );
 }
 
@@ -5426,29 +5489,25 @@ fn extend_two_lines_grows_only_the_one_that_does_not_reach() {
 }
 
 #[test]
-fn extend_two_lines_adds_a_line_when_an_end_is_held_by_other_geometry() {
-    // B's end (12,2) is joined to C (to (14,2)): it does not move, so B's growth is a new line from
-    // that end to the point A reaches, (12,0).
+fn extend_two_lines_moves_an_end_shared_with_other_geometry() {
+    // B's end (12,2) is shared with C (to (14,2)). Nothing else holds that point, so B itself
+    // lengthens to where it meets A, (12,0), and C's start comes along (#25534).
     let mut s = new_sketch();
     let a = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[8,0]],"connect":false,"infer":false}))["curves"])[0].clone();
     let bc = ids(&run(&mut s, "sketch.line", json!({"points":[[12,6],[12,2],[14,2]],"connect":false,"infer":false}))["curves"]);
     let b = bc[0].clone();
+    let c = bc[1].clone();
     let before = sketch(&s);
     let (curves, points) = (before.curves.len(), before.points.len());
 
     run(&mut s, "sketch.extend", json!({"curves": [a, b]}));
 
     let sk = sketch(&s);
-    assert_eq!(sk.curves.len(), curves + 1, "the held end gets a new line");
-    assert_eq!(sk.points.len(), points, "the new line joins the point A reaches");
-    assert!(point_at(&sk, &format!("{b}.end")).dist(Vec2::new(12.0, 2.0)) < 1e-9, "the held end does not move");
-    let last = sk.curves.len() - 1;
-    let b_end = sk.resolve_point(&format!("{b}.end"));
-    let a_end = sk.resolve_point(&format!("{a}.end"));
-    assert!(
-        matches!(sk.curves[last].kind, CurveKind::Line { a: from, b: to } if Some(from) == b_end && Some(to) == a_end),
-        "the new line runs from the held end to the point A reaches"
-    );
+    assert_eq!(sk.curves.len(), curves, "the shared end moves, so no new line is added");
+    assert_eq!(sk.points.len(), points, "the end joins the point that is there");
+    assert!(point_at(&sk, &format!("{b}.end")).dist(Vec2::new(12.0, 0.0)) < 1e-6, "B reaches the meeting point");
+    assert!(point_at(&sk, &format!("{a}.end")).dist(Vec2::new(12.0, 0.0)) < 1e-6, "A reaches it");
+    assert!(point_at(&sk, &format!("{c}.start")).dist(Vec2::new(12.0, 0.0)) < 1e-6, "C's start is the same point and moves with B");
 }
 
 #[test]
