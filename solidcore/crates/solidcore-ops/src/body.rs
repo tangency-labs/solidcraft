@@ -37,7 +37,7 @@ use solidcore_convert::brep::{
 use solidcore_record::brep::Brep as Record;
 
 use crate::error::status;
-use crate::session::{measure_body, read_body, read_held, run, with_body};
+use crate::session::{measure_body, read_body, read_held, run, with_body, with_body_proof};
 use crate::split::copies_of;
 use crate::{Error, Result};
 
@@ -149,6 +149,16 @@ impl RayCache {
 pub(crate) struct Proof {
     outward: Option<Outward>,
     primitive: Option<Template>,
+}
+
+impl Proof {
+    /// The proof `outward` alone (a result's, [`finish_proved`]'s), if any.
+    pub(crate) fn proved(outward: Option<Outward>) -> Proof {
+        Proof {
+            outward,
+            primitive: None,
+        }
+    }
 }
 
 /// The proof that a B-rep is valid and faces out ([`valid_and_outward_failure`] answering
@@ -278,6 +288,26 @@ impl BodyGuard<'_> {
         held.outward = None;
         held.primitive = None;
         (&mut held.brep, &mut held.rays)
+    }
+
+    /// The B-rep for an edit that takes the body's proof and template with it
+    /// ([`crate::session::with_body_proof`]): both taken out (so neither stays beside a B-rep
+    /// the edit changes), the kept ray structure dropped, as any mutable access drops them.
+    pub(crate) fn take_proof(&mut self) -> (&mut Brep, Proof) {
+        let held = &mut *self.0;
+        held.rays = None;
+        let proof = Proof {
+            outward: held.outward.take(),
+            primitive: held.primitive.take(),
+        };
+        (&mut held.brep, proof)
+    }
+
+    /// Keeps `proof`: a proof made on the B-rep this body now holds ([`finish_proved`]'s), or
+    /// the proof and template the body held before an edit that left its B-rep as it was.
+    pub(crate) fn keep_proof(&mut self, proof: Proof) {
+        self.0.outward = proof.outward;
+        self.0.primitive = proof.primitive;
     }
 
     /// Whether this body came from a record its caller trusts.
@@ -809,11 +839,19 @@ impl Body {
     ) -> Result<T> {
         let mut out = None;
         let mut refusal = None;
-        with_body(call, self, |k, b| {
+        with_body_proof(call, self, |k, b, proof, kept| {
+            // the record's only edit is the UV trims a face's uses lack, with the tolerance
+            // raises attaching one makes (`create_missing_uv_trim_curves`, as a proof's first
+            // step): where it made none, the B-rep is the one the proof and template stood for,
+            // so the body keeps them and the next operation on it is not made to prove it again
+            let before = RayState::of(b);
             match to_record(k, b) {
                 Ok((record, order)) => out = Some(f(b, record, order)?),
                 Err(Unsupported::Kernel(e)) => return Err(e),
                 Err(e) => refusal = Some(refused(e)),
+            }
+            if RayState::of(b) == before {
+                *kept = proof;
             }
             Ok(())
         })?;

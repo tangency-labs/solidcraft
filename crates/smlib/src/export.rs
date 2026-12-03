@@ -639,6 +639,14 @@ fn trims(flat: View, n_edgeuses: usize) -> Res<Vec<Option<b::Curve2>>> {
         if o < 2 || n < o {
             return Err(invalid("UV trim order"));
         }
+        if n > long_spline::MAX_POINTS {
+            // Longer than the record holds: the trim is left to be computed from its edge on the
+            // face's surface (as an analytic face's is), which the export then checks against it.
+            cv += n;
+            kn += n + o;
+            out.push(None);
+            continue;
+        }
         let pts = cvs.get(2 * cv..2 * (cv + n)).ok_or_else(|| invalid("UV trim points"))?;
         let k = knots.get(kn..kn + n + o).ok_or_else(|| invalid("UV trim knots"))?.to_vec();
         let w = match weights {
@@ -876,6 +884,9 @@ struct Edge {
     reversed: bool,
     /// How SMLib's UV trims of this edge map onto the record's parameter.
     trim_map: TrimMap,
+    /// How far the curve was moved to bring it within the record's size limit, proved by
+    /// [`long_spline`]: added to the edge's tolerance.
+    grown: f64,
 }
 
 /// The schema 4 B-rep of SMLib's flat arrays: mapped, renumbered canonically and validated.
@@ -956,7 +967,16 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
         let start = index(idx(at(flat.i(EDGE_VERTICES), 2 * e, "edge vertices")?, n_vertices, "edge vertex")?)?;
         let end = index(idx(at(flat.i(EDGE_VERTICES), 2 * e + 1, "edge vertices")?, n_vertices, "edge vertex")?)?;
         let reversed = a > z;
+        // A trace with more control points than the record holds is reduced by knot removal, to
+        // within half the edge's tolerance, which its tolerance then grows by. Its ends, at the
+        // edge's interval, are kept where they are.
+        // Half is a chosen share, not a derived bound: the edge's tolerance (`reach`) is grown by the
+        // proved deviation (`grown`, at most `reach / 2`), so it ends at most 1.5 times what SMLib
+        // reported and the reduction can never double it.
+        let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance);
+        let long_spline::Reduced { curve, nurbs, bound: grown } = long_spline::within_cap(curve, nurbs, [a, z], reach / 2.0)?;
         edges.push(Edge {
+            grown,
             curve,
             nurbs,
             interval: if reversed { [z, a] } else { [a, z] },
@@ -1008,7 +1028,8 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                     (true, Some(map), Some(trim)) => {
                         // The edge's points at two of its parameters lie within its tolerance.
                         let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
-                        let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance);
+                        // The curve is the reduced one: within the edge's tolerance grown by the reduction.
+                        let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance) + edge.grown;
                         let evaluator = solidcore_ops::pcurve::EdgePointEval::new(curve);
                         let on_edge = |s: f64, t: f64| match evaluator.as_ref().and_then(|c| Some((c.point(s)?, c.point(t)?))) {
                             Some((p, q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= reach,
@@ -1506,7 +1527,7 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
             curve: edge.curve.clone(),
             interval: edge.interval,
             vertices,
-            tolerance: tolerances.edge(source),
+            tolerance: tolerances.edge(source) + edge.grown,
             uses,
         });
     }
@@ -1903,7 +1924,7 @@ fn pcurves<'a>(
 fn outer_pcurves(face: &Face, outer: &[(u32, bool)], edges: &[Edge], tolerance: f64) -> Res<Vec<b::Curve2>> {
     let geometry = |e: u32| {
         let edge = edges.get(e as usize)?;
-        Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance })
+        Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: tolerance + edge.grown })
     };
     let given = face.given.first().map(std::slice::from_ref).unwrap_or(&[]);
     let curves = pcurves(face.nurbs.as_ref().unwrap_or(&face.surface), face.domain, &[Loop::Edges(outer.to_vec())], given, geometry, tolerance)?;
@@ -1993,6 +2014,8 @@ fn shift(c: &mut b::Curve2, d: usize, by: f64) {
         }),
     }
 }
+
+mod long_spline;
 
 #[cfg(test)]
 mod tests;
