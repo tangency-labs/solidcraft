@@ -4,10 +4,9 @@
 //! it was and `offset` from it. Both bends take their zones from the panels' own material, so the
 //! flat keeps its size.
 
-use solidcore_record::{Vec2, Vec3};
-use solidcraft_develop::JointKind;
-use solidcraft_develop::prelude::*;
+use solidcraft_feature_sheet_metal::JointKind;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::{Vec2, Vec3};
 
 use crate::{DocError, FoldSide, Result, SurfaceSheet};
 
@@ -145,7 +144,7 @@ impl SurfaceSheet {
             folded.places.get(wall_panel).copied().flatten().ok_or_else(|| DocError::Invalid("a panel of the jog has no place".into()))?
         };
         // Across the bend into the wall, in the wall's chart: an anchor's `b` panel lies on the
-        // right of its line ([`solidcraft_develop::Anchor`]).
+        // right of its line ([`solidcraft_feature_sheet_metal::Anchor`]).
         let into = -along.perp();
         let start = from + into * wall;
         let (a2, b2) = (at.point(on(start)), at.point(on(start + along * length)));
