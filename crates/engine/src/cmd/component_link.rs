@@ -2331,8 +2331,33 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     let inputs: Vec<solidcraft_kernel::NativeRecordBody<'_>> =
         record_bodies.iter().map(|(body_name, body)| solidcraft_kernel::NativeRecordBody { name: body_name.clone(), body }).collect();
     let mut feature = solidcraft_io::native_records_import_feature(&name, &inputs, shown).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
-    let mesh_sources: Vec<&solidcraft_doc::ModelBody> = world.bodies.iter().filter(|b| b.body.is_mesh() && linked(b)).collect();
-    let meshes: Vec<MeshData> = mesh_sources.iter().map(|b| super::file::mesh_data(&part.doc, b, &b.mesh())).collect();
+    // Placed bodies already carry indexed triangles in world coordinates. Their display meshes
+    // duplicate shared vertices and have generated normals even when the source has none.
+    let (mesh_sources, meshes): (Vec<_>, Vec<_>) = world
+        .bodies
+        .iter()
+        .filter_map(|body| {
+            let (positions, triangles) = body.body.triangle_mesh()?;
+            if !linked(body) {
+                return None;
+            }
+            let mesh = MeshData {
+                name: body.name.clone(),
+                positions: positions.iter().flat_map(|point| [point.x, point.y, point.z]).collect(),
+                triangles: triangles.iter().flatten().copied().collect(),
+                color: part.doc.body_color(body),
+                corner_normals: body
+                    .body
+                    .triangle_corner_normals()
+                    .unwrap_or_default()
+                    .iter()
+                    .flatten()
+                    .flat_map(|normal| [normal.x, normal.y, normal.z])
+                    .collect(),
+            };
+            Some((body, mesh))
+        })
+        .unzip();
     // Each kept solid and mesh body's component and the frame that takes it from where the design
     // shows it into that component's own frame, in the order its feature builds it (#25326).
     if !source.is_empty() {
@@ -7317,6 +7342,34 @@ mod tests {
         assert_eq!(run(&mut a, "component.update_links", json!({}))["updated"], json!(["board"]));
         assert_eq!(meshes(&a), chip);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_meshes_keep_their_indexed_vertices_and_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("part.sc");
+        let stl = dir.path().join("Chip.stl");
+        std::fs::write(&stl, tetra_stl()).unwrap();
+
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
+        run(&mut source, "file.insert_mesh", json!({"path": stl}));
+        run(&mut source, "occurrence.copy", json!({"component": "Chip", "translate": [30, 0, 0]}));
+        run(&mut source, "file.save", json!({"path": part}));
+
+        let mut assembly = Session::default();
+        let inserted = run(&mut assembly, "component.insert_design", json!({"path": part}));
+        let comp = inserted["component"].as_u64().unwrap();
+        let held = link_meshes(&assembly, comp, assembly.doc.links[&comp].feature);
+        assert_eq!(held.len(), 2);
+        for mesh in held {
+            assert_eq!(mesh.positions.len(), 12, "a tetrahedron has four indexed vertices");
+            assert_eq!(mesh.triangles.len(), 12, "a tetrahedron has four triangles");
+            assert!(mesh.corner_normals.is_empty(), "the STL has no authored corner normals");
+        }
+        let mut starts: Vec<_> = held.iter().map(|mesh| mesh.positions.iter().step_by(3).copied().fold(f64::INFINITY, f64::min)).collect();
+        starts.sort_by(f64::total_cmp);
+        assert_eq!(starts, [0., 30.]);
     }
 
     /// A joint referencing a positional tie-numbered linked face (`F<id>:link:<hash>#<k>`) must
