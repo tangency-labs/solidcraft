@@ -444,8 +444,31 @@ pub struct Conic {
 /// Here `L = R t² + H s²`, `B = (H-R) st`, `N = R s² + H t²`,
 /// and `s²+t² = 1`. Thus `L N - B² = R H`: completing the square gives
 /// the centred constant `R H pn²/L - k0` directly, without a matrix eigensolve.
-#[allow(clippy::many_single_char_names)]
+///
+/// # Errors
+///
+/// As [`plane_section_near`].
 pub fn plane_section(point: Point3, normal: Vec3, q: &BlendQuadric) -> Result<Conic> {
+    plane_section_near(point, normal, q, point)
+}
+
+/// [`plane_section`] anchored near `near`: when `L` is below `EFF_ZERO * dscale` (a
+/// near-parabolic section, e.g. a shallow cone cut parallel to a generator), the small-`L`
+/// linearization expands `(y - pv)^2` around `near` projected onto the plane instead of
+/// around `point`, so the dropped `L y^2` remainder stays local to `near` and does not depend
+/// on where `point` lies in the plane (#25714).
+///
+/// # Errors
+///
+/// [`BlendFailure::SectionNotConic`] when the plane and quadric do not meet in a conic, or
+/// unitisation errors on degenerate directions.
+#[allow(clippy::many_single_char_names)]
+pub fn plane_section_near(
+    point: Point3,
+    normal: Vec3,
+    q: &BlendQuadric,
+    near: Point3,
+) -> Result<Conic> {
     // A rotational quadric has radial coefficient R and axial coefficient H.
     // Use the cutting plane's principal directions: u perpendicular to the
     // quadric's axis, v in the plane containing that axis and the plane normal.
@@ -518,23 +541,22 @@ pub fn plane_section(point: Point3, normal: Vec3, q: &BlendQuadric) -> Result<Co
         ));
     }
     if l1.abs() <= EFF_ZERO * dscale {
-        // F = R (x-pu)^2 + l1 (y-pv)^2 - 2 B pn (y-pv) + N pn^2 - k0.
-        // Expanding (y - pv)^2 = y^2 - 2 pv y + pv^2 about the plane's origin keeps the
-        // constant (l1 pv^2) and linear (-2 l1 pv y) terms so a shallow cone whose apex sits
-        // thousands of millimetres away (large |pv|) does not accumulate |l1| pv^2 from
-        // sub-ULP rounding in l1 (#25714). Only the quadratic remainder l1 y^2 is dropped.
+        // Project `near` onto the plane so the small-l1 linearization expands
+        // `(y - pv)^2 = y^2 - 2 pv y + pv^2` locally around `near`: this keeps the
+        // constant (l1 pv^2) and linear (-2 l1 pv y) terms for a distant cone apex (#25714)
+        // while keeping the dropped remainder `l1 y^2` local to `near` and invariant to
+        // sliding `point` along the plane.
+        let anchor = near - normal * (near - point).dot(normal);
+        let p = q.point - anchor;
+        let (pu, pv, pn) = (p.dot(u), p.dot(v), p.dot(normal));
         let linear = coupling * pn;
-        let l1_pv = if l1 == 0.0 { 0.0 } else { l1 * pv };
-        let linear_eff = linear + l1_pv;
         // `linear` is a length (a dimensionless coefficient times `pn`), `dscale` a
         // dimensionless one. The rounding of `linear` is that of `coupling * pn`, so the
-        // bound is relative to `pn` and the quadric's radius, not to where the plane's
-        // origin lies within the plane (`pu`, `pv`): sliding it along the plane leaves
-        // the section, and so its kind, unchanged.
+        // bound is relative to `pn` and the quadric's radius, not to where `point` lies
+        // within the plane (`pu`, `pv`): sliding it along the plane leaves the section,
+        // and so its kind, unchanged.
         let extent = max2(pn.abs(), k0.sqrt());
-        if linear.abs() <= EFF_ZERO * dscale * extent
-            || linear_eff.abs() <= EFF_ZERO * dscale * extent
-        {
+        if linear.abs() <= EFF_ZERO * dscale * extent {
             // R x^2 + (N pn^2 - k0) = 0: no real roots, or one/two lines.
             let constant = (radial * s * s + axial * t * t) * pn * pn - k0;
             let discriminant = -4.0 * radial * constant;
@@ -552,11 +574,17 @@ pub fn plane_section(point: Point3, normal: Vec3, q: &BlendQuadric) -> Result<Co
                 },
             ));
         }
+        let l1_pv = if l1 == 0.0 { 0.0 } else { l1 * pv };
+        let (linear_eff, l1_pv_sq) = if (linear + l1_pv).abs() > 0.5 * linear.abs() {
+            (linear + l1_pv, l1_pv * pv)
+        } else {
+            (linear, 0.0)
+        };
         let normal_coefficient = radial * s * s + axial * t * t;
-        let vertex = pv + (normal_coefficient * pn * pn - k0 - l1_pv * pv) / (2.0 * linear_eff);
+        let vertex = pv + (normal_coefficient * pn * pn - k0 - l1_pv_sq) / (2.0 * linear_eff);
         return Ok(Conic {
             kind: ConicKind::Parabola,
-            c: point + u * pu + v * vertex,
+            c: anchor + u * pu + v * vertex,
             a1: v * (radial / (2.0 * linear_eff)),
             a2: u,
             branch: 1.0,
@@ -1811,6 +1839,48 @@ mod tests {
                 curve_on_quadrics(&spine, &[plane_q.implicit(), cone.implicit()]).unwrap(),
                 "parabola spine off shallow {deg}° cone offset"
             );
+
+            // Moving the plane's stored origin far from the traced section along either
+            // in-plane axis must leave `plane_section_near` on both quadrics.
+            let in_plane_v = Vec3::new(-det::sin(alpha), det::cos(alpha), 0.0)
+                .unitize()
+                .unwrap();
+            let in_plane_u = plane_normal.cross(in_plane_v).unitize().unwrap();
+            for &(su, sv) in &[
+                (100_000.0_f64, 0.0),
+                (0.0, 100_000.0),
+                (-100_000.0, -100_000.0),
+            ] {
+                let far_point = plane_point + in_plane_u * su + in_plane_v * sv;
+                let far_conic =
+                    plane_section_near(far_point, plane_normal, &cone, plane_point).unwrap();
+                assert_eq!(far_conic.kind, ConicKind::Parabola);
+                let ft0 = conic_param(&far_conic, plane_point);
+                let fseg = conic_segment(&far_conic, ft0 - 2.0, ft0 + 2.0);
+                let [fm0, fm1, fm2] = &fseg.m.a;
+                let fcps: Vec<Point3> = (0..=2)
+                    .map(|i| {
+                        let w = at(&fseg.w, i);
+                        Point3::new(at(fm0, i) / w, at(fm1, i) / w, at(fm2, i) / w)
+                    })
+                    .collect();
+                let far_spine = BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 3,
+                    degree: 2,
+                    control_points: &fcps,
+                    form: BSplineCurveForm::Unspecified,
+                    knot_multiplicities: &[3, 3],
+                    knots: &[0.0, 1.0],
+                    knot_type: KnotType::PiecewiseBezierKnots,
+                    weights: Some(&fseg.w),
+                    trim: None,
+                })
+                .unwrap();
+                assert!(
+                    curve_on_quadrics(&far_spine, &[plane_q.implicit(), cone.implicit()]).unwrap(),
+                    "parabola spine off shallow {deg}° cone with plane origin shifted ({su}, {sv})"
+                );
+            }
         }
     }
 
