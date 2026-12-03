@@ -347,8 +347,8 @@ S3–S5 or change the existing refusal for exactly meeting planes.
 
 The executive also takes out a face whose offset is empty because its neighbours' offsets
 overtake it (a face eliminated by the offset, one of the changes of topology a shell meets
-[6]), for one shape so far
-(`offset_executive/empty_lens.rs`): a face of one loop of two edges (a lens, such as a notch's
+[6]), for two shapes so far.
+The first (`offset_executive/empty_lens.rs`) is a face of one loop of two edges (a lens, such as a notch's
 ceiling where it breaks out through a curved wall), each edge shared with one other face, its
 two vertices of those three faces only. Its offset is bounded by the two curves its neighbours'
 offsets cut on it, which meet at the offsets of its two vertices; where neither curve's trim
@@ -358,6 +358,28 @@ faces' extensions and the region between them is empty. The lens's offset faces 
 and its two edges' offsets on the neighbours mated across it, as a collapsed round's are: the
 neighbours' offsets meet directly where the lens was, the edges between them at its two
 vertices running on into each other along one curve.
+
+The second shape is a plane strip between two plane faces, a chamfer
+(`offset_executive/eliminated_strip.rs`): a plane face of one loop of four edges, two opposite
+edges of it (its rails) convex and on two plane faces N1 and N2 that both move and are not
+parallel, the three planes parallel to one direction. Its inset is the part of its plane between
+the lines its neighbours' insets cut on it, which move towards each other at a constant rate:
+the edge event of a straight skeleton's wavefront [14]. With unit outward normals
+n = a n1 + b n2, a and b both positive (n between n1 and n2: the ridge of N1 and N2 is outside
+the strip, as for a chamfer, not on the far side of the body, as for a base between two flanks
+leaning together), the ridge N1' ∩ N2' stands
+h(d) = a n1 · (o1 − o) + b n2 · (o2 − o) − d (a + b − 1) outside the strip's inset (o, o1, o2
+points of the three planes), and the strip is eliminated where h(d) is at most the body's
+tolerance, so that the cavity passes the strip's inset by no more than that: for a chamfer of c
+between faces at a right angle, from d = c / (2 − √2). It runs in an inset that extends its
+convex edges (a shell, an inward solid offset), not in a local operation or a rounded offset.
+This is decided from the three planes before any face is offset. The strip
+then joins the collapsed faces: it gets no offset face, its rails are mated across it as a
+collapsed round's tangent edges are, and its end edges are squeezed out, so N1' and N2' meet in
+the edge they would have had without the chamfer
+(`a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity`,
+`solidcore-ops/src/offset/tests.rs`). Between parallel faces (a rib's top) there is no such
+edge, and that event is the walls meeting across the rib.
 
 ### 5.2 Mitres and the reach, as they run today
 
