@@ -1,0 +1,21 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-weld"
+description = "SolidCraft welds: weld symbol marks and their drawing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+solidcraft-math = { workspace = true }
+cad-values = { workspace = true }
+serde = { workspace = true }
+solidcraft-geom = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

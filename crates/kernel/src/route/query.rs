@@ -190,6 +190,14 @@ impl FaceSurface {
     }
 }
 
+/// Whether face `face` of `record` has a NURBS form that turns its normal against the face's own
+/// (a shell's side is then read `forward != turns`). `Some(false)` without a form; `None` where
+/// the form does not evaluate or the record has no such face.
+#[must_use]
+pub fn face_form_turns(record: &Brep, face: usize) -> Option<bool> {
+    kernel().face_form_turns(record.faces.get(face)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
