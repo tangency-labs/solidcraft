@@ -2998,7 +2998,9 @@ fn between_faces<O: ClassObject + SolutionObject>(
 /// value stands. Where the point lies on the other side of the surface by more than `tol`
 /// (solidcraft#16806), the curve has come back through the surface before the model's deepest
 /// point: the point is not in the dip, and the dip is measured between the crossing and that
-/// point instead ([`dip_between`]), as deep as the curve gets under the surface there. The
+/// point instead ([`dip_between`]), as deep as the curve gets under the surface there (where
+/// a point between is not measured, the crossing reads as a touch, as before: the model's
+/// value is known to be wrong there). The
 /// offset edge along a loft's rim against the offset of the next wall, tangent to it at the
 /// rim, crosses on a cubic, three times within 0.1: it is 2.4e-5 under the surface before it
 /// comes back and runs on, 1e-4 past it where the model put a dip of 8e-5, and passes
@@ -3109,10 +3111,10 @@ fn passes_through(
         } else {
             // over the surface by more than `tol` where the model put the deepest point: the
             // curve is back through the surface before it, and the dip lies between the two
+            // (where a point between is not measured, the crossing reads as a touch, as it
+            // did before the dip was measured: the model is known to be wrong here)
             let shallow = |d: f64| within_contact_tol(d, tol, size);
-            if let Some(measured) = dip_between(t, t_dip, shallow, &under_at)? {
-                depth = measured;
-            }
+            depth = dip_between(t, t_dip, shallow, &under_at)?.unwrap_or(0.0);
         }
     }
     Ok(!within_contact_tol(depth, tol, size))
