@@ -36,8 +36,8 @@ fn too_close(a: [f64; 2], b: [f64; 2], min_step: f64) -> bool {
     Vec2::from_array(a).distance(Vec2::from_array(b)) < min_step
 }
 
-/// Most flattened paths can be borrowed. When points coincide, compare every following
-/// point with the last one kept, not with a point that was dropped.
+/// Most flattened paths can be borrowed. When points coincide, use the last retained
+/// point as the reference for each point that follows.
 fn distinct_points(points: &[[f64; 2]], min_step: f64) -> Cow<'_, [[f64; 2]]> {
     let Some(repeat) = points.windows(2).position(|pair| too_close(pair[0], pair[1], min_step)) else {
         return Cow::Borrowed(points);
