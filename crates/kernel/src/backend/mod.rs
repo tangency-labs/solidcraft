@@ -11,28 +11,29 @@ use solidcore_record::brep::Brep;
 use solidcraft_kernel_api::{Backend, BackendError, BackendId, ExactBody, ExactExported, Exported, OpKind, Support};
 
 mod affine;
-mod cell_grid;
 mod curves;
-mod develop;
+mod developables;
 mod dxf;
-mod exchange;
-mod frames;
+pub(crate) mod exchange;
+mod foot_blend;
 mod hatch;
-mod hole_stacks;
+mod lines;
 mod mesh;
 mod modelling;
 #[cfg(feature = "backend-occt")]
 mod occt;
 mod planar;
 mod points;
+mod probe;
 mod profiles;
 mod projection;
 mod query;
+mod regions;
 mod runtime;
 mod sections;
-mod shaft_spline;
 mod tessellate;
-mod tube_cope;
+mod threads;
+mod topology;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -94,11 +95,13 @@ impl From<KernelError> for BackendError {
             }
             KernelError::Internal(m) => BackendError::Internal(m),
             KernelError::Failed(m) => BackendError::Failed(m),
+            KernelError::Wrapper { call, error, note } => BackendError::Failed(crate::wrapper_words(&call, &error, &note)),
             // The words after "the operation failed: ", so the way back reads the same.
             KernelError::Lip(r) => BackendError::Failed(format!("raising a band: {r}")),
             KernelError::Repair(r) => BackendError::Failed(r.to_string()),
             KernelError::Heal(h) => BackendError::Failed(h.to_string()),
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
+            KernelError::WallFolds { op, largest } => BackendError::Invalid(crate::fold_words(&op, &largest)),
         }
     }
 }

@@ -157,14 +157,14 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
     // Target: point cloud OR mesh occurrence(s)
     if let Some(cid) = form.target_cloud {
         if !app.session.doc.point_clouds.iter().any(|c| c.id == cid) {
-            return Err(solidcraft_ui_text::tr("scan_align.err_pick_target").to_string());
+            return Err(tr!("scan_align.err_pick_target").to_string());
         }
         p["cloud"] = json!(cid);
     } else {
         let items = d.inputs.first().map_or(&[][..], |i| i.items.as_slice());
         let paths = occurrence_paths(&app.session, items);
         if paths.is_empty() {
-            return Err(solidcraft_ui_text::tr("scan_align.err_pick_target").to_string());
+            return Err(tr!("scan_align.err_pick_target").to_string());
         }
         p["paths"] = json!(paths);
     }
@@ -173,13 +173,13 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
     let base = plane_idx(form);
     let plane_items = d.inputs.get(base).map_or(&[][..], |i| i.items.as_slice());
     if plane_items.is_empty() {
-        return Err(solidcraft_ui_text::tr("scan_align.err_need_plane").to_string());
+        return Err(tr!("scan_align.err_need_plane").to_string());
     }
     if plane_items.len() == 1 {
         match &plane_items[0] {
             Sel::Plane { name } => p["plane"] = json!(name),
             Sel::Face { point, .. } => p["plane"] = json!({"face": [point.x, point.y, point.z]}),
-            _ => return Err(solidcraft_ui_text::tr("scan_align.err_need_three_points").to_string()),
+            _ => return Err(tr!("scan_align.err_need_three_points").to_string()),
         }
     } else {
         let mut pts = Vec::with_capacity(plane_items.len());
@@ -189,7 +189,7 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
             }
         }
         if pts.len() < 3 {
-            return Err(solidcraft_ui_text::tr("scan_align.err_need_three_points").to_string());
+            return Err(tr!("scan_align.err_need_three_points").to_string());
         }
         p["plane"] = json!({"points": pts});
     }
@@ -197,28 +197,28 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
     // Secondary direction (existing axis OR 2 distinct points OR straight edge)
     let dir_items = d.inputs.get(base + 1).map_or(&[][..], |i| i.items.as_slice());
     if dir_items.is_empty() {
-        return Err(solidcraft_ui_text::tr("scan_align.err_need_direction").to_string());
+        return Err(tr!("scan_align.err_need_direction").to_string());
     }
     if dir_items.len() == 1 {
         match &dir_items[0] {
             Sel::Axis { name } => p["direction"] = json!(name),
             Sel::Edge { point, .. } => p["direction"] = json!({"edge": [point.x, point.y, point.z]}),
             _ => {
-                return Err(solidcraft_ui_text::tr("scan_align.err_need_two_dir_points").to_string());
+                return Err(tr!("scan_align.err_need_two_dir_points").to_string());
             }
         }
     } else {
-        let a = sel_point(app, &dir_items[0]).ok_or_else(|| solidcraft_ui_text::tr("scan_align.err_need_two_dir_points").to_string())?;
-        let b = sel_point(app, &dir_items[1]).ok_or_else(|| solidcraft_ui_text::tr("scan_align.err_need_two_dir_points").to_string())?;
+        let a = sel_point(app, &dir_items[0]).ok_or_else(|| tr!("scan_align.err_need_two_dir_points").to_string())?;
+        let b = sel_point(app, &dir_items[1]).ok_or_else(|| tr!("scan_align.err_need_two_dir_points").to_string())?;
         p["direction"] = json!({"from": a, "to": b});
     }
 
     // Explicit origin point
     let origin_items = d.inputs.get(base + 2).map_or(&[][..], |i| i.items.as_slice());
     let Some(first_origin) = origin_items.first() else {
-        return Err(solidcraft_ui_text::tr("scan_align.err_need_origin").to_string());
+        return Err(tr!("scan_align.err_need_origin").to_string());
     };
-    let origin_pt = sel_point(app, first_origin).ok_or_else(|| solidcraft_ui_text::tr("scan_align.err_need_origin").to_string())?;
+    let origin_pt = sel_point(app, first_origin).ok_or_else(|| tr!("scan_align.err_need_origin").to_string())?;
     p["origin"] = json!(origin_pt);
 
     Ok(p)
@@ -291,11 +291,11 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
     for c in &app.session.doc.point_clouds {
         choices.push((Some(c.id), c.name.clone()));
     }
-    choices.push((None, solidcraft_ui_text::tr("scan_align.target_mesh_occurrences").to_string()));
+    choices.push((None, tr!("scan_align.target_mesh_occurrences").to_string()));
     let selected_idx = choices.iter().position(|(id, _)| *id == form_box.target_cloud).unwrap_or(choices.len().saturating_sub(1));
     let labels: Vec<&str> = choices.iter().map(|(_, s)| s.as_str()).collect();
     let mut picked = selected_idx;
-    ui_kit::choice_row(ui, solidcraft_ui_text::tr("scan_align.target_label"), "scan_align_target", &mut picked, &labels);
+    ui_kit::choice_row(ui, tr!("scan_align.target_label"), "scan_align_target", &mut picked, &labels);
     if let Some((next_cloud, _)) = choices.get(picked)
         && *next_cloud != form_box.target_cloud
     {
@@ -305,7 +305,7 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
 
     // 2. Target frame selector: World Origin (XY), XZ, YZ, or any construction plane.
     let mut frames: Vec<(String, String)> =
-        vec![("world".into(), solidcraft_ui_text::tr("scan_align.frame_world").to_string()), ("XZ".into(), "XZ".into()), ("YZ".into(), "YZ".into())];
+        vec![("world".into(), tr!("scan_align.frame_world").to_string()), ("XZ".into(), "XZ".into()), ("YZ".into(), "YZ".into())];
     let st = crate::open_meshing::shown_world(app);
     for c in &st.construct {
         if matches!(c.geom, ConstructGeom::Plane(_)) && !frames.iter().any(|(k, _)| *k == c.name) {
@@ -315,14 +315,14 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
     let frame_idx = frames.iter().position(|(k, _)| *k == form_box.target_frame).unwrap_or(0);
     let frame_labels: Vec<&str> = frames.iter().map(|(_, l)| l.as_str()).collect();
     let mut picked_frame = frame_idx;
-    ui_kit::choice_row(ui, solidcraft_ui_text::tr("scan_align.target_frame_label"), "scan_align_frame", &mut picked_frame, &frame_labels);
+    ui_kit::choice_row(ui, tr!("scan_align.target_frame_label"), "scan_align_frame", &mut picked_frame, &frame_labels);
     if let Some((k, _)) = frames.get(picked_frame) {
         form_box.target_frame.clone_from(k);
     }
 
     // 3. Axis reversal checkboxes (keep right-handed det = +1).
-    let flip_n_lbl = solidcraft_ui_text::tr("scan_align.flip_normal");
-    let flip_d_lbl = solidcraft_ui_text::tr("scan_align.flip_direction");
+    let flip_n_lbl = tr!("scan_align.flip_normal");
+    let flip_d_lbl = tr!("scan_align.flip_direction");
     ui_kit::options(ui, "scan_align_options", &mut [(flip_n_lbl, &mut form_box.flip_normal), (flip_d_lbl, &mut form_box.flip_direction)]);
 
     // 4. Sync input rows if target kind changed, then evaluate cached non-mutating preview.
@@ -341,29 +341,26 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
     let t = Tokens::get();
     let Kind::ScanAlign(form_box) = &d.kind else { return };
     if form_box.target_cloud.is_none() && crate::dialogs::align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
-        ui.add(egui::Label::new(RichText::new(solidcraft_ui_text::tr("scan_align.shared_warning")).color(t.warning).size(t.font_small)).wrap());
+        ui.add(egui::Label::new(RichText::new(tr!("scan_align.shared_warning")).color(t.warning).size(t.font_small)).wrap());
     }
 
     match form_box.cached.as_ref().map(|(_, r)| r) {
         Some(Ok(sol)) => {
             let moved = sol.moved_names.join(", ");
-            ui_kit::status_line(ui, &solidcraft_ui_text::format("scan_align.will_move", &[("names", &moved)]), ui_kit::StatusTone::Dim);
+            ui_kit::status_line(ui, &tr!("scan_align.will_move", names = &moved), ui_kit::StatusTone::Dim);
             if sol.plane.sample_count >= 3 {
                 let rms = crate::length_input::model_drag(&app.session.doc, sol.plane.rms_residual_mm, 0.001, 3);
                 let max = crate::length_input::model_drag(&app.session.doc, sol.plane.max_abs_residual_mm, 0.001, 3);
                 let tone = if sol.plane.is_planar { ui_kit::StatusTone::Dim } else { ui_kit::StatusTone::Warning };
                 ui_kit::status_line(
                     ui,
-                    &solidcraft_ui_text::format(
-                        "scan_align.plane_residuals",
-                        &[("count", &sol.plane.sample_count.to_string()), ("rms", &rms), ("max", &max)],
-                    ),
+                    &tr!("scan_align.plane_residuals", count = &sol.plane.sample_count.to_string(), rms = &rms, max = &max),
                     tone,
                 );
             }
             if sol.origin.off_plane_distance_mm > 1e-4 {
                 let off = crate::length_input::model_drag(&app.session.doc, sol.origin.off_plane_distance_mm, 0.001, 3);
-                ui_kit::status_line(ui, &solidcraft_ui_text::format("scan_align.origin_projected", &[("offset", &off)]), ui_kit::StatusTone::Dim);
+                ui_kit::status_line(ui, &tr!("scan_align.origin_projected", offset = &off), ui_kit::StatusTone::Dim);
             }
         }
         Some(Err(msg)) => {

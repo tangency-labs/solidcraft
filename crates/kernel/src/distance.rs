@@ -142,7 +142,7 @@ impl<'a> DistanceShape<'a> {
         let distances = body
             .face_distances(order, face as usize, &[[p.x, p.y, p.z]])
             .map_err(|e| crate::KernelError::Failed(format!("body distance: trimmed face: {e}")))?;
-        let tiny = (1e-9 * self.body.size().max(1.0)).max(self.body.record().tolerance);
+        let tiny = (1e-9 * self.body.size().max(1.0)).max(self.body.tolerance());
         Ok(distances.first().copied().flatten().is_some_and(|d| d <= tiny))
     }
 
@@ -375,7 +375,7 @@ fn away_from_boundary(p: Vec3, body: &Body) -> Result<bool> {
     if faces.is_empty() {
         return Ok(false);
     }
-    let tol = (body.record().tolerance * 4.0).max(body.size() * 1e-7).max(1e-6);
+    let tol = (body.tolerance() * 4.0).max(body.size() * 1e-7).max(1e-6);
     Ok(point_closest(p, body, Members::Faces(&faces))?.is_some_and(|d| d.distance > tol))
 }
 

@@ -698,6 +698,10 @@ pub struct SheetPerforation {
     /// edges, on a grid that starts from their bounding box. None: the whole flat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<Vec<Region2>>,
+    /// The holes are cut into the solid too (`cut: model`), each that lies on a flat panel clear of
+    /// every bend's zone; the others stay in the flat pattern and the measured mass only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model: bool,
 }
 
 /// The mounting hole of press-in hardware (a self-clinching nut, stud or standoff) in the flat
@@ -834,11 +838,29 @@ pub fn split_sheet_face_name(name: &str) -> Option<(&str, &str)> {
 /// from surfaces (#6748), the model's name for the edge of its body at a free edge of the sheet
 /// (`<face A>|<face B>`, #7990), as every feature's edges are named.
 pub fn sheet_edge_names(st: &crate::ModelState, pts: &[Vec3]) -> Vec<String> {
+    sheet_edge_names_in(st, pts, |_| true)
+}
+
+/// Persistent names of free sheet edges at `pts`, restricted to `body` when named, else preferring
+/// sheets owned by `owner` before any subcomponent within `owner` (#25467). Sheets outside `owner`
+/// (hidden or inactive sibling/parent components) never match.
+pub fn sheet_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body: &Option<crate::BodyName>, owner: u64, pts: &[Vec3]) -> Vec<String> {
+    if let Some(name) = body {
+        return sheet_edge_names_in(st, pts, |s| &s.body == name);
+    }
+    let exact = sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.model_body_component(b) == owner));
+    if exact.iter().any(|n| !n.is_empty()) {
+        return exact;
+    }
+    sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.component_within(doc.model_body_component(b), owner)))
+}
+
+fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Vec<String> {
     pts.iter()
         .map(|p| {
             st.surface_sheets
                 .iter()
-                .filter(|s| !s.unfolded)
+                .filter(|s| !s.unfolded && allowed(s))
                 .find_map(|s| {
                     s.free_edge_at(*p).ok().flatten()?;
                     let b = st.body(&s.body)?;
@@ -1315,6 +1337,7 @@ mod tests {
                 square,
                 from_right,
                 outline: with_outline.then(|| outline.clone()),
+                model: false,
             };
             let got = perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);
             let want = ref_perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);

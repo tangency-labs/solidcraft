@@ -8,9 +8,9 @@
 //! face's surface; a sketch curve is one patch per segment swept along the direction (a line a
 //! plane strip, an arc swept square to its sketch a cylinder strip, any other segment its exact
 //! rational Bézier extruded), an open curve's ends continued by lines past the body. SMLib cuts
-//! the faces where the patches meet them ([`solidcraft_smlib::Brep::split_faces`]), its own
+//! the faces where the patches meet them ([`solidcore_ops::isolated::Brep::split_faces`]), its own
 //! intersection curves trimmed to each face, and slices a body with one patch
-//! ([`solidcraft_smlib::Brep::split_body`]); the history is SMLib's own.
+//! ([`solidcore_ops::isolated::Brep::split_body`]); the history is SMLib's own.
 //!
 //! Which side of a tool a point is on is its offset along the normal of the nearest patch
 //! ([`ToolSide`]): each patch's surface is prepared once (its projection grid kept), never per
@@ -752,21 +752,26 @@ pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usi
 }
 
 /// SMLib's surfaces of the tool's patches, in the tool's order, each reaching past `reach`.
-fn smlib_tools(groups: &[Vec<Patch>], reach: &Aabb3) -> Result<Vec<solidcraft_smlib::ssi::Surface>> {
+fn smlib_tools(groups: &[Vec<Patch>], reach: &Aabb3) -> Result<Vec<solidcore_ops::isolated::ssi::Surface>> {
     let mut out = Vec::new();
     for p in groups.iter().flatten() {
         let b = p.bounded(reach)?;
         if b.domain.iter().any(|r| !(r[0] < r[1])) {
             continue;
         }
-        out.push(solidcraft_smlib::ssi::Surface::from_record(&b.surface, b.domain).map_err(|e| failed("split tool", e))?);
+        out.push(solidcore_ops::isolated::ssi::Surface::from_record(&b.surface, b.domain).map_err(|e| failed("split tool", e))?);
     }
     Ok(out)
 }
 
 /// A result checked by SMLib and brought back with its history over `[body]`.
-pub(crate) fn brought_back(name: &str, body: &Body, ob: &solidcraft_smlib::history::Order, r: &solidcraft_smlib::Brep) -> Result<(Body, History)> {
-    let check = r.check(solidcraft_smlib::CheckLevel::All).map_err(|e| failed(name, e))?;
+pub(crate) fn brought_back(
+    name: &str,
+    body: &Body,
+    ob: &solidcore_ops::isolated::history::Order,
+    r: &solidcore_ops::isolated::Brep,
+) -> Result<(Body, History)> {
+    let check = r.check(solidcore_ops::isolated::CheckLevel::All).map_err(|e| failed(name, e))?;
     if !check.is_valid() {
         return Err(failed(name, format!("SMLib's check refuses the result: {check}")));
     }
@@ -778,7 +783,7 @@ pub(crate) fn brought_back(name: &str, body: &Body, ob: &solidcraft_smlib::histo
 }
 
 /// `body` in SMLib, tagged as operand 0, with its record's order.
-pub(crate) fn tagged(name: &str, body: &Body) -> Result<(solidcraft_smlib::Brep, solidcraft_smlib::history::Order)> {
+pub(crate) fn tagged(name: &str, body: &Body) -> Result<(solidcore_ops::isolated::Brep, solidcore_ops::isolated::history::Order)> {
     let (sb, ob) = crate::native::smlib_body_ordered(body)?;
     let ob = ob.ok_or_else(|| failed(name, "SMLib numbers the body's faces unlike its record"))?;
     Ok((sb.tagged(0).map_err(|e| failed(name, e))?, ob))
@@ -830,10 +835,10 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
             .map(|f| if ob.faces.is_empty() { Some(*f) } else { ob.faces.iter().position(|c| c == f) })
             .collect::<Option<_>>()
             .ok_or_else(|| failed(NAME, "a listed face is not in SMLib's body"))?;
-        let refs: Vec<&solidcraft_smlib::ssi::Surface> = tools.iter().collect();
+        let refs: Vec<&solidcore_ops::isolated::ssi::Surface> = tools.iter().collect();
         let (r, made) = sb
             .split_faces(&at, &refs)
-            .map_err(|e| if matches!(e, solidcraft_smlib::Error::ToolStopsShort) { stops_short(tool) } else { failed(NAME, e) })?
+            .map_err(|e| if matches!(e, solidcore_ops::isolated::Error::ToolStopsShort) { stops_short(tool) } else { failed(NAME, e) })?
             .ok_or_else(missed)?;
         let (out, h) = brought_back(NAME, body, &ob, &r)?;
         let map = h
@@ -867,7 +872,8 @@ fn stops_short(tool: &SplitTool) -> KernelError {
 /// The edges of `split` that no edge of the body was before (its split lines), as polylines
 /// through their exact points.
 fn new_lines(split: &Body, h: &History) -> Result<Vec<Vec<Vec3>>> {
-    let record = split.record();
+    // The split's own record (solidcore's form of the body it made).
+    let record = split.kernel_record();
     let mut out = Vec::new();
     for (e, prov) in record.edges.iter().zip(&h.edges) {
         if prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })) {
@@ -1017,14 +1023,14 @@ pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, near: Vec3
     let mut out = Vec::new();
     let travel = if far > start { n } else { n * -1.0 };
     for part in split_at_facing_side(tool, target, face, near, travel)? {
-        let own = part.record().tolerance;
+        let own = part.tolerance();
         let cut = solidcore_ops::cap::PrismCut {
             origin: a3(plane.origin),
             normal: a3(n),
             start,
             far,
             cap_tolerance: own.min(0.25 * (far - start).abs()),
-            section_tolerance: own.max(target.record().tolerance),
+            section_tolerance: own.max(target.tolerance()),
         };
         let planar: Vec<_> = (0..part.face_count())
             .filter_map(|i| part.planar_face(i))
@@ -1107,7 +1113,7 @@ pub fn face_split_extended(tool: &Body, target: &Body, face: usize, plane: &Plan
 /// cap there), by the body's own tolerance never over a quarter of `span`
 /// ([`solidcore_ops::cap::is_square_plane_at_height`]).
 pub fn has_cap_at(body: &Body, plane: &Plane, height: f64, span: f64) -> bool {
-    let tol = body.record().tolerance.min(0.25 * span.abs());
+    let tol = body.tolerance().min(0.25 * span.abs());
     let n = a3(plane.normal());
     (0..body.face_count())
         .filter_map(|i| body.planar_face(i))
@@ -1142,7 +1148,9 @@ const SPLIT_BODY: &str = "split body";
 fn sliced(
     body: &Body,
     flip: bool,
-    cut: impl FnOnce(&solidcraft_smlib::Brep) -> solidcraft_smlib::Result<Option<(solidcraft_smlib::Brep, solidcraft_smlib::Brep)>>,
+    cut: impl FnOnce(
+        &solidcore_ops::isolated::Brep,
+    ) -> solidcore_ops::isolated::Result<Option<(solidcore_ops::isolated::Brep, solidcore_ops::isolated::Brep)>>,
 ) -> Result<Vec<Body>> {
     let counts = record::counts(&[body]);
     let whole = || crate::boolean_record::operand(body, 0, &counts);
@@ -1242,7 +1250,7 @@ fn whole_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
 
 /// `body` cut in two by the faces `faces` of the surface body `sheet` as they are (a smooth sheet
 /// of several faces, or a whole one, bounded where they end), its sides those of `sheet`'s face
-/// `face`: SMLib's slice by the sheet ([`solidcraft_smlib::Brep::split_body_by_sheet`]). A sheet that does not
+/// `face`: SMLib's slice by the sheet ([`solidcore_ops::isolated::Brep::split_body_by_sheet`]). A sheet that does not
 /// cross the body cuts nothing.
 fn split_by_sheet(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Result<Vec<Body>> {
     let picked: Vec<(usize, bool)> = faces.iter().map(|f| (*f, false)).collect();

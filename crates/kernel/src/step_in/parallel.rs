@@ -1,6 +1,7 @@
 //! Bounded desktop preparation of independent imported bodies, collected in file order.
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
+use super::p21::{Entity, Param};
 use super::{Body, Exchange, IDENTITY, KernelError, M4, Units};
 
 pub(super) struct Job {
@@ -72,6 +73,221 @@ pub(super) fn workers() -> usize {
     }
 }
 
+/// Control-point weight of a B-spline curve entity (simple or complex), or 0 for other curves.
+fn bspline_curve_weight(ex: &Exchange, e: &Entity) -> u64 {
+    const MAX_CURVE_NESTING: usize = 32;
+    let mut target = e;
+    for _ in 0..MAX_CURVE_NESTING {
+        if target.is_complex() {
+            break;
+        }
+        match target.name() {
+            "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "BOUNDED_SURFACE_CURVE" | "TRIMMED_CURVE" => {
+                let Some(next) = target.params().get(1).and_then(Param::as_ref_id).and_then(|id| ex.get(id)) else {
+                    break;
+                };
+                target = next;
+            }
+            _ => break,
+        }
+    }
+    let pts = if target.is_complex() {
+        target.record("B_SPLINE_CURVE").and_then(|r| r.get(1)).and_then(Param::as_list)
+    } else if matches!(
+        target.name(),
+        "B_SPLINE_CURVE" | "B_SPLINE_CURVE_WITH_KNOTS" | "BEZIER_CURVE" | "UNIFORM_CURVE" | "QUASI_UNIFORM_CURVE" | "RATIONAL_B_SPLINE_CURVE"
+    ) {
+        target.params().get(2).and_then(Param::as_list)
+    } else {
+        None
+    };
+    pts.map_or(0, |list| (list.len() as u64).saturating_mul(4))
+}
+
+/// Control-point weight of a B-spline surface entity (simple or complex), or 0 for other surfaces.
+fn bspline_surface_weight(e: &Entity, steps: &mut usize, max_walk: usize) -> u64 {
+    let rows = if e.is_complex() {
+        e.record("B_SPLINE_SURFACE").and_then(|r| r.get(2)).and_then(Param::as_list)
+    } else if matches!(
+        e.name(),
+        "B_SPLINE_SURFACE"
+            | "B_SPLINE_SURFACE_WITH_KNOTS"
+            | "BEZIER_SURFACE"
+            | "UNIFORM_SURFACE"
+            | "QUASI_UNIFORM_SURFACE"
+            | "RATIONAL_B_SPLINE_SURFACE"
+    ) {
+        e.params().get(3).and_then(Param::as_list)
+    } else {
+        None
+    };
+    let Some(rows) = rows else { return 0 };
+    let mut count = 0u64;
+    for row in rows {
+        if *steps >= max_walk {
+            break;
+        }
+        *steps += 1;
+        count = count.saturating_add(row.as_list().map_or(0, |r| r.len() as u64));
+    }
+    count.saturating_mul(4)
+}
+
+/// Cheap, bounded estimate of the conversion cost of STEP item `#item`, used to schedule the
+/// heaviest parts first on parallel workers (#25383). Accounts for face count, void count,
+/// edge/loop count, B-spline curve/surface control-point counts, and tessellated facet counts.
+/// Hostile or cyclic STEP references stop at a fixed visit budget and never panic.
+pub(super) fn item_weight(ex: &Exchange, item: u64) -> u64 {
+    const MAX_WALK: usize = 65_536;
+    let Some(root) = ex.get(item) else { return 0 };
+    if super::tessellated::is_item(root) {
+        return root.params().iter().take(MAX_WALK).fold(0u64, |acc, param| acc.saturating_add(param.as_list().map_or(1, |l| l.len() as u64)));
+    }
+    let mut steps = 0usize;
+    let mut shells: Vec<u64> = Vec::new();
+    let mut direct_faces: Vec<u64> = Vec::new();
+    let mut is_voids = false;
+    let p = root.params();
+    fn push_shell_list(shells: &mut Vec<u64>, steps: &mut usize, list: &[Param], max_walk: usize) {
+        for param in list {
+            if *steps >= max_walk {
+                break;
+            }
+            *steps += 1;
+            if let Some(id) = param.as_ref_id() {
+                shells.push(id);
+            }
+        }
+    }
+    match root.name() {
+        "MANIFOLD_SOLID_BREP" | "FACETED_BREP" => {
+            if let Some(s) = p.get(1).and_then(Param::as_ref_id) {
+                shells.push(s);
+            }
+        }
+        "BREP_WITH_VOIDS" => {
+            is_voids = true;
+            if let Some(s) = p.get(1).and_then(Param::as_ref_id) {
+                shells.push(s);
+            }
+            if let Some(list) = p.get(2).and_then(Param::as_list) {
+                push_shell_list(&mut shells, &mut steps, list, MAX_WALK);
+            }
+        }
+        "SHELL_BASED_SURFACE_MODEL" => {
+            if let Some(list) = p.get(1).and_then(Param::as_list) {
+                push_shell_list(&mut shells, &mut steps, list, MAX_WALK);
+            }
+        }
+        "CLOSED_SHELL" | "ORIENTED_CLOSED_SHELL" | "OPEN_SHELL" | "ORIENTED_OPEN_SHELL" => {
+            shells.push(item);
+        }
+        _ => direct_faces.push(item),
+    }
+
+    let mut weight = 0u64;
+    let mut seen_curves = std::collections::HashSet::new();
+    let mut seen_surfaces = std::collections::HashSet::new();
+
+    let mut visit_face = |face_id: Option<u64>| -> bool {
+        if steps >= MAX_WALK {
+            return false;
+        }
+        steps += 1;
+        let Some(face) = face_id.and_then(|id| ex.get(id)) else { return steps < MAX_WALK };
+        weight = weight.saturating_add(16);
+        let fp = face.params();
+        if let Some(surf_id) = fp.get(2).and_then(Param::as_ref_id)
+            && seen_surfaces.insert(surf_id)
+            && let Some(surf) = ex.get(surf_id)
+        {
+            weight = weight.saturating_add(bspline_surface_weight(surf, &mut steps, MAX_WALK));
+            if steps >= MAX_WALK {
+                return false;
+            }
+        }
+        if let Some(bounds) = fp.get(1).and_then(Param::as_list) {
+            for bound_ref in bounds {
+                if steps >= MAX_WALK {
+                    return false;
+                }
+                steps += 1;
+                let Some(bound_id) = bound_ref.as_ref_id() else { continue };
+                let Some(bound) = ex.get(bound_id) else { continue };
+                let Some(loop_id) = bound.params().get(1).and_then(Param::as_ref_id) else { continue };
+                let Some(eloop) = ex.get(loop_id) else { continue };
+                let Some(edges) = eloop.params().get(1).and_then(Param::as_list) else { continue };
+                weight = weight.saturating_add(edges.len() as u64);
+                for oe_ref in edges {
+                    if steps >= MAX_WALK {
+                        return false;
+                    }
+                    steps += 1;
+                    let Some(oe_id) = oe_ref.as_ref_id() else { continue };
+                    let Some(oe) = ex.get(oe_id) else { continue };
+                    let Some(ec_id) = oe.params().get(3).and_then(Param::as_ref_id) else { continue };
+                    let Some(ec) = ex.get(ec_id) else { continue };
+                    let Some(curve_id) = ec.params().get(3).and_then(Param::as_ref_id) else { continue };
+                    if seen_curves.insert(curve_id)
+                        && let Some(curve) = ex.get(curve_id)
+                    {
+                        weight = weight.saturating_add(bspline_curve_weight(ex, curve));
+                    }
+                }
+            }
+        }
+        steps < MAX_WALK
+    };
+
+    for face_id in direct_faces {
+        if !visit_face(Some(face_id)) {
+            break;
+        }
+    }
+    let mut outer_faces = 0u64;
+    'shells: for (idx, shell_id) in shells.iter().copied().enumerate() {
+        let Some(shell) = ex.get(shell_id) else {
+            if !visit_face(None) {
+                break 'shells;
+            }
+            continue;
+        };
+        let faces = match shell.name() {
+            "CLOSED_SHELL" | "OPEN_SHELL" => shell.params().get(1).and_then(Param::as_list),
+            "ORIENTED_CLOSED_SHELL" | "ORIENTED_OPEN_SHELL" => shell
+                .params()
+                .get(2)
+                .and_then(Param::as_ref_id)
+                .and_then(|inner| ex.get(inner))
+                .and_then(|inner| inner.params().get(1))
+                .and_then(Param::as_list),
+            _ => None,
+        };
+        if let Some(faces) = faces {
+            if idx == 0 {
+                outer_faces = faces.len() as u64;
+            }
+            for f in faces {
+                if !visit_face(f.as_ref_id()) {
+                    break 'shells;
+                }
+            }
+        }
+    }
+    if is_voids && shells.len() > 1 {
+        let voids = (shells.len() - 1) as u64;
+        weight = weight.saturating_add(voids.saturating_mul(outer_faces).saturating_mul(4));
+    }
+    weight
+}
+
+fn job_weight(ex: &Exchange, job: &Job) -> u64 {
+    match &job.source {
+        Source::Item { item, .. } => item_weight(ex, *item),
+        Source::Oriented(_) => 0,
+    }
+}
+
 pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
     // On a worker thread: the span says which item of the file it reads (#22473); a part read
     // before is placed again, and the import's own span names the file's feature.
@@ -89,7 +305,18 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
                 let closed = body.is_closed_mesh();
                 (Arc::new(Part { body, closed, file_faces: 0, face_origin: Vec::new(), refused: None, split_edges: 0 }), Some(Vec::new()))
             } else {
-                let (part, read) = smlib_part(ex, *item, *units).or_else(|refused| surface_part(ex, *item, *units, refused))?;
+                let read = || {
+                    smlib_part(ex, *item, *units).or_else(|refused| {
+                        if solidcore_ops::cancel::is_cancelled() {
+                            return Err(refused);
+                        }
+                        surface_part(ex, *item, *units, refused)
+                    })
+                };
+                let (part, read) = match solidcore_ops::isolated::stop::token() {
+                    Some(token) => solidcore_ops::cancel::within(&token, read),
+                    None => read(),
+                }?;
                 (Arc::new(part), Some(read))
             }
         }
@@ -168,7 +395,18 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     if *m == IDENTITY {
         return Ok(body.clone());
     }
-    Ok(crate::ops::transform_matrix(body, *m)?.without_history())
+    let moved = crate::ops::transform_matrix(body, *m)?.without_history();
+    // A move keeps which shell encloses the others: a part whose SMLib form has that order proven
+    // gives its copy the form at once, on this worker, rather than have it proven again by casting
+    // rays when the copy is first sent to SMLib.
+    let proven = body.smlib.get().is_some_and(|b| b.enclosing_shell_order_proven());
+    if proven && moved.record().regions.iter().any(|r| r.shells.len() > 1) {
+        let _span = solidcraft_profile::span("import", "step.place_form");
+        if let Ok(form) = solidcore_ops::isolated::Brep::from_record_enclosing_first(moved.record(), true) {
+            moved.smlib.keep(form, moved.smlib.releases());
+        }
+    }
+    Ok(moved)
 }
 
 /// A solid item read with the STEP reader into its schema 4 record, then into SMLib as given,
@@ -176,7 +414,7 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
 /// refuses fails with the reason ([`surface_part`] then imports what it can of it).
 pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.read_solid").arg("item", format_args!("#{item}"));
-    let solid = solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims)
+    let solid = solidcore_step::topology::read_solid_with(ex, item, units, &solidcore_ops::isolated::pcurves::SmlibImportTrims)
         .map_err(|msg| Failure { read: true, msg })?;
     drop(_span);
     let part = solid_part(&solid)?;
@@ -190,12 +428,23 @@ pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units) -> std::result:
 /// turned over (exactly, on the record) and they are turned back on SMLib's body: the body faces
 /// as the file does, and each of its faces is known to be the record's face it was.
 pub(super) fn solid_part(solid: &solidcore_step::topology::Solid) -> std::result::Result<Part, Failure> {
-    record_part(&solid.brep, &solid.face_origin, solid.sheet)
+    record_part_with(&solid.brep, &solid.face_origin, solid.sheet, solid.enclosing_shell_first)
 }
 
 /// [`solid_part`] of a record given as plain data: the record, the file face each of its faces
 /// is, and whether it is a sheet.
 pub(super) fn record_part(record: &solidcore_record::brep::Brep, face_origin: &[u64], sheet: bool) -> std::result::Result<Part, Failure> {
+    record_part_with(record, face_origin, sheet, false)
+}
+
+/// [`record_part`] of a record whose regions list their enclosing shell first
+/// (`enclosing_first`, [`solidcore_step::topology::Solid::enclosing_shell_first`]).
+fn record_part_with(
+    record: &solidcore_record::brep::Brep,
+    face_origin: &[u64],
+    sheet: bool,
+    enclosing_first: bool,
+) -> std::result::Result<Part, Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
     let r = record;
     let mut reversed = vec![false; r.faces.len()];
@@ -223,13 +472,14 @@ pub(super) fn record_part(record: &solidcore_record::brep::Brep, face_origin: &[
         let (natural, to_record) = turn(&as_read, &|f| reversed.get(f).copied().unwrap_or(false)).map_err(failed)?;
         // SMLib names a face it refuses by its index in the record it was given, `natural`'s.
         let natural_origin: Vec<u64> = to_record.iter().map(|f| face_origin.get(*f).copied()).collect::<Option<_>>().unwrap_or_default();
-        let (smlib, of_natural, split) = smlib_body(natural.record()).map_err(|f| Failure { msg: name_record_face(&f.msg, &natural_origin), ..f })?;
+        let (smlib, of_natural, split) =
+            smlib_body(natural.record(), false).map_err(|f| Failure { msg: name_record_face(&f.msg, &natural_origin), ..f })?;
         let record_of = |k: usize| of_natural.get(k).and_then(|j| to_record.get(*j)).copied();
         let (back, from) = turn(&smlib, &|k| record_of(k).and_then(|f| reversed.get(f)).copied().unwrap_or(false)).map_err(failed)?;
         let of_record = from.iter().map(|k| record_of(*k)).collect::<Option<Vec<usize>>>().ok_or_else(renumbered)?;
         (back.without_history(), of_record, split)
     } else {
-        let (body, of_record, split) = smlib_body(r).map_err(|f| Failure { msg: name_record_face(&f.msg, face_origin), ..f })?;
+        let (body, of_record, split) = smlib_body(r, enclosing_first).map_err(|f| Failure { msg: name_record_face(&f.msg, face_origin), ..f })?;
         (body, of_record, split)
     };
     // The file's faces are the record's, however many faces SMLib's body has.
@@ -243,9 +493,9 @@ fn renumbered() -> Failure {
 }
 
 /// The body SMLib makes of `record` as given, and the record's face each of its faces is.
-fn smlib_body(record: &solidcore_record::brep::Brep) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
+fn smlib_body(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
-    let (brep, smlib_order) = crate::native::smlib_record_ordered(record).map_err(failed)?;
+    let (brep, smlib_order) = crate::native::smlib_record_ordered_with(record, enclosing_first).map_err(failed)?;
     let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
     let body = Body::from_smlib_record(canonical).map_err(failed)?;
     if let Some(prepared) = prepared {
@@ -349,7 +599,7 @@ const MAX_LEFT_OUT_ROUNDS: usize = 8;
 /// with the reason it was: a B-rep SMLib refuses is never kept as a mesh of its faces.
 fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.refused_surfaces").arg("item", format_args!("#{item}"));
-    let trims = &solidcraft_smlib::pcurves::SmlibImportTrims;
+    let trims = &solidcore_ops::isolated::pcurves::SmlibImportTrims;
     let Ok(faces) = solidcore_step::topology::read_faces_with(ex, item, units, trims) else { return Err(refused) };
     let of_solid: std::collections::HashSet<u64> = faces.iter().map(|f| f.face).collect();
     // The faces left out, each with the refusal that names it, in the order they were found.
@@ -468,7 +718,7 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
             split_edges: 0,
         });
     }
-    let tol = 10.0 * pieces.iter().map(|(_, b)| b.record().tolerance).fold(0.0, f64::max);
+    let tol = 10.0 * pieces.iter().map(|(_, b)| b.tolerance()).fold(0.0, f64::max);
     let bodies: Vec<&Body> = pieces.iter().map(|(_, b)| b).collect();
     let body = crate::surfaces::stitch(&bodies, tol)?;
     // Each stitched face is the one face of the piece it was sewn from.
@@ -487,34 +737,154 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
     Ok(Part { body, closed, file_faces, face_origin, refused: Some(refused.to_string()), split_edges: 0 })
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct QueuedJob {
+    weight: u64,
+    order: usize,
+    item: u64,
+    job: Job,
+    reply: std::sync::mpsc::Sender<Prepared>,
+}
+
+#[derive(Default)]
+struct SharedQueue {
+    queued: Vec<QueuedJob>,
+    closed: bool,
+}
+
+impl SharedQueue {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pop_heaviest(&mut self) -> Option<QueuedJob> {
+        let best = self
+            .queued
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.weight.cmp(&b.weight).then_with(|| b.order.cmp(&a.order)))
+            .map(|(idx, _)| idx)?;
+        Some(self.queued.swap_remove(best))
+    }
+
+    fn steal(&mut self, item: u64) -> bool {
+        let Some(pos) = self.queued.iter().position(|q| q.item == item) else { return false };
+        self.queued.swap_remove(pos);
+        true
+    }
+}
+
 /// Completed jobs as well as running ones take a slot. A slow early part can hold up
 /// publication, but cannot make the reader keep the rest of a whole assembly in memory.
+/// Workers pull the heaviest queued part first so a slow part written late in the file starts
+/// alongside the rest instead of running alone at the end (#25383).
 pub(super) struct Queue {
-    send: std::sync::mpsc::Sender<(Job, std::sync::mpsc::Sender<Prepared>)>,
+    shared: Arc<(Mutex<SharedQueue>, Condvar)>,
     pending: std::collections::HashMap<u64, std::sync::mpsc::Receiver<Prepared>>,
     submitted: std::collections::HashSet<u64>,
+    weights: std::collections::HashMap<u64, u64>,
+    seeded: bool,
+    workers: usize,
     next: usize,
     /// For the distinct-solid fixture: peak jobs submitted but not yet published as bodies.
     #[cfg(test)]
     pub(super) peak_ahead: usize,
+    /// For scheduler tests: the order in which worker threads popped queued items.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) dispatched: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Queue {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn test_queue(workers: usize, first: usize) -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(SharedQueue::default()), Condvar::new())),
+            pending: Default::default(),
+            submitted: Default::default(),
+            weights: Default::default(),
+            seeded: false,
+            workers,
+            next: first,
+            peak_ahead: 0,
+            dispatched: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn pending_contains(&self, item: u64) -> bool {
+        self.pending.contains_key(&item)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn enqueue_plan_index(&mut self, reader: &super::Reader, plan_idx: usize, batch: &mut Vec<QueuedJob>) {
+        let Some(p) = reader.plan.get(plan_idx) else { return };
+        if !self.submitted.insert(p.item) || reader.oriented.contains_key(&p.item) || reader.unreadable.contains_key(&p.item) {
+            return;
+        }
+        let weight = self.weights.get(&p.item).copied().unwrap_or_else(|| item_weight(&reader.ex, p.item));
+        let placement = reader.batches.get(p.batch).map_or(IDENTITY, |b| b.m);
+        let job = Job { source: Source::Item { item: p.item, units: p.units }, placement, check_mesh: true };
+        let (send, receive) = std::sync::mpsc::channel();
+        self.pending.insert(p.item, receive);
+        batch.push(QueuedJob { weight, order: plan_idx, item: p.item, job, reply: send });
+    }
+
     pub fn fill(&mut self, reader: &super::Reader) {
-        // Leave a slot for the instance being published, including a copy prepared by the reader.
-        while self.pending.len() < 2 * super::MAX_WINDOW - 1 {
-            let Some(p) = reader.plan.get(self.next) else { break };
-            self.next += 1;
-            if !self.submitted.insert(p.item) || reader.oriented.contains_key(&p.item) || reader.unreadable.contains_key(&p.item) {
-                continue;
+        let limit = 2 * super::MAX_WINDOW - 1;
+        let mut batch = Vec::new();
+        // On the first fill, compute weights for the remaining distinct items and seed up to
+        // `workers` heaviest parts from anywhere in the assembly so slow tail parts start right
+        // away without exceeding the two-window memory bound (#25383).
+        if !self.seeded {
+            let parent_stop = solidcore_ops::isolated::stop::current();
+            let mut heavy: Vec<(usize, u64, u64)> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for (idx, p) in reader.plan.iter().enumerate().skip(self.next) {
+                if crate::watch::cancelled() || parent_stop.as_ref().is_some_and(|stop| stop.is_stopped()) {
+                    return;
+                }
+                if !seen.insert(p.item)
+                    || self.submitted.contains(&p.item)
+                    || reader.oriented.contains_key(&p.item)
+                    || reader.unreadable.contains_key(&p.item)
+                {
+                    continue;
+                }
+                let weight = item_weight(&reader.ex, p.item);
+                self.weights.insert(p.item, weight);
+                heavy.push((idx, p.item, weight));
             }
-            let placement = reader.batches.get(p.batch).map_or(IDENTITY, |b| b.m);
-            let job = Job { source: Source::Item { item: p.item, units: p.units }, placement, check_mesh: true };
-            let (send, receive) = std::sync::mpsc::channel();
-            if self.send.send((job, send)).is_err() {
+            self.seeded = true;
+            heavy.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            // Seed up to `workers` heaviest items while reserving at least a prefix slice inside
+            // the two-window pending limit so file-order publication keeps moving on high-core
+            // machines too.
+            let heavy_budget = self.workers.min(limit.saturating_sub(super::MAX_WINDOW / 2).max(1));
+            for (plan_idx, _, _) in heavy.into_iter().take(heavy_budget) {
+                if self.pending.len() >= limit {
+                    break;
+                }
+                self.enqueue_plan_index(reader, plan_idx, &mut batch);
+            }
+        }
+        // Leave a slot for the instance being published, including a copy prepared by the reader.
+        while self.pending.len() < limit {
+            let plan_idx = self.next;
+            if plan_idx >= reader.plan.len() {
                 break;
             }
-            self.pending.insert(p.item, receive);
+            self.next += 1;
+            self.enqueue_plan_index(reader, plan_idx, &mut batch);
+        }
+        if !batch.is_empty() {
+            let (lock, cvar) = &*self.shared;
+            if let Ok(mut shared) = lock.lock()
+                && !shared.closed
+            {
+                shared.queued.extend(batch);
+                cvar.notify_all();
+            }
         }
         #[cfg(test)]
         {
@@ -525,9 +895,13 @@ impl Queue {
     pub fn take(&mut self, ex: &Exchange, job: &Job) -> Prepared {
         if let Source::Item { item, .. } = &job.source
             && let Some(reply) = self.pending.remove(item)
-            && let Ok(made) = reply.recv()
         {
-            return made;
+            // If no worker has started this item yet (e.g. workers are busy on heavier tail
+            // parts), steal it from the queue and prepare it here rather than waiting behind them.
+            let stolen = self.shared.0.lock().ok().is_some_and(|mut shared| shared.steal(*item));
+            if !stolen && let Ok(made) = reply.recv() {
+                return made;
+            }
         }
         guarded_prepare(ex, job)
     }
@@ -539,66 +913,114 @@ fn guarded_prepare(ex: &Exchange, job: &Job) -> Prepared {
 }
 
 /// A pool scoped to one complete desktop read. File order is imposed by the receiving reader.
-/// Dropping the sender ends every worker. Cancelled reads discard queued jobs without running them.
+/// Closing the queue ends every worker. Cancelled reads discard queued jobs without running them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl FnOnce(Option<&mut Queue>)) {
-    use std::sync::{Mutex, mpsc};
-    let (send, receive) = mpsc::channel::<(Job, mpsc::Sender<Prepared>)>();
-    let receive = Mutex::new(receive);
+    let shared = Arc::new((Mutex::new(SharedQueue::default()), Condvar::new()));
     let validation = crate::validation::current();
-    let traced = solidcraft_smlib::trace::current();
-    let parent = solidcraft_smlib::stop::current();
-    let stop = solidcraft_smlib::stop::Stop::new();
+    let traced = solidcore_ops::isolated::trace::current();
+    let parent = solidcore_ops::isolated::stop::current();
+    let stop = solidcore_ops::isolated::stop::Stop::new();
     let watch = crate::watch::current();
+    #[cfg(test)]
+    let dispatched = Arc::new(Mutex::new(Vec::new()));
     let run_jobs = || {
         loop {
             // Release the lock before preparing the body, so every worker can take a job.
-            let next = receive.lock().ok().and_then(|receiver| receiver.recv().ok());
-            let Some((job, reply)) = next else { break };
+            let next = {
+                let (lock, cvar) = &*shared;
+                let Ok(mut guard) = lock.lock() else { break };
+                loop {
+                    if let Some(job) = guard.pop_heaviest() {
+                        break Some(job);
+                    }
+                    if guard.closed {
+                        break None;
+                    }
+                    match cvar.wait(guard) {
+                        Ok(next_guard) => guard = next_guard,
+                        Err(_) => break None,
+                    }
+                }
+            };
+            let Some(queued) = next else { break };
+            #[cfg(test)]
+            if let Ok(mut log) = dispatched.lock() {
+                log.push(queued.item);
+            }
             let made = if stop.is_stopped() || crate::watch::cancelled() || parent.as_ref().is_some_and(|p| p.is_stopped()) {
                 Err(Failure { read: true, msg: "STEP import cancelled".into() })
             } else {
-                guarded_prepare(ex, &job)
+                guarded_prepare(ex, &queued.job)
             };
-            let _ = reply.send(made);
+            let _ = queued.reply.send(made);
         }
     };
     let work = || {
         crate::watch::scoped(watch.clone(), || {
-            solidcraft_smlib::trace::scoped(traced.clone(), || {
-                solidcraft_smlib::stop::scoped(parent.clone(), || stop.within(|| crate::validation::within(validation.clone(), run_jobs)))
+            solidcore_ops::isolated::trace::scoped(traced.clone(), || {
+                solidcore_ops::isolated::stop::scoped(parent.clone(), || stop.within(|| crate::validation::within(validation.clone(), run_jobs)))
             })
         })
     };
     std::thread::scope(|scope| {
+        struct ShutdownGuard<'a> {
+            shared: &'a (Mutex<SharedQueue>, Condvar),
+            stop: &'a solidcore_ops::isolated::stop::Stop,
+        }
+        impl Drop for ShutdownGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.shared.0.lock() {
+                    guard.closed = true;
+                    guard.queued.clear();
+                    self.shared.1.notify_all();
+                }
+                self.stop.stop();
+            }
+        }
         let started = (0..count.min(workers())).filter_map(|_| crate::par::kernel_thread("solidcraft-step").spawn_scoped(scope, work).ok()).count();
         if started == 0 {
             read(None);
         } else {
+            let _shutdown = ShutdownGuard { shared: &shared, stop: &stop };
             let mut queue = Queue {
-                send,
+                shared: shared.clone(),
                 pending: Default::default(),
                 submitted: Default::default(),
+                weights: Default::default(),
+                seeded: false,
+                workers: started,
                 next: first,
                 #[cfg(test)]
                 peak_ahead: 0,
+                #[cfg(test)]
+                dispatched: dispatched.clone(),
             };
             read(Some(&mut queue));
-            stop.stop();
         }
     });
 }
 
 /// Prepare `jobs`, the results in the jobs' order. Solids still to read and orient (the slow
-/// part) are shared out between up to `workers` threads, each taking the next job when it is
-/// done with one, so one large part does not hold up the rest.
+/// part) are shared out between up to `workers` threads, heaviest parts first, each taking the
+/// next job when it is done with one, so one large late part does not run alone at the tail
+/// (#25383).
 pub(super) fn bodies(ex: &Exchange, jobs: &[Job], workers: usize) -> Vec<Prepared> {
     let to_orient = jobs.iter().filter(|j| matches!(j.source, Source::Item { .. })).count();
     if to_orient > 1 && workers > 1 {
-        return crate::par::map_on_threads(jobs, workers.min(8).min(to_orient), |job| prepare(ex, job))
-            .into_iter()
-            .map(|r| r.unwrap_or_else(|| Err(Failure { read: false, msg: "STEP body worker panicked".into() })))
-            .collect();
+        let weights: Vec<u64> = jobs.iter().map(|job| job_weight(ex, job)).collect();
+        let mut order: Vec<usize> = (0..jobs.len()).collect();
+        order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+        let prepared = crate::par::map_on_threads(&order, workers.min(8).min(to_orient), |&idx| {
+            jobs.get(idx).map_or_else(|| Err(Failure { read: false, msg: "missing STEP job".into() }), |job| prepare(ex, job))
+        });
+        let mut out: Vec<Option<Prepared>> = (0..jobs.len()).map(|_| None).collect();
+        for (&idx, res) in order.iter().zip(prepared) {
+            if let Some(slot) = out.get_mut(idx) {
+                *slot = Some(res.unwrap_or_else(|| Err(Failure { read: false, msg: "STEP body worker panicked".into() })));
+            }
+        }
+        return out.into_iter().map(|r| r.unwrap_or_else(|| Err(Failure { read: false, msg: "missing STEP result".into() }))).collect();
     }
     jobs.iter().map(|job| prepare(ex, job)).collect()
 }

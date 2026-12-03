@@ -91,6 +91,7 @@ pub(super) fn eval_refined_weld(
             || current.source_name.is_some()
             || current.transferred
             || current.source_transform != original.source_transform
+            || current.support_frame() != original.support_frame()
             || !current.body.same(&original.body)
         {
             return Err(invalid("refined Weld source body changed between its Form feature and the seam"));
@@ -158,7 +159,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             for (k, b) in made.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                st.bodies.push(ModelBody::new(name, b, f.id));
+                st.bodies.push(ModelBody::traced_new(name, numbered(b), f.id));
             }
             Ok(())
         }
@@ -172,16 +173,52 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let refs: Vec<&kernel::Body> = idx.iter().filter_map(|i| st.bodies.get(*i).map(|b| &b.body)).collect();
             let sewn = kernel::stitch(&refs, tol)?;
             let Some(mb) = st.bodies.get(first).cloned() else { return Err(DocError::Invalid("body".into())) };
+            let mut consumed = vec![false; st.bodies.len()];
+            for &i in &idx {
+                if let Some(flag) = consumed.get_mut(i) {
+                    *flag = true;
+                }
+            }
+            let (name, creator) = match f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                Some(requested) => {
+                    let name = {
+                        let surviving_taken = |candidate: &str| {
+                            st.bodies.iter().enumerate().any(|(j, b)| !consumed.get(j).copied().unwrap_or(false) && b.name == candidate)
+                        };
+                        if !surviving_taken(requested) {
+                            requested.to_string()
+                        } else {
+                            (2..).map(|k| format!("{requested} ({k})")).find(|n| !surviving_taken(n)).unwrap_or_else(|| requested.to_string())
+                        }
+                    };
+                    if let Some(number) =
+                        name.strip_prefix("Body").filter(|_| crate::is_counted_body_name(&name)).and_then(|d| d.parse::<usize>().ok())
+                    {
+                        st.body_counter = st.body_counter.max(number);
+                    }
+                    (name, f.id)
+                }
+                None => (mb.name, mb.feature),
+            };
             let open = sewn.open_edge_count()?;
             if open > 0 {
-                append_warning(warning, format!("Stitch result `{}` remains open (boundary edges: {open}).", mb.name));
+                append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
             }
+            let mut out = ModelBody::new(name, sewn, creator);
+            out.component = mb.component;
+            out.transferred = mb.transferred || mb.component != f.component;
+            out.source_name = mb.source_name;
+            out.source_transform = mb.source_transform;
             if let Some(slot) = st.bodies.get_mut(first) {
-                *slot = ModelBody::new(mb.name, sewn, mb.feature);
+                *slot = out;
             }
             // The others are now part of the first.
-            let gone: Vec<String> = idx.iter().skip(1).filter_map(|i| st.bodies.get(*i).map(|b| b.name.clone())).collect();
-            st.bodies.retain(|b| !gone.contains(&b.name));
+            let mut j = 0;
+            st.bodies.retain(|_| {
+                let keep = j == first || !consumed.get(j).copied().unwrap_or(false);
+                j += 1;
+                keep
+            });
             Ok(())
         }
         FeatureKind::Thicken { bodies, thickness, symmetric, form_half_walls, form_planar_walls, operation, targets } => {
@@ -415,16 +452,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let boundaries = boundary_frames(&ss, curves, orders, *samples)?;
                 kernel::boundary_patch(&boundaries, *crown, *samples)?
             };
-            let name = new_name(st, f, 0);
-            st.bodies.push(ModelBody::new(name, body, f.id));
+            push_sheet(st, f, numbered(body));
             Ok(())
         }
         FeatureKind::SurfaceNetwork { u, v, operation } => {
             if !matches!(operation, crate::Operation::NewBody | crate::Operation::Join) {
                 return Err(DocError::Invalid("a boundary surface is a new body or joins the body of its edges".into()));
             }
-            let us = network_sources(doc, st, f, u, "U")?;
-            let vs = network_sources(doc, st, f, v, "V")?;
+            let us = network_sources(doc, vals, st, f, u, "U")?;
+            let vs = network_sources(doc, vals, st, f, v, "V")?;
             let made = kernel::boundary_surface(&network_curves(&us), &network_curves(&vs))?;
             if *operation == crate::Operation::Join {
                 // Into the body of the first curve picked on a body's edges.
@@ -710,19 +746,36 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let (pieces, rest) = kernel::unstitch(&mb.body, &crate::plain(faces))?;
             let source = mb.traced();
             // The faces left keep the body's name; each face taken out is a new surface body.
-            match rest {
+            let insert_at = match rest {
                 Some(rest) => {
                     if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = mb.remade(source.then(rest));
                     }
+                    i + 1
                 }
                 None => {
                     st.bodies.remove(i);
+                    i
                 }
-            }
+            };
+            let count = pieces.len();
             for (k, piece) in pieces.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                st.bodies.push(ModelBody::traced_new(name, source.then(piece), f.id));
+                // Keep each unstitched face in the source body's component and frame so
+                // unstitching (and re-stitching) doesn't pull a subcomponent body to root.
+                let mut out = ModelBody::traced_new(name, source.then(piece), f.id);
+                out.component = mb.component;
+                out.transferred = mb.transferred || mb.component != f.component;
+                out.source_transform = mb.source_transform;
+                st.bodies.push(out);
+            }
+            // Keep the unstitched pieces at the source body's slot so re-stitching them
+            // preserves the body's rank in `st.bodies`.
+            if count > 0
+                && let Some(tail) = st.bodies.get_mut(insert_at..)
+                && count <= tail.len()
+            {
+                tail.rotate_right(count);
             }
             Ok(())
         }
@@ -807,11 +860,36 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface } => {
+        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
             let planar = !in_space && sketch_only;
+            // Connectors and end angles (#16528) go where the plain loft does: planar sketch
+            // sections, both ends g0.
+            let leaving = crate::LoftEndLeave::any_set(leave);
+            if !connectors.is_empty() || leaving {
+                if !planar {
+                    return Err(DocError::Invalid(
+                        "not supported yet: connectors, end angles or strengths on a surface loft through 3D sketch curves or a body's edges".into(),
+                    ));
+                }
+                if leaving && let Some(end) = continuity.iter().position(|c| *c != G0) {
+                    let which = if end == 0 { "first" } else { "last" };
+                    return Err(DocError::Invalid(format!(
+                        "an end angle or strength needs both ends of the surface loft at g0, and the {which} end is above it: set it to g0, or set both ends back to angle 0 and strength 1"
+                    )));
+                }
+                if !connectors.is_empty() && *continuity != [G0, G0] {
+                    return Err(DocError::Invalid("not supported yet: loft connectors on a surface loft whose ends are above g0".into()));
+                }
+                if leaving && !rails.is_empty() {
+                    return Err(DocError::Invalid(
+                        "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
+                            .into(),
+                    ));
+                }
+            }
             let plain = planar && *continuity == [G0, G0];
             let space_railed = in_space && sketch_only && *continuity == [G0, G0] && !rails.is_empty();
             let tangent_end = match *continuity {
@@ -824,6 +902,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             if space_railed {
                 let mut secs = Vec::with_capacity(sections.len());
+                let mut joins = Vec::with_capacity(sections.len());
                 for sec in sections {
                     let raw = loft_section_sketch(st, sec)?;
                     if section_in_space(st, sec) {
@@ -834,8 +913,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
                             .ok_or_else(loft_section_chain_error)?;
                         secs.push(kernel::SpaceLoftSection::Space(path));
+                        joins.push(Vec::new());
                     } else {
                         let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+                        joins.push(section_joins(&ss, &chain));
                         secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
                     }
                 }
@@ -848,10 +929,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .unwrap_or_default();
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
+                // The pieces of one drawn curve are one curve for the loft (#17014).
                 let body = if *faced {
-                    kernel::loft_sheet_space_with_rails(&secs, &rails, fit)?
+                    kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)?
                 } else {
-                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &rails, fit)?
+                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
                 };
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
@@ -865,8 +947,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             let mut secs = Vec::with_capacity(sections.len());
             let mut sketches = Vec::with_capacity(sections.len());
+            let mut joins = Vec::with_capacity(sections.len());
             for sec in sections {
                 let (ss, chain) = planar_loft_section(doc, loft_section_sketch(st, sec)?, f, sec)?;
+                joins.push(section_joins(&ss, &chain));
                 secs.push((ss.plane, chain));
                 sketches.push(ss);
             }
@@ -890,11 +974,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     crate::eval::rail_polylines(doc, st, rails, f.component, start)?
                 };
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
-                if *faced {
-                    kernel::loft_sheet_with_rails(&secs, &rails, fit)?
-                } else {
-                    kernel::loft_sheet_with_rails_legacy_sides(&secs, &rails, fit)?
-                }
+                let shaped: Vec<super::loft_shape::ShapeSection> =
+                    sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
+                let shape = super::loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
+                // off, each wall along its skinned surface's normal, as designs saved before it.
+                kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
             };
             // Each wall named by the section curves it runs between, as a loft's sides are.
             let loops: Vec<solidcore_record::Loop2> = secs.iter().map(|(_, c)| solidcore_record::Loop2 { segs: c.clone() }).collect();
@@ -1184,13 +1269,22 @@ fn stays_a_surface(st: &mut ModelState, stays_surface: bool) {
     }
 }
 
+/// A surface the feature built whose faces have no role of their own (a Patch, a Boundary Surface
+/// through a loop): each face named by its place in it (`face:<k>`), the name geometry gives a
+/// face that lies on no other body, but from exact history, so a sketch on a flat one finds it
+/// again when the surface is rebuilt (#5054).
+fn numbered(body: kernel::Body) -> crate::lineage::Traced {
+    let roles = (0..body.face_count()).map(|k| vec![format!("face:{k}")]).collect();
+    crate::lineage::Traced::made(body, Some(roles))
+}
+
 fn push_sheet(st: &mut ModelState, f: &Feature, traced: crate::lineage::Traced) {
     let name = new_name(st, f, 0);
     st.bodies.push(ModelBody::traced_new(name, traced, f.id));
 }
 
 /// The most curves one direction of a network may list (the kernel's own cap).
-const MAX_NETWORK_CURVES: usize = solidcraft_kernel::network::MAX_NETWORK_CURVES;
+const MAX_NETWORK_CURVES: usize = solidcraft_kernel::MAX_NETWORK_CURVES;
 
 /// A loop of three or four sketch curves as one patch: four give the Coons patch of opposite pairs
 /// (the first and third one way, the second and fourth the other); three collapse the side
@@ -1211,6 +1305,7 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
             label: format!("curve `{id}`"),
             source: kernel::CurveSource::Sketch { plane: ss.plane, segs: segs.clone() },
             continuity: kernel::Continuity::G0,
+            strength: 1.0,
         })
     };
     match curves.len() {
@@ -1234,6 +1329,7 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
                 label: "the corner opposite the first curve".into(),
                 source: kernel::CurveSource::Point(ss.plane.to_world(best.1)),
                 continuity: kernel::Continuity::G0,
+                strength: 1.0,
             };
             Ok(kernel::boundary_surface(&[side(0)?, apex], &[side(1)?, side(2)?])?)
         }
@@ -1249,15 +1345,20 @@ enum NetSource {
     Point(Vec3),
 }
 
+/// A network curve resolved: its label, its source, its continuity and its tangent strength.
+type Resolved = (String, NetSource, kernel::Continuity, f64);
+
 /// The curves of one direction of a network, resolved: each one sketch chain, 3D sketch chain,
-/// edge chain or point, labelled `U1`, `U2`, … (with `dir` "U") for messages.
+/// edge chain or point, labelled `U1`, `U2`, … (with `dir` "U") for messages, with its
+/// continuity and its tangent strength (1 where none is given).
 fn network_sources(
     doc: &Document,
+    vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     list: &[crate::NetworkCurve],
     dir: &str,
-) -> Result<Vec<(String, NetSource, kernel::Continuity)>> {
+) -> Result<Vec<Resolved>> {
     if list.len() > MAX_NETWORK_CURVES {
         return Err(DocError::Invalid(format!("at most {MAX_NETWORK_CURVES} curves each way")));
     }
@@ -1296,16 +1397,20 @@ fn network_sources(
                 }
             }
         };
-        out.push((label, source, c.continuity));
+        let strength = match &c.strength {
+            Some(e) => val(vals, e, Kind::Unitless).map_err(|err| DocError::Invalid(format!("{label}: tangent strength: {err}")))?,
+            None => 1.0,
+        };
+        out.push((label, source, c.continuity, strength));
     }
     Ok(out)
 }
 
 /// The kernel's curves over resolved sources (borrowing their bodies).
-fn network_curves(sources: &[(String, NetSource, kernel::Continuity)]) -> Vec<kernel::BoundaryCurve<'_>> {
+fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
     sources
         .iter()
-        .map(|(label, src, g)| kernel::BoundaryCurve {
+        .map(|(label, src, g, strength)| kernel::BoundaryCurve {
             label: label.clone(),
             source: match src {
                 NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
@@ -1314,6 +1419,7 @@ fn network_curves(sources: &[(String, NetSource, kernel::Continuity)]) -> Vec<ke
                 NetSource::Point(p) => kernel::CurveSource::Point(*p),
             },
             continuity: *g,
+            strength: *strength,
         })
         .collect()
 }
@@ -1667,11 +1773,11 @@ pub(super) fn curve_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<
 }
 
 /// Whether a loft section names a curve of a 3D sketch (a wire), not only planar curves.
-fn section_in_space(st: &ModelState, sec: &SheetSection) -> bool {
+pub(super) fn section_in_space(st: &ModelState, sec: &SheetSection) -> bool {
     sec.body.is_none() && st.sketch(sec.sketch.0).is_some_and(|ss| sec.curves.iter().any(|id| ss.sketch.wire_index(id).is_some()))
 }
 
-fn loft_section_sketch<'a>(st: &'a ModelState, sec: &SheetSection) -> Result<&'a SolvedSketch> {
+pub(super) fn loft_section_sketch<'a>(st: &'a ModelState, sec: &SheetSection) -> Result<&'a SolvedSketch> {
     st.sketch(sec.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))
 }
 
@@ -1679,9 +1785,33 @@ fn loft_section_chain_error() -> DocError {
     DocError::Invalid("each loft section must be one chain: one profile without holes, or curves meeting end to end".into())
 }
 
+/// Which pieces of a section's chain come from the same drawn sketch curve as the piece before
+/// them (piece 0 of a closed chain as the last): the free-form curve (spline, ellipse, conic)
+/// each is a piece of, as Extrude finds it for a whole side. A piece two curves share, or a line
+/// or an arc, joins nothing.
+pub(crate) fn section_joins(ss: &SolvedSketch, chain: &[Seg2]) -> Vec<bool> {
+    let curves = crate::config::ExactSketchCurves::new(ss);
+    let ids: Vec<Option<String>> = chain.iter().map(|s| curves.find_free_form(s)).collect();
+    let n = ids.len();
+    (0..n)
+        .map(|i| {
+            let before = if i == 0 { n.checked_sub(1) } else { Some(i - 1) };
+            match (before.and_then(|j| ids.get(j)), ids.get(i)) {
+                (Some(Some(a)), Some(Some(b))) => a == b && n > 1,
+                _ => false,
+            }
+        })
+        .collect()
+}
+
 /// A planar section before any sampling, in the consuming loft's component frame.
 fn planar_loft_section(doc: &Document, raw: &SolvedSketch, f: &Feature, sec: &SheetSection) -> Result<(SolvedSketch, Vec<Seg2>)> {
-    let ss = sketch_in_feature_frame(doc, raw, f.component)?;
+    planar_loft_section_in(doc, raw, f.component, sec)
+}
+
+/// [`planar_loft_section`] for a loft in `component`.
+pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, component: u64, sec: &SheetSection) -> Result<(SolvedSketch, Vec<Seg2>)> {
+    let ss = sketch_in_feature_frame(doc, raw, component)?;
     let profiles = match (&sec.profiles, sec.curves.is_empty()) {
         (None, true) => Some(&ProfileSel::All),
         (p, _) => p.as_ref(),

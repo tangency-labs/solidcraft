@@ -152,7 +152,7 @@ pub(crate) fn switcher_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
                 .key(if active_id(app) == Some(&workspace.id) { "current" } else { "" })
                 .on(enabled);
             if !enabled {
-                item.tip = Some(app.tr("ui.plugin_workspace.unavailable").to_owned());
+                item.tip = Some(tr!(app, "ui.plugin_workspace.unavailable").to_owned());
             }
             item
         })
@@ -275,7 +275,7 @@ pub(crate) fn leave(app: &mut SolveApp) -> Result<(), String> {
 }
 
 fn app_error(key: &str) -> String {
-    solidcraft_ui_text::tr(key).to_owned()
+    solidcraft_ui_text::tr_by_id(key).to_owned()
 }
 
 fn queue_hook(app: &mut SolveApp, workspace: Workspace, entering: bool) {
@@ -302,7 +302,7 @@ pub(crate) fn pending_hooks(app: &SolveApp) -> Vec<(String, bool)> {
 }
 
 fn report_hook_error(app: &mut SolveApp, document: &HookDocument, id: String, error: String) {
-    let message = solidcraft_ui_text::format("ui.plugin_workspace.hook_failed", &[("workspace", &id), ("error", &error)]);
+    let message = tr!("ui.plugin_workspace.hook_failed", workspace = &id, error = &error);
     if document.is_current(app) && active_id(app) == Some(id.as_str()) {
         app.set_status(message, true);
     } else {
@@ -515,6 +515,7 @@ fn groups(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, workspace: &W
             })
             .collect(),
         labels,
+        small_icons: false,
         accent: crate::workspace::tab_accent(&t, &app.ui.tab),
         exit: false,
         reveal: None,

@@ -28,10 +28,8 @@ release they match in build metadata, for example `1.1.0+smlib.1.0.1`:
 - **Major**: a breaking API change.
 - A new SMLib release moves the `+smlib.…` metadata, with a minor or major bump.
 
-Current unit results, blockers and primitive checks:
-<https://tangency-labs.github.io/solidcore/>.
+Kernel cases with their renders and status: <https://tangency-labs.github.io/solidcore/>.
 
-Progress, design and how to contribute: <https://github.com/tangency-labs/solidcore>
-(see `plan/units/`, `plan/PROGRESS.md` and `AGENTS.md`).
+Design and how to contribute: <https://github.com/tangency-labs/solidcore> (see `AGENTS.md`).
 
 Licensed under Apache-2.0; see `LICENSE`, `NOTICE` and `ATTRIBUTION.md`.

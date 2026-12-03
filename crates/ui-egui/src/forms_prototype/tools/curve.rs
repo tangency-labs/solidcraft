@@ -20,7 +20,7 @@ fn fail(app: &mut SolveApp, message: String) {
 pub(super) fn point(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pos: Pos2, clicked: bool) -> Option<([usize; 2], f64, Vec3)> {
     if clicked {
         if app.forms_prototype.tools.curve.clicks.len() + app.forms_prototype.tools.chain.len() >= 32 {
-            app.set_status(app.tr("forms.prototype.insert_point_limit").to_owned(), true);
+            app.set_status(tr!(app, "forms.prototype.insert_point_limit").to_owned(), true);
             return None;
         }
         if let Some(source) = curves::source(app) {
@@ -40,7 +40,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     while let Some(click) = app.forms_prototype.tools.curve.clicks.pop_front() {
         if Some(&click.source) != current.as_ref() {
-            fail(app, app.tr("forms.prototype.changed_during_fit").to_owned());
+            fail(app, tr!(app, "forms.prototype.changed_during_fit").to_owned());
             break;
         }
         match curves::ready(app) {
@@ -56,7 +56,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             Some(Ok(_)) => {}
         }
         let Some(point) = curves::nearest(app, &click.projection, click.position) else {
-            fail(app, app.tr("forms.prototype.insert_curve_miss").to_owned());
+            fail(app, tr!(app, "forms.prototype.insert_curve_miss").to_owned());
             break;
         };
         app.forms_prototype.tools.curve.chain_source = Some(click.source);
@@ -70,7 +70,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 pub(super) fn defer_commit(app: &mut SolveApp) -> bool {
     if app.forms_prototype.tools.curve.chain_source.as_ref().is_some_and(|given| curves::source(app).as_ref() != Some(given)) {
         app.forms_prototype.tools.chain.clear();
-        fail(app, app.tr("forms.prototype.changed_during_fit").to_owned());
+        fail(app, tr!(app, "forms.prototype.changed_during_fit").to_owned());
         return true;
     }
     if app.forms_prototype.tools.curve.clicks.is_empty() {

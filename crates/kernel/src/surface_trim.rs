@@ -86,7 +86,7 @@ pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec
         let tool = crate::native::smlib_body(sheet)?;
         let parts = match target.split_sheet(&tool) {
             Ok(parts) => parts,
-            Err(solidcraft_smlib::Error::Refused(solidcore_ops::Error::CurveDoesNotCut)) => return Ok(None),
+            Err(solidcore_ops::isolated::Error::Refused(solidcore_ops::Error::CurveDoesNotCut)) => return Ok(None),
             Err(e) => return Err(KernelError::smlib("split sheet", e)),
         };
         let counts = crate::record::counts(&[body]);
@@ -210,7 +210,7 @@ pub(crate) fn stop_extension(long: &Body, original: &Body, inside: &[Vec3], targ
 
 /// A solidcore-ops stop run under this call's cancellation, its errors as this crate's.
 fn stopped<T>(name: &str, stop: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
-    match solidcraft_smlib::stop::token() {
+    match solidcore_ops::isolated::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, stop),
         None => stop(),
     }
@@ -267,14 +267,14 @@ pub fn trim_dropped_keep(body: &Body, plane: &Plane, curves: &[Vec<Seg2>], keep:
 /// A dropped-curve trim's refusal in the user's words: curves that divide no face, and what
 /// solidcore refuses with a reason of its own (a curve that lands on no face, a point to keep
 /// on a cut line); anything else as SMLib's failure.
-fn dropped_refusal(e: solidcraft_smlib::Error) -> KernelError {
+fn dropped_refusal(e: solidcore_ops::isolated::Error) -> KernelError {
     use solidcore_ops::Error as Ops;
     match e {
-        solidcraft_smlib::Error::Refused(Ops::CurveDoesNotCut) => KernelError::Invalid(
+        solidcore_ops::isolated::Error::Refused(Ops::CurveDoesNotCut) => KernelError::Invalid(
             "a sketch curve, projected along the surface's normal, doesn't divide the surface: each curve must close, reach the surface's edges or end on another curve"
                 .into(),
         ),
-        solidcraft_smlib::Error::Refused(Ops::Unsupported(why)) => KernelError::Invalid(why.to_string()),
+        solidcore_ops::isolated::Error::Refused(Ops::Unsupported(why)) => KernelError::Invalid(why.to_string()),
         e => KernelError::smlib("SMLib trim", e),
     }
 }
@@ -353,7 +353,17 @@ fn cut_by(x: &Body, tool: &SplitTool, keep: TrimKeep, extend: bool, name: &str) 
         hi = hi.max(v);
         near = near.min(v.abs());
     }
-    if lo < -touch && hi > touch {
+    // Vertices on both sides say the tool crosses. All on one side says nothing about the
+    // inside (a flat sheet meshes to its corners), so there the exact split is asked: it cuts
+    // the face only where the tool meets it. A split that finds nothing to cut says so as
+    // invalid input; any other error is told.
+    let crosses = (lo < -touch && hi > touch)
+        || match crate::splitface::split_any(x, &[0], tool) {
+            Ok((split, _)) => split.face_count() > x.face_count(),
+            Err(KernelError::Invalid(_)) => false,
+            Err(e) => return Err(e),
+        };
+    if crosses {
         return trim_keep(x, tool, keep);
     }
     if near <= touch {
@@ -511,7 +521,7 @@ mod tests {
             assert_eq!(top.classify_points(&points).unwrap(), [Outside, OnBoundary, OnBoundary, OnBoundary]);
         }
         let (lo, hi) = top.ops_body().unwrap().0.bounds().unwrap();
-        let tolerance = top.record().tolerance;
+        let tolerance = top.tolerance();
         assert!(lo[2].abs() <= tolerance && (hi[2] - 5.0).abs() <= tolerance, "{lo:?}..{hi:?}");
     }
 
@@ -736,6 +746,30 @@ mod tests {
         assert!(rel(area(&ta), 100.0) < 1e-9 && rel(area(&tb), 100.0) < 1e-6, "{} {}", area(&ta), area(&tb));
         let l = stitch(&[&ta, &tb], 0.0).unwrap();
         assert_eq!((l.face_count(), l.edge_count()), (2, 7));
+    }
+
+    /// A sheet crossed only inside it, every corner on one side of the other surface: a tube
+    /// through the middle of a 20 × 20 sheet trims it to the disc or the ring picked, and an
+    /// arch narrower than a sheet trims it to the strip under it.
+    #[test]
+    fn a_sheet_crossed_only_inside_is_trimmed() {
+        let p = rect(&Plane::XY, -10.0, -10.0, 10.0, 10.0);
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = extrude_sheet(&Plane::XY, &[circle], -8.0, 8.0).unwrap();
+        let above = TrimKeep::Side(Vec3::new(5.0, 0.0, 5.0));
+        for (at, want) in [(Vec3::ZERO, 25.0 * PI), (Vec3::new(8.0, 8.0, 0.0), 400.0 - 25.0 * PI)] {
+            let (tt, tp) = mutual_trim(&tube, &p, above, TrimKeep::Side(at), false).unwrap();
+            assert!(rel(area(&tp), want) < 1e-6, "{} {want}", area(&tp));
+            assert!(rel(area(&tt), 80.0 * PI) < 1e-6, "{}", area(&tt));
+        }
+        // A half-round arch of radius 5 along y, across a sheet from x = -10 to 10.
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let half = vec![Seg2::Arc { center: Vec2::new(0.0, -1.0), radius: 5.0, start: 0.0, sweep: PI }];
+        let arch = extrude_sheet(&xz, &[half], -12.0, 12.0).unwrap();
+        let top = rect(&Plane::XY, -10.0, -5.0, 10.0, 5.0);
+        let chord = 2.0 * 24.0_f64.sqrt();
+        let (_, strip) = mutual_trim(&arch, &top, TrimKeep::Side(Vec3::new(0.0, 0.0, 4.0)), TrimKeep::Side(Vec3::ZERO), false).unwrap();
+        assert!(rel(area(&strip), 10.0 * chord) < 1e-6, "{}", area(&strip));
     }
 
     #[test]

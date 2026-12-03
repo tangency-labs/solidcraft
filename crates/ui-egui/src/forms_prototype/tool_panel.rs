@@ -302,7 +302,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         return;
     }
     if let Some(reason) = unavailable(app, mode) {
-        app.set_status(app.tr(reason).to_owned(), true);
+        app.set_status(app.tr_by_id(reason).to_owned(), true);
         return;
     }
     let Some(form) = &app.session.forms_prototype else { return };
@@ -345,7 +345,8 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
             .collect();
         if (mode != Mode::Pipe && supports.is_empty()) || (mode == Mode::Match && first_openings.is_empty()) {
             app.set_status(
-                app.tr(if mode == Mode::Surface { "forms.prototype.surface_required" } else { "forms.prototype.match_required" }).to_owned(),
+                (if mode == Mode::Surface { tr!(app, "forms.prototype.surface_required") } else { tr!(app, "forms.prototype.match_required") })
+                    .to_owned(),
                 true,
             );
             return;
@@ -407,7 +408,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
             }
         }
         if first_openings.is_empty() || other_forms.is_empty() {
-            app.set_status(app.tr("forms.prototype.weld_openings_required").to_owned(), true);
+            app.set_status(tr!(app, "forms.prototype.weld_openings_required").to_owned(), true);
             return;
         }
     }
@@ -465,7 +466,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     if mode == Mode::Pipe {
         pipe_panel::select_source(app, &mut state, support_world.as_ref());
         if !pipe_panel::has_sources(&state) {
-            app.set_status(app.tr("forms.prototype.pipe_source_required").to_owned(), true);
+            app.set_status(tr!(app, "forms.prototype.pipe_source_required").to_owned(), true);
             return;
         }
     }
@@ -483,28 +484,28 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
         return pipe_panel::params(app, state);
     }
     if state.mode == Mode::Surface {
-        let (body, _) = state.supports.get(state.support).ok_or_else(|| app.tr("forms.prototype.surface_required").to_owned())?;
+        let (body, _) = state.supports.get(state.support).ok_or_else(|| tr!(app, "forms.prototype.surface_required").to_owned())?;
         let mut segments = [2usize; 2];
         for (i, text) in state.surface_segments.iter().enumerate() {
             let n = controls::number(app, text, solidcraft_engine::doc::expr::Kind::Unitless)
                 .filter(|n| (1.0..=16.0).contains(n) && n.fract() == 0.0)
-                .ok_or_else(|| app.tr("forms.prototype.invalid_number").to_owned())?;
+                .ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?;
             segments[i] = n as usize;
         }
         let mut given = json!({"surface":{"partition":state.surface_partition,"body":body,"face":state.support_face,"segments":segments,"continuity":state.match_order.min(1)}});
         if state.repair {
-            let bits = state.surface_mapping.checked_sub(1).filter(|n| *n < 8).ok_or_else(|| app.tr("forms.repair.choose_mapping").to_owned())?;
+            let bits = state.surface_mapping.checked_sub(1).filter(|n| *n < 8).ok_or_else(|| tr!(app, "forms.repair.choose_mapping").to_owned())?;
             given["surface"]["reattach"] = json!({"swap":bits & 4 != 0,"reverse_u":bits & 1 != 0,"reverse_v":bits & 2 != 0});
         }
         return Ok(given);
     }
     if state.mode == Mode::Match {
-        let (body, _) = state.supports.get(state.support).ok_or_else(|| app.tr("forms.prototype.match_required").to_owned())?;
+        let (body, _) = state.supports.get(state.support).ok_or_else(|| tr!(app, "forms.prototype.match_required").to_owned())?;
         let ring = state
             .first_openings
             .get(state.first_opening)
             .filter(|r| r.len() > 1)
-            .ok_or_else(|| app.tr("forms.prototype.match_required").to_owned())?;
+            .ok_or_else(|| tr!(app, "forms.prototype.match_required").to_owned())?;
         let mut tolerances = [0.001, 0.1, 0.01];
         for (i, text) in state.match_tolerances.iter().enumerate().take(state.match_order + 1) {
             tolerances[i] = controls::number(
@@ -516,34 +517,34 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
                     _ => solidcraft_engine::doc::expr::Kind::Unitless,
                 },
             )
-            .ok_or_else(|| app.tr("forms.prototype.invalid_number").to_owned())?;
+            .ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?;
             if i == 1 {
                 tolerances[i] = tolerances[i].to_degrees();
             }
         }
         let mut given = json!({"matching":{"adjacent_faces":state.match_adjacent==1 && !state.match_wire,"body":body,"face":state.support_face,"wire_from_face":state.match_wire,"edge":[ring[0],ring[1]],"order":state.match_order,"position_mm":tolerances[0],"tangent_deg":tolerances[1],"curvature_relative":tolerances[2],"tolerance":controls::tolerance(app).unwrap_or(0.01)}});
         if state.match_wire && !state.support_edges.is_empty() {
-            given["matching"].as_object_mut().ok_or_else(|| app.tr("forms.prototype.invalid_number").to_owned())?.remove("face");
+            given["matching"].as_object_mut().ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?.remove("face");
             given["matching"]["wire_from_face"] = json!(false);
             given["matching"]["edges"] = json!(state.support_edges);
         }
         return Ok(given);
     }
     if state.mode == Mode::Unweld {
-        return Ok(json!({"unweld":{"edges":state.edges,"separate":state.separate,"name":app.tr("forms.prototype.unwelded_name")}}));
+        return Ok(json!({"unweld":{"edges":state.edges,"separate":state.separate,"name":app.tr_by_id("forms.prototype.unwelded_name")}}));
     }
     if state.mode == Mode::Weld {
-        let other = state.other_forms.get(state.other).ok_or_else(|| app.tr("forms.prototype.weld_openings_required").to_owned())?;
+        let other = state.other_forms.get(state.other).ok_or_else(|| tr!(app, "forms.prototype.weld_openings_required").to_owned())?;
         let a = state
             .first_openings
             .get(state.first_opening)
             .filter(|l| l.len() > 1)
-            .ok_or_else(|| app.tr("forms.prototype.weld_openings_required").to_owned())?;
+            .ok_or_else(|| tr!(app, "forms.prototype.weld_openings_required").to_owned())?;
         let b = other
             .openings
             .get(state.second_opening)
             .filter(|l| l.len() > 1)
-            .ok_or_else(|| app.tr("forms.prototype.weld_openings_required").to_owned())?;
+            .ok_or_else(|| tr!(app, "forms.prototype.weld_openings_required").to_owned())?;
         let target = match other.target {
             solidcraft_engine::schema::forms_prototype::FormObject::Draft { part } => json!({"kind":"draft","part":part}),
             solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => json!({"kind":"feature","feature":feature}),
@@ -555,7 +556,7 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
             1 => Some(Vec3::X),
             2 => Some(Vec3::Y),
             3 => Some(Vec3::Z),
-            4 => Some(state.normal.ok_or_else(|| app.tr("forms.selection_frame.unavailable").to_owned())?),
+            4 => Some(state.normal.ok_or_else(|| tr!(app, "forms.selection_frame.unavailable").to_owned())?),
             _ => None,
         };
         return Ok(json!({"project":{
@@ -565,7 +566,7 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
         }}));
     }
     if state.mode == Mode::EraseFill && matches!(state.fill_choices, FillChoices::Refined { .. }) {
-        let tolerance = controls::tolerance(app).ok_or_else(|| app.tr("forms.prototype.invalid_tolerance").to_owned())?;
+        let tolerance = controls::tolerance(app).ok_or_else(|| tr!(app, "forms.prototype.invalid_tolerance").to_owned())?;
         return Ok(json!({"topology":{"tool":"erase_and_fill","faces":state.faces,"tolerance":tolerance}}));
     }
     let tool = match state.mode {
@@ -574,42 +575,42 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
         Mode::Fill => "fill_hole",
         Mode::Thicken => "thicken",
         Mode::Collapse => "weld",
-        _ => return Err(app.tr("forms.prototype.invalid_number").to_owned()),
+        _ => return Err(tr!(app, "forms.prototype.invalid_number").to_owned()),
     };
     let distance = if state.mode == Mode::Thicken {
         let v = controls::number(app, &state.distance, solidcraft_engine::doc::expr::Kind::Length)
-            .ok_or_else(|| app.tr("forms.prototype.invalid_number").to_owned())?;
+            .ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?;
         if !v.is_finite() || v.abs() < 1e-6 || v.abs() > 10_000.0 {
-            return Err(app.tr("forms.prototype.invalid_number").to_owned());
+            return Err(tr!(app, "forms.prototype.invalid_number").to_owned());
         }
         v
     } else {
         0.0
     };
-    let &(fill, _) = state.fill_choices.options().get(state.fill).ok_or_else(|| app.tr("forms.prototype.invalid_number").to_owned())?;
+    let &(fill, _) = state.fill_choices.options().get(state.fill).ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?;
     let mut topology = json!({"tool":tool,"distance":distance,"sharp":state.sharp,"fill_mode":fill,
         "vertices":state.vertices,"faces":state.faces,"edges":state.edges});
     let refined = app.session.forms_prototype.as_ref().is_some_and(|form| form.hierarchy.is_some());
     if (state.mode == Mode::Fill && matches!(state.fill_choices, FillChoices::Refined { .. })) || (state.mode == Mode::Collapse && refined) {
-        let tolerance = controls::tolerance(app).ok_or_else(|| app.tr("forms.prototype.invalid_tolerance").to_owned())?;
+        let tolerance = controls::tolerance(app).ok_or_else(|| tr!(app, "forms.prototype.invalid_tolerance").to_owned())?;
         topology["tolerance"] = json!(tolerance);
     }
     Ok(json!({"topology":topology}))
 }
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let Some(mut state) = app.forms_prototype.tool_panel.take() else {
-        ui.label(app.tr("forms.prototype.external_preview"));
-        if crate::ui_kit::button(ui, app.tr("forms.prototype.apply"), crate::ui_kit::Button::Enabled(live_cad::mesh(app).is_some())).clicked() {
+        ui.label(tr!(app, "forms.prototype.external_preview"));
+        if crate::ui_kit::button(ui, tr!(app, "forms.prototype.apply"), crate::ui_kit::Button::Enabled(live_cad::mesh(app).is_some())).clicked() {
             run(app, "form.prototype.tool.apply", json!({}));
         }
-        if crate::ui_kit::button(ui, app.tr("forms.prototype.cancel"), crate::ui_kit::Button::Normal).clicked() {
+        if crate::ui_kit::button(ui, tr!(app, "forms.prototype.cancel"), crate::ui_kit::Button::Normal).clicked() {
             run(app, "form.prototype.tool.cancel", json!({}));
         }
         return;
     };
-    ui.heading(app.tr(state.mode.title()));
+    ui.heading(app.tr_by_id(state.mode.title()));
     if state.mode == Mode::Collapse && app.session.forms_prototype.as_ref().is_some_and(|form| form.hierarchy.is_some()) {
-        ui.add(egui::Label::new(app.tr("forms.collapse.help")).wrap());
+        ui.add(egui::Label::new(tr!(app, "forms.collapse.help")).wrap());
     }
     if state.mode == Mode::Pipe {
         pipe_panel::show(app, ui, &mut state);
@@ -617,19 +618,18 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if matches!(state.mode, Mode::Match | Mode::Surface) {
         let bodies: Vec<_> = state.supports.iter().map(|(name, _)| name.as_str()).collect();
         let old = state.support;
-        let r = crate::ui_kit::choice_row(ui, app.tr("forms.prototype.support_body"), "forms_match_body", &mut state.support, &bodies);
+        let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.prototype.support_body"), "forms_match_body", &mut state.support, &bodies);
         crate::scenario::publish_handle("forms_match_body", r.rect.center());
         if old != state.support {
             state.support_face = 0;
             state.support_edges.clear();
         }
         let count = state.supports.get(state.support).map_or(0, |(_, count)| *count);
-        let faces: Vec<_> =
-            (0..count).map(|i| solidcraft_ui_text::format("forms.prototype.support_face_index", &[("index", &(i + 1).to_string())])).collect();
+        let faces: Vec<_> = (0..count).map(|i| tr!("forms.prototype.support_face_index", index = &(i + 1).to_string())).collect();
         let previous_face = state.support_face;
         let r = crate::ui_kit::choice_row(
             ui,
-            app.tr("forms.prototype.support_face"),
+            tr!(app, "forms.prototype.support_face"),
             "forms_match_face",
             &mut state.support_face,
             &faces.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -640,7 +640,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         let r = crate::ui_kit::button(
             ui,
-            app.tr("forms.prototype.pick_support"),
+            tr!(app, "forms.prototype.pick_support"),
             if state.picking_support { crate::ui_kit::Button::SmallSelected } else { crate::ui_kit::Button::Small },
         );
         crate::scenario::publish_handle("forms_match_pick", r.rect.center());
@@ -651,21 +651,22 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             let openings = opening_choices(&state.first_openings);
             let r = crate::ui_kit::choice_row(
                 ui,
-                app.tr("forms.prototype.first_opening"),
+                tr!(app, "forms.prototype.first_opening"),
                 "forms_match_opening",
                 &mut state.first_opening,
                 &openings.iter().map(String::as_str).collect::<Vec<_>>(),
             );
             crate::scenario::publish_handle("forms_match_opening", r.rect.center());
             let orders = ["G0", "G1", "G2"];
-            let r = crate::ui_kit::choice_row(ui, app.tr("forms.prototype.continuity"), "forms_match_order", &mut state.match_order, &orders);
+            let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.prototype.continuity"), "forms_match_order", &mut state.match_order, &orders);
             crate::scenario::publish_handle("forms_match_order", r.rect.center());
             if state.match_order > 0 && !state.match_wire {
-                let modes: [String; 2] = ["forms.prototype.selected_support", "forms.prototype.adjacent_support"].map(|key| app.tr(key).to_owned());
+                let modes: [String; 2] =
+                    [msg!("forms.prototype.selected_support"), msg!("forms.prototype.adjacent_support")].map(|key| app.tr(key).to_owned());
                 let previous = state.match_adjacent;
                 let r = crate::ui_kit::choice_row(
                     ui,
-                    app.tr("forms.prototype.continuity_support"),
+                    tr!(app, "forms.prototype.continuity_support"),
                     "forms_match_continuity_support",
                     &mut state.match_adjacent,
                     &modes.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -675,11 +676,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     app.preferences.forms_match_adjacent = state.match_adjacent == 1;
                 }
             }
-            let r = crate::ui_kit::checkbox(ui, app.tr("forms.prototype.match_wire"), &mut state.match_wire);
+            let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.match_wire"), &mut state.match_wire);
             crate::scenario::publish_handle("forms_match_wire", r.rect.center());
             if !state.support_edges.is_empty() {
-                ui.label(solidcraft_ui_text::format("forms.prototype.support_edges_selected", &[("count", &state.support_edges.len().to_string())]));
-                if crate::ui_kit::button(ui, app.tr("forms.prototype.clear_support_edges"), crate::ui_kit::Button::Normal).clicked() {
+                ui.label(tr!("forms.prototype.support_edges_selected", count = &state.support_edges.len().to_string()));
+                if crate::ui_kit::button(ui, tr!(app, "forms.prototype.clear_support_edges"), crate::ui_kit::Button::Normal).clicked() {
                     state.support_edges.clear();
                 }
             }
@@ -688,9 +689,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .enumerate()
                 .take(state.match_order + 1)
             {
-                crate::ui_kit::expr_row(ui, app.tr(key), &mut state.match_tolerances[i]);
+                crate::ui_kit::expr_row(ui, app.tr_by_id(key), &mut state.match_tolerances[i]);
             }
-            ui.add(egui::Label::new(app.tr("forms.prototype.match_help")).wrap());
+            ui.add(egui::Label::new(tr!(app, "forms.prototype.match_help")).wrap());
             if state.desired == state.applied
                 && state.error.is_none()
                 && let Some(report) = app.session.forms_prototype.as_ref().and_then(|f| f.match_report.as_ref())
@@ -714,11 +715,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         } else {
             ui.add_enabled_ui(!state.repair, |ui| {
                 for (i, key) in ["forms.prototype.surface_u", "forms.prototype.surface_v"].iter().enumerate() {
-                    crate::ui_kit::expr_row(ui, app.tr(key), &mut state.surface_segments[i]);
+                    crate::ui_kit::expr_row(ui, app.tr_by_id(key), &mut state.surface_segments[i]);
                 }
             });
             if state.repair {
-                ui.add(egui::Label::new(app.tr("forms.repair.mapping_help")).wrap());
+                ui.add(egui::Label::new(tr!(app, "forms.repair.mapping_help")).wrap());
                 let options: Vec<_> = [
                     "forms.repair.choose_mapping",
                     "forms.repair.uv",
@@ -730,12 +731,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     "forms.repair.swap_reverse_v",
                     "forms.repair.swap_reverse_both",
                 ]
-                .map(|key| app.tr(key).to_owned())
+                .map(|key| app.tr_by_id(key).to_owned())
                 .into_iter()
                 .collect();
                 let response = crate::ui_kit::choice_row(
                     ui,
-                    app.tr("forms.repair.mapping"),
+                    tr!(app, "forms.repair.mapping"),
                     "forms_repair_mapping",
                     &mut state.surface_mapping,
                     &options.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -744,27 +745,27 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             let r = crate::ui_kit::choice_row(
                 ui,
-                app.tr("forms.prototype.continuity"),
+                tr!(app, "forms.prototype.continuity"),
                 "forms_surface_continuity",
                 &mut state.match_order,
-                &[app.tr("forms.prototype.continuity_g0"), app.tr("forms.prototype.continuity_g1")],
+                &[tr!(app, "forms.prototype.continuity_g0"), tr!(app, "forms.prototype.continuity_g1")],
             );
             crate::scenario::publish_handle("forms_surface_continuity", r.rect.center());
-            let response = crate::ui_kit::checkbox(ui, app.tr("forms.prototype.surface_partition"), &mut state.surface_partition);
+            let response = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.surface_partition"), &mut state.surface_partition);
             crate::scenario::publish_handle("forms_surface_partition", response.rect.center());
             if response.changed() {
                 app.preferences.forms_surface_partition = state.surface_partition;
             }
-            ui.add(egui::Label::new(app.tr("forms.prototype.surface_help")).wrap());
+            ui.add(egui::Label::new(tr!(app, "forms.prototype.surface_help")).wrap());
         }
     }
     if state.mode == Mode::Unweld {
         if app.session.forms_prototype.as_ref().is_some_and(|form| form.hierarchy.is_some()) {
-            ui.add(egui::Label::new(app.tr("forms.unweld.refined_help")).wrap());
+            ui.add(egui::Label::new(tr!(app, "forms.unweld.refined_help")).wrap());
         } else {
-            let r = crate::ui_kit::checkbox(ui, app.tr("forms.prototype.separate_forms"), &mut state.separate);
+            let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.separate_forms"), &mut state.separate);
             crate::scenario::publish_handle("forms_unweld_separate", r.rect.center());
-            ui.add(egui::Label::new(app.tr("forms.prototype.unweld_help")).wrap());
+            ui.add(egui::Label::new(tr!(app, "forms.prototype.unweld_help")).wrap());
         }
     }
     if state.mode == Mode::Weld {
@@ -772,7 +773,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         let previous = state.other;
         let r = crate::ui_kit::choice_row(
             ui,
-            app.tr("forms.prototype.other_form"),
+            tr!(app, "forms.prototype.other_form"),
             "forms_weld_other",
             &mut state.other,
             &labels.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -787,24 +788,24 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             ("forms.prototype.first_opening", "forms_weld_first_opening", &mut state.first_opening, first),
             ("forms.prototype.second_opening", "forms_weld_second_opening", &mut state.second_opening, second),
         ] {
-            let r = crate::ui_kit::choice_row(ui, app.tr(label), id, value, &options.iter().map(String::as_str).collect::<Vec<_>>());
+            let r = crate::ui_kit::choice_row(ui, app.tr_by_id(label), id, value, &options.iter().map(String::as_str).collect::<Vec<_>>());
             crate::scenario::publish_handle(id, r.rect.center());
         }
         app.forms_prototype.other_preview = state.other_forms.get(state.other).and_then(|f| match f.target {
             solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => Some(feature),
             _ => None,
         });
-        ui.add(egui::Label::new(app.tr("forms.prototype.weld_help")).wrap());
+        ui.add(egui::Label::new(tr!(app, "forms.prototype.weld_help")).wrap());
     }
     if state.mode == Mode::Thicken {
-        let label = app.tr("forms.prototype.thickness").to_owned();
+        let label = tr!(app, "forms.prototype.thickness").to_owned();
         crate::ui_kit::row(ui, &label, |ui| {
             let response = ui.scope(|ui| crate::ui_kit::field(ui, &mut state.distance));
             crate::scenario::publish_handle("forms_tool_distance", response.response.rect.center());
         });
-        let r = crate::ui_kit::checkbox(ui, app.tr("forms.prototype.sharp_rims"), &mut state.sharp);
+        let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.sharp_rims"), &mut state.sharp);
         crate::scenario::publish_handle("forms_tool_sharp", r.rect.center());
-        let r = crate::ui_kit::button(ui, app.tr("forms.prototype.reverse"), crate::ui_kit::Button::Normal);
+        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.reverse"), crate::ui_kit::Button::Normal);
         crate::scenario::publish_handle("forms_tool_reverse", r.rect.center());
         if r.clicked()
             && let Some(value) = controls::number(app, &state.distance, solidcraft_engine::doc::expr::Kind::Length)
@@ -815,24 +816,24 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if matches!(state.mode, Mode::Flatten | Mode::Straighten) {
         let options: [String; 5] =
             ["forms.prototype.best_fit", "forms.prototype.x", "forms.prototype.y", "forms.prototype.z", "forms.prototype.oriented_normal"]
-                .map(|key| app.tr(key).to_owned());
+                .map(|key| app.tr_by_id(key).to_owned());
         let r = crate::ui_kit::choice_row(
             ui,
-            app.tr(if state.mode == Mode::Flatten { "forms.prototype.plane_normal" } else { "forms.prototype.line_direction" }),
+            if state.mode == Mode::Flatten { tr!(app, "forms.prototype.plane_normal") } else { tr!(app, "forms.prototype.line_direction") },
             "forms_tool_direction",
             &mut state.direction,
             &options.iter().map(String::as_str).collect::<Vec<_>>(),
         );
         crate::scenario::publish_handle("forms_tool_direction", r.rect.center());
-        let r = crate::ui_kit::checkbox(ui, app.tr("forms.prototype.projection_controls"), &mut state.controls);
+        let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.projection_controls"), &mut state.controls);
         crate::scenario::publish_handle("forms_tool_controls", r.rect.center());
     }
     if state.mode == Mode::Fill {
         let options = state.fill_choices.options();
-        let labels: Vec<_> = options.iter().map(|(_, key)| app.tr(key).to_owned()).collect();
+        let labels: Vec<_> = options.iter().map(|(_, key)| app.tr_by_id(key).to_owned()).collect();
         let r = crate::ui_kit::choice_row(
             ui,
-            app.tr("forms.prototype.fill_mode"),
+            tr!(app, "forms.prototype.fill_mode"),
             "forms_tool_fill",
             &mut state.fill,
             &labels.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -844,14 +845,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else {
                 "forms.fill.restore_material"
             };
-            ui.add(egui::Label::new(app.tr(help)).wrap());
+            ui.add(egui::Label::new(app.tr_by_id(help)).wrap());
         }
     }
     if state.mode == Mode::EraseFill && matches!(state.fill_choices, FillChoices::Refined { .. }) {
-        ui.add(egui::Label::new(app.tr("forms.fill.erase_refined_help")).wrap());
+        ui.add(egui::Label::new(tr!(app, "forms.fill.erase_refined_help")).wrap());
     }
     if state.local_bridge {
-        ui.add(egui::Label::new(app.tr("forms.prototype.bridge_bakes_local")).wrap());
+        ui.add(egui::Label::new(tr!(app, "forms.prototype.bridge_bakes_local")).wrap());
     }
     let now = ui.input(|i| i.time);
     let request = params(app, &state);
@@ -870,7 +871,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if state.pending.is_some() || live_cad::busy(app) || context::busy(app) {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(app.tr("forms.prototype.previewing"));
+            ui.label(tr!(app, "forms.prototype.previewing"));
         });
     }
     if let Some(error) = state.error.as_ref().or(app.forms_prototype.live.error.as_ref()).or(app.forms_prototype.context.error.as_ref()) {
@@ -879,12 +880,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let ready = can_apply(&state) && context::complete(app) && live_cad::mesh(app).is_some();
     let mut done = false;
     ui.horizontal(|ui| {
-        let r = crate::ui_kit::button(ui, app.tr("forms.prototype.apply"), crate::ui_kit::Button::Enabled(ready));
+        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.apply"), crate::ui_kit::Button::Enabled(ready));
         crate::scenario::publish_handle("forms_tool_apply", r.rect.center());
         if r.clicked() && run(app, "form.prototype.tool.apply", json!({})) {
             done = true;
         }
-        let r = crate::ui_kit::button(ui, app.tr("forms.prototype.cancel"), crate::ui_kit::Button::Normal);
+        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.cancel"), crate::ui_kit::Button::Normal);
         crate::scenario::publish_handle("forms_tool_cancel", r.rect.center());
         if r.clicked() && run(app, "form.prototype.tool.cancel", json!({})) {
             app.forms_prototype.elements = state.elements.clone();
@@ -904,9 +905,7 @@ fn opening_choices(openings: &[Vec<usize>]) -> Vec<String> {
     openings
         .iter()
         .enumerate()
-        .map(|(i, l)| {
-            solidcraft_ui_text::format("forms.prototype.opening_count", &[("index", &(i + 1).to_string()), ("count", &l.len().to_string())])
-        })
+        .map(|(i, l)| tr!("forms.prototype.opening_count", index = &(i + 1).to_string(), count = &l.len().to_string()))
         .collect()
 }
 pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &crate::navigation::CameraInput) {
@@ -1051,7 +1050,7 @@ fn compute(app: &mut SolveApp, ctx: &egui::Context, state: &mut State, given: se
     {
         let permit = if needs_native {
             let Some(permit) = finish::permit(app) else {
-                state.error = Some(app.tr("forms.prototype.command_worker_busy").to_owned());
+                state.error = Some(tr!(app, "forms.prototype.command_worker_busy").to_owned());
                 let wait = std::time::Duration::from_millis(125);
                 state.deadline = ctx.input(|input| input.time) + wait.as_secs_f64();
                 ctx.request_repaint_after(wait);
@@ -1094,7 +1093,7 @@ fn compute(app: &mut SolveApp, ctx: &egui::Context, state: &mut State, given: se
                 } else {
                     "forms.fill.desktop_required"
                 };
-                refuse(state, given, app.tr(message).to_owned());
+                refuse(state, given, app.tr_by_id(message).to_owned());
             }
             return;
         }
@@ -1128,7 +1127,7 @@ pub(super) fn tick(app: &mut SolveApp) {
             app.forms_prototype.tool_panel = Some(state);
             return;
         }
-        Err(_) => Err(app.tr("forms.prototype.preview_stopped").to_owned()),
+        Err(_) => Err(tr!(app, "forms.prototype.preview_stopped").to_owned()),
     };
     let current =
         state.desired.as_ref() == Some(&pending.params) && app.session.forms_prototype.as_ref().is_some_and(|f| f.revision == pending.revision);
@@ -1340,7 +1339,7 @@ mod tests {
         let permit = finish::permit(&app).unwrap();
         compute(&mut app, &ctx, &mut state, request.clone());
         assert!(state.pending.is_none());
-        assert_eq!(state.error.as_deref(), Some(app.tr("forms.prototype.command_worker_busy")));
+        assert_eq!(state.error.as_deref(), Some(tr!(app, "forms.prototype.command_worker_busy")));
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), before);
         drop(permit);
         compute(&mut app, &ctx, &mut state, request);
@@ -1393,7 +1392,7 @@ mod tests {
         let permit = finish::permit(&app).unwrap();
         compute(&mut app, &ctx, &mut state, request.clone());
         assert!(state.pending.is_none() && state.applied.is_none());
-        assert_eq!(state.error.as_deref(), Some(app.tr("forms.prototype.command_worker_busy")));
+        assert_eq!(state.error.as_deref(), Some(tr!(app, "forms.prototype.command_worker_busy")));
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), before);
         drop(permit);
 
@@ -1647,7 +1646,7 @@ mod tests {
         app.session.forms_prototype.as_mut().unwrap().pipe =
             Some(Box::new(Pipe { source: missing_sketch, settings: PipeSettings::default(), follow_path: true }));
         start(&mut app, Mode::Pipe);
-        let source_required = app.tr("forms.prototype.pipe_source_required").to_owned();
+        let source_required = tr!(app, "forms.prototype.pipe_source_required").to_owned();
         let state = app.forms_prototype.tool_panel.take().unwrap();
         assert_eq!(params(&app, &state).unwrap_err(), source_required);
         cancel(&mut app);

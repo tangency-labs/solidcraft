@@ -4,13 +4,19 @@
 //! carry equal codes whatever the design, its numbers or its names (RFC 0016).
 //!
 //! The kernel leaves the code of the last call that failed on each thread
-//! ([`solidcraft_smlib::failure`]). The application takes it for work that failed in the kernel
+//! ([`solidcore_ops::isolated::failure`]). The application takes it for work that failed in the kernel
 //! ([`clear`] before the work, [`last`] after it failed); [`code_in`] gives it only for an error
 //! whose text carries that call's error word for word. A failure on another thread (a pool thread
 //! of a feature that works on its bodies side by side) leaves its code there: the work's failure
-//! then has none.
+//! then has none. At the blend and offset adapters, translated errors retain their association
+//! with the original failure even when their user-facing wording changes.
 
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+
+thread_local! {
+    static TRANSLATED: RefCell<Option<(crate::KernelError, ErrorCode)>> = const { RefCell::new(None) };
+}
 
 /// A failed kernel call's code as data to keep and send: the call (`"blend"`), the kernel's
 /// stable number for the kind of failure (`kind`, 0 for a failure solidcore-ops decided itself),
@@ -33,8 +39,8 @@ pub(crate) fn unclassed() -> String {
     "unclassed".to_owned()
 }
 
-impl From<solidcraft_smlib::failure::FailureCode> for ErrorCode {
-    fn from(c: solidcraft_smlib::failure::FailureCode) -> Self {
+impl From<solidcore_ops::isolated::failure::FailureCode> for ErrorCode {
+    fn from(c: solidcore_ops::isolated::failure::FailureCode) -> Self {
         ErrorCode { call: c.call.to_owned(), kind: c.kind, operation: c.operation.to_owned(), class: c.class.name().to_owned() }
     }
 }
@@ -49,21 +55,47 @@ impl std::fmt::Display for ErrorCode {
 /// Forgets the last failed call on this thread: before the work whose failure [`code_in`] is
 /// asked about.
 pub fn clear() {
-    solidcraft_smlib::failure::clear();
+    solidcore_ops::isolated::failure::clear();
+    let _ = TRANSLATED.try_with(|entry| entry.replace(None));
 }
 
 /// The code of the last kernel call that failed on this thread since [`clear`]: for work that
 /// failed in the kernel, the call it failed with.
 #[must_use]
 pub fn last() -> Option<ErrorCode> {
-    solidcraft_smlib::failure::last().map(|(code, _)| ErrorCode::from(code))
+    solidcore_ops::isolated::failure::last().map(|(code, _)| ErrorCode::from(code))
 }
 
 /// The code of the last kernel call that failed on this thread, when `error` (an error's text,
 /// as the application words it) carries that call's error: the failure `error` was made from.
 #[must_use]
 pub fn code_in(error: &str) -> Option<ErrorCode> {
-    solidcraft_smlib::failure::code_in(error).map(ErrorCode::from)
+    solidcore_ops::isolated::failure::code_in(error).map(ErrorCode::from)
+}
+
+/// The code associated with this error, including an adapter's translated refusal.
+#[must_use]
+pub fn code_for(error: &crate::KernelError) -> Option<ErrorCode> {
+    TRANSLATED
+        .try_with(|entry| entry.borrow().as_ref().filter(|(mapped, _)| mapped == error).map(|(_, code)| code.clone()))
+        .ok()
+        .flatten()
+        .or_else(|| code_in(&error.to_string()))
+}
+
+/// Associate a translated error with a code captured before changing its wording.
+pub(crate) fn remember(error: crate::KernelError, code: Option<ErrorCode>) -> crate::KernelError {
+    let _ = TRANSLATED.try_with(|entry| entry.replace(code.map(|code| (error.clone(), code))));
+    error
+}
+
+/// Preserve the code when an adapter replaces the original kernel message.
+pub(crate) fn translated(
+    source: solidcore_ops::isolated::Error,
+    map: impl FnOnce(solidcore_ops::isolated::Error) -> crate::KernelError,
+) -> crate::KernelError {
+    let code = code_in(&source.to_string());
+    remember(map(source), code)
 }
 
 #[cfg(test)]
@@ -85,6 +117,28 @@ mod tests {
             assert_eq!(code, ErrorCode { call: "blend".into(), kind: 6, operation: "blend::op".into(), class: name.into() });
             assert_eq!(serde_json::to_value(&code).unwrap()["class"], name);
         }
+    }
+
+    #[test]
+    fn translated_blend_code_survives_continuation_and_restored_error() {
+        use crate::KernelError;
+        use solidcore_record::Vec3;
+
+        clear();
+        let code = ErrorCode::from(FailureCode { call: "blend", kind: 6, operation: "blend::original", class: ErrorClass::Refusal });
+        let original = remember(KernelError::Failed("original refusal".into()), Some(code.clone()));
+        let saved = code_for(&original);
+        let fallback_code = ErrorCode::from(FailureCode { call: "blend", kind: 7, operation: "blend::fallback", class: ErrorClass::Refusal });
+        let fallback = remember(KernelError::Failed("fallback refusal".into()), Some(fallback_code.clone()));
+        assert_eq!(code_for(&fallback), Some(fallback_code));
+        let restored = remember(original, saved);
+        assert_eq!(code_for(&restored), Some(code.clone()));
+        assert!(code_for(&fallback).is_none());
+        let continued = crate::blend::with_continuation(restored, Some(Vec3::new(1.0, 2.0, 3.0)));
+        assert_eq!(code_for(&continued), Some(code));
+        assert!(continued.to_string().contains("continues tangentially"));
+        clear();
+        assert!(code_for(&continued).is_none());
     }
 
     /// A code saved before #22148 has no `class`: it still reads, as `unclassed`.
