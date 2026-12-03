@@ -1250,6 +1250,41 @@ fn a_box_the_weld_gives_two_of_a_needle_s_corners_does_not_hide_its_loss() {
 }
 
 #[test]
+fn a_loose_facet_the_weld_lays_on_a_needle_s_facet_does_not_stand_in_for_it() {
+    // A loose triangle given before the needle lies 0.2 µm from one of the needle's facets, so
+    // the weld lays it on that facet. Of the copies over those corners, `drop_doubles` keeps
+    // the loose one, which comes first; the needle's other facets go in the weld. The loose
+    // triangle must not count as the needle's: the needle is kept as given, and the loose
+    // triangle goes as debris.
+    let (needle_points, needle_triangles) = needle(0.0005);
+    let whole = volume(&needle_points, &needle_triangles);
+    let mut points = needle_points.clone();
+    points.extend([[0.0, 0.0, 0.0002], [0.0, 1.0, 1.0002], [1.0, 0.001, 0.0002]]);
+    let mut triangles = vec![[4, 5, 6]];
+    triangles.extend(&needle_triangles);
+    let (box_points, box_triangles) = cuboid([10.0; 3], [110.0; 3]);
+    let at = points.len() as u32;
+    points.extend(box_points);
+    triangles.extend(box_triangles.iter().map(|t| t.map(|i| i + at)));
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1e6 + whole, 1e-6);
+    assert_eq!(r.mesh.triangles.len(), 16, "{:?}", r.report);
+    // The needle's own facets, each over its own corners as given.
+    for t in &needle_triangles {
+        let mut corners: Vec<V3> = t.iter().map(|c| needle_points[*c as usize]).collect();
+        corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!(
+            r.mesh.triangles.iter().any(|m| {
+                let mut got: Vec<V3> = m.iter().map(|c| r.mesh.positions[*c as usize]).collect();
+                got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                got == corners
+            }),
+            "the needle's facet {t:?} is gone"
+        );
+    }
+}
+
+#[test]
 fn the_weld_s_limit_is_reported_as_a_limit() {
     // The weld refuses with a limit only when it cannot reserve its buffers or runs out of
     // corner numbers, which no test mesh reaches: the mapping its refusal goes through is

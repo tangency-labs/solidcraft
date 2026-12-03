@@ -1671,14 +1671,16 @@ fn closed_pieces(points: &[V3], tris: &[Tri]) -> Closed {
     }
 }
 
-/// The pieces (each by its facets, as indices into `tris`) that would have no facet of their
-/// own left when every corner `c` of `tris` becomes `to(c)` (a weld or a merge) and the facets
+/// The pieces (each by its facets, as indices into `tris`) that would have fewer than four
+/// facets of their own left when every corner `c` of `tris` becomes `to(c)` (a weld or a merge) and the facets
 /// then given twice are put right as [`drop_doubles`] does: two of a facet's corners made one
 /// take it out, and copies over the same three corners cancel one each way, one of those left
 /// staying. A piece keeps a facet of its own only where one of its facets stays: its corners
-/// still apart, and the copies over them not cancelled to none nor left looking the other way.
-/// Each facet is followed from the piece it was given in, so no other piece's facet, however
-/// its corners are moved, can stand in for a piece that is gone.
+/// still apart, and it is the copy [`drop_doubles`] keeps (the first that looks the way the
+/// copies over its corners come to). Each facet is followed from the piece it was given in, so
+/// no other piece's facet, however its corners are moved or wherever it comes in the facets,
+/// can stand in for a piece that is gone. A piece needs four facets of its own left to enclose
+/// anything.
 ///
 /// One pass over the facets and one over the pieces' facets: the work grows with the facets.
 fn lost_to_map(tris: &[Tri], members: &[Vec<usize>], to: &dyn Fn(u32) -> u32) -> Vec<usize> {
@@ -1708,19 +1710,35 @@ fn lost_to_map(tris: &[Tri], members: &[Vec<usize>], to: &dyn Fn(u32) -> u32) ->
             entry.1 += 1;
         }
     }
+    // Which way the one copy kept looks, if any is; as in `drop_doubles`, the first copy that
+    // looks that way, in the facets' order (the weld and a merge keep it), is the one kept.
+    let mut keep: HashMap<Tri, Option<bool>> = count
+        .into_iter()
+        .map(|(t, (f, b))| (t, (f != b).then_some(f > b)))
+        .collect();
+    let mut kept = vec![false; tris.len()];
+    for (slot, t) in kept.iter_mut().zip(tris) {
+        let Some(m) = moved(t) else {
+            continue;
+        };
+        if let Some(way) = keep.get_mut(&sorted(m)) {
+            if *way == Some(forward(m)) {
+                *way = None;
+                *slot = true;
+            }
+        }
+    }
+    // Fewer than four facets enclose nothing: a piece left with fewer is gone too (what is
+    // left of it is an open scrap, which the pass takes out as debris).
     members
         .iter()
         .enumerate()
         .filter(|(_, facets)| {
-            !facets
+            facets
                 .iter()
-                .filter_map(|i| tris.get(*i))
-                .filter_map(moved)
-                .any(|m| {
-                    count
-                        .get(&sorted(m))
-                        .is_some_and(|(f, b)| f != b && (f > b) == forward(m))
-                })
+                .filter(|i| kept.get(**i).copied().unwrap_or(false))
+                .count()
+                < 4
         })
         .map(|(p, _)| p)
         .collect()
