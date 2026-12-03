@@ -2760,3 +2760,77 @@ fn repair_bad_gaps_and_heal_tolerance_defects_unskip_assert_valid_and_fold_hairp
         final_chk.text
     );
 }
+
+#[test]
+fn repair_bad_gaps_recenters_vertex_clear_of_thin_cylindrical_strip() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude, Curve as SweepCurve, DraftCorner};
+
+    let box_rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-5,
+            edge: 1e-5,
+            vertex: 1e-5,
+        },
+    );
+    let (box_body, _) = Body::from_record(&box_rec, true).unwrap();
+    let cyl_body = extrude(
+        &[SweepCurve::Arc {
+            center: [-1.621, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.6,
+            start: 1.0,
+            end: 1.0 + 2.0 * std::f64::consts::PI,
+        }],
+        [0.0, 0.0, 1.0],
+        0.017,
+        0.0,
+        DraftCorner::Round,
+        false,
+    )
+    .unwrap();
+    let combined = boolean(box_body, cyl_body, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let before_vol = combined.volume(1e-6).unwrap();
+    let (mut rec, _) = combined.to_record().unwrap();
+
+    // Use 5e-3 tolerance and displace the box corner at (0, 0, 0) by 4.5e-3 mm (> tol/2),
+    // while the thin 0.017 mm cylindrical wall sits 0.021 mm away.
+    rec.tolerance = 5.0e-3;
+    for e in &mut rec.edges {
+        e.tolerance = 5.0e-3;
+    }
+    for v in &mut rec.vertices {
+        v.tolerance = 5.0e-3;
+        if v.point[0].abs() < 1e-9 && v.point[1].abs() < 1e-9 && v.point[2].abs() < 1e-9 {
+            v.point[0] += 4.5e-3;
+        }
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    assert!(
+        !bad_gap_failed(&body).is_empty(),
+        "expected Bad Gap failures before repair"
+    );
+
+    let (repaired, report) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2).unwrap();
+    let healed = repaired.expect("expected repaired body");
+    assert!(report.kept, "{report:?}");
+    assert!(
+        report.refused.is_empty(),
+        "thin cylindrical strip must prove clear: {:?}",
+        report.refused
+    );
+    assert!(report.moved_vertices >= 1, "{report:?}");
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+
+    let after_vol = healed.body.volume(1e-6).unwrap();
+    assert!(
+        (after_vol - before_vol).abs() < 1e-2,
+        "{after_vol} vs {before_vol}"
+    );
+}

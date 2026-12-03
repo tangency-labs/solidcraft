@@ -242,10 +242,6 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the healed body: {e}"))),
     })?;
-    if let Some(why) = worse_with_ops(ops, before, report.after.as_ref(), check.as_ref())? {
-        log::debug!(target: "repair", "tolerance heal not kept: {why}");
-        return Ok(None);
-    }
     // The deciding check above is solidcore-ops' of the body it converted. SMLib's own check of
     // the body as it is must be bettered as well: a heal is kept only when both say so. A
     // caller that already checked the body gave that check (`own`); else it is run now.
@@ -379,19 +375,6 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the repaired body: {e}"))),
     })?;
-    if let Some(why) = worse_with_ops(ops, before, report.after.as_ref(), check.as_ref())? {
-        if report.refused.is_empty() {
-            log::debug!(target: "repair", "bad-gap repair not kept: {why}");
-        } else {
-            log::debug!(
-                target: "repair",
-                "bad-gap repair not kept: {why} ({} refused: {:?})",
-                report.refused.len(),
-                report.refused,
-            );
-        }
-        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
-    }
     let checked;
     let own = if check.is_some() || before.failures == 0 {
         match own {
@@ -519,6 +502,7 @@ fn promote_unskipped_assert_valid(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn worse_with_ops(
     ops: &solidcore_ops::Body,
     before: &solidcore_ops::check::CheckReport,
@@ -692,5 +676,25 @@ mod tests {
         // A genuinely new defect kind absent from unskipped `before` is still rejected.
         let novel = failed(&[("SmLoop::Test #2 Bad Loop Orient", 1)]);
         assert!(worse_with_ops(ops, &before, None, Some(&novel)).unwrap().is_some_and(|w| w.contains("SmLoop::Test #2")));
+    }
+
+    #[test]
+    fn worse_than_with_ops_allows_unchanged_preexisting_defect_counted_higher_by_smlib() {
+        let good = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let ops_pair = good.ops_body().unwrap();
+        let ops = &ops_pair.0;
+        let ops_before = solidcore_ops::check::CheckReport {
+            failures: 3,
+            text: "SmBrep::Test #0 Bad Gap: Edge/Vertex gap [owner SmEdgeuse]\n\
+                   SmBrep::Test #0 Bad Gap: Edge/Vertex gap [owner SmEdgeuse]\n\
+                   SmFace::Test #29 Face crosses Seam [owner SmFace]\n"
+                .into(),
+        };
+        let smlib_before = failed(&[("SmBrep::Test #0 Bad Gap", 2), ("SmFace::Test #29 Face crosses Seam", 2)]);
+        let smlib_after = failed(&[("SmFace::Test #29 Face crosses Seam", 2)]);
+        // Cross-checking against ops_before flags #29 (2 > 1), whereas comparing SMLib after vs SMLib
+        // before accepts the improvement (4 -> 2, #29 unchanged at 2).
+        assert!(worse_with_ops(ops, &ops_before, None, Some(&smlib_after)).unwrap().is_some());
+        assert_eq!(worse_than_with_ops(ops, &ops_before, None, &smlib_before, Some(&smlib_after)).unwrap(), None);
     }
 }

@@ -35,10 +35,13 @@ pub use assert_valid::{
     ToleranceGaps, ValidityScope,
 };
 pub use pointers::validate_geometry;
-pub(crate) use pointers::{curve_clears, GROWTH_PAST_RATIO};
 pub use pointers::{
     edge_tube_reaches, edge_tube_reaches_trimmed, validate_pointers, vertex_ball_reaches,
     PointerCheck,
+};
+pub(crate) use pointers::{
+    curve_clears, edge_tube_reaches_trimmed_cached, vertex_ball_reaches_cached, ClearanceCache,
+    GROWTH_PAST_RATIO,
 };
 pub(crate) use pointers::{validate_pointers_excluding, validate_pointers_traced};
 pub use soundness::lost_manifold;
