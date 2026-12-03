@@ -13,10 +13,10 @@ mod weld_tests {
             number: 1,
             label: None,
             settings: crate::weld::WeldSettings::default(),
-            symbol: Some(solidcraft_feature_weld::symbol_drawing::Weld {
-                arrow_side: Some(solidcraft_feature_weld::symbol_drawing::WeldSide {
-                    kind: solidcraft_feature_weld::symbol_drawing::Kind::Fillet,
-                    size: Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(3.)),
+            symbol: Some(solidcraft_geom::weld::Weld {
+                arrow_side: Some(solidcraft_geom::weld::WeldSide {
+                    kind: solidcraft_geom::weld::Kind::Fillet,
+                    size: Some(solidcraft_geom::weld::Size::Throat(3.)),
                     length_mm: None,
                     intermittent: None,
                     contour: None,
@@ -49,9 +49,9 @@ mod weld_tests {
         let symbol = weld.symbol.as_mut().unwrap();
         symbol.tail = Some("135".into());
         let side = symbol.arrow_side.as_mut().unwrap();
-        side.kind = solidcraft_feature_weld::symbol_drawing::Kind::SingleVButt;
+        side.kind = solidcraft_geom::weld::Kind::SingleVButt;
         side.size = None;
-        side.contour = Some(solidcraft_feature_weld::symbol_drawing::Contour::Flush);
+        side.contour = Some(solidcraft_geom::weld::Contour::Flush);
         let mut doc = Document::new("Butt");
         doc.welds.push(weld);
         let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();

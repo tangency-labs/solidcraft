@@ -15,8 +15,6 @@
 
 #[path = "../analytic_cv_edit.rs"]
 mod analytic_cv_edit;
-#[path = "../bead.rs"]
-mod bead;
 #[path = "../birail.rs"]
 mod birail;
 #[path = "../blend.rs"]
@@ -167,6 +165,8 @@ mod tangent_rollover;
 mod trigger_matrix;
 #[path = "../trim.rs"]
 mod trim;
+#[path = "../tube_smb_round_trip.rs"]
+mod tube_smb_round_trip;
 #[path = "../turn_over.rs"]
 mod turn_over;
 #[path = "../turns_about.rs"]
