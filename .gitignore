@@ -1,13 +1,34 @@
+# IDE configuration
+.idea/
+.code/
+.vscode/
+
+# Python venv and cache
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# AI Agents
+.claude/worktrees/
+.claude/settings.local.json
+.claude/*.sh
+
+# Compiled target
 /target*/
+/target-snapshot
 /plan/
 /dist/
+
+# pixi environments (pixi.toml; the lock file is committed)
+/.pixi/
+
+# OS files
 *~
 .DS_Store
+
+# Temporary files
 *.swp
-/.claude/worktrees/
-/target-snapshot
-__pycache__/
-.vscode/
 
 # cargo-mutants output (docs/mutation-testing.md)
 mutants.out*/
@@ -17,3 +38,12 @@ mutants.out*/
 /corpus/
 
 # Separately compiled original plugin example.
+
+# Generated only when staging crates for publishing.
+/crates/feature-sheet-metal/embedded/
+/crates/doc/embedded/assets/sheet-metal/
+/crates/engine/embedded/
+/crates/io/embedded/
+/crates/kernel/embedded/
+/crates/mcp/embedded/
+/crates/ui-egui/embedded/

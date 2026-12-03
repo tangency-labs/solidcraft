@@ -21,7 +21,7 @@ reviews:
         Project rule: don't change anyone's existing UX defaults unless the change is purely additive and belongs in the application.
         A changed default is when something people already rely on in the UI changes for everyone who didn't opt in: an existing control, interaction or setting value. Examples the owner declined or reverted: right click becoming select while left click orbits (make it opt-in instead); a PR that removed all camera animation when only orbit lag was to be fixed. Flag any change to something a user already relies on: a default setting or preference value, what a command or tool does when used the usual way, the UI's default layout or behaviour, a keyboard or mouse shortcut.
         A changed kernel or geometry result (different faces or volumes, a case that now builds or is now refused), including anything under solidcore/, is not a changed default; don't flag it as one, and expect `Changes a default: no` for it.
-        Not defaults: bug fixes and more correct results, kernel or geometry result changes, new options that are off by default, and CI or tooling config. Don't flag purely additive changes: a new command, a new setting whose default keeps today's behaviour, or a new option that appears only when someone chooses it. Don't flag bug fixes that only turn a crash or an error into the result the feature always promised.
+        Not defaults: bug fixes (fixing janky or unintended behaviour, e.g. a drag that cancelled now floats, is a fix; don't ask for a setting to keep the old behaviour) and more correct results, kernel or geometry result changes, new options that are off by default, and CI or tooling config. Don't flag purely additive changes: a new command, a new setting whose default keeps today's behaviour, or a new option that appears only when someone chooses it. Don't flag bug fixes that only turn a crash or an error into the result the feature always promised.
         When you flag one, start the comment with "Changes a default:", say what a user sees before and after, whether a setting keeps the old behaviour, and whether the PR description's `Changes a default:` line says so.
 
     # Where code goes, SolidCraft or SolidCore: solidcore/docs/layers.md.
@@ -35,7 +35,7 @@ reviews:
           geometry, or a recipe in solidcore/crates/solidcore-ops if it only sequences kernel calls.
         - Flag a new dependency on any solidcore crate other than solidcore-ops, solidcore-tess and
           solidcore-record.
-        - Flag a new line in xtask/mesh-decisions.txt; that list only shrinks.
+        - Flag a new file in xtask/mesh-decisions/; that list only shrinks.
         - Flag a second implementation of something solidcore already has (STEP, meshing, SSI,
           tangent chains, frames).
 
@@ -94,7 +94,7 @@ reviews:
         through a kernel call: per solidcore/docs/layers.md it becomes a kernel primitive with its
         own tests, and ops calls it.
 
-    - path: "solidcore/crates/solidcore/src/blend/**"
+    - path: "solidcore/crates/solidcore-blend/src/**"
       instructions: |
         Fillets, chamfers, corners and setbacks: docs/generic-blend.md. They are one rolling-ball
         construction (spine, rails, section, ends, corners, fold check, overflow); a failing case
@@ -107,7 +107,7 @@ reviews:
         the same two faces, or the blend refuses. A size that does not fit is refused naming the
         size that does.
 
-    - path: "solidcore/crates/solidcore/src/boolean/**"
+    - path: "solidcore/crates/solidcore-kernel/src/boolean/**"
       instructions: |
         Booleans: docs/booleans.md. The result is the regularized set operation decided on the
         exact surfaces, or a typed refusal. Every decision point (a ray hit, a step-off point, an
@@ -117,7 +117,7 @@ reviews:
         surface's definition. Angle cut-offs and sampled coincidence are open work in the doc;
         flag new ones standing in for a proof.
 
-    - path: "solidcore/crates/solidcore/src/offset/**"
+    - path: "solidcore/crates/solidcore-offset/src/offset/**"
       instructions: |
         Offset, shell and thicken: docs/offset-and-shell.md. A face's offset is the offset of its
         definition S, never of its net B: exact for the analytic kinds, certified otherwise. Where
@@ -129,24 +129,22 @@ reviews:
         reach, arrangement, winding-number cavity rule, extraction) is the design; flag work that
         extends the old executive instead of it.
 
-    - path: "solidcore/crates/solidcore/src/sweep/**"
+    - path: "solidcore/crates/solidcore-sweep/src/sweep/**"
       instructions: |
         Swept surfaces and threads: docs/procedural-sweep.md. A sweep is its definition (profile,
         path, frame); its net is exact where the doc says so and certified otherwise. Check a
         change against the doc's invariants and its exact-net cases.
 
-    - path: "solidcore/crates/solidcore/src/intersect/**"
+    - path: "solidcore/crates/solidcore-kernel/src/intersect/**"
       instructions: &ssi |
         Surface/surface intersection: docs/ssi.md. Curves come from closed forms where they exist
         (line, circle, ellipse) and are traced otherwise; tangent contacts and branch points are
         events with their own handling, not a retry with a smaller step. Every reported point is a
         root on both definitions within its stated tolerance.
-    - path: "solidcore/crates/ssi/**"
-      instructions: *ssi
     - path: "solidcore/crates/solidcore-ssi/**"
       instructions: *ssi
 
-    - path: "solidcore/crates/solidcore/src/topology/**"
+    - path: "solidcore/crates/solidcore-kernel/src/topology/**"
       instructions: &validity |
         B-rep validity, tolerances and healing: docs/validity-and-tolerances.md. A tolerance may
         grow only to a bound: for imported data, to an enclosed (not sampled) gap, recorded; for a
@@ -154,7 +152,7 @@ reviews:
         means the construction is wrong: refuse, or recompute the curve from its surfaces'
         intersection. No tube or ball may reach an entity it does not bound. A seam is an edge; a
         face crossing its surface's seam carries it.
-    - path: "solidcore/crates/solidcore/src/heal/**"
+    - path: "solidcore/crates/solidcore-kernel/src/heal/**"
       instructions: *validity
 
     - path: "solidcore/crates/solidcore-tess/**"
@@ -180,7 +178,7 @@ reviews:
     - path: "solidcore/crates/solidcore/tests/kernel_cases/**"
       instructions: |
         A kernel case's outcome changes in the case itself: its JSON expectation (and its
-        `gallery_note` if needed), its line in `known_failing.json` and its render beside it, never
+        `gallery_note` if needed), its file in `kernel_cases_known_failing/` and its render beside it, never
         a doc (the site's case gallery is generated from them). An expectation is graded on closed
         forms or invariants of the geometry, not on another kernel's measured result; a refusal is
         graded on the size it names.

@@ -1,0 +1,540 @@
+//! (not upstream) How far a face's outward normals turn from a direction: a proved interval
+//! of the angle between the direction and the face's outward normal at every point of it,
+//! from the surface's definition, rounding included, never samples.
+//!
+//! Upstream: none.
+//!
+//! | Rust                      | Kinds                                                  |
+//! |---------------------------|--------------------------------------------------------|
+//! | [`normal_angle_interval`] | plane, cylinder, cone, sphere, ring torus, ball patch  |
+//! |                           | B-spline net, extrusion of a B-spline generator        |
+//!
+//! **Closed forms** (plane, cylinder, cone, sphere, ring torus; a ball patch by its sphere,
+//! where its net is certified on it). The ball that holds the face's proved box (for a ball
+//! patch, the box of its net's piece over the face's proved UV box) gives the cone holding
+//! the surface's normal lines there
+//! ([`Surface::normal_cone_in_ball`](crate::surface::surface::Surface), closed form), and the
+//! cone the interval (`NormalCone::angle_interval`): its sense is the outward normal at a
+//! point of the face's surface inside the ball (the surface within the ball is one sheet
+//! whose normals stay in one nappe, so any such point decides it). The point is the first of
+//! the UV domain's centre and the middles of the UV trim curves of the face's edge uses that
+//! the surface puts inside the ball; where the uv came from does not matter, only that its
+//! surface point is checked to lie in the ball. A plane's normal is the same everywhere, so a
+//! plane needs no ball and any point of it decides the sense.
+//!
+//! **Nets** (a B-spline surface; an extrusion of a B-spline generator, through its own net,
+//! the generator's net translated by the extrusion vector times the extrusion range's ends,
+//! in the face's UV parameters whether its generator runs along `u` or, swapped, along `v`).
+//! The face's UV box is proved (`query::face::p1::proved_uv_box`: the certified box
+//! of its trim curves, cut to the surface's natural domain, every strip outside it classified
+//! outside the face). Over that box the net's normal `Du x Dv` lies, piece by piece, in a
+//! cone (`surface::surface::fold_certificate::NetNormals`); the face's use turns the whole
+//! field one way, read at one point of the box from the outward normal there and the cone of
+//! the piece that holds it. The interval is the hull of the pieces' intervals, over the box,
+//! not the trimmed region: a face that covers little of its box gets a looser interval, never
+//! a wrong one. An extrusion's net is taken within the rounding of its translated control
+//! points of the extrusion `C(u) + v E` itself (`SurfOfExtrusion::make_nurb`).
+//!
+//! Nothing is proved (`None`) for another surface kind (revolution, offset, blend,
+//! curve-bounded, a STEP wrapper of a net), a net stored as a fitted approximation of a
+//! definition (a swept wall, a Setback or Mixed corner: the net's normals are not the
+//! definition's), an extrusion of another generator, a net whose normal vanishes on the box
+//! (a pole, a collapsed side: no cone holds a zero normal) or is not held in a cone below a
+//! quarter turn by the last split, a face whose box is not proved (no loop, a trim without a
+//! certified box, a periodic trim past the seam), a cone a quarter turn or wider (a ball that
+//! reaches the axis, centre or apex height: a whole tube, a large cap), a ball patch whose net
+//! is not certified on its sphere, no candidate point with a normal, a faceuse of another face
+//! or of unknown orientation, a direction of no length, or a construction the kernel refuses
+//! on the way (a refusal is not an error here).
+//!
+//! What it gives: where the interval's upper end is below a quarter turn, the projection of
+//! the face along the direction is a local diffeomorphism (near each point, the lines along
+//! the direction meet the face once). It does not make the projection one-to-one: a
+//! helical ramp, `(r cos t, r sin t, c t)` over two turns, keeps its normals within
+//! `atan(c)` of its axis and covers the plane twice. A caller that needs one crossing per
+//! line checks that separately. Uses: a face turned toward a direction, draft and undercut
+//! against a pull direction, a notice naming how far a face tilts; thresholds and words are
+//! the caller's.
+//!
+//! Deviations: not a port.
+
+use crate::curve::curve::{Curve, CurveKind};
+use crate::error::native_failure;
+use crate::geom::certified::above;
+use crate::geom::extent3d::Extent3d;
+use crate::nurbs::b_spline_surface::p1::BSplineSurfaceForm;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::math::{gamma, NOW};
+use crate::nurbs::srf_basic::Surface as NlSurface;
+use crate::query::api_queries::face_normal_at_uv;
+use crate::query::brep as qbrep;
+use crate::query::face::p1::proved_uv_box;
+use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+use crate::surface::surface::fold_certificate::NetNormals;
+use crate::surface::surface::p2::SurfaceKind;
+use crate::surface::surface::Surface;
+use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::face::p2 as fp2;
+use crate::topology::face::p4 as fp4;
+use crate::topology::FaceuseId;
+use crate::{Brep, FaceId, Kernel, Point2, Result, SolidError, Vec3};
+
+/// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between `direction`
+/// and the outward normal of face `f` (the sense of its use `fu`) at every point of it
+/// (module docs); `None` where nothing is proved.
+///
+/// # Errors
+///
+/// Cancellation and the errors [`native_failure`] passes on (an unported call, the port's
+/// invariants, a dangling id); a refused construction is `None`.
+pub fn normal_angle_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    Ok(native_failure(interval(k, b, f, fu, direction))?.flatten())
+}
+
+/// [`normal_angle_interval`], a construction's refusal as an error.
+fn interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let len = direction.length();
+    if !(len.is_finite() && above(len, 0.0)) {
+        return Ok(None);
+    }
+    let d = direction / len;
+    let use_ = b.faceuse(fu)?;
+    if use_.face != Some(f) || use_.orientation == OrientType::Unknown {
+        return Ok(None);
+    }
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(None);
+    };
+    match surface.kind() {
+        SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_) => {
+            net_interval(k, b, f, fu, surface, d)
+        }
+        _ => closed_form_interval(k, b, f, fu, surface, d),
+    }
+}
+
+/// [`interval`] of a face whose surface has a cone in closed form over a ball (module docs).
+fn closed_form_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    surface: &Surface,
+    d: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    // a plane's cone does not depend on the ball, and its sense not on the point
+    let plane = matches!(surface.kind(), SurfaceKind::Plane(_));
+    let (centre, radius) = if plane {
+        (Vec3::new(0.0, 0.0, 0.0), 0.0)
+    } else {
+        // a ball patch has no proved box there (its net is not among the certified nets):
+        // its net's piece over the face's proved UV box holds the face
+        let bx = match surface.kind() {
+            SurfaceKind::BallPatch(bp) => proved_uv_box(k, b, f, &mut None)?
+                .and_then(|uv| bp.net().piece_box(&uv))
+                .filter(Extent3d::is_defined),
+            _ => crate::query::face::p1::proved_bounding_box(k, b, f, &mut None)?,
+        };
+        let Some(bx) = bx else {
+            return Ok(None);
+        };
+        let centre = bx.mid();
+        (centre, bx.max_distance_to_point(centre) * (1.0 + gamma(4)))
+    };
+    let Some(cone) = surface.normal_cone_in_ball(centre, radius) else {
+        return Ok(None);
+    };
+    // the sense: the outward normal at a point of the surface inside the ball (anywhere on
+    // a plane)
+    let first = fp2::uv_domain(b, f)?.evaluate(0.5, 0.5);
+    for uv in candidate_uvs(k, b, f, first)? {
+        let p = match qbrep::evaluate_surface_point(k, Some(surface), uv) {
+            Ok(p) => p,
+            Err(SolidError::InvalidInput { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let off = (p - centre).length();
+        if !(off.is_finite() && (plane || above(radius, off * (1.0 + gamma(4))))) {
+            continue;
+        }
+        if let Some(n) = outward_at(k, b, f, uv, fu)? {
+            return Ok(cone.angle_interval(n.value, d));
+        }
+    }
+    Ok(None)
+}
+
+/// [`interval`] of a face on a B-spline net or an extrusion (module docs, "Nets").
+fn net_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    surface: &Surface,
+    d: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    if surface.net_is_fitted() || surface.kept_sweep().is_some() {
+        return Ok(None);
+    }
+    let normals = match surface.kind() {
+        SurfaceKind::BSpline(net) => match net.gw_nurb() {
+            Some(nurb) if net.form() != BSplineSurfaceForm::Polynomial => {
+                NetNormals::of(nurb, 0.0, true)?
+            }
+            _ => None,
+        },
+        SurfaceKind::SurfOfExtrusion(e) => extrusion_normals(k, e)?,
+        _ => None,
+    };
+    let Some(normals) = normals else {
+        return Ok(None);
+    };
+    let Some(domain) = proved_uv_box(k, b, f, &mut None)? else {
+        return Ok(None);
+    };
+    // the sense: the outward normal at a point of the box against the net's `Du x Dv` there
+    for uv in candidate_uvs(k, b, f, domain.evaluate(0.5, 0.5))? {
+        if !domain.contains_point(uv, 0.0) {
+            continue;
+        }
+        let Some(n) = outward_at(k, b, f, uv, fu)? else {
+            continue;
+        };
+        if let Some(reversed) = normals.reversed_at(k, &domain, uv, n.value)? {
+            return normals.interval(k, &domain, reversed, d);
+        }
+    }
+    Ok(None)
+}
+
+/// The normals of the extrusion `e`'s own net, in the face's UV parameters (swapped or not),
+/// for a B-spline generator; `None` for another generator or a net with no form here. Its
+/// control points are the generator's translated by `E v0` and `E v1` (`E` the extrusion
+/// vector, `v0`, `v1` the extrusion range's ends) and taken to homogeneous form, a few
+/// roundings each of the sizes `|X| + |w| |E| |v|` (`X` a stored coordinate, `w` its weight):
+/// `gamma_16` of the largest such size bounds how far a coefficient is from the exact
+/// `C(u) + v E` ([`NetNormals::of`]'s `extra`). `|v|` is the larger of the extrusion range's
+/// and the net's knots in that direction (a net reparameterised since it was made keeps its
+/// control points). Its normal does not depend on the extrusion parameter: unswapped, the
+/// pieces are halved across the generator only.
+fn extrusion_normals(k: &Kernel, e: &SurfOfExtrusion) -> Result<Option<NetNormals>> {
+    if !matches!(e.gen_curve().map(Curve::kind), Some(CurveKind::BSpline(_))) {
+        return Ok(None);
+    }
+    let net = e.base_with_nurb(k)?;
+    let Some(nurb) = net.gw_nurb() else {
+        return Ok(None);
+    };
+    let Some(extra) = translation_error(nurb, e) else {
+        return Ok(None);
+    };
+    NetNormals::of(nurb, extra, e.swap_uv())
+}
+
+/// The `extra` of [`extrusion_normals`]; `None` where a size is not finite.
+fn translation_error(nurb: &NlSurface, e: &SurfOfExtrusion) -> Option<f64> {
+    let v = e.step_uv_domain().v_interval();
+    let knots = if e.swap_uv() {
+        nurb.u_knots()
+    } else {
+        nurb.v_knots()
+    };
+    let reach = knots
+        .iter()
+        .chain(&[v.min(), v.max()])
+        .fold(0.0_f64, |m, &x| m.max(x.abs()));
+    let ev = e.extrusion_vector();
+    let along = ev.x.abs().max(ev.y.abs()).max(ev.z.abs()) * reach;
+    let mut size = 0.0_f64;
+    for row in nurb.rows() {
+        for c in row {
+            let w = if c.w == NOW { 1.0 } else { c.w.abs() };
+            size = size.max(c.x.abs().max(c.y.abs()).max(c.z.abs()) + w * along);
+        }
+    }
+    let extra = gamma(16) * size;
+    extra.is_finite().then_some(extra)
+}
+
+/// UV points to try for a sense, in order: `first`, then the middle of each UV trim curve
+/// face `f`'s edge uses hold (or read from their mates). Each is only a guess: the caller
+/// checks it.
+fn candidate_uvs(k: &Kernel, b: &Brep, f: FaceId, first: Point2) -> Result<Vec<Point2>> {
+    let mut uvs = vec![first];
+    for lu in fp4::upward_loopuses(b, f, false, None)? {
+        for eu in eu1::loopuse_edgeuses(b, lu)? {
+            if let (Some(c), _) = eu1::uv_trim_curve(b, eu)? {
+                match c.evaluate_point(k, c.natural_interval().mid()) {
+                    Ok(p) => uvs.push(Point2::new(p.x, p.y)),
+                    Err(SolidError::InvalidInput { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(uvs)
+}
+
+/// The outward normal of `f` at `uv` ([`face_normal_at_uv`]); `None` where it is not
+/// defined there (a zero normal, a pole).
+fn outward_at(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    uv: Point2,
+    fu: FaceuseId,
+) -> Result<Option<crate::query::normal::UnitVector>> {
+    match face_normal_at_uv(k, b, f, uv, fu) {
+        Ok(n) => Ok(Some(n)),
+        Err(SolidError::InvalidInput { .. } | SolidError::Degenerate { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::geom::extent2d::Extent2d;
+    use crate::math::det;
+    use crate::math::Point3;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    use crate::nurbs::math::CPoint;
+    use crate::surface::ball_patch::BallPatch;
+    use crate::surface::sphere::Sphere;
+    use crate::topology::brep::sheet::sheet_on;
+    use std::f64::consts::PI;
+
+    /// The angle between the unit vectors `n` and `d`.
+    fn angle(n: Vec3, d: Vec3) -> f64 {
+        det::atan2(n.cross(d).length(), n.dot(d))
+    }
+
+    /// A sheet of one face on `surface` over its whole box; each of the face's two uses'
+    /// intervals from the unit `d`, checked against the outward normal (`face_normal_at_uv`)
+    /// on an 11 x 11 grid of the box (a pole, where it has none, skipped): every angle lies in
+    /// the interval, to the normal's own bound, and the interval is within `slack` of the
+    /// grid's extremes. The two intervals, by their lower ends.
+    fn sheet_intervals(k: &mut Kernel, surface: Surface, d: Vec3, slack: f64) -> [[f64; 2]; 2] {
+        let (b, f) = sheet_on(k, surface, 1e-6).unwrap();
+        let (one, other) = fp2::faceuses(&b, f).unwrap();
+        let bx = fp2::surface(&b, f)
+            .unwrap()
+            .unwrap()
+            .natural_uv_domain_with_nurb(k)
+            .unwrap();
+        let mut got = Vec::new();
+        for fu in [one.unwrap(), other.unwrap()] {
+            let sense = b.faceuse(fu).unwrap().orientation;
+            let [lo, hi] = normal_angle_interval(k, &b, f, fu, d)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{sense:?}: no interval"));
+            let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..=10 {
+                for j in 0..=10 {
+                    let (s, t) = (f64::from(i) / 10.0, f64::from(j) / 10.0);
+                    let uv = Point2::new(
+                        bx.min().x + s * (bx.max().x - bx.min().x),
+                        bx.min().y + t * (bx.max().y - bx.min().y),
+                    );
+                    let Some(n) = outward_at(k, &b, f, uv, fu).unwrap() else {
+                        continue;
+                    };
+                    let a = angle(n.value, d);
+                    let off = 2.0 * n.bound + 1e-12;
+                    assert!(
+                        (lo - off..=hi + off).contains(&a),
+                        "{sense:?} at {uv:?}: {a} outside [{lo}, {hi}]"
+                    );
+                    least = least.min(a);
+                    most = most.max(a);
+                }
+            }
+            assert!(
+                lo >= least - slack && hi <= most + slack,
+                "{sense:?}: [{lo}, {hi}] against the grid's [{least}, {most}]"
+            );
+            got.push([lo, hi]);
+        }
+        got.sort_by(|x, y| x[0].total_cmp(&y[0]));
+        [got[0], got[1]]
+    }
+
+    /// The paraboloid `z = x^2 + y^2` over `[-a, a]^2`, an exact biquadratic Bezier net
+    /// (normal `Du x Dv = (-2 x, -2 y, 1)`), as a B-spline surface.
+    fn paraboloid(a: f64) -> Surface {
+        let xs = [-a, 0.0, a];
+        let zs = [a * a, -a * a, a * a];
+        let rows = xs
+            .iter()
+            .zip(zs)
+            .map(|(&x, zx)| {
+                xs.iter()
+                    .zip(zs)
+                    .map(|(&y, zy)| CPoint::new(x, y, zx + zy, NOW))
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = NlSurface::new(rows, 2, 2, knots.clone(), knots).unwrap();
+        Surface::from(BSplineSurface::from_nurb(net, false))
+    }
+
+    /// A B-spline face in both its senses (#23138 review): from `+z` one use's normals turn
+    /// `0` to `atan(2 a sqrt 2)` (at the corners) and the other's `pi` less that to `pi`;
+    /// from `+x` both a quarter turn less to more `atan(2 a)`. Each interval holds the
+    /// outward normal over a grid of the face and its closed form, within `0.05`.
+    #[test]
+    fn a_b_spline_face_s_interval_holds_its_normals_in_both_senses() {
+        let mut k = Kernel::default();
+        let a = 0.25;
+        let corner = det::atan(2.0 * a * 2.0_f64.sqrt());
+        let [up, down] = sheet_intervals(&mut k, paraboloid(a), Vec3::new(0.0, 0.0, 1.0), 0.05);
+        assert!(
+            up[0] == 0.0 && (corner..=corner + 0.05).contains(&up[1]),
+            "{up:?}"
+        );
+        assert!(
+            (PI - corner - 0.05..=PI - corner).contains(&down[0]) && down[1] == PI,
+            "{down:?}"
+        );
+        let side = det::atan(2.0 * a);
+        let across = sheet_intervals(&mut k, paraboloid(a), Vec3::new(1.0, 0.0, 0.0), 0.05);
+        for [lo, hi] in across {
+            assert!(
+                (0.5 * PI - side - 0.05..=0.5 * PI - side).contains(&lo),
+                "{lo}"
+            );
+            assert!(
+                (0.5 * PI + side..=0.5 * PI + side + 0.05).contains(&hi),
+                "{hi}"
+            );
+        }
+    }
+
+    /// The parabola `y = x^2`, `x` in `[-a, a]` (a quadratic Bezier over `[0, 2]`), extruded
+    /// 1 along `+z`, its generator along the net's `u` or, swapped, its `v`.
+    fn parabola_extrusion(k: &Kernel, a: f64, swap: bool) -> Surface {
+        let pw = vec![
+            CPoint::new(-a, a * a, 0.0, NOW),
+            CPoint::new(0.0, -a * a, 0.0, NOW),
+            CPoint::new(a, a * a, 0.0, NOW),
+        ];
+        let cur = NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 2.0, 2.0, 2.0]).unwrap();
+        let gen = Curve::from(BSplineCurve::from_nurb(cur, 3, false));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 2.0, 1.0);
+        let start = Point3::new(-a, a * a, 0.0);
+        let mut e =
+            SurfOfExtrusion::new(k, gen, start, Vec3::new(0.0, 0.0, 1.0), domain, swap).unwrap();
+        e.make_nurb(k).unwrap();
+        Surface::from(e)
+    }
+
+    /// An extruded B-spline profile with and without `swap_uv` (#23138 review: a swapped
+    /// extrusion's parameters were read as the generator's): its normal is along
+    /// `(2 x, -1, 0)`, so from `+y` one use's normals turn `0` to `atan(2 a)` and the other's
+    /// `pi` less that to `pi`, the same swapped or not; each holds a grid of the face. The
+    /// swapped net's domain is the unswapped one's turned (generator `[0, 2]` along `v`).
+    #[test]
+    fn an_extruded_profile_s_interval_is_the_same_swapped_or_not() {
+        let mut k = Kernel::default();
+        let a = 0.5;
+        let exact = det::atan(2.0 * a);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        for swap in [false, true] {
+            let surface = parabola_extrusion(&k, a, swap);
+            assert!(matches!(surface.kind(), SurfaceKind::SurfOfExtrusion(_)));
+            let bx = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            let generator_along_v = bx.max().y > 1.5;
+            assert_eq!(generator_along_v, swap, "{bx:?}");
+            let [toward, away] = sheet_intervals(&mut k, surface, y, 0.05);
+            assert!(
+                toward[0] == 0.0 && (exact..=exact + 0.05).contains(&toward[1]),
+                "{swap}: {toward:?}"
+            );
+            assert!(
+                (PI - exact - 0.05..=PI - exact).contains(&away[0]) && away[1] == PI,
+                "{swap}: {away:?}"
+            );
+        }
+    }
+
+    /// The piece `[u0, u1] x [v0, v1]` (fractions of its box) of the net of the sphere of
+    /// radius `r` about `c`.
+    fn sphere_piece(k: &Kernel, c: Point3, r: f64, u: [f64; 2], v: [f64; 2]) -> BSplineSurface {
+        let sp = Sphere::create_canonical(k, &Axis2Placement::new(c, Vec3::X, Vec3::Y), r).unwrap();
+        let mut s = Surface::from(sp.base().base().copy());
+        for (param, [lo, hi]) in [(SurfParamType::U, u), (SurfParamType::V, v)] {
+            let bx = s.natural_uv_domain_with_nurb(k).unwrap();
+            let (a, b) = match param {
+                SurfParamType::U => (bx.min().x, bx.max().x),
+                _ => (bx.min().y, bx.max().y),
+            };
+            if hi < 1.0 {
+                s = s.split_at(k, a + hi * (b - a), param).unwrap().0;
+            }
+            if lo > 0.0 {
+                // the new box's start is `a`; the cut at `lo` of the old box
+                s = s.split_at(k, a + lo * (b - a), param).unwrap().1;
+            }
+        }
+        match s.kind() {
+            SurfaceKind::BSpline(net) => net.copy(),
+            other => panic!("a sphere's piece is a B-spline: {other:?}"),
+        }
+    }
+
+    /// A ball patch is bounded by its sphere (#23138 review): a piece of a sphere's net as a
+    /// ball patch, from the direction to its middle, has one use's normals from `0` and the
+    /// other's to `pi`, each holding a grid of the face; the same net on a sphere it is not
+    /// on (its centre moved) proves nothing. A cap to the pole: as a ball patch it is
+    /// bounded (the sphere's normal is radial at the pole), as a plain B-spline net it is
+    /// not (`Du x Dv` vanishes at the pole, so no cone holds it).
+    #[test]
+    fn a_ball_patch_is_bounded_by_its_sphere_and_a_net_s_pole_by_nothing() {
+        let mut k = Kernel::default();
+        let c = Point3::new(0.5, -1.0, 2.0);
+        let r = 1.5;
+        let piece = sphere_piece(&k, c, r, [0.3, 0.4], [0.55, 0.65]);
+        let patch = Surface::from(BallPatch::create(&piece, c, r).unwrap());
+        let bx = patch.natural_uv_domain_with_nurb(&k).unwrap();
+        let mid = patch.evaluate_point(&k, bx.evaluate(0.5, 0.5)).unwrap();
+        let d = (mid - c) / (mid - c).length();
+        let [out, inward] = sheet_intervals(&mut k, patch, d, 0.3);
+        assert!(out[0] == 0.0 && inward[1] == PI, "{out:?} {inward:?}");
+        let off =
+            Surface::from(BallPatch::create(&piece, c + Vec3::new(0.1, 0.0, 0.0), r).unwrap());
+        let (b, f) = sheet_on(&mut k, off, 1e-6).unwrap();
+        let (one, other) = fp2::faceuses(&b, f).unwrap();
+        for fu in [one.unwrap(), other.unwrap()] {
+            assert_eq!(normal_angle_interval(&k, &b, f, fu, d).unwrap(), None);
+        }
+        let cap = sphere_piece(&k, c, r, [0.25, 0.5], [0.8, 1.0]);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        sheet_intervals(
+            &mut k,
+            Surface::from(BallPatch::create(&cap, c, r).unwrap()),
+            up,
+            0.6,
+        );
+        let (b, f) = sheet_on(&mut k, Surface::from(cap), 1e-6).unwrap();
+        let (one, other) = fp2::faceuses(&b, f).unwrap();
+        for fu in [one.unwrap(), other.unwrap()] {
+            assert_eq!(normal_angle_interval(&k, &b, f, fu, up).unwrap(), None);
+        }
+    }
+}

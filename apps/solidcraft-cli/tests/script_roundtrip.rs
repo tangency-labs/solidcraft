@@ -16,8 +16,9 @@ fn corpus() -> Vec<PathBuf> {
     v
 }
 
-/// Designs with components or joints, which scripts do not support yet.
-const ASSEMBLIES: [&str; 2] = ["components-arm", "joints-hinge"];
+// The corpus's assembly designs (`components-arm`, `joints-hinge`) take the
+// same path as the plain ones: components, occurrences and joints are part of
+// the script's contract and come back with the rest.
 
 fn bodies(s: &mut Session) -> Vec<(String, f64, f64, Value)> {
     let m = s.execute("inspect.measure", &json!({})).unwrap();
@@ -57,13 +58,8 @@ fn corpus_designs_replay_from_their_scripts() {
         s.execute("doc.open", &json!({"path": p.to_string_lossy()})).unwrap();
         let r = match s.execute("timeline.export_script", &json!({})) {
             Ok(r) => r,
-            Err(e) => {
-                assert!(ASSEMBLIES.contains(&name.as_str()), "{name}: {e}");
-                assert!(e.to_string().contains("not supported yet"), "{name}: {e}");
-                continue;
-            }
+            Err(e) => panic!("{name}: the script exports every corpus design now: {e}"),
         };
-        assert!(!ASSEMBLIES.contains(&name.as_str()), "{name} has components: the script should refuse it");
         // Through text, as a script file would carry it.
         let script: Value = serde_json::from_str(&r["script"].to_string()).unwrap();
         let mut t = Session::default();
@@ -78,6 +74,15 @@ fn corpus_designs_replay_from_their_scripts() {
         assert_eq!(t.doc.user_materials, s.doc.user_materials, "{name}: user materials");
         assert_eq!(t.doc.favorites, s.doc.favorites, "{name}: favourites");
         assert_eq!(t.doc.param_comments, s.doc.param_comments, "{name}: comments");
+        // The assembly state: components and occurrences keep their ids (the
+        // replay replays every allocation-bearing step at its original id
+        // position), and the placements the joints solved to hold — the joints
+        // themselves are compared where the app's own tests compare them
+        // (their face, end and x references are re-derived at creation).
+        assert_eq!(t.doc.components, s.doc.components, "{name}: components");
+        assert_eq!(t.doc.occurrences, s.doc.occurrences, "{name}: occurrences");
+        assert_eq!(t.doc.parts, s.doc.parts, "{name}: standard parts");
+        assert_eq!(t.doc.links, s.doc.links, "{name}: linked designs");
         assert_eq!(errors(&t), errors(&s), "{name}: feature results");
         assert_eq!(bodies(&mut t), bodies(&mut s), "{name}: bodies");
         replayed += 1;
@@ -161,4 +166,45 @@ fn script_export_warns_about_omitted_print_faces_on_stderr() {
         assert_eq!(std::fs::read(&saved).unwrap(), native, "export must not change the source design");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// #6562: a design holding an imported STEP part could not be written as a command script ("not
+/// supported yet: a command script of a design with components"). The report's four commands:
+/// a 10 x 20 x 5 box run and exported as STEP, the STEP opened into a design (a component with
+/// its import inside) and saved, and that design's script exported. Each succeeds, and the script
+/// replays into the imported box: 10 * 20 * 5 = 1000 mm³.
+#[test]
+fn a_design_with_an_imported_step_part_replays_from_its_script() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-imported-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cli = |args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).current_dir(&dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let script = dir.join("box.json");
+    std::fs::write(
+        &script,
+        json!({"commands": [{"command": "solid.box", "params": {"length": 10, "width": 20, "height": 5, "body_name": "Box"}}]}).to_string(),
+    )
+    .unwrap();
+    let (native, step, imported, exported) =
+        (dir.join("native.solidcraft"), dir.join("box.step"), dir.join("imported.solidcraft"), dir.join("imported-replay.json"));
+    cli(&["run".as_ref(), script.as_ref(), "--save".as_ref(), native.as_ref(), "--out".as_ref(), step.as_ref()]);
+    cli(&["script".as_ref(), native.as_ref(), "--out".as_ref(), dir.join("native-replay.json").as_ref()]);
+    cli(&["run".as_ref(), "--in".as_ref(), step.as_ref(), "--save".as_ref(), imported.as_ref()]);
+    cli(&["script".as_ref(), imported.as_ref(), "--out".as_ref(), exported.as_ref()]);
+    let replay: Value = serde_json::from_str(&std::fs::read_to_string(&exported).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::default();
+    s.run_script(&replay).unwrap_or_else(|e| panic!("{e}: {replay:#}"));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", errors(&s));
+    let world = s.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 1, "the imported box");
+    let volume = solidcraft_engine::kernel::measure(&world.bodies[0].body).unwrap().volume;
+    assert!((volume - 1000.0).abs() < 1e-6, "{volume}");
 }

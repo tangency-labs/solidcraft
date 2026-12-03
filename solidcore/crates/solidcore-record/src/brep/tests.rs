@@ -571,6 +571,119 @@ fn the_item_budget_bounds_input_records_and_not_the_kernels_own() {
     );
 }
 
+/// A valid record of more than [`MAX_SHELLS`] shells: one square per shell, side by side along x
+/// (#23997).
+fn over_the_shell_cap() -> Brep {
+    let squares: Vec<[f64; 3]> = (0..=MAX_SHELLS)
+        .flat_map(|k| {
+            let x = k as f64;
+            [[x, 0., 0.], [x + 1., 0., 0.], [x + 1., 1., 0.], [x, 1., 0.]]
+        })
+        .collect();
+    let cells: Vec<[usize; 4]> = (0..=MAX_SHELLS)
+        .map(|k| [4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3])
+        .collect();
+    let each: Vec<[&[usize]; 1]> = cells.iter().map(|c| [&c[..]]).collect();
+    let shells: Vec<&[&[usize]]> = each.iter().map(|c| &c[..]).collect();
+    faceted(
+        &squares,
+        &shells,
+        vec![infinite((0..=MAX_SHELLS as u32).collect())],
+    )
+}
+
+#[test]
+fn the_shell_cap_bounds_input_records_and_not_the_kernels_own() {
+    // A record from a file or the control channel is refused past the cap; the same record built by
+    // the kernel in memory is its own size and is taken. Sewing the patches of a large Form goes
+    // through one record in which every loose patch is a shell of its own, and the sewn body is one
+    // closed shell: the 1,472 patches of a Form sphere ended in "shell count" (#23997).
+    let many = over_the_shell_cap();
+    assert_eq!(many.shells.len(), MAX_SHELLS + 1);
+    assert_eq!(many.validate().map_err(|e| e.0), Err("shell count"));
+    assert_eq!(
+        many.validate_file(1),
+        Err("portable B-rep: shell count".to_string())
+    );
+    many.validate_built().unwrap();
+    // A record of no shell is refused however it got here.
+    let mut none = sheet();
+    none.shells.clear();
+    assert_eq!(none.validate_built().map_err(|e| e.0), Err("shell count"));
+}
+
+/// File-sized cap (#812): `file_bytes / ITEM_BYTES`, between [`MAX_ITEMS`] and
+/// [`ITEM_LIMIT_CEILING`], the same on every machine.
+#[test]
+fn item_limit_is_the_floor_raised_by_the_file_up_to_the_ceiling() {
+    assert_eq!(ITEM_BYTES, 16);
+    assert_eq!(ITEM_LIMIT_CEILING, 16_000_000);
+    assert_eq!(item_limit(0), MAX_ITEMS);
+    assert_eq!(item_limit(1), MAX_ITEMS);
+    let bytes = (MAX_ITEMS as u64) * ITEM_BYTES * 2;
+    assert_eq!(item_limit(bytes), MAX_ITEMS * 2);
+    assert_eq!(item_limit(u64::MAX), ITEM_LIMIT_CEILING);
+    // The cap never drops under today's, whatever the file.
+    for file_bytes in [0, 1, 1 << 20, 1 << 30, u64::MAX] {
+        assert!(item_limit(file_bytes) >= MAX_ITEMS);
+    }
+}
+
+#[test]
+fn validate_file_names_the_count_when_the_record_passes_the_cap() {
+    let Err(message) = over_the_item_budget().validate_file(1) else {
+        panic!("a record past the floor was accepted")
+    };
+    assert!(
+        message.starts_with("portable B-rep: the file is valid but too large: "),
+        "{message}"
+    );
+    assert!(message.contains("cap 4000000"), "{message}");
+    let cap = item_limit(1);
+    assert_eq!(cap, MAX_ITEMS);
+    let counted_text = message
+        .split(" items")
+        .next()
+        .and_then(|head| head.rsplit(' ').next())
+        .unwrap_or("");
+    let counted: usize = counted_text.parse().unwrap_or(0);
+    assert!(counted > MAX_ITEMS, "{message}");
+    assert_eq!(
+        message,
+        format!("portable B-rep: the file is valid but too large: {counted} items, cap {cap}"),
+        "{message}"
+    );
+}
+
+#[test]
+fn validate_file_accepts_the_record_when_the_file_pays_for_it() {
+    // Valid apart from the fixed budget: `validate_built` already accepts this record.
+    let bytes = (MAX_ITEMS as u64) * ITEM_BYTES * 2;
+    let accepted = over_the_item_budget().validate_file(bytes);
+    assert!(
+        accepted.is_ok(),
+        "a record inside the file-sized cap was refused: {accepted:?}"
+    );
+}
+
+#[test]
+fn validate_file_reports_a_collapsed_segment_ahead_of_the_size() {
+    let mut collapsed = over_the_item_budget();
+    if let Curve::Polyline { points } = &mut collapsed.edges[0].curve {
+        points[1] = points[0];
+    }
+    let bytes = (MAX_ITEMS as u64) * ITEM_BYTES * 2;
+    let Err(message) = collapsed.validate_file(bytes) else {
+        panic!("a collapsed polyline was accepted")
+    };
+    assert!(message.contains("collapsed polyline segment"), "{message}");
+    assert!(!message.contains("too large"), "{message}");
+    assert_eq!(
+        message, "portable B-rep: collapsed polyline segment",
+        "{message}"
+    );
+}
+
 #[test]
 fn spline_domains_weights_and_nesting_are_bounded() {
     let mut budget = Budget::input();
@@ -601,7 +714,9 @@ fn spline_domains_weights_and_nesting_are_bounded() {
     assert!(
         Budget {
             used: MAX_ITEMS,
-            limit: MAX_ITEMS
+            limit: MAX_ITEMS,
+            caps: true,
+            overflowed: None,
         }
         .add(1)
         .is_err()
@@ -872,6 +987,8 @@ fn a_blend(depth: u32) -> blend::BlendDefinitionRecord {
         SupportRecord::Nurbs {
             kind: SupportKindRecord::Plane,
             form: form.clone(),
+            revolution: None,
+            plane: None,
         }
     };
     BlendDefinitionRecord {
@@ -880,6 +997,8 @@ fn a_blend(depth: u32) -> blend::BlendDefinitionRecord {
             SupportRecord::Nurbs {
                 kind: SupportKindRecord::Plane,
                 form,
+                revolution: None,
+                plane: None,
             },
         ],
         sides: [1., 1.],
@@ -942,6 +1061,64 @@ fn a_blend_face_is_its_definition_on_its_net() {
     );
 }
 
+/// A chamfer of setbacks held at every station: its kind is written only where it is not
+/// offsets (so every older record reads and writes as before), it has the edge for its
+/// radius, a wedge of 0, and no distance and angle yet.
+#[test]
+fn a_chamfer_of_setbacks_is_its_kind_and_the_edge() {
+    use blend::{
+        BlendDefinitionRecord, ChamferKindRecord, ChamferRecord, ChamferSizeRecord, RadiusRecord,
+    };
+    let offsets = ChamferRecord {
+        size: ChamferSizeRecord::Distances([1., 2.]),
+        wedge: 1.5,
+        kind: ChamferKindRecord::Offsets,
+    };
+    let old = r#"{"size":{"Distances":[1.0,2.0]},"wedge":1.5}"#;
+    assert_eq!(serde_json::to_string(&offsets).unwrap(), old);
+    assert_eq!(serde_json::from_str::<ChamferRecord>(old).unwrap(), offsets);
+    let mut d = a_blend(1);
+    d.order = 0;
+    d.radius = RadiusRecord::Edge;
+    d.chamfer = Some(ChamferRecord {
+        size: ChamferSizeRecord::Chord(1.5),
+        wedge: 0.,
+        kind: ChamferKindRecord::Setbacks,
+    });
+    d.validate().unwrap_or_else(|e| panic!("{e}"));
+    let text = serde_json::to_string(&d).unwrap();
+    assert!(text.contains(r#""radius":"Edge""#) && text.contains(r#""kind":"Setbacks""#));
+    assert_eq!(
+        serde_json::from_str::<BlendDefinitionRecord>(&text).unwrap(),
+        d
+    );
+    let mut wedged = d.clone();
+    if let Some(c) = wedged.chamfer.as_mut() {
+        c.wedge = 1.5;
+    }
+    assert!(wedged.validate().is_err(), "a setbacks wedge");
+    let mut angled = d.clone();
+    if let Some(c) = angled.chamfer.as_mut() {
+        c.size = ChamferSizeRecord::DistanceAngle {
+            distance: 1.,
+            angle: 0.5,
+        };
+    }
+    assert!(
+        angled.validate().is_err(),
+        "setbacks by a distance and an angle"
+    );
+    let mut balled = d.clone();
+    balled.radius = RadiusRecord::Constant { offsets: [1., 1.] };
+    assert!(balled.validate().is_err(), "setbacks with a ball");
+    let mut bare = a_blend(1);
+    bare.radius = RadiusRecord::Edge;
+    assert!(
+        bare.validate().is_err(),
+        "the edge without a chamfer of setbacks"
+    );
+}
+
 /// A reader from before the blend label refuses a record that has one, by name, rather than
 /// misreading it: its surface kinds are a closed set, and an unknown kind is an error.
 #[test]
@@ -965,4 +1142,432 @@ fn an_older_reader_refuses_a_blend_face_by_name() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("unknown variant `blend`"), "{error}");
+}
+
+#[test]
+fn validate_file_reports_a_collapsed_segment_past_the_cap() {
+    // The walk stops at the item cap before it reaches the collapsed segment; the record is
+    // not valid, so the error must not say that it is.
+    let mut collapsed = over_the_item_budget();
+    if let Curve::Polyline { points } = &mut collapsed.edges[0].curve {
+        points[1] = points[0];
+    }
+    let Err(message) = collapsed.validate_file(1) else {
+        panic!("a collapsed polyline was accepted")
+    };
+    assert_eq!(message, "portable B-rep: collapsed polyline segment");
+}
+
+/// A screw-swept wall's definition: a straight profile across the axis, one turn in eight spans,
+/// with a run-out law.
+fn a_sweep() -> sweep::SweepDefinition {
+    let quarter = TAU / 16.0;
+    sweep::SweepDefinition {
+        profile: Curve::Spline {
+            knots: vec![0., 0., 1., 1.],
+            points: vec![[5., 0., 0.], [6., 0., 0.5]],
+        },
+        motion: sweep::SweepMotion::Screw {
+            origin: [0.; 3],
+            axis: [0., 0., 1.],
+            pitch: 1.5,
+            law: Some(sweep::RadialLaw {
+                direction: [1., 0., 0.],
+                angles: vec![0., TAU],
+                offsets: vec![0., -0.5],
+            }),
+        },
+        stations: (0..=8).map(|i| f64::from(i) * 2.0 * quarter).collect(),
+        half_angles: vec![quarter; 8],
+        map: sweep::SweepMap::default(),
+        bound: 1e-7,
+    }
+}
+
+/// A sweep face is its definition with its net as its NURBS form: it validates and round-trips
+/// number for number, writes as kind `sweep`, and is refused without its net and with each
+/// structural fault.
+#[test]
+fn a_sweep_face_is_its_definition_on_its_net() {
+    type Fault = fn(&mut sweep::SweepDefinition);
+    let form = Surface::Spline {
+        u_knots: vec![-10., -10., 10., 10.],
+        v_knots: vec![-10., -10., 10., 10.],
+        points: vec![
+            vec![[-10., -10., 0.], [-10., 10., 0.]],
+            vec![[10., -10., 0.], [10., 10., 0.]],
+        ],
+    };
+    let mut b = sheet();
+    b.faces[0].surface = Surface::Sweep {
+        definition: Box::new(a_sweep()),
+    };
+    b.faces[0].nurbs = Some(form);
+    b.validate().unwrap_or_else(|e| panic!("{e}"));
+    let text = serde_json::to_string(&b).unwrap();
+    assert!(text.contains(r#""kind":"sweep""#), "{text}");
+    assert!(text.contains(r#""kind":"screw""#), "{text}");
+    let back: Brep = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, b);
+    let mut bare = b.clone();
+    bare.faces[0].nurbs = None;
+    assert!(bare.validate().is_err(), "a sweep without its net");
+    let faults: [(&str, Fault); 10] = [
+        ("a negative bound", |d| d.bound = -1.0),
+        ("a line profile", |d| {
+            d.profile = Curve::Line {
+                start: [0.; 3],
+                end: [1.; 3],
+            }
+        }),
+        ("one station", |d| {
+            d.stations.truncate(1);
+            d.half_angles.clear();
+        }),
+        ("stations out of order", |d| d.stations.swap(1, 2)),
+        ("a half angle missing", |d| {
+            d.half_angles.pop();
+        }),
+        ("a span past an eighth of a turn", |d| {
+            d.half_angles[0] = 1.0;
+        }),
+        ("a zero pitch", |d| {
+            let sweep::SweepMotion::Screw { pitch, .. } = &mut d.motion;
+            *pitch = 0.0;
+        }),
+        ("an axis not unit", |d| {
+            let sweep::SweepMotion::Screw { axis, .. } = &mut d.motion;
+            *axis = [0., 0., 2.];
+        }),
+        ("a law along the axis", |d| {
+            let sweep::SweepMotion::Screw { law, .. } = &mut d.motion;
+            if let Some(l) = law {
+                l.direction = [0., 0., 1.];
+            }
+        }),
+        ("a map of no scale", |d| d.map.b[1] = 0.0),
+    ];
+    for (what, fault) in faults {
+        let mut bad = b.clone();
+        if let Surface::Sweep { definition } = &mut bad.faces[0].surface {
+            fault(definition);
+        }
+        assert!(bad.validate().is_err(), "{what}");
+    }
+    let mut nan = b;
+    if let Surface::Sweep { definition } = &mut nan.faces[0].surface {
+        definition.stations[3] = f64::NAN;
+    }
+    assert!(nan.validate().is_err(), "a station not finite");
+}
+
+/// A reader from before the sweep kind refuses a record that has one, by name: a design's cached
+/// body that holds one is a cache miss there, and the design is evaluated again from its timeline.
+#[test]
+fn an_older_reader_refuses_a_sweep_face_by_name() {
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    #[allow(dead_code)]
+    enum OlderSurface {
+        BallPatch { center: [f64; 3], radius: f64 },
+    }
+    let label = serde_json::to_value(Surface::Sweep {
+        definition: Box::new(a_sweep()),
+    })
+    .unwrap();
+    let error = serde_json::from_value::<OlderSurface>(label)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unknown variant `sweep`"), "{error}");
+}
+
+/// A certified offset sheet's base: a bilinear patch of four points, valid as a record.
+fn an_offset_base() -> blend::NurbsSurfaceRecord {
+    blend::NurbsSurfaceRecord {
+        u_degree: 1,
+        v_degree: 1,
+        u_count: 2,
+        v_count: 2,
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points: vec![[0., 0., 0.], [0., 1., 0.], [1., 0., 0.], [1., 1., 0.]],
+        weights: None,
+    }
+}
+
+fn an_offset(distance: f64) -> blend::OffsetDefinitionRecord {
+    blend::OffsetDefinitionRecord {
+        base: an_offset_base(),
+        distance,
+        bound: 1e-7,
+        map: blend::ParameterMapRecord {
+            a: [0., 0.],
+            b: [1., 1.],
+            swapped: false,
+        },
+    }
+}
+
+/// `sheet()` with its face the certified offset of a base, on its net.
+fn offset_sheet(offset: blend::OffsetDefinitionRecord) -> Brep {
+    let mut b = sheet();
+    b.faces[0].surface = Surface::Blend {
+        definition: Box::new(blend::BlendDefinition::Offset(Box::new(offset))),
+    };
+    b.faces[0].nurbs = Some(Surface::Spline {
+        u_knots: vec![-10., -10., 10., 10.],
+        v_knots: vec![-10., -10., 10., 10.],
+        points: vec![
+            vec![[-10., -10., 0.], [-10., 10., 0.]],
+            vec![[10., -10., 0.], [10., 10., 0.]],
+        ],
+    });
+    b
+}
+
+fn a_blend_offset(depth: u32) -> blend::BlendOffsetRecord {
+    blend::BlendOffsetRecord {
+        blend: blend::ProceduralBlendRecord {
+            definition: a_blend(depth),
+            net: blend::NurbsSurfaceRecord {
+                u_degree: 1,
+                v_degree: 1,
+                u_count: 2,
+                v_count: 2,
+                u_knots: vec![0., 0., 1., 1.],
+                v_knots: vec![0., 0., 1., 1.],
+                points: vec![[0., 0., 1.], [0., 1., 1.], [1., 0., 1.], [1., 1., 1.]],
+                weights: None,
+            },
+        },
+        distance: 0.5,
+        net_bound: 1e-7,
+    }
+}
+
+/// `sheet()` with its face the offset of a blend by its definition, on its net.
+fn blend_offset_sheet(offset: blend::BlendOffsetRecord) -> Brep {
+    let mut b = sheet();
+    b.faces[0].surface = Surface::Blend {
+        definition: Box::new(blend::BlendDefinition::BlendOffset(Box::new(offset))),
+    };
+    b.faces[0].nurbs = Some(Surface::Spline {
+        u_knots: vec![-10., -10., 10., 10.],
+        v_knots: vec![-10., -10., 10., 10.],
+        points: vec![
+            vec![[-10., -10., 0.], [-10., 10., 0.]],
+            vec![[10., -10., 0.], [10., 10., 0.]],
+        ],
+    });
+    b
+}
+
+/// The items a face's surface holds, as the record's budget counts them.
+fn items_of(s: &Surface) -> usize {
+    let mut budget = Budget::input();
+    check_surface(s, &mut budget).unwrap_or_else(|e| panic!("{e}"));
+    budget.used
+}
+
+/// A certified offset sheet is a version-5 face: it validates and round-trips number for
+/// number, its base counted against the item budget; without its net it is refused.
+#[test]
+fn an_offset_face_validates_and_round_trips() {
+    let b = offset_sheet(an_offset(0.5));
+    assert_eq!(b.version, VERSION);
+    b.validate().unwrap_or_else(|e| panic!("{e}"));
+    let text = serde_json::to_string(&b).unwrap();
+    assert!(text.contains(r#""offset""#), "{text}");
+    assert!(text.contains(r#""bound""#), "{text}");
+    let back: Brep = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, b);
+    assert!(items_of(&b.faces[0].surface) >= an_offset_base().items());
+    let mut bare = b;
+    bare.faces[0].nurbs = None;
+    assert!(bare.validate().is_err(), "an offset without its net");
+}
+
+/// An offset of a blend by its definition is a version-5 face: it validates and round-trips
+/// number for number, its blend's definition and net counted against the item budget.
+#[test]
+fn a_blend_offset_face_validates_and_round_trips() {
+    let b = blend_offset_sheet(a_blend_offset(3));
+    assert_eq!(b.version, VERSION);
+    b.validate().unwrap_or_else(|e| panic!("{e}"));
+    let text = serde_json::to_string(&b).unwrap();
+    assert!(text.contains(r#""blend_offset""#), "{text}");
+    assert!(text.contains(r#""net_bound""#), "{text}");
+    let back: Brep = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, b);
+    assert!(items_of(&b.faces[0].surface) >= a_blend_offset(3).blend.net.items());
+    let mut bare = b;
+    bare.faces[0].nurbs = None;
+    assert!(bare.validate().is_err(), "an offset without its net");
+}
+
+/// A version-4 record carrying an offset face, or an offset of a blend, is refused by name:
+/// neither is a version-4 record, and it is never read as one.
+#[test]
+fn a_version_4_record_with_an_offset_is_refused() {
+    let mut b = offset_sheet(an_offset(0.5));
+    b.version = 4;
+    let error = b.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("an offset needs record version 5"),
+        "{error}"
+    );
+    let mut blend = blend_offset_sheet(a_blend_offset(1));
+    blend.version = 4;
+    let error = blend.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("an offset of a blend by its definition needs record version 5"),
+        "{error}"
+    );
+}
+
+/// Each malformed piece of an offset is refused, by name: the distance, the bound, the map,
+/// the base's counts, and the blend offset's distance, bound, nesting and net.
+#[test]
+fn a_malformed_offset_is_refused_typed() {
+    let cases: Vec<(&str, &str, blend::OffsetDefinitionRecord)> = vec![
+        (
+            "NaN distance",
+            "a definition's numbers are finite",
+            an_offset(f64::NAN),
+        ),
+        ("NaN bound", "a definition's numbers are finite", {
+            let mut o = an_offset(0.5);
+            o.bound = f64::NAN;
+            o
+        }),
+        ("infinite bound", "a definition's numbers are finite", {
+            let mut o = an_offset(0.5);
+            o.bound = f64::INFINITY;
+            o
+        }),
+        ("NaN map entry", "a definition's numbers are finite", {
+            let mut o = an_offset(0.5);
+            o.map.a[1] = f64::NAN;
+            o
+        }),
+        ("base counts", "a surface has u_count * v_count points", {
+            let mut o = an_offset(0.5);
+            o.base.u_count = 3;
+            o
+        }),
+    ];
+    for (name, reason, offset) in cases {
+        let error = offset_sheet(offset).validate().expect_err(name).to_string();
+        assert!(error.contains(reason), "{name}: {error}");
+    }
+    let blend_cases: Vec<(&str, &str, blend::BlendOffsetRecord)> = vec![
+        (
+            "NaN distance",
+            "an offset's distance is finite and not zero",
+            {
+                let mut o = a_blend_offset(1);
+                o.distance = f64::NAN;
+                o
+            },
+        ),
+        (
+            "zero distance",
+            "an offset's distance is finite and not zero",
+            {
+                let mut o = a_blend_offset(1);
+                o.distance = 0.0;
+                o
+            },
+        ),
+        ("negative bound", "a bound is finite and not negative", {
+            let mut o = a_blend_offset(1);
+            o.net_bound = -1e-9;
+            o
+        }),
+        (
+            "too deep",
+            "blends nest at most 3 definitions deep",
+            a_blend_offset(4),
+        ),
+        ("net counts", "a surface has u_count * v_count points", {
+            let mut o = a_blend_offset(1);
+            o.blend.net.u_count = 3;
+            o
+        }),
+    ];
+    for (name, reason, offset) in blend_cases {
+        let error = blend_offset_sheet(offset)
+            .validate()
+            .expect_err(name)
+            .to_string();
+        assert!(error.contains(reason), "{name}: {error}");
+    }
+}
+
+/// Version 5 is the record's; version 4 reads as it always did (5 adds the two offset
+/// definitions and nothing else): a committed version-4 record reads, validates and writes
+/// back exactly as it was, and as a version-5 record it reads the same. Versions before 4 and
+/// after 5 are refused.
+#[test]
+fn a_version_4_record_reads_exactly_as_before() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore-ops/tests/data/gear_tooth.record.json"
+    );
+    let text = std::fs::read_to_string(path).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let b: Brep = serde_json::from_str(&text).unwrap();
+    assert_eq!(b.version, 4);
+    b.validate().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(serde_json::to_value(&b).unwrap(), file);
+    let mut current = b.clone();
+    current.version = VERSION;
+    current
+        .validate()
+        .unwrap_or_else(|e| panic!("version {VERSION}: {e}"));
+    assert_eq!(VERSION, 5);
+    assert_eq!(OLDEST_VERSION, 4);
+    for version in [3, 6] {
+        let mut other = b.clone();
+        other.version = version;
+        assert_eq!(
+            other.validate().unwrap_err().0,
+            "unsupported version",
+            "version {version}"
+        );
+    }
+}
+
+/// A reader from before version 5 refuses an offset by name rather than misreading it: its
+/// definitions are a closed set, and an unknown one is an error.
+#[test]
+fn an_older_reader_refuses_an_offset_by_name() {
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    #[allow(dead_code)]
+    enum OlderDefinition {
+        Procedural(serde_json::Value),
+        ExactRound(serde_json::Value),
+    }
+    let offset = blend::BlendDefinition::Offset(Box::new(an_offset(0.5)));
+    let error = serde_json::from_value::<OlderDefinition>(serde_json::to_value(offset).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unknown variant `offset`"), "{error}");
+    let offset = blend::BlendDefinition::BlendOffset(Box::new(a_blend_offset(1)));
+    let error = serde_json::from_value::<OlderDefinition>(serde_json::to_value(offset).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unknown variant `blend_offset`"), "{error}");
+}
+
+/// A face's stand-in is fitted to half the least tolerance the record can state for it: its own
+/// when that is positive, finite and below the body's half, else the body's half; then half of
+/// that.
+#[test]
+fn a_face_stand_in_takes_half_the_least_stated_half_tolerance() {
+    assert_eq!(approximation_tolerance(1e-5, 2e-3), 5e-6);
+    assert_eq!(approximation_tolerance(1e-2, 2e-3), 5e-4);
+    assert_eq!(approximation_tolerance(f64::NAN, 2e-3), 5e-4);
+    assert_eq!(approximation_tolerance(0.0, 2e-3), 5e-4);
 }

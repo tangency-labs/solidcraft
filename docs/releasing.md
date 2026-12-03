@@ -15,6 +15,12 @@ Every release asset, binary, installer product name and package uses the SolidCr
 copies, the deprecated old-name CLI alias); keep them until that document says they can go. Do not
 rewrite published assets, checksums, tags or historical release notes of earlier versions.
 
+The raw `SolidCraft-<version>-windows-x64.exe` (about 400 MB uncompressed) is still published
+because SolidCraft 0.53 and older update a standalone `.exe` from it. From 0.54 the updater takes
+the same `solidcraft.exe` from `solidcraft-windows-x64-portable.zip` instead and uses the raw
+`.exe` only when a release has no zip. Stop publishing the raw `.exe` two minor releases after
+that updater shipped (from 0.56), and say so in that release's notes.
+
 The main installers (`.msi`, portable `.zip`, `.dmg`, `.AppImage`, `.deb`, `.rpm`, `.flatpak`, `.snap`) are
 also attached without the version in their names, for example `solidcraft-windows-x64.msi` and
 `solidcraft-linux-x86_64.AppImage`, and listed in `SHA256SUMS.txt`. The README's Download section
@@ -178,6 +184,17 @@ change release infrastructure does not itself request publication of the applica
 
 5. Confirm that the release is public and its tag resolves to the recorded SHA. Report the
    release URL, version, checks performed, and any remaining limitations.
+6. When a release becomes Latest (published as one, or a pre-release flipped to a release), update
+   solidcraft.io's download links. The website builds its pages from a checked-in snapshot of the
+   latest release; its Release sync workflow refreshes it on a schedule, but start it right away:
+
+   ```sh
+   gh workflow run release-sync.yml -R tangency-labs/website
+   ```
+
+   When the run has pushed and Cloudflare Pages has deployed, `curl -s https://solidcraft.io/download/`
+   (no JavaScript) shows the new version in its links. A failed run leaves the site on the older
+   release, so check it rather than assume.
 
 ## Dry runs and retries
 
@@ -185,6 +202,24 @@ change release infrastructure does not itself request publication of the applica
 `release-assets` Actions artifact without creating or publishing a release. For an explicit
 retry that creates/updates a draft, use `--ref release -f draft=true`. Draft creation from
 another branch is rejected. A rerun must still use an unpublished, untagged version.
+
+## Test builds
+
+For a one-off build of any branch, tag, SHA or pull request, without a release: `test-build.yml`
+builds on Blacksmith, unsigned, in about ten minutes, and keeps the result as a workflow artifact
+for 7 days (`solidcraft-<shortsha>-<platform>`).
+
+- Actions > Test build > Run workflow: a `ref` (default `main`) and a platform (`windows-portable`,
+  `linux-appimage`, `macos-dmg` or `all`), or `gh workflow run test-build.yml -f ref=<ref> -f platform=<platform>`.
+- On a pull request, a maintainer adds `build:windows`, `build:linux`, `build:macos` or `build:all`.
+  The PR's head is built (fork PRs too, with no secrets), one comment on the PR is edited with the
+  artifact link and the SHA, and the label comes off so it can be added again.
+
+The packaging is the release's own scripts. The Windows build is just the portable zip
+(`solidcraft.exe` and the CLI), Linux is the x86_64 AppImage, macOS is an ad-hoc signed Apple Silicon
+dmg (first launch needs right-click > Open). The version is `<Cargo.toml version>-test+<shortsha>`,
+so About shows a test build and the in-app updater treats it like a development build and never
+offers an update. One build per ref and platform runs at a time; a newer request cancels the older.
 
 ## Flatpak repository coordination
 
@@ -198,6 +233,12 @@ Pages assembles the documentation, browser app, and Flatpak repository together.
 docs updates include the latest stable Flatpak release too. Verify the resulting Pages run,
 not only the dispatch job, so a release cannot erase the docs or app and docs updates cannot
 erase the package repository.
+
+Only one Pages run waits at a time, so a later push to `main` cancels the release's own Pages
+request; that later run includes the release, but if it fails nothing deploys. The Flatpak workflow
+therefore also runs hourly: when `flatpak/index.html` names an older release than the latest stable
+one and no Pages run is queued, it requests one for the latest tag, once per commit on `main`. If
+that run fails too, the hourly check fails until a Pages run succeeds.
 
 ## Snap package and Snap Store
 
@@ -285,9 +326,85 @@ To enable it once (owner):
 3. Keep the fork `bherbruck/winget-pkgs` (Komac pushes its branches there). Its default branch
    doesn't need syncing.
 
+**Install scope.** The MSI installs for all users by default and just for the user with
+`ALLUSERS=2 MSIINSTALLPERUSER=1`. WinGet doesn't pass either by itself: a manifest that only
+says `Scope: machine` (as the winget-pkgs one does) keeps installing for all users, unchanged.
+To offer `winget install --scope user`, the manifest needs a second installer entry per
+architecture, with the same URL, hash and product code, plus:
+
+```yaml
+  Scope: user
+  InstallerSwitches:
+    Custom: ALLUSERS=2 MSIINSTALLPERUSER=1
+```
+
+and the existing entries `Scope: machine`. That first edit is made by hand in the winget-pkgs
+pull request of the first release with the scope choice. Komac copies the other fields from the
+previous manifest, so later updates should keep both entries; check the next one does.
+
 When the token expires, create a new one the same way and run step 2 again. If a release was
 published while the secret was missing or expired, submit it afterwards with
 `gh workflow run winget.yml -R bherbruck/solidcraft -f tag=v<version>`.
+
+## Python packages
+
+`release.yml`'s `python` job builds the Python client's one wheel (`python/`,
+[python-api.md](python-api.md)), `py3-none-any` with no binary, and the CLI archives the client
+downloads on first use, with `packaging/python/wheels.sh`. Every desktop package carries the
+launcher as `solidcraft-cli` (one engine binary per package), so the package jobs write the real CLI
+alone. On Windows the launcher starts `solidcraft.exe --cli`, which delay-loads `opengl32.dll`, so it
+runs on Server Core too; the real CLI is signed with the other binaries as `solidcraft-cli-full.exe`
+and zipped alone as `solidcraft-cli.exe`.
+
+| Package job | CLI archive |
+|---|---|
+| `packaging/linux/package.sh` | `solidcraft-cli-<version>-linux-<arch>.tar.gz` |
+| `packaging/freebsd/package.sh` | `solidcraft-cli-<version>-freebsd-x86_64.tar.gz` |
+| `packaging/windows/package.ps1` | `solidcraft-cli-<version>-windows-<arch>.zip` |
+| the macOS job | `solidcraft-cli-<version>-macos-universal.zip`, as it is |
+
+`wheels.sh` copies the Linux, FreeBSD and Windows archives and generates the bindings from the
+Linux x86_64 one.
+
+The client finds them by these names in the release `v<version>` and checks each against
+`SHA256SUMS.txt`, so renaming one breaks the download for that platform. The job installs the
+wheel into a clean environment, lets it download the Linux x86_64 archive from a `file://` copy of
+these files and runs the client's tests against it. It then uploads everything as
+`release-python`, so the files are attached to the draft and listed in `SHA256SUMS.txt` like every
+other asset. Wheel versions follow PEP 440: `0.52.0`, `0.52.0rc1`, and
+`0.52.0.dev<date><run><attempt>` for a nightly.
+
+`pypi.yml` uploads the release's wheel with PyPI trusted publishing, so no token is stored.
+Publishing a pre-release sends its wheels to TestPyPI only. The release reaches PyPI when it becomes
+a full release: flipping the pre-release to a release (or publishing one as a release) uploads its
+wheels to PyPI with no manual run, and the flip doesn't upload to TestPyPI again. A pre-release
+never goes to PyPI. Like `winget.yml`, an event made with `GITHUB_TOKEN` (every nightly) doesn't
+trigger it, so flip the release as yourself;
+to upload one by hand, run `gh workflow run pypi.yml -R tangency-labs/solidcraft --ref v<version> -f tag=v<version>`
+(from the tag: the environments deploy from `v*` tags only, step 2).
+A release with no wheels uploads nothing. PyPI refuses to replace a file it already has, so a
+version is uploaded once; the upload skips files PyPI already has, so running it again after a
+partial upload sends only the missing ones.
+
+The workflow does nothing until the owner turns it on, once:
+
+1. Create the `solidcraft` project's trusted publisher on <https://pypi.org/manage/account/publishing/>
+   (a "pending publisher" before the first upload): owner `tangency-labs`, repository `solidcraft`,
+   workflow `pypi.yml`, environment `pypi`. Do the same on <https://test.pypi.org> with environment
+   `testpypi`.
+2. Create the repository environments `pypi` and `testpypi` (Settings > Environments), and under
+   each one's "Deployment branches and tags" choose "Selected branches and tags" with the tag rule
+   `v*` only. PyPI trusts the workflow file name and the environment, not the ref it ran from, and
+   `workflow_dispatch` runs from any ref: without the rule, anyone who can push a branch could
+   dispatch a changed `pypi.yml` from it and publish under the project's name. A release event runs
+   from its tag, so releases are unaffected. Requiring a reviewer on `pypi` adds a manual approval
+   before each upload.
+3. Set the repository variable: `gh variable set PYTHON_PUBLISH -R tangency-labs/solidcraft --body true`.
+
+A platform wheel holds the whole `solidcraft-cli`. PyPI's default limit is 100 MB per file, and the
+universal macOS binary may come close to it: the `python` job's log lists every wheel's size. If one
+is over the limit, ask PyPI for a larger limit for the project
+(<https://github.com/pypi/support>), and upload the wheels again with `pypi.yml` once it is granted.
 
 ## macOS signing and notarization
 
@@ -332,8 +449,9 @@ and the API key secrets (`APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSU
 When the `SIGNPATH_API_TOKEN` secret (the API token of the SignPath CI user) exists, the release
 workflow's Windows jobs Authenticode-sign through [SignPath Foundation](https://signpath.org)
 (organization `fa603ff4-c702-404b-8588-a524371c7a4e`, project `solidcraft`). Each architecture
-sends two signing requests: `solidcraft.exe`, `solidcraft-cli.exe` and `solvecraft-cli.exe` first,
-so the MSI, the portable zip and the plain `.exe` are made from signed binaries, then the MSI. Each
+sends two signing requests: `solidcraft.exe`, `solidcraft-cli.exe` (the launcher) and
+`solidcraft-cli-full.exe` (the real CLI) first, so the MSI, the portable zip, the plain `.exe` and
+the CLI zip are made from signed binaries, then the MSI. Each
 request uploads the files as a workflow artifact, SignPath fetches and signs it, and the job checks
 that every file came back signed. Without the secret (forks) the jobs build unsigned as before.
 
@@ -347,8 +465,9 @@ that every file came back signed. Without the secret (forks) the jobs build unsi
 - **Test-sign without publishing:** `gh workflow run release.yml -R tangency-labs/solidcraft --ref
   <branch> -f draft=false`, then check the Windows jobs' summaries and the `release-assets`
   artifact.
-- SignPath only signs runs whose jobs all ran on GitHub-hosted runners, so keep the `version`,
-  `icons` and `windows` jobs off self-hosted runners.
+- SignPath only signs runs whose jobs all ran on GitHub-hosted runners. Every release job now
+  runs on Blacksmith, so SignPath stays off (`WINDOWS_SIGNING=off`) until Azure Artifact Signing
+  replaces it.
 
 ## Homebrew tap
 

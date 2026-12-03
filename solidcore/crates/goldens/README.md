@@ -26,7 +26,7 @@ $G --list                                     # registered units and their case 
 $G --unit nlib.knots --goldens                # one unit against its golden
 $G --unit 'nlib.*' --goldens                  # globs (`*`, `?`) over the registered units
 $G --all --goldens --jobs 0                   # every unit, one child process per core (CI)
-$G --unit nlib.knots --bless                  # rewrite the unit's golden from this run
+$G --unit nlib.knots --bless                  # rewrite the unit's changed and added cases from this run
 nice -n 10 cargo test -p goldens              # the harness's and the runners' own tests
 ```
 
@@ -38,7 +38,7 @@ nice -n 10 cargo test -p goldens              # the harness's and the runners' o
 | `--unit <id>` | one unit (repeatable; `*` and `?` match several registered units) |
 | `--all` | every registered unit |
 | `--goldens` | check each unit against `expected/<unit>.jsonl` |
-| `--bless` | rewrite each unit's golden from this run (with `--filter`, only the cases it ran); a unit with a broken case is never blessed |
+| `--bless` | rewrite each unit's golden from this run: changed cases are rewritten, added ones added, unchanged ones keep their old line (with `--filter`, only the cases it ran); a unit with a broken case is never blessed |
 | `--reverse` | run each unit's cases in reverse order: a result that depends on what ran before shows as a change |
 | `--goldens-dir <dir>` | read and write goldens there instead of `expected/` |
 | `--filter S` | only cases whose name contains `S` |
@@ -74,7 +74,11 @@ blessed), `1` any failure, `2` usage or setup error.
   (`--unit <id> --bless`) and commits the golden with its reason: the commit message and
   the pull request list the cases that changed with their old and new values, why the new
   ones are right, and, for geometry, pictures before and after drawn from the same view.
-  A golden change without that justification is not reviewed. A bless never hides a
+  A golden change without that justification is not reviewed. A bless rewrites only the
+  cases the check reports as changed and adds the added ones; a case whose output still
+  agrees with its golden line (the agreement rule above) keeps that line byte for byte, so
+  float noise never reaches the diff. An unfiltered bless drops the cases the run no longer
+  produces; a bless with `--filter` keeps every case it did not run. A bless never hides a
   broken case: a unit with one is refused.
 * **Known failures.** A case whose result is wrong is never blessed. It is listed in
   `expected/known_failing.json` (`{"<unit>": {"<case>": "<issue>: <what is wrong>"}}`)
@@ -270,7 +274,7 @@ for harness errors; verdicts never fail the run.
   * `rust` (`src/ssi/engine.rs`): the case's surfaces with solidcore's types and
     `Surface::global_surface_intersect`, after the input contract ported from the
     reference's corpus wrapper. Any `SolidError::Unported` makes the case `DEFERRED`.
-  * `ssi` (`src/ssi/ssi_engine.rs`): the `ssi` crate (`crates/ssi`, a method of its own,
+  * `ssi` (`src/ssi/ssi_engine.rs`): the `ssi` crate (`solidcore-ssi`'s `patches` module, a method of its own,
     not a port; see its README), as its own corpus runner runs it.
   * `solidcore-ssi` (`src/ssi/solidcore_ssi_engine.rs`): the `ssi` crate on solidcore's
     own surfaces, into the port's output form.
@@ -331,13 +335,11 @@ nice -n 10 cargo run -p goldens -- --solidcraft-cases '3526-*'        # ids (<fi
   `sheet_corner` (the deferred sheet-flange recipe below). Each
   writes the body `id`; the last writes `result`.
 * **Fixes** (`fixes`, optional): `Kernel::fixes` (`UpstreamFixes`) fields the case turns
-  on, by name, for a case that needs an opt-in fix of an upstream defect (for example
-  `434-*`: `cover_refuses_folded_continuation`).
+  on, by name, for a case that needs an opt-in fix of an upstream defect.
 * **Known refusal** (`refused_by`, optional): for a case the kernel refuses on purpose,
   the `issue` that tracks it, the `step` id that fails and text its `error` contains. Only
   that step failing with that error defers the case on the issue; any other error stays
-  an `ERROR`, and the deferral keeps the full error text (for example
-  `324-*/round_4_over_hole`, tangency-labs/solidcore#422).
+  an `ERROR`, and the deferral keeps the full error text.
   An empty or whitespace-only `error` never matches: the step failure stays an `ERROR`.
 * **Expectations** (`expect`): `lumps` (bounded regions; `0` = nothing left; a sealed
   void is a region of its own), `volume` (`value`, absolute `tol`, the `formula` it came
@@ -375,7 +377,7 @@ nice -n 10 cargo run -p goldens -- --solidcraft-cases '3526-*'        # ids (<fi
   With no matching cases, the report still contains an empty case list and zero
   verdict counts, replacing any earlier report at that path. `--no-report` writes nothing.
 * `cargo test -p goldens --lib solidcraft` checks that every case file loads, every
-  case runs to a verdict, and every deferral names a plan unit.
+  case runs to a verdict, and every deferral names a registered unit.
 * **Adding cases:** add a new `fixtures/solidcraft/<issue>-<slug>.json`. Files load in
   sorted order and nothing counts them, so no Rust file changes unless the case needs
   a new step kind.
@@ -431,7 +433,7 @@ nice -n 10 cargo run --profile goldens -p goldens -- --step-corpus 'ap203/block*
 nice -n 10 cargo run --profile goldens -p goldens -- --step-corpus --constructor --jobs 4
 ```
 
-* **Import.** `solidcore-record`'s Part 21 parser (`step::p21`) and `step-export`'s mapper (`map`) parse
+* **Import.** `solidcore-record`'s Part 21 parser (`step::p21`) and `solidcore-step-export`'s mapper (`map`) parse
   each file and maps its `MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, `FACETED_BREP` and
   `SHELL_BASED_SURFACE_MODEL` bodies to a plain-data model in millimetres. A body that
   reaches an unsupported entity is skipped with `unsupported: <ENTITY>`. Assembly

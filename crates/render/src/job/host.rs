@@ -1830,15 +1830,28 @@ impl ImageHost {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let pool = if usize::BITS >= 64 { super::NATIVE_CPU_POOL_BYTES } else { MEMORY_LIMIT };
-            let shared = Self::shared_with_memory(pool, Some(super::host_memory::shared_native_memory()));
-            let worker_shared = shared.clone();
-            let worker = std::thread::Builder::new()
-                .name("solidcraft-render".into())
-                .spawn(move || native_worker(worker_shared))
-                .map_err(|e| JobError::new(ErrorCode::HostUnavailable, format!("could not start CPU image worker: {e}")))?;
-            Ok(Self(Arc::new(Owner { executor: None, shared, kind: HostKind::NativeWorker, running: Mutex::new(None), _worker: Some(worker) })))
+            Self::native_cpu(super::host_memory::shared_native_memory())
         }
+    }
+
+    /// A native CPU host with its own RAM-admission ledger instead of the
+    /// process-wide one. Every host in a test process shares that ledger, so a
+    /// test that checks exact ledger totals needs one no other test can lease from.
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+    pub fn for_platform_with_own_memory_ledger() -> Result<Self> {
+        Self::native_cpu(Arc::new(super::host_memory::NativeMemoryPool::new()))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_cpu(memory: Arc<super::host_memory::NativeMemoryPool>) -> Result<Self> {
+        let pool = if usize::BITS >= 64 { super::NATIVE_CPU_POOL_BYTES } else { MEMORY_LIMIT };
+        let shared = Self::shared_with_memory(pool, Some(memory));
+        let worker_shared = shared.clone();
+        let worker = std::thread::Builder::new()
+            .name("solidcraft-render".into())
+            .spawn(move || native_worker(worker_shared))
+            .map_err(|e| JobError::new(ErrorCode::HostUnavailable, format!("could not start CPU image worker: {e}")))?;
+        Ok(Self(Arc::new(Owner { executor: None, shared, kind: HostKind::NativeWorker, running: Mutex::new(None), _worker: Some(worker) })))
     }
 
     /// Start an isolated bounded native worker. GPU discovery occurs before registration.
@@ -2168,6 +2181,8 @@ impl ImageHost {
             let budget = request.cpu_budget();
             budget.validate_execution()?;
             budget.validate_image(request.width, request.height, request.raytrace.as_ref().and_then(|o| o.progressive))?;
+            let defaults = super::RaytraceOptions::default();
+            budget.validate_camera_samples(request.width, request.height, request.raytrace.as_ref().unwrap_or(&defaults))?;
             descriptor.limits = budget.image_limits(request.raytrace.as_ref().is_some_and(|o| o.progressive.is_some()));
         }
         Ok(descriptor)
@@ -2484,9 +2499,13 @@ impl ImageHost {
         if self.0.shared.stop.load(Ordering::Acquire) {
             return Err(JobError::new(ErrorCode::HostUnavailable, "image host has stopped"));
         }
-        // Background preparation/worker owns cancelled capture retirement.
-        // A racing cancellation may keep this bounded queue full until drain;
-        // completion must not destroy large request/source backing on the UI.
+        // Cooperative hosts have no background worker to reap cancelled work.
+        // Replacement may cancel queued jobs after preparing the new submission.
+        // Keep native retirement on the preparation caller/worker: completion
+        // must not destroy large request/source backing on the UI.
+        if self.0.kind == HostKind::Cooperative {
+            queue.retain(|work| !work.handle.0.cancel.is_cancelled());
+        }
         if queue.len() >= QUEUE_LIMIT {
             return Err(JobError::new(ErrorCode::QueueFull, "image queue is full"));
         }
@@ -3026,8 +3045,12 @@ mod retained_request_tests {
         request.raytrace.as_mut().unwrap().emissions = Some(values);
         let expected = retained_request_bytes(&request).unwrap() + request.retained_resource_metadata_bytes();
         let mesh = solidcraft_geom::Mesh {
-            positions: vec![solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, solidcore_record::Vec3::Y],
-            normals: vec![solidcore_record::Vec3::Z; 3],
+            positions: vec![
+                solidcraft_kernel_api::record::Vec3::ZERO,
+                solidcraft_kernel_api::record::Vec3::X,
+                solidcraft_kernel_api::record::Vec3::Y,
+            ],
+            normals: vec![solidcraft_kernel_api::record::Vec3::Z; 3],
             triangles: vec![[0, 1, 2]],
             tri_face: vec![0],
             ..Default::default()
@@ -3065,8 +3088,8 @@ mod retained_request_tests {
     fn cpu_map_capture_fixture(mapped: bool, corrupt: bool) -> (ProductScene, ImageRequest, std::sync::Weak<Vec<u8>>) {
         use super::super::textures::{BaseColorMode, PlanarFrame, RuntimeTextures, TextureBinding, TextureMap};
         use image::ImageEncoder;
-        use solidcore_record::Vec3;
         use solidcraft_geom::Mesh;
+        use solidcraft_kernel_api::record::Vec3;
         let mut encoded = Vec::new();
         image::codecs::png::PngEncoder::new(&mut encoded).write_image(&[128, 64, 255, 255], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
         if corrupt {
@@ -3405,7 +3428,8 @@ mod surface_request_metadata_tests {
                 bump_amplitude_mm: 0.0,
             });
         }
-        let scene = ProductScene { meshes, bounds: Aabb3 { min: solidcore_record::Vec3::ZERO, max: solidcore_record::Vec3::ZERO } };
+        let scene =
+            ProductScene { meshes, bounds: Aabb3 { min: solidcraft_kernel_api::record::Vec3::ZERO, max: solidcraft_kernel_api::record::Vec3::ZERO } };
         let mut request = request();
         request.integrator = Integrator::Raytrace;
         request.raytrace = Some(super::super::RaytraceOptions { surface_effects: Some(effects), ..Default::default() });

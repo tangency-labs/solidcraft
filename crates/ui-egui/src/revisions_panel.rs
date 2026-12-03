@@ -46,7 +46,7 @@ enum SnapshotState {
 /// Open the window. A second open leaves the current selection in place.
 pub fn open(app: &mut SolveApp) {
     if app.revisions.is_none() {
-        app.revisions = Some(RevisionsPanel { selected: None, error: None });
+        app.revisions = Some(Box::new(RevisionsPanel { selected: None, error: None }));
     }
 }
 

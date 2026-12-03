@@ -37,7 +37,7 @@ impl ConfigTable {
     pub fn clone_targets(&mut self, maps: &ConfigCloneMaps) -> Result<()> {
         if maps.features.values().chain(maps.components.values()).any(|id| *id == 0)
             || maps.parameters.values().any(|name| crate::Document::param_name_problem(name).is_some())
-            || maps.bodies.values().any(|name| name.is_empty() || name.len() > 128)
+            || maps.bodies.values().any(|name| name.is_empty() || name.chars().count() > 128)
         {
             return Err(DocError::Invalid("invalid configuration clone identity mapping".into()));
         }
@@ -62,9 +62,11 @@ impl ConfigTable {
             let mapped = match column {
                 Column::Param(name) => maps.parameters.get(name).cloned().map(Column::Param),
                 Column::Suppress(id) => maps.features.get(id).copied().map(Column::Suppress),
+                Column::SuppressJoint(_) => None,
                 Column::Material(name) => maps.bodies.get(name).cloned().map(Column::Material),
                 Column::Appearance(name) => maps.bodies.get(name).cloned().map(Column::Appearance),
                 Column::ComponentAppearance(id) => maps.components.get(id).copied().map(Column::ComponentAppearance),
+                Column::SuppressFolder(_) => None,
                 Column::FaceAppearance(target) => {
                     maps.bodies.get(&target.body).zip(maps.features.get(&target.origin_feature)).map(|(body, origin)| {
                         let mut target = target.clone();
@@ -160,6 +162,7 @@ mod tests {
                 condition: RuleCondition::Suppression { feature: 3, value: false },
                 effect: RuleEffect::DriveParameter { parameter: "d1".into(), expression: "d2 * 2 + d1".into() },
             }],
+            ..Default::default()
         };
         let original = table.clone();
         let maps = ConfigCloneMaps {

@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn a_new_file_round_trips_its_version_metadata() {
         let doc = Document::new("Bracket");
-        assert_eq!(doc.document_history, DocumentHistory::fresh());
+        assert_eq!(*doc.document_history, DocumentHistory::fresh());
         assert_eq!(doc.document_history.format_version, FORMAT);
         assert_eq!(doc.document_history.revision, 0);
         assert!(doc.document_history.entries.is_empty());
@@ -495,8 +495,8 @@ mod tests {
     #[test]
     fn record_save_increments_and_round_trips() {
         let mut doc = Document::new("Bracket");
-        doc.document_history.record_save();
-        doc.document_history.record_save();
+        std::sync::Arc::make_mut(&mut doc.document_history).record_save();
+        std::sync::Arc::make_mut(&mut doc.document_history).record_save();
         assert_eq!(doc.document_history.revision, 2);
         assert_eq!(doc.document_history.format_version, FORMAT);
         assert_eq!(doc.document_history.entries.len(), 2);
@@ -513,7 +513,7 @@ mod tests {
         let opened = Document::from_json(&raw.to_string()).unwrap();
         assert_eq!(opened.format, format_string(FORMAT));
         assert_eq!(opened.name, "old");
-        assert_eq!(opened.document_history, DocumentHistory::migrated(15));
+        assert_eq!(*opened.document_history, DocumentHistory::migrated(15));
         let again = Document::from_json(&opened.to_json()).unwrap();
         assert_eq!(again.document_history, opened.document_history);
     }
@@ -523,11 +523,11 @@ mod tests {
         let mut raw = minimal(9, "damaged");
         raw["document_history"] = json!("nope");
         let opened = Document::from_json(&raw.to_string()).unwrap();
-        assert_eq!(opened.document_history, DocumentHistory::migrated(9));
+        assert_eq!(*opened.document_history, DocumentHistory::migrated(9));
 
         raw["document_history"] = json!({"format_version": "9", "revision": -1});
         let opened = Document::from_json(&raw.to_string()).unwrap();
-        assert_eq!(opened.document_history, DocumentHistory::migrated(9));
+        assert_eq!(*opened.document_history, DocumentHistory::migrated(9));
 
         let mut entries = Vec::new();
         for i in 0..MAX_ENTRIES + 10 {
@@ -543,7 +543,7 @@ mod tests {
     #[test]
     fn unknown_history_fields_are_ignored_and_a_newer_build_reports_them() {
         let mut doc = Document::new("Forward");
-        doc.document_history.record_save();
+        std::sync::Arc::make_mut(&mut doc.document_history).record_save();
         let mut raw: Value = serde_json::from_str(&doc.to_json()).unwrap();
         raw["document_history"]["future_field"] = json!(true);
         raw["document_history"]["entries"] = json!([{
@@ -572,8 +572,8 @@ mod tests {
     #[test]
     fn saving_a_migrated_file_keeps_the_opened_entry_and_appends() {
         let mut doc = Document::from_json(&minimal(4, "then-saved").to_string()).unwrap();
-        assert_eq!(doc.document_history, DocumentHistory::migrated(4));
-        doc.document_history.record_save();
+        assert_eq!(*doc.document_history, DocumentHistory::migrated(4));
+        std::sync::Arc::make_mut(&mut doc.document_history).record_save();
         assert_eq!(doc.document_history.revision, 1);
         assert_eq!(doc.document_history.format_version, FORMAT);
         assert_eq!(doc.document_history.entries[0].action, "opened");
@@ -589,7 +589,7 @@ mod tests {
         let snap = DocumentHistory::model_snapshot(&doc, SnapshotLimits::DEFAULT_BYTES).unwrap();
         assert!(snap.get("document_history").is_none());
         assert_eq!(snap["name"], "Bracket");
-        doc.document_history.record_save_with(Some(snap), SnapshotLimits::standard());
+        std::sync::Arc::make_mut(&mut doc.document_history).record_save_with(Some(snap), SnapshotLimits::standard());
         assert_eq!(doc.document_history.revision, 1);
         assert!(doc.document_history.entries[0].snapshot.as_ref().unwrap().get("document_history").is_none());
         let opened = Document::from_json(&doc.to_json()).unwrap();
@@ -601,7 +601,7 @@ mod tests {
         let mut doc = Document::new("Meta");
         let mut snap = DocumentHistory::model_snapshot(&doc, SnapshotLimits::DEFAULT_BYTES).unwrap();
         snap["metadata"] = json!({"foreign": 1.5e300});
-        doc.document_history.record_save_with(Some(snap), SnapshotLimits::standard());
+        std::sync::Arc::make_mut(&mut doc.document_history).record_save_with(Some(snap), SnapshotLimits::standard());
         let opened = Document::from_json(&doc.to_json()).unwrap();
         let kept = opened.document_history.entries[0].snapshot.as_ref().unwrap();
         assert_eq!(kept["metadata"]["foreign"], json!(1.5e300));
