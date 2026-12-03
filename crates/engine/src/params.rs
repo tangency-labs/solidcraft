@@ -86,7 +86,7 @@ pub fn move3(v: &Value) -> Option<Vec3> {
 
 /// A required move in mm, as [`move2`] reads it.
 pub fn req_move2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
-    p.get(k).and_then(move2).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
+    p.get(k).and_then(move2).ok_or_else(|| bad(cmd, format!("`{k}` must be a move [x, y]")))
 }
 
 /// A direction in a sketch: `[x, y]` or `{x, y}` of finite numbers. Only which way it points
@@ -304,8 +304,10 @@ mod tests {
             assert_eq!(direction2(&v), vec2(&v), "{v}");
         }
         assert_eq!(req_move2(CMD, &json!({"t": [1, 2]}), "t").ok(), Some(Vec2::new(1.0, 2.0)));
+        // Both refuse unit text; the move's message calls it a move.
         let err = req_move2(CMD, &json!({"t": "1 mm"}), "t").expect_err("unit text is refused");
-        assert_eq!(err.to_string(), req_vec2(CMD, &json!({"t": "1 mm"}), "t").expect_err("unit text is refused").to_string());
+        assert!(req_vec2(CMD, &json!({"t": "1 mm"}), "t").is_err(), "unit text is refused as a point too");
+        assert!(err.to_string().contains("`t` must be a move [x, y]"), "{err}");
     }
 
     #[test]

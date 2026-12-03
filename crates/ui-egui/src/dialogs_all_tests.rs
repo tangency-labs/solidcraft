@@ -522,8 +522,8 @@ fn move_and_hole_recall_rebuild_the_inputs_of_the_remembered_mode() {
     }
     remember(&mut h.app, &hole);
     let recalled = Dialog::for_command(&h.app, "solid.hole").unwrap();
-    assert_eq!(recalled.inputs.len(), 1);
-    assert_eq!(recalled.inputs[0].label, "Points");
+    let hole_labels: Vec<&str> = recalled.inputs.iter().map(|i| i.label).collect();
+    assert_eq!(hole_labels, vec!["Points", "Target Bodies"]);
 }
 
 #[test]
@@ -716,7 +716,7 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
     let checks: &[&str] = match command {
         "solid.shell" => &["Tangent Chain"],
         "solid.rib" | "solid.web" | "solid.align" | "sheet.flange" | "sheet.hem" | "sheet.fold" | "joint.create" => &["Flip"],
-        "inspect.section" => &["Flip", "Hatch"],
+        "inspect.section" => &["Hatch lines", "Show Planes"],
         "solid.move" => &["Create Copy"],
         "solid.combine" => &["Keep Tools", "New Component"],
         "solid.thread" => &["Modeled", "Automatic size"],
@@ -792,7 +792,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
         "Radius" if command == "joint.rack_pinion" => Role::Label,
-        "Pitch" | "Form" | "Hand" | "Starts" | "Extent" | "Start" | "End" if command == "solid.thread" => Role::ComboBox,
+        "thread.series" | "Hand" | "thread.interleaved_grooves" | "Extent" | "Chamfer" | "End" if command == "solid.thread" => Role::ComboBox,
         "Automatic size" | "Reverse" | "Other side" | "All Lines" | "Mirror" => Role::CheckBox,
         "Flip alternate cells" if command == "solid.cell_grid" => Role::CheckBox,
         "Offset" if command == "frame.end_cap" => Role::CheckBox,
@@ -1291,6 +1291,61 @@ fn cell_grid_sends_the_keepout_clip_and_the_snap_inset() {
     assert!(p.get("snap_inset").is_none(), "{p}");
 }
 
+/// Seed, Irregularity and Corner radius are the Voronoi cells' rows: shown with that shape only.
+#[test]
+fn cell_grid_form_shows_the_voronoi_rows_for_voronoi_cells_only() {
+    let voronoi = |d: &mut Dialog| {
+        if let Kind::CellGrid(c) = &mut d.kind {
+            c.shape = 6;
+        }
+    };
+    let rows = ["Seed", "Irregularity", "Corner radius"];
+    check_form_with("solid.cell_grid", &rows, &["Sides", "Dot grid"], voronoi);
+    check_form_with("solid.cell_grid", &[], &rows, |d: &mut Dialog| {
+        if let Kind::CellGrid(c) = &mut d.kind {
+            c.shape = 0;
+        }
+    });
+}
+
+/// The Voronoi rows go into the command call with that shape only, and Edit Feature refills them.
+#[test]
+fn cell_grid_sends_the_voronoi_values_and_edit_restores_them() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [62, 62]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.cell_grid").unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    let sent = |d: &Dialog| apply_commands(&h.app, d).unwrap()[0].clone();
+    let keys = ["seed", "irregularity", "corner_radius"];
+    let (_, p) = sent(&d);
+    assert!(keys.iter().all(|k| p.get(k).is_none()), "other shapes send none: {p}");
+    if let Kind::CellGrid(c) = &mut d.kind {
+        (c.shape, c.seed, c.irregularity, c.corner_radius) = (6, "7".into(), "0.4".into(), "0.5 mm".into());
+    }
+    let (_, p) = sent(&d);
+    assert_eq!(
+        (p["shape"].as_str(), p.get("seed"), p.get("irregularity"), p.get("corner_radius")),
+        (Some("voronoi"), Some(&json!("7")), Some(&json!("0.4")), Some(&json!("0.5 mm"))),
+        "{p}"
+    );
+    // The kernel does not build Voronoi cells yet: the stored feature is a hexagon grid with the
+    // Voronoi values set, which is what Edit Feature reads.
+    let hexagons = json!({"sketch": sketch, "size": "6 mm", "web": "1.5 mm", "depth": "2 mm"});
+    h.app.run("solid.cell_grid", hexagons).unwrap();
+    let mut kind = h.app.session.doc.find_feature("CellGrid1").unwrap().kind.clone();
+    if let FeatureKind::CellGrid { shape, seed, irregularity, corner_radius, .. } = &mut kind {
+        *shape = serde_json::from_value(json!("voronoi")).unwrap();
+        *seed = Some("7".into());
+        *irregularity = Some("0.4".into());
+        *corner_radius = Some("0.5 mm".into());
+    }
+    let Some((Kind::CellGrid(c), ..)) = crate::dialogs_cell_grid::for_feature(&h.app, &kind) else { panic!() };
+    assert_eq!((c.shape, c.seed.as_str(), c.irregularity.as_str(), c.corner_radius.as_str()), (6, "7", "0.4", "0.5 mm"));
+}
+
 /// Mode is Cut unless Raised is chosen: Cut sends no mode, Raised sends `raised`, the body grows
 /// by the cells (a cut shrinks it), and Through all is not offered, nor sent, with raised cells.
 #[test]
@@ -1649,7 +1704,11 @@ fn the_pipe_window_keeps_the_typed_wall_when_the_type_becomes_solid() {
 form_case!(stock, "solid.bounding_solid", ["Margin"]);
 form_case!(frame_plate, "frame.plate", ["Shape", "Width", "Height", "Thickness", "Offset", "Bolt Pattern"]);
 form_case!(frame_member, "frame.member", ["All Lines", "Anchor", "Angle", "Mirror", "Name"]);
-form_case!(thread, "solid.thread", ["Form", "Size", "Pitch", "Designation", "Hand", "Starts", "Extent", "Start", "End"]);
+form_case!(
+    thread,
+    "solid.thread",
+    ["thread.series", "Size", "Designation", "Hand", "thread.interleaved_grooves", "Extent", "Offset", "Chamfer", "End"]
+);
 form_case!(primitive_box, "solid.box", ["ui.length", "ui.width", "ui.height", "Operation"]);
 form_case!(cylinder, "solid.cylinder", ["Size", "ui.diameter", "ui.height", "Operation"]);
 form_case!(sphere, "solid.sphere", ["Size", "ui.diameter", "Operation"]);
@@ -4615,6 +4674,29 @@ fn editing_parameter_tapped_holes_keeps_automatic_and_explicit_drills() {
     }
 }
 
+/// A tapped hole whose thread is a text parameter sends its Class row, read for the size the
+/// parameter comes to: the class chosen, or an empty one when the row is None, so the edit takes
+/// the class off.
+#[test]
+fn a_parameter_tapped_hole_sends_its_class_row() {
+    for (row, sent) in [(None, ""), (Some("6H"), "6H")] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"size_name","expression":"M5","unit":"text"})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+        h.app.run("solid.hole", json!({"position":[10,10,10],"thread":"size_name","thread_class":"6H","depth":8})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let mut d = for_feature(&h.app, id, None).unwrap();
+        let Kind::Hole { opts, .. } = &mut d.kind else { panic!("expected Hole dialog") };
+        opts.thread_class = row.map(str::to_string);
+        for commands in [preview_commands(&h.app, &d).unwrap(), apply_commands(&h.app, &d).unwrap()] {
+            assert_eq!(commands[0].0, "timeline.redefine");
+            let p = &commands[0].1["params"];
+            assert_eq!(p["thread"], "size_name");
+            assert_eq!(p["thread_class"], sent, "the Class row {row:?}");
+        }
+    }
+}
+
 #[test]
 fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
     for source in ["size_name", "size_name + ''"] {
@@ -4639,7 +4721,8 @@ fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
         let saved = &h.app.session.doc.feature(id).unwrap().kind;
         assert!(matches!(saved, solidcraft_engine::doc::FeatureKind::Hole { auto_thread_diameter: true, thread: Some(t), .. } if t == source));
         let state = crate::open_meshing::session_world(&h.app.session);
-        let drill = solidcraft_engine::doc::parse_tapped_thread("M6").unwrap().tap_drill;
+        // The thread service's drill for M6 (ISO 2306).
+        let drill = solidcraft_engine::doc::read_thread("M6").unwrap().tap_drill().unwrap();
         let wall =
             solidcraft_engine::kernel::cylinder_face_at(&state.bodies[0].body, solidcore_record::Vec3::new(10.0 + drill / 2.0, 10.0, 6.0)).unwrap();
         assert!(wall.internal && (2.0 * wall.radius - drill).abs() < 1e-8);
@@ -4649,6 +4732,62 @@ fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
         assert_eq!(crate::dialogs_hole::bore_diameter(&h.app.session.doc, diameter, opts, &|_, _| None), Some(drill));
         h.app.session.doc_mut().set_text_param("size_name", "unknown_size", None).unwrap();
         let error = preview_commands(&h.app, &d).unwrap_err();
-        assert!(error.contains("unknown tapped thread `unknown_size`"), "{error}");
+        // The thread service's refusal of the size the parameter comes to.
+        assert!(error.contains("unknown thread `unknown_size`"), "{error}");
+    }
+}
+
+/// Reverse Normal and Thicken show each picked surface's normal as an arrow (#24925): the exact
+/// normal, the way Reverse Normal will turn it, the way Thicken grows (both ways when symmetric).
+#[test]
+fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
+    use crate::dialogs_surface::Surf;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.patch", json!({"sketch": "S", "body_name": "Sheet"})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Sheet".into() }];
+    let dirs = |h: &Harness, d: &Dialog| crate::canvas::normal_arrows(&h.app, d).iter().map(|(_, n)| n.z.round() as i32).collect::<Vec<_>>();
+    let mut thicken = Dialog::for_command(&h.app, "surface.thicken").unwrap();
+    if let Kind::Surface(Surf::Thicken { thickness, .. }) = &mut thicken.kind {
+        *thickness = "2".into();
+    }
+    assert_eq!(dirs(&h, &thicken), [1]);
+    if let Kind::Surface(Surf::Thicken { thickness, .. }) = &mut thicken.kind {
+        *thickness = "-2".into();
+    }
+    assert_eq!(dirs(&h, &thicken), [-1]);
+    if let Kind::Surface(Surf::Thicken { symmetric, .. }) = &mut thicken.kind {
+        *symmetric = true;
+    }
+    assert_eq!(dirs(&h, &thicken), [1, -1]);
+    let reverse = Dialog::for_command(&h.app, "surface.reverse_normal").unwrap();
+    assert_eq!(dirs(&h, &reverse), [-1], "the arrow shows the way the face will point");
+    h.app.run("surface.reverse_normal", json!({"body": "Sheet"})).unwrap();
+    assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
+}
+
+#[test]
+fn escape_cancels_blend_dialogs_while_typing_without_applying() {
+    for (command, field) in [("solid.fillet", "Radius"), ("solid.chamfer", "Distance")] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.start(command);
+        h.frames(3);
+        let at = scenario::handle_at(&format!("dialog:{field}")).unwrap();
+        h.call("ui.click", json!({"x":at.x,"y":at.y}));
+        assert!(h.ctx.memory(|memory| memory.focused().is_some()), "{command}");
+        h.call("ui.click", json!({"x":at.x,"y":at.y,"button":"right"}));
+        assert!(egui::Popup::is_any_open(&h.ctx) || crate::ui_kit::Menu::any_open(&h.ctx));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(h.app.dialog.is_some(), "the text menu owns the first Escape for {command}");
+        h.call("ui.click", json!({"x":at.x,"y":at.y}));
+        assert!(h.ctx.memory(|memory| memory.focused().is_some()), "{command}");
+        h.step(&json!({"text":"7"})).unwrap();
+        let authored = h.app.session.doc.to_json();
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(h.app.dialog.is_none(), "one Escape cancels {command}");
+        assert_eq!(h.app.session.doc.to_json(), authored, "{command} must not apply");
     }
 }

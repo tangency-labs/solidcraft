@@ -34,11 +34,13 @@ c_collinear	false
 c_concentric	false
 c_equal	false
 c_fix	false
+c_group	false
 c_horizontal	false
 c_hv	false
 c_midpoint	false
 c_parallel	false
 c_perpendicular	false
+c_pierce	false
 c_polygon	false
 c_smooth	false
 c_symmetry	false

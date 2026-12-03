@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
-/// The sketch's 2D point type, for the crate's other modules to take from here.
-pub(crate) use solidcore_record::Vec2;
-use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
+/// The sketch's 2D point type, for the crate's other modules to take from here.
+pub(crate) use solidcraft_kernel::api::record::Vec2;
+use solidcraft_kernel::api::record::{Plane, Seg2, Vec3};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::link::{LinkGeom, LinkKind, LinkSource, sketch_axis_geom};
@@ -874,7 +874,7 @@ pub struct SketchView {
 /// Where a sketch's 2D geometry lies for its 3D curves ([`Sketch::frame`]): derived from the
 /// model each time the sketch's links are refreshed, so two sketches compare equal whatever it is.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SketchFrame(pub Option<solidcore_record::Plane>);
+pub struct SketchFrame(pub Option<solidcraft_kernel::api::record::Plane>);
 
 impl PartialEq for SketchFrame {
     fn eq(&self, _: &SketchFrame) -> bool {
@@ -892,6 +892,9 @@ pub struct Sketch {
     /// Editable sketch patterns; their relations are ordinary solver constraints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<crate::pattern::SketchPattern>,
+    /// Sets of curves that keep their shape; their rows are solved with the curves' own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::group::SketchGroup>,
     /// Links to geometry outside the sketch (projections, intersections, includes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<crate::link::Link>,
@@ -942,6 +945,7 @@ impl Sketch {
             curves,
             constraints: _,
             patterns,
+            groups,
             links,
             offsets,
             freeform_offsets,
@@ -955,7 +959,7 @@ impl Sketch {
             frame,
         } = self;
         format!(
-            "{points:?}{curves:?}{patterns:?}{links:?}{offsets:?}{freeform_offsets:?}{freeform_chain_offsets:?}{wires:?}{wire_constraints:?}{wires_joined:?}{equations:?}{frame:?}"
+            "{points:?}{curves:?}{patterns:?}{groups:?}{links:?}{offsets:?}{freeform_offsets:?}{freeform_chain_offsets:?}{wires:?}{wire_constraints:?}{wires_joined:?}{equations:?}{frame:?}"
         )
     }
 }
@@ -986,6 +990,7 @@ impl Sketch {
             curves: Vec::new(),
             constraints: Vec::new(),
             patterns: Vec::new(),
+            groups: Vec::new(),
             links: Vec::new(),
             offsets: Vec::new(),
             freeform_offsets: Vec::new(),
@@ -1046,6 +1051,7 @@ impl Sketch {
             .saturating_add(self.curves.len())
             .saturating_add(self.constraints.len())
             .saturating_add(self.patterns.len())
+            .saturating_add(self.groups.len())
             .saturating_add(self.links.len())
             .saturating_add(self.wires.len())
             .saturating_add(self.wire_constraints.len())
@@ -1085,6 +1091,7 @@ impl Sketch {
             .chain(self.curves.iter().map(|c| c.id.as_str()))
             .chain(self.constraints.iter().map(|c| c.id.as_str()))
             .chain(self.patterns.iter().map(|p| p.id.as_str()))
+            .chain(self.groups.iter().map(|b| b.id.as_str()))
             .chain(self.links.iter().map(|l| l.id.as_str()))
             .chain(self.wires.iter().map(|w| w.id.as_str()))
             .chain(self.wire_constraints.iter().map(|c| c.id.as_str()))
@@ -1109,6 +1116,7 @@ impl Sketch {
             || self.curves.iter().any(|c| c.id == id)
             || self.constraints.iter().any(|c| c.id == id)
             || self.patterns.iter().any(|p| p.id == id)
+            || self.groups.iter().any(|b| b.id == id)
             || self.links.iter().any(|l| l.id == id)
             || self.wires.iter().any(|w| w.id == id)
             || self.wire_constraints.iter().any(|c| c.id == id)
@@ -1804,7 +1812,7 @@ impl Sketch {
     }
 
     /// Does something already fix a size of the sketch: a driving length dimension, a fix,
-    /// pattern or pierce constraint, a pattern, an offset or a 3D curve? Fixed and projected
+    /// pattern or pierce constraint, a pattern, a group of fixed scale, an offset or a 3D curve? Fixed and projected
     /// geometry is left to the callers, since a linked sketch axis gives no size.
     fn has_size(&self) -> bool {
         let sizes = self.constraints.iter().any(|c| match c.kind {
@@ -1816,6 +1824,7 @@ impl Sketch {
         });
         sizes
             || !self.patterns.is_empty()
+            || self.groups.iter().any(|b| b.scale == crate::group::GroupScale::Fixed)
             || !self.offsets.is_empty()
             || !self.freeform_offsets.is_empty()
             || !self.freeform_chain_offsets.is_empty()
@@ -1831,8 +1840,22 @@ impl Sketch {
             || self.curves.iter().any(|c| c.fixed && c.kind.uses(i))
     }
 
-    /// [`Sketch::point_locked`] for every point at once: the points every solve keeps as they are.
+    /// The points every solve keeps as they are: [`Sketch::fixed_points`], and while a group is
+    /// open for editing its contents, every point outside it.
     pub fn locked_points(&self) -> Vec<bool> {
+        let mut out = self.fixed_points();
+        // While a group is open, everything outside its contents stays where it is.
+        if let Some((free, _)) = self.open_contents() {
+            for (o, f) in out.iter_mut().zip(free) {
+                *o |= !f;
+            }
+        }
+        out
+    }
+
+    /// [`Sketch::point_locked`] for every point at once: fixed, fixed by a constraint, a point of
+    /// a fixed curve, or linked.
+    pub fn fixed_points(&self) -> Vec<bool> {
         let mut out: Vec<bool> = self.points.iter().map(|p| p.fixed || p.link.is_some()).collect();
         let mut set = |i: usize| {
             if let Some(x) = out.get_mut(i) {
@@ -2087,16 +2110,20 @@ impl Sketch {
             }
         }
         let locked = self.locked_points();
+        let open = self.open_contents().map(|(_, curves)| curves);
         let free = |v: usize| {
             if seed.get(v).copied().unwrap_or(true) {
                 return false;
             }
             match v.checked_sub(n) {
                 None => !locked.get(v).copied().unwrap_or(true),
-                Some(c) => self
-                    .curves
-                    .get(c)
-                    .is_some_and(|x| matches!(x.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. }) && x.link.is_none() && !x.fixed),
+                Some(c) => {
+                    open.as_ref().is_none_or(|inside| inside.get(c).copied().unwrap_or(false))
+                        && self
+                            .curves
+                            .get(c)
+                            .is_some_and(|x| matches!(x.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. }) && x.link.is_none() && !x.fixed)
+                }
             }
         };
         let curve_nodes = |c: usize| {
@@ -2115,7 +2142,14 @@ impl Sketch {
             },
             _ => None,
         });
-        let edges = own.chain(self.constraints.iter().filter(|c| !c.driven).map(|c| {
+        // A group joins its axis ends, its member points and its member radii.
+        let groups = self.frame_rows().into_iter().map(|f| {
+            let mut v = vec![f.o, f.x];
+            v.extend(f.points.iter().map(|(p, _)| *p));
+            v.extend(f.radii.iter().map(|(c, _)| n + c));
+            v
+        });
+        let edges = own.chain(groups).chain(self.constraints.iter().filter(|c| !c.driven).map(|c| {
             let (mut v, curves) = c.kind.indices();
             v.extend(curves.into_iter().flat_map(curve_nodes));
             v
@@ -2167,7 +2201,7 @@ impl Sketch {
                 _ => Vec::new(),
             },
             CurveKind::Circle { c, r } => match self.point(c) {
-                Some(c) => solidcore_record::Loop2::circle(c, r).segs,
+                Some(c) => solidcraft_kernel::api::record::Loop2::circle(c, r).segs,
                 None => Vec::new(),
             },
             CurveKind::Arc { c, a, b } => match (self.point(c), self.point(a), self.point(b)) {
@@ -2229,7 +2263,9 @@ impl Sketch {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
                 nurbs.segs(&p, *degree)
             }
-            CurveKind::Spline { pts, control: true, degree, nurbs: None, .. } if (*degree as usize) <= solidcore_record::MAX_BEZIER_DEGREE => {
+            CurveKind::Spline { pts, control: true, degree, nurbs: None, .. }
+                if (*degree as usize) <= solidcraft_kernel::api::record::MAX_BEZIER_DEGREE =>
+            {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
                 let k = (*degree as usize).min(p.len().saturating_sub(1)).max(1);
                 Some(crate::curves::bspline_beziers(&p, k).iter().filter_map(|c| solidcraft_geom::bezier(c)).collect())
@@ -2241,7 +2277,7 @@ impl Sketch {
     /// The exact [`Seg2`] pieces of a curve of any kind, in the curve's own direction of travel:
     /// lines, circles and arcs from their analytic form, free-form curves through
     /// [`Sketch::exact_segs`]. Empty for a curve with no exact pieces (a spline above
-    /// `solidcore_record::MAX_BEZIER_DEGREE`).
+    /// `solidcraft_kernel::api::record::MAX_BEZIER_DEGREE`).
     pub fn exact_pieces(&self, ci: usize) -> Vec<Seg2> {
         match self.exact_segs(ci) {
             Some(segs) => segs,
@@ -2320,11 +2356,13 @@ impl Sketch {
                     }
                     nurbs.check(pts.len(), *degree)?;
                 }
-                if pts.len() < 2 || pts.len() > crate::curves::MAX_SPLINE_POINTS || !(1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(degree)
+                if pts.len() < 2
+                    || pts.len() > crate::curves::MAX_SPLINE_POINTS
+                    || !(1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8).contains(degree)
                 {
                     return Err(SketchError::Invalid(format!(
                         "a spline needs 2 to 500 points and degree 1 to {}",
-                        solidcore_record::MAX_BEZIER_DEGREE
+                        solidcraft_kernel::api::record::MAX_BEZIER_DEGREE
                     )));
                 }
                 if *periodic && *control {
@@ -2747,6 +2785,8 @@ impl Sketch {
         self.remove_points(&orphans);
         self.prune_links();
         self.prune_patterns();
+        let axes = self.prune_groups();
+        self.remove_group_axes(axes);
     }
 
     /// Points held on one of the curves `which` exactly at one of its ends, and that end: a point
@@ -2924,6 +2964,8 @@ impl Sketch {
         });
         self.prune_links();
         self.prune_patterns();
+        let axes = self.prune_groups();
+        self.remove_group_axes(axes);
     }
 
     /// Resolve a point reference: a point id (`origin`, `l1.end`, `p3`) or `<curve>.start|end|center`.
@@ -2933,6 +2975,13 @@ impl Sketch {
         }
         let (cid, role) = r.rsplit_once('.')?;
         Self::curve_point(self.curves.get(self.curve_index(cid)?)?, role)
+    }
+
+    /// The point a reference names, read as [`Sketch::resolve_point`] reads it. A point that a
+    /// coincident constraint merged into another keeps its id through its curve (`c1.center`), so
+    /// features naming sketch points find it as the sketch commands do (#24862).
+    pub fn point_by_ref(&self, r: &str) -> Option<&SPoint> {
+        self.points.get(self.resolve_point(r)?)
     }
 
     /// The point a role (`start`, `end`, `center`, `major` or `apex`) names on a curve. A reversed

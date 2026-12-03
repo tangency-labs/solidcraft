@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use image::ImageEncoder;
+use solidcraft_derive::json;
 #[cfg(feature = "bundled-render-library")]
 use solidcraft_render::job::textures::{BaseColorMode, TextureMap};
 

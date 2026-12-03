@@ -41,8 +41,10 @@ undo, checkpoints and the design format. Closing/replacing a session cancels its
 the worker cannot publish a cancelled frame. Direct host-side document replacement
 preserves the installed image service while allocating fresh job ownership; old IDs
 and completed images never cross into the new document. `replace: true` cancels retained active
-and pending jobs before submitting the new request. A cancelled generation cannot
-publish late. A successful older generation never replaces a newer successful result.
+and pending jobs before submitting the new request. The start reply includes a
+replaced array of cancelled job IDs when it replaces any jobs. Export of a retained
+cancelled or failed job reports why no completed image is available. A cancelled
+generation cannot publish late. A successful older generation never replaces a newer successful result.
 
 Each document retains at most two live jobs, four recent terminal status records and
 one last successful image. Cancellation/failure preserves that image. A new successful

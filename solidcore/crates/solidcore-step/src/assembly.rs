@@ -82,8 +82,9 @@ pub(crate) const OPEN_DOMAIN_SPAN: f64 = 1e-3;
 /// Most faces a refusal of failed pcurves names (`face #origin` each), so a reader can leave
 /// them out of one read again together; the rest are named by the next read's refusal.
 pub(crate) const MAX_NAMED_FAILURES: usize = 64;
-/// An edge's tolerance over the largest gap measured between its pcurves and its curve, as the
-/// record check measures it: with margin, as a vertex's.
+/// An edge's pcurve allowance over the largest gap measured between its pcurves and its curve,
+/// as the record check measures it, where the edge's tolerance already holds that gap: with
+/// margin, as a vertex's.
 pub(crate) const EDGE_GAP_MARGIN: f64 = 1.5;
 
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
@@ -117,6 +118,11 @@ pub struct Solid {
     /// The record faces turned over because their outer loop runs clockwise about the side the
     /// reader gave them, in increasing order.
     pub turned: Vec<u32>,
+    /// A solid with voids whose outer shell was certified to face out and every void into its
+    /// cavity: its region lists the enclosing shell first, as the file declares it. A kernel
+    /// importing it may keep that order rather than prove it again; whether each void lies inside
+    /// the outer shell is still the modelling check's to say.
+    pub enclosing_shell_first: bool,
 }
 
 /// What a body's shells make ([`Assembly::finish`]).
@@ -819,7 +825,12 @@ impl<'t> Assembly<'t> {
     /// uncertainty states (an intersection curve written looser than its context). Each use's
     /// gap, between its pcurve on the surface and its edge's curve, is measured along the edge as
     /// the record check measures it, and the edge's tolerance covers it, as a vertex's covers its
-    /// gap: the pcurves are as made and the record says how far its geometry agrees.
+    /// gap: the pcurves are as made and the record says how far its geometry agrees. The check
+    /// takes half the tolerance (the zone): an edge whose zone holds its gap keeps its tolerance,
+    /// and one past it is raised with [`pcurve::SURFACE_GAP_MARGIN`], as an edge off its face's
+    /// surface is (solidcore#3388: a margin of 1.5 left the zone at 0.75 of the gap), or with
+    /// [`EDGE_GAP_MARGIN`] where that margin would pass [`MAX_TOLERANCE`]. Only an edge whose gap
+    /// its tolerance did not cover is named in the body's note.
     fn raise_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>]) -> R<()> {
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
         for (l, pc) in edge_loops.iter().zip(pcs) {
@@ -839,7 +850,22 @@ impl<'t> Assembly<'t> {
                         gap = gap.max(s.dist(p));
                     }
                 }
-                self.cover_edge(e, gap, EDGE_GAP_MARGIN)?;
+                let tolerance = self.edges.get(e as usize).map_or(0.0, |x| x.tolerance);
+                let margin = if gap <= 0.5 * tolerance {
+                    EDGE_GAP_MARGIN
+                } else if pcurve::SURFACE_GAP_MARGIN * gap <= MAX_TOLERANCE {
+                    pcurve::SURFACE_GAP_MARGIN
+                } else {
+                    // Past what SMLib takes with the full margin: the most it takes, as before.
+                    EDGE_GAP_MARGIN
+                };
+                // The note names edges whose gap is past their tolerance, not ones raised only
+                // so the zone holds a gap the tolerance already covers.
+                let noted = self.raised_edges.contains(&e) || EDGE_GAP_MARGIN * gap > tolerance;
+                self.cover_edge(e, gap, margin)?;
+                if !noted {
+                    self.raised_edges.remove(&e);
+                }
             }
         }
         Ok(())
@@ -853,29 +879,51 @@ impl<'t> Assembly<'t> {
     /// that is refused, the slivers the refusal names (each refused on its own: such a face has
     /// no area in its own parameters) are left out, their sides made one, and it is read again. A
     /// sliver the refusal does not name reads, and is kept; a refusal that names none stands.
+    /// So does the refusal where the read after a face of no area is left out (its edges not one
+    /// pair, or none long) is refused again: it stays the first read's.
     pub fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
         if !self.has_slivers()? {
-            return self.finish_as_given(item, name, shells, kind, &mut Vec::new());
+            return self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new());
         }
-        let mut named = Vec::new();
-        let refusal = match self.clone().finish_as_given(item, name.clone(), shells.clone(), kind, &mut named) {
+        let (mut named, mut empty) = (Vec::new(), Vec::new());
+        let refusal = match self.clone().finish_as_given(item, name.clone(), shells.clone(), kind, &mut named, &mut empty) {
             Ok(solid) => return Ok(solid),
             Err(m) => m,
         };
-        let (shells, slivers) = self.collapse_slivers(shells, &named)?;
-        if slivers == 0 {
+        let (shells, dropped) = self.collapse_slivers(shells, &named, &empty)?;
+        if dropped.is_empty() {
             return Err(refusal);
         }
-        let note = format!("{slivers} faces narrower than {} mm left out, their two sides made one edge", self.tol);
-        let mut solid = self.finish_as_given(item, name, shells, kind, &mut Vec::new())?;
+        // A face of the shapes the collapse was not first made for (a dot, several pairs of edges)
+        // that leaves the body refused stays as the first read refused it: the body is refused as
+        // it was, never by what the collapse made of it.
+        let wide = dropped.iter().any(|(_, wide)| *wide);
+        let mut note = format!("{} faces narrower than {} mm left out, their two sides made one edge", dropped.len(), self.tol);
+        if wide {
+            let faces = dropped.iter().map(|(origin, _)| format!("#{origin}")).collect::<Vec<_>>().join(", ");
+            note += &format!(" (face {faces}: it encloses no area; the faces beside it meet where it was)");
+        }
+        let mut solid = match self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new()) {
+            Ok(solid) => solid,
+            Err(_) if wide => return Err(refusal),
+            Err(e) => return Err(e),
+        };
         solid.notes.insert(0, note);
         Ok(solid)
     }
 
     /// [`Self::finish`] with the faces as the reader gave them. The file faces a refusal names
     /// (each whose pcurves failed, up to [`MAX_NAMED_FAILURES`], or the one the record check
-    /// disagrees on) are added to `named`.
-    fn finish_as_given(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind, named: &mut Vec<u64>) -> R<Solid> {
+    /// disagrees on) are added to `named`, and the one a loop of no (u, v) area refuses to `empty`.
+    fn finish_as_given(
+        mut self,
+        item: u64,
+        name: String,
+        shells: Vec<Vec<(u32, bool)>>,
+        kind: Kind,
+        named: &mut Vec<u64>,
+        empty: &mut Vec<u64>,
+    ) -> R<Solid> {
         let mut notes = Vec::new();
         let mut shells = shells;
         let hairpins = self.drop_hairpin_faces(&mut shells)?;
@@ -896,7 +944,7 @@ impl<'t> Assembly<'t> {
         self.complete_slits()?;
         // A face on a sphere or torus that is the rest of it round a patch its loop bounds gets
         // the surface's seams, its loop a hole in it.
-        let outsides = self.complete_outsides()?;
+        let outsides = self.complete_outsides(&shells)?;
         if outsides > 0 {
             notes.push(format!("{outsides} faces on a sphere or torus that are the outside of their loops given the surface's seams"));
         }
@@ -1307,6 +1355,7 @@ impl<'t> Assembly<'t> {
         }
         let mut brep = Brep { version: brep::VERSION, tolerance: self.tol, regions, shells: out_shells, faces, edges, vertices };
         let mut flipped_shells = false;
+        let mut signs_certified = false;
         if reoriented {
             // Parity fixes relative sides only. Certify every shell's absolute side,
             // including cavities: the traversal's starting face may itself be reversed.
@@ -1321,6 +1370,7 @@ impl<'t> Assembly<'t> {
                     flipped_shells = true;
                 }
             }
+            signs_certified = true;
         } else if matches!(kind, Kind::Solid | Kind::Voids) {
             // The outer shell faces out (encloses positive volume) even where the file writes it
             // consistently: an inside-out solid (#21738) is turned outward. A void's faces face
@@ -1332,9 +1382,11 @@ impl<'t> Assembly<'t> {
             // enclosure instead of world-origin `face_flux` quadrature (#23913). A shell whose
             // sign cannot be certified is left as read, and with it the body where the outer
             // shell's is not.
+            signs_certified = true;
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
                 let Ok(positive) = crate::kernel::shell_volume_positive(&brep, shell) else {
+                    signs_certified = false;
                     if cavity {
                         continue;
                     }
@@ -1388,10 +1440,14 @@ impl<'t> Assembly<'t> {
                 && let Some(o) = face_origin.get(f as usize)
             {
                 named.push(*o);
+                if matches!(e.problem, solidcore_ops::record_check::Problem::Empty { .. }) {
+                    empty.push(*o);
+                }
             }
             disagreement(&e, &face_origin)
         })?;
-        Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces })
+        let enclosing_shell_first = kind == Kind::Voids && signs_certified && brep.shells.len() > 1;
+        Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
     }
 
     /// Leaves out each face that is no wider than the tolerance: one loop whose two open edges
@@ -2091,23 +2147,16 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
-        let shapes: Vec<Option<f64>> = edge_loops.iter().zip(&pcs).map(|(l, pc)| loop_area(l, pc, periods)).collect();
+        // The areas the loops' pcurves enclose, integrated along them, not on polygons: both the
+        // way a thin ring runs (the chords of a long arc can fall past its other side) and which
+        // of two nested loops of nearly one size is the larger must not depend on how finely, or
+        // in how many edges, each is sampled. The polygon only tells which loops close, and
+        // gives the integration its scale. Each with an estimate of its error: `(area, error)`.
+        let sizes: Vec<Option<(f64, f64)>> =
+            edge_loops.iter().zip(&pcs).map(|(l, pc)| loop_area(l, pc, periods).and_then(|scale| loop_area_integrated(l, pc, scale.abs()))).collect();
+        let shapes: Vec<Option<f64>> = sizes.iter().map(|a| a.map(|(a, _)| a)).collect();
         let face = self.faces.get_mut(fi).ok_or("face reference")?;
         let marked = face.outer.and_then(|o| positions.iter().position(|p| *p == o));
-        // Which loop is largest is decided on the areas the loops' pcurves enclose, integrated
-        // along them, not on polygons: nested loops of nearly one size (a thin ring) must not swap
-        // places by how finely, or in how many edges, each is sampled.
-        // Each with an estimate of its integration error: `(area, error)`.
-        let sizes: Vec<Option<(f64, f64)>> = if edge_loops.len() > 1 {
-            edge_loops
-                .iter()
-                .zip(&pcs)
-                .zip(&shapes)
-                .map(|((l, pc), coarse)| coarse.and_then(|scale| loop_area_integrated(l, pc, scale.abs())))
-                .collect()
-        } else {
-            shapes.iter().map(|a| a.map(|a| (a, 0.0))).collect()
-        };
         // Certainly the largest; else the file's own outer bound; else, with nothing better, the
         // largest measured.
         let largest = largest_loop(&sizes).or(marked).or_else(|| {
