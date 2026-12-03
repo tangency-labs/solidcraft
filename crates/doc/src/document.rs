@@ -435,6 +435,38 @@ pub enum SheetPick {
     },
 }
 
+/// The router relief a Tab and Slot cuts at its joints' inside corners (relief design 3): the
+/// slots' four corners and, with `relief_tab_roots`, each tab's two roots on the tab plate. None
+/// (no `relief` saved) cuts a laser joint, as a design without one always was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabSlotRelief {
+    /// A round relief across each corner (Dogbone's normal style).
+    #[serde(rename = "dogbone")]
+    Dogbone,
+    /// A relief into one wall of each corner (Dogbone's T-bone style); `relief_side` picks it.
+    #[serde(rename = "tbone", alias = "t_bone")]
+    TBone,
+}
+
+impl TabSlotRelief {
+    /// Its id in commands and files.
+    pub fn id(self) -> &'static str {
+        match self {
+            TabSlotRelief::Dogbone => "dogbone",
+            TabSlotRelief::TBone => "tbone",
+        }
+    }
+
+    /// The relief an id names.
+    pub fn parse(s: &str) -> Option<TabSlotRelief> {
+        match s {
+            "dogbone" => Some(TabSlotRelief::Dogbone),
+            "tbone" | "t_bone" => Some(TabSlotRelief::TBone),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
@@ -1468,6 +1500,11 @@ pub enum FeatureKind {
         height: Expr,
         #[serde(default)]
         operation: Operation,
+        /// Placed like a Cylinder (#24230): up to two straight edges of the face it stands on, or
+        /// one round edge whose centre it takes, as a Single hole's references; `base` keeps where
+        /// it was placed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        references: Vec<HoleReference>,
     },
     Combine {
         target: BodyName,
@@ -1594,12 +1631,23 @@ pub enum FeatureKind {
         /// the holes follow the points when the sketch changes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         points: Option<SketchPoints>,
-        /// A cosmetic thread in the holes (e.g. "M6x1").
+        /// A tapped thread in the holes: its designation as the kernel's thread service reads it
+        /// (`M6`, `1/4-20 UNC`, `G 1/4`, `Rc 1/2`), a thread of any series with an internal side
+        /// ([`crate::tapped_thread`]). Cosmetic unless `modeled`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<String>,
         /// Follow the evaluated thread's tap drill instead of the saved initial diameter.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         auto_thread_diameter: bool,
+        /// The size an older design's tapped hole was saved at, whose drill is its `diameter`: an
+        /// older release's (its drill table's, or one typed that it accepted), which the thread
+        /// service's drill and range may not be. The hole keeps that drill while its thread comes to
+        /// this size; a drill left to the thread (`auto_thread_diameter`) is the service's for any
+        /// other size. Only the format note sets it (`format/pending/thread-series.rs`); an edit that
+        /// keeps the size and the drill keeps it (`timeline.redefine`, `timeline.edit`), one that
+        /// gives another size or drill, or none, drops it, and a hole made now never has it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_drill_for: Option<String>,
         /// Threaded depth from the cylindrical wall's entry; `None` = its full useful length.
         /// Independent of the drill depth and excluding the drill point and entry recess.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1608,9 +1656,10 @@ pub enum FeatureKind {
         /// The tapped thread's hand: right (the default) or left; never both.
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
         hand: crate::thread_forms::ThreadHand,
-        /// The tapped thread's tolerance class as written, such as `6H` or `2B`
-        /// ([`crate::TappedThread::check_class`]): what a drawing's callout adds to the thread. It
-        /// changes neither the drill nor a modelled thread. None: no class given.
+        /// The tapped thread's tolerance class as written, one of the internal classes the thread
+        /// service gives the thread, such as `6H` or `2B` ([`crate::ScrewThread::check_class`]):
+        /// what a drawing's callout adds to the thread. It changes neither the drill nor a
+        /// modelled thread. None: no class given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_class: Option<String>,
         /// The tapped thread cut into the wall (the groove between its teeth, as a modelled
@@ -1621,6 +1670,12 @@ pub enum FeatureKind {
         /// length (ISO 3508's runout); none: it stops square, or clear of a blind hole's bottom.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ease_out: Option<ThreadRunout>,
+        /// The modelled tapped thread of a design saved before modelled threads set their face to
+        /// the thread's size keeps its face, the hole's wall, as drawn (as drilled), as it was
+        /// made, until the hole is edited (`eval_thread.rs`). Only the format note sets it
+        /// (`format/pending/thread-series.rs`); an edit drops it, and a hole made now never has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        face_as_drawn: bool,
         /// To Object: drill down to the face (or point) here instead of `depth`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<FacePick>,
@@ -1635,6 +1690,13 @@ pub enum FeatureKind {
         /// Hole keeps it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         old_surface_start: bool,
+        /// A direction that leaves the face the hole starts on is mirrored into that face, as
+        /// every hole did in designs saved before an explicit direction was kept. The format
+        /// upgrade sets it on those holes so they drill as they did; new holes leave it off,
+        /// drill where their direction says, and Edit Hole keeps it. The last release does not
+        /// know the field: it mirrors every such direction, as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mirror_outward: bool,
         /// Where `depth` and a counterbore's `cb_depth` are measured from: the entry face (the
         /// default, as before) or the hole's `position` along its axis (#21556).
         #[serde(default, skip_serializing_if = "HoleMeasure::is_default")]
@@ -1651,8 +1713,10 @@ pub enum FeatureKind {
         far: Option<HoleSeat>,
     },
     /// A thread on a cylindrical face. Cosmetic by default (no geometry change; drawn and
-    /// exported as an annotation); `modeled` cuts the real helical ISO profile into the face.
-    /// `designation` is an ISO metric size such as "M8" or "M8x1".
+    /// exported as an annotation); `modeled` cuts the groove between its teeth into the face,
+    /// along a helix. The thread is its `series` and its `designation` as the kernel's thread
+    /// service reads them (`M8`, `M8x1`, `1/4-20 UNC`, `Tr20x4`, `G 1/2`); with no designation,
+    /// the size of the series that fits the face.
     Thread {
         face: FacePick,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1679,10 +1743,17 @@ pub enum FeatureKind {
         /// Where the thread runs up to from the end it starts at, instead of a length.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         up_to: Option<ThreadLimit>,
-        /// The thread's form; the default keeps historical designation inference. Unified must
-        /// be stored explicitly so older Threads with no form keep their metric interpretation.
-        #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
-        form: crate::thread_forms::ThreadForm,
+        /// The thread's series, an item of the thread service's catalogue (`unc`, `trapezoidal`,
+        /// `bspt_r`): `designation` names a thread of it, and a thread with no designation takes
+        /// the size of it that fits the face. ISO metric coarse, the default, is not saved. An
+        /// older design's `form` is read into it as it opens (`format/pending/thread-series.rs`).
+        #[serde(default = "crate::thread_forms::default_series", skip_serializing_if = "crate::thread_forms::is_default_series")]
+        series: crate::thread_forms::ThreadItem,
+        /// The thread's tolerance class as written, one the thread service gives it on the face's
+        /// side (`6g` or `2A` on a shaft, `6H` or `2B` in a hole): what a drawing's callout adds
+        /// to the thread. It changes no geometry. None: no class given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<String>,
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
         hand: crate::thread_forms::ThreadHand,
         /// Starts (1 to 8): the lead is starts × pitch (unless `designation` gives the lead).
@@ -1697,7 +1768,8 @@ pub enum FeatureKind {
         /// no room for a tap's lead. Missing in older designs, whose threads stop clear as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         to_bottom: bool,
-        /// The chamfered tip at the thread's free end (ISO 4753).
+        /// The chamfered ends at the thread's free ends, cosmetic or modelled: a shaft's tip (ISO
+        /// 4753), a hole's countersunk entry.
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
         tip: crate::thread_forms::ThreadTip,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1706,13 +1778,29 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Chamfer depth")]
         chamfer_depth: Option<Expr>,
-        /// Buttress forms: which way the steep flank of the screw's teeth faces.
+        /// The buttress series: which way the steep flank of the screw's teeth faces.
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
         steep_flank: crate::thread_forms::SteepFlank,
         /// Set on threads saved before holes were sized by their nominal diameter, whose size
         /// was left to the tap drill: a 12 mm hole stays M14 there. New threads leave it off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         old_auto_size: bool,
+        /// A modelled thread of a design saved before modelled threads set their face to the
+        /// thread's size keeps its face as drawn, as it was made, until the thread is edited
+        /// (`eval_thread.rs`). Only the format note sets it (`format/pending/thread-series.rs`); an
+        /// edit drops it (unlike `old_auto_size`, which an edit keeps), and a thread made now never
+        /// has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        face_as_drawn: bool,
+        /// A Thread of a design saved before threads saved their series, with no form and a
+        /// designation that is a text parameter or expression, takes its series on each rebuild
+        /// from the words its designation comes to then, as the last release read its thread from
+        /// them ([`crate::thread_forms::formless_series`]: never a Unified one), until it is edited
+        /// (`eval_thread.rs`); `series` is only where it starts. Only the format note sets it
+        /// (`format/pending/thread-series.rs`); an edit saves the series the thread is built in and
+        /// drops it, and a thread made now never has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        series_from_designation: bool,
         /// Other cylindrical faces threaded with the same options, in selection order.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         additional_faces: Vec<FacePick>,
@@ -1743,6 +1831,14 @@ pub enum FeatureKind {
         /// next (#20229; `format/pending/loft-centerline.rs`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         centerline: Option<SweepRail>,
+        /// Points the walls join on every section (#16528), each one point a section in the
+        /// order of `sections`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        connectors: Vec<LoftConnector>,
+        /// How the loft leaves its first section and arrives at its last (#16528); none: as the
+        /// loft without it.
+        #[serde(default, skip_serializing_if = "loft_leave_is_plain")]
+        leave: [Option<LoftEndLeave>; 2],
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -2436,6 +2532,20 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tip Chamfer")]
         tip_chamfer: Option<Expr>,
+        /// The router relief at the joints' inside corners (default none: a laser joint, cut as
+        /// before). Needs `bit_diameter`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relief: Option<TabSlotRelief>,
+        /// The router bit's diameter: each relief is a round of this size. Only with a `relief`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Bit Diameter")]
+        bit_diameter: Option<Expr>,
+        /// T-bone reliefs: the wall each relief bites (default the longer, as Dogbone's `side`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relief_side: Option<crate::dogbone::DogboneSide>,
+        /// Also relieve each tab's two roots on the tab plate (default on with a `relief`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relief_tab_roots: Option<bool>,
     },
     /// A spline on a shaft, in a bore, or both (#17693): tooth spaces cut into the picked round faces, or, with
     /// no face picked, a new splined shaft and hub at the origin. The teeth come from the kernel's tooth outlines
@@ -3306,6 +3416,13 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// Points the walls join on every section (#16528), as a solid loft's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        connectors: Vec<LoftConnector>,
+        /// How the loft leaves its first section and arrives at its last (#16528), as a solid
+        /// loft's; only where both ends are g0.
+        #[serde(default, skip_serializing_if = "loft_leave_is_plain")]
+        leave: [Option<LoftEndLeave>; 2],
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -4371,6 +4488,55 @@ pub struct SheetSection {
     pub edges: Vec<Position>,
 }
 
+/// A connector of a loft (#16528): one point on every section, in the feature's section order,
+/// where the loft's walls join. The vertices between two connectors pair as the loft pairs them
+/// without connectors.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoftConnector {
+    pub points: Vec<LoftConnectorPoint>,
+}
+
+/// A loft connector's point on one section, following the design: on the sketch curve `curve` of
+/// the section (its id), at the fraction `at` of that curve's own parameter in its drawn direction
+/// (0 at its start, 1 at its end). A sketch curve's parameter runs piece by piece through the
+/// pieces it is drawn as (a spline's spans, an ellipse's quarters), each piece an equal share of
+/// it, and along each piece by the piece's own parameter. A section picked from a body's edges
+/// takes no connector yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoftConnectorPoint {
+    pub curve: String,
+    pub at: f64,
+}
+
+/// How a loft leaves its first section or arrives at its last (#16528), against the loft
+/// without it: the direction it leaves in turned by `angle` (degrees, within 85 either way;
+/// positive from the section plane's normal towards the outside of the section) and its pull
+/// scaled by `strength` (above 0, below 3). Angle 0 and strength 1 is the loft without it, which
+/// a feature saves as no value.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoftEndLeave {
+    pub angle: f64,
+    pub strength: f64,
+}
+
+/// A loft's ends are plain when neither has a [`LoftEndLeave`].
+fn loft_leave_is_plain(l: &[Option<LoftEndLeave>; 2]) -> bool {
+    l.iter().all(Option::is_none)
+}
+
+impl LoftEndLeave {
+    /// Whether it leaves as the loft without it does: angle 0 and strength 1.
+    pub fn is_default(&self) -> bool {
+        self.angle == 0.0 && self.strength == 1.0
+    }
+
+    /// Whether either of a loft's ends `leave` differently from the loft without them: a saved
+    /// angle 0 and strength 1 is no leave.
+    pub fn any_set(leave: &[Option<LoftEndLeave>; 2]) -> bool {
+        leave.iter().flatten().any(|l| !l.is_default())
+    }
+}
+
 /// A loft's continuity where a design does not say: both ends G0, the loft of old, which only
 /// passes through its sections.
 fn loft_plain_continuity() -> [Continuity; 2] {
@@ -4483,6 +4649,11 @@ pub enum HoleKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Tip angle")]
         tip_angle: Option<Expr>,
+        /// Optional cylindrical access pocket above the countersink cone, from the entry face down
+        /// to the cone's rim; absent (or 0): the cone starts at the entry face.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Head clearance")]
+        head_clearance: Option<Expr>,
     },
 }
 
@@ -5560,10 +5731,20 @@ pub struct DesignLink {
     /// Legacy rows without a creation identity keep `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configuration_identity: Option<u64>,
+    /// Values the link builds the part with, on top of the selected row: the part's parameter
+    /// names to expressions (`50 mm`, `2 * pitch`). Update Links applies them in order after the
+    /// row, within the part's own declared limits. Absent: the part as its row or saved state
+    /// has it. A generator's part keeps its ordering code's numbers here.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parameters: std::collections::BTreeMap<String, String>,
     /// Last inherited values, by Import body slot. Differing assembly assignments are
     /// local overrides and survive a source update. Older links start with no baseline.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherited: Vec<LinkedBodyProperties>,
+    /// Raw source body names as last read from the linked file (before local assembly
+    /// disambiguation or renames). Empty in older designs saved before this field was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_names: Vec<String>,
     /// The linked design's properties (its `metadata`) as the component last took them. A
     /// component property that still has its value here follows the design through Update Links
     /// and Relink Source; one changed in this design differs from it and stays. Older links
@@ -5747,6 +5928,13 @@ pub struct Document {
     pub name: String,
     #[serde(default = "default_units")]
     pub units: String,
+    /// "Certify geometry": the design's blends, corner patches and offset sheets are built with
+    /// their bounds proved (on), or decided by sampling their exact definitions (off, several
+    /// times faster; the faces so built are marked uncertified and proved when something reads
+    /// them as proved). Off for new designs and for designs saved before the setting
+    /// (`format/pending/certify-geometry.rs`); written only when on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub certify_geometry: bool,
     /// Design properties (project, author…) and other tools' data, kept as they are (#1015).
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
@@ -6217,6 +6405,7 @@ impl Document {
             format_pending: crate::format::pending_names(),
             name: name.into(),
             units: default_units(),
+            certify_geometry: false,
             metadata: Default::default(),
             params: Vec::new(),
             text_params: Vec::new(),
@@ -7657,9 +7846,7 @@ impl Document {
                     (axis_origin, d)
                 };
                 let b = if *through_axis && !*direction_only { onto_axis(b, axis_origin, d)? } else { b };
-                let rot = |v: Vec3| v * a.cos() + d.cross(v) * a.sin() + d * (d.dot(v) * (1.0 - a.cos()));
-                let o = axis_origin + rot(b.origin - axis_origin);
-                Plane::new(o, rot(b.x), rot(b.y)).ok_or_else(|| DocError::Invalid("degenerate plane".into()))
+                solidcraft_kernel::datum::plane_at_angle(&b, (axis_origin, d), a).map_err(DocError::from)
             }
             PlaneRef::Flipped { base, about_y } => Ok(self.resolve_plane_in(vals, base, depth + 1, component, st)?.flipped(*about_y)),
             PlaneRef::Construction { feature, placement } => {

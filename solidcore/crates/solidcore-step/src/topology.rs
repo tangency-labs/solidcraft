@@ -454,6 +454,7 @@ fn read_with<'a>(
             ));
             Ok(solid)
         }
+        Err(why) if solidcore_ops::cancel::is_cancelled() => Err(why),
         // What cannot be read finer stays as the file states it, and says why.
         Err(why) => {
             *budget = after;
@@ -491,7 +492,11 @@ fn read_at<'a>(
         skipped |= any;
         shells.push(faces);
     }
-    b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind })
+    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind });
+    if solidcore_ops::cancel::is_cancelled() {
+        return Err("STEP import cancelled".into());
+    }
+    solid
 }
 
 /// A face of a solid read on its own ([`read_faces_with`]).

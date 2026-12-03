@@ -8,7 +8,7 @@
 //! [`crate::sheet_surface_fold::solid`]). In the flat the blank stays flat: the flat pattern lists
 //! the bead, and the DXF draws it.
 //!
-//! The bead's geometry is the kernel's (`solidcore::develop::bead`, through `solidcraft_develop`):
+//! The bead's geometry is the kernel's (`solidcraft_develop::flat::bead`, through `solidcraft_develop`):
 //! its section, its faces in space, its footprint and its outline in the flat. This module keeps
 //! the bead on its panel, finds the panel, checks what lies on it and words the kernel's refusals.
 //!

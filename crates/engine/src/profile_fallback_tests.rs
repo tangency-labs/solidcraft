@@ -306,7 +306,7 @@ fn indices_at(s: &Session, points: &[[f64; 2]]) -> Vec<usize> {
     let id = s.doc.find_feature("s").unwrap().id;
     let st = s.model.state();
     let profiles = &st.sketch(id).unwrap().profiles;
-    points.iter().map(|p| solidcraft_sketch::profile_at_point(profiles, solidcore_record::Vec2::new(p[0], p[1])).unwrap()).collect()
+    points.iter().map(|p| solidcraft_sketch::profile_at_point(profiles, solidcraft_kernel::api::record::Vec2::new(p[0], p[1])).unwrap()).collect()
 }
 
 /// The same twins picked by their indices, as Maverick's translator picks them: after the change
@@ -377,6 +377,41 @@ fn twins_picked_by_index_beside_a_region_on_both_sides_of_a_line_follow_a_change
     assert_ne!(indices_at(&s, &SLIT_RING_PICKS), indices, "the change moves the indices");
     assert_eq!(result(&s, "E"), (None, None));
     assert!((volume(&s) - ring).abs() < 0.5, "{} on r = 3 mm (expected {ring})", volume(&s));
+}
+
+/// Older designs saved twins by ordinal. A dimension edit can insert regions before those
+/// ordinals. The radius change leaves the selected C and twins forming the same complete ring.
+#[test]
+fn legacy_twin_extrude_keeps_its_regions_when_a_sketch_dimension_changes() {
+    use solidcraft_doc::{Document, FeatureKind, ProfileSel};
+
+    let ring = std::f64::consts::PI * (12.0 * 12.0 - 4.0 * 4.0) * 2.0;
+    let mut s = slit_ring("5 mm");
+    let indices = indices_at(&s, &SLIT_RING_PICKS);
+    run(&mut s, "solid.extrude", json!({"sketch":"s","profiles":indices,"distance":2,"name":"E"}));
+    let id = s.doc.find_feature("E").unwrap().id;
+    let FeatureKind::Extrude { profiles, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind else {
+        panic!("E is an extrude");
+    };
+    *profiles = ProfileSel::Indices { indices };
+    let mut s = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let original = s.doc.clone();
+    assert!((volume(&s) - ring).abs() < 0.5);
+
+    run(&mut s, "sketch.edit", json!({"sketch":"s"}));
+    run(&mut s, "parameters.change", json!({"name":"r","expression":"3 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!((volume(&s) - ring).abs() < 0.5, "volume {} (expected {ring})", volume(&s));
+
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((volume(&reopened) - ring).abs() < 0.5);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, original);
+
+    run(&mut s, "sketch.edit", json!({"sketch":"s"}));
+    run(&mut s, "parameters.change", json!({"name":"r","expression":"3 mm"}));
+    run(&mut s, "sketch.cancel", json!({}));
+    assert_eq!(s.doc, original);
 }
 
 /// A fixed circle `c1` (radius 10) cut in half by a fixed line `l1`, and a circle `c2` of radius

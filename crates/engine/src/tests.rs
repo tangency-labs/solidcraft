@@ -1533,6 +1533,7 @@ fn hostile_params_never_panic() {
         "friction",
         "from",
         "gap",
+        "group",
         "head",
         "head_gap",
         "height",
@@ -1594,6 +1595,7 @@ fn hostile_params_never_panic() {
         "reference_style",
         "references",
         "refs",
+        "remove",
         "reverse",
         "rho",
         "scale",
@@ -1689,9 +1691,10 @@ fn hostile_params_never_panic() {
                                                 | "file.export_stl"
                                                 | "file.export_urdf"
                                                 | "file.export_urdf_options"
+                                                | "file.package"
                                         ))
                                 {
-                                    continue; // parameter, script and export files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, export and package files: covered by their own tests (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });
@@ -2111,16 +2114,21 @@ fn step_open_then_model_on_it() {
     run(&mut s, "solid.hole", json!({"position": at(28.0, 15.0, 20.0), "diameter": 6}));
     want -= PI * 9.0 * 20.0;
     assert!(rel(volume(&mut s), want) < 5e-4, "{} vs {want}", volume(&mut s));
-    // Modified imported faces no longer have an immutable construction certificate; the top
-    // attaches by its exact history name instead.
+    // The top face is modified by the fillet and hole but keeps its imported identity
+    // (FaceSource::Imported carried through booleans, #25067), so the sketch attaches by its
+    // imported certificate.
     let top = run(&mut s, "sketch.create", json!({"plane": {"face": at(10.0, 15.0, 20.0)}}))["sketch"].as_u64().unwrap();
-    assert!(matches!(
-        s.placed_document().sketch_face_attachment(top, &s.model),
-        doc::FaceAttachmentStatus::Healthy {
-            target: doc::config::ConfigFaceTarget { certificate: Some(doc::config::FaceCertificate::Lineage), .. },
-            ..
-        }
-    ));
+    let attachment = s.placed_document().sketch_face_attachment(top, &s.model);
+    assert!(
+        matches!(
+            attachment,
+            doc::FaceAttachmentStatus::Healthy {
+                target: doc::config::ConfigFaceTarget { certificate: Some(doc::config::FaceCertificate::Imported { .. }), .. },
+                ..
+            }
+        ),
+        "expected Imported certificate on modified imported top face, got {attachment:?}"
+    );
     let c = [x0 + 10.0, y0 + 15.0];
     // Sketch coordinates on the face are relative to the model origin projected onto it.
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [c[0] - 4.0, c[1] - 4.0], "p1": [c[0] + 4.0, c[1] + 4.0]}));
@@ -3402,6 +3410,7 @@ fn saved_section_with_a_bad_plane_is_not_shown() {
         origin: solidcore_record::Vec3::ZERO,
         normal,
         hidden: false,
+        slice: None,
     };
     for (name, planes) in [
         ("zero normal", vec![plane(1, solidcore_record::Vec3::ZERO)]),
@@ -10627,25 +10636,36 @@ fn a_command_check_that_panics_refuses_the_command() {
 
 /// #4153, #11901: the other ISO 261 metric sizes (M33, M39, M45, M3.5…) are known by name with
 /// their ISO 262 coarse pitch, as the first-choice ones are, and a thread named so is cut with
-/// it. The size chosen automatically for a face is still one of the first-choice sizes, as
-/// before they were added: a 33 mm shaft is sized M30 on main and here.
+/// it. They are sizes of the thread service's ISO metric coarse series, which holds ISO 261's coarse
+/// sizes of every choice, and the size chosen automatically for a face is the series' size that
+/// fits it: a 33 mm shaft is sized M33, a 7 mm one M7 and a 39 mm hole M39, where the first-choice
+/// sizes alone made them M30, M6 and another size than M39.
 #[test]
 fn second_choice_metric_threads_are_known_by_name() {
-    use solidcraft_doc::thread_forms::ThreadForm;
+    use solidcraft_doc::thread_forms::ThreadItem;
+    use solidcraft_kernel::threads::{FitRule, ThreadSide};
     for (name, dia, pitch) in [("M3.5", 3.5, 0.6), ("M7", 7.0, 1.0), ("M33", 33.0, 3.5), ("M39", 39.0, 4.0), ("M45", 45.0, 4.5), ("M64", 64.0, 6.0)] {
-        assert_eq!(solidcraft_doc::parse_metric_thread(name), Some((dia, pitch)), "{name}");
-        assert_eq!(ThreadForm::Metric.format(dia, pitch, pitch), name);
+        let thread = solidcraft_doc::read_thread(name).unwrap();
+        assert_eq!((thread.major_diameter, thread.pitch), (dia, pitch), "{name}");
+        assert_eq!((thread.series, thread.designation.as_str()), (ThreadItem::IsoMetricCoarse, name));
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"diameter": dia, "height": 4.0 * dia, "body_name": "Shaft"}));
         let named = run(&mut s, "solid.thread", json!({"face": [dia / 2.0, 0.0, 2.0 * dia], "designation": name}));
         assert!((named["thread"]["pitch"].as_f64().unwrap() - pitch).abs() < 1e-9, "{named}");
     }
     // The smallest second-choice size, by name only (no shaft that thin is cut here).
-    assert_eq!(solidcraft_doc::parse_metric_thread("M1.1"), Some((1.1, 0.25)));
-    assert_eq!(ThreadForm::Metric.format(1.1, 0.25, 0.25), "M1.1");
-    assert_eq!(ThreadForm::Metric.fit(33.0, false), Some((30.0, 3.5)));
-    assert_eq!(ThreadForm::Metric.fit(7.0, false), Some((6.0, 1.0)));
-    assert_ne!(ThreadForm::Metric.fit(39.0, true).map(|(d, _)| d), Some(39.0), "a 39 mm hole is not sized M39 automatically");
+    let m1_1 = solidcraft_doc::read_thread("M1.1").unwrap();
+    assert_eq!((m1_1.major_diameter, m1_1.pitch), (1.1, 0.25));
+    assert_eq!(m1_1.designation, "M1.1");
+    let fits = |diameter: f64, side: ThreadSide| solidcraft_kernel::threads::fit(ThreadItem::IsoMetricCoarse, diameter, side, FitRule::Nominal);
+    assert_eq!(fits(33.0, ThreadSide::External).as_deref(), Some("M33"));
+    assert_eq!(fits(7.0, ThreadSide::External).as_deref(), Some("M7"));
+    assert_eq!(fits(39.0, ThreadSide::Internal).as_deref(), Some("M39"), "a 39 mm hole is sized M39 automatically");
+    // The Thread command sizes a face from the same sizes.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 33, "height": 40, "body_name": "Shaft"}));
+    let sized = run(&mut s, "solid.thread", json!({"face": [16.5, 0.0, 20.0]}));
+    assert_eq!(sized["thread"]["designation"], "M33", "{sized}");
 }
 
 /// The ISO 273 table a dialog lists: every size `clearance` takes, M1.6 to M64, each with its

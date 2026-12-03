@@ -163,6 +163,7 @@ fn declarations(value: wit::Declarations) -> model::Declarations {
                 id: panel.id,
                 title: panel.title,
                 zones: panel.zones.into_iter().map(zone).collect(),
+                initially_visible: true,
                 layout: model::Layout {
                     root: panel.layout.root,
                     nodes: panel.layout.nodes.into_iter().map(|node| model::Node { widget: widget(node.widget) }).collect(),
@@ -213,7 +214,15 @@ fn event(value: &model::UiEvent) -> wit::UiEvent {
         },
     }
 }
-fn validate(value: model::Declarations, runtime: &craft_plugin::RuntimeManifest) -> Result<model::Declarations> {
+fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManifest) -> Result<model::Declarations> {
+    // Whether a panel starts hidden is a manifest hint the WIT declarations do not carry.
+    if let Some(approved) = runtime.ui.as_ref() {
+        for panel in &mut value.panels {
+            if let Some(declared) = approved.panel(&panel.id) {
+                panel.initially_visible = declared.initially_visible;
+            }
+        }
+    }
     value.validate(runtime)?;
     if runtime.ui.as_ref().is_some_and(|approved| approved != &value) {
         return Err(HostError::InvalidManifest {
@@ -234,6 +243,8 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     action: Option<&model::UiEvent>,
 ) -> wasmtime::Result<Result<String>> {
     let mut linker = Linker::new(engine);
+    // A panel plugin may read folder fields as any command plugin does (#25305).
+    folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     // Instantiation and static approval declarations run without command, file or clock
     // authority, even when the eventual entry is an edit. A swallowed refusal fails the call.
@@ -350,6 +361,8 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         prepare_store(&mut store, limits)?;
         let response = with_interrupts(&engine, || -> wasmtime::Result<_> {
             let mut linker = Linker::new(&engine);
+            // The component instantiates with its `folders` import bound; describing grants no folder.
+            folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             let guest = panel_bindings::PanelPlugin::instantiate(&mut store, &component, &linker)?;
             panel_provider!(guest).call_describe(&mut store)

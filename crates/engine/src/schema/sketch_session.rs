@@ -583,7 +583,9 @@ pub struct DeleteParams {
     #[serde(default)]
     pub preserve_projection_link: bool,
     // Optional in the type and required in the schema (`entities_required`).
-    /// What to delete: curve, point, constraint, wire or link ids.
+    /// What to delete: curve, point, constraint, wire, link or group ids. A group's id, or its
+    /// axis line, ungroups the group (its curves stay); deleting a group's last member deletes
+    /// the group and its axis.
     #[serde(default, deserialize_with = "entities", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "EntityIds")]
     pub entities: Option<EntityIds>,

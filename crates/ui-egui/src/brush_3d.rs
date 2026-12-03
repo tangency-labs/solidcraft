@@ -6,7 +6,6 @@ use std::{
 
 use egui::{Color32, Event, PointerButton, Pos2, Response, Shape, Stroke, Ui};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_engine::schema::sketch_3d::CopiedInk;
 use solidcraft_engine::sketch::MAX_FIT_POINTS;
 use solidcraft_engine::{
@@ -14,6 +13,7 @@ use solidcraft_engine::{
     doc::{IDENTITY, Mat, ModelState},
     sketch::Wire,
 };
+use solidcraft_kernel::api::record::{Plane, Vec3};
 use solidcraft_kernel::{affine, points};
 
 use crate::ui_kit::BackingTooltipExt;
@@ -1175,9 +1175,10 @@ mod tests {
 
     fn brush_frame(h: &mut Harness, proj: &Proj, events: Vec<Event>) {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(proj.rect), events, ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(proj.rect), events, ..Default::default() }, |ui| {
             input(&mut h.app, ui, proj, true, false);
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]

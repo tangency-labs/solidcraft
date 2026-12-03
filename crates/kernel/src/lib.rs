@@ -12,21 +12,22 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-mod assemble;
-mod backend;
+pub mod lip_refusal;
+pub use lip_refusal::LipRefusal;
+pub mod assemble;
+pub mod backend;
 mod blend;
 mod blend_corner;
 mod blend_smlib;
 mod blend_variable;
 #[cfg(test)]
 mod blend_wrong_way_tests;
-mod body;
+pub mod body;
 mod boolean_record;
 mod boundary;
 mod boundary_network;
 mod bridge;
-mod build;
-pub mod cam;
+pub mod build;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -35,14 +36,15 @@ mod continuity_order;
 mod coplanar_tests;
 mod corner_g2;
 mod curvature_comb;
+pub mod datum;
+#[cfg(test)]
+mod datum_tests;
 mod delete_face;
 mod distance;
 pub mod dogbone;
-mod dome;
 mod draft_corners;
-pub mod drawing_centre_mark;
-mod emboss;
 pub mod entry_rise;
+pub use solidcore_ops::endpoint_incidence;
 mod eval_geometry;
 pub mod exact;
 mod face_flux;
@@ -55,6 +57,7 @@ mod fill;
 mod fillet_setback_tests;
 pub mod finger_joint;
 mod form_cell;
+pub mod rigor;
 pub use solidcore_ops::form_curves;
 mod freeform;
 pub mod fuzz;
@@ -96,7 +99,6 @@ mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
-mod lip;
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]
@@ -106,6 +108,7 @@ mod loft_rails;
 mod loft_rails_tests;
 #[cfg(test)]
 mod loft_region_tests;
+mod loft_shape;
 #[cfg(feature = "backend-loopback")]
 pub mod loopback;
 pub mod machinability;
@@ -116,14 +119,14 @@ mod mesh_cache;
 mod meshbody;
 #[cfg(test)]
 mod modify_history_tests;
-mod native;
-mod numbered;
-mod offset;
+pub mod native;
+pub mod numbered;
+pub mod offset;
 mod offset_backend;
 mod offset_curve;
 #[cfg(test)]
 mod offset_curve_tests;
-mod ops;
+pub mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
@@ -139,13 +142,14 @@ pub use par::map_on_threads;
 pub use par::map_with_local_pools;
 #[cfg(test)]
 mod display_plan_tests;
+mod foot_blend;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
 #[cfg(test)]
 mod planar_faces_tests;
 mod plane_fit;
-mod point_path;
+pub mod point_path;
 mod polybool;
 mod polyhedron;
 mod prism;
@@ -154,12 +158,12 @@ mod prism_measure;
 pub mod profile;
 pub mod provenance;
 mod ray_pick;
-mod record;
+pub mod record;
 #[cfg(test)]
 mod record_eval_tests;
 mod repair;
 mod round_face;
-mod route;
+pub mod route;
 #[cfg(test)]
 mod seam_faces_tests;
 pub mod services;
@@ -173,7 +177,7 @@ mod smooth_edges;
 mod sphere_area_tests;
 #[cfg(test)]
 mod sphere_lens_tests;
-mod splitface;
+pub mod splitface;
 mod step;
 mod step_in;
 mod step_out;
@@ -187,12 +191,13 @@ mod surface_ruled;
 mod surface_second_derivative_tests;
 mod surface_trim;
 mod surface_untrim;
-mod surfaces;
+pub mod surfaces;
 mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
 pub mod tab_slot;
+pub use foot_blend::foot_blend_body;
 mod tangent_edge;
 mod text;
 #[cfg(test)]
@@ -342,7 +347,7 @@ pub use curvature_comb::edge_comb;
 pub use curvature_comb::edge_distance;
 pub use curvature_comb::edge_middle;
 pub use curvature_comb::iso_comb;
-pub use delete_face::delete_faces;
+pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown};
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
 pub use distance::Members;
@@ -353,20 +358,12 @@ pub use distance::interiors_disjoint;
 pub use distance::overlap_witness;
 pub use distance::point_closest;
 pub use distance::segment_closest;
-pub use dome::dome;
 pub use draft_corners::CornerFill;
 pub use draft_corners::CornerOption;
 pub use draft_corners::CornerRefusal;
 pub use draft_corners::CornerReport;
 pub use draft_corners::DraftCorner;
 pub use draft_corners::draft_corners;
-pub use emboss::cylinder_emboss_anchor;
-pub use emboss::emboss_anchor;
-pub use emboss::emboss_cylinder;
-pub use emboss::emboss_cylinder_at;
-pub use emboss::emboss_project_face;
-pub use emboss::has_cylinder_emboss_wall;
-pub use emboss::infer_cylinder_emboss;
 pub use eval_geometry::BoundaryEdge;
 pub use eval_geometry::CurveGeometry;
 pub use eval_geometry::FaceGeometry;
@@ -420,22 +417,26 @@ pub use iso::IsoLine;
 pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
 pub use iso::iso_grid;
-pub use lip::LipRefusal;
-pub use lip::raise_band;
-pub use lip::rim_band;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
+pub use loft_shape::{
+    LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
+    loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
+};
 pub use matchsurf::match_surface;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
 pub use measure::MassMeasure;
+pub use measure::box_levels;
 pub use measure::levels_along;
 pub use measure::line_meets_box;
 pub use measure::measure;
 pub use measure::measure_many;
 pub use measure::measure_mass;
 pub use measure::measure_mass_many;
+pub use measure::past_plane_by_box_or_vertex;
 pub use measure::reach_past;
+pub use measure::reaches_past_plane;
 pub use meshbody::MAX_TRIANGLES;
 pub use meshbody::mesh_body;
 pub use meshbody::mesh_body_with_normals;
@@ -452,6 +453,7 @@ pub use offset_curve::OffsetFrom;
 pub use offset_curve::offset_on_face;
 pub use ops::BoolOp;
 pub use ops::apart;
+pub use ops::behind_planes;
 pub use ops::half_space;
 pub use ops::intersect_prism;
 pub use ops::join_apart;
@@ -462,11 +464,15 @@ pub use ops::transform;
 pub use ops::transform_matrix;
 pub use ops::union_all;
 pub use ops::union_apart;
+pub use point_path::EdgeLine;
+pub use point_path::PARALLEL_ANGLE;
 pub use point_path::PathPiece;
 pub use point_path::PointPath;
 pub use point_path::SpaceBezier;
 pub use point_path::along_path;
 pub use point_path::curve_path;
+pub use point_path::directions_parallel;
+pub use point_path::edge_line;
 pub use point_path::edge_path;
 pub use point_path::face_section_along;
 pub use point_path::polyline_fraction_at;
@@ -482,7 +488,7 @@ pub use prism::PLANAR_FIT_TOL;
 pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
-pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history};
+pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history, region_place};
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
 pub use prism_curve::PlanarSpline;
@@ -522,7 +528,6 @@ pub use route::cope_gap_moves;
 pub use route::curves;
 pub use route::cylinder;
 pub use route::default_cell_grid;
-pub use route::develop;
 pub use route::draft;
 pub use route::dxf;
 pub use route::extrude;
@@ -542,11 +547,18 @@ pub use route::hatch;
 pub use route::held_kernel;
 pub use route::hole_stacks;
 pub use route::loft;
+pub use route::loft_end_frames;
 pub use route::loft_regions;
+pub use route::loft_regions_joined;
+pub use route::loft_regions_shaped;
+pub use route::loft_sheet_end_frames;
+pub use route::loft_shown;
 pub use route::loft_to_point;
 pub use route::loft_to_point_tangent;
 pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
+pub use route::loft_with_rails_joined;
+pub use route::loft_with_rails_shaped;
 pub use route::member_along;
 pub use route::member_axes;
 pub use route::member_axis;
@@ -588,6 +600,7 @@ pub use route::sweep_point_path_with;
 pub use route::sweep_with;
 pub use route::tessellate;
 pub use route::thicken;
+pub use route::threads;
 pub use route::torus;
 pub use route::transform_face;
 pub use route::trim_member;
@@ -604,9 +617,8 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
-pub use solidcore_ops::dome::DomeRefusal;
-pub use solidcore_ops::dome::DomeShape;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
+pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
 pub use solidcore_ops::measure::coaxial_overlap;
@@ -617,11 +629,11 @@ pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
 pub use solidcore_ops::measure::turn_to_parallel;
 pub use solidcore_ops::measure::{Straight, StraightBy};
-pub use solidcore_ops::section_reach as section;
-pub use solidcore_ops::section_reach::{box_reach, hatch_origin};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;
+pub use solidcraft_features_drawing::ops::section_reach as section;
+pub use solidcraft_features_drawing::ops::section_reach::{box_reach, hatch_origin};
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors.
 pub use solidcraft_kernel_api as api;
@@ -642,10 +654,12 @@ pub use solidcraft_smlib::trace as smlib_trace;
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::write_kernel_profiles;
 
+pub use rigor::with_rigor;
 pub use route::split_body;
 pub use route::split_body_by_faces;
 pub use route::split_body_by_sheet_where_it_cuts;
 pub use route::split_faces;
+pub use route::split_faces_where_crossed;
 pub use route::split_faces_with_map;
 pub use route::trim_keep;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
@@ -772,9 +786,12 @@ pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::loft_section_closed;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
+pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_with_rails;
+pub use surfaces::loft_sheet_space_with_rails_joined;
 pub use surfaces::loft_sheet_space_with_rails_legacy_sides;
 pub use surfaces::loft_sheet_with_rails;
+pub use surfaces::loft_sheet_with_rails_joined;
 pub use surfaces::loft_sheet_with_rails_legacy_sides;
 pub use surfaces::morph_surface;
 pub use surfaces::patch_edges;
@@ -849,6 +866,13 @@ pub enum KernelError {
     CoordinateCeiling,
     #[error("the operation failed: {0}")]
     Failed(String),
+    /// A call of the solidcore wrapper that failed, with the wrapper's error kept whole: `call`
+    /// names the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note`
+    /// is what a caller said after it (the tangent chain a blend cannot end at, a hint), empty
+    /// where none did. The same words as [`KernelError::Failed`] of `{call}: {error}{note}`, so
+    /// a caller reads the cause from `error` and never from the words.
+    #[error("the operation failed: {}", wrapper_words(.call, .error, .note))]
+    Wrapper { call: String, error: Box<solidcraft_smlib::Error>, note: String },
     /// A blend or other size too large for the geometry around it (a smaller size may work);
     /// shown like any feature that isn't supported yet.
     #[error("the operation failed: not supported yet: {0}")]
@@ -875,12 +899,21 @@ pub enum KernelError {
     /// largest wall that works where the kernel names one. The same words as an invalid input.
     #[error("invalid input: {}", fold_words(.op, .largest))]
     WallFolds { op: String, largest: Option<f64> },
+    /// A datum construction the inputs do not allow (parallel planes, a curve that is not a
+    /// circle, ...), as solidcore-ops states it: the caller words it for the construct asked.
+    #[error("invalid input: {0}")]
+    Datum(solidcore_ops::datum::DatumRefusal),
 }
 
 /// The words of [`KernelError::WallFolds`] after "invalid input: ".
 pub(crate) fn fold_words(op: &str, largest: &Option<f64>) -> String {
     let largest = largest.map(|w| format!("; the largest wall that works is {} mm", blend::trimmed_mm(w))).unwrap_or_default();
     format!("{op}: the wall is thicker than a face curves, so the face's offset would fold{largest}")
+}
+
+/// The words of [`KernelError::Wrapper`] after "the operation failed: ".
+pub(crate) fn wrapper_words(call: &str, error: &solidcraft_smlib::Error, note: &str) -> String {
+    format!("{call}: {error}{note}")
 }
 
 pub type Result<T> = std::result::Result<T, KernelError>;
@@ -910,6 +943,11 @@ pub(crate) trait Cause: std::fmt::Display {
     fn panic(&self) -> Option<&str> {
         None
     }
+
+    /// The wrapper's error, when the cause is one: [`KernelError::smlib`] keeps it whole.
+    fn wrapper(&self) -> Option<&solidcraft_smlib::Error> {
+        None
+    }
 }
 
 impl Cause for solidcraft_smlib::Error {
@@ -918,6 +956,10 @@ impl Cause for solidcraft_smlib::Error {
             solidcraft_smlib::Error::Internal(m) => Some(m),
             _ => None,
         }
+    }
+
+    fn wrapper(&self) -> Option<&solidcraft_smlib::Error> {
+        Some(self)
     }
 }
 
@@ -932,16 +974,61 @@ impl<T: Cause + ?Sized> Cause for &T {
     fn panic(&self) -> Option<&str> {
         (**self).panic()
     }
+
+    fn wrapper(&self) -> Option<&solidcraft_smlib::Error> {
+        (**self).wrapper()
+    }
 }
 
 impl KernelError {
     /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
     /// (its kernel replaced by a fresh one) stays an internal error ([`KernelError::Internal`]),
-    /// so the engine reports it as one; any other cause is the operation's failure.
+    /// so the engine reports it as one; any other error of the wrapper is the operation's failure
+    /// with that error kept whole ([`KernelError::Wrapper`]), and any other cause the operation's
+    /// failure in its words.
     pub(crate) fn smlib(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
-        match e.panic() {
-            Some(m) => KernelError::Internal(format!("{context}: {m}")),
-            None => KernelError::Failed(format!("{context}: {e}")),
+        match (e.panic(), e.wrapper()) {
+            (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
+            (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: Box::new(error.clone()), note: String::new() },
+            (None, None) => KernelError::Failed(format!("{context}: {e}")),
+        }
+    }
+
+    /// The words after "the operation failed: " of the operation's failure:
+    /// [`KernelError::Failed`]'s, or a failed call of the solidcore wrapper's
+    /// ([`KernelError::Wrapper`]). `None` for any other error.
+    pub fn failed_words(&self) -> Option<String> {
+        match self {
+            KernelError::Failed(m) => Some(m.clone()),
+            KernelError::Wrapper { call, error, note } => Some(wrapper_words(call, error, note)),
+            _ => None,
+        }
+    }
+
+    /// The operation's failure ([`KernelError::Failed`], [`KernelError::Wrapper`]) with `words`
+    /// said after its own; a failed wrapper call keeps its error whole. Any other error as it is.
+    #[must_use]
+    pub fn failed_and(self, words: &str) -> KernelError {
+        match self {
+            KernelError::Failed(m) => KernelError::Failed(m + words),
+            KernelError::Wrapper { call, error, note } => KernelError::Wrapper { call, error, note: note + words },
+            e => e,
+        }
+    }
+
+    /// The status a failed call of the solidcore wrapper ([`KernelError::Wrapper`]) stands for,
+    /// read from its error's fields: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
+    /// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
+    /// carries. `None` for a wrapper error that names none, and for every other error.
+    pub fn wrapper_status(&self) -> Option<i32> {
+        use solidcore_ops::Error as Ops;
+        use solidcraft_smlib::Error as SmError;
+        let KernelError::Wrapper { error, .. } = self else { return None };
+        match &**error {
+            SmError::Status(s)
+            | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
+            | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
+            _ => None,
         }
     }
 
