@@ -404,6 +404,7 @@ pub struct ApiPreset {
 pub const OPENAI_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "Ollama", base_url: "http://localhost:11434/v1" },
     ApiPreset { name: "LM Studio", base_url: "http://localhost:1234/v1" },
+    ApiPreset { name: "Rapid-MLX", base_url: "http://localhost:8000/v1" },
     ApiPreset { name: "OpenClaw", base_url: "http://localhost:18789/v1" },
     ApiPreset { name: "OpenAI", base_url: OPENAI_API_BASE },
     ApiPreset { name: "Mistral AI", base_url: "https://api.mistral.ai/v1" },
@@ -606,6 +607,9 @@ mod tests {
         assert_eq!(Kind::Api.id(), "api");
         assert_eq!(Kind::Anthropic.id(), "anthropic");
         assert!(presets(Protocol::OpenAi).iter().all(|p| !p.name.is_empty() && p.base_url.starts_with("http")));
+        assert!(
+            presets(Protocol::OpenAi).iter().any(|p| p.name == "Rapid-MLX" && p.base_url == "http://localhost:8000/v1" && key_safe_for(p.base_url))
+        );
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Mammouth AI" && key_safe_for(p.base_url)));
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Mistral AI" && p.base_url == "https://api.mistral.ai/v1"));
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "LLMTR" && key_safe_for(p.base_url)));

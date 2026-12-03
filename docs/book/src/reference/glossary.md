@@ -506,7 +506,8 @@ features are computed.
   the `browser_groups` and `timeline_groups` design-file keys.
 - **Don't use:** feature folder, folder (for a group).
 - **Elsewhere:** folder, group.
-- **For translators:** not a rigid group (a joint) and not a fixed browser *folder*.
+- **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
+  *sketch group*.
 
 ### interleaved grooves
 
@@ -884,15 +885,16 @@ design's parameters.
 
 ### reference edge
 
-A straight edge of a flat face that a Single hole's centre or a cylinder's base centre keeps a
-set distance from, measured in that face's plane.
+A straight edge of a flat face that a Single hole's centre, or a cylinder's or cone's base
+centre, keeps a set distance from, measured in that face's plane.
 
-Up to two reference edges place one hole or cylinder. Each distance is a parameter, and the
-feature follows its edges when the part changes.
+Up to two reference edges place one hole, cylinder or cone. Each distance is a parameter, and
+the feature follows its edges when the part changes.
 
-- **In SolidCraft:** the `references` parameter of `solid.hole` and `solid.cylinder` (each
-  `{edge, distance}`); the windows' Reference 1, Reference 2 and Distance 1, Distance 2 rows; the
-  "Reference distance" input (`ui.reference_1`, `ui.reference_2`, `ui.reference_distance`).
+- **In SolidCraft:** the `references` parameter of `solid.hole`, `solid.cylinder` and
+  `solid.cone` (each `{edge, distance}`); the windows' Reference 1, Reference 2 and Distance 1,
+  Distance 2 rows; the "Reference distance" input (`ui.reference_1`, `ui.reference_2`,
+  `ui.reference_distance`).
 - **Don't use:** datum edge, anchor edge.
 - **Elsewhere:** reference edge, edge offset, distance from edge.
 - **For translators:** an edge of a body, not a construction axis or a reference plane; the
@@ -1018,6 +1020,27 @@ A point or a curve in a sketch.
 - **Don't use:** geometry (for sketch content), element, object.
 - **Elsewhere:** sketch entity, sketch geometry, sketch element.
 - **For translators:** "entity" names both points and curves.
+
+### sketch group
+
+A set of sketch curves that keeps its shape while the set as a whole moves and turns.
+
+A sketch group has its own construction line, its axis, whose start is the group's origin. With
+scale *free*, one length dimension also sets its size and its proportions stay. The constraints
+wholly inside a group are held: kept, but not solved, while the group is closed. *Edit Group
+Contents* and *Ungroup* let those that still hold drive again. A group is picked whole; *Edit Group
+Contents* opens it to change its curves in place, and *Close Group* keeps the new shape in the same
+group.
+
+- **In SolidCraft:** `sketch.group.make` ("Make Group"), `sketch.group.properties` ("Group
+  Properties"), `sketch.group.open` ("Edit Group Contents"), `sketch.group.close` ("Close Group"),
+  `sketch.group.ungroup` ("Ungroup"); the sketch's `groups` design-file key, and each group's
+  `axis`, `scale`, `held` and `open`.
+- **Don't use:** block, rigid set.
+- **Elsewhere:** block, sketch block, group.
+- **For translators:** "group", as for the Browser and timeline *group*, but of sketch
+  curves; not a body, a component or a Rigid Group joint. A sketch group is not a shared
+  definition with instances: copies are independent.
 
 ### small icons
 
@@ -1277,7 +1300,7 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | a component with a row of its own in a bill of materials | normal (bill of materials type) | `bom_type` |
 | Quantity | the number of pattern instances | count | the pattern dialogs' Quantity rows, `ui.quantity` |
 | | what the motion plot shows: value, velocity or acceleration | plotted quantity | the motion study's Quantity row, `motion.plot_quantity` |
-| Reference | an edge a hole or cylinder keeps its distance from | *reference edge* | `references` of `solid.hole` and `solid.cylinder`, `ui.reference_1` |
+| Reference | an edge a hole, cylinder or cone keeps its distance from | *reference edge* | `references` of `solid.hole`, `solid.cylinder` and `solid.cone`, `ui.reference_1` |
 | | the measured values a material is checked against | reference (material) | `material.editor.reference` |
 | | the distance a light's intensity is given for | reference distance (light) | `render.cpu_light_reference` |
 

@@ -10,20 +10,25 @@
 //! Deviations: typed arena ids replace pointers; each part documents its dependency boundaries.
 
 mod attributes;
+pub mod by_shell;
 mod cancel;
 mod cavity;
 mod clip;
 pub(in crate::offset) mod consumed;
 mod crossing_loops;
 mod edgeuse;
+mod eliminated_strip;
 mod empty;
 mod empty_lens;
 mod extinct_branches;
 mod face;
 mod isolated;
 mod merge;
+mod open_lens;
+mod overhang;
 pub mod p1;
 pub mod p2;
+pub mod past_axis;
 mod periodic_boundary;
 pub mod reach;
 mod spurs;

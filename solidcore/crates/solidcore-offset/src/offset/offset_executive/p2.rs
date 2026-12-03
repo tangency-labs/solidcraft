@@ -65,6 +65,11 @@
 //! offset and the API offsets, the source's B-rep tolerance) at or below `SM_EFF_ZERO`,
 //! which upstream sets as the offset B-rep's tolerance (WR-749, UB-291, #2393).
 //!
+//! Not upstream (#24852): a cylindrical inset separated from a planar opening has
+//! an edge envelope instead of a mitre. A cylinder of the wall radius about the
+//! original straight edge joins its normal rail to the trimmed opening. Perpendicular
+//! planar end walls cut that tube in circles; their mitres settle before it is built.
+//!
 //! Cancellation: the solid, extended and shell paths poll the kernel's cancel token (#2136, #2372) per face, edge use, vertex and stitch pass; the static offset's status collapse passes `Cancelled` through, and the shell and offset APIs return `Cancelled`, not `Ok`, under a fired token.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -167,6 +172,18 @@ impl core::fmt::Debug for OffsetNotifications<'_> {
             .field("result_brep", &self.result_brep)
             .finish_non_exhaustive()
     }
+}
+
+/// A planar opening whose neighbouring cylinder's inset has left its plane.
+/// The straight edge generates the missing envelope, a tube of the wall radius.
+struct OpeningTube {
+    edge: EdgeId,
+    open_use: EdgeuseId,
+    wall: FaceId,
+    wall_direction: Vec3,
+    origin: Vec3,
+    axis: Vec3,
+    into_open: Vec3,
 }
 
 /// Signed distance and independent convex/concave offset choices.
@@ -425,7 +442,7 @@ fn meeting_planar_insets(
                         break;
                     }
                     Ok(_) => {}
-                    Err(e) if e.sm_status().is_some() => {}
+                    Err(e) if e.is_operation_failure() => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -491,8 +508,8 @@ impl MeetingInsets {
 /// work before the offset as a side effect, and #23005 moved the check after the offset faces
 /// were built, so the tail's shell was refused. It is now one explicit step, so the inset no
 /// longer relies on what a refusal check happens to read ([`meeting_planar_insets`] runs
-/// after it). A face whose interior point the query does not give (an `SM_ERR` status) is
-/// left as it is.
+/// after it). A face whose interior point the query does not give (an operation failure,
+/// `SolidError::is_operation_failure`) is left as it is.
 fn settle_planar_trims(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -510,7 +527,7 @@ fn settle_planar_trims(
         }
         match face_internal_point(kernel, original, f) {
             Ok(_) => {}
-            Err(e) if e.sm_status().is_some() => {}
+            Err(e) if e.is_operation_failure() => {}
             Err(e) => return Err(e),
         }
     }
@@ -573,7 +590,7 @@ fn planar_walls(
         };
         let at = match face_internal_point(kernel, original, f) {
             Ok(at) => at,
-            Err(e) if e.sm_status().is_some() => continue,
+            Err(e) if e.is_operation_failure() => continue,
             Err(e) => return Err(e),
         };
         let Some(uv) = plane_uv(original, f, at)? else {
@@ -1426,6 +1443,18 @@ impl OffsetExecutive {
             } else {
                 None
             };
+            // (not upstream, #25732) a feature standing on an opened face that overhangs a face
+            // tangent to it would be held only along a curve: refused by name, before the offset
+            if options.offset.distance < 0.0 && !faces.is_empty() {
+                if let Some(at) = super::overhang::overhang_on_opening(kernel, original, faces)? {
+                    return Err(failed(
+                        OP_SHELL,
+                        OffsetFailure::ShellFeatureOverhangsRound {
+                            at: [at.x, at.y, at.z],
+                        },
+                    ));
+                }
+            }
             let source = match unpinched.as_mut() {
                 Some(copy) => copy,
                 None => &mut *original,
@@ -1877,14 +1906,8 @@ impl OffsetExecutive {
                     let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
                         continue;
                     };
-                    if !eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        radial,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? || marked.contains(&edgeuse)
+                    if !self.is_collapsed_rail(kernel, original, radial)?
+                        || marked.contains(&edgeuse)
                     {
                         continue;
                     }
@@ -2006,6 +2029,9 @@ impl OffsetExecutive {
             }
 
             let mut deferred_shell_tangents = Vec::new();
+            let open_lenses = self.open_lens_candidates(original)?;
+            let mut after_open_lenses = Vec::new();
+            let mut opening_tubes = Vec::new();
             for &edgeuse in &mapped {
                 kernel.check_cancelled(OP_EXTENDED)?;
                 let mut radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
@@ -2024,8 +2050,21 @@ impl OffsetExecutive {
                     };
                     radial = selected;
                 }
+                if let Some(tube) = self.opening_tube(kernel, original, edgeuse, radial)? {
+                    self.refuse_closing_opening(original, &tube, &opening_tubes)?;
+                    opening_tubes.push(tube);
+                    continue;
+                }
                 if is_shell_tangent(kernel, original, edgeuse, radial)? {
                     deferred_shell_tangents.push((edgeuse, radial));
+                    continue;
+                }
+                let mut spans = false;
+                for lens in &open_lenses {
+                    spans = spans || lens.spans(original, edge)?;
+                }
+                if spans {
+                    after_open_lenses.push((edgeuse, radial));
                     continue;
                 }
                 self.mapped_edge_prefix(
@@ -2039,7 +2078,10 @@ impl OffsetExecutive {
                 )?;
             }
 
-            for (edgeuse, radial) in deferred_shell_tangents {
+            // (not upstream, #24625) an edge where an open face's tangent step and another
+            // neighbour part: the edges between its ends run on past it, trimmed once it is
+            self.note_open_lenses(original, &open_lenses)?;
+            for (edgeuse, radial) in after_open_lenses {
                 kernel.check_cancelled(OP_EXTENDED)?;
                 self.mapped_edge_prefix(
                     kernel,
@@ -2050,6 +2092,27 @@ impl OffsetExecutive {
                     &marked,
                     notifications,
                 )?;
+            }
+            for (edgeuse, radial) in deferred_shell_tangents {
+                kernel.check_cancelled(OP_EXTENDED)?;
+                if self.around_open_lens(original, edgeuse, radial)? {
+                    self.open_lens_steps.push((edgeuse, radial));
+                    continue;
+                }
+                self.mapped_edge_prefix(
+                    kernel,
+                    original,
+                    edgeuse,
+                    radial,
+                    mark_type,
+                    &marked,
+                    notifications,
+                )?;
+            }
+
+            for tube in opening_tubes {
+                kernel.check_cancelled(OP_EXTENDED)?;
+                self.build_opening_tube(kernel, &tube, notifications)?;
             }
 
             // Not upstream (WR-346): the offset of an edge along a collapsed face's end now
@@ -2068,14 +2131,7 @@ impl OffsetExecutive {
                     let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
                         continue;
                     };
-                    if eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        radial,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? {
+                    if self.is_collapsed_rail(kernel, original, radial)? {
                         continue;
                     }
                     if !self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)? {
@@ -2096,6 +2152,9 @@ impl OffsetExecutive {
             // (not upstream) a face of two edges whose offset is empty is taken out, its
             // neighbours' offsets mated across it (the offset eliminates it)
             self.eliminate_empty_lenses(kernel, original, mark_type, &marked, notifications)?;
+            // (not upstream, #24625) past an edge where an open face's tangent step and
+            // another neighbour part, the offsets rebuilt with the step carried on
+            self.rebuild_around_open_lenses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
@@ -2778,6 +2837,29 @@ impl OffsetExecutive {
         // Not upstream: the margin this face's surface is extended by, from its edges'
         // sector angles and the offset (upstream extends by five offsets).
         self.record_extension_reach(kernel, original, id, faceuse)?;
+        // Not upstream (solidcraft#17130): a plane strip between two plane faces (a chamfer)
+        // whose inset is empty between its rails gets no offset face either: the faces
+        // beside it are mated across it, as across a collapsed round below
+        if extended
+            && self.inset()
+            && self.extend_convex_edges()
+            && self.local_faces.is_empty()
+            && self.operation() != OffsetOperation::LocalOperation
+        {
+            let unmoved = self.shell_faces().to_vec();
+            if let Some(rails) = super::eliminated_strip::rails(
+                kernel,
+                original,
+                id,
+                self.offset_distance(),
+                self.tangency_tol_degrees(),
+                &unmoved,
+            )? {
+                self.collapsed_faces.push(id);
+                self.eliminated_strips.insert(id, rails);
+                return Ok(());
+            }
+        }
         let (mut surface, ssi) = if self.local_faces.is_empty() {
             let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
                 self.offset_distance(),
@@ -2886,6 +2968,306 @@ impl OffsetExecutive {
             return Err(defect(OP_EXTENDED, SELF_INTERSECTION_NOT_SKIPPED, SM_ERR));
         }
         Ok(false)
+    }
+
+    /// Decide the edge-envelope event from the definitions, before attempting a mitre.
+    /// A cylinder's inset misses a parallel plane exactly when its radius is smaller
+    /// than the axis-to-plane distance. Its truncated wall then ends on the tube of
+    /// the original edge. Perpendicular planar end faces cut that tube in circles.
+    fn opening_tube(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        first: EdgeuseId,
+        second: EdgeuseId,
+    ) -> Result<Option<OpeningTube>> {
+        use crate::offset::offset_geometry_creation::exact_collinear_line;
+        use crate::surface::surface::SurfaceKind;
+        use crate::topology::{edge, vertex};
+        if !self.inset() || self.operation() == OffsetOperation::LocalOperation {
+            return Ok(None);
+        }
+        let (Some(f), Some(g)) = (eu::face(original, first)?, eu::face(original, second)?) else {
+            return Ok(None);
+        };
+        let (open, wall, open_use, wall_use) = match (
+            self.shell_faces().contains(&f),
+            self.shell_faces().contains(&g),
+        ) {
+            (true, false) => (f, g, first, second),
+            (false, true) => (g, f, second, first),
+            _ => return Ok(None),
+        };
+        let (Some(os), Some(ws)) = (
+            original.face(open)?.surface.as_ref(),
+            original.face(wall)?.surface.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        let (SurfaceKind::Plane(plane), SurfaceKind::Cone(cylinder)) = (os.kind(), ws.kind())
+        else {
+            return Ok(None);
+        };
+        if cylinder.semi_angle_deg() != 0.0 {
+            return Ok(None);
+        }
+        let axis = cylinder.rev().position().z_axis();
+        let centre = cylinder.rev().position().origin();
+        let n = plane.position().z_axis();
+        let tol = original.tolerance();
+        let gap = (centre - plane.position().origin()).dot(n).abs();
+        let Some(off_use) = self.offset_edgeuse(wall_use) else {
+            return Ok(None);
+        };
+        let result = present(self.offset_brep(), OP_EXTENDED, NO_OFFSET)?;
+        let Some(off_face) = eu::face(result, off_use)? else {
+            return Ok(None);
+        };
+        let Some(off_surface) = result.face(off_face)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let SurfaceKind::Cone(inset) = off_surface.kind() else {
+            return Ok(None);
+        };
+        if inset.base_radius() >= cylinder.base_radius() || gap <= inset.base_radius() + tol {
+            return Ok(None);
+        }
+        if eu2::is_tangent_sector(
+            kernel,
+            original,
+            first,
+            self.tangency_tol_degrees(),
+            false,
+            true,
+        )? {
+            return Ok(None);
+        }
+        let edge = input_edgeuse_edge(original, first, OP_EXTENDED)?;
+        let Some(curve) = original.edge(edge)?.curve.as_ref() else {
+            return Ok(None);
+        };
+        let Some((origin, direction, error)) = exact_collinear_line(curve) else {
+            return Ok(None);
+        };
+        if error > tol
+            || direction.unitize()?.cross(axis).length() > crate::math::EFF_ZERO
+            || n.dot(axis).abs() > crate::math::EFF_ZERO
+        {
+            return Ok(None);
+        }
+        // The two ends have planar neighbours square to the generator. More general
+        // end envelopes require their own intersection events.
+        for v in [
+            edge::start_vertex(original, edge)?,
+            edge::end_vertex(original, edge)?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for f in vertex::faces(original, v)? {
+                if f == open || f == wall {
+                    continue;
+                }
+                let Some(s) = original.face(f)?.surface.as_ref() else {
+                    return Ok(None);
+                };
+                let SurfaceKind::Plane(p) = s.kind() else {
+                    return Ok(None);
+                };
+                if p.position().z_axis().cross(axis).length() > crate::math::EFF_ZERO {
+                    return Ok(None);
+                }
+            }
+        }
+        let interval = edge::interval(original, edge)?;
+        let eval = crate::topology::edgeuse::p3::evaluate_binormal(
+            kernel,
+            original,
+            open_use,
+            interval.evaluate(0.5),
+            true,
+            &crate::topology::edgeuse::p3::BinormalOptions::default(),
+        )?;
+        Ok(Some(OpeningTube {
+            edge,
+            open_use,
+            wall,
+            wall_direction: (centre - origin - axis * (centre - origin).dot(axis)).unitize()?,
+            origin,
+            axis,
+            into_open: eval.binormal,
+        }))
+    }
+
+    /// Opposing rails advance into their shared opening by the same wall distance.
+    /// Its width is therefore w - 2t: at t = w/2 it closes, and beyond it the rails
+    /// invert. Compare the original generators, before either offset rail is edited.
+    fn refuse_closing_opening(
+        &self,
+        original: &Brep,
+        tube: &OpeningTube,
+        queued: &[OpeningTube],
+    ) -> Result<()> {
+        use crate::topology::edge;
+        let open = present(eu::face(original, tube.open_use)?, OP_EXTENDED, NO_NEW_FACE)?;
+        let rail = |id| -> Result<(Vec3, f64, f64)> {
+            let a = present(
+                edge::start_vertex(original, id)?,
+                OP_EXTENDED,
+                EDGE_NO_VERTEX,
+            )?;
+            let b = present(edge::end_vertex(original, id)?, OP_EXTENDED, EDGE_NO_VERTEX)?;
+            let point = original.vertex(a)?.point;
+            let a = point.dot(tube.axis);
+            let b = original.vertex(b)?.point.dot(tube.axis);
+            Ok((point, a.min(b), a.max(b)))
+        };
+        let (origin, lo, hi) = rail(tube.edge)?;
+        for other in queued {
+            if eu::face(original, other.open_use)? != Some(open)
+                || tube.axis.cross(other.axis).length() > crate::math::EFF_ZERO
+                || tube.into_open.cross(other.into_open).length() > crate::math::EFF_ZERO
+                || tube.into_open.dot(other.into_open) >= 0.0
+            {
+                continue;
+            }
+            let (other_origin, other_lo, other_hi) = rail(other.edge)?;
+            if lo.max(other_lo) >= hi.min(other_hi) {
+                continue;
+            }
+            let width = (other_origin - origin).dot(tube.into_open);
+            if width <= 0.0 {
+                continue;
+            }
+            let largest = 0.5 * width;
+            if self.offset_distance() >= largest {
+                return Err(Failure::new(
+                    OP_EXTENDED,
+                    OffsetFailure::FaceCloses {
+                        face: open,
+                        beside: [tube.wall, other.wall],
+                        largest,
+                    },
+                )
+                .into_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// Join the wall's normal rail to the opening's edge-distance rail by an exact
+    /// circular cylinder. Other mitres have settled the two end planes already.
+    fn build_opening_tube(
+        &mut self,
+        kernel: &mut Kernel,
+        tube: &OpeningTube,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        use crate::curve::curve::Curve;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::surface::cone::p1::Cone;
+        use crate::surface::surface::Surface;
+        use crate::topology::edge;
+        let open_use = present(
+            self.offset_edgeuse(tube.open_use),
+            OP_EXTENDED,
+            "the opening has no single offset edge use",
+        )?;
+        let distance = self.offset_distance();
+        let mut temporary = present(self.take_offset_brep(), OP_EXTENDED, NO_OFFSET)?;
+        let mut stores = NotificationStores {
+            records: &mut *notifications.records,
+            attributes: &mut *notifications.attributes,
+            key_of: notifications.result_key_of,
+        };
+        let mut state = NotifyState::from_kernel_stores(&mut stores);
+        let made = (|| -> Result<Surface> {
+            let result = &mut temporary;
+            let open_edge = input_edgeuse_edge(result, open_use, OP_EXTENDED)?;
+            let a = present(
+                edge::start_vertex(result, open_edge)?,
+                OP_EXTENDED,
+                EDGE_NO_VERTEX,
+            )?;
+            let b = present(
+                edge::end_vertex(result, open_edge)?,
+                OP_EXTENDED,
+                EDGE_NO_VERTEX,
+            )?;
+            let project = |p: Vec3| tube.origin + tube.axis * (p - tube.origin).dot(tube.axis);
+            let ca = project(result.vertex(a)?.point);
+            let cb = project(result.vertex(b)?.point);
+            let pa = ca + distance * tube.into_open;
+            let pb = cb + distance * tube.into_open;
+            let height = (cb - ca).dot(tube.axis);
+            let base = if height >= 0.0 { ca } else { cb };
+            let frame =
+                Axis2Placement::from_stored(base, tube.into_open, tube.axis.cross(tube.into_open));
+            let angle = crate::math::det::atan2(
+                tube.axis.dot(tube.into_open.cross(tube.wall_direction)),
+                tube.into_open.dot(tube.wall_direction),
+            )
+            .to_degrees();
+            // The radius and direction come from the definitions, not from a
+            // trimmed rail's endpoints (which carry their own tolerance).
+            let cylinder = Cone::create_canonical_bounded_cylinder(
+                kernel,
+                &frame,
+                distance,
+                angle.min(0.0),
+                angle.max(0.0),
+                height.abs(),
+            )?;
+            let mut surface = Surface::from(cylinder);
+            // A cavity lies outside the edge's tube: its outward normal is inward.
+            surface.reverse(kernel, SurfParamType::U)?;
+            let line = Curve::from(BSplineCurve::create_line_segment(3, pa, pb)?);
+            state.with_kernel_env(kernel, |_kernel, env| {
+                edge::replace_3d_curve(result, open_edge, Some(line), env)?;
+                for (v, point) in [(a, pa), (b, pb)] {
+                    let key_of = env.key_of;
+                    crate::topology::vertex::set_point(
+                        result,
+                        v,
+                        point,
+                        env.records,
+                        env.attributes,
+                        env.context.as_deref_mut(),
+                        key_of(EntityRef::Vertex(v)),
+                        &|vu| key_of(EntityRef::Vertexuse(vu)),
+                    )?;
+                }
+                // The opening's end edges lie on the planar end cuts. Their support
+                // lines stay fixed, but their intervals now end at the tube's rail.
+                let mut ends = BTreeSet::new();
+                for v in [a, b] {
+                    ends.extend(crate::topology::vertex::edges(result, v, None)?);
+                }
+                for e in ends {
+                    if e == open_edge {
+                        continue;
+                    }
+                    let v0 = present(edge::start_vertex(result, e)?, OP_EXTENDED, EDGE_NO_VERTEX)?;
+                    let v1 = present(edge::end_vertex(result, e)?, OP_EXTENDED, EDGE_NO_VERTEX)?;
+                    let line = BSplineCurve::create_line_segment(
+                        3,
+                        result.vertex(v0)?.point,
+                        result.vertex(v1)?.point,
+                    )?;
+                    edge::replace_3d_curve(result, e, Some(Curve::from(line)), env)?;
+                }
+                Ok(())
+            })?;
+            Ok(surface)
+        })();
+        self.set_offset_brep(temporary);
+        let surface = made?;
+        let face = self.make_cap_face(kernel, surface, Vec::new(), Vec::new(), &[], &mut state)?;
+        self.relate_edge_face(tube.edge, face);
+        self.push_closing_face(face);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
