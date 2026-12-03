@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{BoundaryFillParams, CoilParams, EmbossParams, RemoveParams, ReplaceFaceParams, RibParams};
 use crate::Session;
@@ -124,6 +125,7 @@ fn schemas_and_the_key_check_agree() {
             "diameter",
             "end_cut",
             "height",
+            "height_measure",
             "name",
             "operation",
             "participants",

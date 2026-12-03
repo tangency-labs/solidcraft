@@ -1,7 +1,8 @@
 use solidcraft_doc::canvas::base64_decode;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::paper::Scene;
 use solidcraft_geom::prelude::*;
 
