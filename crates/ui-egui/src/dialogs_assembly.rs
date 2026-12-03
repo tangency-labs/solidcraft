@@ -1939,7 +1939,10 @@ fn shown_offsets(app: &SolveApp, j: &solidcraft_engine::doc::joints::Joint) -> O
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut enter = false;
-    let problem = joint_problem(app, k, inputs);
+    // The dialog is temporarily taken out of app while its rows are drawn.
+    // Use the form itself, just as the preview does when the dialog is present.
+    let offset_draft = matches!(&*k, Asm::Joint(f) if unfinished_offset(app, f, |id| host.editing_value(id)));
+    let problem = joint_problem(app, k, inputs, offset_draft);
     match k {
         Asm::FromBodies => {
             let mut select_all = false;
@@ -2018,7 +2021,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 }
                 enter |= host.show([Field::expr("angle", "Angle", &mut f.angle, "").enabled(!f.keep_in_place)]);
                 let lateral = f.lateral_offsets(&app.session.doc);
-                let offsets = [("joint_offset_x", "Offset X"), ("joint_offset_y", "Offset Y"), ("joint_offset_z", "Offset Z")]
+                let offsets = JOINT_OFFSETS
                     .into_iter()
                     .zip(&mut f.offset)
                     .enumerate()
@@ -2662,6 +2665,27 @@ pub(crate) fn alignment_side(k: &Kind, input: usize) -> Option<usize> {
     f.alignment_order.get(side).copied()
 }
 
+/// An unfinished offset is only a draft while its own editor holds the keyboard.
+pub(crate) fn pending_offset(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let Some(d) = app.dialog.as_ref() else { return false };
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    pending_offset_form(app, ctx, f)
+}
+
+const JOINT_OFFSETS: [(&str, &str); 3] = [("joint_offset_x", "Offset X"), ("joint_offset_y", "Offset Y"), ("joint_offset_z", "Offset Z")];
+
+fn pending_offset_form(app: &SolveApp, ctx: &egui::Context, f: &JointForm) -> bool {
+    unfinished_offset(app, f, |id| crate::tool_form::editing_value(ctx, id))
+}
+
+fn unfinished_offset(app: &SolveApp, f: &JointForm, editing: impl Fn(&str) -> bool) -> bool {
+    !f.as_built
+        && !f.keep_in_place
+        && JOINT_OFFSETS.iter().zip(&f.offset).any(|((id, _), text)| {
+            !text.trim().is_empty() && editing(id) && crate::length_input::eval(&app.session.doc, text, ValueKind::Length).is_err()
+        })
+}
+
 pub(crate) fn alignment_dialog(d: &Dialog) -> bool {
     matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if !f.as_built)
 }
@@ -3090,7 +3114,7 @@ pub(crate) fn body_of(sel: &Sel) -> Option<&str> {
 /// quiet, and no option seems to do anything (#1239). With it, the bodies Create Components from
 /// Bodies would part (none when that would not help). The usual case is every pick on one
 /// component: a STEP file with several parts often brings them as bodies of one component.
-fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Option<(String, Vec<String>)> {
+fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput], offset_draft: bool) -> Option<(String, Vec<String>)> {
     let Asm::Joint(f) = k else { return None };
     let picks: Vec<&Sel> = if f.as_built {
         sel_items(inputs, 0).iter().collect()
@@ -3136,6 +3160,11 @@ fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Option<(String
             [body] => (tr!("joint.one_body", body = body.as_str()), Vec::new()),
             _ => (tr!("joint.one_component", bodies = &bodies.join(", ")), bodies),
         });
+    }
+    // Keep the structural pick warnings above. Do not evaluate draft offsets
+    // solely to draw a warning; OK still uses the ordinary command validation.
+    if offset_draft {
+        return None;
     }
     commands(app, k, inputs).err().map(|e| (e, Vec::new()))
 }

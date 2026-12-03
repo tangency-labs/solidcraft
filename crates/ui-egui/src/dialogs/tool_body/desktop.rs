@@ -77,6 +77,10 @@ impl ToolBody for DesktopToolBody<'_> {
         crate::ui_kit::last_value_field(ctx).is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
     }
 
+    fn editing_value(&self, id: &str) -> bool {
+        crate::tool_form::editing_value(self.ui.ctx(), id)
+    }
+
     fn focus_last_value_if_no_canvas_boxes(&mut self, dialog: &mut Dialog) -> bool {
         if crate::canvas::boxes_shown(self.ui.ctx()) {
             return false;
@@ -184,6 +188,10 @@ impl ToolBody for egui::Ui {
 
     fn show<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
         render(self, fields)
+    }
+
+    fn editing_value(&self, id: &str) -> bool {
+        crate::tool_form::editing_value(self.ctx(), id)
     }
 
     fn shaft_figure(

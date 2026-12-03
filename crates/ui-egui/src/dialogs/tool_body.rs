@@ -54,6 +54,11 @@ pub trait ToolBody {
         false
     }
 
+    /// The named expression currently owns an uncommitted editing session.
+    fn editing_value(&self, _id: &str) -> bool {
+        false
+    }
+
     fn focus_last_value_if_no_canvas_boxes(&mut self, _dialog: &mut Dialog) -> bool {
         false
     }

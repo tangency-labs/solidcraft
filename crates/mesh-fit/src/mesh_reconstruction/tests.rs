@@ -557,6 +557,25 @@ fn a_collinear_sliver_is_resolved_without_opening_a_closed_mesh() {
     assert_volume(&mut kernel, &mut { result.body }, 1000. / 6., 1e-7);
 }
 
+/// A tetrahedron whose side `0`-`1` one face runs whole and the other split at two points, the
+/// gap closed by two collinear slivers. One sliver's long side is a short side of the other, so it
+/// has no triangle to split until the other is resolved, whichever order they are listed in (#25747).
+#[test]
+fn chained_collinear_slivers_are_resolved_in_either_order() {
+    let positions = [Vec3::ZERO, Vec3::new(4., 0., 0.), Vec3::new(0., 4., 0.), Vec3::new(0., 0., 4.), Vec3::new(1., 0., 0.), Vec3::new(2., 0., 0.)];
+    let solid = [[0, 2, 1], [0, 3, 2], [1, 2, 3], [0, 4, 3], [4, 5, 3], [5, 1, 3]];
+    // `outer` lies on the whole side; `inner`'s long side is `outer`'s short side `0`-`5`.
+    let (outer, inner) = ([0, 1, 5], [0, 5, 4]);
+    for slivers in [[outer, inner], [inner, outer]] {
+        let triangles: Vec<_> = solid.into_iter().chain(slivers).collect();
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap();
+        assert_eq!(result.kind, ReconstructionKind::Faceted);
+        assert_eq!(result.body.face_list().len(), 4);
+        assert_volume(&mut k, &mut { result.body }, 64. / 6., 1e-7);
+    }
+}
+
 /// A pyramid on a concave quadrilateral, its base split along the outside diagonal: the small
 /// triangle lies inside the large one and faces the other way, a fold in the base plane.
 /// Listed first, it must not join the large one: each keeps its own side as its own face.

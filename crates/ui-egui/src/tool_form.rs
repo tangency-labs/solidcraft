@@ -33,6 +33,15 @@ pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Fie
     render_fields(ui, fields, None)
 }
 
+/// Keep the native keyboard and commit event at the presentation boundary.
+pub(crate) fn editing_value(ctx: &egui::Context, id: &str) -> bool {
+    if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Tab)) {
+        return false;
+    }
+    ctx.data(|d| d.get_temp::<(egui::Id, egui::Id)>(egui::Id::unique("tool_focused_expression")))
+        .is_some_and(|(key, editor)| key == egui::Id::unique(id) && ctx.memory(|m| m.has_focus(editor)))
+}
+
 fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'a>>, parent: Option<&str>) -> bool {
     let mut enter = false;
     #[cfg(test)]
@@ -56,6 +65,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
             Element::Expression { label, .. } | Element::Text { label, .. } => Some(*label),
             _ => None,
         });
+        let expression = matches!(element, Element::Expression { .. });
         let mut control_rect = None;
         let host_id = ui.make_persistent_id(id);
         // Keep editor identity when conditional siblings appear earlier in the form.
@@ -71,6 +81,26 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
                 show(ui, id, host_id, element, help, &mut control_rect, scoped.as_deref())
             }
         });
+        if expression && let Some(editor) = ui.memory(|m| m.focused()) {
+            // Follow actual widget ownership: overlapping layers and adjacent editors cannot claim each other's draft.
+            let belongs_to_field = ui.ctx().viewport(|viewport| {
+                let widgets = &viewport.this_pass.widgets;
+                let mut child = editor;
+                while let Some(widget) = widgets.get(child) {
+                    if widget.parent_id == row.response.id {
+                        return true;
+                    }
+                    if widget.parent_id == child {
+                        break;
+                    }
+                    child = widget.parent_id;
+                }
+                false
+            });
+            if belongs_to_field {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("tool_focused_expression"), (egui::Id::unique(id), editor)));
+            }
+        }
         enter |= row.inner;
         if target.is_some() || scoped.is_some() {
             let rect = control_rect.or_else(|| editor_alias.and_then(|key| crate::scenario::rect_of(&format!("dialog:widget:{key}"))));
