@@ -1405,6 +1405,99 @@ fn a_flattened_piece_given_with_facets_the_wrong_way_is_still_kept() {
 }
 
 #[test]
+fn held_pieces_nested_in_each_other_keep_their_cavity() {
+    // A plate 0.5 µm thick and, inside it, a cavity 0.3 µm thick given inside out: the weld
+    // flattens both, so both are held. The cavity stays one inside the plate.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0, 10.0, 0.0005]);
+    let (inner_points, inner_triangles) = cuboid([1.0, 1.0, 0.0001], [9.0, 9.0, 0.0004]);
+    points.extend(inner_points);
+    triangles.extend(
+        inner_triangles
+            .iter()
+            .map(|t| [t[0] + 8, t[2] + 8, t[1] + 8]),
+    );
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 0.05 - 0.0192, 1e-12);
+    assert_eq!(r.mesh.triangles.len(), 24, "{:?}", r.report);
+}
+
+/// A prism `height` (mm) high over a U of width 3 and height 3 whose arms, 1 wide, leave a
+/// gap 1 wide from y = 1 up: 7 mm² of floor, facing out.
+fn u_prism(height: f64) -> (Vec<V3>, Vec<Tri>) {
+    let floor: [[f64; 2]; 10] = [
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [2.0, 0.0],
+        [3.0, 0.0],
+        [3.0, 3.0],
+        [2.0, 3.0],
+        [2.0, 1.0],
+        [1.0, 1.0],
+        [1.0, 3.0],
+        [0.0, 3.0],
+    ];
+    let mut points: Vec<V3> = floor.iter().map(|p| [p[0], p[1], 0.0]).collect();
+    points.extend(floor.iter().map(|p| [p[0], p[1], height]));
+    let top = [
+        [0, 1, 7],
+        [0, 7, 8],
+        [0, 8, 9],
+        [1, 2, 6],
+        [1, 6, 7],
+        [2, 3, 4],
+        [2, 4, 5],
+        [2, 5, 6],
+    ];
+    let mut triangles: Vec<Tri> = top
+        .iter()
+        .map(|t| [t[0] + 10, t[1] + 10, t[2] + 10])
+        .collect();
+    triangles.extend(top.iter().map(|t| [t[0], t[2], t[1]]));
+    for i in 0..10u32 {
+        let j = (i + 1) % 10;
+        triangles.push([i, j, j + 10]);
+        triangles.push([i, j + 10, i + 10]);
+    }
+    (points, triangles)
+}
+
+#[test]
+fn a_held_u_round_a_separate_box_keeps_looking_out() {
+    // A U 0.5 µm high, flattened by the weld and held, round a separate box standing in its
+    // gap. The average of the U's corners, (1.5, 1.4), lies in the box, but the U is no cavity
+    // of it: it keeps looking out.
+    let (mut points, mut triangles) = u_prism(0.0005);
+    assert!((volume(&points, &triangles) - 0.0035).abs() < 1e-12);
+    let (box_points, box_triangles) = cuboid([1.2, 1.2, -1.0], [1.8, 2.5, 1.0]);
+    points.extend(box_points);
+    triangles.extend(box_triangles.iter().map(|t| t.map(|i| i + 20)));
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 0.0035 + 0.6 * 1.3 * 2.0, 1e-9);
+    assert_eq!(r.mesh.triangles.len(), 48, "{:?}", r.report);
+}
+
+#[test]
+fn turning_separate_shells_out_is_held_to_its_work_limit() {
+    // A needle given inside out, alone: within the limit it is turned to look out; past it
+    // (no work allowed), it keeps the way it was given.
+    let (points, mut triangles) = needle(0.005);
+    let whole = volume(&points, &triangles);
+    for t in &mut triangles {
+        t.swap(1, 2);
+    }
+    let given = Mesh {
+        positions: points,
+        triangles,
+    };
+    let mut held = given.clone();
+    turn_out_separate_shells(&mut held, 0).unwrap();
+    assert!((held.volume_mm3() + whole).abs() < 1e-15);
+    let mut turned = given;
+    turn_out_separate_shells(&mut turned, MOST_FILL_WORK).unwrap();
+    assert!((turned.volume_mm3() - whole).abs() < 1e-15);
+}
+
+#[test]
 fn the_weld_s_limit_is_reported_as_a_limit() {
     // The weld refuses with a limit only when it cannot reserve its buffers or runs out of
     // corner numbers, which no test mesh reaches: the mapping its refusal goes through is

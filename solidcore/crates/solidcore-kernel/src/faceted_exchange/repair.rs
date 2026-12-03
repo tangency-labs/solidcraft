@@ -54,7 +54,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::difference;
-use super::mend::outward;
+use super::mend::{cavity_owners, islands, outward, shown_closed};
 use super::mesh::{weld_mapped, Mesh, Refusal};
 use crate::math::det;
 
@@ -228,13 +228,13 @@ pub fn repair(
     };
     let Some(mut repaired) = repaired else {
         // Every piece would be erased: the mesh is kept as given.
-        return keep_whole(positions, triangles, &held, None, cancelled);
+        return keep_whole(positions, triangles, &held, None);
     };
     if held.is_empty() {
         return Ok(repaired);
     }
     repaired.report.triangles_before = triangles.len();
-    keep_whole(positions, triangles, &held, Some(repaired), cancelled)
+    keep_whole(positions, triangles, &held, Some(repaired))
 }
 
 /// The closed pieces of `triangles` at `held` put back as they were given (points with the very
@@ -244,7 +244,6 @@ fn keep_whole(
     triangles: &[Tri],
     held: &[usize],
     repaired: Option<Repaired>,
-    cancelled: &dyn Fn() -> bool,
 ) -> Result<Repaired, RepairError> {
     let same = same_points(positions)?;
     let Repaired {
@@ -281,47 +280,53 @@ fn keep_whole(
         }
         held_tris.push(out);
     }
-    // Each held piece turned on its own: not through [`outward`], whose weld would make the
-    // needle's close corners one again and take its facets out. The repaired mesh was turned
-    // out already. A held piece first looks out of what it encloses; one that lies inside
-    // the repaired mesh's material is a cavity, and is turned to look into it.
+    // Each held piece keeps the way it was given: its facets are turned one way
+    // ([`difference::orient`], no weld; [`outward`] would weld the needle's close corners
+    // again and take its facets out), then the whole piece the way most of them were given.
+    // So a piece given as a cavity stays one, beside the repaired mesh or inside another held
+    // piece, and a piece given looking out keeps doing so, whatever its shape.
     let base = u32::try_from(base).map_err(|_| RepairError::Limit)?;
-    let mut local: Vec<Tri> = held_tris
+    let given: Vec<Tri> = held_tris
         .iter()
         .map(|t| t.map(|c| c.saturating_sub(base)))
         .collect();
+    let mut local = given.clone();
     difference::orient(&held_points, &mut local).map_err(|_| RepairError::Invalid)?;
-    let repaired_closed =
-        !mesh.triangles.is_empty() && edge_uses(&mesh.triangles).values().all(|n| *n == 2);
-    if repaired_closed {
-        let piece = pieces(&local);
-        // Each held piece's corners, averaged: inside a convex piece such as a needle.
-        let mut middle: BTreeMap<usize, (V3, f64)> = BTreeMap::new();
-        for (t, of) in local.iter().zip(&piece) {
-            let entry = middle.entry(*of).or_insert(([0.0; 3], 0.0));
-            for p in t.iter().filter_map(|c| held_points.get(*c as usize)) {
-                entry.0 = [entry.0[0] + p[0], entry.0[1] + p[1], entry.0[2] + p[2]];
-                entry.1 += 1.0;
-            }
-        }
-        let mut checks = 0u64;
-        let mut cavity: BTreeSet<usize> = BTreeSet::new();
-        for (of, (sum, n)) in middle {
-            let at = [sum[0] / n, sum[1] / n, sum[2] / n];
-            if winding(&mesh.positions, &mesh.triangles, at, &mut checks, cancelled)? > 0.5 {
-                cavity.insert(of);
-            }
-        }
-        for (t, of) in local.iter_mut().zip(&piece) {
-            if cavity.contains(of) {
-                let [a, b, c] = *t;
-                *t = [a, c, b];
-            }
+    let piece = pieces(&local);
+    let mut agree: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    for ((t, g), of) in local.iter().zip(&given).zip(&piece) {
+        let entry = agree.entry(*of).or_default();
+        if t == g {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
         }
     }
+    for (t, of) in local.iter_mut().zip(&piece) {
+        if agree.get(of).is_some_and(|(with, against)| against > with) {
+            *t = [t[0], t[2], t[1]];
+        }
+    }
+    let inside_out = {
+        // Each piece's volume about its own first corner, which rounding far out leaves
+        // its sign.
+        let mut volume: BTreeMap<usize, (V3, f64)> = BTreeMap::new();
+        for (t, of) in local.iter().zip(&piece) {
+            let [Some(a), Some(b), Some(c)] = t.map(|i| held_points.get(i as usize)) else {
+                continue;
+            };
+            let entry = volume.entry(*of).or_insert((*a, 0.0));
+            let o = entry.0;
+            entry.1 += dot(sub(*a, o), cross(sub(*b, o), sub(*c, o))) / 6.0;
+        }
+        volume.values().any(|(_, v)| *v < 0.0)
+    };
     mesh.positions.extend(held_points);
     mesh.triangles
         .extend(local.iter().map(|t| t.map(|c| c.saturating_add(base))));
+    if inside_out {
+        turn_out_separate_shells(&mut mesh, MOST_FILL_WORK)?;
+    }
     // The report of the mesh as it comes back.
     let uses = edge_uses(&mesh.triangles);
     report.open_edges = uses.values().filter(|n| **n == 1).count();
@@ -330,36 +335,37 @@ fn keep_whole(
     Ok(Repaired { mesh, report })
 }
 
-/// How many checks [`winding`] makes between asking whether to stop.
-const WINDING_POLL: u64 = 4096;
-
-/// How many times the closed, outward `triangles` over `points` wind round `at`: 1 inside the
-/// material, 0 outside or in a cavity (the solid angle each facet spans from `at`, summed over
-/// a full turn; A. van Oosterom, J. Strackee, "The Solid Angle of a Plane Triangle", IEEE
-/// TBME 1983). `cancelled` is asked as it goes; `checks` counts the facets seen.
-fn winding(
-    points: &[V3],
-    triangles: &[Tri],
-    at: V3,
-    checks: &mut u64,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<f64, RepairError> {
-    let mut sum = 0.0;
-    for t in triangles {
-        *checks += 1;
-        if *checks % WINDING_POLL == 0 && cancelled() {
-            return Err(RepairError::Cancelled);
-        }
-        let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) else {
-            continue;
-        };
-        let (a, b, c) = (sub(*a, at), sub(*b, at), sub(*c, at));
-        let (la, lb, lc) = (dot(a, a).sqrt(), dot(b, b).sqrt(), dot(c, c).sqrt());
-        let over = dot(a, cross(b, c));
-        let under = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
-        sum += 2.0 * det::atan2(over, under);
+/// `mesh` with each shell that looks inside out and lies inside no other shell turned to look
+/// out, as [`outward`] turns any, but with no weld: a held piece given as a cavity stays one,
+/// inside the repaired mesh or inside another held piece. The shells are taken apart over
+/// equal corners, and [`cavity_owners`] weighs a corner of each inside-out shell against the
+/// shells that could hold it: a point on a shell that lies inside another is inside it, whatever
+/// either's shape. That work, at most the inside-out shells times the facets, is held to
+/// `most_work`: past it, and for a mesh not closed over equal corners, every shell keeps the
+/// way it was given.
+fn turn_out_separate_shells(mesh: &mut Mesh, most_work: u64) -> Result<(), RepairError> {
+    if !shown_closed(mesh) {
+        return Ok(());
     }
-    Ok(sum / (4.0 * std::f64::consts::PI))
+    let shells = islands(mesh);
+    let holes = shells.iter().filter(|s| s.volume_mm3() < 0.0).count();
+    let work = u64::try_from(holes.saturating_mul(mesh.triangles.len())).unwrap_or(u64::MAX);
+    if holes == 0 || work > most_work {
+        return Ok(());
+    }
+    let owners = cavity_owners(&shells).map_err(|_| RepairError::Invalid)?;
+    let mut out = Mesh {
+        positions: Vec::new(),
+        triangles: Vec::new(),
+    };
+    for (mut shell, owner) in shells.into_iter().zip(owners) {
+        if owner.is_none() && shell.volume_mm3() < 0.0 {
+            shell.turn_inside_out();
+        }
+        out.append(&shell);
+    }
+    *mesh = out;
+    Ok(())
 }
 
 /// `triangles` over only the points of `positions` they name, in the order first named.
