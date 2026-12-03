@@ -1800,10 +1800,16 @@ pub fn update_tsect_point_at_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?S
 
 /// Not upstream (#17218): the through point's uv on each surface, moved by whole periods
 /// (where `si` has one) to the image nearest `prev`'s uv.
+///
+/// A parameter is moved only where the span `prev` to `next` runs away from the through
+/// point's own value: a trace still running towards it (one that began a period over and
+/// comes round into the period, #18618) reaches the stored point there, as upstream, while
+/// one that has run on past the seam never comes back to it.
 fn periodic_uvs_near(
     si: &SurfaceIntersector<'_>,
     through: &TsectPnt,
     prev: &TsectPnt,
+    next: &TsectPnt,
 ) -> [Point2; 2] {
     let mut uvs = [
         through.uv_pos(SrfIndex::First),
@@ -1814,12 +1820,12 @@ fn periodic_uvs_near(
         .zip(si.uv_periods.iter())
         .zip([SrfIndex::First, SrfIndex::Second])
     {
-        let near = prev.uv_pos(srf);
+        let (near, ahead) = (prev.uv_pos(srf), next.uv_pos(srf));
         let [pu, pv] = *periods;
-        if let Some(p) = pu {
+        if let Some(p) = pu.filter(|_| (uv.x - ahead.x) * (ahead.x - near.x) <= 0.0) {
             uv.x += p * ((near.x - uv.x) / p).round();
         }
-        if let Some(p) = pv {
+        if let Some(p) = pv.filter(|_| (uv.y - ahead.y) * (ahead.y - near.y) <= 0.0) {
             uv.y += p * ((near.y - uv.y) / p).round();
         }
     }
@@ -1860,7 +1866,12 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
 
         // if through point is on hermite curve from pPrev1 point to rNextTSP point
         let through_tsp = v.intersector().point(through)?.clone();
-        let uvs = periodic_uvs_near(v.intersector(), &through_tsp, v.intersector().point(p1)?);
+        let uvs = periodic_uvs_near(
+            v.intersector(),
+            &through_tsp,
+            v.intersector().point(p1)?,
+            v.intersector().point(next)?,
+        );
         let mut shifted = through_tsp;
         *shifted.uv_pos_mut(SrfIndex::First) = uvs[0];
         *shifted.uv_pos_mut(SrfIndex::Second) = uvs[1];
@@ -2635,6 +2646,11 @@ mod tests {
 
     /// A through point at v 0.03 against a span at v 0.98..1.08: (matched, next v, stored v).
     fn through_point_one_period_away(period: Option<f64>) -> (bool, f64, f64) {
+        through_point_one_period_away_on(period, [0.98, 1.08])
+    }
+
+    /// As [`through_point_one_period_away`], the span running from v `span[0]` to `span[1]`.
+    fn through_point_one_period_away_on(period: Option<f64>, span: [f64; 2]) -> (bool, f64, f64) {
         let k = &Kernel::default();
         let (a, b) = two_planes();
         let mut si = intersector(k, &a, &b);
@@ -2643,9 +2659,9 @@ mod tests {
             *p.uv_pos_mut(SrfIndex::Second) = Point2::new(u, v);
             p
         };
-        let p0 = si.alloc_point(with_v(crossing(&si, 0.2, 0.0), 0.2, 0.98));
+        let p0 = si.alloc_point(with_v(crossing(&si, 0.2, 0.0), 0.2, span[0]));
         let th = si.alloc_point(with_v(crossing(&si, 0.4, -1.0), 0.4, 0.03));
-        let next = si.alloc_point(with_v(crossing(&si, 0.6, 0.4), 0.6, 1.08));
+        let next = si.alloc_point(with_v(crossing(&si, 0.6, 0.4), 0.6, span[1]));
         si.add_point_to_curve(p0).expect("curve");
         si.add_through_point(th).expect("through");
         si.test_point(k, next).expect("test");
@@ -2669,6 +2685,18 @@ mod tests {
             (through_v - 0.03).abs() < 1e-12,
             "stored through v {through_v}"
         );
+    }
+
+    /// #18618: a span a period over running back towards the through point's own v (a trace
+    /// that began past the seam and comes round into the period) does not take the copy a
+    /// period over: it reaches the stored point there, as upstream.
+    #[test]
+    fn a_through_point_is_not_shifted_for_a_span_running_towards_it() {
+        let (matched, next_v, through_v) =
+            through_point_one_period_away_on(Some(1.0), [1.08, 0.98]);
+        assert!(!matched, "the stored through point is ahead of the span");
+        assert!((next_v - 0.98).abs() < 1e-12, "next v {next_v}");
+        assert!((through_v - 0.03).abs() < 1e-12);
     }
 
     /// Without a period nothing is shifted, so the same through point is not matched.
