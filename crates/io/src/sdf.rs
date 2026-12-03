@@ -17,8 +17,8 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 
 use crate::urdf::{
-    BodyMass, CollisionGeom, DECAL_LIFT_MM, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, image_kind,
-    metres, num, token, triple, walk, xyz_rpy,
+    BodyMass, CollisionGeom, DECAL_LIFT_MM, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, image_kind, metres,
+    num, token, triple, walk, xyz_rpy,
 };
 use crate::{IoError, MeshQuality, Result};
 
