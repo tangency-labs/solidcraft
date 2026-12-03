@@ -1939,3 +1939,54 @@ fn spherical_cap_face_centre_snaps_to_sphere_centre_not_circular_rim_edge() {
     assert!(near(pt, Vec3::new(0.0, 0.0, 0.0)), "expected sphere centre (0, 0, 0), got {:?}", pt);
     assert!((pt.z - 6.0).abs() > 1.0, "incorrectly snapped to rim circle centre (0, 0, 6)");
 }
+
+#[test]
+fn an_axis_of_planes_a_hair_from_parallel_refuses_as_parallel() {
+    let mut s = part();
+    let b = json!({"plane": {"origin": [0, 0, 10], "normal": [0, 2e-9, 1]}});
+    let error = s.execute("construct.axis.two_planes", &json!({"a": "XY", "b": b})).unwrap_err().to_string();
+    assert!(error.contains("the planes are parallel"), "{error}");
+}
+
+/// Two planes a degree apart, facing one way, take the midplane of their normals, the one that
+/// tends to their parallel midplane (not the difference of the normals, which is about -Y).
+#[test]
+fn a_midplane_of_planes_facing_one_way_follows_their_parallel_midplane() {
+    let mut s = Session::default();
+    let (sin, cos) = (1.0_f64.to_radians().sin(), 1.0_f64.to_radians().cos());
+    run(&mut s, "construct.plane.midplane", json!({"a": "XY", "b": {"plane": {"origin": [0, 0, 10], "normal": [0, sin, cos]}}, "name": "M"}));
+    let m = plane(&s, "M");
+    let half = 0.5_f64.to_radians();
+    assert!(parallel(m.normal(), Vec3::new(0.0, half.sin(), half.cos())), "{m:?}");
+}
+
+/// A plane turned about an axis turns its frame with it: a quarter turn about Y takes x to -Z and keeps y.
+#[test]
+fn a_plane_at_an_angle_keeps_turning_its_frame() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "construct.plane.at_angle",
+        json!({"base": "XY", "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "angle": "90 deg", "name": "Turned"}),
+    );
+    let t = plane(&s, "Turned");
+    assert!(near(t.x, Vec3::new(0.0, 0.0, -1.0)) && near(t.y, Vec3::Y), "{t:?}");
+}
+
+/// A spline edge has no centre: the centre is refused as not circular, not fitted to its drawn points.
+#[test]
+fn the_centre_of_a_spline_edge_is_refused_not_fitted() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+    let cubic = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 0], [20, 0], [30, 30]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Curve", "curves": [cubic], "distance": 10, "body_name": "Wall"}));
+    // The bottom edge of the wall is the cubic itself (y = x³/900 at z = 0).
+    let error =
+        s.execute("construct.point.center", &json!({"of": {"edge": [15, 3.75, 0]}, "name": "C"})).expect_err("a spline has no centre").to_string();
+    assert!(error.contains("the edge is not circular"), "{error}");
+    assert!(construction_points(&s).iter().all(|p| p.1 != "C"));
+}
