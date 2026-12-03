@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 
 use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcore_record::brep::Surface;
 use solidcraft_derive::json;
 
 use crate::Session;
@@ -2315,8 +2316,6 @@ fn a_runout_fades_the_groove_out_before_the_shoulder() {
 
 #[test]
 fn a_saved_segmented_thread_flank_pick_does_not_select_a_different_face() {
-    use solidcore_record::brep::Surface;
-
     // Captured from the segmented build before continuous_flanks existed, including the old
     // groove-before-chamfer construction. Picks near both chamfered ends exercise its order.
     let cases = [
@@ -2384,7 +2383,6 @@ fn a_saved_segmented_thread_flank_pick_does_not_select_a_different_face() {
 /// must not split either flank into separate faces for selection, meshing or STEP export.
 #[test]
 fn a_modelled_thread_keeps_each_flank_as_one_face() {
-    use solidcore_record::brep::Surface;
     // Include a partial final turn and a chamfered stock: neither may fragment the flanks.
     for (height, tip) in [(12.0, "none"), (12.345, "none"), (12.345, "both")] {
         let mut s = Session::default();
@@ -2428,6 +2426,50 @@ fn a_modelled_thread_keeps_each_flank_as_one_face() {
             ));
         }
     }
+}
+
+#[test]
+fn offset_face_moves_a_named_m10_flank_and_reopens() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 6, "body_name": "Rod"}));
+    run(&mut s, "solid.thread", json!({"face": [5, 0, 3], "designation": "M10", "modeled": true}));
+
+    let state = s.model.state();
+    let face = solidcraft_doc::naming::locate_one(&state, Some("Rod"), "F2:face:9").unwrap().face;
+    let rod = &state.body("Rod").unwrap().body;
+    assert!(matches!(rod.record().faces[face].surface, Surface::Sweep { .. }), "the replay picks an exact screw flank");
+    let area = rod.face_area(face).unwrap().unwrap();
+    let before = exact_volume(&s, "Rod");
+    drop(state);
+
+    run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": ["F2:face:9"], "distance": "-0.05"}));
+    let after = exact_volume(&s, "Rod");
+    let lost = before - after;
+    // The initial rate of material removal is the area of the moved face. Curvature and the
+    // movement of its meeting edges make the finite 0.05 mm step differ from this first-order value.
+    let swept = 0.05 * area;
+    assert!(lost > 0.0 && (lost - swept).abs() <= 0.05 * swept, "lost {lost} mm³, expected about {swept} mm³");
+
+    let check_solid = |session: &Session| {
+        let errors: Vec<_> = session.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let state = session.model.state();
+        let rod = &state.body("Rod").unwrap().body;
+        let validity = rod.validity();
+        assert!(validity.is_empty(), "{validity:?}");
+        assert!(
+            rod.record().faces.iter().any(|face| matches!(
+                &face.surface,
+                Surface::Sweep { definition } if definition.normal_offset.is_some_and(|offset| offset.distance.abs() == 0.05)
+            )),
+            "the moved flank keeps its exact normal-offset definition"
+        );
+    };
+    check_solid(&s);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check_solid(&reopened);
+    let reopened_volume = exact_volume(&reopened, "Rod");
+    assert!((reopened_volume - after).abs() <= 1e-6 * after, "volume before and after reopening: {after}, {reopened_volume}");
 }
 
 /// A pipe thread's profile for [`pipe_material`]: (flank half angle, thread height h, flat at crest

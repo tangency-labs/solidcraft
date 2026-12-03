@@ -373,6 +373,47 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert!(again.record.pending(), "meshed from the part's display");
 }
 
+#[test]
+fn a_lazy_placement_moves_the_exact_screw_offset_source() {
+    use solidcore_record::brep::{Surface, sweep::NormalOffset};
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let region =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(10.0, -0.5), Vec2::new(11.0, -0.5), Vec2::new(11.0, 0.5), Vec2::new(10.0, 0.5)]), holes: vec![] };
+    let body = crate::helix::sweep_helix(&plane, &region, Vec3::ZERO, Vec3::Z, 2.0, 0.25).unwrap();
+    let mut record = body.record().clone();
+    let far = Rigid::of_matrix(&[[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [1e12 - 32., 0., 0., 1.]]).unwrap();
+    assert!(crate::placement::within_coordinate_ceiling(&record, &far));
+
+    // Exercise the record-only move with a synthetic source. Its points are farther from the
+    // axis than any other stored coordinate, so they alone can cross the ceiling.
+    let offset = NormalOffset { points: [[50., 0., -2.], [50.5, 0., 1.]], parameters: [2., 4.], distance: -0.05 };
+    let (index, definition) = record
+        .faces
+        .iter_mut()
+        .enumerate()
+        .find_map(|(index, face)| match &mut face.surface {
+            Surface::Sweep { definition } => Some((index, definition)),
+            _ => None,
+        })
+        .unwrap();
+    definition.normal_offset = Some(offset);
+    assert!(!crate::placement::within_coordinate_ceiling(&record, &far));
+
+    let source = Body::from_record_unheld(record).unwrap();
+    let motion = [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [5., -3., 2., 1.]];
+    let placed = transform_matrix(&source, motion).unwrap();
+    assert!(placed.record.pending(), "the placement must move the record lazily");
+    let Surface::Sweep { definition } = &placed.record().faces[index].surface else {
+        panic!("the placed face lost its sweep definition");
+    };
+    let actual = definition.normal_offset.unwrap();
+    assert_eq!(actual.points.map(Vec3::from), offset.points.map(|point| moved(motion, point)));
+    assert_eq!(actual.parameters, offset.parameters);
+    assert_eq!(actual.distance, offset.distance);
+}
+
 /// A translation that lands a vertex past `validate_built`'s ceiling (finite, absolute
 /// value at most 1e12) is an error. The same cylinder translated by 1e9, or by 10 mm, stays a
 /// lazy record: 1e9 plus the radius is still under the ceiling, which is not the 1e9 parameter cap.

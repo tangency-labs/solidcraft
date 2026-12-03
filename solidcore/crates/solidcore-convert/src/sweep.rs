@@ -157,7 +157,12 @@ mod tests {
             .evaluate_definition_point(uv)
             .unwrap();
         let actual = restored.evaluate_definition_point(uv).unwrap();
-        assert!((actual - expect).length() < 1e-14);
+        let [dx, dy, dz] = [
+            actual.x - expect.x,
+            actual.y - expect.y,
+            actual.z - expect.z,
+        ];
+        assert!(dx * dx + dy * dy + dz * dz < 1e-28);
         assert_eq!(restored.normal_offset_source().unwrap().distance, 0.05);
         assert_eq!(restored.normal_offset_source().unwrap().points, points);
         let mut reopened = moved.clone();

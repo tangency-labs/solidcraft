@@ -705,7 +705,10 @@ pub fn verified_screw_definition<'a>(
             };
             let originals = definition.half_angles().len();
             let turns = angular.len().saturating_sub(1);
-            if originals == 0 || turns == 0 || turns % originals != 0 {
+            let Some(divisions) = turns.checked_div(originals).filter(|&n| n > 0) else {
+                return Ok(None);
+            };
+            if turns.checked_rem(originals) != Some(0) {
                 return Ok(None);
             }
             let mut rebuilt = definition.clone();
@@ -714,7 +717,7 @@ pub fn verified_screw_definition<'a>(
                 &mut rebuilt,
                 definition.definition_map(),
                 f64::MAX,
-                Some(turns / originals),
+                Some(divisions),
             )?
         } else {
             screw_wall_on_chart(k, definition, definition.definition_map())?

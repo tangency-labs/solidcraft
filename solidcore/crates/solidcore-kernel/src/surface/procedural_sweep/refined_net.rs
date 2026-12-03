@@ -24,7 +24,9 @@ fn bad(reason: &'static str) -> SolidError {
 /// Choose a uniform subdivision of each original span. Across a cell of parameter
 /// width 1/n, the turn advances at most 4 tau/n since atan has derivative at most one.
 pub(super) fn subdivisions(d: &ProceduralSweep, max_spans: usize, budget: f64) -> Result<usize> {
-    let max_pieces = max_spans / d.taus.len().max(1);
+    let max_pieces = max_spans
+        .checked_div(d.taus.len())
+        .ok_or_else(|| bad("a screw refinement needs angular spans"))?;
     let motion = d.screw().ok_or_else(|| bad("expected a screw motion"))?;
     let lambda = Ivl::from(motion.pitch().abs()) / Ivl::checked(TAU, TAU);
     let tau = d.taus.iter().copied().fold(0.0_f64, f64::max);
@@ -239,8 +241,13 @@ pub(super) fn build(
     }
     let axis = scale(raw_axis, Ivl::from(1.0) / length);
     let lambda = Ivl::from(motion.pitch()) / Ivl::checked(TAU, TAU);
-    let mut stations = Vec::with_capacity(station_count);
-    let mut arcs = Vec::with_capacity(spans);
+    let mut stations = Vec::new();
+    stations
+        .try_reserve_exact(station_count)
+        .map_err(|_| bad("cannot allocate refined screw stations"))?;
+    let mut arcs = Vec::new();
+    arcs.try_reserve_exact(spans)
+        .map_err(|_| bad("cannot allocate refined screw spans"))?;
     let mut lift_error = 0.0_f64;
     for (parent, &tau) in d.stations.windows(2).zip(&d.taus) {
         k.check_cancelled(OP)?;
@@ -286,7 +293,9 @@ pub(super) fn build(
     }
     let mut error = CoefficientError::default();
     let mut reach = 0.0_f64;
-    let mut rows = Vec::with_capacity(profile.control_points.len());
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(profile.control_points.len())
+        .map_err(|_| bad("cannot allocate refined screw control rows"))?;
     for p in profile.control_points {
         k.check_cancelled(OP)?;
         let arm = sub(vec(p), origin);
@@ -295,7 +304,9 @@ pub(super) fn build(
         let tangent = cross(axis, radial);
         reach = reach.max(norm(arm).hi);
         let base = add(origin, along);
-        let mut row: Vec<CPoint> = Vec::with_capacity(columns);
+        let mut row: Vec<CPoint> = Vec::new();
+        row.try_reserve_exact(columns)
+            .map_err(|_| bad("cannot allocate a refined screw control row"))?;
         for (span, arc) in arcs.iter().enumerate() {
             for (j, c) in arc.iter().enumerate() {
                 let turned = add(scale(radial, c.cos), scale(tangent, c.sin));
