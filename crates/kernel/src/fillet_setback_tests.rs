@@ -150,7 +150,7 @@ fn a_pyramid_apex_without_a_common_ball_rounds_to_its_ridge_exactly() {
     assert!(out.validity().is_empty(), "{:?}", out.validity());
     let m = measure(&out).unwrap();
     let rel = |a: f64, b: f64| (a - b).abs() / b;
-    assert!(rel(m.volume, 848.690_972_160_223_87) < 1e-9, "volume {}", m.volume);
-    assert!(rel(m.area, 527.660_726_666_457_37) < 1e-9, "area {}", m.area);
+    assert!(rel(m.volume, 848.690_972_160_223_9) < 1e-9, "volume {}", m.volume);
+    assert!(rel(m.area, 527.660_726_666_457_3) < 1e-9, "area {}", m.area);
     assert_eq!(m.faces, 20);
 }
