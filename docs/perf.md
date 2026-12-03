@@ -1490,8 +1490,8 @@ happens in the app when a person's camera move ends.
 ## A sheet's views: bodies prepared and meshed once between them (2026-12-03, #25781)
 
 A design of 104 bodies with spline (NURBS) skins, on a sheet with the four standard views at 1:5,
-took about 95 s to draw in the Drawing workspace, and each change of the base view's scale took 70
-to 80 s to draw again (the view and the two projected from it). A CPU sample of the view threads
+took about 95 s to draw in the Drawing workspace, and each change of the base view's scale took
+about 58 s to draw again (the view and the two projected from it). A CPU sample of the view threads
 put nearly all of a view's time in `hlr::prepare`, which prepares a body for exact hidden lines:
 it trims every face, inverting the face's surface at each boundary sample, and that iterates on a
 spline surface. Two things were done once per view that do not depend on the view:
@@ -1513,7 +1513,7 @@ sheet (Apple M2 Max, `profiling` builds, load average 12 to 30 from other work):
 | | Before | After | |
 |---|---:|---:|---:|
 | four standard views drawn (5 and 3 runs) | 95 s (92 to 97) | 31 s (30 to 34) | 3.1× |
-| base view's scale changed, three views redrawn (4 runs each) | 74 s (69 to 79) | 28 s (27 to 28) | 2.7× |
+| base view's scale changed, three views redrawn (4 runs each) | 58 s (57 to 59) | 26 s (24 to 29) | 2.2× |
 
 What is left is the first view: as `drawing.export` reports it, preparing takes about 29 s there
 and 0.1 s in each view after it. Nearly all of those 29 s trim the faces of bodies that have a
