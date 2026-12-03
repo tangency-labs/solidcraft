@@ -11,4 +11,9 @@ A Draft is discussed in the pull request that adds it. Once accepted, the work i
 | [0003](0003-solidcore-consolidation.md) | solidcore consolidation: one implementation per job | Draft |
 | [0015](0015-plugin-ui-workspaces.md) | Plugin panels, workspaces and viewport content | Draft |
 | [0016](0016-failure-signatures.md) | Failure signatures and reproducible reports | Draft |
+| [0017](0017-workshop.md) | The Workshop: a marketplace for plugins, generators and themes | Draft |
+| [0018](0018-send-to-app.md) | Send to App: sending the open design to a local program in its own format | Draft |
 | [0019](0019-global-search.md) | One global search, and declarations that make plugins findable before they are installed | Draft |
+| [0021](0021-cadmpeg-boundary.md) | cadmpeg behind one boundary, STEP ours | Draft |
+| [0022](0022-pdm-requirements.md) | PDM requirements: what people need from data management in and around SolidCraft | Draft |
+| [0024](0024-error-model.md) | solidcore's error model: typed causes, stable kinds, a remedy, one public ops error | Draft |

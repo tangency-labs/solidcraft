@@ -7,6 +7,10 @@ use solidcraft_theme::Tokens;
 const ROW_H: f32 = super::TREE_ROW_HEIGHT;
 const INDENT: f32 = 14.0;
 const DIM_ICON_OPACITY: f32 = 0.4;
+/// A row's own colour bar: its width, and how far from the row's left edge it starts, past the
+/// 3-point branch bar a lit row draws there.
+const COLOUR_BAR_W: f32 = 3.0;
+const COLOUR_BAR_LEFT: f32 = 4.0;
 /// A badge on a row's icon: how far past the icon's right and bottom edges its 13-point circle
 /// reaches, the ring that keeps it clear of the icon, and the glyph centred in it.
 const BADGE: f32 = 13.0;
@@ -95,6 +99,9 @@ pub struct Row<'a> {
     pub status: Option<Status>,
     /// What [`Row::status`] says: the row's tooltip, in place of [`Row::tip`] (#8834).
     pub status_tip: Option<&'a crate::StatusTip>,
+    /// A colour the row is marked with down its left edge, clear of the row's own controls: a
+    /// component's identification colour (#16677).
+    pub colour_bar: Option<Color32>,
     /// Optional document appearance and shared trailing text slots.
     pub swatch: Option<Color32>,
     pub secondary: &'a str,
@@ -268,6 +275,13 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     };
     if let Some((w, colour)) = bar {
         ui.painter().rect_filled(Rect::from_min_size(r.left_top() + vec2(0.0, t.space_2), vec2(w, r.height() - 4.0)), t.radius_sm / 4, colour);
+    }
+    // A row's own colour (a component's identification colour): a bar beside the branch bars,
+    // left of every control the row has, so it marks the row without crowding the fold arrow,
+    // the eye, the radio, the icon or the name (#16677).
+    if let Some(colour) = row.colour_bar {
+        let left = r.left() + COLOUR_BAR_LEFT;
+        ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.top() + t.space_2), vec2(COLOUR_BAR_W, r.height() - 4.0)), t.radius_sm / 4, colour);
     }
     let mut x = r.left() + if row.compact { t.space_8 + row.depth as f32 * t.space_14 } else { 2.0 + row.depth as f32 * INDENT };
     let cy = r.top() + row_height / 2.0;
@@ -521,13 +535,17 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     solidcraft_ui_registry::publish_handle(&format!("row:{handle}"), r.center());
     let tip = match hover_on {
         0 if action_hover => row.action.map(|(_, tip)| solidcraft_ui_text::tr_label(tip)),
-        1 => Some(if row.fold == Some(true) { solidcraft_ui_text::tr("ui.collapse") } else { solidcraft_ui_text::tr("ui.expand") }),
-        2 => Some(if row.eye == Some(true) { solidcraft_ui_text::tr("ui.hide") } else { solidcraft_ui_text::tr("ui.show") }),
+        1 => Some(if row.fold == Some(true) { solidcraft_ui_text::tr_by_id("ui.collapse") } else { solidcraft_ui_text::tr_by_id("ui.expand") }),
+        2 => Some(if row.eye == Some(true) { solidcraft_ui_text::tr_by_id("ui.hide") } else { solidcraft_ui_text::tr_by_id("ui.show") }),
         3 if !row.radio_hint.is_empty() => Some(row.radio_hint),
-        3 => Some(if row.radio == Some(true) { solidcraft_ui_text::tr("ui.active_component") } else { solidcraft_ui_text::tr("ui.activate") }),
+        3 => Some(if row.radio == Some(true) {
+            solidcraft_ui_text::tr_by_id("ui.active_component")
+        } else {
+            solidcraft_ui_text::tr_by_id("ui.activate")
+        }),
         _ => None,
     };
-    let state = row.kind_tip.map(solidcraft_ui_text::tr).or(row.tip);
+    let state = row.kind_tip.map(solidcraft_ui_text::tr_by_id).or(row.tip);
     let resp = match (tip, state) {
         // The eye at the row's end shows its tip there, not under the name.
         (Some(t), _) if hover_on == 2 && eye_end => {
@@ -542,7 +560,14 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         (None, Some(state)) if elided => resp.backing_on_hover_text(format!("{label_display}\n{state}")),
         (None, Some(state)) => resp.backing_on_hover_text(state),
         (None, None) if !row.secondary.is_empty() || !row.count.is_empty() => {
-            resp.backing_on_hover_text(format!("{label_display}\n{}\n{}", row.secondary, row.count))
+            let mut tip = label_display.to_string();
+            for part in [row.secondary, row.count] {
+                if !part.is_empty() {
+                    tip.push('\n');
+                    tip.push_str(part);
+                }
+            }
+            resp.backing_on_hover_text(tip)
         }
         (None, None) if elided => resp.backing_on_hover_text(label_display.to_string()),
         (None, None) => resp,

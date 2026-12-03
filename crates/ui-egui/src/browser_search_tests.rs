@@ -201,7 +201,7 @@ fn the_kind_list_narrows_a_search_to_the_kinds_ticked() {
     assert!(handle_at("browser:search:kinds:badge").is_some(), "the filter shows kinds are ticked");
     // Every kind is counted, ticked or not: the list's numbers.
     let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
-    assert_eq!(counts, Some([9, 10, 7, 1, 1]));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 0]));
     click(&mut h, "browser:search:kind:body");
     assert_eq!(kinds(&h), [Kind::Sketch]);
     search(&mut h, "bolt");
@@ -429,7 +429,7 @@ fn f2_renames_a_group_during_a_search() {
     h.app.run("browser.move", json!({"component": 0, "folder": "sketches", "group": group, "items": [sketch.to_string()]})).unwrap();
     h.app.run("browser.rename_group", json!({"group": group, "name": "Holes"})).unwrap();
     search(&mut h, "bolt holes");
-    click(&mut h, "row:Holes (1)");
+    click(&mut h, "row:Holes");
     h.step(&json!({"key": "F2"})).unwrap();
     h.frames(2);
     assert!(matches!(h.app.menu.rename.as_ref().map(|r| &r.what), Some(crate::context_menu::RenameWhat::Group(id)) if *id == group));
@@ -438,7 +438,7 @@ fn f2_renames_a_group_during_a_search() {
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(2);
     assert_eq!(h.app.tree.search.text, "bolt holes");
-    assert_eq!((count("Slots (1)"), total(&h)), (1, 1));
+    assert_eq!((count("Slots"), total(&h)), (1, 1));
 }
 
 /// Editing a sketch rolls the model back to it, and a body a later feature removes stays out of
@@ -486,7 +486,7 @@ fn fold_browser(h: &mut Harness, collapsed: bool) {
 
 /// The header's action as assistive technology reports it: on or off.
 fn header_action_on(h: &Harness) -> Option<bool> {
-    let label = solidcraft_ui_text::tr("ui.browser_search_hint");
+    let label = solidcraft_ui_text::tr_by_id("ui.browser_search_hint");
     let nodes = &h.output.accesskit_update.as_ref()?.nodes;
     let (_, node) = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(label))?;
     node.toggled().map(|on| on == egui::accesskit::Toggled::True)
@@ -572,16 +572,16 @@ fn groups_list_only_what_holds_a_match() {
     }
     h.frames(2);
     search(&mut h, "bolt holes");
-    assert_eq!((count("Outer (1)"), count("Inner (1)"), count("Bolt holes"), count("Empty (0)")), (1, 1, 1, 0));
+    assert_eq!((count("Outer"), count("Inner"), count("Bolt holes"), count("Empty")), (1, 1, 1, 0));
     // A row closed in the search hides what it holds; the tree's own folds stay as they were.
     let folds = h.app.tree.collapsed.clone();
     crate::browser::toggle(&mut h.app, &format!("c0/g{inner}"), true);
     h.frames(2);
-    assert_eq!((count("Inner (1)"), count("Bolt holes")), (1, 0));
+    assert_eq!((count("Inner"), count("Bolt holes")), (1, 0));
     h.app.tree.search.clear();
     h.frames(2);
     assert_eq!(h.app.tree.collapsed, folds);
-    assert_eq!((count("Outer (1)"), count("Empty (0)")), (1, 1));
+    assert_eq!((count("Outer"), count("Empty")), (1, 1));
 }
 
 /// A placement's own Joints folder (#9130) stays out: the root folder lists the joints found.
@@ -928,7 +928,7 @@ fn groups_do_not_drag_during_a_search() {
     group("Bolt outline", "Outlines");
     h.frames(2);
     let drag = |h: &mut Harness| {
-        let (from, to) = (handle_at("row:Holes (1)").unwrap(), handle_at("row:Outlines (1)").unwrap());
+        let (from, to) = (handle_at("row:Holes").unwrap(), handle_at("row:Outlines").unwrap());
         h.call("ui.drag", json!({"x0": from.x + 40.0, "y0": from.y, "x1": to.x + 40.0, "y1": to.y + 4.0, "steps": 12}));
         h.frames(4);
     };
@@ -1057,7 +1057,7 @@ fn no_match_offers_to_end_the_search() {
     search(&mut h, "washer");
     pick_kind(&mut h, "sketch");
     assert_eq!(total(&h), 0);
-    assert!(h.widget(solidcraft_ui_text::tr("ui.browser_search_none")).is_some(), "it says no matches");
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("ui.browser_search_none")).is_some(), "it says no matches");
     assert!(h.widget("Nothing named “washer”").is_none());
 }
 
@@ -1094,4 +1094,54 @@ fn a_folded_browser_keeps_its_search_in_the_header() {
     assert!(browser_folded(&h));
     assert!(handle_at("browser:search").is_some(), "the field stays in the folded header");
     assert!(h.app.tree.search.on() && h.app.tree.search.text == "washer");
+}
+
+/// Canvases appear in the Browser's kind filter when the design has any, filter the Browser tree
+/// down to matching canvases, and Select all picks them in the tree.
+#[test]
+fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
+    let mut h = assembly();
+    // Without canvases, the kind list omits Canvas.
+    open(&mut h);
+    click(&mut h, "browser:search:kinds");
+    assert!(handle_at("browser:search:kind:canvas").is_none(), "no canvases yet");
+    click(&mut h, "browser:search:kinds");
+
+    // Insert two canvases and verify the filter option appears and works.
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(400u32.to_be_bytes());
+    png.extend(200u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let data = crate::scenario::image_file(&png);
+    let front =
+        h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80, "name": "Front blueprint"})).unwrap()["canvas"].as_u64().unwrap();
+    let logo =
+        h.app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 40, "name": "Logo decal"})).unwrap()["canvas"].as_u64().unwrap();
+    h.frames(3);
+
+    open(&mut h);
+    click(&mut h, "browser:search:kinds");
+    assert!(handle_at("browser:search:kind:canvas").is_some(), "Canvases appears in the filter menu");
+    click(&mut h, "browser:search:kind:canvas");
+    assert_eq!(kinds(&h), [Kind::Canvas]);
+    assert_eq!(total(&h), 2);
+    assert_eq!((count("Canvases"), count("Front blueprint"), count("Logo decal")), (1, 1, 1));
+    for gone in ["Document Settings", "Origin", "Bodies", "Sketches", "Joints", "Base plate", "Washer seat"] {
+        assert_eq!(count(gone), 0, "{gone} should be hidden when filtering by Canvases");
+    }
+    let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 2]));
+    click(&mut h, "browser:search:kinds");
+
+    // Combining text with the Canvases filter narrows further.
+    search(&mut h, "logo");
+    assert_eq!((total(&h), count("Canvases"), count("Front blueprint"), count("Logo decal")), (1, 1, 0, 1));
+
+    // Clearing text while keeping Canvases ticked and pressing Select all picks both canvases.
+    search(&mut h, "");
+    assert_eq!(total(&h), 2);
+    click(&mut h, "browser:search:select-all");
+    assert!(h.app.session.selection.is_empty());
+    assert!(h.app.tree.picked_joints.is_empty());
+    assert_eq!(h.app.tree.picked_canvases, [front, logo]);
 }
