@@ -40,6 +40,7 @@
 //! Non-rational 3D curves of degree 1 to [`MAX_DEGREE`], the boundary clamped, only.
 
 use super::vec::VecExt;
+use crate::geom::tol::scaled_zero2;
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::crv_deviation::{certified_distance, norm_up};
@@ -466,8 +467,9 @@ fn nearest(
 }
 
 /// Breakpoints at the parameters where `g` passes an interior knot of the boundary, so that no
-/// piece holds one: the point `(τ, κ)` on the segment of `g` that crosses `κ`. `None` where one
-/// cannot be put strictly between the segment's ends.
+/// piece holds one: the point `(τ, κ)` on the segment of `g` that crosses `κ`. If a crossing is
+/// within the kernel's knot resolution of a projected sample, keep the crossing. The resulting
+/// map still has to pass `certify`. Return `None` if the required breaks cannot be kept distinct.
 fn cross_knots(
     iso: &NlCurve,
     reversed: bool,
@@ -481,12 +483,16 @@ fn cross_knots(
         .into_iter()
         .filter(|k| *k > first && *k < last)
         .collect();
-    let (mut new_params, mut new_values) = (Vec::new(), Vec::new());
+    let (start, end) = (*params.first()?, *params.last()?);
+    let spacing = scaled_zero2(&start, &end);
+    let mut new_params = vec![start];
+    let mut new_values = vec![*values.first()?];
     for (tw, gw) in params.windows(2).zip(values.windows(2)) {
         let (ta, tb) = (*tw.first()?, *tw.get(1)?);
         let (ga, gb) = (*gw.first()?, *gw.get(1)?);
-        new_params.push(ta);
-        new_values.push(ga);
+        // Defer this sample until we know the next crossing is far enough from it.
+        let mut sample =
+            (ta - *new_params.last()? >= spacing && end - ta >= spacing).then_some((ta, ga));
         let (lo, hi) = (ga.min(gb), ga.max(gb));
         // The knots strictly inside the segment's range, in the order the segment meets them.
         let mut inside: Vec<f64> = interior
@@ -497,18 +503,30 @@ fn cross_knots(
         if reversed {
             inside.reverse();
         }
-        let mut before = ta;
         for kappa in inside {
             let t = ta + (kappa - ga) / (gb - ga) * (tb - ta);
-            if !(t > before && t < tb) {
+            if !(ta <= t && t <= tb) {
+                return None;
+            }
+            if let Some((at, value)) = sample.take().filter(|(at, _)| t - at >= spacing) {
+                new_params.push(at);
+                new_values.push(value);
+            }
+            if t - *new_params.last()? < spacing {
                 return None;
             }
             new_params.push(t);
             new_values.push(kappa);
-            before = t;
+        }
+        if let Some((at, value)) = sample {
+            new_params.push(at);
+            new_values.push(value);
         }
     }
-    new_params.push(*params.last()?);
+    if end - *new_params.last()? < spacing {
+        return None;
+    }
+    new_params.push(end);
     new_values.push(*values.last()?);
     *params = new_params;
     *values = new_values;
