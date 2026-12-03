@@ -906,14 +906,16 @@ mod tests {
             assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::ViewNavigator(_))), "the Custom View Navigator panel");
             assert_eq!(h.app.preferences.navigator_style, before, "nothing changes before OK");
         };
-        // Pick the body as a click in the view would, and turn Home off (it starts on).
+        // Pick the body as a click in the view would, turn Home off (it starts on) and pick Themed
+        // (it starts Modeled).
         let fill = |h: &mut crate::scenario::Harness| {
             let d = h.app.dialog.as_mut().unwrap();
             d.inputs[0].items = vec![Sel::Body { name: body.clone() }];
             if let Kind::ViewNavigator(form) = &mut d.kind {
                 assert!(form.home && form.arrows, "Home and the arrows start on");
+                assert_eq!(form.texture, NavigatorTexture::Modeled, "the panel starts Modeled");
                 form.home = false;
-                form.texture = NavigatorTexture::Modeled;
+                form.texture = NavigatorTexture::Themed;
             }
             h.frames(2);
         };
@@ -937,14 +939,14 @@ mod tests {
         assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Custom);
         assert_eq!(h.app.view_gizmo.shape.as_ref().map(|s| s.name.as_str()), Some(body.as_str()));
         assert!(!h.app.preferences.navigator_home && h.app.preferences.navigator_arrows);
-        assert_eq!(h.app.preferences.navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(h.app.preferences.navigator_texture, NavigatorTexture::Themed);
         assert_eq!(h.app.session.undo.len(), undo, "the navigator is never part of the design");
 
         // Opened again, the panel starts from the navigator as it is.
         open(&mut h);
         let d = h.app.dialog.as_ref().unwrap();
         assert_eq!(d.inputs[0].items, vec![Sel::Body { name: body.clone() }]);
-        assert!(matches!(&d.kind, Kind::ViewNavigator(f) if !f.home && f.texture == NavigatorTexture::Modeled));
+        assert!(matches!(&d.kind, Kind::ViewNavigator(f) if !f.home && f.texture == NavigatorTexture::Themed));
     }
 
     #[test]

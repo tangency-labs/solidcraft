@@ -9,10 +9,12 @@ use crate::{DEFAULT_MATERIAL, DocError, Document, Result};
 
 #[path = "config_rules.rs"]
 mod rules;
+pub(crate) use rules::validate_rule_value;
 pub use rules::*;
 #[path = "config_styles.rs"]
 mod styles;
 pub use styles::*;
+pub(crate) use styles::{validate_column_value, validate_face_appearance_value};
 #[path = "config_certificates.rs"]
 mod certificates;
 pub use certificates::*;
@@ -392,6 +394,18 @@ impl Document {
             return Err(DocError::Invalid("configuration table exceeds limits or has incomplete rows".into()));
         }
         let mut next = self.clone();
+        // A rule-only suppression target starts unsuppressed for each row. Configured
+        // targets instead get their baseline from the row below, before ordered rules run.
+        for rule in &self.configs.rules {
+            if rule.enabled
+                && let rules::RuleEffect::DriveSuppression { feature, .. } = rule.effect
+                && !self.configs.columns.contains(&Column::Suppress(feature))
+            {
+                let target =
+                    next.feature_mut(feature).ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: feature {feature} is gone")))?;
+                target.suppressed = false;
+            }
+        }
         let changes: Vec<(String, String)> = self
             .configs
             .columns
@@ -753,6 +767,7 @@ mod tests {
                 height: "10".into(),
                 operation: crate::Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some(name),
         )

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "dialog.cone_face_tip": "The face or vertex of the model the cone stands on: click here, then click it in the view. Left empty, X, Y and Z place it."
+  },
+  "ar": {
+    "dialog.cone_face_tip": "وجه النموذج أو رأسه الذي يقوم عليه المخروط: انقر هنا ثم انقر عليه في العرض. إذا تُرك فارغًا، تحدد X وY وZ موضعه."
+  },
+  "de": {
+    "dialog.cone_face_tip": "Die Fläche oder der Eckpunkt des Modells, auf dem der Kegel steht: hier klicken, dann in der Ansicht darauf klicken. Leer gelassen platzieren ihn X, Y und Z."
+  },
+  "he": {
+    "dialog.cone_face_tip": "הפאה או הקודקוד של המודל שעליהם החרוט ניצב: יש ללחוץ כאן ואז עליהם בתצוגה. אם נשאר ריק, X, Y ו-Z ממקמים אותו."
+  },
+  "ja": {
+    "dialog.cone_face_tip": "円錐が立つモデルの面または頂点: ここをクリックしてから、ビューでそれをクリック。空のままなら X、Y、Z で配置します。"
+  },
+  "ko": {
+    "dialog.cone_face_tip": "원뿔이 놓일 모델의 면 또는 꼭짓점: 여기를 클릭한 다음 뷰에서 그것을 클릭. 비워 두면 X, Y, Z로 배치합니다."
+  },
+  "vi": {
+    "dialog.cone_face_tip": "Bề mặt hoặc đỉnh của mô hình mà khối nón đứng trên đó: nhấp vào đây, sau đó nhấp vào nó trong khung nhìn. Để trống thì X, Y và Z đặt vị trí."
+  },
+  "zh": {
+    "dialog.cone_face_tip": "圆锥体所立的模型面或顶点：先单击此处，再在视图中单击它。留空时由 X、Y、Z 放置。"
+  }
+}

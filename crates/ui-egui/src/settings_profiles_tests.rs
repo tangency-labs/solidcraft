@@ -43,10 +43,12 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // 108 -> 109 because Turn Around adds one portable Navigation preference; 110 -> 111 because
     // the keyboard profile (#15302) is a portable Shortcuts preference; 111 -> 113 because the Roll
     // key and the twist's roll (roll_key, trackpad_twist_rolls, #22691) are two more portable
-    // Navigation preferences.
+    // Navigation preferences; 113 -> 115 because show_discord_button and show_donate_button ride
+    // along so a profile can deploy the common setup (#25189); 115 -> 117 because
+    // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences.
     assert_eq!(
         keys.len(),
-        113,
+        117,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -873,11 +875,13 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "quick_measure",
         "radial_context_menu",
         "ribbon_click_ends_tool",
+        "ribbon_help",
         "ribbon_icon_grid",
         "ribbon_labels",
         "ribbon_menus_follow_hover",
         "ribbon_menus_skip_pinned",
         "ribbon_reveal",
+        "ribbon_small_icons",
         "ribbon_tabs_only",
         "right_drag_orbits",
         "roll_key",
@@ -886,6 +890,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "shortcut_again_ends_tool",
         "shortcut_cycles_modes",
         "show_design_view_switcher",
+        "show_discord_button",
+        "show_donate_button",
         "show_selected_hidden_edges",
         "sketch_align_points",
         "sketch_auto_dimensions",
@@ -938,7 +944,9 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: two fewer portable keys, show_document_browser and library_thumbnail_size, gone with the document browser;
     // Turn Around adds one portable Navigation preference to the 108 keys on main.
     // Test change: one more portable key, keyboard_profile (the keyboard profile your keys sit on, #15302).
-    assert_eq!(expected.len(), 113);
+    // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
+    // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
+    assert_eq!(expected.len(), 117);
     assert_eq!(actual, expected);
 }
 
@@ -1153,7 +1161,7 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
     let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
     // Not the defaults, so the profile has something to carry.
-    run(&mut h, "view.navigator", json!({"style": "custom", "body": body, "texture": "modeled", "arrows": false, "home": false}));
+    run(&mut h, "view.navigator", json!({"style": "custom", "body": body, "texture": "themed", "arrows": false, "home": false}));
     run(&mut h, "settings.profile.save", json!({"name": "Gizmo"}));
     let exported = capture(&h.app, "Gizmo");
     assert!(exported["view_gizmo"]["v"].is_array(), "the body is carried in the profile as plain numbers: {}", exported["view_gizmo"]);
@@ -1170,7 +1178,7 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     assert_eq!(shape.name, body);
     assert_eq!(shape.mesh.triangles.len(), h.app.view_gizmo.shape.as_ref().unwrap().mesh.triangles.len());
     assert_eq!(other.app.preferences.navigator_style, crate::prefs::NavigatorStyle::Custom);
-    assert_eq!(other.app.preferences.navigator_texture, crate::prefs::NavigatorTexture::Modeled);
+    assert_eq!(other.app.preferences.navigator_texture, crate::prefs::NavigatorTexture::Themed);
 
     // A profile saved before a body was chosen keeps the current body.
     run(&mut other, "settings.profile.apply", json!({"name": "Plain"}));

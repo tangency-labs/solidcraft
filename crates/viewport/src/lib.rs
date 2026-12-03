@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod analysis;
+pub mod app_icon;
 mod camera;
 pub mod clear_coat;
 pub mod flakes;

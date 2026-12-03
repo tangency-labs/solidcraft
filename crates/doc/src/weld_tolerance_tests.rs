@@ -18,33 +18,65 @@ fn fillet(family: Family, level: Level, t: f64, z: f64) -> Band {
 #[test]
 fn a_fillet_s_gap_follows_iso_5817_row_3_2_by_level_and_aws_d1_1() {
     let a = 6.0 / std::f64::consts::SQRT_2;
-    // t > 3: B 0.5 + 0.1a max 2, C 0.5 + 0.2a max 3, D 1 + 0.3a max 4; outside past D
+    // t > 3: B 0.5 + 0.1a max 2, C 0.5 + 0.2a max 3, D 1 + 0.3a max 4; refused past D, whatever the
+    // document's level, with no "outside" band before it (29 Nov)
     for (level, want) in [(Level::B, 0.5 + 0.1 * a), (Level::C, 0.5 + 0.2 * a), (Level::D, 1.0 + 0.3 * a)] {
         let b = fillet(Family::Iso, level, 10.0, 6.0);
         assert!(close(b.silent, want), "{level:?}: {}", b.silent);
-        assert!(close(b.outside.unwrap(), 1.0 + 0.3 * a));
-        assert_eq!(b.refused_past, Some(6.0), "refused only past the leg (Q227)");
+        assert_eq!(b.outside, None);
+        assert!(close(b.refused_past.unwrap(), 1.0 + 0.3 * a), "refused past level D, not past the leg");
         assert!(!b.proposed);
     }
     // the caps: a 30 mm leg's throat 21.2 gives 2.62 / 4.74 / 7.36 before them
     assert!(close(fillet(Family::Iso, Level::B, 10.0, 30.0).silent, 2.0));
     assert!(close(fillet(Family::Iso, Level::C, 10.0, 30.0).silent, 3.0));
-    assert!(close(fillet(Family::Iso, Level::D, 10.0, 30.0).outside.unwrap(), 4.0));
-    // t <= 3: B 0.2 + 0.1a, C 0.3 + 0.1a, D 0.5 + 0.1a, no cap
+    assert!(close(fillet(Family::Iso, Level::C, 10.0, 30.0).refused_past.unwrap(), 4.0));
+    // t <= 3: B 0.2 + 0.1a, C 0.3 + 0.1a, D 0.5 + 0.1a, no cap; refused past D
     let a = 2.0;
     let thin = |level| tolerance(Family::Iso, Joint::Fillet, Deviation::Gap, Sizes { t: 2.0, a: Some(a), ..Sizes::default() }, level).unwrap();
     assert!(close(thin(Level::B).silent, 0.4));
     assert!(close(thin(Level::C).silent, 0.5));
     assert!(close(thin(Level::D).silent, 0.7));
-    assert_eq!(thin(Level::C).refused_past, None, "no reach given");
-    // AWS: 2 mm, outside past 5, whatever the size
+    assert!(close(thin(Level::C).refused_past.unwrap(), 0.7));
+    // AWS: 1.6 mm (1/16 in) silent, refused past 5 mm, whatever the size
     let b = fillet(Family::Aws, Level::C, 10.0, 4.0);
-    assert_eq!((b.silent, b.outside, b.refused_past), (2.0, Some(5.0), Some(4.0)));
-    // no size to read: nothing to say under ISO; AWS's 2 and 5 mm need none, and no refusal point
+    assert_eq!((b.silent, b.outside, b.refused_past), (1.6, None, Some(5.0)));
+    // no size to read: nothing to say under ISO; AWS's limits need none
     let none = Sizes { t: 5.0, ..Sizes::default() };
     assert_eq!(tolerance(Family::Iso, Joint::Fillet, Deviation::Gap, none, Level::C), None);
     let b = tolerance(Family::Aws, Joint::Fillet, Deviation::Gap, none, Level::C).unwrap();
-    assert_eq!((b.silent, b.outside, b.refused_past), (2.0, Some(5.0), None));
+    assert_eq!((b.silent, b.refused_past), (1.6, Some(5.0)));
+}
+
+#[test]
+fn a_fillet_s_face_follows_iso_5817_rows_1_10_and_1_20_and_aws_d1_1() {
+    let face = |family, deviation, b, level| tolerance(family, Joint::Fillet, deviation, Sizes { t: 10.0, b, ..Sizes::default() }, level);
+    let convex = |family, b, level| face(family, Deviation::Convexity, Some(b), level).unwrap();
+    // ISO 5817 row 1.10 (503): B 1 + 0.1b max 3, C 1 + 0.15b max 4, D 1 + 0.25b max 5; outside past D
+    for (level, want) in [(Level::B, 1.0 + 0.1 * 8.0), (Level::C, 1.0 + 0.15 * 8.0), (Level::D, 1.0 + 0.25 * 8.0)] {
+        let b = convex(Family::Iso, 8.0, level);
+        assert!(close(b.silent, want), "{level:?}: {}", b.silent);
+        assert!(close(b.outside.unwrap(), 3.0) && b.refused_past.is_none() && !b.proposed);
+    }
+    assert!(close(convex(Family::Iso, 30.0, Level::B).silent, 3.0));
+    assert!(close(convex(Family::Iso, 30.0, Level::C).silent, 4.0));
+    assert!(close(convex(Family::Iso, 30.0, Level::C).outside.unwrap(), 5.0));
+    // AWS D1.1 Figure 7.4 by face width: 1/16 in to 5/16 in, 1/8 in below 1 in, 3/16 in from it
+    let inch = 25.4;
+    for (w, want) in [(7.9, inch / 16.0), (8.0, inch / 8.0), (25.3, inch / 8.0), (25.4, 3.0 * inch / 16.0)] {
+        let b = convex(Family::Aws, w, Level::C);
+        assert!(close(b.silent, want) && b.outside == Some(b.silent), "W {w}: {}", b.silent);
+    }
+    // no face width: nothing to say
+    assert_eq!(face(Family::Iso, Deviation::Convexity, None, Level::C), None);
+    // a concave face's lost throat: outside past the accuracy of a built bead, both families
+    for family in [Family::Iso, Family::Aws] {
+        let b = face(family, Deviation::Concavity, None, Level::D).unwrap();
+        assert_eq!((b.silent, b.outside, b.refused_past), (ACCURACY, Some(ACCURACY), None));
+    }
+    // only a fillet's face
+    assert_eq!(tolerance(Family::Iso, Joint::Butt, Deviation::Convexity, Sizes { t: 10.0, b: Some(8.0), ..Sizes::default() }, Level::C), None);
+    assert_eq!(tolerance(Family::Iso, Joint::Butt, Deviation::Concavity, Sizes::default(), Level::C), None);
 }
 
 #[test]
@@ -110,7 +142,7 @@ fn the_other_rows_read_their_sizes_and_name_their_refusal_point() {
 
 #[test]
 fn every_band_is_finite_with_a_source() {
-    let sizes = Sizes { t: 4.0, a: Some(3.0), reach: Some(4.0), l: Some(300.0), tube: false };
+    let sizes = Sizes { t: 4.0, a: Some(3.0), reach: Some(4.0), l: Some(300.0), tube: false, b: Some(8.0) };
     for family in [Family::Iso, Family::Aws] {
         for joint in JOINTS {
             for deviation in Deviation::ALL {
@@ -119,6 +151,7 @@ fn every_band_is_finite_with_a_source() {
                     let finite = |v: f64| v.is_finite() && v >= 0.0;
                     assert!(finite(b.silent) && b.outside.is_none_or(finite) && b.refused_past.is_none_or(finite), "{joint:?} {deviation:?}");
                     assert!(b.outside.is_none_or(|o| o >= b.silent), "{joint:?} {deviation:?}: outside below silent");
+                    assert!(b.refused_past.is_none_or(|r| r >= b.silent), "{joint:?} {deviation:?}: refused within silent");
                     assert!(!b.source.is_empty(), "{joint:?} {deviation:?}");
                 }
             }
@@ -142,7 +175,7 @@ fn the_user_s_value_replaces_the_silent_band_only() {
 #[test]
 fn keys_and_families() {
     let keys: Vec<_> = Deviation::ALL.iter().map(|d| d.key()).collect();
-    assert_eq!(keys, ["gap", "overlap", "tilt", "drift", "toe", "misalignment"]);
+    assert_eq!(keys, ["gap", "overlap", "tilt", "drift", "toe", "misalignment", "convexity", "concavity"]);
     assert_eq!(Family::of("aws_a2_4_2020"), Family::Aws);
     assert_eq!(Family::of("iso2553_2019_a"), Family::Iso);
     assert_eq!(Family::of("iso2553_2019_b"), Family::Iso);

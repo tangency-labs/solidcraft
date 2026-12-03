@@ -2,6 +2,13 @@
   "order": 250,
   "provenance": "Original mapping of the IBM Color Graphics Adapter palette",
   "base": "dark",
+  "requires": 3,
+  "options": [
+    {
+      "id": "accent",
+      "type": "none"
+    }
+  ],
   "colors": {
     "accent": "#55ffff",
     "accent_soft": "#ff55ff",
@@ -49,6 +56,7 @@
     "border": "#55ffff",
     "box_crossing": "#ff55ff",
     "box_window": "#55ffff",
+    "card_fill": "#000000",
     "chip": "#aa00aa",
     "construction_geom": "#aaaaaa",
     "construction_plane": "#ffff5522",
@@ -182,6 +190,7 @@
     "sheet_soft": "#000000",
     "sketch": "#55ffff",
     "sketch_accent": "#ff55ff",
+    "sketch_group": "#00aaaa",
     "sketch_centerline": "#ffff55",
     "sketch_conflict": "#ff5555",
     "sketch_construction": "#aaaaaa",

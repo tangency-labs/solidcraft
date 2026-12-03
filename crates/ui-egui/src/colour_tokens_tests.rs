@@ -135,7 +135,7 @@ fn analysis_colours_reach_the_shader_in_its_order() {
 }
 
 // Icons no longer take their colours from the caller or from `IconColors`: the SVG masters name
-// palette roles (`crates/look/icons/design/palette.toml`, light and dark, plus accents) that the
+// palette roles (`crates/color/inputs/palette.toml`, light and dark, plus accents) that the
 // kit's renderer (`ui_kit::icons`) resolves in SolidCraft's set (`solidcraft_look::icons::SET`). The look crate's
 // own tests hold that every master parses and that only the palette's colours exist, including
 // its colour-vision variants.
@@ -161,6 +161,7 @@ const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("dialogs_save_mesh.rs", 1, "an installed slicer's own icon, drawn untinted"),
     ("dialogs_library.rs", 1, "a library appearance's swatch: the colour is the fact"),
     ("render_ui/scene.rs", 2, "Browser appearance swatches: the colours are document data"),
+    ("browser.rs", 1, "a component identification swatch in the Browser: the colour is document data (#16677)"),
     ("render_workspace_library.rs", 1, "a catalog appearance preview: the colour is authored data"),
     ("render_workspace_materials.rs", 1, "an authored material swatch: the displayed colour is the material data"),
     ("render_workspace_quality.rs", 1, "the denoise guide legend reproduces categorical mask pixels; colour is exported image data"),
@@ -427,6 +428,7 @@ fn every_engine_colour_tag_is_placed() {
         "SKETCH_LOST",
         "SKETCH_CONSTRUCTION",
         "SKETCH_CENTERLINE",
+        "SKETCH_GROUP",
         "AXIS_X",
         "AXIS_Y",
         "AXIS_Z",
