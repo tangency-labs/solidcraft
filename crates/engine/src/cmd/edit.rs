@@ -3733,6 +3733,61 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
     }
+    // A redefine that names no connectors or end leaves keeps the stored ones (#16528), only
+    // where the loft's sections stay as they were, in order: a connector's points name the curves
+    // of each section by its place. A redefine that changes the sections and names none is
+    // refused, so stored points are never put on other sections, and never dropped.
+    let stored = match &old.kind {
+        FeatureKind::Loft { connectors, leave, .. } if cid == "solid.loft" => Some((connectors.clone(), *leave)),
+        FeatureKind::SurfaceLoft { connectors, leave, .. } if cid == "surface.loft" => Some((connectors.clone(), *leave)),
+        _ => None,
+    };
+    if let Some((connectors, leave)) = stored {
+        let keep_connectors = !connectors.is_empty() && params.get("connectors").is_none();
+        let keep_leave = solidcraft_doc::LoftEndLeave::any_set(&leave) && params.get("leave").is_none();
+        if keep_connectors || keep_leave {
+            // The sections the redefine gives, read as the command reads them (on a copy: a face
+            // section adds its sketch).
+            let mut probe = s.scratch();
+            let made = if cid == "solid.loft" {
+                super::features::loft_kind(&mut probe, &params)?
+            } else {
+                super::surface::surface_loft_kind(&mut probe, &params)?
+            };
+            let same = match (&old.kind, &made) {
+                (FeatureKind::Loft { sections: was, .. }, FeatureKind::Loft { sections: is, .. }) => was == is,
+                (FeatureKind::SurfaceLoft { sections: was, .. }, FeatureKind::SurfaceLoft { sections: is, .. }) => was == is,
+                _ => false,
+            };
+            if !same && keep_connectors {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "{} has connectors on its old sections, and the sections changed: give `connectors` for the new sections, or `[]` to remove them",
+                        old.name
+                    ),
+                ));
+            }
+            if !same {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "{} has an end angle or strength on its old sections, and the sections changed: give `leave` for the new first and last sections, or `[null, null]` to remove it",
+                        old.name
+                    ),
+                ));
+            }
+            if let Some(parameters) = params.as_object_mut() {
+                if keep_connectors {
+                    let points: Vec<&Vec<solidcraft_doc::LoftConnectorPoint>> = connectors.iter().map(|c| &c.points).collect();
+                    parameters.insert("connectors".into(), json!(points));
+                }
+                if keep_leave {
+                    parameters.insert("leave".into(), json!(leave));
+                }
+            }
+        }
+    }
     // A redefine keeps what the feature's result was (#21969): a surface body where it closes,
     // or a solid there in a feature saved before `stays_surface`.
     let stays = match &old.kind {
@@ -3901,7 +3956,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.insert("stays".into(), json!(side));
     }
     // A hole's and a primitive's `targets` are the bodies it takes part in: an edit that names
-    // them changes them (#17623), rather than the old participants overriding them.
+    // them changes them (#17623), rather than the old participants overriding them. An explicitly
+    // empty `targets: []` on a Hole clears stored participants back to automatic scoping (#25466).
     let targets_are_participants = matches!(
         old.kind,
         FeatureKind::Hole { .. }
@@ -3911,7 +3967,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
     ) && params.get("participants").is_none()
-        && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty());
+        && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
     if !old.participants.is_empty()
         && !targets_are_participants
         && let Some(parameters) = params.as_object_mut()

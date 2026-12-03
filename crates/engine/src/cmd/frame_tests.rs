@@ -9228,8 +9228,9 @@ fn separate_curves_and_point_pairs_keep_none_member_identity_and_analytic_volume
 
 #[test]
 fn frame_member_refusals_keep_their_geometry_data_and_session_failure_code() {
+    use solidcraft_feature_frames::frames_api::{PathFailure, PathRefusal};
+    use solidcraft_feature_frames::frames_route::{orient_stock, stock_line};
     use solidcraft_kernel::runtime::{ErrorClass, FailureCode, take_failure_code};
-    use solidcraft_kernel::{PathFailure, PathRefusal, orient_stock, stock_line};
 
     let expected_code = FailureCode { call: "frame_member", kind: FailureCode::OPS, operation: "FrameMember", class: ErrorClass::Unclassed };
     let origin = solidcore_record::Vec3::ZERO;
