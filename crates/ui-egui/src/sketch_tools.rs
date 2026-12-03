@@ -2012,39 +2012,49 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
         Mode::CurveAt => {
             let curve = active_sketch(app).and_then(|active| {
                 hits.iter().find_map(|hit| match hit {
-                    Hit::SketchCurve { sketch, id, .. } if *sketch == active => Some(id.clone()),
+                    Hit::SketchCurve { sketch, id, point, .. } if *sketch == active => Some((active, id.clone(), *point)),
                     _ => None,
                 })
             });
-            if let (Some(id), Some((p, _))) = (curve, at) {
-                if cmd == "sketch.extend" && EXTEND_PAIR.with(Cell::get) {
-                    // The pair chord picks the two curves to extend to where they meet: the first
-                    // click remembers its curve and point (in point_picks, which nothing draws for
-                    // Extend), the second runs the command with both, each growing from the end
-                    // nearest the point clicked on it.
-                    match tool.picks.first().cloned() {
-                        None => {
-                            tool.picks.push(id);
-                            tool.point_picks.push(xy(p));
-                            app.set_tool_hint("Extend: Shift-click the second curve");
-                        }
-                        Some(first) if first != id => {
-                            let first_pt = tool.point_picks.first().cloned();
-                            tool.picks.clear();
-                            tool.point_picks.clear();
-                            let mut params = json!({"curves": [first, id]});
-                            if let Some(first_pt) = first_pt {
-                                params["at"] = json!([first_pt, xy(p)]);
-                            }
-                            let _ = app.run(cmd, params);
-                        }
-                        Some(_) => {}
-                    }
+            if let Some((active, id, hit_point)) = curve {
+                let is_wire = solved_sketch(app, active).is_some_and(|ss| ss.sketch.wire_index(&id).is_some());
+                let at_val = if is_wire && matches!(cmd, "sketch.trim" | "sketch.extend") {
+                    Some(json!([hit_point.x, hit_point.y, hit_point.z]))
                 } else {
-                    tool.picks.clear();
-                    tool.point_picks.clear();
-                    let p = if cmd == "sketch.break" { picked_shared_end(app, &id, &hits).unwrap_or(p) } else { p };
-                    let _ = app.run(cmd, json!({"curve": id, "at": xy(p)}));
+                    at.map(|(p, _)| {
+                        let p = if cmd == "sketch.break" { picked_shared_end(app, &id, &hits).unwrap_or(p) } else { p };
+                        xy(p)
+                    })
+                };
+                if let Some(at_val) = at_val {
+                    if cmd == "sketch.extend" && EXTEND_PAIR.with(Cell::get) {
+                        // The pair chord picks the two curves to extend to where they meet: the first
+                        // click remembers its curve and point (in point_picks, which nothing draws for
+                        // Extend), the second runs the command with both, each growing from the end
+                        // nearest the point clicked on it.
+                        match tool.picks.first().cloned() {
+                            None => {
+                                tool.picks.push(id);
+                                tool.point_picks.push(at_val);
+                                app.set_tool_hint("Extend: Shift-click the second curve");
+                            }
+                            Some(first) if first != id => {
+                                let first_pt = tool.point_picks.first().cloned();
+                                tool.picks.clear();
+                                tool.point_picks.clear();
+                                let mut params = json!({"curves": [first, id]});
+                                if let Some(first_pt) = first_pt {
+                                    params["at"] = json!([first_pt, at_val]);
+                                }
+                                let _ = app.run(cmd, params);
+                            }
+                            Some(_) => {}
+                        }
+                    } else {
+                        tool.picks.clear();
+                        tool.point_picks.clear();
+                        let _ = app.run(cmd, json!({"curve": id, "at": at_val}));
+                    }
                 }
             }
         }
@@ -2552,6 +2562,24 @@ fn extend_preview_uncached(sk: &solidcraft_engine::sketch::Sketch, ci: usize, ho
     Some(vec![end, hit])
 }
 
+/// 3D world polyline of the piece Trim would remove from drawn 3D wire `id`, when Trim is active.
+pub(crate) fn trim_hover_piece_3d(app: &SolveApp, sketch: u64, id: &str, hit_point: Vec3) -> Option<Vec<Vec3>> {
+    app.tool.as_ref().filter(|t| t.cmd == "sketch.trim")?;
+    if active_sketch(app) != Some(sketch) {
+        return None;
+    }
+    solidcraft_engine::cmd::trim_wire_piece(&app.session, sketch, id, solidcraft_engine::sketch::WirePick::World(hit_point))
+}
+
+/// 3D world polyline Extend would add to drawn 3D wire `id`, when single-curve Extend is active.
+fn extend_preview_piece_3d(app: &SolveApp, sketch: u64, id: &str, hit_point: Vec3) -> Option<Vec<Vec3>> {
+    app.tool.as_ref().filter(|t| t.cmd == "sketch.extend" && t.picks.is_empty())?;
+    if active_sketch(app) != Some(sketch) {
+        return None;
+    }
+    solidcraft_engine::cmd::extend_wire_preview(&app.session, sketch, id, solidcraft_engine::sketch::WirePick::World(hit_point))
+}
+
 /// Rubber band for point tools and pick markers.
 pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     if solidcraft_engine::cmd::construction_line_mode(t.cmd).is_some() {
@@ -2563,20 +2591,22 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let Some(ss) = st.sketch(sid) else { return };
     let to = |p: Vec2| proj.to_screen(ss.plane.to_world(p));
     let tk = solidcraft_theme::Tokens::get();
-    if let Some(crate::viewport::Hit::SketchCurve { sketch, id, .. }) = &app.viewport.hover
-        && let Some(piece) = trim_hover_piece(app, *sketch, id)
-    {
-        let world: Vec<_> = piece.iter().map(|p| ss.plane.to_world(*p)).collect();
-        // In the error colour, thicker than a hover: it is what the click deletes.
-        crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(4.5, tk.error));
-    }
-    // Extend preview: the line or arc that would be added (or the end that would move).
-    if let Some(crate::viewport::Hit::SketchCurve { sketch, id, .. }) = &app.viewport.hover
-        && let Some(preview_line) = extend_preview_piece(app, *sketch, id)
-    {
-        let world: Vec<_> = preview_line.iter().map(|p| ss.plane.to_world(*p)).collect();
-        // Draw the preview extension line using preview_new color (same as fillet/chamfer preview)
-        crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(2.0, tk.preview_new.gamma_multiply(0.9)));
+    if let Some(crate::viewport::Hit::SketchCurve { sketch, id, point, .. }) = &app.viewport.hover {
+        let trim_world = trim_hover_piece(app, *sketch, id)
+            .map(|piece| piece.iter().map(|p| ss.plane.to_world(*p)).collect::<Vec<_>>())
+            .or_else(|| trim_hover_piece_3d(app, *sketch, id, *point));
+        if let Some(world) = trim_world {
+            // In the error colour, thicker than a hover: it is what the click deletes.
+            crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(4.5, tk.error));
+        }
+        // Extend preview: the line or arc that would be added (or the end that would move).
+        let extend_world = extend_preview_piece(app, *sketch, id)
+            .map(|preview_line| preview_line.iter().map(|p| ss.plane.to_world(*p)).collect::<Vec<_>>())
+            .or_else(|| extend_preview_piece_3d(app, *sketch, id, *point));
+        if let Some(world) = extend_world {
+            // Draw the preview extension line using preview_new color (same as fillet/chamfer preview)
+            crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(2.0, tk.preview_new.gamma_multiply(0.9)));
+        }
     }
     let stroke = Stroke::new(1.5, tk.sketch_accent);
     // A Trim drag: the pieces it will remove, then the path drawn so far.
@@ -2640,6 +2670,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     for id in t.picks.iter().filter(|x| *x != "|") {
         if let Some(ci) = ss.sketch.curve_index(id) {
             crate::tools::highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
+        } else if let Some(w) = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi)) {
+            let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+            crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
         } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
             crate::tools::highlight_point(painter, sp);
         }

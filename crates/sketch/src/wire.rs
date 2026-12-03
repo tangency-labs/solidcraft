@@ -243,7 +243,7 @@ fn control_samples(ctrl: &[Vec3], degree: u8) -> Option<Vec<Vec3>> {
 }
 
 /// Chord-height tolerance (mm) when sampling a drawn 3D arc into `pts`.
-const ARC_TOL: f64 = 1e-3;
+pub(crate) const ARC_TOL: f64 = 1e-3;
 
 /// The circular arc through `start`, `through` and `end` — the three points uniquely define
 /// it — running counter-clockwise about the plane normal from `start` through `through` to
@@ -874,13 +874,13 @@ impl Sketch {
 
 /// Places closer than this to a curve's end or to each other are one place (mm), as for Break on
 /// the sketch plane.
-const BREAK_GAP: f64 = 1e-6;
+pub(crate) const BREAK_GAP: f64 = 1e-6;
 
 /// The point of the polyline `pts` that lies over `q` on `plane`: the nearest to `q` once both
 /// are seen along the plane's normal. An affine projection keeps a segment's parameter, so the
 /// point is found on the segment in 3D at the parameter found on its shadow. With `refuse_past`,
 /// a place over the line past the first or last segment's outer end is `None`.
-fn over_plane_point(pts: &[Vec3], plane: &Plane, q: Vec2, refuse_past: bool) -> Option<Vec3> {
+pub(crate) fn over_plane_point(pts: &[Vec3], plane: &Plane, q: Vec2, refuse_past: bool) -> Option<Vec3> {
     if let [only] = pts {
         return Some(*only);
     }
@@ -906,7 +906,7 @@ fn over_plane_point(pts: &[Vec3], plane: &Plane, q: Vec2, refuse_past: bool) -> 
 /// it on the arc's samples `pts`: the cut is made on the circle, not on a chord of it. The search
 /// may leave the arc's ends by up to a sample spacing, so a place over the circle past an end
 /// comes back past it, for [`Sketch::break_drawn_wire`] to refuse or take to the end.
-fn over_plane_arc_point(arc: &WireArc, plane: &Plane, q: Vec2, near: Vec3, pts: &[Vec3]) -> Vec3 {
+pub(crate) fn over_plane_arc_point(arc: &WireArc, plane: &Plane, q: Vec2, near: Vec3, pts: &[Vec3]) -> Vec3 {
     use std::f64::consts::TAU;
     let u = arc.start - arc.center;
     let e = arc.normal.cross(u);
