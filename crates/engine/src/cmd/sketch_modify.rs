@@ -227,6 +227,7 @@ fn curve_by_id(sk: &Sketch, id: &str, cmd: &str) -> Result<usize> {
     {
         return Err(bad(cmd, "break the offset association before editing its output"));
     }
+    super::sketch_group::refuse_members(sk, &[id.to_string()], cmd)?;
     Ok(c)
 }
 
@@ -687,11 +688,49 @@ fn refuse_offset_ends(sk: &Sketch, ci: usize, what: &str, cmd: &str) -> Result<(
     }
 }
 
+/// Read a pick point: `[x, y, z]` (world) or `[x, y]` (sketch plane). An object containing `"z"`
+/// is parsed strictly as a 3D world point so an invalid `"z"` is never silently dropped.
+fn pick_point(v: &Value) -> Option<solidcraft_sketch::WirePick> {
+    if v.as_object().is_some_and(|o| o.contains_key("z")) {
+        crate::params::vec3(v).map(solidcraft_sketch::WirePick::World)
+    } else {
+        crate::params::vec3(v).map(solidcraft_sketch::WirePick::World).or_else(|| vec2(v).map(solidcraft_sketch::WirePick::Plane))
+    }
+}
+
+fn req_pick_point(cmd: &str, p: &Value, k: &str) -> Result<solidcraft_sketch::WirePick> {
+    p.get(k).and_then(pick_point).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
+}
+
+/// Resolve a `WirePick` onto the sketch plane for a 2D planar curve.
+fn pick_to_plane(s: &Session, p: &Value, cmd: &str, pick: solidcraft_sketch::WirePick) -> Result<Vec2> {
+    match pick {
+        solidcraft_sketch::WirePick::Plane(v) => Ok(v),
+        solidcraft_sketch::WirePick::World(w) => {
+            if s.sheet_sketching() {
+                return Err(bad(cmd, "a 3D point is not supported on a sheet sketch; give `[x, y]`"));
+            }
+            let id = sketch_store::target(s, p, cmd)?;
+            let plane = s.world_state()?.sketch(id).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "the sketch has no plane"))?;
+            Ok(plane.to_local(w))
+        }
+    }
+}
+
 /// Trim the picked piece and release eligible offset extents in the same undo step.
 fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.trim";
-    let at = req_vec2(cmd, p, "at")?;
+    let pick = req_pick_point(cmd, p, "at")?;
     let model_edit = !s.sheet_sketching();
+    // A drawn 3D line or arc trims in 3D against other wires and plane curves (#25678).
+    if model_edit
+        && let Some(wire) = str_(p, "curve")
+        && sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?.wire_index(wire).is_some()
+    {
+        let (out, info) = super::sketch_3d::trim_drawn(s, p, cmd, wire, pick)?;
+        return reply(cmd, TrimResult { result: out, sketch: info, created: None, param_warnings: Vec::new() });
+    }
+    let at = pick_to_plane(s, p, cmd, pick)?;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let ci = curve_arg(sk, p, cmd)?;
         let released = release_trim_offsets(sk, doc, ci, cmd)?;
@@ -1134,7 +1173,8 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             after = (si, t);
             // A piece trim refuses (a closed spline crossed once) stays as it was.
             let before = sk.clone();
-            let cut = release_trim_offsets(sk, doc, ci, cmd).and_then(|released| {
+            let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
+            let cut = super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, ci, cmd)).and_then(|released| {
                 let (out, gone) = remove_piece(sk, ci, q, cmd)?;
                 Ok((out.released(released), gone))
             });
@@ -1740,7 +1780,37 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.extend";
     let on_sheet = s.sheet_sketching();
     let pair = pair_request(p, cmd)?;
-    let at = if pair.is_none() { req_vec2(cmd, p, "at")? } else { Vec2::default() };
+    let pick = if pair.is_none() { Some(req_pick_point(cmd, p, "at")?) } else { None };
+    // Drawn 3D lines and arcs extend in 3D (#25678).
+    if !on_sheet {
+        if let Some((ids, picks)) = &pair {
+            let sk = sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?;
+            let a_wire = ids.first().is_some_and(|id| sk.wire_index(id).is_some());
+            let b_wire = ids.get(1).is_some_and(|id| sk.wire_index(id).is_some());
+            if a_wire && b_wire {
+                if let (Some(id_a), Some(id_b)) = (ids.first(), ids.get(1)) {
+                    let (out, info) = super::sketch_3d::extend_drawn_pair(s, p, cmd, id_a, id_b, *picks)?;
+                    return reply(cmd, ExtendResult { moved: out, sketch: info, param_warnings: Vec::new() });
+                }
+            } else if a_wire || b_wire {
+                return Err(bad(cmd, "extend two curves together when both are 2D or both are 3D"));
+            }
+        } else if let (Some(wire), Some(pick)) = (str_(p, "curve"), pick)
+            && sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?.wire_index(wire).is_some()
+        {
+            let (out, info) = super::sketch_3d::extend_drawn(s, p, cmd, wire, pick)?;
+            return reply(cmd, ExtendResult { moved: out, sketch: info, param_warnings: Vec::new() });
+        }
+    }
+    let pair_2d = match pair {
+        None => None,
+        Some((ids, None)) => Some((ids, None)),
+        Some((ids, Some([pa, pb]))) => Some((ids, Some([pick_to_plane(s, p, cmd, pa)?, pick_to_plane(s, p, cmd, pb)?]))),
+    };
+    let at = match pick {
+        Some(pk) => pick_to_plane(s, p, cmd, pk)?,
+        None => Vec2::default(),
+    };
     let (out, info) = edit(s, p, cmd, true, |sk, doc| {
         // The sheet receiver has already solved the exact paper-owned sketch.
         // Model-only parameter evaluation would discard sheet expressions.
@@ -1750,7 +1820,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, rep.failure(|_| "solve the existing sketch constraints before extending".into())));
             }
         }
-        if let Some((ids, ats)) = &pair {
+        if let Some((ids, ats)) = &pair_2d {
             return extend_pair(sk, ids, *ats, cmd);
         }
         let ci = curve_arg(sk, p, cmd)?;
@@ -1919,7 +1989,7 @@ fn move_end(sk: &mut Sketch, end: usize, q: Vec2, stop: Option<usize>, cutter: O
 
 /// The two-curve form of `sketch.extend`: `curves` names exactly two curves, `at` optionally one
 /// point per curve. `None` when the request is the single-curve form.
-fn pair_request(p: &Value, cmd: &str) -> Result<Option<(Vec<String>, Option<[Vec2; 2]>)>> {
+fn pair_request(p: &Value, cmd: &str) -> Result<Option<(Vec<String>, Option<[solidcraft_sketch::WirePick; 2]>)>> {
     let Some(list) = p.get("curves") else { return Ok(None) };
     if p.get("curve").is_some() {
         return Err(bad(cmd, "give `curve` with `at` (one curve) or `curves` (two curves), not both"));
@@ -1932,8 +2002,8 @@ fn pair_request(p: &Value, cmd: &str) -> Result<Option<(Vec<String>, Option<[Vec
     let ats = match p.get("at") {
         None => None,
         Some(v) => {
-            let pts = v.as_array().filter(|a| a.len() == 2).and_then(|a| a.iter().map(vec2).collect::<Option<Vec<Vec2>>>());
-            match pts.map(<[Vec2; 2]>::try_from) {
+            let pts = v.as_array().filter(|a| a.len() == 2).and_then(|a| a.iter().map(pick_point).collect::<Option<Vec<_>>>());
+            match pts.map(<[solidcraft_sketch::WirePick; 2]>::try_from) {
                 Some(Ok(two)) => Some(two),
                 _ => return Err(bad(cmd, "with `curves`, `at` is one point per curve: [[x,y],[x,y]]")),
             }
@@ -2249,6 +2319,53 @@ fn refuse_infinite_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
 /// could not release (#2874). The output's ends are recomputed from its source curves on every
 /// solve, so a corner cut there would be pulled back to the sharp corner, leaving full circles
 /// and an unsolved sketch.
+/// A corner (`point` or `a`, `b`) that would change a group member is refused: a group keeps its
+/// shape, so its curves change only once it is ungrouped. The corner reaches every curve at its
+/// point or at a point held coincident with it, since rounding it welds those points together.
+fn refuse_group_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
+    if sk.groups.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<usize> = ["a", "b"].iter().filter_map(|k| str_(p, k)).filter_map(|id| sk.curve_index(id)).collect();
+    // The points held coincident with `at`, through any chain of coincidences.
+    let joined = |mut at: Vec<usize>| {
+        loop {
+            let more: Vec<usize> = sk
+                .constraints
+                .iter()
+                .filter_map(|k| match k.kind {
+                    ConstraintKind::Coincident { p, q } if at.contains(&p) && !at.contains(&q) => Some(q),
+                    ConstraintKind::Coincident { p, q } if at.contains(&q) && !at.contains(&p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            if more.is_empty() {
+                return at;
+            }
+            at.extend(more);
+        }
+    };
+    let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends()).map_or(Vec::new(), |(a, b)| vec![a, b]);
+    // The corner: the given point, else the end the two curves share, else (curves that only
+    // meet once extended) all their ends.
+    let at = match str_(p, "point").and_then(|r| sk.resolve_point(r)) {
+        Some(point) => joined(vec![point]),
+        None => {
+            let (a, b) = (named.first().map_or(Vec::new(), |c| ends(*c)), named.get(1).map_or(Vec::new(), |c| ends(*c)));
+            let shared: Vec<usize> = a.iter().copied().filter(|e| joined(vec![*e]).iter().any(|q| b.contains(q))).collect();
+            joined(if shared.is_empty() { a.into_iter().chain(b).collect() } else { shared })
+        }
+    };
+    let curves: Vec<String> = sk
+        .curves
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| named.contains(i) || c.kind.point_ids().iter().any(|q| at.contains(q)))
+        .map(|(_, c)| c.id.clone())
+        .collect();
+    super::sketch_group::refuse_members(sk, &curves, cmd)
+}
+
 fn refuse_offset_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
     let output = |c: usize| sk.curves.get(c).filter(|c| sk.offset_distance(&c.id).is_some()).map(|c| c.id.clone());
     let found = match str_(p, "point").and_then(|r| sk.resolve_point(r)) {
@@ -2838,6 +2955,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let on_sheet = s.sheet_sketching();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        for q in &corners {
+            refuse_group_corner(sk, q, cmd)?;
+        }
         let r = doc.eval(&r_expr, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(cmd, format!("radius: {e}")))?;
         if !(r > 1e-9 && r < 1e8) {
             return Err(bad(cmd, "radius must be positive"));
@@ -2852,6 +2972,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A corner symmetric to another is rounded with it (#18075).
         let corners = symmetric_corners(sk, &corners, cmd);
+        for q in &corners {
+            refuse_group_corner(sk, q, cmd)?;
+        }
         let released = release_corner_offsets(sk, doc, &corners, cmd)?;
         let pname = if on_sheet { r_expr.to_string() } else { doc.new_model_param(&r_expr, "mm")? };
         // The arcs by id: a fillet that takes a whole line removes it, which renumbers the curves.
@@ -3218,8 +3341,14 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
     let corners = corner_list(p, cmd)?;
     let on_sheet = s.sheet_sketching();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        for q in &corners {
+            refuse_group_corner(sk, q, cmd)?;
+        }
         // A corner symmetric to another is cut with it (#18075).
         let corners = symmetric_corners(sk, &corners, cmd);
+        for q in &corners {
+            refuse_group_corner(sk, q, cmd)?;
+        }
         let released = release_corner_offsets(sk, doc, &corners, cmd)?;
         // Every corner is cut alike, in one edit: a corner that can't be cut refuses them all.
         // A corner named twice (its point, then its two lines, say) would be cut again where
@@ -4297,6 +4426,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`param` and `param2` must be different names"));
     }
     let ((sides, param, param2), info) = edit(s, p, cmd, true, |sk, doc| {
+        super::sketch_group::refuse_members(sk, &ids, cmd)?;
         sk.refresh_offsets()?;
         let rep = solve_current(sk, doc)?;
         if !rep.keeps_orientation() {
@@ -4569,6 +4699,55 @@ fn entities(sk: &Sketch, p: &Value, cmd: &str) -> Result<(Vec<usize>, Vec<usize>
         }
     }
     Ok((cs, ps))
+}
+
+/// `cs` with every curve of each closed group a curve of `cs` or a point of `ps` belongs to: its
+/// members, and its axis with `axes`. Returns those groups' ids. The curves of a group open for
+/// editing its contents move on their own.
+fn with_groups(sk: &Sketch, cs: &mut Vec<usize>, ps: &[usize], axes: bool) -> Vec<String> {
+    let mut groups = sk.groups_touching(cs, ps);
+    groups.retain(|id| sk.groups.iter().any(|b| b.id == *id && !b.is_open()));
+    for c in sk.group_curves(&groups, axes) {
+        if !cs.contains(&c) {
+            cs.push(c);
+        }
+    }
+    groups
+}
+
+/// The closed groups all of whose members are among the curves `cs`, with their axes taken out
+/// of `cs`: their copies get axes of their own.
+fn whole_groups(sk: &Sketch, cs: &mut Vec<usize>) -> Vec<String> {
+    let whole: Vec<String> = sk
+        .groups
+        .iter()
+        .filter(|b| !b.is_open() && b.curves.iter().all(|c| sk.curve_index(c).is_some_and(|i| cs.contains(&i))))
+        .map(|b| b.id.clone())
+        .collect();
+    let axes: Vec<usize> = sk.groups.iter().filter(|b| whole.contains(&b.id)).filter_map(|b| sk.curve_index(&b.axis)).collect();
+    cs.retain(|c| !axes.contains(c));
+    whole
+}
+
+/// After a copy of the curves `originals` as `copies` (the same order), each of the groups
+/// `groups` whose members were all copied gets a new group of its copies, with its scale and name.
+fn copy_groups(sk: &mut Sketch, groups: &[String], originals: &[usize], copies: &[usize]) -> Result<()> {
+    for id in groups {
+        let Some(b) = sk.groups.iter().find(|b| b.id == *id).cloned() else { continue };
+        let copied: Option<Vec<String>> = b
+            .curves
+            .iter()
+            .map(|c| {
+                let i = sk.curve_index(c)?;
+                let k = originals.iter().position(|o| *o == i)?;
+                copies.get(k).and_then(|n| sk.curves.get(*n)).map(|n| n.id.clone())
+            })
+            .collect();
+        if let Some(ids) = copied {
+            sk.make_group(&ids, b.scale, None, b.name.clone())?;
+        }
+    }
+    Ok(())
 }
 
 /// `cs` with the ellipse of every axis line in it and the axis lines of every ellipse in it: an
@@ -5081,8 +5260,14 @@ fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
         // move too, each by itself.
         let own: Vec<usize> = ps.iter().copied().filter(|q| !cs.iter().any(|c| sk.curves.get(*c).is_some_and(|c| c.kind.uses(*q)))).collect();
         let point_ids = |sk: &Sketch, qs: &[usize]| qs.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.clone())).collect::<Vec<_>>();
+        // A pick of a group member moves the whole group once. A copy of a whole group is a new
+        // group of its own, with an axis of its own; a copy of part of one is plain geometry.
+        let groups = if copy { whole_groups(sk, &mut cs) } else { with_groups(sk, &mut cs, &ps, true) };
         if copy {
+            let mut seen = std::collections::BTreeSet::new();
+            let originals: Vec<usize> = cs.iter().copied().filter(|c| seen.insert(*c)).collect();
             let (mut m, map) = copy_through(sk, &cs, &ps, &f, false, &|_| false, 1.0)?;
+            copy_groups(sk, &groups, &originals, &m)?;
             m.extend(text_curves);
             let copies: Vec<usize> = own.iter().filter_map(|q| map.iter().find(|(old, _)| old == q).map(|(_, new)| *new)).collect();
             let ids = ids_of(sk, &m);
@@ -5109,6 +5294,8 @@ fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok((ids, point_ids(sk, &copies), drawn_ids));
         }
         with_ellipse_axes(sk, &mut cs);
+        let mut groups = groups;
+        groups.extend(with_groups(sk, &mut cs, &ps, true));
         let riding = riders(sk, &involved_points(sk, &cs, &ps));
         ps.extend(riding);
         let held = holding(sk, &involved_points(sk, &cs, &ps));
@@ -5117,7 +5304,9 @@ fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
         released = release_broken(sk, &held);
         if rotate_constraints {
             let moved = involved_points(sk, &cs, &ps);
+            let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
             added = rotate_axis_constraints(sk, doc, &moved, ang)?;
+            sk.hold_added(&groups, &before);
         }
         cs.extend(text_curves);
         Ok((ids_of(sk, &cs), point_ids(sk, &own), Vec::new()))
@@ -5172,15 +5361,20 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         for link in links {
             text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, ang, k, false)?);
         }
+        let mut groups = with_groups(sk, &mut cs, &ps, true);
         with_ellipse_axes(sk, &mut cs);
+        groups.extend(with_groups(sk, &mut cs, &ps, true));
         let riding = riders(sk, &involved_points(sk, &cs, &ps));
         ps.extend(riding);
         // As Move does (#2980): what ties the picked geometry to what stays and no longer holds
         // after the turn is let go, else the solve drags the shape back and bends it (#15697).
         let held = holding(sk, &involved_points(sk, &cs, &ps));
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
+        sk.scale_group_lengths(&groups, k)?;
         let moved = involved_points(sk, &cs, &ps);
+        let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
         let _ = rotate_axis_constraints(sk, doc, &moved, ang)?;
+        sk.hold_added(&groups, &before);
         scale_dimensions(sk, doc, &cs, &moved, k)?;
         released = release_broken(sk, &held);
         cs.extend(text_curves);
@@ -5299,7 +5493,9 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let k = num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| bad(cmd, "`factor` must be a positive number"))?;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, ps) = entities(sk, p, cmd)?;
+        let mut groups = with_groups(sk, &mut cs, &ps, true);
         with_ellipse_axes(sk, &mut cs);
+        groups.extend(with_groups(sk, &mut cs, &ps, true));
         let b = if p.get("base").is_some() { point_or_ref(sk, p, "base", cmd)? } else { Vec2::ZERO };
         let f = move |q: Vec2| b + (q - b) * k;
         // A constraint tying the selection to a point that stays (a fillet's virtual corner on
@@ -5307,6 +5503,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         // away from it, else the solve bends the profile back toward it (#16611).
         let held = holding(sk, &involved_points(sk, &cs, &ps));
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
+        sk.scale_group_lengths(&groups, k)?;
         // The dimensions go with the geometry, else the solve pulls it back to the old sizes (#14411).
         let moved = involved_points(sk, &cs, &ps);
         scale_dimensions(sk, doc, &cs, &moved, k)?;

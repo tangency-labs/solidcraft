@@ -38,6 +38,7 @@
 
 pub mod affine;
 pub mod axial_section;
+pub mod bead;
 pub mod blend;
 pub mod blend_definition;
 pub mod blend_surface;
@@ -60,6 +61,10 @@ pub mod curve_sweep;
 pub mod cylinder_circle;
 pub mod cylinder_wall;
 pub mod datum;
+pub mod developable;
+pub mod dome;
+#[cfg(test)]
+mod dome_tests;
 pub mod dxf;
 pub mod edge_contacts;
 pub mod endpoint_incidence;
@@ -127,6 +132,7 @@ pub mod ruled_strip;
 pub mod section_corners;
 pub mod session;
 pub mod sketch_arc;
+pub mod spline;
 pub mod spline_projection;
 pub mod spline_space;
 pub mod split;
@@ -138,6 +144,7 @@ pub mod surface_cvs;
 pub mod surface_intersection;
 pub mod sweep;
 pub mod sweep_definition;
+pub mod swept_volume;
 pub mod tangent;
 pub mod threads;
 pub mod trim;
