@@ -2707,6 +2707,23 @@ fn boolean_identity_on_tangent_primitives() {
     }
 }
 
+/// Repair mesh first stops on Cancel: the stop token of the work it runs under reaches the
+/// repair, which then refuses, saying it was cancelled; without the token it repairs.
+#[test]
+fn a_stopped_mesh_repair_says_it_was_cancelled() {
+    let positions = [[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.], [0., 0., 10.], [10., 0., 10.], [10., 10., 10.], [0., 10., 10.]]
+        .map(|[x, y, z]| Vec3::new(x, y, z));
+    // A cube with its top missing.
+    let triangles = [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+    let stop = crate::Stop::new();
+    stop.stop();
+    let refused = stop.within(|| crate::route::mesh::repair_mesh(&positions, &triangles)).unwrap_err();
+    assert!(refused.0.contains("cancel"), "{refused}");
+    let repaired = crate::route::mesh::repair_mesh(&positions, &triangles).unwrap();
+    assert!(repaired.closed());
+    assert_eq!(repaired.triangles_added, 2);
+}
+
 /// #1989: a boolean watched by someone who cancelled (an agent's request cancelled while it
 /// computes off the window thread) does not start, saying so; unwatched, or watched and not
 /// cancelled, it runs as before.

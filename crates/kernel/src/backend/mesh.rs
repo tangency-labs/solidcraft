@@ -20,7 +20,14 @@ impl Meshes for Solidcore {
     }
 
     fn repair_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<MeshRepaired, MeshRefused> {
-        let mesh::MeshRepair { positions, triangles, report: r } = mesh::repair_mesh(positions, triangles).map_err(|e| MeshRefused(e.to_string()))?;
+        // The repair polls solidcore's cancellation context: the stop token of the work it runs
+        // under (Cancel in the app) is put there, as the other solidcore calls do.
+        let run = || mesh::repair_mesh(positions, triangles);
+        let repaired = match solidcraft_smlib::stop::token() {
+            Some(token) => solidcore_ops::cancel::within(&token, run),
+            None => run(),
+        };
+        let mesh::MeshRepair { positions, triangles, report: r } = repaired.map_err(|e| MeshRefused(e.to_string()))?;
         Ok(MeshRepaired {
             positions,
             triangles,

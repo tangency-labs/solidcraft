@@ -543,7 +543,11 @@ fn a_needle_whose_collapse_would_double_a_facet_stays() {
     // The needle is not collapsed.
     let mut tris = triangles.clone();
     let mut dropped = 0;
-    assert_eq!(remove_slivers(&points, &mut tris, &mut dropped), 0);
+    let mut reach = vec![0.0; points.len()];
+    assert_eq!(
+        remove_slivers(&points, &mut tris, &mut reach, &mut dropped),
+        0
+    );
     assert_eq!(tris, triangles);
     let whole = volume(&points, &triangles);
     let r = repaired(&points, &triangles);
@@ -639,19 +643,78 @@ fn removed_triangles_are_counted_where_they_go() {
 }
 
 #[test]
-fn an_edge_of_thousands_of_facets_is_untangled_within_its_budget() {
-    // 6,000 facets each way on the edge from corner 0 to corner 1, fanned round it.
+fn an_edge_of_thousands_of_facets_is_untangled_within_the_work_limit_and_can_be_cancelled() {
+    // 1,500 facets each way on the edge from corner 0 to corner 1, fanned round it.
     let mut points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
-    let mut triangles = Vec::new();
-    for i in 0..12_000u32 {
-        let a = std::f64::consts::TAU * f64::from(i) / 12_000.0;
+    let mut fan = Vec::new();
+    for i in 0..3_000u32 {
+        let a = std::f64::consts::TAU * f64::from(i) / 3_000.0;
         points.push([0.5, det::cos(a), det::sin(a)]);
         let c = i + 2;
-        triangles.push(if i % 2 == 0 { [0, 1, c] } else { [1, 0, c] });
+        fan.push(if i % 2 == 0 { [0, 1, c] } else { [1, 0, c] });
     }
-    let unhooked = untangle(&points, &mut triangles);
-    assert_eq!(unhooked, 12_000 - 2);
+    let go = &|| Ok(());
+    let mut triangles = fan.clone();
+    let mut work = 0;
+    assert_eq!(
+        untangle(&points, &mut triangles, &mut work, go),
+        Ok(3_000 - 2)
+    );
     assert_eq!(edge_uses(&triangles).get(&key(0, 1)), Some(&2));
+    // Every pair of the most held facets is weighed, and charged.
+    assert_eq!(work, 1_500 * 1_500);
+    // The two kept are the pair that bends least: they lie across the fan from each other, so
+    // they continue each other as one flat sheet (1,500 corners apart, give or take one).
+    assert_eq!(
+        triangles[0][2].abs_diff(triangles[1][2]).abs_diff(1_500),
+        1,
+        "{triangles:?}"
+    );
+    // Past the work limit the repair stops, and it stops when cancelled.
+    let mut work = MOST_FILL_WORK;
+    assert_eq!(
+        untangle(&points, &mut fan.clone(), &mut work, go),
+        Err(RepairError::Limit)
+    );
+    let mut work = 0;
+    let cancelled = &|| Err(RepairError::Cancelled);
+    assert_eq!(
+        untangle(&points, &mut fan.clone(), &mut work, cancelled),
+        Err(RepairError::Cancelled)
+    );
+}
+
+#[test]
+fn a_thin_solid_keeps_its_fill() {
+    // A plate 10,000 mm square and 5 µm thick with its top missing.
+    let (points, mut triangles) = cuboid([0.0; 3], [10_000.0, 10_000.0, 0.005]);
+    triangles.drain(2..4);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 10_000.0 * 10_000.0 * 0.005, 1e-3);
+    assert_eq!(r.report.triangles_added, 2);
+}
+
+#[test]
+fn a_collapse_that_would_take_a_corner_past_the_limit_is_not_made() {
+    // A needle 5 µm long from corner 8 to corner 4 on the cube's top front edge.
+    let (points, triangles) = cube_with_a_flat_facet(0.0005);
+    let mut dropped = 0;
+    // Corner 8's triangles were already taken 6 µm: 6 + 5 is past the limit.
+    let mut reach = vec![0.0; points.len()];
+    reach[8] = 0.006;
+    let mut tris = triangles.clone();
+    assert_eq!(
+        remove_slivers(&points, &mut tris, &mut reach, &mut dropped),
+        0
+    );
+    assert_eq!(tris, triangles);
+    // From where it was, the collapse is made, and corner 4 now reaches 5 µm.
+    let mut reach = vec![0.0; points.len()];
+    assert_eq!(
+        remove_slivers(&points, &mut tris, &mut reach, &mut dropped),
+        1
+    );
+    assert!((reach[4] - 0.005).abs() < 1e-12, "{}", reach[4]);
 }
 
 #[test]
@@ -665,6 +728,10 @@ fn zz_real_file() {
     let binary = bytes.len() >= 84
         && 84 + 50 * u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize == bytes.len();
     let ascii = !binary;
+    assert!(
+        ascii || bytes.len() >= 84,
+        "{path}: neither a binary nor an ASCII STL"
+    );
     if ascii {
         let text = String::from_utf8_lossy(&bytes);
         for line in text.lines() {
@@ -693,6 +760,11 @@ fn zz_real_file() {
             }
         }
     }
+    assert!(
+        !soup.is_empty() && soup.len() % 3 == 0,
+        "{path}: no triangles read ({} corners)",
+        soup.len()
+    );
     // Exact weld, as Insert Mesh does.
     let mut ids: HashMap<[u64; 3], u32> = HashMap::new();
     let mut points = Vec::new();
