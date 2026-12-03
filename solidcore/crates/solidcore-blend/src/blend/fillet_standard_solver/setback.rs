@@ -68,7 +68,7 @@ use crate::blend::fillet_section::setback_station::{
 };
 use crate::blend::fillet_solver::p1::{ExtensionCorners, FilletSolver, FilletSolverOps};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, SolverFailure, TraceFailure};
 use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent1d::{Extent1d, ExtentNd};
@@ -84,6 +84,7 @@ use crate::intersect::surface_intersector::p4::StationLeader;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::knots::Side;
 use crate::surface::surface::Surface;
@@ -319,6 +320,7 @@ impl SetbackFs {
         let s1 = face_base(brep, eu1, OP_CTOR)?;
         fs.curve_based.solver.surfaces =
             rail_slots(extending_offset(k, 0.0, s0)?, extending_offset(k, 0.0, s1)?);
+        fs.curve_based.extended = fs.chain_leader(k, brep)?;
         fs.curve_based.solver.finish_construction(k, pseudo)?;
         Ok(fs)
     }
@@ -1375,7 +1377,8 @@ impl SetbackFs {
     /// `SetExtensionFlags`: the base's flags, then (as the variable-radius solver extends its
     /// law's edge) an edge of degree above 1 that is not a line and has no extension yet
     /// extended (`C-infinity`) by its interval length at both ends: the leader the chamfer's
-    /// definition stores, as written.
+    /// definition stores, as written. (An edge the chain continues has its leader from the
+    /// start, [`Self::chain_leader`].)
     ///
     /// # Errors
     ///
@@ -1390,21 +1393,14 @@ impl SetbackFs {
         if self.curve_based.extended.is_some() {
             return Ok(());
         }
-        if self.curve_based.original.is_none() {
-            return Err(SolidError::invalid_input(OP, "no original curve"));
-        }
-        let Some(bsc) = self.curve_based.base_b_spline_curve()? else {
-            return Ok(());
-        };
-        if let Some(periods) = self.periodic_leader(&bsc)? {
-            self.curve_based.extended = Some(periods);
-            return Ok(());
-        }
         let original = self
             .curve_based
             .original
             .as_ref()
             .ok_or_else(|| SolidError::invalid_input(OP, "no original curve"))?;
+        let Some(bsc) = self.curve_based.base_b_spline_curve()? else {
+            return Ok(());
+        };
         if original.degree()? > 1 && original.is_line(k, 5, ANALYTIC_TOL)?.is_none() {
             let ivl = original.natural_interval();
             let first = ignored(bsc.create_extended_curve(
@@ -1427,36 +1423,191 @@ impl SetbackFs {
         Ok(())
     }
 
-    /// A closed edge's leader (#25530): the edge's curve, one period, with a period before and
-    /// one after it (`[lo − P, hi + P]`, the edge's interval `[lo, hi]` of period P), so that a
-    /// station trace round the edge from a given station anywhere on it (a rail end on a
-    /// support's own seam, which the edge's vertex is not on) runs one period on the curve
-    /// itself, and the definition's leader holds every station of it; not the curve continued
-    /// past its ends, which leaves the edge. `None` for an edge that is not closed (its ends
-    /// farther apart than the 3D tolerance), whose curve is not the edge's interval alone,
-    /// or where the copies do not join.
+    /// The leader of an edge the chain continues (#25530): the edge's curve continued past
+    /// each end the chain runs on from along the edge that continues it there
+    /// ([`Self::continuation`]), joined into one curve; `None` where the chain continues
+    /// neither end, for a line (whose continuation is the line) and for an edge of degree 1
+    /// or without a B-spline curve. A closed edge continues itself at both ends: its leader is
+    /// its curve with a period before and one after it. It is made with the solver, before
+    /// any station: every station past an end, the first guesses' among them, then lies on
+    /// it; past an end the chain does not continue, the curve's own continuation is made as
+    /// far as a station needs ([`Self::reach`], [`Self::set_extension_flags`]).
     ///
     /// # Errors
     ///
-    /// Those of the evaluations and the reparameterisation.
-    fn periodic_leader(&self, curve: &BSplineCurve) -> Result<Option<BSplineCurve>> {
+    /// Those of the continuations and of joining them.
+    fn chain_leader(&self, k: &Kernel, b: &Brep) -> Result<Option<BSplineCurve>> {
+        let Some(original) = self.curve_based.original.as_ref() else {
+            return Ok(None);
+        };
+        if original.degree()? <= 1 || original.is_line(k, 5, ANALYTIC_TOL)?.is_some() {
+            return Ok(None);
+        }
+        let Some(own) = self.curve_based.base_b_spline_curve()? else {
+            return Ok(None);
+        };
+        let before = self.continuation(k, b, &own, true)?;
+        let after = self.continuation(k, b, &own, false)?;
+        if before.is_none() && after.is_none() {
+            return Ok(None);
+        }
+        let mut pieces: Vec<BSplineCurve> = before
+            .into_iter()
+            .chain(std::iter::once(own))
+            .chain(after)
+            .collect();
+        BSplineCurve::create_by_joining(&mut pieces, None).map(Some)
+    }
+
+    /// The edge continued past its start (`at_start`) or end along the chain (#25530): the
+    /// curve of the edge at that vertex that lies on the same faces as this one and leaves
+    /// the vertex along this edge's tangent there (within the angular tolerance), the most
+    /// nearly tangent of them; this edge itself when it is closed. A vertex inside one pair
+    /// of faces (a support's seam crossing the edge, a split) cuts one curve, the faces'
+    /// intersection, in two: past the vertex the edge is its neighbour, and a station there
+    /// (a rail end on that seam, off the vertex) is a station of the neighbour's curve, the
+    /// one the neighbour's own blend piece holds; a polynomial continuation of a fitted curve
+    /// leaves the faces' intersection, and the two pieces' sections at that station then
+    /// differ (the crossed cylinders with the Z seam at 45: 4.6e-5 at a foot).
+    ///
+    /// The continuation is the neighbour's curve over its edge's interval, turned to run on
+    /// from this edge's end and reparameterised linearly so that its speed at the vertex is
+    /// this edge's (the leader is then C1 there, the tangents being parallel). `None` where
+    /// the curve itself runs on past the edge's end (its interval is longer than the edge's),
+    /// for an edge use without edge, and where no edge continues this one (the chain ends).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, the evaluations, the trim and the reparameterisation.
+    fn continuation(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        own: &BSplineCurve,
+        at_start: bool,
+    ) -> Result<Option<BSplineCurve>> {
+        let Some(eu) = self.curve_based.solver.edgeuses[0] else {
+            return Ok(None);
+        };
+        let Some(e) = edgeuse::edge(b, eu)? else {
+            return Ok(None);
+        };
         let (lo, hi) = (self.edge_interval.min(), self.edge_interval.max());
-        let period = hi - lo;
-        let natural = curve.natural_interval();
+        let natural = own.natural_interval();
         let snap = EFF_ZERO * (1.0 + lo.abs() + hi.abs());
-        let spans = period > snap;
-        if !spans || (natural.min() - lo).abs() > snap || (natural.max() - hi).abs() > snap {
+        let (end, curve_end) = if at_start {
+            (lo, natural.min())
+        } else {
+            (hi, natural.max())
+        };
+        if (curve_end - end).abs() > snap {
             return Ok(None);
         }
-        let start = curve.evaluate_point(lo)?;
-        let end = curve.evaluate_point(hi)?;
-        if start.distance(end) > self.curve_based.solver.approx_tol_3d {
-            return Ok(None);
+        let tol = self.curve_based.solver.approx_tol_3d;
+        let jet = own.evaluate(end, 1, !at_start, false)?;
+        let (joint, along) = match jet.as_slice() {
+            [p, d, ..] => (*p, *d),
+            _ => return Err(SolidError::invalid_input(OP, "short evaluation")),
+        };
+        // the edge's way on past this end
+        let onward = if at_start { -along } else { along };
+        let (v0, v1) = edge::start_end_vertices(b, e)?;
+        let mut vertex = None;
+        for v in [v0, v1].into_iter().flatten() {
+            if crate::topology::vertex::point(b, v)?.distance(joint) <= tol {
+                vertex = Some(v);
+                break;
+            }
         }
-        let mut before = curve.copy();
-        before.edit_parameterization(&Extent1d::from_min_max(lo - period, lo))?;
-        let mut copies = [before, curve.copy(), curve.copy()];
-        ignored(BSplineCurve::create_by_joining(&mut copies, None))
+        let Some(vertex) = vertex else {
+            return Ok(None);
+        };
+        let mut faces = edge::faces(b, e, None)?;
+        faces.sort_unstable();
+        let closed = v0.is_some() && v0 == v1;
+        let mut best: Option<(f64, BSplineCurve, Extent1d, bool, bool)> = None;
+        for other in crate::topology::vertex::edges(b, vertex, None)? {
+            if other == e && !closed {
+                continue;
+            }
+            let mut other_faces = edge::faces(b, other, None)?;
+            other_faces.sort_unstable();
+            if other_faces != faces {
+                continue;
+            }
+            let Some(curve) = edge::create_trimmed_nurbs_curve(k, b, other)? else {
+                continue;
+            };
+            let CurveKind::BSpline(curve) = curve.kind() else {
+                continue;
+            };
+            let span = curve.natural_interval();
+            // the neighbour's end at the vertex, and whether it leaves the vertex from its
+            // start (it then runs on as it is past this edge's end, or turned past its start)
+            let from_start = if at_start {
+                curve.evaluate_point(span.max())?.distance(joint) > tol
+            } else {
+                curve.evaluate_point(span.min())?.distance(joint) <= tol
+            };
+            let t = if from_start { span.min() } else { span.max() };
+            if curve.evaluate_point(t)?.distance(joint) > tol {
+                continue;
+            }
+            let leaves = match curve.evaluate(t, 1, !from_start, false)?.as_slice() {
+                [_, d, ..] => {
+                    if from_start {
+                        *d
+                    } else {
+                        -*d
+                    }
+                }
+                _ => continue,
+            };
+            let angle = ignored(onward.angle_between(leaves))?;
+            let Some(angle) = angle.filter(|a| *a <= self.curve_based.solver.ang_tol_rad) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(a, ..)| angle < *a) {
+                // (the speed it leaves at, to match this edge's)
+                let (speed, own_speed) = (leaves.length(), along.length());
+                let scale = if speed > 0.0 && own_speed > 0.0 {
+                    speed / own_speed
+                } else {
+                    1.0
+                };
+                let length = span.length() * scale;
+                let to = if at_start {
+                    Extent1d::from_min_max(end - length, end)
+                } else {
+                    Extent1d::from_min_max(end, end + length)
+                };
+                best = Some((angle, curve.copy(), to, from_start == at_start, other == e));
+            }
+        }
+        let Some((_, mut curve, to, turn, itself)) = best else {
+            return Ok(None);
+        };
+        if turn {
+            let span = curve.natural_interval();
+            curve.reverse_parameterization(&span)?;
+        }
+        curve.edit_parameterization(&to)?;
+        // another edge runs on as far as the trace's stations reach past this end
+        // (`reach_interval`), so that the leader passes no point twice where the chain
+        // closes on itself (two edges round one loop); a closed edge's leader keeps its
+        // period on each side, the one period its trace runs from a station off its vertex
+        let reach = crate::intersect::surface_intersector::p4::STATION_EXTENSION_FACTOR
+            * self.setbacks[0].max(self.setbacks[1])
+            / along.length();
+        if !itself && reach.is_finite() && reach < to.length() {
+            let mut keep = if at_start {
+                Extent1d::from_min_max(end - reach, end)
+            } else {
+                Extent1d::from_min_max(end, end + reach)
+            };
+            curve.trim(k, &mut keep, TrimMode::Notify)?;
+        }
+        Ok(Some(curve))
     }
 
     /// The extended edge as a B-spline curve: the leader the definition stores.
@@ -1884,6 +2035,139 @@ mod tests {
             assert!(jet.d2.length() < 1e-12, "{jet:?}");
         }
         assert!(before.point.distance(again.point) < 1e-12);
+    }
+
+    /// The leader of a rim cut in two on the same two faces (#25530): the top rim of a half
+    /// cylinder r 10, h 20 (from (10, 0, 20) over (0, 10, 20) to (-10, 0, 20)), split at
+    /// its middle. Past the vertex the edge is its neighbour: the leader runs on along it,
+    /// every point on the circle x^2 + y^2 = 100 at z = 20 (rounding), as far as the trace's
+    /// stations reach (setbacks 1) or to the neighbour's far end, the rim's other end
+    /// (setbacks 1000), with the edge's speed at the vertex on both sides (C1 there).
+    /// Past the rim's own end the next edge (a ruling, on the half turn's flat face) lies on
+    /// other faces: no continuation, the leader starts where the edge does.
+    #[test]
+    fn a_leader_past_a_vertex_on_the_same_faces_runs_on_along_its_neighbour() {
+        use crate::topology::EdgeId;
+        let (r, h) = (10.0, 20.0);
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_partial_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            r,
+            h,
+            0.0,
+            180.0,
+        )
+        .unwrap();
+        let on_rim = |b: &Brep, e: EdgeId| {
+            let ivl = edge::interval(b, e).unwrap();
+            let c = edge::curve(b, e).unwrap().unwrap();
+            (1..10).all(|i| {
+                let p = c
+                    .evaluate_point(&k, ivl.evaluate(f64::from(i) / 10.0))
+                    .unwrap();
+                (p.z - h).abs() < 1e-9 && p.y > 1e-6
+            })
+        };
+        let rim: Vec<EdgeId> = crate::topology::brep::p1::edges(&b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| on_rim(&b, e))
+            .collect();
+        assert_eq!(rim.len(), 1, "{rim:?}");
+        let ivl = edge::interval(&b, rim[0]).unwrap();
+        b.set_editing_enabled(true);
+        let mut k2 = Kernel::default();
+        let (first, second, middle) = crate::heal::stitch::p1::make_vertex_split_edge(
+            &mut k2,
+            &mut b,
+            rim[0],
+            ivl.evaluate(0.5),
+        )
+        .unwrap();
+        let (e, other) = (first.unwrap(), second.unwrap());
+        let middle = crate::topology::vertex::point(&b, middle.unwrap()).unwrap();
+        assert!(middle.distance(Point3::new(0.0, r, h)) < 1e-9, "{middle:?}");
+        let eus = edge::edgeuses(&b, e, None, None).unwrap();
+        let edge_interval = edge::interval(&b, e).unwrap();
+        let (lo, hi) = (edge_interval.min(), edge_interval.max());
+        let own = edge::curve(&b, e).unwrap().unwrap().clone();
+        let at = |s: f64| own.evaluate_point(&k, s).unwrap();
+        // which end of the edge is the middle vertex, and so where the leader runs on
+        let past_start = at(lo).distance(middle) < 1e-9;
+        assert!(past_start || at(hi).distance(middle) < 1e-9);
+        let joint = if past_start { lo } else { hi };
+        let speed = own.evaluate(&k, joint, 1, past_start, false).unwrap()[1].length();
+        // the rim's other end, the neighbour's far end
+        let other_ivl = edge::interval(&b, other).unwrap();
+        let other_curve = edge::curve(&b, other).unwrap().unwrap();
+        let ends =
+            [other_ivl.min(), other_ivl.max()].map(|t| other_curve.evaluate_point(&k, t).unwrap());
+        let far_end = if ends[0].distance(middle) < 1e-9 {
+            ends[1]
+        } else {
+            ends[0]
+        };
+        assert!((far_end.x.abs() - r).abs() < 1e-9 && far_end.y.abs() < 1e-9);
+        // setbacks 1: the trace's reach, F / |C'| past the vertex (F = 5 stand-offs, the
+        // half rim 5 pi long, far longer); setbacks 1000: the whole neighbour
+        for d in [1.0, 1000.0] {
+            let mut curve_based = CurveBasedFs::new(1e-6, 0.1, 0.01);
+            curve_based.original = Some(own.clone());
+            curve_based.solver.edgeuses = [eus.first().copied(), eus.get(1).copied()];
+            let fs = SetbackFs {
+                curve_based,
+                setbacks: [d, d],
+                edge_interval,
+            };
+            let leader = fs.chain_leader(&k, &b).unwrap().expect("the rim runs on");
+            let span = leader.natural_interval();
+            let (far, near) = if past_start {
+                (span.min(), span.max())
+            } else {
+                (span.max(), span.min())
+            };
+            // the rim's own end: no continuation
+            assert!(
+                (near - if past_start { hi } else { lo }).abs() < 1e-12,
+                "{span:?}"
+            );
+            if d < 10.0 {
+                let reach =
+                    crate::intersect::surface_intersector::p4::STATION_EXTENSION_FACTOR * d / speed;
+                assert!(
+                    ((far - joint).abs() - reach).abs() < 1e-9,
+                    "{span:?} {reach}"
+                );
+            } else {
+                let far_point = leader.evaluate_point(far).unwrap();
+                assert!(
+                    far_point.distance(far_end) < 1e-9,
+                    "{far_point:?} {far_end:?}"
+                );
+            }
+            for i in 0..=20 {
+                let p = leader
+                    .evaluate_point(span.evaluate(f64::from(i) / 20.0))
+                    .unwrap();
+                assert!(
+                    (p.x * p.x + p.y * p.y - r * r).abs() < 1e-9 && (p.z - h).abs() < 1e-12,
+                    "{d} {i}: {p:?}"
+                );
+            }
+            // C1 at the vertex: both sides' first derivatives the same
+            let left = leader.evaluate(joint, 1, true, false).unwrap();
+            let right = leader.evaluate(joint, 1, false, false).unwrap();
+            assert!(left[0].distance(middle) < 1e-9);
+            assert!(
+                (left[1] - right[1]).length() < 1e-9 * left[1].length(),
+                "{left:?} {right:?}"
+            );
+            // the edge itself is the leader over its interval
+            for s in [lo, 0.5 * (lo + hi), hi] {
+                assert!(leader.evaluate_point(s).unwrap().distance(at(s)) < 1e-12);
+            }
+        }
     }
 
     /// The leader of an open edge (#13710): the straight edge from (0, 0, 20) to (10, 0, 20)
