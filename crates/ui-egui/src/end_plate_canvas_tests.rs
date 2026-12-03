@@ -521,11 +521,11 @@ fn end_plate_keys_wait_for_a_drag_and_closing_the_window_drops_its_drag() {
 
 /// A tube post with the editor open on its top, preview done.
 fn editor() -> crate::scenario::Harness {
-    editor_on(1)
+    editor_on(1, [18.5, 0.0, 300.0])
 }
 
-/// [`editor`] on `posts` 300 mm posts 100 apart (`Post`, `Post2`, …), the first post's top picked.
-fn editor_on(posts: usize) -> crate::scenario::Harness {
+/// [`editor`] on `posts` 300 mm posts 100 apart (`Post`, `Post2`, …), the end at `first` picked.
+fn editor_on(posts: usize, first: [f64; 3]) -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
     for i in 0..posts {
         let (body, path) =
@@ -542,8 +542,7 @@ fn editor_on(posts: usize) -> crate::scenario::Harness {
             assert_eq!(r["ok"], true, "{c}: {r}");
         }
     }
-    let r =
-        h.call("engine.execute", json!({"command": "select.set", "params": {"items": [{"type": "face", "body": "Post", "point": [18.5, 0, 300]}]}}));
+    let r = h.call("engine.execute", json!({"command": "select.set", "params": {"items": [{"type": "face", "body": "Post", "point": first}]}}));
     assert_eq!(r["ok"], true, "{r}");
     let r = h.call("ui.start", json!({"command": "frame.end_plate"}));
     assert!(h.app.dialog.is_some(), "{r}");
@@ -823,7 +822,7 @@ fn ends_and_button(h: &crate::scenario::Harness, label: &str) -> (Vec<Sel>, Opti
 /// out all but the first. Each is disabled at 0.
 #[test]
 fn end_plate_apply_to_the_lit_ends_and_remove_from_all_but_the_first() {
-    let mut h = editor_on(3);
+    let mut h = editor_on(3, [18.5, 0.0, 300.0]);
     let first = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
     assert_eq!(first.len(), 1);
     // The first post's foot and both ends of the other two light.
@@ -853,4 +852,26 @@ fn end_plate_apply_to_the_lit_ends_and_remove_from_all_but_the_first() {
     assert_eq!(items, first, "only the first end is left");
     assert_eq!(remove, Some(false));
     assert_eq!(ends_and_button(&h, "Apply to 5").1, Some(true), "the five light again");
+}
+
+/// A click on a lit end of a member the preview rebuilt (its other end has the type's plate
+/// already) picks it, numbered as the design numbers that face: the lit end carries the
+/// preview's number, which differs there.
+#[test]
+fn end_plate_click_on_a_lit_end_of_a_rebuilt_member_picks_it() {
+    let mut h = editor_on(1, [18.5, 0.0, 0.0]);
+    assert!(h.app.preview.effective_replaced().contains(&"Post".to_string()), "the preview rebuilds the post");
+    let top = solidcore_record::Vec3::new(18.5, 0.0, 300.0);
+    let design = solidcraft_engine::doc::appearance::faces_within(h.app.session.model.state().body("Post").unwrap(), top, 1e-6)[0];
+    let lit = crate::dialogs_end_plate::lit_ends(&h.app);
+    assert_eq!(lit.len(), 1, "its top lights");
+    assert_ne!(lit[0].1, design, "the preview numbers the top differently");
+    h.app.fit_view();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [top.x, top.y, top.z]}})).unwrap();
+    h.frames_after_preview(30);
+    let items = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
+    assert_eq!(items.len(), 2, "{items:?} {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(matches!(&items[1], Sel::Face { body, index, .. } if body == "Post" && *index == design), "{items:?}");
+    assert!(crate::dialogs_end_plate::lit_ends(&h.app).is_empty(), "nothing left to light");
 }
