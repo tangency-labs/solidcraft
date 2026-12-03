@@ -30,6 +30,7 @@ pub enum PlaneDirection {
         /// The 3D direction.
         onto: [f64; 3],
     },
+}
 
 /// A planar face of a body lying in a plane ([`Regions::planar_faces_on`]).
 #[derive(Clone, Debug, PartialEq)]
