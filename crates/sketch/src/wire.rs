@@ -30,7 +30,7 @@ impl WireSpace {
     /// Coordinate semantics of a retained legacy producer, including a currently lost link.
     pub fn from_legacy_link(link: &Link) -> Self {
         match (&link.kind, &link.source) {
-            (LinkKind::Include, LinkSource::Edge { .. } | LinkSource::SketchCurve { .. })
+            (LinkKind::Include, _)
             | (_, LinkSource::OnSurface { .. } | LinkSource::Intersection { .. } | LinkSource::Iso { .. } | LinkSource::FaceOffset { .. }) => {
                 Self::Component
             }
@@ -243,7 +243,7 @@ fn control_samples(ctrl: &[Vec3], degree: u8) -> Option<Vec<Vec3>> {
 }
 
 /// Chord-height tolerance (mm) when sampling a drawn 3D arc into `pts`.
-const ARC_TOL: f64 = 1e-3;
+pub(crate) const ARC_TOL: f64 = 1e-3;
 
 /// The circular arc through `start`, `through` and `end` — the three points uniquely define
 /// it — running counter-clockwise about the plane normal from `start` through `through` to
@@ -321,8 +321,11 @@ fn control_ok(control: &WireControl, w: &Wire) -> bool {
 }
 
 fn clean(w: &[Vec3]) -> Option<Vec<Vec3>> {
-    if w.len() > MAX_WIRE_POINTS {
+    if w.is_empty() || w.len() > MAX_WIRE_POINTS {
         return None;
+    }
+    if let [p] = w {
+        return in_range3(*p).then(|| vec![*p]);
     }
     let mut out: Vec<Vec3> = Vec::new();
     for p in w {
@@ -417,7 +420,7 @@ impl Sketch {
                 || w.pts.len() > MAX_WIRE_POINTS
                 || w.fit.len() > MAX_FIT_POINTS
                 || w.ink_diameter.is_some_and(|w| !(1e-9..=1e9).contains(&w))
-                || (w.pts.len() == 1 && w.fit.len() != 1)
+                || (w.pts.len() == 1 && w.fit.len() != 1 && !(w.fit.is_empty() && w.link.is_some()))
                 || w.pts.iter().chain(&w.fit).any(|p| !in_range3(*p))
                 || w.arc.as_ref().is_some_and(|a| !arc_ok(a, &w.fit))
                 || w.control.as_ref().is_some_and(|c| !control_ok(c, w))
@@ -480,7 +483,7 @@ impl Sketch {
         for (k, pts) in ws.into_iter().enumerate() {
             let wid = match old.get(k) {
                 Some(o) => o.clone(),
-                None => self.fresh("w")?,
+                None => self.fresh(if pts.len() == 1 { "q" } else { "w" })?,
             };
             self.wires.push(Wire {
                 id: wid,
@@ -871,13 +874,13 @@ impl Sketch {
 
 /// Places closer than this to a curve's end or to each other are one place (mm), as for Break on
 /// the sketch plane.
-const BREAK_GAP: f64 = 1e-6;
+pub(crate) const BREAK_GAP: f64 = 1e-6;
 
 /// The point of the polyline `pts` that lies over `q` on `plane`: the nearest to `q` once both
 /// are seen along the plane's normal. An affine projection keeps a segment's parameter, so the
 /// point is found on the segment in 3D at the parameter found on its shadow. With `refuse_past`,
 /// a place over the line past the first or last segment's outer end is `None`.
-fn over_plane_point(pts: &[Vec3], plane: &Plane, q: Vec2, refuse_past: bool) -> Option<Vec3> {
+pub(crate) fn over_plane_point(pts: &[Vec3], plane: &Plane, q: Vec2, refuse_past: bool) -> Option<Vec3> {
     if let [only] = pts {
         return Some(*only);
     }
@@ -903,7 +906,7 @@ fn over_plane_point(pts: &[Vec3], plane: &Plane, q: Vec2, refuse_past: bool) -> 
 /// it on the arc's samples `pts`: the cut is made on the circle, not on a chord of it. The search
 /// may leave the arc's ends by up to a sample spacing, so a place over the circle past an end
 /// comes back past it, for [`Sketch::break_drawn_wire`] to refuse or take to the end.
-fn over_plane_arc_point(arc: &WireArc, plane: &Plane, q: Vec2, near: Vec3, pts: &[Vec3]) -> Vec3 {
+pub(crate) fn over_plane_arc_point(arc: &WireArc, plane: &Plane, q: Vec2, near: Vec3, pts: &[Vec3]) -> Vec3 {
     use std::f64::consts::TAU;
     let u = arc.start - arc.center;
     let e = arc.normal.cross(u);
