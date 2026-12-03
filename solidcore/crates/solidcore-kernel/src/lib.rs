@@ -49,6 +49,7 @@ pub mod blend;
 pub mod boolean;
 pub mod curve;
 pub mod deform;
+pub mod develop;
 pub mod eval;
 pub mod faceted_exchange;
 pub mod gap_wedge;
