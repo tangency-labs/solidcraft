@@ -467,6 +467,7 @@ select.edge_loop                  the selection; crates/engine/src/cmd/edit_test
 select.filter                     the selection
 select.invert                     the selection
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs
+select.parallel_edges             the selection; crates/engine/src/cmd/edit_tests.rs
 select.same_look                  the selection
 select.set                        the selection
 select.sharp_edges                the selection; crates/engine/src/cmd/edit_tests.rs
@@ -555,6 +556,11 @@ sketch.fillet                     2D sketch only (the sketch solver and engine t
 sketch.finish_auto_constrain      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.freeze_link                projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 sketch.glyphs                     2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.group.close                2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.group.make                 2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.group.open                 2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.group.properties           2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.group.ungroup              2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.infinite                   2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.insert_airfoil             2D sketch only; tested in crates/engine/src/cmd/sketch_import.rs (its file reader in crates/io/src/airfoil.rs, its bounds in solidcore-ops curve_fit)
 sketch.insert_dxf                 2D sketch only (the sketch solver and engine tests); no kernel operation
