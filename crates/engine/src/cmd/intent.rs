@@ -778,14 +778,20 @@ fn move_from_hole(s: &mut Session, p: &Value) -> Result<Value> {
         if mine.is_empty() {
             return Err(bad(cmd, "no print bridge is found at the hole once its layers are taken out of the model: nothing was changed"));
         }
-        // The bodies the hole cut are the ones with a face it made, not only the ones detection
-        // named a bridge on: detection skips a finding whose faces have no name, and a body it
-        // skipped would lose its layers unseen.
-        let cut: Vec<String> = world
+        // Read the hole's own result, before later features or placements. A changed exact
+        // body is a cut even when bridge detection cannot name a finding on it.
+        let at = s.model.results.iter().position(|r| r.id == id).ok_or_else(|| bad(cmd, "the hole result is gone"))?;
+        let result = s.model.results.get(at).ok_or_else(|| bad(cmd, "the hole result is gone"))?;
+        let input = at.checked_sub(1).and_then(|i| s.model.results.get(i));
+        let cut: Vec<String> = result
+            .state
             .bodies
             .iter()
             .filter(|b| {
-                !b.body.is_mesh() && solidcraft_doc::naming::face_names(b).iter().any(|n| solidcraft_doc::naming::strip_piece(n).starts_with(&prefix))
+                !b.body.is_mesh()
+                    && input.is_none_or(|r| {
+                        r.state.bodies.iter().find(|old| old.name == b.name).is_none_or(|old| !old.body.same_shape(&b.body))
+                    })
             })
             .map(|b| b.definition_name().to_string())
             .collect();

@@ -672,6 +672,36 @@ fn save_as_mesh_follows_the_views_intent_switch_after_the_dialog_opens() {
     assert_eq!(asks(&h), Some(json!(true)));
 }
 
+/// Send uses the current view at apply time; the plain-design override wins in both views.
+#[test]
+fn send_to_slicer_follows_the_views_intent_switch_after_the_dialog_opens() {
+    let mut h = Harness::new();
+    plate_with_a_bridge(&mut h);
+    h.app.intent_shown.set(true);
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Plate"}]})).unwrap();
+    h.app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+    h.app.start("file.send_to_slicer");
+    h.frames(4);
+    {
+        let d = h.app.dialog.as_mut().expect("the dialog is open");
+        let crate::dialogs::Kind::SaveMesh(k) = &mut d.kind else { panic!("mesh dialog") };
+        k.slicer = "prusa".into();
+        k.copy = false;
+    }
+    for plain in [false, true] {
+        let d = h.app.dialog.as_mut().unwrap();
+        let crate::dialogs::Kind::SaveMesh(k) = &mut d.kind else { panic!("mesh dialog") };
+        k.plain = plain;
+        for shown in [false, true, false] {
+            h.app.intent_shown.set(shown);
+            let d = h.app.dialog.as_ref().unwrap();
+            let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+            assert_eq!(commands[0].0, "file.send_to_slicer");
+            assert_eq!(commands[0].1.get("manufacturing_intent").cloned(), (shown && !plain).then(|| json!(true)));
+        }
+    }
+}
+
 /// The intent is drawn whether the highlight is built fresh or taken from its cache (a zoom with
 /// nothing hovered reuses it): the bridge does not disappear on the second frame.
 #[test]

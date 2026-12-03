@@ -942,6 +942,66 @@ fn move_from_hole_refuses_a_hole_that_cuts_a_covered_and_an_uncovered_body() {
     assert_eq!(s.doc.to_json(), before, "the design is as it was");
 }
 
+/// The cap is reduced on this test's thread so two real bodies cross the report boundary.
+#[test]
+fn move_from_hole_refuses_an_uncovered_body_after_the_report_limit() {
+    let _limit = crate::intent::report_test_limit::Guard::set(1);
+    let mut s = migration_pair(false);
+    let plain = migration_pair_plain(false);
+    let setup = plain.doc.manufacturing_intent.active().unwrap();
+    let whole = solidcraft_doc::IntentSetup { target: solidcraft_doc::SetupTarget::Design, ..setup.clone() };
+    let world = plain.world_state().unwrap();
+    let report = crate::intent::report(&plain.doc, &world, &whole, Some("print_bridge")).unwrap();
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0].body, "Plate");
+    let found = crate::intent::kind("print_bridge").unwrap().detect(&crate::intent::Ctx::of(&plain.doc, &world, &whole)).unwrap();
+    assert!(found.iter().skip(1).any(|f| f.body == "Twin"), "the uncovered body is beyond the cap");
+    assert_migration_pair_refused(&mut s);
+}
+
+/// The upper slab is cut only by the shaft: it has no step for detection to report. Coverage
+/// must therefore come from the hole result even though the covered plate supplies a finding.
+#[test]
+fn move_from_hole_refuses_an_uncovered_cut_without_a_bridge_finding() {
+    let plain = migration_pair_plain(true);
+    let setup = plain.doc.manufacturing_intent.active().unwrap();
+    let whole = solidcraft_doc::IntentSetup { target: solidcraft_doc::SetupTarget::Design, ..setup.clone() };
+    let world = plain.world_state().unwrap();
+    let found = crate::intent::kind("print_bridge").unwrap().detect(&crate::intent::Ctx::of(&plain.doc, &world, &whole)).unwrap();
+    assert!(found.iter().any(|f| f.body == "Plate"));
+    assert!(found.iter().all(|f| f.body != "Twin"));
+    assert_migration_pair_refused(&mut migration_pair(true));
+}
+
+fn migration_pair_plain(shaft_only: bool) -> Session {
+    let mut s = Session::default();
+    for (name, z, height) in [("Plate", 0, 10), ("Twin", if shaft_only { 6 } else { 0 }, if shaft_only { 4 } else { 10 })] {
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": height, "corner": [0, 0, z], "body_name": name}));
+    }
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 0], "direction": [0, 0, 1], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4}));
+    run(&mut s, "intent.setup.add", json!({"name": "Plate only", "process": "fdm", "body": "Plate"}));
+    s
+}
+
+fn migration_pair(shaft_only: bool) -> Session {
+    let s = migration_pair_plain(shaft_only);
+    let mut v: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for f in v["features"].as_array_mut().unwrap() {
+        if f["type"] == "hole" { f["hole"]["bridge"] = json!("0.2 mm"); }
+    }
+    Session::new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap())
+}
+
+fn assert_migration_pair_refused(s: &mut Session) {
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let id = hole_id(s);
+    let refused = s.execute("intent.move_from_hole", &json!({"feature": id})).unwrap_err().to_string();
+    assert!(refused.contains("does not cover") && refused.contains("Twin") && refused.contains("nothing was changed"), "{refused}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.undo.len(), undo);
+}
+
 /// Coverage is read from every body the hole cuts, wherever it comes in the order: with many
 /// bodies cut, the setup covering the first and the uncovered ones last, the refusal still names
 /// the last (the report's item limit, 10,000, cannot be reached in a test; the check does not use

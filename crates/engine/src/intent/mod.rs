@@ -374,10 +374,32 @@ pub fn kind(id: &str) -> Option<&'static dyn IntentKind> {
     kinds().into_iter().find(|k| k.id() == id)
 }
 
+#[cfg(test)]
+pub(crate) mod report_test_limit {
+    std::thread_local! {
+        pub static LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(solidcraft_doc::manufacturing_intent::MAX_ITEMS) };
+    }
+    pub struct Guard(pub usize);
+    impl Guard {
+        pub fn set(limit: usize) -> Self {
+            Self(LIMIT.replace(limit))
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LIMIT.set(self.0);
+        }
+    }
+}
+
 /// Every thing the kinds find in `setup`'s process on the bodies it covers, with the user's
 /// choice for each, then the saved items whose thing is not found now. `only` limits it to one
 /// kind. Changes nothing. For a setup whose process is none no kind has anything to say.
 pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Option<&str>) -> Result<Vec<Entry>, String> {
+    #[cfg(test)]
+    let limit = report_test_limit::LIMIT.get();
+    #[cfg(not(test))]
+    let limit = solidcraft_doc::manufacturing_intent::MAX_ITEMS;
     let mut out: Vec<Entry> = Vec::new();
     let intent = &doc.manufacturing_intent;
     let mode = setup.process;
@@ -407,7 +429,7 @@ pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Opt
             matched.insert((s.body.clone(), first));
             // The limit caps the suggestions listed from the search. A thing the user saved a
             // choice for is always listed, so an export can apply it (or report it lost).
-            if saved.is_none() && out.len() >= solidcraft_doc::manufacturing_intent::MAX_ITEMS {
+            if saved.is_none() && out.len() >= limit {
                 continue;
             }
             let mut entry = Entry {
