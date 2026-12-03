@@ -15,7 +15,10 @@
 //! meets a curved face, along whose own faces the blend's band fits, gets a plan ([`fits`]):
 //! anything else is the executives' to refuse or settle. Two edges whose lines come within
 //! their sections' reaches of each other get no plan: their prisms would cut into each other's
-//! band, which the blend executives settle and the prisms do not.
+//! band, which the blend executives settle and the prisms do not. Two edges on one line between
+//! faces in the same two planes, at one size, carry one prism and are planned
+//! (tangency-labs/solidcraft#12316); where their pieces of it meet, the application finds the
+//! second's band already cut and refuses.
 //!
 //! A concave edge's fill ends where the faces at the edge's ends, carried on, close it. Where
 //! those faces are extrusions along one of the edge's faces' normals (a section extruded, its
@@ -26,13 +29,18 @@
 
 use crate::blend::carried_face::plane_normal;
 use crate::blend::straight_wedge::{straight_wedge, StraightWedge};
+use crate::error::SolidError;
+use crate::eval::Frame;
 use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
 use crate::math::det;
+use crate::math::Vec2;
 use crate::math::EFF_ZERO;
+use crate::prism::profile::{halves, point_of, Region2, H2};
+use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::face_bounding_box;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
-use crate::topology::{edge, vertex, EdgeId, VertexId};
+use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
 /// The blend a run-out carries on.
@@ -242,7 +250,8 @@ pub fn slab_is_prism(k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
 /// (`kind`): `None` where an edge has no wedge ([`straight_wedge`]), a size is not positive and
 /// finite, the faces are too close to flat or to folded for the section, no face at an edge's
 /// ends is curved or a face of the edge is too narrow for the blend's contact line ([`fits`]),
-/// or two edges' lines come within their sections' reaches of each other.
+/// or two edges' lines come within their sections' reaches of each other and they do not carry
+/// one prism ([`one_prism`]).
 ///
 /// # Errors
 /// The kernel's errors from the wedges and the bounding box.
@@ -265,7 +274,7 @@ pub fn plan(
     let tolerance = (size * 1e-9).max(1e-9);
     let mut wedges = Vec::new();
     for &e in edges {
-        match straight_wedge(k, b, e)? {
+        match straight_wedge(k, b, e, tolerance)? {
             Some(w) => wedges.push(w),
             None => return Ok(None),
         }
@@ -280,16 +289,33 @@ pub fn plan(
         }
         plans.push(p);
     }
-    for (i, (a, pa)) in wedges.iter().zip(&plans).enumerate() {
-        for (c, pc) in wedges.iter().zip(&plans).skip(i + 1) {
+    for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
+        for ((c, pc), &dc) in wedges.iter().zip(&plans).zip(each).skip(i + 1) {
             let apart = line_distance(a.start, a.along, c.start, c.along);
-            if apart <= pa.reach + pc.reach + tolerance {
+            if apart <= pa.reach + pc.reach + tolerance
+                && !one_prism([a, c], [da, dc], apart, tolerance)
+            {
                 return Ok(None);
             }
         }
     }
     Ok(Some(plans))
 }
+
+/// Whether two wedges blended `d` carry one prism: their edges lie on one line (`apart` the
+/// lines' distance), between faces in the same two planes, at one size.
+fn one_prism([a, c]: [&StraightWedge; 2], d: [f64; 2], apart: f64, tolerance: f64) -> bool {
+    let same = |u: Vec3, v: Vec3| (u - v).length() <= ONE_PRISM_ANGLE;
+    let [m, n] = [a.normals, c.normals];
+    apart <= tolerance
+        && a.along.cross(c.along).length() <= ONE_PRISM_ANGLE
+        && a.concave == c.concave
+        && (d[0] - d[1]).abs() <= tolerance
+        && ((same(m[0], n[0]) && same(m[1], n[1])) || (same(m[0], n[1]) && same(m[1], n[0])))
+}
+
+/// The most two unit directions may differ by for [`one_prism`] to take them as one.
+const ONE_PRISM_ANGLE: f64 = 1e-9;
 
 /// [`plan`] for one wedge `w`, `d` the distance or radius, `size` the part's.
 fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -> Option<RunOut> {
@@ -391,7 +417,8 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
 /// of the edge's two faces holds the blend's contact line, `reach` in from the edge, along the
 /// edge from `reach` past its start to `reach` before its end (from its middle on an edge
 /// shorter than twice that): the blend's band lies on the edge's own faces, and only what its
-/// ends meet is too narrow for it. A face narrower than the band is the blend executives'
+/// ends meet is too narrow for it. The contact line is tested whole ([`holds_contact_line`]):
+/// no point of it is sampled. A face narrower than the band is the blend executives'
 /// refusal to give, with the largest size that fits; an edge ending on flat faces only is
 /// theirs to settle.
 fn fits(k: &Kernel, b: &mut Brep, w: &StraightWedge, reach: f64, tolerance: f64) -> Result<bool> {
@@ -424,19 +451,151 @@ fn fits(k: &Kernel, b: &mut Brep, w: &StraightWedge, reach: f64, tolerance: f64)
     let length = (w.end - w.start).length();
     let inset = reach.min(length * 0.5);
     for (&face, &into) in w.faces.iter().zip(&w.into) {
-        for i in 0..=SAMPLES {
-            let at = inset + (length - 2.0 * inset) * (f64::from(i) / f64::from(SAMPLES));
-            let p = w.start + w.along * at + into * reach;
-            if point_on_face(k, b, face, p, tolerance)?.is_none() {
-                return Ok(false);
-            }
+        if !holds_contact_line(
+            k,
+            b,
+            w,
+            face,
+            into,
+            [inset, length - inset],
+            reach,
+            tolerance,
+        )? {
+            return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// How many steps along the edge [`fits`] tries the contact lines at.
-const SAMPLES: u32 = 16;
+/// Whether the planar `face` of `w` holds the whole contact line `reach` in from the edge along
+/// `into` (the unit direction into the face, square to the edge), from `along[0]` to `along[1]`
+/// along the edge: read in the face's own plane, in the frame of the edge's start, the edge's
+/// direction and `into`, the face's region (its loops read exactly,
+/// [`crate::prism::sheet::planar_face_regions`]) holds both ends of the line and no loop of it
+/// comes within half the tolerance of the line ([`segment_in_region`]), the line taken `tolerance` nearer
+/// the edge so that a face exactly as wide as the band holds it; on an edge no longer than twice
+/// `reach` the line is one point, found on the face ([`point_on_face`]). A face that holds no region of
+/// the frame's plane, a hold that is not decided, or a region the read refuses (an edge not
+/// read exactly in the plane) holds no contact line.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+#[allow(clippy::too_many_arguments)]
+fn holds_contact_line(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    face: FaceId,
+    into: Vec3,
+    along: [f64; 2],
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    // an edge no longer than twice the reach: the line is the one point at its middle
+    if along[1] - along[0] <= tolerance {
+        let p = w.start + w.along * along[0] + into * reach;
+        return Ok(point_on_face(k, b, face, p, tolerance)?.is_some());
+    }
+    let frame = Frame {
+        origin: [w.start.x, w.start.y, w.start.z],
+        x_axis: [w.along.x, w.along.y, w.along.z],
+        y_axis: [into.x, into.y, into.z],
+    };
+    let regions = match planar_face_regions(k, b, &frame, tolerance, |f, _| Ok(f == face)) {
+        Ok(read) => read.regions,
+        Err(SolidError::Unsupported { .. }) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // the line taken `tolerance` in from the face's far side, as far as the points of the plan
+    // are found within: a band as wide as its face (its contact line on the face's far edge)
+    // fits, as a point on that edge is on the face; an opening wider than that crosses it; a loop
+    // within half that of the line meets it
+    let y = (reach - tolerance).max(0.0);
+    let (a, z) = (Vec2::new(along[0], y), Vec2::new(along[1], y));
+    Ok(regions
+        .iter()
+        .any(|r| segment_in_region(r, a, z, tolerance / 2.0) == Some(true)))
+}
+
+/// Whether the segment from `a` to `b` lies wholly in `region`: both ends held by it
+/// ([`crate::prism::profile::Loop2::holds`]) and no segment of its loops within `near` of it ([`clear_of_line`]). None
+/// where a hold or a segment cannot be decided, or `near` is not positive.
+fn segment_in_region(region: &Region2, a: Vec2, b: Vec2, near: f64) -> Option<bool> {
+    if !(near.is_finite() && near > 0.0) {
+        return None;
+    }
+    let held = |p: Vec2| -> Option<bool> {
+        let mut inside = region.outer.holds(p)?;
+        for h in &region.holes {
+            inside = inside && !h.holds(p)?;
+        }
+        Some(inside)
+    };
+    if !(held(a)? && held(b)?) {
+        return Some(false);
+    }
+    for l in std::iter::once(&region.outer).chain(&region.holes) {
+        for s in &l.segs {
+            for span in s.spans()? {
+                if !clear_of_line(span, a, b, near)? {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
+/// The most halvings [`clear_of_line`] makes of one span before calling it undecided.
+const SPLIT_DEPTH: u32 = 60;
+
+/// Whether the rational Bézier `span` stays farther than `near` from the segment `a`..`b`: split
+/// until each piece's control points (which hold the piece, its weights being positive) lie all
+/// more than `near` to one side of the segment's line or past one of its ends, or the piece is
+/// no bigger than `near` while not so placed (it meets the segment). None for a weight that is
+/// not positive and finite, a segment of no length, or a piece still undecided after
+/// [`SPLIT_DEPTH`] halvings.
+fn clear_of_line(span: Vec<H2>, a: Vec2, b: Vec2, near: f64) -> Option<bool> {
+    let d = b - a;
+    let len = (d.x * d.x + d.y * d.y).sqrt();
+    if !(len.is_finite() && len > 0.0) {
+        return None;
+    }
+    let (u, n) = (d * (1.0 / len), Vec2::new(-d.y / len, d.x / len));
+    let mut todo = vec![(span, 0u32)];
+    while let Some((c, depth)) = todo.pop() {
+        if c.iter()
+            .any(|q| !(q[2] > 0.0 && q.iter().all(|x| x.is_finite())))
+        {
+            return None;
+        }
+        let pts: Vec<Vec2> = c.iter().map(|&q| point_of(q) - a).collect();
+        let side: Vec<f64> = pts.iter().map(|p| p.x * n.x + p.y * n.y).collect();
+        let along: Vec<f64> = pts.iter().map(|p| p.x * u.x + p.y * u.y).collect();
+        let all = |v: &[f64], f: &dyn Fn(f64) -> bool| v.iter().all(|&x| f(x));
+        if all(&side, &|x| x > near)
+            || all(&side, &|x| x < -near)
+            || all(&along, &|x| x < -near)
+            || all(&along, &|x| x > len + near)
+        {
+            continue;
+        }
+        let spread = |v: &[f64]| {
+            v.iter().fold(f64::NEG_INFINITY, |m, &x| m.max(x))
+                - v.iter().fold(f64::INFINITY, |m, &x| m.min(x))
+        };
+        if spread(&side).max(spread(&along)) <= near {
+            return Some(false);
+        }
+        if depth >= SPLIT_DEPTH {
+            return None;
+        }
+        let (l, r) = halves(&c);
+        todo.push((l, depth + 1));
+        todo.push((r, depth + 1));
+    }
+    Some(true)
+}
 
 /// The least cosine between an edge's line and another edge leaving its end for [`fits`] to
 /// take the other edge as going on from it tangentially: within about half a degree.
@@ -485,6 +644,82 @@ fn line_distance(p: Point3, u: Vec3, q: Point3, v: Vec3) -> f64 {
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::create_box;
+
+    /// The wedge of `b`'s edge from (0, 0, 10) to (18, 0, 10), and its top face (z = 10) with
+    /// the direction into it.
+    fn top_front(k: &Kernel, b: &mut Brep) -> Result<(StraightWedge, FaceId, Vec3)> {
+        let near = |p: Point3, q: Point3| (p - q).length() < 1e-9;
+        let (a, z) = (Point3::new(0.0, 0.0, 10.0), Point3::new(18.0, 0.0, 10.0));
+        let mut found = None;
+        for e in b.edges().ids().collect::<Vec<_>>() {
+            let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+                continue;
+            };
+            let (p, q) = (vertex::point(b, s)?, vertex::point(b, t)?);
+            if (near(p, a) && near(q, z)) || (near(p, z) && near(q, a)) {
+                found = Some(e);
+            }
+        }
+        let e = found.ok_or_else(|| SolidError::invalid_input("test", "no top front edge"))?;
+        let w = straight_wedge(k, b, e, 1e-9)?
+            .ok_or_else(|| SolidError::invalid_input("test", "no wedge"))?;
+        let i = usize::from(w.normals[0].z < 0.5);
+        Ok((w, w.faces[i], w.into[i]))
+    }
+
+    /// The contact line 1 mm in from an 18 mm box's top front edge, from x = 1 to x = 17, is
+    /// held by the top face whole; with a 0.2 mm pocket across it at x 8.4 to 8.6, between the
+    /// whole millimetres the line was once tried at, it is not. A band as wide as the face (its
+    /// contact line on the face's far edge, 10 mm in) still fits, as on the face; one 0.1 mm
+    /// wider does not.
+    #[test]
+    fn an_opening_across_the_contact_line_between_whole_millimetres_is_found() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 18.0, 10.0, 10.0)?;
+        let (w, face, into) = top_front(&k, &mut b)?;
+        assert!(holds_contact_line(
+            &k,
+            &mut b,
+            &w,
+            face,
+            into,
+            [1.0, 17.0],
+            1.0,
+            1e-9
+        )?);
+        let line = |b: &mut Brep, reach: f64| {
+            holds_contact_line(&k, b, &w, face, into, [1.0, 17.0], reach, 1e-9)
+        };
+        assert!(line(&mut b, 10.0)?);
+        assert!(!line(&mut b, 10.1)?);
+
+        let pocket = create_box(&mut k, Point3::new(8.4, 0.5, 9.0), 0.2, 1.0, 2.0)?;
+        let mut cut = crate::boolean::api_brep::boolean(
+            &mut k,
+            b,
+            pocket,
+            crate::geom::a_object::BooleanOperation::Difference,
+        )?
+        .result;
+        let (w, face, into) = top_front(&k, &mut cut)?;
+        // the top face still holds the line at every whole millimetre: only the whole line
+        // meets the pocket
+        for x in 1..=17 {
+            let p = Point3::new(f64::from(x), 1.0, 10.0);
+            assert!(point_on_face(&k, &mut cut, face, p, 1e-9)?.is_some(), "{x}");
+        }
+        assert!(!holds_contact_line(
+            &k,
+            &mut cut,
+            &w,
+            face,
+            into,
+            [1.0, 17.0],
+            1.0,
+            1e-9
+        )?);
+        Ok(())
+    }
 
     /// A slab through `origin` along the normal `x × y`, between levels -10 and 0.
     fn slab(origin: Point3, x: Vec3, y: Vec3) -> BackingSlab {
