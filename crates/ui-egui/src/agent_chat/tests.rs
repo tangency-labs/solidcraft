@@ -200,11 +200,25 @@ fn select_all_in_the_transcript_takes_the_whole_conversation() {
         h.app.agent_chat.items.splice(
             0..0,
             [
-                Item::User { text: "Make a plate".into(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new() },
+                Item::User {
+                    text: "Make a plate".into(),
+                    image: false,
+                    pictures: Vec::new(),
+                    context: Context::default(),
+                    files: Vec::new(),
+                    quotes: Vec::new(),
+                },
                 Item::Agent { thought: false, text: reply.into() },
                 Item::Agent { thought: true, text: "THOUGHT DELTA".into() },
                 Item::Notice { text: "NOTICE EPSILON".into(), error: false },
-                Item::User { text: "Thanks".into(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new() },
+                Item::User {
+                    text: "Thanks".into(),
+                    image: false,
+                    pictures: Vec::new(),
+                    context: Context::default(),
+                    files: Vec::new(),
+                    quotes: Vec::new(),
+                },
             ],
         );
         h.frames(4);
@@ -460,7 +474,7 @@ fn a_sign_in_request_keeps_the_question_for_after_the_login() {
 #[test]
 fn a_plan_update_replaces_the_turns_plan() {
     let mut c = chat();
-    c.push(Item::User { text: "go".into(), image: false, pictures: Vec::new(), files: Vec::new(), context: Context::default() });
+    c.push(Item::User { text: "go".into(), image: false, pictures: Vec::new(), files: Vec::new(), context: Context::default(), quotes: Vec::new() });
     c.on_event(Event::Plan(vec![("a".into(), "pending".into())]));
     c.on_event(Event::Text { thought: false, text: "working".into() });
     c.on_event(Event::Plan(vec![("a".into(), "completed".into())]));
@@ -5237,7 +5251,7 @@ fn an_agents_markdown_is_drawn_as_blocks() {
     assert!(h.widget("Gearbox").is_some(), "a cell of the table is drawn");
     assert!(h.widget("|---|---|").is_none(), "the line under the header is not shown");
     // A hostile reply draws too (no panic, bounded work).
-    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "*".repeat(50_000) + &"[".repeat(5_000) + &"`a".repeat(5_000) });
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "*".repeat(50_000) + "[".repeat(5_000).as_str() + "`a".repeat(5_000).as_str() });
     h.frames(3);
     // So does a table with 16 columns and as many rows as the input allows (#16256): it stays
     // preformatted text instead of becoming a couple of million labels.
@@ -5385,7 +5399,14 @@ fn the_selection_checkbox_and_the_chips_are_drawn() {
     h.frames(3);
     assert!(h.widget("Attach selection (4)").is_some(), "it counts what is selected");
     let context = context::describe_selection(&mut h.app.session);
-    h.app.agent_chat.items.push(Item::User { text: "look".into(), image: false, pictures: Vec::new(), context, files: Vec::new() });
+    h.app.agent_chat.items.push(Item::User {
+        text: "look".into(),
+        image: false,
+        pictures: Vec::new(),
+        context,
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
     h.frames(3);
     for heading in ["Elements 2", "Features 1", "Bodies 1"] {
         assert!(h.widget(heading).is_some(), "{heading} is drawn");
@@ -5663,6 +5684,7 @@ fn a_messages_pictures_open_in_a_viewer() {
         pictures: Vec::new(),
         files: Vec::new(),
         context: Context::default(),
+        quotes: Vec::new(),
     });
     h.frames(3);
     let [x, y] = h.widget("View attached").expect("the plain caption is drawn");
@@ -5673,7 +5695,14 @@ fn a_messages_pictures_open_in_a_viewer() {
     h.app.agent_chat.items.clear();
     let pictures = vec![Picture::new(test_png([200, 30, 30, 255], 8), "first view"), Picture::new(test_png([30, 30, 200, 255], 16), "")];
     let ours = pictures.clone();
-    h.app.agent_chat.items.push(Item::User { text: "look".into(), image: true, pictures, files: Vec::new(), context: Context::default() });
+    h.app.agent_chat.items.push(Item::User {
+        text: "look".into(),
+        image: true,
+        pictures,
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
     h.frames(2);
     // Decoded in the background: let both finish before looking for thumbnails.
     for picture in &ours {
@@ -5717,16 +5746,38 @@ fn a_messages_pictures_open_in_a_viewer() {
 #[test]
 fn the_picture_goes_to_the_message_it_was_taken_for() {
     let mut chat = AgentChat::default();
-    chat.push(Item::User { text: "no picture".into(), image: false, pictures: Vec::new(), files: Vec::new(), context: Context::default() });
+    chat.push(Item::User {
+        text: "no picture".into(),
+        image: false,
+        pictures: Vec::new(),
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
     chat.push(Item::User {
         text: "first".into(),
         image: true,
         pictures: vec![Picture::new(vec![1], "")],
         files: Vec::new(),
         context: Context::default(),
+        quotes: Vec::new(),
     });
-    chat.push(Item::User { text: "second".into(), image: true, pictures: Vec::new(), files: Vec::new(), context: Context::default() });
-    chat.push(Item::User { text: "third".into(), image: true, pictures: Vec::new(), files: Vec::new(), context: Context::default() });
+    chat.push(Item::User {
+        text: "second".into(),
+        image: true,
+        pictures: Vec::new(),
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
+    chat.push(Item::User {
+        text: "third".into(),
+        image: true,
+        pictures: Vec::new(),
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
     let sizes = |chat: &AgentChat| -> Vec<usize> {
         chat.items
             .iter()
@@ -5760,7 +5811,14 @@ fn a_message_sent_again_after_sign_in_stays_the_message_it_was() {
     let (mut app, script, ctx) = app_with_script();
     app.agent_chat.images = true;
     // An older message that wanted a picture and has none.
-    app.agent_chat.push(Item::User { text: "older".into(), image: true, pictures: Vec::new(), files: Vec::new(), context: Context::default() });
+    app.agent_chat.push(Item::User {
+        text: "older".into(),
+        image: true,
+        pictures: Vec::new(),
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
     app.agent_chat.attach_view = true;
     send(&mut app, &ctx, "the new one".into());
     let place = app.agent_chat.items.len() - 1;
@@ -5793,6 +5851,7 @@ fn the_viewer_opens_in_the_popped_out_window() {
         pictures: vec![Picture::new(test_png([200, 30, 30, 255], 8), "first view")],
         context: Context::default(),
         files: Vec::new(),
+        quotes: Vec::new(),
     });
     h.frames(2);
     let Item::User { pictures, .. } = &h.app.agent_chat.items[0] else { panic!("the message") };
@@ -6120,8 +6179,9 @@ fn a_full_queue_keeps_the_words_and_their_picks() {
     let (mut app, _script, ctx) = app_with_script();
     let sels = box_selection(&mut app);
     app.agent_chat.state = Some(State::Busy);
-    app.agent_chat.pending =
-        (0..MAX_PENDING).map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new() }).collect();
+    app.agent_chat.pending = (0..MAX_PENDING)
+        .map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new(), quotes: Vec::new() })
+        .collect();
     app.agent_chat.input = "see ".into();
     pick_pill(&mut app, 4, &sels[3..]);
     let text = std::mem::take(&mut app.agent_chat.input);
@@ -6404,7 +6464,14 @@ fn hovering_a_chip_lights_what_it_stands_for() {
     h.call("ui.agent_chat", json!({"open": true}));
     let sels = box_selection(&mut h.app);
     let context = context::describe(&mut h.app.session, &sels);
-    h.app.agent_chat.items.push(Item::User { text: "look".into(), image: false, pictures: Vec::new(), context: context.clone(), files: Vec::new() });
+    h.app.agent_chat.items.push(Item::User {
+        text: "look".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: context.clone(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
     h.frames(4);
     assert!(h.app.highlighted().iter().all(|s| !sels.contains(s)), "nothing is lit without the pointer");
     // The feature's chip is the third item.
@@ -6430,7 +6497,7 @@ fn hovering_a_pill_in_a_sent_message_lights_its_group() {
     let mut context = in_pill;
     context.merge(context::describe(&mut h.app.session, &sels[3..]));
     let text = format!("check {} against the body", pills::marker(1, "the feature"));
-    h.app.agent_chat.items.push(Item::User { text, image: false, pictures: Vec::new(), context, files: Vec::new() });
+    h.app.agent_chat.items.push(Item::User { text, image: false, pictures: Vec::new(), context, files: Vec::new(), quotes: Vec::new() });
     h.frames(4);
     let at = solidcraft_ui_registry::handle_at("agent_chat:sent:0:pill:1").expect("the pill is drawn in the message");
     h.call("ui.move", json!({"x": at.x, "y": at.y}));
@@ -6456,7 +6523,14 @@ fn hovering_a_chip_in_the_shared_layout_lights_its_target_until_the_pointer_leav
     let body = Sel::Body { name: "Plate".into() };
     let context = context::describe(&mut h.app.session, std::slice::from_ref(&body));
     let at = h.app.agent_chat.items.len();
-    h.app.agent_chat.items.push(Item::User { text: "look".into(), image: false, pictures: Vec::new(), context, files: Vec::new() });
+    h.app.agent_chat.items.push(Item::User {
+        text: "look".into(),
+        image: false,
+        pictures: Vec::new(),
+        context,
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
     h.frames(4);
     assert!(!h.app.highlighted().contains(&body), "nothing is lit without the pointer");
     let chip = solidcraft_ui_registry::handle_at(&format!("agent_chat:sent:{at}:chip:0")).expect("the chip is drawn");
@@ -6477,7 +6551,14 @@ fn chips_of_things_that_are_gone_are_flagged() {
     h.call("ui.agent_chat", json!({"open": true}));
     let sels = box_selection(&mut h.app);
     let context = context::describe(&mut h.app.session, &sels);
-    h.app.agent_chat.items.push(Item::User { text: "look".into(), image: false, pictures: Vec::new(), context: context.clone(), files: Vec::new() });
+    h.app.agent_chat.items.push(Item::User {
+        text: "look".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: context.clone(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
     h.app.agent_chat.pills = vec![Pill { id: 1, label: "all".into(), context: context.clone().in_group(1, "all") }];
     h.app.agent_chat.input = pills::marker(1, "all");
     h.app.agent_chat.chips_version += 1;
@@ -6537,6 +6618,7 @@ fn attached_pictures_of_any_format_are_decoded_in_the_background() {
             pictures: vec![picture.clone()],
             files: Vec::new(),
             context: Context::default(),
+            quotes: Vec::new(),
         });
         h.frames(2);
         assert!(until_decoded(&mut h, &picture), "{format:?} was decoded");
@@ -6553,6 +6635,7 @@ fn attached_pictures_of_any_format_are_decoded_in_the_background() {
         pictures: vec![broken.clone()],
         files: Vec::new(),
         context: Context::default(),
+        quotes: Vec::new(),
     });
     assert!(until_decoded(&mut h, &broken));
     assert!(matches!(broken.decode.texture.get(), Some(None)), "it could not be read");
@@ -6565,7 +6648,14 @@ fn attached_pictures_of_any_format_are_decoded_in_the_background() {
 fn an_attached_picture_and_the_views_picture_share_the_viewer() {
     let mut chat = AgentChat::default();
     let attached = Picture::shared(Arc::new(encoded(image::ImageFormat::Jpeg, 16)), "photo.jpg", false);
-    chat.push(Item::User { text: "see".into(), image: true, pictures: vec![attached], files: Vec::new(), context: Context::default() });
+    chat.push(Item::User {
+        text: "see".into(),
+        image: true,
+        pictures: vec![attached],
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
     chat.keep_picture(Some(0), encoded(image::ImageFormat::Png, 8));
     let Some(Item::User { pictures, .. }) = chat.items.last() else { panic!("a sent message") };
     assert_eq!(pictures.iter().map(|p| (p.note.as_str(), p.view)).collect::<Vec<_>>(), [("photo.jpg", false), ("", true)]);
@@ -7064,6 +7154,7 @@ fn chat_with_copiable_messages() -> crate::scenario::Harness {
         pictures: Vec::new(),
         files: Vec::new(),
         context: Context::default(),
+        quotes: Vec::new(),
     });
     h.app.agent_chat.items.push(Item::Agent { thought: false, text: "# Result\n\nA plate with holes.\n\n```rust\nlet x = 1;\n```".into() });
     h.frames(3);
@@ -7200,6 +7291,7 @@ fn a_picture_only_prompt_and_a_thought_have_no_copy_message_action() {
         pictures: Vec::new(),
         files: Vec::new(),
         context: Context::default(),
+        quotes: Vec::new(),
     });
     h.app.agent_chat.items.push(Item::Agent { thought: true, text: "pondering".into() });
     h.frames(3);
@@ -7586,6 +7678,7 @@ fn shared_assistant_header_uses_live_status_and_one_click_starts_one_new_chat() 
         image: false,
         context: Context::default(),
         files: Vec::new(),
+        quotes: Vec::new(),
     });
     h.app.preferences.agents =
         (0..24).map(|n| agents::AgentConfig { id: format!("review-{n}"), name: format!("Review provider {n}"), ..Default::default() }).collect();
@@ -7734,7 +7827,8 @@ fn editing_a_queued_message_keeps_its_marks_and_groups_together() {
     let mut context = context::describe(&mut app.session, &sels[3..]).in_group(1, "Body1");
     context.merge(context::describe(&mut app.session, &sels[2..3]).in_group(2, "the feature"));
     context.merge(context::describe(&mut app.session, &sels[..1]));
-    let mut queued = Pending { text: "fit «1: Body1» to «2: the feature» now".into(), image: false, context, files: Vec::new() };
+    let mut queued =
+        Pending { text: "fit «1: Body1» to «2: the feature» now".into(), image: false, context, files: Vec::new(), quotes: Vec::new() };
     queued.text = "fit «2: the feature» to «9: typed» now".into();
     queued.regroup();
     assert_eq!(queued.text, "fit «1: the feature» to ‹9: typed› now");
@@ -8249,10 +8343,10 @@ fn markdown_snapshot_preserves_retained_message_bodies_in_order() {
     let prompt = "図面を確認  \r\n\r\n- First\r\n- Second  \r\n";
     let reply = "### Result\n\nCheck the numbers.\n\n```rust\nlet radius = 4;  \n```\n\t ";
     let items = [
-        Item::User { text: prompt.into(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new() },
+        Item::User { text: prompt.into(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new(), quotes: Vec::new() },
         Item::Agent { thought: false, text: reply.into() },
         Item::Agent { thought: false, text: " \t\n  ".into() },
-        Item::User { text: String::new(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new() },
+        Item::User { text: String::new(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new(), quotes: Vec::new() },
     ];
 
     let snapshot = export::markdown_snapshot(&items, false);
@@ -8278,6 +8372,7 @@ fn markdown_snapshot_keeps_attachments_and_filters_chat_cards() {
             ],
             files: vec!["- draft.step".into(), "1. part.step".into(), "2) alternate.step".into()],
             context: Context { groups: vec![(1, "secret-context".into())], ..Context::default() },
+            quotes: Vec::new(),
         },
         Item::Agent { thought: true, text: "secret-thought".into() },
         Item::Plan(vec![("secret-plan".into(), "pending".into())]),
@@ -8353,7 +8448,14 @@ fn markdown_snapshot_keeps_later_sections_out_of_an_unfinished_code_block() {
         let partial_reply = format!("{lead}\n\n{indent}{fence}rust\n{indent}let height = 10;  ");
         let items = [
             Item::Agent { thought: false, text: partial_reply.clone() },
-            Item::User { text: "Continue".into(), image: false, pictures: Vec::new(), files: Vec::new(), context: Context::default() },
+            Item::User {
+                text: "Continue".into(),
+                image: false,
+                pictures: Vec::new(),
+                files: Vec::new(),
+                context: Context::default(),
+                quotes: Vec::new(),
+            },
         ];
 
         let snapshot = export::markdown_snapshot(&items, true);
@@ -9197,6 +9299,230 @@ fn per_tab_mode_refuses_view_tab_cycling_without_stranding_assistant() {
     );
     ended(&script, "");
     poll(&mut app, &ctx);
+}
+
+// ---- Assistant reply quote selection ----
+
+fn text_pos_matching(h: &crate::scenario::Harness, needle: &str) -> egui::Pos2 {
+    let mut at = None;
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape
+                && text.galley.text().contains(needle)
+            {
+                at = Some(text.pos + egui::vec2(12.0, 7.0));
+            }
+        });
+    }
+    at.unwrap_or_else(|| panic!("text containing {needle:?} is visible"))
+}
+
+fn any_drawn_contains(h: &crate::scenario::Harness, needle: &str) -> bool {
+    let mut found = false;
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape
+                && text.galley.text().contains(needle)
+            {
+                found = true;
+            }
+        });
+    }
+    found
+}
+
+fn drag_select(h: &mut crate::scenario::Harness, from: egui::Pos2, to: egui::Pos2) {
+    h.frame_with(vec![egui::Event::PointerMoved(from)]);
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.frame_with(vec![egui::Event::PointerMoved(to)]);
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.frames(1);
+}
+
+#[test]
+fn quoting_selected_assistant_text_via_right_click_menu_inserts_pill_and_focuses_composer() {
+    let mut h = transcript_clipboard_harness(crate::ui_kit::LayoutMode::Docked);
+    let at = transcript_text_position(&h);
+    transcript_click(&mut h, at);
+    transcript_click(&mut h, at);
+    h.frames(1);
+    assert_eq!(crate::ui_kit::selected_label_text(&h.ctx).as_deref(), Some("Transcript"));
+
+    click_at(&mut h, at, egui::PointerButton::Secondary);
+    h.frames(1);
+    let quote_item = solidcraft_ui_registry::handle_at("agent_chat:quote_selection_menu:0").expect("Quote item in right-click menu");
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:copy_selection_menu:0").is_some());
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:copy_menu:0").is_some());
+
+    click_at(&mut h, quote_item, egui::PointerButton::Primary);
+    h.frames(2);
+    assert_eq!(h.app.agent_chat.quotes.len(), 1);
+    assert_eq!(h.app.agent_chat.quotes[0].full_text, "Transcript");
+    assert_eq!(h.app.agent_chat.input, "“1: Transcript” ");
+    assert!(!h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "selection cleared after quoting");
+    assert!(h.ctx.memory(|m| m.has_focus(panel::input_id())), "composer focused after quoting");
+
+    h.step(&json!({"text": "why?"})).expect("type after quote");
+    h.frames(1);
+    assert_eq!(h.app.agent_chat.input, "“1: Transcript” why?");
+}
+
+#[test]
+fn floating_quote_button_appears_for_assistant_reply_only_and_quotes_selection() {
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 500.0);
+    h.app.agent_chat.items.push(Item::User {
+        text: "User prompt sentinel".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Assistant reply sentinel with extra details".into() });
+    h.frames(4);
+
+    // Selecting inside a User bubble does not trigger the floating Quote button or Quote menu item.
+    let user_at = text_pos_matching(&h, "User prompt sentinel");
+    transcript_click(&mut h, user_at);
+    transcript_click(&mut h, user_at);
+    h.frames(1);
+    assert!(crate::ui_kit::selected_label_text(&h.ctx).is_some());
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:quote_selection").is_none(), "no floating Quote on user message");
+    click_at(&mut h, user_at, egui::PointerButton::Secondary);
+    h.frames(1);
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:quote_selection_menu:0").is_none(), "no Quote menu on user message");
+    h.call("ui.key", json!({"key": "Escape"}));
+    h.frames(1);
+
+    // Drag-selecting inside the Assistant reply shows the floating Quote button clamped in the panel.
+    let reply_start = text_pos_matching(&h, "Assistant reply sentinel");
+    drag_select(&mut h, reply_start, reply_start + egui::vec2(140.0, 0.0));
+    let selected = crate::ui_kit::selected_label_text(&h.ctx).expect("selected assistant text");
+    assert!(!selected.trim().is_empty());
+    let quote_rect = solidcraft_ui_registry::rect_of("agent_chat:quote_selection").expect("floating Quote button visible");
+    let panel_rect = h.app.agent_chat.panel_rect.expect("panel rect");
+    assert!(panel_rect.expand(1.0).contains_rect(quote_rect), "floating Quote button clamped inside panel: {quote_rect:?} vs {panel_rect:?}");
+
+    let quote_btn = solidcraft_ui_registry::handle_at("agent_chat:quote_selection").expect("floating Quote handle");
+    click_at(&mut h, quote_btn, egui::PointerButton::Primary);
+    h.frames(2);
+    assert_eq!(h.app.agent_chat.quotes.len(), 1);
+    assert_eq!(h.app.agent_chat.quotes[0].full_text, selected.trim());
+    assert!(h.app.agent_chat.input.starts_with(&format!("{}1: ", pills::QUOTE_OPEN)));
+    assert!(!h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection());
+    assert!(h.ctx.memory(|m| m.has_focus(panel::input_id())));
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:quote_selection").is_none(), "floating button hides after click");
+}
+
+#[test]
+fn backspace_and_delete_take_a_quote_pill_whole_and_hover_shows_full_text() {
+    let mut h = crate::scenario::Harness::new();
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    h.call("ui.agent_chat", json!({"open": true}));
+    resize_chat(&mut h, 500.0);
+    let long = "First line of the assistant reply\nSecond line with extra detail beyond thirty chars";
+    quote_selection(&mut h.app, &h.ctx, long);
+    h.frames(3);
+
+    assert_eq!(h.app.agent_chat.quotes.len(), 1);
+    assert!(h.app.agent_chat.quotes[0].label.ends_with('…'));
+    assert_eq!(h.app.agent_chat.quotes[0].full_text, long);
+    let at = solidcraft_ui_registry::handle_at("agent_chat:input:quote:1").expect("quote pill drawn in composer");
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    h.frames(4);
+    assert!(any_drawn_contains(&h, "beyond thirty chars"), "composer hover tooltip shows full quoted text");
+
+    // Backspace right after the quote pill deletes the entire marker in one keypress.
+    let marker_end = pills::quote_spans(&h.app.agent_chat.input)[0].end;
+    place_caret_for_test(&mut h, marker_end);
+    h.step(&json!({"key": "Backspace"})).expect("backspace");
+    h.frames(2);
+    assert!(pills::quote_spans(&h.app.agent_chat.input).is_empty(), "whole quote pill deleted: {:?}", h.app.agent_chat.input);
+
+    // Delete right before a fresh quote pill deletes it in one keypress too.
+    h.app.agent_chat.input.clear();
+    h.app.agent_chat.quotes.clear();
+    quote_selection(&mut h.app, &h.ctx, long);
+    h.frames(3);
+    let marker_start = pills::quote_spans(&h.app.agent_chat.input)[0].start;
+    place_caret_for_test(&mut h, marker_start);
+    h.step(&json!({"key": "Delete"})).expect("delete");
+    h.frames(2);
+    assert!(pills::quote_spans(&h.app.agent_chat.input).is_empty(), "whole quote pill deleted: {:?}", h.app.agent_chat.input);
+}
+
+#[test]
+fn sending_and_queueing_quotes_expand_blockquotes_and_preserve_selection_pills() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.agents.push(agents::AgentConfig { id: "test-agent".into(), name: "Test agent".into(), ..Default::default() });
+    let script = Script::default();
+    h.app.agent_chat.backend = Some(Box::new(script.clone()));
+    h.app.agent_chat.state = Some(State::Ready);
+    h.call("ui.agent_chat", json!({"open": true}));
+    resize_chat(&mut h, 500.0);
+
+    let sels = box_selection(&mut h.app);
+    let first_quote = "First quoted paragraph\nwith two lines";
+    let second_quote = "Second quoted passage with extra detail";
+    quote_selection(&mut h.app, &h.ctx, first_quote);
+    quote_selection(&mut h.app, &h.ctx, second_quote);
+    let end = h.app.agent_chat.input.chars().count();
+    pick_pill(&mut h.app, end, &sels[3..]);
+    h.app.agent_chat.input.push_str("compare them");
+    h.frames(4);
+
+    h.step(&json!({"key": "Enter"})).expect("send via Enter");
+    h.frames(4);
+    assert!(h.app.agent_chat.input.is_empty() && h.app.agent_chat.quotes.is_empty() && h.app.agent_chat.pills.is_empty());
+
+    let prompt = script.calls().pop().expect("backend received prompt");
+    assert!(prompt.contains("> First quoted paragraph\n> with two lines"), "{prompt}");
+    assert!(prompt.contains("> Second quoted passage with extra detail"), "{prompt}");
+    assert!(prompt.contains("compare them"), "{prompt}");
+    assert!(prompt.contains("«1: Body1»") && prompt.contains("[Selected in SolidCraft"), "{prompt}");
+
+    let Some(Item::User { text, quotes, context, .. }) = h.app.agent_chat.items.last() else {
+        panic!("expected sent Item::User");
+    };
+    assert_eq!(quotes.len(), 2);
+    assert_eq!(context.groups.len(), 1);
+    assert_eq!(pills::quote_spans(text).len(), 2, "sent item keeps compact quote pills: {text}");
+    assert_eq!(pills::spans(text).len(), 1, "sent item keeps selection pill: {text}");
+
+    // Hovering a quote pill inside the sent User bubble displays the full quoted text tooltip.
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let sent_quote = solidcraft_ui_registry::handle_at("agent_chat:sent:0:quote:1").expect("quote pill drawn in sent bubble");
+    h.frame_with(vec![egui::Event::PointerMoved(sent_quote)]);
+    h.frames(4);
+    assert!(any_drawn_contains(&h, "with two lines"), "sent bubble hover tooltip shows full quoted text");
+
+    // Queueing two messages with quotes and selection pills shifts both independently.
+    h.app.agent_chat.state = Some(State::Busy);
+    for (q, pick) in [("Queued alpha quote", &sels[3..]), ("Queued beta quote", &sels[2..3])] {
+        quote_selection(&mut h.app, &h.ctx, q);
+        let at = h.app.agent_chat.input.chars().count();
+        pick_pill(&mut h.app, at, pick);
+        let msg = std::mem::take(&mut h.app.agent_chat.input);
+        send(&mut h.app, &h.ctx, msg);
+    }
+    assert_eq!(h.app.agent_chat.pending.len(), 2);
+    h.app.agent_chat.state = Some(State::Ready);
+    send_queue(&mut h.app, &h.ctx, false);
+    let queued_prompt = script.calls().pop().expect("queued prompt sent");
+    assert!(queued_prompt.contains("> Queued alpha quote"), "{queued_prompt}");
+    assert!(queued_prompt.contains("> Queued beta quote"), "{queued_prompt}");
+    assert!(queued_prompt.contains("«1: Body1»") && queued_prompt.contains("«2: "), "{queued_prompt}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

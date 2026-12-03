@@ -91,9 +91,9 @@ use crate::blend::fillet_exact::class::{
     pair_plane_form, point_and_normal, OP,
 };
 pub use crate::blend::fillet_exact::class::{
-    arc_section_implicit, chord_implicit, class_surface, classify_ball_on_collapsed_offset,
-    classify_blend_spine, classify_supports, BlendQuadric, BlendSpine, ClassInputs, ExactBlend,
-    QuadricKind,
+    arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit, class_surface,
+    classify_ball_on_collapsed_offset, classify_blend_spine, classify_supports, BlendQuadric,
+    BlendSpine, ClassInputs, ExactBlend, QuadricKind,
 };
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
@@ -1876,7 +1876,8 @@ pub fn calc_exact_fillet_geom(
 /// faces the class was read off), the ball's radius, the ball's circle as its section and
 /// the centre line as its leader. Its net is its exact surface, re-certified at once
 /// ([`ExactRound::recertify`]: the class read again from the supports, the net on the
-/// class's surface). A round of a linear section (a chamfer) keeps none here.
+/// class's surface). A chamfer of the circle class keeps the chord ([`keep_circle_chord`]);
+/// another chamfer keeps none here.
 ///
 /// # Errors
 ///
@@ -1895,11 +1896,13 @@ fn keep_definition(
         return Ok(());
     };
     let s = ops.solver();
-    let circular = s
-        .fsg
-        .as_ref()
-        .is_some_and(|g| g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular);
-    if !circular {
+    let generator = s.fsg.as_ref().map(
+        crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
+    );
+    if generator == Some(FilletSurfaceGeneratorType::Linear) && class == ExactClass::Circle {
+        return keep_circle_chord(ops, k, pseudo, blend, inputs, fillet_geom);
+    }
+    if generator != Some(FilletSurfaceGeneratorType::Circular) {
         return Ok(());
     }
     let g = match fillet_geom {
@@ -1961,6 +1964,107 @@ fn keep_definition(
     surface.set_exact_round(Some(round));
     Ok(())
 }
+
+/// Not the fork (#17875): a chamfer of the circle class keeps its definition, the chord
+/// ([`ExactRound::chord`], order 0) of the solver's sizes on the faces the class was read
+/// off, on the net [`FilletSolver::calc_circle_spine_fillet_geom`] turned: a cone (to its
+/// apex for a cylinder chamfered by its radius), a cylinder for feet at one radius, an
+/// annulus for feet at one height. The sizes are the solver's, which must give the class's
+/// offsets; a solver without sizes takes the offsets' own at the wedge between the faces'
+/// normals at the feet ([`circle_chord_feet`]). As a round's, the definition is kept only
+/// where proved: a net the certificate refuses refuses the fillet, never kept bare.
+///
+/// # Errors
+///
+/// `InvalidInput` for a class with no feet or no wedge at them, and for the solver's sizes
+/// that do not give its offsets; `SM_ERR_NULL_POINTER` for a solver without its offset
+/// surfaces or a fillet geometry without the surface the build stored; those of reading the
+/// fillet geometry, copying the supports, the sizes and the re-certification.
+fn keep_circle_chord(
+    ops: &dyn FilletSolverOps,
+    k: &Kernel,
+    pseudo: &mut FilletBrep,
+    blend: &ExactBlend,
+    inputs: ClassInputs,
+    fillet_geom: Option<FilletGeomId>,
+) -> Result<()> {
+    use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+    let refused = |why| SolidError::invalid_input(OP_CIRCLE_CHORD, why);
+    let (spine, feet) =
+        circle_chord_feet(blend).ok_or_else(|| refused("the class gives the chamfer no feet"))?;
+    let mut inputs = inputs;
+    let offsets = inputs.offsets.map(f64::abs);
+    let s = ops.solver();
+    let chamfer = match s.chamfer {
+        Some(c) if c.holds(offsets) => c,
+        // (the class's offsets are measured on the offset faces, to the solver's tolerance,
+        // not to rounding: sizes within the class's tolerance of them are the solver's, and
+        // the definition is read with their own offsets)
+        Some(c) => {
+            let own = c.offsets()?;
+            if own.iter().zip(offsets).any(|(a, b)| {
+                !matches!(
+                    (a - b).abs().partial_cmp(&inputs.tol),
+                    Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+                )
+            }) {
+                return Err(refused("the chamfer's sizes are not its solver's offsets"));
+            }
+            for (o, a) in inputs.offsets.iter_mut().zip(own) {
+                *o = o.signum() * a;
+            }
+            c
+        }
+        None => {
+            // each face's unit normal at its foot towards the spine, in the half-plane
+            let mut inward = [Point2::new(0.0, 0.0); 2];
+            for (n, f) in inward.iter_mut().zip(feet) {
+                let (x, y) = (spine.x - f.x, spine.y - f.y);
+                let l = det::hypot(x, y);
+                if l.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+                    return Err(refused("a foot is the spine: no wedge"));
+                }
+                *n = Point2::new(x / l, y / l);
+            }
+            let [n0, n1] = inward;
+            let wedge =
+                core::f64::consts::PI - det::acos((n0.x * n1.x + n0.y * n1.y).clamp(-1.0, 1.0));
+            ChamferDefinition::of_offsets(offsets, wedge)?
+        }
+    };
+    let support = |rail: usize| -> Result<&Surface> {
+        Ok(s.surface(rail)?
+            .ok_or_else(|| {
+                SolidError::blend(
+                    OP,
+                    BlendFailure::InputMissing(BlendInput::SupportSurface { rail }),
+                )
+            })?
+            .surface
+            .base_surface())
+    };
+    let round = ExactRound::chord(k, [support(0)?, support(1)?], chamfer, None, inputs)?;
+    let g = match fillet_geom {
+        Some(g) => g,
+        None => s.first_fillet_geom()?,
+    };
+    let Some(surface) = pseudo.geom_mut(g)?.fillet_surface_mut(None)? else {
+        return Err(Failure::new(
+            OP,
+            BlendFailure::Defect {
+                why: "the fillet geometry has no surface though the exact build that just \
+                      succeeded stored one in it",
+            },
+        )
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error());
+    };
+    round.recertify(k, surface)?;
+    surface.set_exact_round(Some(round));
+    Ok(())
+}
+
+const OP_CIRCLE_CHORD: &str = "blend::fillet_exact::keep_circle_chord";
 
 /// `m_pFSG->GetFilletSurfaceGeneratorType()`: the solver's surface generator's type, `None`
 /// with no generator (read only by the line, circle and point arms; a classified round has
@@ -2220,6 +2324,74 @@ mod tests {
         );
         net.transform(k, &shift, None).unwrap();
         net
+    }
+
+    /// #17875: a cylinder r 10 x 10 chamfered by its radius keeps the chord of the circle
+    /// class on its cone to the apex: the net as built and a cone of its own made to the
+    /// same apex and rim certify; the net moved by (1, 1, 1) 1e-3, and the chord given a
+    /// sagitta, are refused.
+    #[test]
+    fn a_chamfer_round_a_circle_is_certified_on_its_cone_only() {
+        use crate::surface::procedural_blend::BlendRef;
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let rim = *b
+            .edge_list()
+            .iter()
+            .min_by(|&&x, &&y| {
+                let d = |e| {
+                    crate::query::api_queries::edge_closest_point(
+                        &k,
+                        &b,
+                        e,
+                        Point3::new(0.0, 10.0, 10.0),
+                    )
+                    .unwrap()
+                    .closest
+                    .distance
+                };
+                d(x).total_cmp(&d(y))
+            })
+            .unwrap();
+        crate::blend::fillet_executive::api::fillet_edges(&mut k, &mut b, &[rim], 10.0, 0, 1, 1.0)
+            .unwrap();
+        let (net, round) = b
+            .face_list()
+            .iter()
+            .find_map(|&f| {
+                let s = b.face(f).ok()?.surface.as_ref()?;
+                match s.procedural_blend() {
+                    Some(BlendRef::Exact { round, .. }) if round.class() == ExactClass::Chord => {
+                        Some((s.clone(), round.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .expect("the chamfer keeps the chord");
+        round.recertify(&k, &net).unwrap();
+        let own = Surface::from(
+            crate::primitive::api_primitives::create_cone_surface(
+                &k,
+                Point3::new(0.0, 0.0, 0.0),
+                10.0,
+                0.0,
+                10.0,
+            )
+            .unwrap(),
+        );
+        round.recertify(&k, &own).unwrap();
+        assert!(round.recertify(&k, &moved(&k, &net, 1e-3)).is_err());
+        let bulged = round.clone().with_sagitta(0.5).unwrap();
+        assert!(bulged.recertify(&k, &net).is_err());
     }
 
     /// A circle-class round's definition is the torus its net is on, a stated distance from
