@@ -13,6 +13,8 @@
 //! | `singular_point` (private)         | (solidcore's: the split at the singular point) |
 //! | `move_end` (private)               | (solidcore's: the pieces end there) |
 //! | `uv_curve_in_domain` (private)     | (solidcore's: the moved UV curves proved in their domains) |
+//! | `branch_lines` (private)           | (solidcore's: the branches at the singular point) |
+//! | `turn_end` (private), `leave_along_branch` (private) | (solidcore's: each piece leaves it along its branch) |
 //!
 //! Deviations: the curve arrays are `Vec`s whose UV curves are never `NULL` (the fork's
 //! `NULL` skip is the arrays' length check). A failed evaluation in `sm_SingularSine`
@@ -29,7 +31,12 @@
 //! both pieces are moved to end there, by the move's blend along each piece (linear on a
 //! non-rational piece, a convex blend of the same shares on a rational one), and
 //! a minimum where no singular point solves within the tracer's node reach is not split;
-//! the fork split at the minimum and left the pieces where the curve passes. The move of a
+//! the fork split at the minimum and left the pieces where the curve passes. Not the
+//! fork's (#25966): each piece then leaves the singular point along its own branch, the
+//! null line of the two surfaces' second fundamental forms' difference nearest its chord
+//! (`branch_lines`), its end tangent turned onto it in 3D and in both parameter planes
+//! (`leave_along_branch`); a trace that turned from one branch onto the other there kept
+//! one tangent for both, and the pieces hooked onto the branches' bisector. The move of a
 //! UV curve takes none of its control points out of its domain, or further out than it
 //! was, and a curve is kept split only when each moved UV curve is proved inside its domain
 //! as the trace takes it, enlarged by the trace's `uv_tol` (`uv_curve_in_domain`);
@@ -322,6 +329,265 @@ fn move_end(
         worst = worst.max(moved);
     }
     Some(worst)
+}
+
+/// Not the fork's (#25966): the two lines along which the intersection leaves the singular
+/// point `x` (`u1 v1 u2 v2`, the tracer's node), each a unit 3D direction in the common
+/// tangent plane; `None` where the contact is no branch point (a touch point, a tangent
+/// curve or a coincidence) or a surface cannot be evaluated there.
+///
+/// Where the normals are parallel each surface is, to second order, the graph of half its
+/// second fundamental form over the common tangent plane, both measured along the same
+/// normal `n`; the surfaces meet where the two heights agree, so the branches leave along
+/// the null lines of the difference `Q(t) = II1(t) - II2(t)` (the indefinite case of the
+/// Dupin indicatrices, `docs/ssi.md` section 4.4). `II` of a 3D tangent `t` is
+/// `n . (Suu du² + 2 Suv du dv + Svv dv²)`, `(du, dv)` the drop of `t` into the surface's
+/// parameters. With `Q = A c² + 2 B c s + C s²` on an orthonormal basis `(a, b)` of the
+/// tangent plane, the lines are the real roots of that quadratic, which exist apart when
+/// `B² > A C`; each is taken in the numerically stable form.
+fn branch_lines(k: &Kernel, tracer: &TangentTracer<'_>, x: &[f64; 4]) -> Result<Option<[Vec3; 2]>> {
+    let [u1, v1, u2, v2] = *x;
+    let (Some(e1), Some(e2)) = (tracer.eval(k, 0, u1, v1)?, tracer.eval(k, 1, u2, v2)?) else {
+        return Ok(None);
+    };
+    let n = e1.n;
+    let seed = if n.x.abs() < 0.6 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let Some((_, a)) = (seed - n * n.dot(seed)).length_and_unit() else {
+        return Ok(None);
+    };
+    let b = n.cross(a);
+    // the difference of the two second fundamental forms along `t`
+    let q = |t: Vec3| -> Result<Option<f64>> {
+        let Some([du1, dv1, du2, dv2]) = tracer.drop_dir(k, x, t)? else {
+            return Ok(None);
+        };
+        let ii = |suu: Vec3, suv: Vec3, svv: Vec3, du: f64, dv: f64| {
+            n.dot(suu * (du * du) + suv * (2.0 * du * dv) + svv * (dv * dv))
+        };
+        Ok(Some(
+            ii(e1.suu, e1.suv, e1.svv, du1, dv1) - ii(e2.suu, e2.suv, e2.svv, du2, dv2),
+        ))
+    };
+    let (Some(qa), Some(qb), Some(qab)) = (q(a)?, q(b)?, q(a + b)?) else {
+        return Ok(None);
+    };
+    let (ca, cc) = (qa, qb);
+    let cb = 0.5 * (qab - qa - qb);
+    let disc = cb * cb - ca * cc;
+    if !(disc.is_finite() && disc > 0.0) {
+        return Ok(None);
+    }
+    let root = sqrt(disc);
+    // q = -(B + sign(B) sqrt(disc)) is never 0 here (|q| >= sqrt(disc) > 0)
+    let qq = -(cb + if cb < 0.0 { -root } else { root });
+    // the roots of A c² + 2 B c s + C s² as (c, s): over s = 1 when |A| >= |C|, else c = 1
+    let pairs = if ca.abs() >= cc.abs() {
+        [(qq / ca, 1.0), (cc / qq, 1.0)]
+    } else {
+        [(1.0, qq / cc), (1.0, ca / qq)]
+    };
+    let mut lines = [Vec3::ZERO; 2];
+    for (line, (c, s)) in lines.iter_mut().zip(pairs) {
+        let Some((_, d)) = (a * c + b * s).length_and_unit() else {
+            return Ok(None);
+        };
+        *line = d;
+    }
+    Ok(Some(lines))
+}
+
+/// Not the fork's (#25966): turns the end tangent of the clamped B-spline `c` at its start
+/// (`start`) or its end onto the direction `(x, y)`, and `z` when given, pointing into the
+/// curve: the control point next to the end moves onto the ray from the end along that
+/// direction, at the distance it had from the end (a clamped curve leaves its end along
+/// that control polygon leg, weighted or not). Returns a bound, rounded up, on how far any
+/// point of the curve moves: the control point's move, as in [`move_end`] (the basis
+/// functions, times the weights over their sum on a rational curve with positive weights,
+/// are non-negative and sum to one). A UV curve's turned control point is held in `domain`
+/// as [`move_end`] holds its points.
+///
+/// `None`, with `c` unchanged, for a curve that is not a B-spline, has no NURB form, is
+/// not clamped at both ends, is of degree below 2, has fewer than four control points (the
+/// turned one would also be the other end's), has a weight that is not finite and positive,
+/// or a direction or bound that is not finite.
+fn turn_end(
+    c: &mut Curve,
+    start: bool,
+    x: f64,
+    y: f64,
+    z: Option<f64>,
+    domain: Option<Extent2d>,
+) -> Option<f64> {
+    let CurveKind::BSpline(b) = c.kind_mut() else {
+        return None;
+    };
+    let nurb = b.nurb.as_mut()?;
+    let p = nurb.degree();
+    let knots = nurb.knots();
+    let (&lo, &hi) = (knots.first()?, knots.last()?);
+    let clamped = knots.iter().take_while(|&&t| t == lo).count() > p
+        && knots.iter().rev().take_while(|&&t| t == hi).count() > p;
+    let count = nurb.cpts().len();
+    let rational = nurb.cpts().iter().any(|cp| cp.w != NOW);
+    let weights_positive = nurb
+        .cpts()
+        .iter()
+        .all(|cp| cp.w == NOW || (cp.w.is_finite() && cp.w > 0.0));
+    if !clamped || p < 2 || count < 4 || hi <= lo || (rational && !weights_positive) {
+        return None;
+    }
+    let (end_i, next_i) = if start {
+        (0, 1)
+    } else {
+        (count.checked_sub(1)?, count.checked_sub(2)?)
+    };
+    let end = *nurb.cpts().get(end_i)?;
+    let next = *nurb.cpts().get(next_i)?;
+    let w_end = if rational { end.w } else { 1.0 };
+    let w = if rational { next.w } else { 1.0 };
+    let e = [end.x / w_end, end.y / w_end, end.z / w_end];
+    let leg = [next.x / w - e[0], next.y / w - e[1], next.z / w - e[2]];
+    let dims = if z.is_some() { 3 } else { 2 };
+    let reach = sqrt(leg.iter().take(dims).map(|c| c * c).sum());
+    let dir = [x, y, z.unwrap_or(0.0)];
+    let norm = sqrt(dir.iter().take(dims).map(|c| c * c).sum());
+    if !(reach.is_finite() && norm.is_finite() && norm > 0.0) {
+        return None;
+    }
+    let mut to = [0.0_f64; 3];
+    for ((t, &e), &d) in to.iter_mut().zip(&e).zip(&dir).take(dims) {
+        *t = e + reach * d / norm;
+    }
+    if let Some(domain) = domain {
+        // out of the domain no further than the side, or than the point was
+        let was = [next.x / w, next.y / w];
+        let (dlo, dhi) = (domain.min(), domain.max());
+        for (t, (was, (lo, hi))) in to
+            .iter_mut()
+            .zip(was.iter().zip([(dlo.x, dhi.x), (dlo.y, dhi.y)]))
+        {
+            let (lo, hi) = (lo.min(*was), hi.max(*was));
+            if *t < lo {
+                *t = lo;
+            } else if *t > hi {
+                *t = hi;
+            }
+        }
+    }
+    if !to.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let cp = nurb.cpts_mut().get_mut(next_i)?;
+    cp.x = w * to[0];
+    cp.y = w * to[1];
+    if z.is_some() {
+        cp.z = w * to[2];
+    }
+    // the control point's move, in rounded interval arithmetic
+    let wi = Ivl::from(w);
+    let part = |a: f64, b: f64| Ivl::from(b) / wi - Ivl::from(a) / wi;
+    let (dx, dy) = (part(next.x, cp.x), part(next.y, cp.y));
+    let dz = if z.is_some() {
+        part(next.z, cp.z)
+    } else {
+        Ivl::from(0.0)
+    };
+    let moved = (dx * dx + dy * dy + dz * dz).sqrt().hi;
+    if moved.is_finite() {
+        Some(moved)
+    } else {
+        // put the control point back: `c` unchanged
+        *cp = next;
+        None
+    }
+}
+
+/// Not the fork's (#25966): turns the end of a piece that a split left at the singular
+/// point `node` onto the branch it runs along, in 3D and in both parameter planes, and
+/// returns the bound on its 3D curve's move ([`turn_end`]); `0.0` with the piece unchanged
+/// where no branch is clearly its own. The piece's branch is the line of `lines`
+/// (signed into the piece) nearest the chord from the node to the piece's first knot at
+/// least `reach` away (its far end when none is), within 30 degrees of it and nearer it
+/// than the other line. The piece is turned in all three curves or in none: `0.0`, with
+/// the piece unchanged, where a turn fails.
+///
+/// The trace keeps one tangent at a point where it turns from one branch onto the other
+/// (a branch point on the side of a domain, where the branch it came in on leaves it): the
+/// tangent `n1 x n2` there, which vanishes, is the limit along neither branch. Both pieces
+/// left that tangent at their ends over their last span, a hook of about `1e-5` onto the
+/// branches' bisector; the edges made from them read as tangent at the vertex, and a
+/// boolean joined them across it into one edge with a corner it could not fit (#25966).
+#[allow(clippy::too_many_arguments)] // the piece's three curves and where they end
+fn leave_along_branch(
+    k: &Kernel,
+    tracer: &TangentTracer<'_>,
+    lines: [Vec3; 2],
+    node: &TcPt,
+    reach: f64,
+    start: bool,
+    pieces: [&mut Curve; 3],
+    domains: [Extent2d; 2],
+) -> Result<f64> {
+    let [c3, uv1, uv2] = pieces;
+    // the chord from the node along the piece
+    let (knots, _) = c3.knots(k, None)?;
+    let mut far = None;
+    let mut ordered = knots;
+    if !start {
+        ordered.reverse();
+    }
+    for t in ordered {
+        let q = c3.evaluate_point(k, t)?;
+        far = Some(q);
+        if q.distance(node.p) >= reach {
+            break;
+        }
+    }
+    let Some(far) = far else {
+        return Ok(0.0);
+    };
+    let chord = far - node.p;
+    let chord = chord - node.n * node.n.dot(chord);
+    let Some((_, chord)) = chord.length_and_unit() else {
+        return Ok(0.0);
+    };
+    let [first, second] = lines.map(|l| if l.dot(chord) < 0.0 { -l } else { l });
+    let (best, other) = if first.dot(chord) >= second.dot(chord) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    // within 30 degrees, and nearer than the other line
+    if best.dot(chord) < 0.866_025_403_784_438_6 || best.dot(chord) <= other.dot(chord) {
+        return Ok(0.0);
+    }
+    let Some([du1, dv1, du2, dv2]) = tracer.drop_dir(k, &node.x, best)? else {
+        return Ok(0.0);
+    };
+    let [dom1, dom2] = domains;
+    let mut turned = [
+        c3.clone_for_evaluation()?,
+        uv1.clone_for_evaluation()?,
+        uv2.clone_for_evaluation()?,
+    ];
+    let [t3, tuv1, tuv2] = &mut turned;
+    let Some(moved) = turn_end(t3, start, best.x, best.y, Some(best.z), None) else {
+        return Ok(0.0);
+    };
+    if turn_end(tuv1, start, du1, dv1, None, Some(dom1)).is_none()
+        || turn_end(tuv2, start, du2, dv2, None, Some(dom2)).is_none()
+    {
+        return Ok(0.0);
+    }
+    let [t3, tuv1, tuv2] = turned;
+    *c3 = t3;
+    *uv1 = tuv1;
+    *uv2 = tuv2;
+    Ok(moved)
 }
 
 /// How many times [`uv_curve_in_domain`] halves a Bézier piece at most. A halving brings
@@ -762,9 +1028,34 @@ pub(crate) fn split_curves_at_singular_points(
                 ended = false;
                 break;
             };
+            // each piece leaves the singular point along its own branch (#25966)
+            let (mut lead_turn, mut tail_turn) = (0.0, 0.0);
+            if let Some(lines) = branch_lines(k, &tracer, &node.x)? {
+                lead_turn = leave_along_branch(
+                    k,
+                    &tracer,
+                    lines,
+                    &node,
+                    reach,
+                    false,
+                    [&mut *c3, &mut *uv1, &mut *uv2],
+                    uv_domains,
+                )?;
+                tail_turn = leave_along_branch(
+                    k,
+                    &tracer,
+                    lines,
+                    &node,
+                    reach,
+                    true,
+                    [&mut tail_3, &mut tail_uv1, &mut tail_uv2],
+                    uv_domains,
+                )?;
+            }
             // the tail carries the lead's earlier moves and its own start's
-            let tail_moved = (Ivl::from(lead_moved) + Ivl::from(tail_move)).hi;
-            lead_moved = (Ivl::from(lead_moved) + Ivl::from(lead_move)).hi;
+            let tail_moved =
+                (Ivl::from(lead_moved) + Ivl::from(tail_move) + Ivl::from(tail_turn)).hi;
+            lead_moved = (Ivl::from(lead_moved) + Ivl::from(lead_move) + Ivl::from(lead_turn)).hi;
             tails.push((tail_3, tail_uv1, tail_uv2, tail_moved));
         }
         // every moved UV curve is proved inside its domain, or the parents go back: holding

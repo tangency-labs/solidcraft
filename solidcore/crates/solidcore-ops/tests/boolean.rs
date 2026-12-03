@@ -7650,3 +7650,255 @@ fn the_size_rule_leaves_a_part_of_normal_size_at_the_default_tolerance() {
     assert_eq!(record.tolerance, 2e-5);
     assert!(((b.volume(1e-10).unwrap()) - s * s * h).abs() <= 1e-12);
 }
+
+/// The arc of a sketch through `p`, `m` and `q` (in that order) in the plane through `o`
+/// with axes `ex`, `ey`: the circle through the three points, counter-clockwise about
+/// `ex × ey` when the turn p, m, q is, else about its opposite.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn arc3(o: [f64; 3], ex: [f64; 3], ey: [f64; 3], p: [f64; 2], m: [f64; 2], q: [f64; 2]) -> Curve {
+    let ([ax, ay], [bx, by], [cx, cy]) = (p, m, q);
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    let (a2, b2, c2) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy);
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let n = [
+        ex[1] * ey[2] - ex[2] * ey[1],
+        ex[2] * ey[0] - ex[0] * ey[2],
+        ex[0] * ey[1] - ex[1] * ey[0],
+    ];
+    // counter-clockwise in the sketch when d > 0: about n; else about -n, angles negated
+    let s = d.signum();
+    let angle = |x: f64, y: f64| s * det::atan2(y - uy, x - ux);
+    let start = angle(ax, ay);
+    let mut end = angle(cx, cy);
+    while end <= start {
+        end += TAU;
+    }
+    Curve::Arc {
+        center: std::array::from_fn(|i| o[i] + ux * ex[i] + uy * ey[i]),
+        axis: n.map(|c| s * c),
+        reference: ex,
+        radius: det::hypot(ax - ux, ay - uy),
+        start,
+        end,
+    }
+}
+
+/// The corner `q` between the sides from `p` and to `r` of a sketch, rounded with radius
+/// `rad`: the round's centre and its tangent points on the sides from `p` and to `r`.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn round_corner(p: [f64; 2], q: [f64; 2], r: [f64; 2], rad: f64) -> [[f64; 2]; 3] {
+    let unit = |a: [f64; 2]| {
+        let l = det::hypot(a[0] - q[0], a[1] - q[1]);
+        [(a[0] - q[0]) / l, (a[1] - q[1]) / l]
+    };
+    let (u, v) = (unit(p), unit(r));
+    let half = 0.5 * det::acos(u[0] * v[0] + u[1] * v[1]);
+    let t = rad / det::tan(half);
+    let b = [u[0] + v[0], u[1] + v[1]];
+    let lb = det::hypot(b[0], b[1]);
+    let dc = rad / det::sin(half);
+    [
+        [q[0] + b[0] / lb * dc, q[1] + b[1] / lb * dc],
+        [q[0] + u[0] * t, q[1] + u[1] * t],
+        [q[0] + v[0] * t, q[1] + v[1] * t],
+    ]
+}
+
+/// The paddle of #25966: the side profile (y, z) (0, 0), (0, 6.58), (1.6, 6.58), (3.2, 2)
+/// with its three upper corners rounded 0.4, 0.4 and 0.6, extruded from x = -2.23 to 2.23.
+/// The loop runs counter-clockwise about +x, so each round is an arc in its own sense.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn crowned_paddle_blank() -> Body {
+    let (top, pw) = (6.58, 2.23);
+    let corners = [[0.0, 0.0], [3.2, 2.0], [1.6, top], [0.0, top]];
+    let (o, ex, ey) = ([-pw, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let at = |p: [f64; 2]| [-pw, p[0], p[1]];
+    let mut profile = Vec::new();
+    let mut from = corners[0];
+    for (i, rad) in [(1, 0.6), (2, 0.4), (3, 0.4)] {
+        let [c, a, b] = round_corner(corners[i - 1], corners[i], corners[(i + 1) % 4], rad);
+        profile.push(Curve::Line {
+            start: at(from),
+            end: at(a),
+        });
+        // the round's middle, on its bisector
+        let (mx, my) = (corners[i][0] - c[0], corners[i][1] - c[1]);
+        let l = det::hypot(mx, my);
+        let mid = [c[0] + mx / l * rad, c[1] + my / l * rad];
+        profile.push(arc3(o, ex, ey, a, mid, b));
+        from = b;
+    }
+    profile.push(Curve::Line {
+        start: at(from),
+        end: at(corners[0]),
+    });
+    extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        2.0 * pw,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// The crown of #25966: a front profile (x, z) in the plane y = -0.5, a little wider than the
+/// paddle up to z = 4.69, then a chain of six 3-point arcs, symmetric about x = 0, starting
+/// on the paddle's sides x = ±2.23 and peaking at (0, 6.58 + `lift`); extruded 5 along +y,
+/// past the whole paddle.
+fn crown(lift: f64) -> Body {
+    let (top, pw, w) = (6.58, 2.23, 2.24);
+    let (o, ex, ey) = ([0.0, -0.5, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let at = |p: [f64; 2]| [p[0], -0.5, p[1]];
+    let half = [
+        [pw, 4.69],
+        [1.81, 5.52],
+        [1.8, 5.88],
+        [1.39, 6.24],
+        [0.78, 6.48],
+    ];
+    let mir = |p: [f64; 2]| [-p[0], p[1]];
+    let pk = [0.0, top + lift];
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: at(a),
+        end: at(b),
+    };
+    let profile = vec![
+        line([-w, -1.0], [w, -1.0]),
+        line([w, -1.0], [w, 4.69]),
+        line([w, 4.69], half[0]),
+        arc3(o, ex, ey, half[0], half[1], half[2]),
+        arc3(o, ex, ey, half[2], half[3], half[4]),
+        arc3(o, ex, ey, half[4], pk, mir(half[4])),
+        arc3(o, ex, ey, mir(half[4]), mir(half[3]), mir(half[2])),
+        arc3(o, ex, ey, mir(half[2]), mir(half[1]), mir(half[0])),
+        line(mir(half[0]), [-w, 4.69]),
+        line([-w, 4.69], [-w, -1.0]),
+    ];
+    extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        5.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// A paddle crowned by intersecting it with a chain of 3-point arcs whose peak lies exactly on
+/// its flat top (#25966). The peak arc's cylinder (axis y) touches the top plane along x = 0,
+/// and touches each of the two top rounds (cylinders along x, tangent to the top plane at
+/// their seams with it) at one point on that seam, where their intersection curves cross as
+/// an X. The intersect was refused (`SmBSplineCurve` tests 13 and 14, a curve cusp); lifted
+/// 2 µm it passed. The common is one valid solid of V = ∫ w(z) · 2 min(2.23, c(z)) dz, w the
+/// paddle profile's width and c the crown's half width at height z, both closed form, by
+/// tanh-sinh quadrature over the pieces between their kinks (steps 1/32 and 1/64 agree to
+/// 1e-13): 59.311912123921 touching and 59.313981075716 lifted 2 µm.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_crown_whose_peak_touches_a_paddles_flat_top_intersects_it() {
+    all_fixes();
+    let (top, pw) = (6.58_f64, 2.23_f64);
+    let half = [
+        [pw, 4.69],
+        [1.81, 5.52],
+        [1.8, 5.88],
+        [1.39, 6.24],
+        [0.78, 6.48],
+    ];
+    let expected = |lift: f64| {
+        // the circle (centre, radius) through three points of the sketch
+        let circle = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2], [cx, cy]: [f64; 2]| {
+            let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+            let (a2, b2, c2) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy);
+            let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+            let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+            (ux, uy, det::hypot(ax - ux, ay - uy))
+        };
+        let arcs = [
+            circle(half[0], half[1], half[2]),
+            circle(half[2], half[3], half[4]),
+            circle(half[4], [0.0, top + lift], [-half[4][0], half[4][1]]),
+        ];
+        // the crown's half width at z: each arc's point of that height nearer the sketch's
+        // previous point (the arcs are graphs over z between their ends)
+        let crown_x = |z: f64| -> f64 {
+            if z <= half[0][1] {
+                return pw;
+            }
+            let ends = [half[0][1], half[2][1], half[4][1], top + lift];
+            for (i, &(cx, cz, r)) in arcs.iter().enumerate() {
+                if z <= ends[i + 1] {
+                    let s = (r * r - (z - cz) * (z - cz)).max(0.0).sqrt();
+                    let near = half[2 * i][0];
+                    let (a, b) = (cx + s, cx - s);
+                    return if (a - near).abs() < (b - near).abs() {
+                        a
+                    } else {
+                        b
+                    };
+                }
+            }
+            0.0
+        };
+        let [f1, f2, f3] = [
+            round_corner([0.0, 0.0], [0.0, top], [1.6, top], 0.4),
+            round_corner([0.0, top], [1.6, top], [3.2, 2.0], 0.4),
+            round_corner([1.6, top], [3.2, 2.0], [0.0, 0.0], 0.6),
+        ];
+        let arc_y = |c: [f64; 2], r: f64, z: f64, sign: f64| {
+            c[0] + sign * (r * r - (z - c[1]) * (z - c[1])).max(0.0).sqrt()
+        };
+        let left = |z: f64| {
+            if z <= f1[0][1] {
+                0.0
+            } else {
+                arc_y(f1[0], 0.4, z, -1.0)
+            }
+        };
+        let right = |z: f64| {
+            if z >= f2[2][1] {
+                arc_y(f2[0], 0.4, z, 1.0)
+            } else if z >= f3[1][1] {
+                1.6 + 1.6 * (top - z) / (top - 2.0)
+            } else if z >= f3[2][1] {
+                arc_y(f3[0], 0.6, z, 1.0)
+            } else {
+                1.6 * z
+            }
+        };
+        let f = |z: f64| (right(z) - left(z)) * 2.0 * crown_x(z).min(pw);
+        let mut breaks = vec![
+            0.0, f3[2][1], f3[1][1], f2[2][1], f1[0][1], half[0][1], half[2][1], half[4][1], top,
+        ];
+        breaks.sort_by(f64::total_cmp);
+        let v = |h: f64| -> f64 { breaks.windows(2).map(|w| tanh_sinh(f, w[0], w[1], h)).sum() };
+        let (coarse, fine) = (v(1.0 / 32.0), v(1.0 / 64.0));
+        assert!((coarse - fine).abs() <= 1e-13 * fine, "{coarse} {fine}");
+        fine
+    };
+    let mut failures = Vec::new();
+    for lift in [0.0, 0.002] {
+        let want = expected(lift);
+        match boolean(crowned_paddle_blank(), crown(lift), BooleanOp::Intersect) {
+            Ok(Some(c)) => {
+                let report = c.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    failures.push(format!("lift {lift}: not valid: {}", report.text));
+                }
+                if c.solid_count().unwrap() != 1 {
+                    failures.push(format!("lift {lift}: {} solids", c.solid_count().unwrap()));
+                }
+                let v = c.volume(1e-10).unwrap();
+                if (v - want).abs() > 1e-9 * want {
+                    failures.push(format!("lift {lift}: V {v}, closed form {want}"));
+                }
+            }
+            other => failures.push(format!("lift {lift}: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
