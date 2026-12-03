@@ -630,7 +630,14 @@ undo step. `component.links` lists the links, whether their files are found, and
 the assembly last read them (`changed`). When a file can't be reached it also gives a
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
 the part's bodies only: its timeline, parameters and sheet-metal data (flat pattern, bend
-table) stay in the part's own design.
+table) stay in the part's own design. What the link does carry are the values it asks the part
+to be built with: the selected configuration row and `parameters`, a map of the part's user
+parameter names to expressions (`component.insert_design {path, configuration, parameters}`).
+**Update Links** builds the part with them, so `component.set_link_parameters {component,
+parameters}` changes a rail's `length` and the part is rebuilt, within the limits the part's own
+configuration rules declare (a `parameter_range` or allowed-values rule on a parameter refuses a
+value outside it, naming the rule). The part's own file is never changed. Ordering-code
+generators (`generator.insert`) use exactly this.
 
 To send a design with everything it links, use **File → Package…** (`file.package`, `path`). It
 saves a copy as one plain `.sc`: every linked design, and every design those link, comes in as a

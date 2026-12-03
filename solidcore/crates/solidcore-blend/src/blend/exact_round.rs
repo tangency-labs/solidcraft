@@ -291,12 +291,21 @@ impl Round {
     /// `a` to `b` and the round's section at both.
     #[must_use]
     pub fn reach(&self, b: V3) -> Option<Bounds> {
+        bounds(&self.reach_points(b))
+    }
+
+    /// Points whose convex hull holds the material the round takes away or adds, whatever its
+    /// ends: the edge from `a` to `b` and the round's section at both (its arc lies in the
+    /// triangle of its contacts and the edge's point, where the tangents at the contacts
+    /// cross).
+    #[must_use]
+    pub fn reach_points(&self, b: V3) -> Vec<V3> {
         let mut points = vec![self.a, b];
         for at in [self.a, b] {
             points.push(add(at, self.centre));
             points.extend(self.contact.iter().map(|c| add(at, *c)));
         }
-        bounds(&points)
+        points
     }
 }
 
@@ -320,65 +329,217 @@ pub fn ball_centre(v: V3, faces: [(&Surface, bool); 3], convex: bool, radius: f6
     Some(add(v, scale(sum, h / det)))
 }
 
-/// A ridge ([`ridge`]): the balls at its ends and the line it rolls along.
+/// The balls and ridges where four or more convex rounds of one radius meet at a vertex of
+/// planes ([`apex`]).
+#[derive(Clone, Debug)]
+pub struct Apex {
+    /// The balls: each touches the planes it lists.
+    pub balls: Vec<ApexBall>,
+    /// The ridges between the balls.
+    pub ridges: Vec<ApexRidge>,
+}
+
+/// A ball of an [`Apex`].
+#[derive(Clone, Debug)]
+pub struct ApexBall {
+    /// Its centre.
+    pub centre: V3,
+    /// The planes it touches (indices into [`apex`]'s `faces`), ascending.
+    pub faces: Vec<usize>,
+}
+
+/// A ridge of an [`Apex`]: the round of two planes that share no edge, along the line where
+/// they meet, between two balls that touch both.
 #[derive(Clone, Copy, Debug)]
-pub struct Ridge {
-    /// `Tb`: the centre of the ball touching faces a, b and c.
-    pub tb: V3,
-    /// `Td`: the centre of the ball touching faces c, d and a.
-    pub td: V3,
-    /// The ends of the ridge's edge: `Tb`'s and `Td`'s feet on the line where a and c meet.
+pub struct ApexRidge {
+    /// Its two planes, `a` and `c` (indices into [`apex`]'s `faces`).
+    pub faces: [usize; 2],
+    /// Its balls at its start and its end (indices into [`Apex::balls`]).
+    pub balls: [usize; 2],
+    /// The ends of its edge: its balls' feet on the line where `a` and `c` meet.
     pub ends: [V3; 2],
-    /// For faces a and c: whether a loop of the face along that edge (from `ends[0]` to
+    /// For `a` and `c`: whether a loop of the face along that edge (from `ends[0]` to
     /// `ends[1]`) would run forward ([`Side::forward`]), the face lying on the balls' side of
     /// the line.
     pub forward: [bool; 2],
 }
 
-/// The ridge where four convex rounds of `radius` meet at the vertex `v` of the planes `faces`
-/// (each with its outward normal's side), round the vertex in order a, b, c, d (a and c
-/// opposite, sharing no round), whose offsets by `radius` into the material share no point:
-/// no ball touches all four, and the offsets' polytope near the vertex ends in a ridge along
-/// the line where a's and c's offsets meet, from `Tb`, on b's offset, to `Td`, on d's. That
-/// is the case where `Tb` lies inside d's offset and `Td` inside b's, each by more than
-/// `margin`; `None` otherwise (the other pair, b and d, may be the ridge; where neither is,
-/// the four offsets share a point). Between `Tb` and `Td` the ball touches a and c only, so
-/// the rounded solid, `(K ⊖ B) ⊕ B`, is there the cylinder about the ridge: the round of the
-/// line where a and c meet.
+/// Where four or more rounds of `radius`, all convex or all concave, meet at the vertex `v` of
+/// the planes `faces` (each with its outward normal's side), the rounds on the pairs `ring`
+/// (each two of the planes, every plane on two of them): the rounded solid near `v` is
+/// `(K ⊖ B) ⊕ B` (convex; concave, the same of the material's complement, which is convex
+/// near `v`), so it is read off the offsets of the planes by `radius` away from the balls'
+/// far side: into the material where the rounds take it away, out of it where they add it. Near `v` they bound a
+/// convex polyhedron whose vertices are the centres of the balls that touch three planes or
+/// more (each a corner of the rounds and ridges there), whose edges between those vertices
+/// are ridges (the lines where two planes' offsets meet that are no round's axis: a ball
+/// rolling along one touches those two planes only, so there the solid is the round of the
+/// line where the planes meet), and whose unbounded edges are the rounds' axes. Those balls
+/// and ridges are the answer: one ball touching every plane where the offsets share a point
+/// (`fillet/octahedron-all-edges`), two balls and a ridge for four planes that do not
+/// (`fillet/rectangular-pyramid-all-edges`), a tree of ridges for more.
+///
+/// The balls are the points where three offsets meet that lie in every other offset, each
+/// listing the planes whose offsets it lies on within `margin` (none past `margin` outside);
+/// the ridges are the pairs of balls on the offsets of two planes that are no round's pair.
+/// `None` where that is not a tree whose every round ends at one ball: three planes nearly
+/// sharing a line, balls closer than `margin` that are not one, a round's axis meeting no
+/// ball or two, a ridge's line meeting more than two balls.
 #[must_use]
-pub fn ridge(v: V3, faces: [(&Surface, bool); 4], radius: f64, margin: f64) -> Option<Ridge> {
-    let [a, b, c, d] = faces;
-    let n = [
-        outward_normal(a.0, a.1)?,
-        outward_normal(b.0, b.1)?,
-        outward_normal(c.0, c.1)?,
-        outward_normal(d.0, d.1)?,
-    ];
-    let tb = ball_centre(v, [a, b, c], true, radius)?;
-    let td = ball_centre(v, [c, d, a], true, radius)?;
-    // how far inside the offset of the face of normal `m` the point `p` lies
-    let inside = |m: V3, p: V3| -dot(m, sub(p, v)) - radius;
-    if !(exceeds(inside(n[3], tb), margin) && exceeds(inside(n[1], td), margin)) {
+pub fn apex(
+    v: V3,
+    faces: &[(&Surface, bool)],
+    ring: &[[usize; 2]],
+    convex: bool,
+    radius: f64,
+    margin: f64,
+) -> Option<Apex> {
+    let n = faces.len();
+    if n < 4 || ring.len() != n {
         return None;
     }
-    let along = cross(n[0], n[2]);
-    let l2 = dot(along, along);
-    if !exceeds(l2, 1e-12) {
+    // each plane's normal away from the balls: out of the material at a convex vertex, into
+    // it at a concave one
+    let normals: Vec<V3> = faces
+        .iter()
+        .map(|(s, outward)| outward_normal(s, *outward == convex))
+        .collect::<Option<_>>()?;
+    // how far inside the offset of plane `f` (on the balls' side) the point `p` lies
+    let inside =
+        |f: usize, p: V3| -> Option<f64> { Some(-dot(*normals.get(f)?, sub(p, v)) - radius) };
+    let mut balls: Vec<ApexBall> = Vec::new();
+    for i in 0..n {
+        for j in i + 1..n {
+            for k in j + 1..n {
+                let (Some(a), Some(b), Some(c)) = (faces.get(i), faces.get(j), faces.get(k)) else {
+                    return None;
+                };
+                // three planes nearly sharing a line meet nowhere near: no ball of theirs
+                let Some(centre) = ball_centre(v, [*a, *b, *c], convex, radius) else {
+                    continue;
+                };
+                let mut on = Vec::new();
+                let mut out = false;
+                for f in 0..n {
+                    let d = inside(f, centre)?;
+                    if d < -margin {
+                        out = true;
+                        break;
+                    }
+                    if d <= margin {
+                        on.push(f);
+                    }
+                }
+                if out {
+                    continue;
+                }
+                if !(on.contains(&i) && on.contains(&j) && on.contains(&k)) {
+                    return None;
+                }
+                match balls.iter().find(|b| shared(&b.faces, &on) >= 3) {
+                    // the same ball, from another three of its planes
+                    Some(b) if b.faces == on => {}
+                    Some(_) => return None,
+                    None => balls.push(ApexBall { centre, faces: on }),
+                }
+            }
+        }
+    }
+    // every round ends at one ball
+    let is_round = |a: usize, c: usize| ring.iter().any(|p| *p == [a, c] || *p == [c, a]);
+    for &[a, c] in ring {
+        if balls
+            .iter()
+            .filter(|b| b.faces.contains(&a) && b.faces.contains(&c))
+            .count()
+            != 1
+        {
+            return None;
+        }
+    }
+    // the ridges: two balls on the offsets of two planes that are no round's pair
+    let mut ridges: Vec<ApexRidge> = Vec::new();
+    for (u, bu) in balls.iter().enumerate() {
+        for (w, bw) in balls.iter().enumerate().skip(u + 1) {
+            let both: Vec<usize> = bu
+                .faces
+                .iter()
+                .copied()
+                .filter(|f| bw.faces.contains(f))
+                .collect();
+            let &[a, c] = both.as_slice() else {
+                if both.len() > 2 {
+                    return None;
+                }
+                continue;
+            };
+            if is_round(a, c) {
+                return None;
+            }
+            // one ridge on a line: no third ball on it
+            if balls
+                .iter()
+                .filter(|b| b.faces.contains(&a) && b.faces.contains(&c))
+                .count()
+                != 2
+            {
+                return None;
+            }
+            let (na, nc) = (*normals.get(a)?, *normals.get(c)?);
+            let along = cross(na, nc);
+            let l2 = dot(along, along);
+            if !exceeds(l2, 1e-12) {
+                return None;
+            }
+            let foot = |p: V3| add(v, scale(along, dot(sub(p, v), along) / l2));
+            let ends = [foot(bu.centre), foot(bw.centre)];
+            let run = sub(ends[1], ends[0]);
+            let forward = |f: usize| -> Option<bool> {
+                let natural = outward_normal(faces.get(f)?.0, true)?;
+                Some(dot(cross(natural, run), sub(bu.centre, ends[0])) > 0.0)
+            };
+            ridges.push(ApexRidge {
+                faces: [a, c],
+                balls: [u, w],
+                ends,
+                forward: [forward(a)?, forward(c)?],
+            });
+        }
+    }
+    // a tree: one fewer ridge than balls, every ball reached from the first
+    if ridges.len() + 1 != balls.len() {
         return None;
     }
-    let foot = |p: V3| add(v, scale(along, dot(sub(p, v), along) / l2));
-    let ends = [foot(tb), foot(td)];
-    let run = sub(ends[1], ends[0]);
-    let forward = |f: &Surface| -> Option<bool> {
-        let natural = outward_normal(f, true)?;
-        Some(dot(cross(natural, run), sub(tb, ends[0])) > 0.0)
+    let mut reached = vec![false; balls.len()];
+    *reached.first_mut()? = true;
+    for _ in 0..balls.len() {
+        for r in &ridges {
+            let [u, w] = r.balls;
+            if *reached.get(u)? || *reached.get(w)? {
+                *reached.get_mut(u)? = true;
+                *reached.get_mut(w)? = true;
+            }
+        }
+    }
+    reached.iter().all(|r| *r).then_some(Apex { balls, ridges })
+}
+
+/// How many of the ascending lists `a` and `b`'s entries they share.
+fn shared(a: &[usize], b: &[usize]) -> usize {
+    a.iter().filter(|x| b.contains(x)).count()
+}
+
+/// Whether every one of `points` lies on one side of the plane `plane`, farther from it than
+/// `margin`: then nothing in the plane comes within `margin` of their convex hull. `false` for
+/// another surface, or no points.
+#[must_use]
+pub fn plane_clear_of(plane: &Surface, points: &[V3], margin: f64) -> bool {
+    let Some(plane) = Plane::of(plane) else {
+        return false;
     };
-    Some(Ridge {
-        tb,
-        td,
-        ends,
-        forward: [forward(a.0)?, forward(c.0)?],
-    })
+    let side = |p: &V3| dot(plane.normal, sub(*p, plane.origin));
+    !points.is_empty()
+        && (points.iter().all(|p| side(p) < -margin) || points.iter().all(|p| side(p) > margin))
 }
 
 /// Whether two points of a construction of `size` are one point.

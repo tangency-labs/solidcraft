@@ -146,8 +146,8 @@ fn grouped(value: u64) -> String {
 }
 
 impl PluginFailure {
-    /// What went wrong, after the plugin's name.
-    fn reason(&self) -> String {
+    /// What went wrong, in this thread's language and without the plugin's name.
+    pub fn reason(&self) -> String {
         let number = |n: u64| n.to_string();
         match &self.error {
             HostError::StaleRevision { expected, actual } => {
