@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 mod geometry;
-pub use geometry::{Layout, Style};
+pub use geometry::{Layout, Style, sign, symbol};
 
 /// The complete edition choice for this subset. ISO uses ISO 1101:2017 and ISO 5459:2024;
 /// ASME uses Y14.5-2018 (reaffirmed 2024). Neither is an alias for the other.

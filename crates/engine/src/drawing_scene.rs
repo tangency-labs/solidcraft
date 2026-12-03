@@ -122,6 +122,8 @@ mod kept;
 use kept::{Kept, KeptFill, KeptLines, KeptSketch};
 pub mod sketch;
 use marks::Mark;
+#[path = "drawing_scene_gdt.rs"]
+pub mod gdt;
 #[path = "drawing_scene_marks.rs"]
 mod marks;
 
@@ -1889,7 +1891,9 @@ impl Assembly {
                 });
                 return;
             }
-            let group = match marks::cut_gaps(group, &self.gap_obstacles) {
+            // A frame or a datum box is never cut: its lines cross nothing it must clear.
+            let gdt = matches!(mark.kind, ObjectKind::FeatureFrame | ObjectKind::DatumFeature);
+            let group = match if gdt { Ok(group) } else { marks::cut_gaps(group, &self.gap_obstacles) } {
                 Ok(group) => group,
                 Err(reason) => {
                     self.annotation_failures.push(AnnotationFailure { object: mark.object, view: mark.view, kind: mark.kind, reason });
@@ -2642,6 +2646,10 @@ struct Inputs {
     dimensions: Vec<(u64, u64)>,
     marks: Vec<Arc<solidcraft_doc::drawing::centre_mark::CentreMark>>,
     lines: Vec<Arc<solidcraft_doc::drawing::centre_line::CentreLine>>,
+    /// The GD&T frames and datum features in the views, and the standard they are drawn in.
+    frames: Vec<Arc<solidcraft_doc::drawing::gdt::FeatureFrame>>,
+    datums: Vec<Arc<solidcraft_doc::drawing::gdt::DatumFeature>>,
+    gdt_standard: solidcraft_geom::gdt::Standard,
     /// Views whose centre references cannot be read from the host design.
     centre_foreign_views: Vec<u64>,
     /// Views whose flat pattern has no model edges for centre references.
@@ -2770,6 +2778,8 @@ impl Cache {
         let ids: BTreeSet<_> = on.iter().map(|(id, _, _)| *id).collect();
         let marks = d.centre_marks.iter().filter(|mark| ids.contains(&mark.view)).cloned().collect();
         let lines = d.centre_lines.iter().filter(|line| ids.contains(&line.view)).cloned().collect();
+        let frames = d.feature_frames.iter().filter(|f| ids.contains(&f.view)).cloned().collect();
+        let datums = d.datum_features.iter().filter(|x| ids.contains(&x.view)).cloned().collect();
         let automatic =
             d.views.iter().filter(|view| ids.contains(&view.id)).filter_map(|view| view.centre_marks.clone().map(|rule| (view.id, rule))).collect();
         let images = crate::drawing_pictures::groups(d, record.id);
@@ -2792,6 +2802,9 @@ impl Cache {
             fills,
             marks,
             lines,
+            frames,
+            datums,
+            gdt_standard: d.gdt_standard_in_use(),
             centre_foreign_views,
             centre_flat_views,
             automatic,
@@ -2976,7 +2989,11 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let on = views_on(s, &d, sheet)?;
     let handed_back = set_waiting_dimensions(s, &d, &on, &state, &lettering);
     let revision = s.revision;
-    let has_marks = !d.centre_marks.is_empty() || !d.centre_lines.is_empty() || d.views.iter().any(|v| v.centre_marks.is_some());
+    let has_marks = !d.centre_marks.is_empty()
+        || !d.centre_lines.is_empty()
+        || !d.feature_frames.is_empty()
+        || !d.datum_features.is_empty()
+        || d.views.iter().any(|v| v.centre_marks.is_some());
     let reference_statuses: Vec<_> =
         if has_marks { s.model.results.iter().map(|r| (r.id, r.skipped, r.error.clone())).collect() } else { Vec::new() };
     let designs: Vec<Option<Arc<DesignHidden>>> = on.iter().map(|(_, view, _)| view.design.clone()).collect();
@@ -3038,7 +3055,12 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                     && last.labels == labels
                     && last.tables == tables
                     && last.reference_statuses == reference_statuses
-                    && ((inputs.marks.is_empty() && inputs.lines.is_empty() && inputs.automatic.is_empty()) || Arc::ptr_eq(&last.state, &state)) =>
+                    && ((inputs.marks.is_empty()
+                        && inputs.lines.is_empty()
+                        && inputs.frames.is_empty()
+                        && inputs.datums.is_empty()
+                        && inputs.automatic.is_empty())
+                        || Arc::ptr_eq(&last.state, &state)) =>
             {
                 let answer = last.answer;
                 (
@@ -3179,7 +3201,12 @@ fn provider_marks(
     };
     let resolved = marks::groups(s, d, &frames, automatic.then_some(&shown));
     let owner = |object| {
-        d.centre_mark(object).map(|m| m.view).or_else(|| d.centre_line(object).map(|l| l.view)).or_else(|| d.view(object).map(|view| view.id))
+        d.centre_mark(object)
+            .map(|m| m.view)
+            .or_else(|| d.centre_line(object).map(|l| l.view))
+            .or_else(|| d.feature_frame(object).map(|f| f.view))
+            .or_else(|| d.datum_feature(object).map(|x| x.view))
+            .or_else(|| d.view(object).map(|view| view.id))
     };
     let mut by_view: BTreeMap<u64, Vec<Mark>> = BTreeMap::new();
     for group in resolved {

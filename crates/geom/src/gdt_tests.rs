@@ -3,7 +3,7 @@ use crate::{
     Seg2Geom, Vec2Geom,
     paper::{Group, Item, ObjectKind, Scene},
 };
-use solidcore_record::{Seg2, Vec2};
+use solidcraft_math::{Seg2, Vec2};
 
 fn position() -> Frame {
     Frame {
@@ -643,4 +643,21 @@ fn invalid_formatted_number_bounds_and_characters_are_rejected() {
 
     assert!(position().formatted_compartments(|_| Err(Invalid("format error"))).is_err());
     assert!(position().layout(Style::default(), |_| Err(Invalid("format error"))).is_err());
+}
+
+#[test]
+fn a_symbol_or_a_sign_alone_draws_in_its_square() {
+    let style = Style::default();
+    for c in Characteristic::ALL {
+        let layout = symbol(*c, style).unwrap();
+        assert!(!layout.items.is_empty(), "{c:?}");
+        assert_eq!(layout.size_mm, Vec2::new(7.0, 7.0));
+    }
+    for c in ['Ⓜ', 'Ⓛ', 'Ⓟ', '⌀'] {
+        for standard in [Standard::AsmeY14_5_2018, Standard::Iso1101_2017Iso5459_2024] {
+            assert!(!sign(c, standard, style).unwrap().items.is_empty(), "{c}");
+        }
+    }
+    assert!(sign('X', Standard::AsmeY14_5_2018, style).is_err());
+    assert!(symbol(Characteristic::Flatness, Style { text_height_mm: 0.1 }).is_err());
 }

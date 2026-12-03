@@ -1,7 +1,7 @@
 //! Original local-coordinate drafting geometry, using the existing paper strokes.
 use std::f64::consts::TAU;
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_math::{Loop2, Region2, Seg2, Vec2};
 
 use crate::{Aabb2, paper::Item};
 
@@ -73,6 +73,30 @@ pub(super) fn datum(datum: &DatumIdentifier, style: Style) -> Result<Layout> {
     pen.rectangle(width, 2.0 * h);
     pen.text(&datum.letters, Vec2::new((width - text_width(&datum.letters, h, datum.standard)?) / 2.0, h / 2.0))?;
     Ok(Layout { size_mm: Vec2::new(width, 2.0 * h), compartments: vec![Aabb2 { min: Vec2::ZERO, max: Vec2::new(width, 2.0 * h) }], items: pen.items })
+}
+
+/// One characteristic's symbol alone, centred in a 2h square with its lower-left corner at the
+/// origin, as the frame's first compartment draws it: an icon for a list of characteristics.
+pub fn symbol(characteristic: super::Characteristic, style: Style) -> Result<Layout> {
+    style.validate()?;
+    let h = style.text_height_mm;
+    let mut pen = Pen { h, standard: Standard::AsmeY14_5_2018, items: Vec::new() };
+    pen.characteristic(characteristic, Vec2::new(h, h));
+    let square = Aabb2 { min: Vec2::ZERO, max: Vec2::new(2.0 * h, 2.0 * h) };
+    Ok(Layout { size_mm: square.max, compartments: vec![square], items: pen.items })
+}
+
+/// A modifier's circled letter alone (Ⓜ, Ⓛ or Ⓟ), or the diameter sign (⌀) in `standard`, in a
+/// 2h square as [`symbol`] draws a characteristic.
+pub fn sign(c: char, standard: Standard, style: Style) -> Result<Layout> {
+    require(matches!(c, 'Ⓜ' | 'Ⓛ' | 'Ⓟ' | '⌀'), "a sign is a circled M, L or P, or the diameter sign")?;
+    style.validate()?;
+    let h = style.text_height_mm;
+    let mut pen = Pen { h, standard, items: Vec::new() };
+    let width = glyph_width(c, standard)? * h;
+    pen.text(&c.to_string(), Vec2::new(h - width / 2.0, h / 2.0))?;
+    let square = Aabb2 { min: Vec2::ZERO, max: Vec2::new(2.0 * h, 2.0 * h) };
+    Ok(Layout { size_mm: square.max, compartments: vec![square], items: pen.items })
 }
 
 // Clearance is between ink edges. A frame consumes d/2 and a glyph's miter can reach

@@ -351,8 +351,10 @@ A sketch entity that is not a point: a line, an arc, a circle, an ellipse, a spl
 A letter designation that names a reference used in a geometrical tolerance specification.
 
 - **In SolidCraft:** `solidcraft_geom::gdt::DatumIdentifier` is a boxed label;
-  `DatumReference::identifier` names a reference in a frame. These records do not yet attach
-  to model geometry or establish the referenced datum.
+  `DatumReference::identifier` names a reference in a frame. On a drawing, the **Datum Feature**
+  tool and `drawing.gdt.datum.add` attach one to what a view shows, with its filled triangle
+  (`solidcraft_doc::drawing::gdt::DatumFeature`); a frame's datum letters are those of the
+  drawing's datum features.
 - **Don't use:** construction plane (for the designation).
 - **For translators:** the letters identify the reference; they are not the reference geometry.
 
@@ -467,7 +469,9 @@ A compartmented indication of a geometrical characteristic, tolerance and any da
 
 - **In SolidCraft:** `solidcraft_geom::gdt::Frame` stores the selected standard and edition,
   characteristic, tolerance zone, supported modifiers and ordered datum references. It supplies
-  validated text and local geometry below the UI; sheet placement is later work.
+  validated text and local geometry below the UI. On a drawing, the **Feature Control Frame** tool
+  and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
+  dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`).
 - **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
 - **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
 
