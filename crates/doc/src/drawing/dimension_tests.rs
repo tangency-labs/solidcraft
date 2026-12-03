@@ -11,6 +11,7 @@ use crate::drawing::view::{View, ViewKind, ViewPlace};
 use crate::drawing_view::{ViewDirection, ViewOverrides};
 use crate::format::DRAWING;
 use crate::ids::IdSource;
+use crate::persistent_name::MAX_NAME_LEN;
 
 const SEED: u64 = 4896;
 /// The body every reference here is on, and the feature that made it.
@@ -44,7 +45,9 @@ fn measured() -> (Drawing, [u64; 3]) {
         place: ViewPlace::At([150.0, 150.0]),
         settings,
         reference_shown_percent: 0.0,
+        centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     let kinds = [
         DimensionKind::Linear {
@@ -159,16 +162,23 @@ fn the_dimensions_rules_are_kept_on_reading() {
     let nothing = ids::encode(99);
     let on = format!("it is on view {nothing}, which the drawing doesn't have");
     assert_eq!(refused(&d, |v| dim(v, &linear_id)["view"] = json!(nothing)), rule(&linear_id, &on));
-    // Names: of the body, an edge and a corner's edges, 1 to 512 bytes without control characters.
+    // Names: the body's 1 to 512 bytes, an edge's and a corner's edges' 1 to `MAX_NAME_LEN` (an
+    // edge is named after two or more faces, whose names can each take 512 bytes, #24361), without
+    // control characters.
     let names = "a name in a reference is 1 to 512 bytes, without control characters";
+    let edge_names = format!("an edge's name in a reference is 1 to {MAX_NAME_LEN} bytes, without control characters");
     let body = |name: &str| refused(&d, |v| dim(v, &length_id)["kind"]["length"]["edge"]["body"] = json!(name));
     let edge_name = |name: &str| refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["b"]["name"] = json!(name));
     let corner_edge = |name: &str| refused(&d, |v| dim(v, &linear_id)["kind"]["linear"]["a"]["edges"][1] = json!(name));
     for fits in ["x".repeat(512), "é".repeat(256), "F1:front|F1:top".into()] {
         assert_eq!([body(&fits), edge_name(&fits), corner_edge(&fits)], ["read", "read", "read"], "{} bytes", fits.len());
     }
-    for broken in ["x".repeat(513), "é".repeat(256) + "a", "x".repeat(1_000_000), String::new(), "two\nlines".into(), "nul\0".into()] {
-        let expected = [rule(&length_id, names), rule(&angle_id, names), rule(&linear_id, names)];
+    for long in ["x".repeat(513), "é".repeat(256) + "a", "x".repeat(MAX_NAME_LEN)] {
+        let expected = [rule(&length_id, names), "read".into(), "read".into()];
+        assert_eq!([body(&long), edge_name(&long), corner_edge(&long)], expected, "{} bytes", long.len());
+    }
+    for broken in ["x".repeat(MAX_NAME_LEN + 1), String::new(), "two\nlines".into(), "nul\0".into()] {
+        let expected = [rule(&length_id, names), rule(&angle_id, &edge_names), rule(&linear_id, &edge_names)];
         assert_eq!([body(&broken), edge_name(&broken), corner_edge(&broken)], expected, "{} bytes", broken.len());
     }
     // A corner is where 2 to 16 named edges meet.
@@ -297,7 +307,8 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
     let radius = Drawing::from_json(&v.to_string()).unwrap();
     assert_eq!(radius.dimension(id).map(|r| &r.kind), Some(&radial(false)));
     assert_eq!(dim(&mut file(&radius), &radial_id)["kind"]["radial"].get("diameter"), None, "a radius, not written");
-    let names = format!("damaged drawing: dimension {radial_id}: a name in a reference is 1 to 512 bytes, without control characters");
+    let names =
+        format!("damaged drawing: dimension {radial_id}: an edge's name in a reference is 1 to {MAX_NAME_LEN} bytes, without control characters");
     assert_eq!(refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["edge"]["name"] = json!("")), names);
     assert!(refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["reading"] = json!("true")).starts_with("damaged drawing: "));
 }
@@ -355,6 +366,99 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
     assert!(reading.starts_with("damaged drawing: "), "{reading}");
 }
 
+/// A baseline set saves its origin, its targets in the order given and its direction, and keeps
+/// its rules on reading: 2 to [`MAX_SET_TARGETS`] targets (one is a linear dimension), each with a
+/// point's rules, the origin too, a direction to measure along that isn't zero, no reading (it
+/// reads projected) and no text instead of its members' numbers. Two targets may be one point.
+#[test]
+fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
+    let (mut d, _) = measured();
+    let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
+    let hole = |n: u64| {
+        let rim = format!("F{n}:hole|F1:front");
+        ModelPoint { centre: true, ..corner(&[rim.as_str()]) }
+    };
+    let origin = corner(&["F1:front|F1:bottom", "F1:front|F1:left"]);
+    let kind = DimensionKind::Baseline { origin, targets: vec![hole(4), hole(3), hole(5), hole(3)], direction: LinearDirection::Horizontal };
+    let dimension =
+        Dimension { id, view, kind, offset_mm: 8.0, text: TextPlace::Centred, decimals: 1, override_text: None, last_good: None, from_model: None };
+    d.add_dimensions([Arc::new(dimension)]);
+    d.validate().unwrap();
+    let set_id = ids::encode(id);
+    let mut v = file(&d);
+    let first = json!({"body": "Box", "origin_feature": 7, "edges": ["F1:front|F1:bottom", "F1:front|F1:left"]});
+    let centre = |n: u64| json!({"body": "Box", "origin_feature": 7, "edges": [format!("F{n}:hole|F1:front")], "centre": true});
+    let saved = json!({"baseline": {"origin": first, "targets": [centre(4), centre(3), centre(5), centre(3)], "direction": "horizontal"}});
+    assert_eq!(dim(&mut v, &set_id)["kind"], saved);
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    assert_eq!(d.to_json().unwrap(), Drawing::from_json(&d.to_json().unwrap()).unwrap().to_json().unwrap(), "the same bytes again");
+    let rule = |rule: &str| format!("damaged drawing: dimension {set_id}: {rule}");
+    let count = |n: usize| {
+        refused(&d, |v| {
+            let targets = &mut dim(v, &set_id)["kind"]["baseline"]["targets"];
+            let one = targets[1].clone();
+            *targets = json!(vec![one; n]);
+        })
+    };
+    let two_to = rule(&format!("a baseline set has 2 to {MAX_SET_TARGETS} targets"));
+    let counts = [count(0), count(1), count(2), count(MAX_SET_TARGETS), count(MAX_SET_TARGETS + 1)];
+    assert_eq!(counts, [two_to.clone(), two_to.clone(), "read".into(), "read".into(), two_to]);
+    let two_edges = refused(&d, |v| dim(v, &set_id)["kind"]["baseline"]["targets"][2]["edges"] = json!(["F3:a", "F3:b"]));
+    assert_eq!(two_edges, rule("a centre is of one named circle or arc"));
+    let no_origin = refused(&d, |v| dim(v, &set_id)["kind"]["baseline"]["origin"]["edges"] = json!(["F1:front|F1:bottom"]));
+    assert_eq!(no_origin, rule(&format!("a corner is where 2 to {MAX_VERTEX_EDGES} named edges meet")));
+    let zero = refused(&d, |v| dim(v, &set_id)["kind"]["baseline"]["direction"] = json!({"along": [0.0, 0.0]}));
+    assert_eq!(zero, rule("the direction to measure along is zero or not finite"));
+    let instead = refused(&d, |v| dim(v, &set_id)["override_text"] = json!("60"));
+    assert_eq!(instead, rule("a set shows each target's number, never a text instead"));
+    for (field, value) in [("reading", json!("projected")), ("points", json!([]))] {
+        let unknown = refused(&d, |v| dim(v, &set_id)["kind"]["baseline"][field] = value);
+        assert!(unknown.starts_with("damaged drawing: "), "{field}: {unknown}");
+    }
+    let unnamed = refused(&d, |v| {
+        dim(v, &set_id)["kind"]["baseline"].as_object_mut().unwrap().remove("origin");
+    });
+    assert!(unnamed.starts_with("damaged drawing: "), "{unnamed}");
+}
+
+/// An ordinate set saves as a baseline set does, as `ordinate`, and has 1 to [`MAX_SET_TARGETS`]
+/// targets: its origin shows 0 beside them. It keeps a set's other rules.
+#[test]
+fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
+    let (mut d, _) = measured();
+    let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
+    let origin = corner(&["F1:front|F1:bottom", "F1:front|F1:left"]);
+    let target = ModelPoint { centre: true, ..corner(&["F3:hole|F1:front"]) };
+    let kind = DimensionKind::Ordinate { origin, targets: vec![target], direction: LinearDirection::Vertical };
+    let dimension =
+        Dimension { id, view, kind, offset_mm: 8.0, text: TextPlace::Centred, decimals: 1, override_text: None, last_good: None, from_model: None };
+    d.add_dimensions([Arc::new(dimension)]);
+    d.validate().unwrap();
+    let set_id = ids::encode(id);
+    let mut v = file(&d);
+    let first = json!({"body": "Box", "origin_feature": 7, "edges": ["F1:front|F1:bottom", "F1:front|F1:left"]});
+    let hole = json!({"body": "Box", "origin_feature": 7, "edges": ["F3:hole|F1:front"], "centre": true});
+    assert_eq!(dim(&mut v, &set_id)["kind"], json!({"ordinate": {"origin": first, "targets": [hole], "direction": "vertical"}}));
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    let rule = |rule: &str| format!("damaged drawing: dimension {set_id}: {rule}");
+    let count = |n: usize| {
+        refused(&d, |v| {
+            let targets = &mut dim(v, &set_id)["kind"]["ordinate"]["targets"];
+            let one = targets[0].clone();
+            *targets = json!(vec![one; n]);
+        })
+    };
+    let one_to = rule(&format!("an ordinate set has 1 to {MAX_SET_TARGETS} targets"));
+    let counts = [count(0), count(1), count(MAX_SET_TARGETS), count(MAX_SET_TARGETS + 1)];
+    assert_eq!(counts, [one_to.clone(), "read".into(), "read".into(), one_to]);
+    let instead = refused(&d, |v| dim(v, &set_id)["override_text"] = json!("60"));
+    assert_eq!(instead, rule("a set shows each target's number, never a text instead"));
+    let zero = refused(&d, |v| dim(v, &set_id)["kind"]["ordinate"]["direction"] = json!({"along": [0.0, 0.0]}));
+    assert_eq!(zero, rule("the direction to measure along is zero or not finite"));
+    let no_origin = refused(&d, |v| dim(v, &set_id)["kind"]["ordinate"]["origin"]["edges"] = json!(["F1:front|F1:bottom"]));
+    assert_eq!(no_origin, rule(&format!("a corner is where 2 to {MAX_VERTEX_EDGES} named edges meet")));
+}
+
 /// A cylinder, a sphere or a cone dimension saves its face by name, and the face keeps a reference's rules.
 #[test]
 fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
@@ -391,6 +495,23 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
         assert_eq!(changed("path", json!([0])), rule("an occurrence path is at most 64 occurrences, none of them 0"));
         assert!(changed("edges", json!(["F4:boss"])).starts_with("damaged drawing: "), "{key}: a face has no edges");
     }
+}
+
+/// An inch length shows the places it is asked for. 38.1 mm is 1.5 in (38.1 / 25.4 =
+/// 1.5000000000000002), so 0, 1, 2 and 3 places read "2", "1.5", "1.50" and "1.500". 80 mm is
+/// 80 / 25.4 = 3.1496062992125986 in: two places round it to "3.15", four keep "3.1496".
+#[test]
+fn an_inch_length_shows_the_decimals_it_asks_for() {
+    let inch_and_a_half = 38.1;
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 0), "2");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 1), "1.5");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 2), "1.50");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 3), "1.500");
+    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "Ø1.5");
+    assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 2), "3.15");
+    assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 4), "3.1496");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 0), "38");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 1), "38.1");
 }
 
 /// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).

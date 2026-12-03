@@ -1,0 +1,41 @@
+//! Topological offset executive, split by callgraph ownership.
+//!
+//! Upstream: `source/SMLib/inc/SmOffsetExecutive.h`,
+//! `source/SMLib/src/SmOffsetExecutive.cpp`.
+//!
+//! | Rust | Upstream |
+//! |------|----------|
+//! | [`p1::OffsetExecutive`] | `SmOffsetExecutive` |
+//!
+//! Deviations: typed arena ids replace pointers; each part documents its dependency boundaries.
+
+mod attributes;
+pub mod by_shell;
+mod cancel;
+mod cavity;
+mod clip;
+pub(in crate::offset) mod consumed;
+mod crossing_loops;
+mod edgeuse;
+mod empty;
+mod empty_lens;
+mod extinct_branches;
+mod face;
+mod isolated;
+mod merge;
+mod open_lens;
+mod overhang;
+pub mod p1;
+pub mod p2;
+pub mod past_axis;
+mod periodic_boundary;
+pub mod reach;
+mod spurs;
+mod step_gaps;
+mod vertex;
+
+// Supported public paths; numbered modules are implementation partitions.
+pub use p2::{
+    api_offset_brep_full, api_shell_brep_full, OffsetNotifications, OffsetOptions,
+    ShellCopyIdentities, ShellOptions,
+};

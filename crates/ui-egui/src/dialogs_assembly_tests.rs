@@ -138,7 +138,7 @@ fn coderabbit_review_no_cylinder_circle_marker_uses_edge_axis() {
 #[test]
 fn coderabbit_review_alignment_hover_cache_tracks_rollback() {
     let mut h = crate::scenario::Harness::new();
-    h.app = two_boxes();
+    *h.app = two_boxes();
     h.app.start("joint.create");
     h.app.dialog.as_mut().unwrap().active = 2;
     h.frames(2);
@@ -597,7 +597,7 @@ fn secondary_alignment_round_origins_zero_then_one_confirmed_hover_leave_and_cli
 #[test]
 fn secondary_alignment_circle_centers_are_automatic_without_technical_mode_widgets() {
     let mut h = crate::scenario::Harness::new();
-    h.app = round_plates();
+    *h.app = round_plates();
     h.app.start("joint.create");
     let mut d = h.app.dialog.take().unwrap();
     for p in [Vec3::new(23.0, 20.0, 9.0), Vec3::new(173.0, 20.0, 9.0)] {
@@ -745,7 +745,7 @@ fn settle_alignment_preview(h: &mut crate::scenario::Harness) {
 #[test]
 fn secondary_alignment_feedback_picks_the_solved_geometry() {
     let mut h = crate::scenario::Harness::new();
-    h.app = two_boxes();
+    *h.app = two_boxes();
     h.app.start("joint.create");
     let mut d = h.app.dialog.take().unwrap();
     for p in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0)] {
@@ -776,7 +776,7 @@ fn secondary_alignment_feedback_picks_the_solved_geometry() {
 #[test]
 fn secondary_alignment_feedback_invalid_first_pick_keeps_the_last_pose() {
     let mut h = crate::scenario::Harness::new();
-    h.app = two_boxes();
+    *h.app = two_boxes();
     h.app.start("joint.create");
     let mut d = h.app.dialog.take().unwrap();
     for p in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0)] {
@@ -900,7 +900,7 @@ fn secondary_alignment_feedback_primary_repick_maps_from_preview_to_author_frame
 #[test]
 fn secondary_alignment_circle_hover_survives_preview_and_small_motion_until_real_leave() {
     let mut h = crate::scenario::Harness::new();
-    h.app = round_plates();
+    *h.app = round_plates();
     h.app.start("joint.create");
     let mut d = h.app.dialog.take().unwrap();
     for p in [Vec3::new(23.0, 20.0, 9.0), Vec3::new(173.0, 20.0, 9.0)] {
@@ -933,7 +933,7 @@ fn secondary_alignment_circle_hover_survives_preview_and_small_motion_until_real
 #[test]
 fn secondary_alignment_feedback_stationary_hover_keeps_identity_until_pointer_moves() {
     let mut h = crate::scenario::Harness::new();
-    h.app = two_boxes();
+    *h.app = two_boxes();
     h.app.start("joint.create");
     h.app.dialog.as_mut().unwrap().active = 2;
     h.frames(2);
@@ -971,7 +971,7 @@ fn secondary_alignment_feedback_accepts_named_edge_and_tracks_sketch_namespace()
     assert_eq!(commands[0].1["b_alignment"]["reference"]["type"], "edge");
     app.session.scratch().execute(&commands[0].0, &commands[0].1).unwrap();
     d.active = 2;
-    let hit = crate::viewport::Hit::SketchCurve { sketch: 99, id: "l1".into(), straight: true, point: Vec3::ZERO };
+    let hit = crate::viewport::Hit::SketchCurve { sketch: 99, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None };
     assert!(d.candidate(&app.session, &hit).is_none(), "a missing sketch has no matching occurrence");
 }
 
@@ -1104,7 +1104,7 @@ fn secondary_alignment_refuses_other_occurrences_and_static_offset_origins() {
 #[test]
 fn secondary_alignment_single_inversion_keeps_component_flip_and_clear_saved_references() {
     let mut h = crate::scenario::Harness::new();
-    h.app = two_boxes();
+    *h.app = two_boxes();
     h.app.start("joint.create");
     let mut d = h.app.dialog.take().unwrap();
     for p in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0), Vec3::new(40.0, 20.0, 5.0), Vec3::new(20.0, 10.0, 5.0)] {
@@ -1170,15 +1170,14 @@ fn joint_from_two_snaps() {
     // The bottom face of B snaps at its centre, z down.
     let sb = snap_of(&app.session, &d.inputs[1].items[0]).unwrap();
     assert!(sb.at.dist(Vec3::new(40.0, 10.0, 0.0)) < 1e-6 && sb.z.dist(-Vec3::Z) < 1e-9, "{sb:?}");
-    // Offset X stays separate from the explicit attachment frame.
+    // Offset X keeps component 1's origin on its face (#23822): A's top face has its frame x
+    // along world Y and y along -X, so world X is the joint's own y, kept as typed.
     if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
         f.offset[0] = "5 mm".into();
     }
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
-    let o = &p["a"]["frame"]["origin"];
-    let at = Vec3::new(o[0].as_f64().unwrap(), o[1].as_f64().unwrap(), o[2].as_f64().unwrap());
-    assert!(at.dist(Vec3::new(10.0, 10.0, 10.0)) < 1e-9, "{p}");
-    assert_eq!(p["offset_x"], json!("5 mm"));
+    assert!(p["a"]["face"].is_array() && p["a"].get("frame").is_none(), "{p}");
+    assert_eq!((&p["offset_x"], &p["offset_y"]), (&json!(0.0), &json!("5 mm")), "{p}");
     // OK makes it.
     for (id, p) in apply_commands(&app, &d).unwrap() {
         app.run(&id, p).unwrap();
@@ -1210,12 +1209,10 @@ fn editing_a_joint_keeps_all_three_offsets() {
 
     let before = app.session.doc.clone();
     let mut harness = crate::scenario::Harness::new();
-    harness.app = app;
+    *harness.app = app;
     harness.app.home.open = false;
     harness.app.dialog = Some(edited);
     harness.settle();
-    harness.step(&json!({"click":{"handle":"dialog:section:Position"}})).unwrap();
-    harness.frames(4);
     for name in ["Offset X", "Offset Y", "Offset Z"] {
         assert!(crate::scenario::handle_at(&format!("dialog:{name}")).is_some(), "{name} is editable");
     }
@@ -1226,8 +1223,19 @@ fn editing_a_joint_keeps_all_three_offsets() {
     harness.settle();
     assert_eq!(harness.app.session.doc, before, "Cancel preserves the joint");
 
+    // Even if a prior joint had its Position section folded, Edit Joint opens the saved
+    // offsets again. The user can still fold it while editing.
     harness.app.dialog = edit_joint(&harness.app, joint);
     harness.settle();
+    harness.step(&json!({"click":{"handle":"dialog:section:Position"}})).unwrap();
+    harness.frames(2);
+    assert!(crate::scenario::handle_at("dialog:Offset X").is_none(), "Position still folds on click");
+    crate::dialogs::cancel(&mut harness.app);
+    harness.app.dialog = edit_joint(&harness.app, joint);
+    harness.settle();
+    for name in ["Offset X", "Offset Y", "Offset Z"] {
+        assert!(crate::scenario::handle_at(&format!("dialog:{name}")).is_some(), "{name} reopens automatically");
+    }
     for (name, value) in [("Offset X", "20 mm"), ("Offset Y", "40 mm")] {
         harness.step(&json!({"click":{"handle":format!("dialog:{name}")}})).unwrap();
         harness.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -1236,10 +1244,101 @@ fn editing_a_joint_keeps_all_three_offsets() {
     harness.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     harness.settle();
     let changed = &harness.app.session.doc.assembly.joints[0];
-    assert_eq!(changed.offset_xy, [20.0, 40.0]);
+    // World X 20 and Y 40 on A's top face, whose frame x is world Y and y is -X (#23822).
+    assert_eq!(changed.offset_xy, [-40.0, 20.0]);
     assert_eq!(changed.offset, 30.0);
     harness.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(harness.app.session.doc, before, "Undo restores all offsets and the saved attachment");
+}
+
+#[test]
+fn typing_negative_joint_offset_keeps_focus_until_committed() {
+    let mut app = two_boxes();
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    for point in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0)] {
+        d.pick(&app.session, face_sel(&app.session, point).unwrap());
+    }
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let joint = app.session.doc.assembly.joints[0].id;
+    let mut h = crate::scenario::Harness::new();
+    *h.app = app;
+    h.app.home.open = false;
+    h.app.dialog = edit_joint(&h.app, joint);
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:Offset Y"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"-"})).unwrap();
+    h.frames(3);
+    assert!(pending_offset(&h.app, &h.ctx));
+    // Keep in place disables the offset controls; even a stale focused editor
+    // must not defer validation of the remaining fields.
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("joint form") };
+    let mut kept = (**f).clone();
+    kept.keep_in_place = true;
+    assert!(!pending_offset_form(&h.app, &h.ctx, &kept));
+    assert!(h.app.preview.error.is_none(), "a partial offset must not produce a preview refusal");
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "an unfinished value cannot be applied");
+    h.step(&json!({"text":"71.20"})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("joint form") };
+    assert!((crate::length_input::eval(&h.app.session.doc, &f.offset[1], ValueKind::Length).unwrap() + 71.2).abs() < 1e-9);
+    assert!(!pending_offset(&h.app, &h.ctx));
+    assert!(apply_commands(&h.app, d).is_ok());
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+}
+
+/// Creation also has a command-derived warning above the form (#24762).
+#[test]
+fn creating_a_joint_defers_the_offset_warning_until_the_editor_commits() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    h.app.start("joint.create");
+    let mut d = h.app.dialog.take().unwrap();
+    for point in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0)] {
+        d.pick(&h.app.session, face_sel(&h.app.session, point).unwrap());
+    }
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("joint form") };
+    f.show_position = true;
+    h.app.dialog = Some(d);
+    h.call("ui.resize", json!({"width":1600,"height":1000}));
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:Offset Y"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    let editor = h.ctx.memory(|m| m.focused()).expect("offset editor has focus");
+    h.step(&json!({"text":"-"})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Assembly(k) = &d.kind else { panic!("joint form") };
+    let error = joint_problem(&h.app, k, &d.inputs, false).expect("a committed incomplete offset would be refused").0;
+    let status = format!("dialog:status:{error}");
+    assert!(pending_offset(&h.app, &h.ctx));
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(editor));
+    assert!(h.app.preview.error.is_none());
+    assert!(crate::scenario::rect_of(&status).is_none(), "the creation warning must stay hidden while typing");
+    assert!(apply_commands(&h.app, d).is_err(), "a draft cannot be committed");
+    h.step(&json!({"text":"71.20"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(editor));
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("joint form") };
+    assert!((crate::length_input::eval(&h.app.session.doc, &f.offset[1], ValueKind::Length).unwrap() + 71.2).abs() < 1e-9);
+    assert!(apply_commands(&h.app, d).is_ok());
+    // A later incomplete edit must become a normal warning on blur.
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"-"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:Name"}})).unwrap();
+    h.frames(3);
+    assert!(!pending_offset(&h.app, &h.ctx));
+    assert!(crate::scenario::rect_of(&status).is_some(), "the committed invalid offset must be reported");
 }
 
 /// Editing a zero offset uses the saved attachment axes of the rotated component.
@@ -1314,6 +1413,176 @@ fn joint_origin_can_be_the_origin_or_a_sketch_point() {
     }
     assert_eq!(app.session.doc.assembly.joints.len(), 1, "a joint was made from the origin and the sketch point");
 }
+/// A part placed more than once shows its sketches on every copy, not only on the one they are
+/// edited at, and a sketch point picked on a copy holds that copy: before, the pick named no copy
+/// and the joint took the first copy, also when the one picked lay right on top of it.
+#[test]
+fn a_sketch_point_picked_on_another_copy_of_a_part_holds_that_copy() {
+    let mut app = two_boxes();
+    // A sketch point on B's top face, at world (35, 5, 10).
+    app.session.execute("component.activate", &json!({"component": "B"})).unwrap();
+    app.session
+        .execute("sketch.create", &json!({"plane": {"origin": [30.0, 0.0, 10.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]}, "name": "S"}))
+        .unwrap();
+    app.session.execute("sketch.point", &json!({"point": [5.0, 5.0], "id": "q"})).unwrap();
+    app.session.execute("sketch.finish", &json!({})).unwrap();
+    app.session.execute("component.activate", &json!({"component": "root"})).unwrap();
+    let sketch = app.session.doc.find_feature("S").unwrap().id;
+    let part = app.session.doc.find_component("B").unwrap();
+    let first = app.session.doc.occurrence_of(part).unwrap().id;
+    // One copy right on top of the first, one 40 mm along Y.
+    let on_top = app.run("occurrence.copy", json!({"occurrence": first})).unwrap()["occurrence"].as_u64().unwrap();
+    let moved = app.run("occurrence.copy", json!({"occurrence": first, "translate": [0, 40, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+
+    // The sketch is drawn at the first copy and at both others.
+    let world = app.session.world_state().unwrap();
+    let paths: Vec<Vec<u64>> = world.sketch_copies.get(&sketch).expect("the sketch's other placements").iter().map(|c| c.path.clone()).collect();
+    assert_eq!(paths, [vec![on_top], vec![moved]]);
+    let (at, z) = world.placed_sketch_point(sketch, &[moved], "q").unwrap();
+    assert!(at.dist(Vec3::new(35.0, 45.0, 10.0)) < 1e-9 && z.dist(Vec3::Z) < 1e-9, "{at:?} {z:?}");
+
+    // A pick of the sketch where it is edited holds the first copy; one on the copy on top of it,
+    // at the same place, holds that copy.
+    let own = snap_of(&app.session, &Sel::SketchPoint { id: format!("{sketch}:q") }).unwrap();
+    assert_eq!(own.param["occurrence"], first);
+    let top = snap_of(&app.session, &Sel::PlacedSketchPoint { sketch, id: "q".into(), path: vec![on_top] }).unwrap();
+    assert!(top.at.dist(Vec3::new(35.0, 5.0, 10.0)) < 1e-9, "{top:?}");
+    assert_eq!((top.param["occurrence"].clone(), top.param["path"].clone()), (json!(on_top), json!([on_top])));
+
+    // In a joint's origin input the view picks the point on the moved copy, where it is drawn.
+    app.start("joint.create");
+    let proj = crate::viewport::projection(&app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+    let screen = proj.to_screen(Vec3::new(35.0, 45.0, 10.0)).unwrap();
+    let hits = crate::viewport::pick(&app, &proj, screen);
+    let Some(crate::viewport::Hit::PlacedSketchPoint { path, .. }) = hits.first() else { panic!("the copy's point is picked: {hits:?}") };
+    assert_eq!(*path, [moved]);
+    let pick = app.dialog.as_ref().unwrap().candidate(&app.session, &hits[0]).expect("the joint's origin takes it");
+    assert_eq!(pick, Sel::PlacedSketchPoint { sketch, id: "q".into(), path: vec![moved] });
+
+    // And the joint it makes moves that copy, the point onto the world origin, and no other copy.
+    let mut d = app.dialog.clone().unwrap();
+    d.pick(&app.session, Sel::Vertex { body: String::new(), point: Vec3::ZERO });
+    d.pick(&app.session, pick);
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.doc.assembly.joints.len(), 1);
+    let transform = |o: u64| app.session.doc.occurrences.iter().find(|x| x.id == o).unwrap().transform;
+    let q = solidcraft_engine::doc::apply_point(&transform(moved), Vec3::new(35.0, 5.0, 10.0));
+    assert!(q.dist(Vec3::ZERO) < 1e-6, "the moved copy's point is on the origin: {q:?}");
+    for o in [first, on_top] {
+        assert!(solidcraft_engine::doc::is_identity(&transform(o)), "copy {o} stays");
+    }
+
+    // Edited at the moved copy, the sketch is drawn there, and at the two others as copies.
+    app.session.execute("component.activate", &json!({"component": part, "occurrence": moved, "path": [moved]})).unwrap();
+    let world = app.session.world_state().unwrap();
+    let paths: Vec<Vec<u64>> = world.sketch_copies.get(&sketch).unwrap().iter().map(|c| c.path.clone()).collect();
+    assert_eq!(paths, [vec![first], vec![on_top]]);
+    let drawn = world.sketch(sketch).unwrap();
+    let q = drawn.plane.to_world(drawn.sketch.point(drawn.sketch.resolve_point("q").unwrap()).unwrap());
+    assert!(q.dist(Vec3::ZERO) < 1e-6, "{q:?}");
+    let (at, _) = world.placed_sketch_point(sketch, &[first], "q").unwrap();
+    assert!(at.dist(Vec3::new(35.0, 5.0, 10.0)) < 1e-6, "{at:?}");
+}
+
+/// Snapping a joint origin to a sketch circle's centre in the UI stores a persistent
+/// `Snap::SketchPoint` reference rather than baking a static world point, so the joined
+/// component follows parameter changes (#21815).
+#[test]
+fn joint_snapped_to_sketch_circle_center_follows_parameter_change() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("parameters.add", json!({"name": "h", "expression": "100", "unit": "mm"})).unwrap();
+    app.run("component.create", json!({"name": "Post", "parent": "root", "activate": true, "grounded": true})).unwrap();
+    app.run(
+        "solid.box",
+        json!({"length": 20, "width": 20, "height": "h", "corner": [0, 0, 0], "operation": "new", "body_name": "PostBody", "name": "PostBox"}),
+    )
+    .unwrap();
+    app.run("sketch.create", json!({"plane": "YZ", "offset": 20, "name": "HoleSketch"})).unwrap();
+    app.run("sketch.circle.center", json!({"center": [10, 90], "radius": 3})).unwrap();
+    app.run("sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "6"})).unwrap();
+    app.run("sketch.dimension", json!({"entities": ["origin", "c1.center"], "type": "horizontal", "value": "10"})).unwrap();
+    app.run("sketch.dimension", json!({"entities": ["origin", "c1.center"], "type": "vertical", "value": "h - 10"})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("component.create", json!({"name": "Beam", "parent": "root", "activate": true, "grounded": false})).unwrap();
+    app.run(
+        "solid.box",
+        json!({"length": 50, "width": 20, "height": 20, "corner": [20, 0, 80], "operation": "new", "body_name": "BeamBody", "name": "BeamBox"}),
+    )
+    .unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+
+    let sketch = app.session.doc.find_feature("HoleSketch").unwrap().id;
+    let snap = snap_of(&app.session, &Sel::SketchPoint { id: format!("{sketch}:c1.center") }).unwrap();
+    assert_eq!(snap.param["sketch"], json!(sketch));
+    assert_eq!(snap.param["point"], json!("c1.center"));
+
+    let beam_face = {
+        let st = app.session.world_state().unwrap();
+        let b = st.body("BeamBody").expect("BeamBody");
+        let faces = b.joint_faces().unwrap();
+        let f = faces.iter().find(|f| f.centroid.dist(Vec3::new(20.0, 10.0, 90.0)) < 1e-6).expect("Beam -X face");
+        Sel::Face { body: "BeamBody".into(), index: f.index, point: f.centroid }
+    };
+    app.start("joint.create");
+    let mut d = app.dialog.clone().unwrap();
+    d.pick(&app.session, Sel::SketchPoint { id: format!("{sketch}:c1.center") });
+    d.pick(&app.session, beam_face);
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.doc.assembly.joints.len(), 1);
+    assert!(
+        matches!(&app.session.doc.assembly.joints[0].a.snap, solidcraft_engine::doc::joints::Snap::SketchPoint { sketch: s, point, .. } if *s == sketch && point == "c1.center"),
+        "{:?}",
+        app.session.doc.assembly.joints[0].a.snap
+    );
+
+    // Changing h from 100 mm to 60 mm moves c1.center to [20, 10, 50] and pulls Beam:1 down by 40 mm.
+    app.run("parameters.change", json!({"name": "h", "expression": "60"})).unwrap();
+    let beam_occ = app.session.doc.occurrences.iter().find(|o| o.name == "Beam:1").unwrap().id;
+    let t = solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, beam_occ);
+    let com = solidcraft_engine::doc::apply_point(&t, Vec3::new(45.0, 10.0, 90.0));
+    assert!(com.dist(Vec3::new(45.0, 10.0, 50.0)) < 1e-6, "Beam:1 COM should follow h -> 60 mm: {com:?}");
+
+    // Nonzero lateral offsets (Offset X / Offset Y) must also keep the persistent sketch reference.
+    app.run("joint.delete", json!({"joint": app.session.doc.assembly.joints[0].id})).unwrap();
+    app.run("parameters.change", json!({"name": "h", "expression": "100"})).unwrap();
+    let beam_face2 = {
+        let st = app.session.world_state().unwrap();
+        let b = st.body("BeamBody").expect("BeamBody");
+        let faces = b.joint_faces().unwrap();
+        let f = faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.x < -0.9)).expect("Beam -X face");
+        Sel::Face { body: "BeamBody".into(), index: f.index, point: f.centroid }
+    };
+    app.start("joint.create");
+    let mut d = app.dialog.clone().unwrap();
+    d.pick(&app.session, Sel::SketchPoint { id: format!("{sketch}:c1.center") });
+    d.pick(&app.session, beam_face2);
+    if let crate::dialogs::Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+        f.offset[0] = "5".into();
+        f.offset[1] = "2".into();
+    }
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    assert!(
+        matches!(&app.session.doc.assembly.joints[0].a.snap, solidcraft_engine::doc::joints::Snap::SketchPoint { sketch: s, point, .. } if *s == sketch && point == "c1.center"),
+        "nonzero lateral offset must keep Snap::SketchPoint: {:?}",
+        app.session.doc.assembly.joints[0].a.snap
+    );
+    let before_t = solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, beam_occ);
+    let before_com = solidcraft_engine::doc::apply_point(&before_t, Vec3::new(45.0, 10.0, 90.0));
+    app.run("parameters.change", json!({"name": "h", "expression": "60"})).unwrap();
+    let after_t = solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, beam_occ);
+    let after_com = solidcraft_engine::doc::apply_point(&after_t, Vec3::new(45.0, 10.0, 90.0));
+    assert!(
+        (after_com - before_com).dist(Vec3::new(0.0, 0.0, -40.0)) < 1e-6,
+        "offset sketch joint should follow h -> 60 mm by -40 mm in Z: before={before_com:?}, after={after_com:?}"
+    );
+}
+
 #[test]
 fn revolute_joint_uses_the_picked_straight_edges() {
     let mut app = two_boxes();
@@ -1425,7 +1694,9 @@ fn joint_and_drive_preview_on_the_placed_model() {
         ghost: true,
         tint_new: true,
         cut_tint: true,
+        replaced_ghost: true,
         glass_new: false,
+        wireframe: false,
     };
     let cmds = preview_commands(&app, &d).unwrap();
     let b = world_preview(&app.session, &cmds, colors).unwrap().unwrap();
@@ -1557,8 +1828,10 @@ fn edit_joint_keeps_an_offset_typed_as_an_expression() {
     let id = app.session.doc.assembly.joints[0].id;
     let mut d = edit_joint(&app, id).unwrap();
     if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
-        assert_eq!(f.offset[0], "gap * 2");
-        assert_eq!(f.offset[1], "-gap");
+        // A's top face has its frame x along world Y and y along -X: Offset X (world X) is the
+        // joint's y and Offset Y is minus its x, each still the expression (#23822).
+        assert_eq!(f.offset[0], "-gap");
+        assert_eq!(f.offset[1], "-(gap * 2)");
         assert_eq!(f.offset[2], "gap");
         f.flip = true;
     }
@@ -1588,13 +1861,14 @@ fn zero_valued_lateral_offset_expression_keeps_face_reference() {
     f.offset[0] = "dx".into();
     let cmds = apply_commands(&app, &d).unwrap();
     assert!(cmds[0].1["a"].get("face").is_some(), "zero-valued expression keeps face reference: {}", cmds[0].1);
-    assert_eq!(cmds[0].1["offset_x"], json!("dx"));
+    // Offset X (world X) is the joint's own y on A's top face (#23822).
+    assert_eq!((&cmds[0].1["offset_x"], &cmds[0].1["offset_y"]), (&json!(0.0), &json!("dx")));
     for (id, p) in cmds {
         app.run(&id, p).unwrap();
     }
-    assert_eq!(app.session.doc.assembly.joints[0].exprs.offset_x.as_deref(), Some("dx"));
+    assert_eq!(app.session.doc.assembly.joints[0].exprs.offset_y.as_deref(), Some("dx"));
     app.run("parameters.change", json!({"name": "dx", "expression": "15 mm"})).unwrap();
-    assert_eq!(app.session.doc.assembly.joints[0].offset_xy, [15.0, 0.0]);
+    assert_eq!(app.session.doc.assembly.joints[0].offset_xy, [0.0, 15.0]);
 }
 
 /// Edit Joint shows both sides pre-filled, each on its own component. OK sends no side while
@@ -1753,7 +2027,7 @@ fn a_picked_snap_is_measured_once_not_every_frame() {
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0]})).unwrap();
     s.execute("component.activate", &json!({"component": "root"})).unwrap();
     let mut h = crate::scenario::Harness::new();
-    h.app = SolveApp::new(s, Services::default());
+    *h.app = SolveApp::new(s, Services::default());
     let (plate, peg) = (occ(&h.app, "Plate"), occ(&h.app, "Peg"));
     h.app.run("occurrence.ground", json!({"occurrence": plate, "grounded": true})).unwrap();
     h.app.start("joint.create");
@@ -1841,8 +2115,169 @@ fn as_built_animation_drives_the_new_shared_id_and_handles_exhaustion() {
     assert!(result.is_err() && !matches!(result, Err(solidcraft_engine::EngineError::Internal(..))), "{result:?}");
 }
 
-/// As-built joints and rigid groups take components from body picks; New Component makes one
-/// from bodies when bodies are picked.
+/// Two boxes as separate bodies of the design (Body1, Body2), no component, and the New Component
+/// window opened on `picked` with the Name `name` and Activate `activate`.
+fn new_component_window(picked: &[&str], name: &str, activate: bool) -> (SolveApp, crate::dialogs::Dialog) {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for x in [0, 40] {
+        app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0], "operation": "new"})).unwrap();
+    }
+    app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+    app.start("component.create");
+    let mut d = app.dialog.take().unwrap();
+    let Kind::Assembly(Asm::NewComponent { name: typed, activate: active }) = &mut d.kind else { panic!("expected New Component") };
+    *typed = name.into();
+    *active = activate;
+    (app, d)
+}
+
+/// New Component with bodies picked makes ONE component with the typed name, moves the bodies
+/// into it and activates it (#21840), as one undo step whose History is one folder named after
+/// the component.
+#[test]
+fn new_component_with_bodies_picked_puts_them_in_one_named_component() {
+    let (mut app, d) = new_component_window(&["Body1", "Body2"], "Holder", true);
+    let (before, undo) = (app.session.doc.to_json(), app.session.undo.len());
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    let doc = &app.session.doc;
+    assert_eq!(doc.components.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Holder"]);
+    let holder = occ(&app, "Holder");
+    for body in ["Body1", "Body2"] {
+        assert_eq!(occurrence_of_body(&app.session, body), Some(holder), "{body} is in Holder");
+    }
+    assert_eq!(app.session.active_component, doc.find_component("Holder").unwrap(), "Activate made it active");
+    assert_eq!(app.session.undo.len(), undo + 1, "one undo step");
+    let folders: Vec<_> = doc.timeline_groups.iter().map(|g| (g.name.as_str(), g.features.len())).collect();
+    assert_eq!(folders, [("Holder", 2)], "the two moves are one History folder");
+
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.to_json(), before, "one Undo takes it all back");
+    assert_eq!(app.session.active_component, 0);
+    app.run("edit.redo", json!({})).unwrap();
+    let holder = occ(&app, "Holder");
+    for body in ["Body1", "Body2"] {
+        assert_eq!(occurrence_of_body(&app.session, body), Some(holder), "Redo puts {body} back in Holder");
+    }
+}
+
+/// With the default name and Activate off, one picked body goes into a new component that is not
+/// made active, and its move is one History item.
+#[test]
+fn new_component_with_a_body_picked_and_activate_off_keeps_the_active_component() {
+    let (mut app, d) = new_component_window(&["Body2"], "", false);
+    let undo = app.session.undo.len();
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    let doc = &app.session.doc;
+    assert_eq!(doc.components.len(), 1, "{:?}", doc.components);
+    let made = &doc.components[0].name;
+    assert_eq!(made, "Component1", "the default name the window shows");
+    assert_eq!(occurrence_of_body(&app.session, "Body2"), Some(occ(&app, made)));
+    assert_eq!(occurrence_of_body(&app.session, "Body1"), Some(0), "the body not picked stays in the design");
+    assert_eq!(app.session.active_component, 0, "Activate off");
+    assert_eq!(app.session.undo.len(), undo + 1);
+    assert!(doc.timeline_groups.is_empty(), "one move needs no folder");
+}
+
+#[test]
+fn new_component_moves_a_body_from_the_picked_nested_placement() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Root"})).unwrap();
+    let parent = app.run("component.create", json!({"name": "Assembly", "activate": true})).unwrap()["occurrence"].as_u64().unwrap();
+    let child = app.run("component.create", json!({"name": "Part", "activate": true})).unwrap()["occurrence"].as_u64().unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Nested"})).unwrap();
+    let copy = app.run("occurrence.copy", json!({"occurrence": parent, "translate": [100, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let picked = app
+        .session
+        .doc
+        .body_frames_with_source(&app.session.model.state())
+        .into_iter()
+        .find(|(_, name, _, path, _)| name == "Nested" && path == &[copy, child])
+        .unwrap()
+        .0;
+    assert_ne!(picked, "Nested", "the chosen copy has a qualified world name");
+    let min_x = |app: &SolveApp, name: &str| app.session.world_state().unwrap().body(name).unwrap().body.exact_bounds().unwrap().min.x;
+    let picked_x = min_x(&app, &picked);
+    assert!((picked_x - min_x(&app, "Nested") - 100.0).abs() < 1e-6);
+    app.session.selection = vec![Sel::Body { name: "Root".into() }, Sel::Body { name: picked.clone() }];
+    app.start("component.create");
+    let mut dialog = app.dialog.take().unwrap();
+    let Kind::Assembly(Asm::NewComponent { name, .. }) = &mut dialog.kind else { panic!("expected New Component") };
+    *name = "Holder".into();
+    let before = app.session.doc.to_json();
+    let undo = app.session.undo.len();
+
+    crate::dialogs::run_dialog(&mut app, &dialog).unwrap();
+
+    let holder = occ(&app, "Holder");
+    assert_eq!(occurrence_of_body(&app.session, "Root"), Some(holder));
+    assert_eq!(occurrence_of_body(&app.session, "Nested"), Some(holder));
+    assert!((min_x(&app, "Nested") - picked_x).abs() < 1e-6, "the moved body keeps the picked pose");
+    assert_eq!(app.session.undo.len(), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.to_json(), before);
+
+    let redo = app.session.redo.len();
+    dialog.inputs[0].items = vec![Sel::Body { name: "Nested".into() }, Sel::Body { name: picked.clone() }];
+    let error = crate::dialogs::run_dialog(&mut app, &dialog).unwrap_err();
+    assert!(error.contains("only one placement"), "{error}");
+    assert_eq!(app.session.doc.to_json(), before);
+
+    // The first transfer succeeds, then the later group is refused. The whole creation rolls back.
+    dialog.inputs[0].items = vec![Sel::Body { name: picked }, Sel::Body { name: "Missing".into() }];
+    let error = crate::dialogs::run_dialog(&mut app, &dialog).unwrap_err();
+    assert!(error.contains("no body `Missing`"), "{error}");
+    assert_eq!(app.session.doc.to_json(), before);
+    assert_eq!((app.session.undo.len(), app.session.redo.len()), (undo, redo));
+}
+
+/// A move the engine refuses leaves no empty component and no undo step behind, and the window
+/// gets the reason.
+#[test]
+fn new_component_whose_move_is_refused_leaves_nothing_behind() {
+    let (mut app, d) = new_component_window(&["Body1", "Nope"], "Holder", true);
+    let (before, undo) = (app.session.doc.to_json(), app.session.undo.len());
+    let redo = app.session.redo.len();
+    assert!(crate::dialogs::run_dialog(&mut app, &d).is_err());
+    assert_eq!(app.session.doc.to_json(), before);
+    assert_eq!((app.session.undo.len(), app.session.redo.len()), (undo, redo));
+    assert_eq!(app.session.active_component, 0);
+}
+
+/// A refused move inside an active component, with a body selected and a step to redo, leaves
+/// the design, the undo and redo steps, the active component and the selection as they were.
+#[test]
+fn new_component_refused_inside_a_component_keeps_redo_the_active_component_and_the_selection() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("component.create", json!({"name": "Inner", "activate": true})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "operation": "new"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new"})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    app.start("component.create");
+    let mut d = app.dialog.take().unwrap();
+    d.inputs[0].items.push(Sel::Body { name: "Nope".into() });
+    let labels = |steps: &[solidcraft_engine::Snapshot]| steps.iter().map(|step| step.label.clone()).collect::<Vec<_>>();
+    let state = |app: &SolveApp| {
+        let s = &app.session;
+        (s.doc.to_json(), labels(&s.undo), labels(&s.redo), s.active_component, s.active_occurrence_path.clone(), s.selection.clone())
+    };
+    let before = state(&app);
+    assert!(!before.2.is_empty(), "a step to redo");
+    assert_ne!(before.3, 0, "inside Inner");
+    assert!(crate::dialogs::run_dialog(&mut app, &d).is_err());
+    let after = state(&app);
+    assert!(after.0 == before.0, "the design is as it was");
+    assert_eq!(after.1, before.1, "the undo steps");
+    assert_eq!(after.2, before.2, "the redo steps");
+    assert_eq!((after.3, &after.4), (before.3, &before.4), "the active component");
+    assert_eq!(after.5, before.5, "the selection");
+    app.run("edit.redo", json!({})).unwrap();
+    assert!(app.session.model.state().body("Body2").is_some(), "Redo still brings the second box back");
+}
+
+/// As-built joints and rigid groups take components from body picks; New Component with no
+/// bodies picked makes an empty component (with bodies it moves them into the one it makes).
 #[test]
 fn component_picks_become_occurrences() {
     let mut app = two_boxes();
@@ -1860,6 +2295,58 @@ fn component_picks_become_occurrences() {
     app.start("component.create");
     let c = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].0, "component.create");
+}
+
+/// Once the first instance of a component has a joint, a face picked on a further instance still
+/// joints that instance at the face picked, and the preview moves it (#5406, #5653).
+#[test]
+fn joint_on_a_further_instance_after_the_first_is_jointed() {
+    let mut app = two_boxes();
+    let run_dialog = |app: &mut SolveApp, picks: [Vec3; 2]| {
+        app.start("joint.create");
+        let mut d = app.dialog.take().unwrap();
+        for p in picks {
+            d.pick(&app.session, face_sel(&app.session, p).unwrap());
+        }
+        d
+    };
+    // B:1's bottom on A's top: B:1 sits on A, 10 to 20 high.
+    let d = run_dialog(&mut app, [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0)]);
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let first = occ(&app, "B");
+    let component = app.session.doc.find_component("B").unwrap();
+    let copy = app.run("occurrence.copy", json!({"component": component, "translate": [0, 40, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    assert_ne!(copy, first);
+    // Component 1 is the copy's bottom, component 2 A's +X side, as in the report.
+    let bottom = Vec3::new(10.0, 50.0, 10.0);
+    let pick = face_sel(&app.session, bottom).unwrap();
+    assert!(matches!(&pick, Sel::Face { body, .. } if body.contains("B:2")), "{pick:?}");
+    let d = run_dialog(&mut app, [bottom, Vec3::new(20.0, 10.0, 5.0)]);
+    let Kind::Assembly(k) = &d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(joint_problem(&app, k, &d.inputs, false), None);
+    let preview = preview_commands(&app, &d).unwrap();
+    let params = &preview[0].1;
+    let side_on_copy = |p: &Value| ["a", "b"].into_iter().find(|s| p[*s]["occurrence"] == copy);
+    assert!(side_on_copy(params).is_some(), "the copy is a side: {params}");
+    assert!(["a", "b"].iter().all(|s| params[*s]["occurrence"] != first), "B:1 is not a side: {params}");
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let joint = app.session.doc.assembly.joints.last().unwrap();
+    let side = if joint.a.occurrence == copy { &joint.a } else { &joint.b };
+    assert_eq!(side.occurrence, copy, "{joint:?}");
+    let solve = app.run("joint.solve", json!({})).unwrap();
+    assert_eq!(solve["conflicts"], json!([]), "{solve}");
+    assert_eq!(solve["errors"], json!([]), "{solve}");
+    // The copy moved: its bottom now lies on A's +X side, at x = 20.
+    let frames = app.session.doc.body_frames(&app.session.model.state());
+    let body = frames.iter().find(|f| f.2.last() == Some(&copy)).map(|f| f.0.clone()).unwrap();
+    let bb = app.run("inspect.measure", json!({})).unwrap();
+    let measured = bb["bodies"].as_array().unwrap().iter().find(|b| b["name"] == body.as_str()).unwrap();
+    let min_x = measured["bbox"]["min"][0].as_f64().unwrap();
+    assert!((min_x - 20.0).abs() < 1e-6, "{bb}");
 }
 
 /// A body of a further instance of a component belongs to that instance, not the first (#3857).
@@ -1985,7 +2472,7 @@ fn picks_on_one_component_say_why_and_offer_components() {
     app.start("joint.as_built");
     let d = app.dialog.take().unwrap();
     let Kind::Assembly(k) = &d.kind else { panic!("{:?}", d.kind) };
-    assert_eq!(joint_problem(&app, k, &d.inputs).map(|p| p.1), Some(bodies.clone()));
+    assert_eq!(joint_problem(&app, k, &d.inputs, false).map(|p| p.1), Some(bodies.clone()));
     // Two faces of one body: pick another part (nothing to part).
     app.session.selection.clear();
     app.start("joint.create");
@@ -1993,7 +2480,7 @@ fn picks_on_one_component_say_why_and_offer_components() {
     d.pick(&app.session, face_sel(&app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap());
     d.pick(&app.session, face_sel(&app.session, Vec3::new(10.0, 10.0, 0.0)).unwrap());
     let Kind::Assembly(k) = &d.kind else { panic!("{:?}", d.kind) };
-    assert_eq!(joint_problem(&app, k, &d.inputs).map(|p| p.1), Some(vec![]));
+    assert_eq!(joint_problem(&app, k, &d.inputs, false).map(|p| p.1), Some(vec![]));
     // A face of each body.
     app.start("joint.create");
     let mut d = app.dialog.take().unwrap();
@@ -2015,9 +2502,9 @@ fn picks_on_one_component_say_why_and_offer_components() {
         frame(&mut app, vec![]);
     }
     let out = frame(&mut app, vec![]);
-    let why = solidcraft_ui_text::format("joint.one_component", &[("bodies", "Body1, Body2")]);
+    let why = tr!("joint.one_component", bodies = "Body1, Body2");
     assert!(text_at(&out, &why).is_some(), "the dialog says why");
-    let at = text_at(&out, solidcraft_ui_text::tr("cmd.component_from_bodies")).expect("and offers the way out");
+    let at = text_at(&out, solidcraft_ui_text::tr_by_id("cmd.component_from_bodies")).expect("and offers the way out");
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     frame(&mut app, vec![egui::Event::PointerMoved(at)]);
     frame(&mut app, vec![button(true)]);
@@ -2028,6 +2515,456 @@ fn picks_on_one_component_say_why_and_offer_components() {
     assert_eq!((c[0].1["a"]["occurrence"].clone(), c[0].1["b"]["occurrence"].clone()), (json!(occ(&app, "Body1")), json!(occ(&app, "Body2"))));
     let out = frame(&mut app, vec![]);
     assert!(text_at(&out, &why).is_none(), "nothing left to say");
+}
+
+/// #12867: a joint between two grounded parts moves neither. The Joint dialog says so under the
+/// picks and offers to unground the second part; after that the note is gone. A joint made
+/// between them anyway says the same in Messages, as an error.
+#[test]
+fn picks_on_two_grounded_parts_say_the_joint_moves_neither_and_offer_to_unground_one() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": name})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+    }
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    for name in ["A", "B"] {
+        let o = occ(&app, name);
+        app.run("occurrence.ground", json!({"occurrence": o, "grounded": true})).unwrap();
+    }
+    let why = tr!("joint.moves_neither", joint = "Rigid1", a = "A:1", b = "B:1");
+
+    // Made anyway (as a script or the dialog's OK would): Messages says why, as an error.
+    app.messages.clear();
+    let r = app
+        .run(
+            "joint.create",
+            json!({"type": "rigid", "name": "Rigid1", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, 10]}}),
+        )
+        .unwrap();
+    assert!(r["conflicts"].as_array().is_some_and(|c| c.len() == 1), "{r}");
+    assert!(app.messages.iter().any(|m| m.text == why && m.error), "{:?}", app.messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    app.run("edit.undo", json!({})).unwrap();
+
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(5.0, 5.0, 10.0)).unwrap());
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(25.0, 5.0, 10.0)).unwrap());
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("{:?}", d.kind) };
+    // The dialog names the joint it would make (its default name).
+    let why = tr!("joint.moves_neither", joint = "Rigid Joint1", a = "A:1", b = "B:1");
+    let held = grounded_sides(&app, f, &d.inputs).expect("both picks are grounded");
+    assert_eq!((held.why.as_str(), held.occurrence, held.name.as_str()), (why.as_str(), occ(&app, "B"), "B:1"));
+    app.dialog = Some(d);
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let frame = |app: &mut SolveApp, events: Vec<egui::Event>| {
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| crate::dialogs::show(app, ui.ctx()));
+        // Nothing is painted: drop the texture changes (an unapplied delta panics on drop).
+        out.textures_delta.clear();
+        out
+    };
+    // The auto-sized dialog takes a few frames to settle its width.
+    for _ in 0..3 {
+        frame(&mut app, vec![]);
+    }
+    let out = frame(&mut app, vec![]);
+    assert!(text_at(&out, &why).is_some(), "the dialog says why");
+    let label = tr!("joint.unground_part", occurrence = "B:1");
+    let at = text_at(&out, &label).expect("and offers to unground the second part");
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+    frame(&mut app, vec![button(true)]);
+    frame(&mut app, vec![button(false)]);
+    let b = occ(&app, "B");
+    assert!(app.session.doc.occurrences.iter().any(|o| o.id == b && !o.grounded), "B is ungrounded");
+    assert!(app.dialog.is_some(), "the dialog stays open");
+    let out = frame(&mut app, vec![]);
+    assert!(text_at(&out, &why).is_none(), "nothing left to say");
+}
+
+/// #12867: the Joint dialog's note covers every pick a joint takes, not only faces: a grounded
+/// component's plane or axis is a side on that part. The root's own bodies never move, so a
+/// grounded part picked against them gets the note too, and the button ungrounds the part,
+/// whichever was picked first. Editing a joint that doesn't hold says why in Messages too.
+#[test]
+fn grounded_note_covers_datum_picks_the_root_and_edits() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": name})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+    }
+    // A body of the root's own, away from both parts.
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 40, 0]})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    for name in ["A", "B"] {
+        let o = occ(&app, name);
+        app.run("occurrence.ground", json!({"occurrence": o, "grounded": true})).unwrap();
+    }
+    let note = |app: &mut SolveApp, a: Sel, b: Sel| {
+        app.start("joint.create");
+        let mut d = app.dialog.take().unwrap();
+        d.pick(&app.session, a);
+        d.pick(&app.session, b);
+        let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("{:?}", d.kind) };
+        let held = grounded_sides(app, f, &d.inputs);
+        app.dialog = None;
+        held
+    };
+    let face = |app: &SolveApp, x: f64, y: f64| face_sel(&app.session, Vec3::new(x, y, 10.0)).unwrap();
+    let both = tr!("joint.moves_neither", joint = "Rigid Joint1", a = "A:1", b = "B:1");
+
+    // A component plane or axis of a grounded part is a side on that part, as a face is.
+    for (a, b) in [
+        (Sel::Plane { name: "A/XY".into() }, face(&app, 25.0, 5.0)),
+        (face(&app, 5.0, 5.0), Sel::Axis { name: "B/Z".into() }),
+        (Sel::Plane { name: "A/XZ".into() }, Sel::Axis { name: "B/X".into() }),
+    ] {
+        let held = note(&mut app, a.clone(), b.clone()).unwrap_or_else(|| panic!("{a:?} and {b:?} are both on grounded parts"));
+        assert_eq!((held.why.as_str(), held.occurrence), (both.as_str(), occ(&app, "B")), "{a:?}, {b:?}");
+    }
+
+    // The root against a grounded part, in either order: the button frees the part.
+    let root_note = tr!("joint.moves_neither_root", joint = "Rigid Joint1", occurrence = "B:1");
+    for (a, b) in [(face(&app, 5.0, 45.0), face(&app, 25.0, 5.0)), (face(&app, 25.0, 5.0), face(&app, 5.0, 45.0))] {
+        let held = note(&mut app, a, b).expect("the root never moves");
+        assert_eq!((held.why.as_str(), held.occurrence, held.name.as_str()), (root_note.as_str(), occ(&app, "B"), "B:1"));
+    }
+    // A part that can move gets no note.
+    let a = occ(&app, "A");
+    app.run("occurrence.ground", json!({"occurrence": a, "grounded": false})).unwrap();
+    let (root_face, a_face, b_face) = (face(&app, 5.0, 45.0), face(&app, 5.0, 5.0), face(&app, 25.0, 5.0));
+    assert_eq!(note(&mut app, root_face, a_face), None);
+    assert_eq!(note(&mut app, Sel::Plane { name: "A/XY".into() }, b_face), None);
+    app.run("occurrence.ground", json!({"occurrence": a, "grounded": true})).unwrap();
+
+    // An edit that leaves the joint not holding says why in Messages, as a new joint does.
+    let texts = |app: &SolveApp| app.messages.iter().filter(|m| m.error).map(|m| m.text.clone()).collect::<Vec<_>>();
+    app.run(
+        "joint.create",
+        json!({"type": "rigid", "name": "Rigid1", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, 10]}}),
+    )
+    .unwrap();
+    app.messages.clear();
+    let r = app.run("joint.edit", json!({"joint": "Rigid1", "offset": 2})).unwrap();
+    assert!(r["joint"].as_u64().is_some(), "the edit names its joint: {r}");
+    let why = tr!("joint.moves_neither", joint = "Rigid1", a = "A:1", b = "B:1");
+    assert!(texts(&app).contains(&why), "{:?}", texts(&app));
+}
+
+/// Stand with two bodies and Umbrella with one, both placed at the top level, which is active.
+fn stand_and_umbrella() -> (crate::scenario::Harness, u64, u64) {
+    let mut h = crate::scenario::Harness::new();
+    let component = |h: &mut crate::scenario::Harness, name: &str, corners: &[[f64; 3]]| {
+        let occ = h.app.run("component.create", json!({ "name": name })).unwrap()["occurrence"].as_u64().unwrap();
+        for c in corners {
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": c})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        occ
+    };
+    let stand = component(&mut h, "Stand", &[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]]);
+    let umbrella = component(&mut h, "Umbrella", &[[0.0, 40.0, 0.0]]);
+    h.app.preferences.browser_components_open = true;
+    h.frames(3);
+    (h, stand, umbrella)
+}
+
+fn click_row(h: &mut crate::scenario::Harness, occurrence: u64) {
+    click_row_at(h, &[occurrence]);
+}
+
+fn click_row_at(h: &mut crate::scenario::Harness, path: &[u64]) {
+    let at = h.call("ui.at", json!({"occurrence": path, "control": "row"}));
+    assert_eq!(at["ok"], true, "{at}");
+    let clicked = h.call("ui.click", json!({"x": at["result"][0], "y": at["result"][1]}));
+    assert_eq!(clicked["ok"], true, "{clicked}");
+    h.frames(2);
+}
+
+/// The one-component hint As-Built would show now, if any.
+fn as_built_hint(h: &crate::scenario::Harness) -> Option<Vec<String>> {
+    let d = h.app.dialog.as_ref().expect("As-Built is open");
+    let Kind::Assembly(k) = &d.kind else { panic!("{:?}", d.kind) };
+    joint_problem(&h.app, k, &d.inputs, false).map(|p| p.1)
+}
+
+/// #21842: a component with two bodies picked by its Browser row, or selected when As-Built
+/// starts, is one component: Components stays active with no hint to split it, and the second
+/// component's row then moves on to Position with the two components as a and b.
+#[test]
+fn as_built_takes_a_two_body_component_as_one() {
+    for preselected in [false, true] {
+        let (mut h, stand, umbrella) = stand_and_umbrella();
+        if preselected {
+            h.app.session.selection = vec![Sel::Occurrence { path: vec![stand] }];
+        }
+        h.app.start("joint.as_built");
+        h.frames(2);
+        if !preselected {
+            click_row(&mut h, stand);
+        }
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].items.len(), 2, "both of Stand's bodies");
+        assert_eq!(d.active, 0, "one component: Components stays active (preselected {preselected})");
+        assert_eq!(as_built_hint(&h), None, "nothing to split (preselected {preselected})");
+        click_row(&mut h, umbrella);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.active, 1, "two components: Position is next");
+        let c = apply_commands(&h.app, d).unwrap();
+        assert_eq!(c[0].0, "joint.as_built");
+        assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(stand), json!(umbrella)));
+    }
+}
+
+/// Component Outer holding sub-component Inner, and component Other beside them.
+fn outer_inner_other() -> (crate::scenario::Harness, u64, u64, u64) {
+    outer_inner_other_with(true)
+}
+
+/// As [`outer_inner_other`]; without `outer_body` Outer holds Inner and no body of its own.
+fn outer_inner_other_with(outer_body: bool) -> (crate::scenario::Harness, u64, u64, u64) {
+    let mut h = crate::scenario::Harness::new();
+    let component = |h: &mut crate::scenario::Harness, name: &str, corner: Option<[f64; 3]>| {
+        let occ = h.app.run("component.create", json!({ "name": name })).unwrap()["occurrence"].as_u64().unwrap();
+        if let Some(corner) = corner {
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new_body"})).unwrap();
+        }
+        occ
+    };
+    let outer = component(&mut h, "Outer", outer_body.then_some([0.0, 0.0, 0.0]));
+    let inner = component(&mut h, "Inner", Some([0.0, 0.0, 10.0]));
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let other = component(&mut h, "Other", Some([40.0, 0.0, 0.0]));
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.preferences.browser_components_open = true;
+    h.frames(3);
+    let held = if outer_body { 2 } else { 1 };
+    assert_eq!(h.app.session.occurrence_bodies(&[outer], true).unwrap().len(), held, "Outer holds Inner's body too");
+    assert_eq!(h.app.session.occurrence_bodies(&[outer, inner], true).unwrap().len(), 1);
+    (h, outer, inner, other)
+}
+
+/// A component that holds a sub-component, picked by its Browser row or selected when As-Built
+/// starts, is one component: the body its sub-component places counts as the picked component,
+/// so Components waits for the second one. The sub-component picked by its own row is itself, also
+/// before or after Outer's row; a body picked in the canvas counts as its own component.
+#[test]
+fn as_built_takes_a_component_with_a_sub_component_as_one() {
+    for preselected in [false, true] {
+        let (mut h, outer, _, other) = outer_inner_other();
+        if preselected {
+            h.app.session.selection = vec![Sel::Occurrence { path: vec![outer] }];
+        }
+        h.app.start("joint.as_built");
+        h.frames(2);
+        if !preselected {
+            click_row(&mut h, outer);
+        }
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].items.len(), 2, "Outer's body and Inner's");
+        assert_eq!(d.active, 0, "one component: Components stays active (preselected {preselected})");
+        assert_eq!(as_built_hint(&h), None, "nothing to split (preselected {preselected})");
+        assert_eq!(apply_commands(&h.app, d).unwrap_err(), "select two components", "preselected {preselected}");
+        click_row(&mut h, other);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.active, 1, "two components: Position is next");
+        let c = apply_commands(&h.app, d).unwrap();
+        assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(outer), json!(other)));
+    }
+    let (mut h, outer, inner, other) = outer_inner_other();
+    h.app.start("joint.as_built");
+    h.frames(2);
+    click_row_at(&mut h, &[outer, inner]);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "Inner's body alone");
+    click_row(&mut h, other);
+    let d = h.app.dialog.as_ref().unwrap();
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(inner), json!(other)), "the sub-component by its own row");
+
+    // Outer by its row, then Inner by its own: Inner is the second component, not a click that
+    // takes its body out again.
+    let (mut h, outer, inner, _) = outer_inner_other();
+    h.app.start("joint.as_built");
+    h.frames(2);
+    click_row(&mut h, outer);
+    click_row_at(&mut h, &[outer, inner]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (2, 1), "Inner's body stays, Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(outer), json!(inner)), "Outer, then Inner by its own row");
+
+    // The other order: Inner by its own row, then Outer by its row, are two components too.
+    let (mut h, outer, inner, _) = outer_inner_other();
+    h.app.start("joint.as_built");
+    h.frames(2);
+    click_row_at(&mut h, &[outer, inner]);
+    click_row(&mut h, outer);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (2, 1), "both bodies, Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(inner), json!(outer)), "Inner, then Outer by its row");
+
+    // Outer by its row, then a body of Other picked in the canvas.
+    let (mut h, outer, _, other) = outer_inner_other();
+    h.app.start("joint.as_built");
+    h.frames(2);
+    click_row(&mut h, outer);
+    let body = h.app.session.occurrence_bodies(&[other], true).unwrap()[0].clone();
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, Sel::Body { name: body });
+    h.app.dialog = Some(d);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.active, 1, "two components: Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(outer), json!(other)), "with a body picked in the canvas");
+
+    // Outer with no body of its own: its row and Inner's hold the same body, and are still two
+    // components, in the order clicked.
+    for outer_first in [true, false] {
+        let (mut h, outer, inner, other) = outer_inner_other_with(false);
+        h.app.start("joint.as_built");
+        h.frames(2);
+        let (first, second) = if outer_first { (vec![outer], vec![outer, inner]) } else { (vec![outer, inner], vec![outer]) };
+        click_row_at(&mut h, &first);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.active, 0, "one component so far (Outer first {outer_first})");
+        click_row_at(&mut h, &second);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!((d.inputs[0].items.len(), d.active), (1, 1), "Inner's one body, Position is next (Outer first {outer_first})");
+        let c = apply_commands(&h.app, d).unwrap();
+        let want = if outer_first { (json!(outer), json!(inner)) } else { (json!(inner), json!(outer)) };
+        assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), want, "Outer with no body (Outer first {outer_first})");
+        if outer_first {
+            // Position is active, so Other's row is not a third component, and picks no position.
+            click_row(&mut h, other);
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!((d.inputs[0].items.len(), d.active, d.inputs[1].items.len()), (1, 1, 0), "Other's row changes nothing");
+            let c = apply_commands(&h.app, d).unwrap();
+            assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(outer), json!(inner)), "Other's row leaves the two components");
+        }
+    }
+}
+
+/// #23704: As-Built takes exactly two components. Three selected when it starts keep Components
+/// active, with OK refused, until one is taken out there; two selected join at once and one waits
+/// for the second.
+#[test]
+fn as_built_with_three_components_selected_stays_on_components() {
+    let setup = || {
+        let mut h = crate::scenario::Harness::new();
+        let mut occs = Vec::new();
+        for (name, x) in [("A", 0.0), ("B", 40.0), ("C", 80.0)] {
+            occs.push(h.app.run("component.create", json!({ "name": name })).unwrap()["occurrence"].as_u64().unwrap());
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0.0, 0.0], "operation": "new_body"})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        }
+        h.app.preferences.browser_components_open = true;
+        h.frames(3);
+        (h, occs)
+    };
+    let start_with = |h: &mut crate::scenario::Harness, picked: &[u64]| {
+        h.app.session.selection = picked.iter().map(|o| Sel::Occurrence { path: vec![*o] }).collect();
+        h.app.start("joint.as_built");
+        h.frames(2);
+    };
+
+    let (mut h, occs) = setup();
+    start_with(&mut h, &occs);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (3, 0), "three components: Components stays active");
+    assert_eq!(apply_commands(&h.app, d).unwrap_err(), "select two components");
+    // Taking C out there leaves two: Position is next and OK joins A and B.
+    click_row(&mut h, occs[2]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (2, 1), "two components left: Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(occs[0]), json!(occs[1])));
+
+    let (mut h, occs) = setup();
+    start_with(&mut h, &occs[..2]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.active, 1, "two components selected: Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(occs[0]), json!(occs[1])));
+
+    let (mut h, occs) = setup();
+    start_with(&mut h, &occs[..1]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (1, 0), "one component: Components waits for the second");
+}
+
+/// Both grounded: Outer, which holds a sub-component, picked by its row, and Other make a joint
+/// that moves neither, as OK counts them; Outer alone is one component, with nothing to say yet.
+#[test]
+fn as_built_grounded_note_counts_a_component_with_a_sub_component_as_one() {
+    let (mut h, outer, _, other) = outer_inner_other();
+    for o in [outer, other] {
+        h.app.run("occurrence.ground", json!({"occurrence": o, "grounded": true})).unwrap();
+    }
+    h.frames(2);
+    h.app.start("joint.as_built");
+    h.frames(2);
+    click_row(&mut h, outer);
+    let held = |h: &crate::scenario::Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("{:?}", d.kind) };
+        grounded_sides(&h.app, f, &d.inputs).map(|g| g.occurrence)
+    };
+    assert_eq!(held(&h), None, "Outer alone");
+    click_row(&mut h, other);
+    assert_eq!(held(&h), Some(other), "two grounded components: the note, and Unground frees the second");
+}
+
+/// #21842: the hint stays for its own case, the bodies of one component picked one by one, and a
+/// whole-component pick stops hiding it once Components no longer holds that pick or the window
+/// opens again.
+#[test]
+fn as_built_hint_stays_for_bodies_picked_one_by_one() {
+    let (mut h, stand, _) = stand_and_umbrella();
+    let bodies = h.app.session.occurrence_bodies(&[stand], true).unwrap();
+    let pick_bodies = |h: &mut crate::scenario::Harness, names: &[String]| {
+        let mut d = h.app.dialog.take().unwrap();
+        for name in names {
+            d.pick(&h.app.session, Sel::Body { name: name.clone() });
+        }
+        h.app.dialog = Some(d);
+        h.frames(2);
+    };
+    h.app.start("joint.as_built");
+    h.frames(2);
+    pick_bodies(&mut h, &bodies);
+    assert_eq!(as_built_hint(&h), Some(bodies.clone()), "picked one by one: the hint");
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "still one component");
+    // Components cleared, then the same bodies one by one.
+    h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+    h.frames(2);
+    click_row(&mut h, stand);
+    assert_eq!(as_built_hint(&h), None);
+    h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+    h.frames(2);
+    pick_bodies(&mut h, &bodies);
+    assert_eq!(as_built_hint(&h), Some(bodies.clone()), "after a clear");
+    // One body taken out and picked again.
+    h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+    h.frames(2);
+    click_row(&mut h, stand);
+    pick_bodies(&mut h, &bodies[..1]);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "the pick took it out");
+    pick_bodies(&mut h, &bodies[..1]);
+    assert_eq!(as_built_hint(&h), Some(vec![bodies[1].clone(), bodies[0].clone()]), "after a body went out (in pick order)");
+    // A new window: the bodies selected before it opens.
+    h.app.dialog = None;
+    h.app.session.selection = bodies.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+    h.app.start("joint.as_built");
+    h.frames(2);
+    assert_eq!(as_built_hint(&h), Some(bodies.clone()), "a new window");
 }
 
 #[test]
@@ -2067,6 +3004,94 @@ fn rigid_group_preserves_two_instances_of_one_component() {
     assert_eq!(commands, vec![("joint.rigid_group".into(), json!({"occurrences": [first, second]}))]);
     crate::dialogs::run_dialog(&mut app, &d).unwrap();
     assert_eq!(app.session.doc.assembly.joints.len(), 1);
+}
+
+/// #23189: Rigid Group counts a component picked whole (its Browser row, or selected when the
+/// window opens) as that component, as As-Built does: Outer, which holds sub-component Inner, is
+/// one component, and OK waits for a second. Inner's own row adds Inner on purpose, before or
+/// after Outer's; a body picked in the canvas counts as its own component.
+#[test]
+fn rigid_group_takes_a_component_with_a_sub_component_as_one() {
+    let group = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+    let want = |occurrences: [u64; 2]| Ok(vec![("joint.rigid_group".to_string(), json!({ "occurrences": occurrences }))]);
+    let select = Err("Select two or more components.".to_string());
+    for preselected in [false, true] {
+        let (mut h, outer, _, other) = outer_inner_other();
+        if preselected {
+            h.app.session.selection = vec![Sel::Occurrence { path: vec![outer] }];
+        }
+        h.app.start("joint.rigid_group");
+        h.frames(2);
+        if !preselected {
+            click_row(&mut h, outer);
+        }
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2, "Outer's body and Inner's (preselected {preselected})");
+        assert_eq!(group(&h), select, "one component (preselected {preselected})");
+        click_row(&mut h, other);
+        assert_eq!(group(&h), want([outer, other]), "Outer and Other (preselected {preselected})");
+    }
+
+    // Outer by its row, then Inner by its own: Inner is a second component, not a click that takes
+    // its body out again. The other order too.
+    for outer_first in [true, false] {
+        let (mut h, outer, inner, _) = outer_inner_other();
+        h.app.start("joint.rigid_group");
+        h.frames(2);
+        let (first, second) = if outer_first { (vec![outer], vec![outer, inner]) } else { (vec![outer, inner], vec![outer]) };
+        click_row_at(&mut h, &first);
+        click_row_at(&mut h, &second);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2, "both bodies (Outer first {outer_first})");
+        let order = if outer_first { [outer, inner] } else { [inner, outer] };
+        assert_eq!(group(&h), want(order), "in the order clicked (Outer first {outer_first})");
+    }
+
+    // Outer by its row, then a body of Other picked in the canvas.
+    let (mut h, outer, _, other) = outer_inner_other();
+    h.app.start("joint.rigid_group");
+    h.frames(2);
+    click_row(&mut h, outer);
+    let body = h.app.session.occurrence_bodies(&[other], true).unwrap()[0].clone();
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, Sel::Body { name: body });
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert_eq!(group(&h), want([outer, other]), "with a body picked in the canvas");
+
+    // Outer by its row, then Outer's own body taken out in the canvas: what is left is Inner's
+    // body, which counts as Inner again, not as the whole pick that no longer holds.
+    let (mut h, outer, inner, other) = outer_inner_other();
+    h.app.start("joint.rigid_group");
+    h.frames(2);
+    click_row(&mut h, outer);
+    let own = h.app.session.occurrence_bodies(&[outer], false).unwrap()[0].clone();
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, Sel::Body { name: own });
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "Inner's body alone");
+    click_row(&mut h, other);
+    assert_eq!(group(&h), want([inner, other]), "Outer's body taken out");
+
+    // Outer with no body of its own: its row alone is one component, and its row and Inner's,
+    // which hold the same body, are two, in the order clicked.
+    let (mut h, outer, _, other) = outer_inner_other_with(false);
+    h.app.start("joint.rigid_group");
+    h.frames(2);
+    click_row(&mut h, outer);
+    assert_eq!(group(&h), select, "Outer with no body alone");
+    click_row(&mut h, other);
+    assert_eq!(group(&h), want([outer, other]), "Outer with no body, then Other");
+    for outer_first in [true, false] {
+        let (mut h, outer, inner, _) = outer_inner_other_with(false);
+        h.app.start("joint.rigid_group");
+        h.frames(2);
+        let (first, second) = if outer_first { (vec![outer], vec![outer, inner]) } else { (vec![outer, inner], vec![outer]) };
+        click_row_at(&mut h, &first);
+        click_row_at(&mut h, &second);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "Inner's one body (Outer first {outer_first})");
+        let order = if outer_first { [outer, inner] } else { [inner, outer] };
+        assert_eq!(group(&h), want(order), "Outer with no body and Inner (Outer first {outer_first})");
+    }
 }
 
 /// Two top faces mate face to face: B ends up upside down on A, not inside it;
@@ -2131,7 +3156,7 @@ fn drive_value_takes_the_keyboard() {
 #[test]
 fn drive_slider_previews_intermediate_positions_before_release() {
     let mut h = crate::scenario::Harness::new();
-    h.app = two_boxes();
+    *h.app = two_boxes();
     let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
     h.app
         .run(
@@ -2195,7 +3220,7 @@ fn drive_slider_previews_intermediate_positions_before_release() {
 #[test]
 fn slider_drag_does_not_open_suggestions_over_the_slider() {
     let mut h = crate::scenario::Harness::new();
-    h.app = two_boxes();
+    *h.app = two_boxes();
     for name in ["depth", "drop"] {
         h.app.run("parameters.add", json!({"name": name, "expression": "5 mm"})).unwrap();
     }
@@ -2263,6 +3288,83 @@ fn joint_origins_follow_their_component() {
     m[3][0] += 5.0;
     app.session.pending_moves.insert(b, m);
     assert!(at(&app).dist(Vec3::new(45.0, 10.0, 25.0)) < 1e-6, "{:?}", at(&app));
+}
+
+#[test]
+fn dragging_an_aligned_joint_reuses_its_face_frame() {
+    let mut app = two_boxes();
+    let s = &mut app.session;
+    s.execute("component.activate", &json!({"component": "B"})).unwrap();
+    let axis = s.execute("construct.axis.two_points", &json!({"a":{"point":[0,0,0]},"b":{"point":[1,0,0]},"name":"Alignment"})).unwrap();
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    s.execute(
+        "joint.create",
+        &json!({
+            "type":"revolute", "a":{"occurrence":"B:1","face":[40,10,10]}, "b":{"occurrence":"A:1","face":[10,10,0]},
+            "a_alignment":{"reference":{"type":"construction","feature":axis["feature"]}}
+        }),
+    )
+    .unwrap();
+    let occurrence = s.doc.occurrence_of(s.doc.find_component("B").unwrap()).unwrap();
+    let (id, base) = (occurrence.id, occurrence.transform);
+    let frame = joint_frames_world(s)[0].1;
+    let state = s.model.state();
+    let resolved = state.origin_resolutions();
+    for dx in [1.0, 2.0, 3.0] {
+        let mut pose = base;
+        pose[3][0] += dx;
+        s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
+        assert!((joint_frames_world(s)[0].1[3][0] - frame[3][0] - dx).abs() < 1e-8);
+        assert_eq!(state.origin_resolutions(), resolved, "the alignment and face are fixed on the moving part");
+    }
+}
+
+#[test]
+fn joint_origin_markers_belong_to_the_displayed_design() {
+    let mut first = two_boxes();
+    let mut second = two_boxes();
+    for (app, name) in [(&mut first, "First origin"), (&mut second, "Second origin")] {
+        app.session.execute("joint.origin", &json!({"name": name, "face": [40, 10, 10]})).unwrap();
+    }
+    assert_eq!(first.session.revision, second.session.revision);
+    assert_eq!(origins_world(&first.session)[0].0, "First origin");
+    assert_eq!(origins_world(&second.session)[0].0, "Second origin");
+}
+
+#[test]
+fn a_drag_moves_the_picked_copy_and_its_datum_through_pending_placements() {
+    use solidcraft_engine::doc::construct::{DatumItem, DatumRef};
+    use solidcraft_engine::doc::joints::NamedOrigin;
+    use solidcraft_engine::doc::{Document, PlaneRef, apply_point, rigid};
+
+    let translation = |x, z| rigid(Vec3::new(x, 0.0, z), Vec3::ZERO, Vec3::Z, 0.0);
+    let mut doc = Document::new("Assembly");
+    let assembly = doc.add_component(Some("Assembly"), 0).unwrap();
+    let leaf = doc.add_component(Some("Part"), assembly).unwrap();
+    let inner = doc.occurrence_of(leaf).unwrap().id;
+    let copy = doc.add_occurrence(assembly, 0, translation(0.0, 20.0)).unwrap();
+    let part_point = JointOrigin { occurrence: copy, inside: vec![inner], snap: Snap::Point { point: Vec3::X, z: None, x: None } };
+    let plane = PlaneRef::Datum { datum: DatumRef { path: vec![copy, inner], item: DatumItem::XY } };
+    let root_datum = JointOrigin::new(0, Snap::Plane { plane: Box::new(plane), pick: None, x: None });
+    for (name, origin) in [("On the part", part_point), ("Datum on the copy", root_datum)] {
+        doc.assembly.origins.push(NamedOrigin { name: name.into(), origin, export_frame: false });
+    }
+    let mut s = Session::new(doc);
+    let check = |s: &Session, x, z| {
+        let points: Vec<_> = origins_world(s).iter().map(|(_, m)| apply_point(m, Vec3::ZERO)).collect();
+        assert_eq!(points, [Vec3::new(x + 1.0, 0.0, z), Vec3::new(x, 0.0, z)]);
+    };
+    check(&s, 0.0, 20.0);
+    s.pending_moves.insert(copy, translation(0.0, 25.0));
+    s.drag_preview = Some(solidcraft_engine::DragPreview {
+        design: s.doc.clone(),
+        moves: [(copy, translation(0.0, 30.0)), (inner, translation(7.0, 0.0))].into(),
+    });
+    check(&s, 7.0, 30.0);
+    s.drag_preview = None;
+    check(&s, 0.0, 25.0);
+    s.pending_moves.clear();
+    check(&s, 0.0, 20.0);
 }
 
 /// A named joint origin on a hidden occurrence draws no triad; nor does one in a hidden Joints
@@ -2404,7 +3506,9 @@ fn drive_says_where_a_loop_stopped_it() {
         ghost: true,
         tint_new: true,
         cut_tint: true,
+        replaced_ghost: true,
         glass_new: false,
+        wireframe: false,
     };
     let rocker = app.session.doc.assembly.joints.iter().position(|j| j.name == "Rocker").unwrap();
     let mut d = drive_joint(&app, app.session.doc.assembly.joints[rocker].id).unwrap();
@@ -2470,7 +3574,9 @@ fn drive_says_when_its_joint_is_joined_to_nothing_grounded() {
         ghost: true,
         tint_new: true,
         cut_tint: true,
+        replaced_ghost: true,
         glass_new: false,
+        wireframe: false,
     };
     let b = world_preview(&app.session, &apply_commands(&app, &d).unwrap(), colors).unwrap().unwrap();
     let why = b.stopped.as_ref().and_then(drive_stop).unwrap();
@@ -2516,7 +3622,7 @@ fn drive_opens_on_the_picked_joint() {
 #[test]
 fn drive_on_a_rigid_joint_says_why_and_offers_edit_joint() {
     let mut h = crate::scenario::Harness::new();
-    h.app = two_boxes();
+    *h.app = two_boxes();
     let at = |o: &str| json!({"occurrence": o, "point": [25, 10, 5], "z": [1, 0, 0]});
     h.app.run("joint.create", json!({"type": "rigid", "a": at("A"), "b": at("B"), "name": "Glue"})).unwrap();
     let glue = h.app.session.doc.assembly.joints[0].id;
@@ -2539,7 +3645,7 @@ fn drive_on_a_rigid_joint_says_why_and_offers_edit_joint() {
 #[test]
 fn secondary_alignment_review_drive_entry_restores_all_four_inputs() {
     let mut h = crate::scenario::Harness::new();
-    h.app = two_boxes();
+    *h.app = two_boxes();
     h.app.start("joint.create");
     let mut d = h.app.dialog.take().unwrap();
     for p in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0), Vec3::new(40.0, 20.0, 5.0), Vec3::new(20.0, 10.0, 5.0)] {
@@ -2571,7 +3677,7 @@ fn secondary_alignment_review_drive_entry_restores_all_four_inputs() {
 #[test]
 fn edit_joint_from_drive_joints_keeps_its_two_sides() {
     let mut h = crate::scenario::Harness::new();
-    h.app = two_boxes();
+    *h.app = two_boxes();
     let at = |o: &str| json!({"occurrence": o, "point": [25, 10, 5], "z": [1, 0, 0]});
     h.app.run("joint.create", json!({"type": "rigid", "a": at("A"), "b": at("B"), "name": "Glue"})).unwrap();
     let glue = h.app.session.doc.assembly.joints[0].id;
@@ -2587,7 +3693,8 @@ fn edit_joint_from_drive_joints_keeps_its_two_sides() {
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(commands[0].0, "joint.edit");
     assert_eq!(commands[0].1["joint"], json!(glue));
-    assert_eq!(commands[0].1["offset_x"], json!("20 mm"));
+    // Component 1's origin faces +X, so Offset X goes along world Z, which is the joint's -x (#23822).
+    assert_eq!((&commands[0].1["offset_x"], &commands[0].1["offset_y"]), (&json!("-(20 mm)"), &json!(0.0)));
     // The two sides are the first two inputs; the Joint dialog holds the alignment references
     // after them, so the sides are read by their place and not by the count of the inputs.
     assert!(d.inputs.len() >= 2, "the Edit Joint dialog keeps its two sides");
@@ -2606,6 +3713,112 @@ fn drive_preset_refuses_a_rigid_joint() {
     let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true };
     let e = preset(&app.session, &mut k, &json!({"joint": "Glue"})).unwrap_err();
     assert!(e.contains("rigid"), "{e}");
+}
+
+fn harness_text(h: &crate::scenario::Harness) -> Vec<String> {
+    let mut text = Vec::new();
+    for c in &h.shapes {
+        crate::test_support::each_shape(&c.shape, &mut |s| {
+            if let egui::Shape::Text(t) = s {
+                text.push(t.galley.text().to_string());
+            }
+        });
+    }
+    text
+}
+
+/// Drive Joints filters out 0-DOF and suppressed joints, while still opening on a picked or
+/// right-clicked constrained joint to explain why it cannot be driven.
+#[test]
+fn drive_filters_fully_constrained_joints_and_explains_when_picked() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "C"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [60, 0, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let at = |o: &str, x: f64| json!({"occurrence": o, "point": [x, 10, 5], "z": [1, 0, 0]});
+    h.app.run("joint.create", json!({"type": "revolute", "a": at("A", 25.0), "b": at("B", 25.0), "name": "Hinge"})).unwrap();
+    h.app.run("joint.create", json!({"type": "rigid", "a": at("A", 25.0), "b": at("B", 25.0), "name": "Lock"})).unwrap();
+    h.app.run("joint.create", json!({"type": "slider", "a": at("A", 40.0), "b": at("C", 40.0), "name": "Rail"})).unwrap();
+    let hinge = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Hinge").unwrap().id;
+    let rail = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().id;
+
+    assert_eq!(drivable(&h.app.session), [2], "only Rail can move");
+    h.app.start("joint.drive");
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Assembly(Asm::Drive { joint, .. }) => assert_eq!(h.app.session.doc.assembly.joints[*joint].id, rail),
+        k => panic!("{k:?}"),
+    }
+    let mut k = Asm::Drive { joint: 2, values: Vec::new(), focus: true };
+    let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
+    assert!(err.contains("fully constrained"), "{err}");
+
+    // Picking or right-clicking the 0-DOF Hinge opens on it with a notice and Edit Joint button.
+    pick_joint(&mut h.app, hinge, false);
+    h.app.start("joint.drive");
+    h.frames(4);
+    let d = h.app.dialog.clone().unwrap();
+    let err = apply_commands(&h.app, &d).unwrap_err();
+    assert!(err.contains("Hinge") && err.contains("fully constrained"), "{err}");
+    assert!(h.app.preview.error.is_none(), "no drive is previewed");
+    assert!(crate::scenario::handle_at("dialog:create_issue").is_none());
+    let text = harness_text(&h);
+    assert!(text.iter().any(|t| t.contains("fully constrained")), "{text:?}");
+    h.step(&json!({"click": {"handle": "drive:edit_joint"}})).unwrap();
+    h.frames(2);
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Assembly(Asm::Joint(f)) => assert_eq!(f.editing, Some(hinge)),
+        k => panic!("{k:?}"),
+    }
+
+    // Opening on a 0-DOF tagged constraint via drive_joint offers Edit Constraint.
+    h.app.dialog = None;
+    h.app.tree.picked_joints.clear();
+    h.app
+        .run("assembly.constraint.create", json!({"type": "mate", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 10]}, "name": "MateAB"}))
+        .unwrap();
+    let mate = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "MateAB").unwrap().id;
+    h.app.dialog = drive_joint(&h.app, mate);
+    h.frames(4);
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("MateAB") && err.contains("fully constrained"), "{err}");
+    h.step(&json!({"click": {"handle": "drive:edit_joint"}})).unwrap();
+    h.frames(2);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Assembly(Asm::Constrain(_))));
+}
+
+/// When every joint is fully constrained (and none is picked), Drive Joints reports that nothing
+/// can be driven; when a suppressed joint is picked, it says it is suppressed.
+#[test]
+fn drive_reports_all_constrained_and_suppressed_joints() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    let at = |o: &str| json!({"occurrence": o, "point": [25, 10, 5], "z": [1, 0, 0]});
+    h.app.run("joint.create", json!({"type": "revolute", "a": at("A"), "b": at("B"), "name": "Hinge"})).unwrap();
+    h.app.run("joint.create", json!({"type": "rigid", "a": at("A"), "b": at("B"), "name": "Lock"})).unwrap();
+    assert!(drivable(&h.app.session).is_empty());
+
+    h.app.start("joint.drive");
+    h.frames(4);
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("fully constrained"), "{err}");
+    let text = harness_text(&h);
+    assert!(text.iter().any(|t| t.contains("All joints are fully constrained")), "{text:?}");
+
+    h.app.dialog = None;
+    let hinge = h.app.session.doc.assembly.joints[0].id;
+    h.app.run("joint.edit", json!({"joint": hinge, "suppressed": true})).unwrap();
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true };
+    let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
+    assert!(err.contains("suppressed"), "{err}");
+
+    pick_joint(&mut h.app, hinge, false);
+    h.app.start("joint.drive");
+    h.frames(4);
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("Hinge") && err.contains("suppressed"), "{err}");
+    assert!(crate::scenario::handle_at("drive:edit_joint").is_none());
 }
 
 /// Motion Trace on the four-bar: a pick on the coupler and the first joint (the crank) driven a
@@ -2693,10 +3906,9 @@ fn inch_joint_offsets_limits_and_drive_values_keep_their_units() {
     let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!(p["offset"], json!("2 mm"));
     assert_eq!(p["limits"], json!([["0 in", "0.5 in"]]));
-    let origin = &p["a"]["frame"]["origin"];
-    let at = Vec3::new(origin[0].as_f64().unwrap(), origin[1].as_f64().unwrap(), origin[2].as_f64().unwrap());
-    assert!(at.dist(Vec3::new(10.0, 10.0, 10.0)) < 1e-9);
-    assert_eq!(p["offset_x"], json!("0.25 in"));
+    assert!(p["a"]["face"].is_array(), "{p}");
+    // Offset X (world X) is the joint's own y on A's top face (#23822).
+    assert_eq!((&p["offset_x"], &p["offset_y"]), (&json!(0.0), &json!("0.25 in")));
     app.run("joint.create", p).unwrap();
     let joint = app.session.doc.assembly.joints[0].id;
     app.start("joint.drive");
@@ -2728,7 +3940,7 @@ fn components_from_bodies_dialog_select_all_cancel_and_ok() {
     assert!(matches!(d.kind, Kind::Assembly(Asm::FromBodies)));
     assert!(apply_commands(&h.app, d).is_err(), "OK requires at least one body");
     assert_eq!(h.app.session.doc, before);
-    h.step(&json!({"widget":solidcraft_ui_text::tr("ui.select_all")})).unwrap();
+    h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.select_all")})).unwrap();
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands, vec![("component.from_bodies".into(), json!({"bodies":names}))]);
     if let Ok(path) = std::env::var("SOLIDCRAFT_COMPONENTS_DIALOG_EVIDENCE") {
@@ -2755,7 +3967,7 @@ fn components_from_bodies_dialog_select_all_cancel_and_ok() {
     h.step(&json!({"start":"component.from_bodies"})).unwrap();
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs[0].items.body_names(), vec![names[0].clone()]);
-    h.step(&json!({"widget":solidcraft_ui_text::tr("ui.select_all")})).unwrap();
+    h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.select_all")})).unwrap();
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none());
     for name in &names {
@@ -2810,7 +4022,7 @@ fn find_limits_fills_the_limits_from_where_the_door_meets_the_block() {
         frame(app, vec![button(false)]);
     };
     click(&mut app, &solidcraft_ui_text::tr_label("Limits").to_uppercase());
-    click(&mut app, solidcraft_ui_text::tr("joint.find_limits"));
+    click(&mut app, solidcraft_ui_text::tr_by_id("joint.find_limits"));
     assert_eq!(*app.session.doc, *before, "nothing changes until OK");
     let Some(Kind::Assembly(Asm::Joint(f))) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("the dialog stays open") };
     // The door's face 4 mm off its hinge line meets the block's corner (80, 30) opening, and the
@@ -2933,7 +4145,7 @@ fn interference_checks_off_the_window_thread_and_drops_a_check_of_a_changed_desi
 /// The Joint dialog over two boxes, Component 1 taking a pick, in the harness (a real viewport).
 fn joint_picking_component_1() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
-    h.app = two_boxes();
+    *h.app = two_boxes();
     h.app.cam.distance = 160.0;
     h.settle();
     h.app.start("joint.create");
@@ -3399,7 +4611,7 @@ fn joint_origin_picked_on_a_repeated_sub_assembly_is_on_that_copy() {
         d.pick(&app.session, face_sel(&app.session, Vec3::new(x, 25.0, 10.0)).unwrap());
     }
     let Kind::Assembly(k) = &d.kind else { panic!("{:?}", d.kind) };
-    assert_eq!(joint_problem(&app, k, &d.inputs), None);
+    assert_eq!(joint_problem(&app, k, &d.inputs, false), None);
     // Edit Joint shows a side on the second copy on that copy's part.
     app.run("component.create", json!({"name": "Probe", "parent": "root", "grounded": false})).unwrap();
     app.run("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [50, -30, 0]})).unwrap();
@@ -3547,7 +4759,7 @@ fn measure_still_takes_sketch_curve_picks() {
 #[test]
 fn lateral_offset_controls_do_not_change_assembly_constraint_rules() {
     let mut harness = crate::scenario::Harness::new();
-    harness.app = two_boxes();
+    *harness.app = two_boxes();
     harness.app.home.open = false;
     harness
         .app
@@ -3560,9 +4772,7 @@ fn lateral_offset_controls_do_not_change_assembly_constraint_rules() {
     let joint = harness.app.session.doc.assembly.joints[0].id;
     harness.app.dialog = edit_joint(&harness.app, joint);
     harness.settle();
-    harness.step(&json!({"click":{"handle":"dialog:section:Position"}})).unwrap();
-    harness.frames(4);
-    assert!(crate::scenario::handle_at("dialog:Offset Z").is_some());
+    assert!(crate::scenario::handle_at("dialog:Offset Z").is_some(), "Position opens on an existing constraint");
     for name in ["Offset X", "Offset Y"] {
         assert!(crate::scenario::handle_at(&format!("dialog:{name}")).is_none());
     }
@@ -3591,7 +4801,8 @@ fn lateral_offset_controls_do_not_change_assembly_constraint_rules() {
     harness.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     harness.settle();
     assert_eq!(harness.app.session.doc.assembly.joints[0].constraint, None);
-    assert_eq!(harness.app.session.doc.assembly.joints[0].offset_xy, [12.0, 0.0]);
+    // Offset X goes along world X, which is the joint's own y on A's top face (#23822).
+    assert_eq!(harness.app.session.doc.assembly.joints[0].offset_xy, [0.0, 12.0]);
 }
 
 /// A joint origin clicked inside a face, a few points from its edge, is the face: an edge is taken
@@ -3649,7 +4860,7 @@ fn review_alignment_marker(app: &mut SolveApp, hit: crate::viewport::Hit) -> Opt
     app.viewport.hover = Some(hit);
     let mut d = app.dialog.take().unwrap();
     let ctx = egui::Context::default();
-    let _ = ctx.run_ui(Default::default(), |ui| {
+    ctx.run_ui(Default::default(), |ui| {
         let painter = ui.ctx().layer_painter(egui::LayerId::background());
         let proj = crate::viewport::Proj {
             cam: app.cam,
@@ -3658,7 +4869,8 @@ fn review_alignment_marker(app: &mut SolveApp, hit: crate::viewport::Hit) -> Opt
             bounds: None,
         };
         overlay(app, &painter, &proj, &mut d);
-    });
+    })
+    .drop_without_applying_deltas();
     let result = match &d.kind {
         Kind::Assembly(Asm::Joint(f)) => f.hover.as_ref().and_then(|(_, s)| s.clone()),
         _ => None,
@@ -3697,7 +4909,11 @@ fn secondary_alignment_review_helper_markers_follow_their_occurrence_without_a_b
     for (hit, at, z) in [
         (crate::viewport::Hit::Axis { name: "MovingAxis".into() }, Vec3::new(40.0, 10.0, 0.0), Vec3::Y),
         (crate::viewport::Hit::Plane { name: "MovingPlane".into(), point: Vec3::ZERO }, Vec3::new(40.0, 10.0, 0.0), Vec3::X),
-        (crate::viewport::Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::ZERO }, Vec3::new(40.0, 15.0, 0.0), Vec3::Y),
+        (
+            crate::viewport::Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None },
+            Vec3::new(40.0, 15.0, 0.0),
+            Vec3::Y,
+        ),
     ] {
         let marker = review_alignment_marker(&mut app, hit).expect("a valid helper has an alignment marker");
         let expected = solidcraft_engine::doc::apply_point(&shown, at);
@@ -3796,4 +5012,320 @@ fn a_mistyped_dynamics_value_is_refused_with_a_message() {
         }
         assert!(apply_commands(&app, &d).is_err(), "{typed}");
     }
+}
+
+/// #22615: Joint Origin dialog's Between Two Faces mode picks two planar faces and an optional
+/// snap reference, creating a persistent `Snap::BetweenFaces` with `snap: Some(_)`.
+#[test]
+fn joint_origin_dialog_between_two_faces_mode_with_snap() {
+    let mut app = two_boxes();
+    app.start("joint.origin");
+    let mut d = app.dialog.take().unwrap();
+    let Kind::Assembly(Asm::JointOrigin { between_faces, name, .. }) = &mut d.kind else {
+        panic!("not JointOrigin");
+    };
+    *between_faces = true;
+    *name = "MidA".into();
+    sync_joint_origin_inputs(&app, true, &mut d.inputs, &mut d.active);
+    assert_eq!(d.inputs.len(), 3);
+    assert_eq!(d.inputs[0].accept, PLANAR_FACES);
+    assert_eq!(d.inputs[1].accept, PLANAR_FACES);
+    assert_eq!(d.inputs[2].accept, SNAPS);
+
+    // Pick left face (x = 0) and right face (x = 20) of A, plus top face (z = 10) as snap.
+    d.inputs[0].items.push(face_sel(&app.session, Vec3::new(0.0, 10.0, 5.0)).unwrap());
+    d.inputs[1].items.push(face_sel(&app.session, Vec3::new(20.0, 10.0, 5.0)).unwrap());
+    d.inputs[2].items.push(face_sel(&app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap());
+
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds[0].0, "joint.origin");
+    assert!(cmds[0].1["faces"].is_array(), "{cmds:?}");
+    assert!(cmds[0].1["snap"].is_object(), "{cmds:?}");
+    for (id, p) in cmds {
+        app.run(&id, p).unwrap();
+    }
+    let made = app.session.doc.assembly.origins.iter().find(|o| o.name == "MidA").unwrap();
+    assert!(matches!(made.origin.snap, Snap::BetweenFaces { snap: Some(_), .. }), "{:?}", made.origin.snap);
+    let m = app.session.doc.origin_world(&app.session.model.state(), &made.origin).unwrap();
+    let at = solidcraft_engine::doc::apply_point(&m, Vec3::ZERO);
+    assert!(at.dist(Vec3::new(10.0, 10.0, 10.0)) < 1e-6, "{at:?}");
+}
+
+/// #22615: Joint dialog's Between Two Faces side mode creates a joint with `faces` + `snap`, and
+/// Edit Joint reloads both faces and the snap while preserving the origin on offset-only edits.
+#[test]
+fn joint_dialog_between_two_faces_create_and_edit_roundtrip() {
+    let mut app = two_boxes();
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+        let was = f.between_faces;
+        f.between_faces[0] = true;
+        sync_joint_side_inputs(&app, was, f, &mut d.inputs, &mut d.active);
+        assert_eq!(f.alignment_base(), 4);
+    }
+    assert_eq!(d.inputs.len(), 6);
+    // Side 1 (A): x = 0 and x = 20 faces + top face snap; Side 2 (B): bottom face at z = 0.
+    d.inputs[0].items.push(face_sel(&app.session, Vec3::new(0.0, 10.0, 5.0)).unwrap());
+    d.inputs[1].items.push(face_sel(&app.session, Vec3::new(20.0, 10.0, 5.0)).unwrap());
+    d.inputs[2].items.push(face_sel(&app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap());
+    d.inputs[3].items.push(face_sel(&app.session, Vec3::new(40.0, 10.0, 0.0)).unwrap());
+
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds[0].0, "joint.create");
+    assert!(cmds[0].1["a"]["faces"].is_array(), "{cmds:?}");
+    assert!(cmds[0].1["a"]["snap"].is_object(), "{cmds:?}");
+    for (id, p) in cmds {
+        app.run(&id, p).unwrap();
+    }
+    let id = app.session.doc.assembly.joints[0].id;
+    let mut edit = edit_joint(&app, id).unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &mut edit.kind else { panic!("not Joint") };
+    assert_eq!(f.between_faces, [true, false]);
+    assert_eq!(edit.inputs.len(), 6);
+    assert_eq!(edit.inputs[0].items.len(), 1);
+    assert_eq!(edit.inputs[1].items.len(), 1);
+    assert_eq!(edit.inputs[2].items.len(), 1);
+    // Changing only offset does not resend `a`, preserving the saved BetweenFaces origin.
+    f.offset[2] = "5 mm".into();
+    let edit_cmds = apply_commands(&app, &edit).unwrap();
+    assert_eq!(edit_cmds[0].0, "joint.edit");
+    assert!(edit_cmds[0].1.get("a").is_none(), "{edit_cmds:?}");
+    assert_eq!(edit_cmds[0].1["offset"], json!("5 mm"));
+}
+
+/// A 20 mm cube jointed face to face onto a grounded 100 x 100 x 10 plate (the case in #23822).
+fn cube_on_plate() -> SolveApp {
+    let mut s = Session::default();
+    for (name, size, corner, grounded) in [("Base", [100, 100, 10], [0, 0, 0], true), ("Block", [20, 20, 20], [200, 0, 0], false)] {
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": name, "activate": true, "grounded": grounded})).unwrap();
+        s.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner})).unwrap();
+    }
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    SolveApp::new(s, Services::default())
+}
+
+/// Offset X and Offset Y in the Joint dialog move the part along world X and Y: on a cube
+/// jointed onto a plate, Offset X = 10 mm puts the cube 10 mm along +X, not along Y (#23822).
+#[test]
+fn joint_offset_x_and_y_move_the_part_along_world_x_and_y() {
+    for (offset, expected) in [(["0", "0"], [50.0, 50.0]), (["10 mm", "0"], [60.0, 50.0]), (["0", "10 mm"], [50.0, 60.0])] {
+        let mut app = cube_on_plate();
+        app.start("joint.create");
+        let mut d = app.dialog.clone().unwrap();
+        // Component 1: the cube's bottom face; component 2: the plate's top face.
+        for at in [Vec3::new(210.0, 10.0, 0.0), Vec3::new(50.0, 50.0, 10.0)] {
+            d.pick(&app.session, face_sel(&app.session, at).unwrap());
+        }
+        let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("joint form") };
+        f.kind = 0; // rigid
+        f.offset[0] = offset[0].into();
+        f.offset[1] = offset[1].into();
+        for (id, p) in apply_commands(&app, &d).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let b = occurrence_bounds(&app.session, &[occ(&app, "Block")]);
+        let centre = [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0];
+        assert!(
+            (centre[0] - expected[0]).abs() < 1e-6 && (centre[1] - expected[1]).abs() < 1e-6 && (b.min.z - 10.0).abs() < 1e-6,
+            "Offset X {}, Offset Y {}: the cube's centre is at x {:.3}, y {:.3} (bottom z {:.3}), expected x {}, y {} on the plate",
+            offset[0],
+            offset[1],
+            centre[0],
+            centre[1],
+            b.min.z,
+            expected[0],
+            expected[1]
+        );
+    }
+}
+
+/// Edit Joint shows a joint's lateral offsets along world X and Y as they were typed, sends
+/// nothing for them when they are left as shown, and moves the part along world X when Offset X
+/// changes (#23822).
+#[test]
+fn edit_joint_shows_and_sends_offsets_along_world_x_and_y() {
+    let mut app = cube_on_plate();
+    app.start("joint.create");
+    let mut d = app.dialog.clone().unwrap();
+    for at in [Vec3::new(210.0, 10.0, 0.0), Vec3::new(50.0, 50.0, 10.0)] {
+        d.pick(&app.session, face_sel(&app.session, at).unwrap());
+    }
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("joint form") };
+    f.offset[0] = "10 mm".into();
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let joint = &app.session.doc.assembly.joints[0];
+    assert!(matches!(joint.a.snap, Snap::FaceCenter { .. }), "component 1 stays on its face: {:?}", joint.a.snap);
+    let id = joint.id;
+    let mut edit = edit_joint(&app, id).unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &mut edit.kind else { panic!("joint form") };
+    let value = |t: &str| crate::length_input::eval(&app.session.doc, t, ValueKind::Length).unwrap();
+    assert!((value(&f.offset[0]) - 10.0).abs() < 1e-9 && value(&f.offset[1]).abs() < 1e-9, "shown {:?}", f.offset);
+    let p = apply_commands(&app, &edit).unwrap()[0].1.clone();
+    assert!(p.get("offset_x").is_none() && p.get("offset_y").is_none(), "offsets left as shown aren't sent: {p}");
+    let Kind::Assembly(Asm::Joint(f)) = &mut edit.kind else { panic!("joint form") };
+    f.offset[0] = "25 mm".into();
+    for (id, p) in apply_commands(&app, &edit).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let b = occurrence_bounds(&app.session, &[occ(&app, "Block")]);
+    let centre = [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0];
+    assert!((centre[0] - 75.0).abs() < 1e-6 && (centre[1] - 50.0).abs() < 1e-6, "the cube's centre is at {centre:?}");
+}
+
+/// On a part turned 45 degrees about Z, each of the joint's axes mixes world X and Y: an offset
+/// typed as an expression is sent as that mix of expressions, worth the mapped value, so the
+/// joint still follows its parameter (#23822).
+#[test]
+fn offsets_typed_as_expressions_stay_expressions_on_a_turned_part() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("parameters.add", json!({"name": "gap", "expression": "4 mm"})).unwrap();
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let turned = [[h, h, 0.0, 0.0], [-h, h, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let m = offset_map(&turned, 1.0).unwrap();
+    let sent = frame_offsets(&m, ["gap", "0 mm"], [4.0, 0.0]);
+    for (r, value) in sent.iter().enumerate() {
+        let text = value.as_str().unwrap_or_else(|| panic!("an expression, not {value}"));
+        assert!(text.contains("gap"), "{text}");
+        let worth = crate::length_input::eval(&app.session.doc, text, ValueKind::Length).unwrap();
+        assert!((worth - m[r][0] * 4.0).abs() < 1e-9, "{text} is {worth}");
+    }
+    // Plain numbers still go as values, and a swap of world axes keeps the text as typed.
+    assert_eq!(frame_offsets(&m, ["4 mm", "0"], [4.0, 0.0])[0], json!(m[0][0] * 4.0));
+    let up = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    assert_eq!(frame_offsets(&offset_map(&up, 1.0).unwrap(), ["gap", "0"], [4.0, 0.0]), [json!(0.0), json!("gap")]);
+}
+
+#[test]
+fn edit_joint_keep_in_place_defaults_off_and_emits_keep_in_place_when_enabled() {
+    let mut app = cube_on_plate();
+    app.start("joint.create");
+    let mut d = app.dialog.clone().unwrap();
+    for at in [Vec3::new(210.0, 10.0, 0.0), Vec3::new(50.0, 50.0, 10.0)] {
+        d.pick(&app.session, face_sel(&app.session, at).unwrap());
+    }
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let joint_id = app.session.doc.assembly.joints[0].id;
+    let block_occ = occ(&app, "Block");
+    let before_world = solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, block_occ);
+
+    let mut edit = edit_joint(&app, joint_id).unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &edit.kind else { panic!("joint form") };
+    assert!(!f.keep_in_place, "keep_in_place must default to off");
+    let default_cmds = apply_commands(&app, &edit).unwrap();
+    assert_eq!(default_cmds[0].0, "joint.edit");
+    assert!(default_cmds[0].1.get("keep_in_place").is_none(), "keep_in_place is omitted when unchecked: {}", default_cmds[0].1);
+
+    // Re-pick Component 1 (side a) to Block's top face with keep_in_place enabled.
+    let top_sel = face_sel(&app.session, Vec3::new(50.0, 50.0, 30.0)).unwrap();
+    edit.inputs[0].items = vec![top_sel];
+    let Kind::Assembly(Asm::Joint(f)) = &mut edit.kind else { panic!("joint form") };
+    f.keep_in_place = true;
+    let keep_cmds = apply_commands(&app, &edit).unwrap();
+    assert_eq!(keep_cmds[0].0, "joint.edit");
+    let params = &keep_cmds[0].1;
+    assert_eq!(params["keep_in_place"], json!(true), "{params}");
+    for conflicting in ["offset", "offset_x", "offset_y", "angle", "flip"] {
+        assert!(params.get(conflicting).is_none(), "conflicting {conflicting} must not be emitted with keep_in_place: {params}");
+    }
+
+    for (id, p) in keep_cmds {
+        app.run(&id, p).unwrap();
+    }
+    let after_world = solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, block_occ);
+    let (dt, da) = solidcraft_engine::doc::joints::transform_mismatch(&before_world, &after_world);
+    assert!(dt < 1e-6 && da < 1e-8, "Block moved by ({dt}, {da})");
+}
+
+/// Hovering a filled single-pick field in Edit Joint (such as Component 1 whose body/face label is
+/// truncated in the narrow control column) shows the full picked label in the hover tooltip and
+/// highlights that face in the viewport without triggering transient alignment preview (#25363).
+#[test]
+fn joint_dialog_hover_shows_full_face_label_and_highlights_face() {
+    let mut h = crate::scenario::Harness::new();
+    let c1 = h.app.run("component.create", json!({"name": "OuterHousing"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": c1})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "OuterHousingBody"})).unwrap();
+    let c2 = h.app.run("component.create", json!({"name": "MotorBracket"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": c2})).unwrap();
+    h.app.run("solid.box", json!({"corner": [60, 0, 0], "length": 30, "width": 25, "height": 15, "body_name": "MotorBracketBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let face1 = face_sel(&h.app.session, Vec3::new(20.0, 15.0, 20.0)).expect("OuterHousingBody top face");
+    let face2 = face_sel(&h.app.session, Vec3::new(75.0, 12.5, 15.0)).expect("MotorBracketBody top face");
+    h.app.start("joint.create");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.pick(&h.app.session, face1.clone());
+    d.pick(&h.app.session, face2);
+    for (id, p) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&id, p).unwrap();
+    }
+    let joint_id = h.app.session.doc.assembly.joints[0].id;
+    h.app.dialog = edit_joint(&h.app, joint_id);
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    h.frames(3);
+
+    let full_label = {
+        let d = h.app.dialog.as_ref().unwrap();
+        let item = d.inputs[0].items.first().expect("Component 1 face pick");
+        crate::dialogs::selection_label(&h.app.session, h.app.preferences.origin_plane_names, d, &d.inputs[0], item)
+    };
+    assert!(full_label.starts_with("OuterHousingBody"), "expected long face label, got {full_label}");
+
+    // The narrow chip clips the long body/face label.
+    let mut elided_in_chip = false;
+    for shape in &h.shapes {
+        crate::test_support::each_shape(&shape.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                elided_in_chip |= text.galley.text() == full_label && text.galley.elided;
+            }
+        });
+    }
+    assert!(elided_in_chip, "Component 1 label should be elided in the narrow dialog field: {full_label}");
+
+    // Hover over the text portion of Component 1 (left of the Clear button).
+    let rect = crate::scenario::rect_of("dialog:field:Component 1").expect("Component 1 field rect");
+    let hover_at = egui::pos2(rect.left() + 16.0, rect.center().y);
+    h.frame_with(vec![egui::Event::PointerMoved(hover_at)]);
+    h.frames(4);
+
+    let mut full_in_tooltip = false;
+    let mut painted = Vec::new();
+    for shape in &h.shapes {
+        crate::test_support::each_shape(&shape.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                let shown = text.galley.text();
+                if shown.contains("OuterHousing") || shown.contains("click") {
+                    painted.push((shown.to_string(), text.galley.elided));
+                }
+                full_in_tooltip |= shown.starts_with(&full_label) && shown.contains('\n') && !text.galley.elided;
+            }
+        });
+    }
+    assert!(
+        full_in_tooltip,
+        "hovering Component 1 must paint the full untruncated label `{full_label}` in its tooltip; rect={rect:?}, hover_at={hover_at:?}, list_hover={:?}, painted={painted:?}",
+        h.app.dialog.as_ref().unwrap().list_hover
+    );
+
+    let expected_pick = h.app.dialog.as_ref().unwrap().inputs[0].items[0].clone();
+    assert_eq!(h.app.dialog.as_ref().unwrap().list_hover, Some((0, expected_pick)), "hovering Component 1 must light up its face in the viewport");
+
+    // While hovering a dialog selection field, alignment hover preview must stay off.
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.active = 2;
+        if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+            f.preview_alignment_on_hover = true;
+        }
+    }
+    assert!(alignment_hover_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_none());
+
+    // Moving the pointer off the chip clears the viewport highlight.
+    h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(20.0, 20.0))]);
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().list_hover, None);
 }

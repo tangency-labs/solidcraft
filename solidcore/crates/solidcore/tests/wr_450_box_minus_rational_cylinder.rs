@@ -3,11 +3,9 @@
 //! four spans each. Splitting a face copies its surface for the new face with
 //! `SmBSplineSurface::CopyAndAddAnalytics`; upstream's copy is the recognised analytic
 //! cylinder in its own parameterization, so the kept UV trims point off their edges and
-//! the edges grow their tolerances to cover it. With
-//! `Kernel::fixes.analytic_copy_keeps_parameterization` the copy stays exact where the
-//! analytic form differs. Without it, the split drops the moved edge uses' trims, which
-//! no longer lie on the new face's surface, to be made again on it (WR-361), so the
-//! result is valid either way.
+//! the edges grow their tolerances to cover it. The copy now stays exact where the
+//! analytic form differs (the flag `analytic_copy_keeps_parameterization` was retired
+//! into this behaviour), so the moved edge uses keep trims that lie on their edges.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -19,6 +17,7 @@ use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::curve::curve::Curve;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::p1::BSplineCurveForm;
 use solidcore::primitive::api_curves::{create_canonical_curve, CanonicalCurveParams};
@@ -94,45 +93,41 @@ fn volume(k: &Kernel, b: &mut Brep) -> f64 {
 /// The box (-14, 0, -14)-(14, 20, 14) less the disc y >= 50 - sqrt(1600 - x^2), over
 /// its 28 of z: 28 * 20 * 28 - 28 * (integral of sqrt(1600 - x^2) - 30 over -14..14).
 fn closed_form() -> f64 {
-    let circle = 14.0 * 1404.0_f64.sqrt() + 1600.0 * 0.35_f64.asin();
+    let circle = 14.0 * 1404.0_f64.sqrt() + 1600.0 * det::asin(0.35_f64);
     28.0 * 20.0 * 28.0 - 28.0 * (circle - 30.0 * 28.0)
 }
 
 #[test]
 fn wr_450_box_minus_rational_cylinder_is_valid() {
     let want = closed_form();
-    for fix in [false, true] {
-        let mut k = Kernel::default();
-        k.fixes.analytic_copy_keeps_parameterization = fix;
-        let cylinder = rational_cylinder(&mut k);
-        let block = create_box(&mut k, Point3::new(-14.0, 0.0, -14.0), 28.0, 20.0, 28.0).unwrap();
-        let mut r = boolean_difference(&mut k, block, cylinder).unwrap();
+    let mut k = Kernel::default();
+    let cylinder = rational_cylinder(&mut k);
+    let block = create_box(&mut k, Point3::new(-14.0, 0.0, -14.0), 28.0, 20.0, 28.0).unwrap();
+    let mut r = boolean_difference(&mut k, block, cylinder).unwrap();
 
-        // six faces and the closed-form volume either way: with the fix the split faces
-        // keep the exact surface; without it their trims are made again on the analytic
-        // copy (until WR-361's split dropped them, the edges carried tolerances up to
-        // 0.78 to cover trims that pointed off them, and the body was invalid)
-        assert_eq!(r.face_list().len(), 6, "fix {fix}");
-        let got = volume(&k, &mut r);
-        assert!(
-            (got - want).abs() <= 1e-6 * want,
-            "fix {fix}: volume {got}, closed form {want}"
-        );
+    // six faces and the closed-form volume: the split faces keep the exact surface
+    // (upstream's analytic copy left trims that pointed off their edges, which carried
+    // tolerances up to 0.78 to cover them, and the body was invalid)
+    assert_eq!(r.face_list().len(), 6);
+    let got = volume(&k, &mut r);
+    assert!(
+        (got - want).abs() <= 1e-6 * want,
+        "volume {got}, closed form {want}"
+    );
 
-        let worst_edge = r
-            .edge_list()
-            .iter()
-            .map(|&e| edge::tolerance(&r, e).unwrap())
-            .fold(0.0, f64::max);
-        let check = check_brep(&mut k, &mut r, CheckLevel::Level2).unwrap();
-        eprintln!(
-            "fix {fix}: volume {got}, worst edge tolerance {worst_edge}, body {}, {:?}",
-            r.tolerance(),
-            check.lines()
-        );
-        // the trims lie on their edges
-        assert!(worst_edge <= r.tolerance(), "fix {fix}: {worst_edge}");
-        assert!(check.is_valid(), "fix {fix}: {:?}", check.lines());
-        assert_eq!(check.assert_valid, Some(true), "fix {fix}");
-    }
+    let worst_edge = r
+        .edge_list()
+        .iter()
+        .map(|&e| edge::tolerance(&r, e).unwrap())
+        .fold(0.0, f64::max);
+    let check = check_brep(&mut k, &mut r, CheckLevel::Level2).unwrap();
+    eprintln!(
+        "volume {got}, worst edge tolerance {worst_edge}, body {}, {:?}",
+        r.tolerance(),
+        check.lines()
+    );
+    // the trims lie on their edges
+    assert!(worst_edge <= r.tolerance(), "{worst_edge}");
+    assert!(check.is_valid(), "{:?}", check.lines());
+    assert_eq!(check.assert_valid, Some(true));
 }

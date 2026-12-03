@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::SurfaceRuledParams;
 use crate::Session;
@@ -27,6 +28,7 @@ fn schemas_and_the_key_check_agree() {
             "mode",
             "name",
             "participants",
+            "stays_surface",
         ],
     );
 }

@@ -2,6 +2,11 @@ newer_file_feature
 frame_end_cap
   moves: ends[0].plane.axis_dir[0], ends[0].plane.axis_dir[1], ends[0].plane.axis_origin[0], ends[0].plane.axis_origin[1], ends[0].plane.axis_origin[2]
 frame_member_turn
+form
+  moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2]
+dogbone
+  moves: along[0], along[2], edges[0][0], edges[0][1], edges[0][2], faces[0][0], faces[0][1], faces[0][2]
+  face points: [0, 0, 0]
 frame_gusset
   moves: supports[0].plane.axis_dir[0], supports[0].plane.axis_dir[1], supports[0].plane.axis_origin[0], supports[0].plane.axis_origin[1], supports[0].plane.axis_origin[2], supports[1].plane.axis_dir[0], supports[1].plane.axis_dir[1], supports[1].plane.axis_origin[0], supports[1].plane.axis_origin[1], supports[1].plane.axis_origin[2]
 body_transfer
@@ -31,6 +36,8 @@ fillet_spline
   moves: edges[0][0], edges[0][1], edges[0][2], style.start[0], style.start[1], style.start[2]
 chamfer
   moves: edges[0][0], edges[0][1], edges[0][2]
+vertex_chamfer
+  moves: vertices[0][0], vertices[0][1], vertices[0][2]
 box
   moves: corner[0], corner[1], corner[2]
   placement: box.x, box.y, box.z
@@ -49,7 +56,11 @@ torus
 cone
   moves: axis[0], axis[2], base[0], base[1], base[2]
   placement: cone.x, cone.y, cone.z
+cone_references
+  moves: axis[0], axis[2], base[0], base[1], base[2], references[0].edge[0], references[0].edge[1], references[0].edge[2], references[1].edge[0], references[1].edge[1], references[1].edge[2]
+  placement: 0, 0, 0
 combine
+finger_joint
 pattern_rectangular
   moves: pattern.dir1[0], pattern.dir1[1], pattern.dir2[1], pattern.dir2[2]
 pattern_circular
@@ -73,9 +84,15 @@ hole_countersink
 hole_references
   moves: direction[0], direction[2], position[0], position[1], position[2], references[0].edge[0], references[0].edge[1], references[0].edge[2], references[1].edge[0], references[1].edge[1], references[1].edge[2]
   face points: [0, 0, 0]
+hole_hardware
+  moves: direction[0], direction[2], position[0], position[1], position[2]
+  face points: [0, 0, 0]
 thread
   moves: face[0], face[1], face[2]
   face points: [0, 0, 0]
+shaft_spline
+  moves: bore[0], bore[1], bore[2], bore_start[0], bore_start[1], bore_start[2], shaft[0], shaft[1], shaft[2], shaft_start[0], shaft_start[1], shaft_start[2]
+  face points: [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]
 loft
   profiles: 4 all, 5 all
 sweep
@@ -85,6 +102,9 @@ sweep_options
   profiles: 1 all
 shell
   moves: faces[0][0], faces[0][1], faces[0][2]
+  face points: [0, 0, 0]
+dome
+  moves: face[0], face[1], face[2]
   face points: [0, 0, 0]
 draft
   moves: faces[0][0], faces[0][1], faces[0][2], neutral.axis_dir[0], neutral.axis_dir[1], neutral.axis_origin[0], neutral.axis_origin[1], neutral.axis_origin[2], pull[0], pull[2]
@@ -105,13 +125,17 @@ construction_point_planes
 construction_point_along
   moves: def.path.at[0], def.path.at[1], def.path.at[2]
 split_face
-  moves: faces[0][0], faces[0][1], faces[0][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2], tool.point[0], tool.point[1], tool.point[2]
+  moves: direction[0], direction[1], direction[2], faces[0][0], faces[0][1], faces[0][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2], tool.point[0], tool.point[1], tool.point[2]
   face points: [0, 0, 0]
 scale
   moves: origin[0], origin[1], origin[2]
 offset_face
   moves: faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
+transform_face
+  moves: face[0], face[1], face[2], origin[0], origin[1], origin[2], rotate_axis[0], rotate_axis[2], translate[0], translate[1], translate[2]
+  face points: [0, 0, 0]
+  placement: 8, 8.5, 8.25
 delete_face
   moves: faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
@@ -121,6 +145,7 @@ frame_member
   moves: pairs[0].b.at[0], pairs[0].b.at[1], pairs[0].b.at[2]
 frame_member_sketch
   profiles: 2 all
+frame_cope
 frame_trim
   moves: to[1].plane.axis_dir[0], to[1].plane.axis_dir[1], to[1].plane.axis_origin[0], to[1].plane.axis_origin[1], to[1].plane.axis_origin[2]
 frame_plate
@@ -145,11 +170,16 @@ cell_grid
   moves: anchor[0], anchor[1], anchor[2]
   profiles: 1 indices
   placement: cell_grid.x, cell_grid.y, cell_grid.z
+tab_slot
+  moves: tab_plates[0].near[0], tab_plates[0].near[1], tab_plates[0].near[2]
 sheet_base
   profiles: 1 all
 sheet_contour
 sheet_flange
   moves: edges[0].point[0], edges[0].point[1], edges[0].point[2], edges[1].point[0], edges[1].point[1], edges[1].point[2]
+sheet_flange_with_corners
+  moves: edges[0].point[0], edges[0].point[1], edges[0].point[2], edges[1].point[0], edges[1].point[1], edges[1].point[2]
+sheet_corner_join
 sheet_hem
   moves: edges[0][0], edges[0][1], edges[0][2]
 sheet_perforate
@@ -160,6 +190,7 @@ sheet_path
   moves: edge[0], edge[1], edge[2]
 sheet_tab
   profiles: 1 all
+sheet_bead
 sheet_unfold
 sheet_convert
   moves: bends[0][0], bends[0][1], bends[0][2], engrave[0][0], engrave[0][1], engrave[0][2], face[0], face[1], face[2]
@@ -203,6 +234,15 @@ surface_blend
 surface_offset
   moves: faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
+surface_midsurface
+  moves: faces[0][0], faces[0][1], faces[0][2], faces[1][0], faces[1][1], faces[1][2]
+  face points: [0, 0, 0], [0, 0, 0]
+surface_fillet
+  moves: a.point[0], a.point[1], a.point[2], b.point[0], b.point[1], b.point[2]
+  face points: [0, 0, 0], [0, 0, 0]
+surface_chamfer
+  moves: a.point[0], a.point[1], a.point[2], b.point[0], b.point[1], b.point[2]
+  face points: [0, 0, 0], [0, 0, 0]
 surface_blend
   moves: align[0][0], align[0][1], align[0][2], align[1][0], align[1][1], align[1][2], from.edges[0][0], from.edges[0][1], from.edges[0][2], seam[0][0], seam[0][1], seam[0][2], seam[1][0], seam[1][1], seam[1][2], to.edges[0][0], to.edges[0][1], to.edges[0][2]
 surface_boundary
@@ -213,6 +253,9 @@ surface_match
   face points: [0, 0, 0]
 surface_fair
   moves: faces[0][0], faces[0][1], faces[0][2]
+  face points: [0, 0, 0]
+surface_morph
+  moves: base_face[0], base_face[1], base_face[2], control_face[0], control_face[1], control_face[2], faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
 unstitch
   moves: faces[0][0], faces[0][1], faces[0][2]
@@ -227,6 +270,8 @@ surface_extend_to_plane
   moves: edges[0][0], edges[0][1], edges[0][2], up_to.plane.axis_dir[0], up_to.plane.axis_dir[1], up_to.plane.axis_origin[0], up_to.plane.axis_origin[1], up_to.plane.axis_origin[2]
 surface_extend_to_face
   moves: edges[0][0], edges[0][1], edges[0][2], up_to.face.point[0], up_to.face.point[1], up_to.face.point[2]
+surface_extend_law
+  moves: edges[0][0], edges[0][1], edges[0][2]
 surface_ruled
   moves: direction[0], direction[2], edges[0][0], edges[0][1], edges[0][2], face[1], face[2]
   face points: [1, 0, 0]
@@ -238,6 +283,8 @@ surface_trim_mutual
   moves: keep[0], keep[1], keep[2], keep_with[0][0], keep_with[0][1], keep_with[0][2], keep_with[1][0], keep_with[1][1], keep_with[1][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
 move
   moves: rotate_axis[1], rotate_axis[2]
+capture_position
+  placement: capture.ox, capture.oy, capture.oz
 import
 mesh_convert
 mesh_reduce

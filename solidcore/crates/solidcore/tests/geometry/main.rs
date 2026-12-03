@@ -19,8 +19,12 @@ mod adv_surface_intersector_get_tree;
 mod arena_uv_trim_owner;
 #[path = "../assert_valid_level0_helpers.rs"]
 mod assert_valid_level0_helpers;
+#[path = "../axial_common_axis.rs"]
+mod axial_common_axis;
 #[path = "../brep_query_cache_lifetime.rs"]
 mod brep_query_cache_lifetime;
+#[path = "../check_memo_incremental.rs"]
+mod check_memo_incremental;
 #[path = "../constructed_transforms.rs"]
 mod constructed_transforms;
 #[path = "../contact_between_bodies.rs"]
@@ -91,6 +95,8 @@ mod issue_16669_pole_trace_span_certified;
 mod issue_1672_torus_minus_z;
 #[path = "../issue_16735_trims_past_domain.rs"]
 mod issue_16735_trims_past_domain;
+#[path = "../issue_17062_ellipse_rounding_only_interval.rs"]
+mod issue_17062_ellipse_rounding_only_interval;
 #[path = "../issue_1767_bspline_surface_part.rs"]
 mod issue_1767_bspline_surface_part;
 #[path = "../issue_1799_tight_box_divides_at_knots.rs"]
@@ -171,6 +177,8 @@ mod public_copy_transforms;
 mod public_scale_ownership;
 #[path = "../query_normal_definition.rs"]
 mod query_normal_definition;
+#[path = "../recognise_analytic.rs"]
+mod recognise_analytic;
 #[path = "../section_frames.rs"]
 mod section_frames;
 #[path = "../sphere_drop_spans_certified.rs"]
@@ -179,6 +187,8 @@ mod sphere_drop_spans_certified;
 mod subdivide_face_v_knots;
 #[path = "../tangent_edge.rs"]
 mod tangent_edge;
+#[path = "../tight_box_planar_face_edges.rs"]
+mod tight_box_planar_face_edges;
 #[path = "../trim_boundary_seam_wrap.rs"]
 mod trim_boundary_seam_wrap;
 #[path = "../ub_285_nurb_fillet_shell.rs"]
@@ -187,6 +197,8 @@ mod ub_285_nurb_fillet_shell;
 mod unstitch_faces;
 #[path = "../uv_trim_owner_default_naming.rs"]
 mod uv_trim_owner_default_naming;
+#[path = "../vertex_chamfer_plan.rs"]
+mod vertex_chamfer_plan;
 #[path = "../wr211_ellipse_step_interval_full_turn.rs"]
 mod wr211_ellipse_step_interval_full_turn;
 #[path = "../wr263_public_uv_domain_failed_trim_evaluation.rs"]
@@ -233,3 +245,82 @@ mod wr_614_coincident_strip_crossing;
 mod wr_647_concentric_arcs_nearest_point;
 #[path = "../wr_80_ssi_empty_trace_not_reversed.rs"]
 mod wr_80_ssi_empty_trace_not_reversed;
+
+#[test]
+fn endpoint_incidence_preserves_tolerance_and_distinct_edge_degree() {
+    use solidcore::geom::endpoint_incidence::EndpointIncidence2;
+    use solidcore::math::Vec2;
+    let p = |x, y| Vec2::new(x, y);
+    let edge = |id, point| (id, [point, point]);
+    // Negative and positive cells meet across zero. Coincidence is inclusive,
+    // but not transitive: the third edge is near the second, not the query.
+    let index = EndpointIncidence2::new(
+        [
+            edge(7, p(-0.5, 0.)),
+            edge(8, p(0.5, 0.)),
+            edge(9, p(1.5, 0.)),
+        ],
+        1.,
+    );
+    assert_eq!(index.degree_two(p(-0.5, 0.)), Some([7, 8]));
+    assert_eq!(index.degree_two(p(0.5, 0.)), None); // Three distinct edges.
+    assert_eq!(index.degree_two(p(10., 0.)), None); // No edges.
+    assert_eq!(index.degree_two(p(-1.5, 0.)), None); // One edge, two ends.
+
+    // Sharing a cell does not imply coincidence: its diagonal is longer than
+    // the tolerance. Closed edges still count once at the query.
+    let index = EndpointIncidence2::new(
+        [
+            edge(1, p(0., 0.)),
+            edge(2, p(0.5, 0.)),
+            edge(3, p(0.9, 0.9)),
+        ],
+        1.,
+    );
+    assert_eq!(index.degree_two(p(0., 0.)), Some([1, 2]));
+
+    // Keep hypot semantics: squared distance would underflow to zero here.
+    let index =
+        EndpointIncidence2::new([edge(1, p(0., 0.)), edge(2, p(0.8e-200, 0.8e-200))], 1e-200);
+    assert_eq!(index.degree_two(p(0., 0.)), None);
+}
+
+#[test]
+fn endpoint_incidence_matches_pairwise_distance_queries() {
+    use solidcore::geom::endpoint_incidence::EndpointIncidence2;
+    use solidcore::math::Vec2;
+    // Distinct labelled edges with nearby endpoints.
+    // Check the index against the original scan, including grid boundaries.
+    let edges: Vec<_> = (0..1200)
+        .map(|i| {
+            let a = Vec2::new((i % 40) as f64 * 2. - 40., (i / 40) as f64 * 4. - 60.);
+            (i, [a, Vec2::new(a.x + 0.75, a.y + 0.25)])
+        })
+        .collect();
+    let index = EndpointIncidence2::new(edges.iter().copied(), 1.);
+    for (_, endpoints) in &edges {
+        for point in endpoints {
+            for offset in [-1., -0.25, 0., 0.25, 1.] {
+                let point = Vec2::new(point.x + offset, point.y);
+                let expected: Vec<_> = edges
+                    .iter()
+                    .filter(|(_, ends)| {
+                        ends.iter().any(|p| {
+                            solidcore::math::det::hypot(p.x - point.x, p.y - point.y) <= 1.
+                        })
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                let actual = index.degree_two(point).map(|mut ids| {
+                    ids.sort_unstable();
+                    ids
+                });
+                let expected = match expected.as_slice() {
+                    &[a, b] => Some([a, b]),
+                    _ => None,
+                };
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}

@@ -58,9 +58,9 @@ impl Blend {
     }
 }
 
-/// How two constant rounds of one radius turn round a sharp, straight, convex side edge square to
-/// both on a plane (the rounds along a boss's base, at its upright edges): the turn of
-/// [`Brep::blend_dropping`]'s rounds ([`Blend::Round`] only).
+/// How two rounds turn where they meet at a sharp side edge on a face they share (the rounds along
+/// a boss's base, at its upright edges): the turn of [`Brep::blend_dropping`]'s rounds.
+/// [`Turn::Swept`] is for [`Blend::Round`] only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Turn {
     /// The rounds run on to where they cross and meet in a mitre, the plane section of the two.
@@ -70,6 +70,10 @@ pub enum Turn {
     /// revolved about the side edge, an exact torus tangent to both rounds. A corner where this
     /// is not built is [`Error::TurnRefused`].
     Swept,
+    /// Each turn [`Turn::Swept`] where it is built and [`Turn::Mitre`] where it is not, decided
+    /// per corner before anything is built: never refused where a mitre is made. Chamfers are
+    /// mitred.
+    Auto,
 }
 
 impl Turn {
@@ -78,6 +82,7 @@ impl Turn {
         match self {
             Turn::Mitre => "mitre",
             Turn::Swept => "swept",
+            Turn::Auto => "auto",
         }
     }
 }
@@ -96,6 +101,15 @@ pub const MAX_UNION_BREPS: usize = 100_000;
 
 /// Most points one selection may hold.
 pub const MAX_POINTS: usize = 4096;
+
+/// A resolved face in the body's native face list, and the point and reach that selected it.
+/// Keeping the resolved index avoids picking a different piece at a shared edge.
+#[derive(Clone, Copy, Debug)]
+pub struct PickedFace {
+    pub index: usize,
+    pub at: [f64; 3],
+    pub tolerance: f64,
+}
 
 /// One edge round an opened corner's hole ([`Brep::blend_setback_open`]): its index in the
 /// sheet's edge order, the face beside it in its face order, and whether that face, run
@@ -124,6 +138,37 @@ impl Brep {
         r
     }
 
+    /// [`Brep::boolean`] of `self` tagged as operand 0 and `other` as operand 1
+    /// ([`Brep::tagged`]), the result's [`Brep::history`] naming them: the same result as
+    /// `self.tagged(0)?.boolean(&other.tagged(1)?, op)`, with one copy of each operand fewer.
+    pub fn boolean_tagged(&self, other: &Brep, op: BooleanOp) -> Result<Option<Brep>> {
+        let r = core::boolean::boolean_tagged(self.core(), other.core(), op).map(|r| r.map(Brep::made_core));
+        trace::maybe("boolean_tagged", &[self, other], &r, || json!({"op": op.word()}));
+        r
+    }
+
+    /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
+    /// who never reads it again (`Err`): a handed-over operand is tagged itself rather than a copy
+    /// of it, so the boolean skips that copy, and its result is the one [`Brep::boolean_tagged`]
+    /// gives. While a trace or a failure dump folder needs the operands as they came in, every
+    /// operand is read, as by [`Brep::boolean_tagged`].
+    pub fn boolean_tagged_owned(a: std::result::Result<&Brep, Brep>, b: std::result::Result<&Brep, Brep>, op: BooleanOp) -> Result<Option<Brep>> {
+        if trace::on() || core::dump::dumping() {
+            let a = match &a {
+                Ok(x) => *x,
+                Err(x) => x,
+            };
+            let b = match &b {
+                Ok(x) => *x,
+                Err(x) => x,
+            };
+            return a.boolean_tagged(b, op);
+        }
+        let a = a.map(Brep::core).map_err(|x| x.body);
+        let b = b.map(Brep::core).map_err(|x| x.body);
+        core::boolean::boolean_tagged_owned(a, b, op).map(|r| r.map(Brep::made_core))
+    }
+
     /// The union of `breps` in one call: they are unioned pairwise, level by level, so none takes
     /// part in more than about log2(n) unions. The result is as [`Brep::boolean`]'s; operands
     /// tagged each with its own number ([`Brep::tagged`]) give a result whose [`Brep::history`]
@@ -135,6 +180,19 @@ impl Brep {
         let bodies: Vec<&core::Body> = breps.iter().map(|b| b.core()).collect();
         let r = core::boolean::union_all(&bodies).map(Brep::made_core);
         trace::made("union_all", breps, &r, || json!({}));
+        r
+    }
+
+    /// [`Brep::union_all`] of `breps` each tagged as its own operand, in order ([`Brep::tagged`]):
+    /// the same result as the union of `breps[i].tagged(i)`, with one copy of each operand fewer.
+    /// At least one body and at most [`MAX_UNION_BREPS`].
+    pub fn union_all_tagged(breps: &[&Brep]) -> Result<Brep> {
+        if breps.is_empty() || breps.len() > MAX_UNION_BREPS {
+            return Err(Error::Argument);
+        }
+        let bodies: Vec<&core::Body> = breps.iter().map(|b| b.core()).collect();
+        let r = core::boolean::union_all_tagged(&bodies).map(Brep::made_core);
+        trace::made("union_all_tagged", breps, &r, || json!({}));
         r
     }
 
@@ -297,6 +355,29 @@ impl Brep {
         r
     }
 
+    /// The edges nearest to `edges` (each within `tolerance`), one tangent chain, rounded in one
+    /// blend with the radius law of `degree`, `knots` and `radii` along the whole chain, 0 at its
+    /// end nearest `start`: each edge takes the part of the law its interval in the joined-curve parameterization
+    /// gives, scaled by endpoint-speed ratios so speed agrees at joints. Edges that are not one open chain are [`Error::Unported`], naming why.
+    pub fn fillet_variable_chain(
+        &self,
+        edges: &[[f64; 3]],
+        tolerance: f64,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chain(self.core(), edges, tolerance, start, degree, knots, radii).map(Brep::made_core);
+        trace::made(
+            "fillet_variable_chain",
+            &[self],
+            &r,
+            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+        );
+        r
+    }
+
     /// The edges nearest to `edges` (each within `tolerance`), exactly those, cut by
     /// a chamfer `distance` back along the face whose outward normal leans most along `first`,
     /// and by `second` on the other, with bevelled corners (setbacks measured at each edge's
@@ -333,6 +414,17 @@ impl Brep {
         r
     }
 
+    /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
+    /// body's face order. An empty selection gives a closed hollow body.
+    pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
+        let r = core::offset::shell_faces(self.core(), open, thickness).map(Brep::made_core);
+        trace::made("shell", &[self], &r, || {
+            let picked: Vec<_> = open.iter().map(|face| json!({"index": face, "at": []})).collect();
+            json!({"open_faces": {"kind": "face", "picked": picked}, "thickness": thickness})
+        });
+        r
+    }
+
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`
     /// along their outward normals (negative: into the body), onto their surfaces' offsets, the
     /// faces around them extended or trimmed to meet them. Faces moved in past all of the body
@@ -343,12 +435,39 @@ impl Brep {
         r
     }
 
+    /// Rotate the selected support about `axis` through `origin`, then translate it. The
+    /// boolean is false if the support was unchanged; no retrim took place in that case.
+    pub fn transform_face(&self, face: PickedFace, translate: [f64; 3], origin: [f64; 3], axis: [f64; 3], angle: f64) -> Result<(Brep, bool)> {
+        let r =
+            core::offset::transform_face(self.core(), face.index, translate, origin, axis, angle).map(|(b, changed)| (Brep::made_core(b), changed));
+        trace::call(
+            "transform_face",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || {
+                json!({"face": {"kind": "face", "points": [face.at], "tolerance": face.tolerance, "picked": [{"index": face.index, "at": []}]},
+                "translate": translate, "origin": origin, "axis": axis, "angle": angle})
+            },
+        );
+        r
+    }
+
     /// A sheet thickened into a solid by `thickness` along its surfaces' normals (negative:
     /// against them), or by half each way when `symmetric`, with ruled walls along its open
     /// edges. A closed solid is [`Error::Argument`].
     pub fn thicken(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
         let r = core::offset::thicken(self.core(), thickness, symmetric).map(Brep::made_core);
         trace::made("thicken", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
+        r
+    }
+
+    /// This closed solid grown by `distance` along its faces' outward normals (negative: shrunk):
+    /// the convex edges extended until the moved faces meet, or (`round`) rounded with `distance`
+    /// as the radius. A body that is not a closed solid is [`Error::Argument`].
+    pub fn offset_solid(&self, distance: f64, round: bool) -> Result<Brep> {
+        let r = core::offset::offset_solid(self.core(), distance, round).map(Brep::made_core);
+        trace::made("offset_solid", &[self], &r, || json!({"distance": distance, "round": round}));
         r
     }
 
@@ -363,6 +482,15 @@ impl Brep {
         }
         let r = core::merge::merge_faces(self.core(), keep, tolerance).map(Brep::made_core);
         trace::made("merge_faces", &[self], &r, || json!({"keep": trace::picks(self, PickKind::Edge, keep, tolerance)}));
+        r
+    }
+
+    /// Like [`Brep::merge_faces`], keeping the edges at indices `keep` (in SMLib's edge order)
+    /// directly instead of picking them by 3D proximity. Has no [`MAX_POINTS`] cap and avoids the
+    /// quadratic closest-point pick loop when keeping thousands of split-line edges.
+    pub fn merge_faces_keeping_edges(&self, keep: &[usize]) -> Result<Brep> {
+        let r = core::merge::merge_faces_keeping_edges(self.core(), keep).map(Brep::made_core);
+        trace::made("merge_faces_keeping_edges", &[self], &r, || json!({"keep_edges": keep.len()}));
         r
     }
 
