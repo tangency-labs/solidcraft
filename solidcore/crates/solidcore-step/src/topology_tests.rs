@@ -6535,6 +6535,103 @@ fn whole_turn_cone_faces_close_on_their_seam_beside_a_quarter_line() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A drafted cone wall round 285° of its axis, closed across the rest by a ruled patch: its
+/// side edge at one end of the turn bulges 3° into the gap mid-way down (each side edge a cubic
+/// spline on the cone). The file's frame puts the wall across five quarters, so its frame is
+/// turned to where the wall starts: the bulge, not a vertex. The seam there touched that edge,
+/// whose fitted pcurve ([`Fitted`], as SMLib fits it) reaches past it: the check failed the face
+/// (an edge near its seam; in SolidCraft the loop came out a turn past the form, 1371 mm³). The
+/// same file with its cone's frame in the gap needs no turn.
+#[test]
+fn a_cone_face_whose_turned_frame_starts_inside_an_edge_keeps_its_loop_on_its_form() {
+    let text = include_str!("../tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step");
+    let read = |angle: f64| {
+        let r = read_solids_with(&p21::parse(&cone_frames_turned(text, angle)).unwrap(), &Fitted);
+        assert!(r.failures.is_empty(), "frame turned {angle}: {:?}", r.failures);
+        assert_eq!(r.solids.len(), 1, "frame turned {angle}");
+        let s = &r.solids[0];
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "frame turned {angle}: {report}");
+        body.mass_properties(1e-6).unwrap().volume
+    };
+    let (turned, in_gap) = (read(0.0), read((-130f64).to_radians()));
+    assert!((turned - in_gap).abs() < 1e-5 * in_gap, "{turned} vs {in_gap}");
+    assert!((in_gap - 3114.0).abs() < 1.0, "{in_gap}");
+}
+
+/// The same wall without the bulge (it starts at its rim vertex), its file's tolerance 0.01 mm:
+/// its form is a whole closed turn, and the frame turn put the seam through that vertex, along
+/// the side edge leaving it to within the edges' tolerance for a stretch. SMLib's check failed
+/// the face (SmFace test 31, a seam within it that no edge marks). The turn now puts the seam in
+/// the middle of the gap, as the file's frame in the gap does.
+#[test]
+fn a_cone_face_starting_at_a_vertex_on_a_whole_turn_form_gets_its_seam_in_its_gap() {
+    let text = include_str!("../tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step");
+    let read = |angle: f64| {
+        let r = read_solids_with(&p21::parse(&cone_frames_turned(text, angle)).unwrap(), &Fitted);
+        assert!(r.failures.is_empty(), "frame turned {angle}: {:?}", r.failures);
+        assert_eq!(r.solids.len(), 1, "frame turned {angle}");
+        let s = &r.solids[0];
+        let cone = s.brep.faces.iter().find(|f| matches!(f.surface, BSurface::Cone { .. })).unwrap();
+        let [u0, u1] = cone.domain[0];
+        assert!(u0 > 0.2 && u1 < 3.8, "frame turned {angle}: the seam touches the face, domain u {u0}..{u1}");
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "frame turned {angle}: {report}");
+        body.mass_properties(1e-6).unwrap().volume
+    };
+    let (turned, in_gap) = (read(0.0), read((-130f64).to_radians()));
+    assert!((turned - in_gap).abs() < 1e-5 * in_gap, "{turned} vs {in_gap}");
+    assert!((in_gap - 3099.6).abs() < 1.0, "{in_gap}");
+}
+
+/// A kernel fitting each missing pcurve as SMLib does, through points of its edge projected onto
+/// the face's form one after another: a C1 cubic through 256 of them (Catmull-Rom), whose control
+/// points reach a little past the curve where it turns, as a fitted spline's do.
+struct Fitted;
+
+impl Trims for Fitted {
+    fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        const N: usize = 256;
+        let on = SurfaceEval::new(face.nurbs.unwrap_or(face.surface)).map_err(|m| m.to_string())?;
+        let mut out = Vec::new();
+        for l in &face.loops {
+            let mut pcs = Vec::new();
+            for u in l {
+                if let Some(pc) = &u.pcurve {
+                    pcs.push(pc.clone());
+                    continue;
+                }
+                let e = face.edges.get(u.edge as usize).ok_or("edge")?;
+                let eval = CurveEval::new(e.nurbs.unwrap_or(e.curve)).map_err(|m| m.to_string())?;
+                let [t0, t1] = e.interval;
+                let mut p: Vec<[f64; 2]> = Vec::with_capacity(N + 1);
+                for i in 0..=N {
+                    let q = eval.point(t0 + (t1 - t0) * i as f64 / N as f64).ok_or("a point")?;
+                    p.push(on.project(q, p.last().copied(), f64::INFINITY).ok_or("a projection")?);
+                }
+                // Each piece's inner control points along the chord between its ends' neighbours.
+                let mut points = vec![p[0]];
+                let mut knots = vec![t0; 4];
+                for i in 0..N {
+                    let (before, after) = (p[i.saturating_sub(1)], p[(i + 2).min(N)]);
+                    points.push(std::array::from_fn(|d| p[i][d] + (p[i + 1][d] - before[d]) / 6.0));
+                    points.push(std::array::from_fn(|d| p[i + 1][d] - (after[d] - p[i][d]) / 6.0));
+                    points.push(p[i + 1]);
+                    let t = t0 + (t1 - t0) * (i + 1) as f64 / N as f64;
+                    knots.extend(if i + 1 == N { [t1; 4].to_vec() } else { vec![t; 3] });
+                }
+                pcs.push(Curve2::Spline { knots, points });
+            }
+            out.push(pcs);
+        }
+        Ok(out)
+    }
+}
+
 #[test]
 fn a_solid_is_read_finer_while_its_shortest_edge_is_under_twice_the_stated_tolerance() {
     // A cube 10 x 20 x 30: its shortest edge is 10 mm, so a stated tolerance of 5 mm or less
