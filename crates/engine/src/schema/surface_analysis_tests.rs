@@ -18,7 +18,7 @@ fn strict_keeps_todays_errors() {
 
 #[test]
 fn overhang_contract_exposes_build_direction_angle_and_clear() {
-    assert_keys(input_schema_for::<OverhangParams>(), &["direction", "angle", "clear"]);
+    assert_keys(input_schema_for::<OverhangParams>(), &["angle", "clear", "direction"]);
 }
 
 #[test]

@@ -74,7 +74,7 @@ fn overhang_plate_follows_body_moves_and_visibility() {
     assert!((plate(&s) - 0.0).abs() < 1e-6);
     run(&mut s, "solid.move", json!({"bodies": ["Base"], "translate": [0, 0, 6]}));
     assert!((plate(&s) - 6.0).abs() < 1e-6);
-    run(&mut s, "browser.visibility", json!({"bodies": ["Base"], "visible": false}));
+    run(&mut s, "browser.visibility", json!({"items": ["Base"], "visible": false}));
     assert!((plate(&s) - 20.0).abs() < 1e-6);
     run(&mut s, "inspect.overhang", json!({"direction": [0, 0, -1]}));
     assert!((plate(&s) + 25.0).abs() < 1e-6);
