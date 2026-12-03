@@ -4,6 +4,7 @@
 pub mod attributes;
 pub mod bores;
 pub mod bosses;
+pub mod export;
 pub mod interface;
 mod placement;
 pub mod planar;
@@ -304,6 +305,33 @@ pub fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_uses_vertex_normals_or_the_oriented_triangle_and_checks_face_coverage() {
+        use solidcore_record::Vec3;
+        let mut mesh = solidcore_tess::Mesh {
+            positions: vec![
+                Vec3::new(0., 0., 0.),
+                Vec3::new(2., 0., 0.),
+                Vec3::new(0., 3., 0.),
+            ],
+            normals: vec![Vec3::new(0., 4., 0.)],
+            triangles: vec![[0, 2, 1]],
+            tri_face: vec![0],
+            ..Default::default()
+        };
+        let corners = export::fill_triangles(&mesh).next().unwrap().unwrap();
+        assert_eq!(
+            corners.map(|(_, n)| n),
+            [[0., 1., 0.], [0., 0., -1.], [0., 0., -1.]]
+        );
+        assert!(export::covers_planar_faces(&mesh, 1, |_| Some(3.)));
+        assert!(!export::covers_planar_faces(&mesh, 1, |_| Some(4.)));
+        assert!(!export::covers_planar_faces(&mesh, 2, |_| Some(3.)));
+        mesh.triangles[0][1] = 3;
+        assert!(export::fill_triangles(&mesh).next().unwrap().is_none());
+        assert!(!export::covers_planar_faces(&mesh, 1, |_| Some(3.)));
+    }
 
     // A single open triangle, expressed directly as OSD records.
     fn triangle() -> Vec<u8> {

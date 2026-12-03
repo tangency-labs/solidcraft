@@ -559,6 +559,8 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-kernel",
+ "solidcore-record",
+ "solidcore-tess",
 ]
 
 [[package]]

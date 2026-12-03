@@ -2050,7 +2050,9 @@ pub fn export_with_parts_noted(
         }
         Format::Osd => {
             let (items, notes) = per_placed_body(&sel, MeshFailures::RequireAllSelected("OSD"), |b, placed| {
-                if let Some(mesh) = osd_out::polygon_mesh(&b.body) {
+                if !b.body.is_mesh()
+                    && let Some(mesh) = solidcraft_kernel::osd::export::polygon_mesh(b.body.record())
+                {
                     return Ok((mesh, Vec::new()));
                 }
                 // A display stream needs the chosen chord accuracy, including on holes. Slender
