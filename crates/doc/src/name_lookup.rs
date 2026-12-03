@@ -1900,13 +1900,17 @@ fn numbered_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec3)
 }
 
 /// For a reference that reads only a face's surface (a tangent plane), saved under a piece name
-/// (`stem#k`, `stem#[…]`, `stem#[…]#k`) whose stem now names one face: that face, wherever the
-/// saved point is. An edit can join the pieces into one face again (the cut that split it no longer
+/// (`stem#k`, `stem#[…]`, `stem#[…]#k`) whose stem now names one face: that face, when the
+/// saved point moved onto the face's surface (its foot there, along the surface's normal) lands
+/// on the face. An edit can join the pieces into one face again (the cut that split it no longer
 /// reaches it) and move the face off the saved point at the same time (a smaller radius): then no
 /// piece name and no point find it. Every piece lay on the stem's surface, so the one face of the
-/// stem is the surface the pick stood for. The hit is not `on_point`: the caller says that it found
-/// the face by geometry. `None` for a name that is no piece name, without a point, or when the stem
-/// names no face or several, on one body or across bodies.
+/// stem is the surface the pick stood for, and the foot is where the pick is now, at the same
+/// angle round a round face. A point whose foot falls past the face's edges (beyond the end of a
+/// cylinder) still finds nothing. The hit is not `on_point`: the caller says that it found the face
+/// by geometry. `None` for a name that is no piece name, without a point, for a face that is no
+/// plane, cylinder, cone, sphere or torus, or when the stem names no face or several, on one body
+/// or across bodies.
 pub fn whole_again_surface_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
     if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() || crate::sheet::split_sheet_face_name(name).is_some() {
         return None;
@@ -1926,7 +1930,10 @@ pub fn whole_again_surface_face(st: &ModelState, name: &str, p: Vec3) -> Option<
         }
     }
     let (body, face, verified) = found?;
-    let point = st.bodies.get(body)?.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?.to.into();
+    let b = st.bodies.get(body)?;
+    let surface = solidcraft_kernel::face_surface(&b.body, face)?;
+    let (foot, _) = solidcraft_kernel::datum::surface_foot_and_normal(surface, p).ok()?;
+    let (face, point) = on_face(b, face, foot)?;
     Some(FaceHit { body, face, point, verified, on_point: false })
 }
 
