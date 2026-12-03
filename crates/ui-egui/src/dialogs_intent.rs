@@ -27,8 +27,8 @@ use solidcraft_theme::Tokens;
 use crate::{
     SolveApp,
     dialogs::Kind,
-    selection::{EDGES, FACES, SelInput},
     dialogs::tool_body::ToolBody,
+    selection::{EDGES, FACES, SelInput},
     tool_form::Field,
     viewport::Proj,
 };

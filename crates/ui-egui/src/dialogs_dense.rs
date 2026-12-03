@@ -1258,10 +1258,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *kind == 1 && !opts.legacy_bridge.is_empty() && d.editing.is_some() {
                 let note = tr!("ui.hole_legacy_bridge", layer = &opts.legacy_bridge);
                 let mut move_bridge = false;
-                render(host, [
-                    Field::hint("legacy_bridge", &note),
-                    Field::action("move_bridge_to_intent", "cmd.intent.move_from_hole", true, &mut move_bridge),
-                ]);
+                render(
+                    host,
+                    [
+                        Field::hint("legacy_bridge", &note),
+                        Field::action("move_bridge_to_intent", "cmd.intent.move_from_hole", true, &mut move_bridge),
+                    ],
+                );
                 if move_bridge {
                     d.extra.insert("move_bridge_to_intent".into(), json!(true));
                 }

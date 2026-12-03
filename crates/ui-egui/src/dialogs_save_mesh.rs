@@ -593,10 +593,7 @@ fn intent_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
         return;
     }
     let Some(line) = crate::export_intent::line(app) else { return };
-    host.show([
-        Field::hint("intent_export_line", &line),
-        Field::toggle("intent_export_plain", tr!("ui.intent.export_plain"), &mut k.plain),
-    ]);
+    host.show([Field::hint("intent_export_line", &line), Field::toggle("intent_export_plain", tr!("ui.intent.export_plain"), &mut k.plain)]);
 }
 
 /// Keep the file in a folder of the user's (#18311): the choice, the folder, and whether each send
