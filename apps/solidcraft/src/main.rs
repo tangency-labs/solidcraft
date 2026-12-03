@@ -1851,6 +1851,9 @@ fn main() -> eframe::Result {
     // `--read-only`: the files named open read-only (Save asks for a new file), here or in the
     // window they are handed to.
     let mut read_only = false;
+    // An option that shapes the window this launch opens (`--theme-file`, `--view`, ...): such a
+    // launch is not a bare launcher click, so it never asks a running window to come forward.
+    let mut per_run = false;
     // `--open-url solidcraft://workshop/…`: a Workshop page's Open in SolidCraft link, which the
     // system hands over (docs/workshop-links.md). Looked up and asked about in the window.
     // The link is the one argument read then: whatever else the command line holds (text a
@@ -1866,12 +1869,27 @@ fn main() -> eframe::Result {
             "--control" => control_port = args.next().and_then(|p| p.parse().ok()),
             "--sample" => sample = true,
             "--new-instance" => new_instance = true,
-            "--read-only" => read_only = true,
-            "--theme-file" => theme_file = args.next(),
-            "--max-file-size" => max_file_size = Some(args.next()),
-            s if s.starts_with("--max-file-size=") => max_file_size = Some(s.strip_prefix("--max-file-size=").map(str::to_string)),
+            "--read-only" => {
+                read_only = true;
+                per_run = true;
+            }
+            "--theme-file" => {
+                theme_file = args.next();
+                per_run = true;
+            }
+            "--max-file-size" => {
+                max_file_size = Some(args.next());
+                per_run = true;
+            }
+            s if s.starts_with("--max-file-size=") => {
+                max_file_size = Some(s.strip_prefix("--max-file-size=").map(str::to_string));
+                per_run = true;
+            }
             "--safe-mode" => safe_mode = true,
-            "--view" => solidcraft_ui_egui::new_window::set_start_view(&args.next().unwrap_or_default()),
+            "--view" => {
+                solidcraft_ui_egui::new_window::set_start_view(&args.next().unwrap_or_default());
+                per_run = true;
+            }
             "--version" | "-V" => {
                 println!("solidcraft {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -1922,8 +1940,9 @@ fn main() -> eframe::Result {
         && let Some(endpoint) = settings.as_deref().and_then(single_instance::Endpoint::in_settings)
     {
         // A window from before the raise request refuses it, and this launch starts a window of its
-        // own, as before.
-        let bare = files.is_empty() && links.is_empty();
+        // own, as before. A launch with an option of its own (`--view`, `--theme-file`, ...) wants
+        // the window that option shapes, so it never folds into the raise.
+        let bare = !per_run && files.is_empty() && links.is_empty();
         if bare && single_instance::forward_raise(&endpoint) {
             return Ok(());
         }

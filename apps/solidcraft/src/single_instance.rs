@@ -756,23 +756,18 @@ mod tests {
     fn a_bare_launch_raises_the_running_instance() {
         let dir = temp("raise");
         let endpoint = Endpoint::in_settings(&dir).unwrap();
-        let raised = Arc::new(AtomicUsize::new(0));
-        let sink_raised = raised.clone();
-        let sink: Sink = Arc::new(move |handed: Handed| {
-            if handed == Handed::Raise {
-                sink_raised.fetch_add(1, Ordering::SeqCst);
-            }
-        });
+        let seen: Arc<Mutex<Vec<Handed>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_seen = seen.clone();
+        let sink: Sink = Arc::new(move |handed: Handed| sink_seen.lock().unwrap().push(handed));
         assert!(listen(&endpoint, sink));
         assert!(forward_raise(&endpoint), "a bare launch must reach the running instance");
         for _ in 0..200 {
-            if raised.load(Ordering::SeqCst) > 0 {
+            if !seen.lock().unwrap().is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(raised.load(Ordering::SeqCst), 1, "the running window was not asked to come forward");
-        assert!(take().is_empty(), "a raise opens no design");
+        assert_eq!(*seen.lock().unwrap(), vec![Handed::Raise], "the window takes the raise and opens nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
