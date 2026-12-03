@@ -1,4 +1,5 @@
-//! Mesh rebuilding as the application calls it: a source triangle mesh converted to a solid.
+//! The router's mesh rebuilding ([`solidcraft_kernel_api::mesh::Meshes`]), as
+//! `solidcraft_kernel::mesh`: a source triangle mesh converted to a solid.
 
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::OpKind;
@@ -9,8 +10,8 @@ pub use solidcraft_kernel_api::mesh::{MeshRebuilt, MeshRefused, ReconstructionKi
 use super::{Which, which};
 use crate::backend::Solidcore;
 
-/// The version of the face order a rebuilt mesh comes back in: a rebuild cached under another
-/// version is stale.
+/// The version of the face order a rebuilt mesh comes back in: the kernel's. This build holds
+/// solidcore only.
 pub const FACE_ORDER_VERSION: u32 = <Solidcore as Meshes>::FACE_ORDER_VERSION;
 
 /// `triangles` over `positions` rebuilt as a solid within `tolerance` (mm), keeping its facets
@@ -28,7 +29,7 @@ pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_ops::mesh;
+    use solidcraft_mesh_fit::ops::mesh;
 
     #[test]
     fn routed_mesh_rebuilding_is_solidcores() {
