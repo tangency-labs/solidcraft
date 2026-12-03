@@ -4177,6 +4177,22 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // A selected spline's tangent guides follow the selection, which this cached scene does
         // not: `overlays` draws them every frame (#6502).
     }
+    // Sketches on curved faces: their curves are lifted to the body already, so they need no
+    // plane, no placement frames and no profiles, but they follow the same visibility rule.
+    let surface_colour = sc.color(sketch_color(&tk, colors::SKETCH));
+    for surface_sketch in &st.surface_sketches {
+        if !solidcraft_engine::view::sketch_shown(&app.session, surface_sketch.feature) {
+            continue;
+        }
+        for line in &surface_sketch.lines {
+            for pair in line.windows(2) {
+                let [a, b] = pair else { continue };
+                let a = Vec3::new(a[0], a[1], a[2]).to_f32();
+                let b = Vec3::new(b[0], b[1], b[2]).to_f32();
+                sc.line(a, b, surface_colour, 2.0, true);
+            }
+        }
+    }
     let guide_unit = grid_step(app.cam.half_height()).0;
     let warning = sc.color(c4(tk.warning));
     for points in crate::sketch_attachment_ui::display_guide_lines(app, proj) {
