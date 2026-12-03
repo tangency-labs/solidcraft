@@ -444,11 +444,19 @@ impl SetbackFs {
             SolutionRequested::All,
             &GlobalPointSolveOptions::<ObjectHandle>::default(),
         )?;
+        // of feet equally near (within the 3D tolerance), the one on the edge, else the one
+        // nearest it: a leader that runs on past an end along the chain (a closed edge's
+        // period before and after it, #25530) passes a point near the edge's ends twice
+        let (lo, hi) = (self.edge_interval.min(), self.edge_interval.max());
+        let off = |t: f64| (lo - t).max(t - hi).max(0.0);
+        let tol = self.curve_based.solver.approx_tol_3d;
         let mut best: Option<(f64, f64)> = None;
         for sol in sols.as_slice() {
             let t = sol.start.param(0)?;
             let d = curve.evaluate_point(k, t)?.distance(pnt);
-            if best.is_none_or(|(_, bd)| d < bd) {
+            let better =
+                best.is_none_or(|(bt, bd)| d < bd - tol || (d <= bd + tol && off(t) < off(bt)));
+            if better {
                 best = Some((t, d));
             }
         }
