@@ -1967,6 +1967,55 @@ fn path_pattern_orientation_keeps_the_original_relation_to_an_arc() {
     assert_centres(&pattern("identical"), &[shifted(90.0), shifted(135.0)], "identical");
 }
 
+/// Spacing measured in a straight line is the distance between neighbours on the path, as a
+/// chain's links sit on their pins: on the half circle of radius 20 copies 10 mm apart are
+/// `2 asin(10 / 40)` = 28.955° apart, not the 28.648° that 10 mm along the arc would give, with
+/// the copies turned or not. Spacing measured along the path (the default) keeps 28.648°.
+#[test]
+fn path_pattern_straight_spacing_spaces_the_copies_by_the_chord() {
+    let pattern = |extra: Value| {
+        let mut s = ball_on_half_circle(0.0);
+        let mut p = json!({"bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": 3, "spacing": 10, "start": "5 * pi"});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        run(&mut s, "solid.pattern.path", p);
+        copy_centres(&mut s, "Ball")
+    };
+    let chord = 2.0 * (10.0_f64 / 40.0).asin().to_degrees();
+    let straight = [on_circle(20.0, 45.0 + chord), on_circle(20.0, 45.0 + 2.0 * chord)];
+    assert_centres(&pattern(json!({"spacing_measured": "straight", "orientation": "path"})), &straight, "straight, turned");
+    assert_centres(&pattern(json!({"spacing_measured": "straight"})), &straight, "straight, identical");
+    let arc = (10.0_f64 / 20.0).to_degrees();
+    assert_centres(
+        &pattern(json!({"spacing_measured": "along_path"})),
+        &[on_circle(20.0, 45.0 + arc), on_circle(20.0, 45.0 + 2.0 * arc)],
+        "along the path",
+    );
+}
+
+/// On an open path, copies spaced in a straight line must still fit on it: each takes more of a
+/// bend than its spacing. From 2.5 mm along the half circle of radius 20 (62.832 mm long), six
+/// steps of 10 mm along the path end at 62.5 mm and fit; six straight 10 mm steps take
+/// 6 × 40 asin(1/4) = 60.643 mm of it and end at 63.143 mm, past its end, so the pattern is
+/// refused rather than its last copy left off the path.
+#[test]
+fn path_pattern_straight_spacing_refuses_copies_past_an_open_path_end() {
+    let params = json!({"bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": 7, "spacing": 10, "start": 2.5});
+    let mut s = ball_on_half_circle(0.0);
+    run(&mut s, "solid.pattern.path", params.clone());
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "along the path the copies fit");
+    let mut straight = params;
+    straight["spacing_measured"] = json!("straight");
+    let mut s = ball_on_half_circle(0.0);
+    let refused = s.execute("solid.pattern.path", &straight).map(|_| s.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default());
+    let message = match refused {
+        Ok(error) => error,
+        Err(e) => e.to_string(),
+    };
+    assert!(message.contains("past the end of the path"), "{message}");
+}
+
 /// #6054: on a path that leaves its sketch's plane the copies turn with the path's tangent and
 /// keep the original's relation to it. The path runs 10 mm along X and then 10 mm up Z (a 3D
 /// sketch on XY); a ball 5 mm above its start (square to the path, in the plane of its bend)

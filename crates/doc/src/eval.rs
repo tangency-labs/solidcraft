@@ -22891,6 +22891,7 @@ fn source_pattern_transforms(
             start_fraction,
             follow_frame,
             from_seed,
+            straight_spacing,
             ..
         } => {
             let n = count(c)?;
@@ -22986,6 +22987,22 @@ fn source_pattern_transforms(
             let place = |d: f64| if measured && !closed { path_station_beyond(&segs, d, total, normal) } else { path_station(&segs, d, normal) };
             let from = station(from);
             let (p0, r0) = place(from);
+            if *straight_spacing && step > 0.0 {
+                // An open path's copies stay on it, unless they are measured from where the
+                // bodies sit, which carry on past its ends.
+                let end = (!closed && !measured).then_some(total);
+                out.extend(straight_spaced_copies(
+                    &|d| place(station(d)).0,
+                    &|d| path_tangent(&segs, station(d)),
+                    normal,
+                    *orient,
+                    from,
+                    step,
+                    n,
+                    end,
+                )?);
+                return Ok(out);
+            }
             for i in 1..n {
                 let at = station(from + step * i as f64);
                 let (pk, rk) = place(at);
@@ -23158,6 +23175,103 @@ fn wrap_along(d: f64, total: f64) -> f64 {
         x += total;
     }
     x
+}
+
+/// The copies of a Pattern on Path whose spacing is a straight line: copy `i` starts where a
+/// straight line of length `step` from copy `i - 1`'s start meets the path, as a chain's links
+/// sit on their pins. On a straight run that is the spacing along the path; on a bend of radius
+/// `r` each copy takes `2 r asin(step / 2r)` of it. With `orient` each copy lies along the line
+/// to the next copy's start, as the original lies along the line to its own next, so every
+/// copy's far end is the next one's start; the last one, with no start after it on the path,
+/// turns with the path instead. Without `orient` the copies are moved, not turned. `point` and
+/// `tangent` give the path at a distance along it, `from` the original's start, and `end` the
+/// furthest a copy may start (an open path's end).
+#[allow(clippy::too_many_arguments)]
+fn straight_spaced_copies(
+    point: &dyn Fn(f64) -> Vec3,
+    tangent: &dyn Fn(f64) -> Vec3,
+    normal: Vec3,
+    orient: bool,
+    from: f64,
+    step: f64,
+    n: usize,
+    end: Option<f64>,
+) -> Result<Vec<Mat>> {
+    let too_tight = || DocError::Invalid("straight spacing: the path turns too tightly for the spacing".into());
+    let past_end = |end: f64| DocError::Invalid(format!("the instances run past the end of the path ({end:.3} mm long)"));
+    // The first distance past `s` whose point is `step` from `s`'s in a straight line. Along a
+    // path a straight line is never longer than the path, so it is at least `step` further on.
+    let next = |s: f64| -> Result<f64> {
+        let at = point(s);
+        let gap = |d: f64| point(d).dist(at) - step;
+        let (mut lo, mut hi) = (s, s + step);
+        let mut tries = 0;
+        while gap(hi) < 0.0 {
+            // An open path's points stop at its end, so no point past it is any further away.
+            if let Some(end) = end
+                && hi >= end
+            {
+                return Err(past_end(end));
+            }
+            lo = hi;
+            hi += step;
+            tries += 1;
+            if tries > 64 {
+                return Err(too_tight());
+            }
+        }
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            if gap(mid) < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(hi)
+    };
+    // The start of every copy.
+    let mut starts = Vec::with_capacity(n + 1);
+    let mut s = from;
+    starts.push(s);
+    for _ in 1..n {
+        s = next(s)?;
+        starts.push(s);
+    }
+    if let Some(end) = end
+        && s > end * (1.0 + 1e-5) + 1e-6
+    {
+        return Err(past_end(end));
+    }
+    // The start after the last copy, which the last one lies toward, when the path has one.
+    if orient
+        && let Ok(after) = next(s)
+        && end.is_none_or(|end| after <= end * (1.0 + 1e-5) + 1e-6)
+    {
+        starts.push(after);
+    }
+    let along = |i: usize| -> Vec3 {
+        let (Some(a), Some(b)) = (starts.get(i), starts.get(i + 1)) else { return tangent(starts.get(i).copied().unwrap_or(from)) };
+        let d = point(*b) - point(*a);
+        if d.len() > 1e-12 { d } else { tangent(*a) }
+    };
+    let (p0, d0) = (point(from), along(0));
+    let mut out = Vec::with_capacity(n.saturating_sub(1));
+    for i in 1..n {
+        let pk = starts.get(i).map_or(p0, |s| point(*s));
+        let mut m = if orient {
+            let dk = along(i);
+            rotation(p0, normal, d0.cross(dk).dot(normal).atan2(d0.dot(dk)))
+        } else {
+            translation(Vec3::new(0.0, 0.0, 0.0))
+        };
+        let dv = pk - p0;
+        m[3][0] += dv.x;
+        m[3][1] += dv.y;
+        m[3][2] += dv.z;
+        out.push(m);
+    }
+    Ok(out)
 }
 
 /// How far along `segs` the point nearest `q` is (#22097).
