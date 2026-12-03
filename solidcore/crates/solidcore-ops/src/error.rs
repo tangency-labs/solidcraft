@@ -1131,9 +1131,9 @@ pub enum FitKind {
     Scale,
     /// A chord round's width.
     Chord,
-    /// A bead's leg: from its joint to its toe (`solidcraft_features_weld::ops::bead`).
+    /// A bead's leg: from its joint to its toe (`solidcore_ops::bead`).
     Leg,
-    /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcraft_features_weld::ops::bead`).
+    /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcore_ops::bead`).
     Sagitta,
 }
 

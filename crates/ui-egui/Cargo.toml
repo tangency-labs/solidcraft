@@ -17,6 +17,10 @@ default = ["usage-stats"]
 usage-stats = ["dep:getrandom", "solidcraft-engine/usage-stats"]
 
 [dependencies]
+solidcraft-feature-weld = { workspace = true }
+solidcraft-feature-frames = { workspace = true }
+solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-drawing = { workspace = true }
 craft-plugin = { workspace = true }
 solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
