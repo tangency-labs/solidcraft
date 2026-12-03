@@ -9352,6 +9352,32 @@ fn rational_bspline_revolution_halves_merge_as_one_surface() {
     }
 }
 
+/// Oracle `77-fillet-variable-linear`: a linear variable fillet (2 → 5 mm along a 40 mm box edge)
+/// exports as a rational B-spline surface whose exact support is a tilted cone trimmed obliquely by
+/// the `x = 0` and `x = 40` end planes. Re-importing it recognises the cone cleanly with zero
+/// raised-edge warnings because the cone's linear height (`v`) form widens to cover the smooth
+/// cubic pcurve's control polygon at the `x = 0` arc's minimum height instead of shifting its joint.
+#[test]
+fn variable_linear_fillet_step_roundtrip_recognises_cone_without_raising_edges() {
+    let bx = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let part = crate::fillet_variable(&bx, Vec3::new(20.0, 0.0, 20.0), Vec3::new(0.0, 0.0, 20.0), 2.0, 5.0).unwrap();
+    let orig_vol = measure(&part).unwrap().volume;
+    let step =
+        crate::step_export_bodies(&[crate::ExportBody { name: "Part".into(), body: &part, color: None }], &crate::StepHeader::default()).unwrap();
+    let imp = step_import(&step).unwrap();
+    assert!(imp.warnings.is_empty(), "expected clean round-trip, got warnings: {:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    let back = &imp.bodies[0].body;
+    assert!(back.validity().is_empty(), "{:?}", back.validity());
+    assert_eq!(back.face_count(), 7);
+    let cone_faces = (0..back.face_count())
+        .filter(|&fi| matches!(crate::face_surface_kind(back, fi), crate::FaceSurfaceKind::Analytic(crate::FaceSurface::Cone { .. })))
+        .count();
+    assert_eq!(cone_faces, 1, "variable linear fillet face should be recognised as a cone");
+    let back_vol = measure(back).unwrap().volume;
+    assert!((back_vol - orig_vol).abs() <= 1e-6 * orig_vol, "volume drift: {back_vol} vs {orig_vol}");
+}
+
 /// STEP text written entity by entity for the import benchmarks: shells of planes and extruded
 /// cubic B-splines, every face's normal out of its material (a void is its shell written `.F.`).
 #[derive(Default)]
