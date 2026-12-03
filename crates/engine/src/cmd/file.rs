@@ -4826,6 +4826,9 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
             (dir.to_path_buf(), String::new())
         }
     };
+    if !pkg.meshes.is_empty() && solidcraft_io::safe_write::is_document_portal_grant_parent(&folder) {
+        return Err(bad(cmd, "the Document Portal granted access to one file. The URDF's companion meshes need access to an export folder"));
+    }
     let mut targets: Vec<(String, &[u8])> =
         pkg.meshes.iter().map(|(n, b)| (folder.join(format!("{name_start}{n}")).to_string_lossy().to_string(), b.as_slice())).collect();
     targets.push((path.to_string(), pkg.xml.as_bytes()));

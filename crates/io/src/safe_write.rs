@@ -311,30 +311,40 @@ fn is_document_portal(path: &Path) -> bool {
     if tests::SIMULATE_PORTAL.with(std::cell::Cell::get) {
         return true;
     }
-    #[cfg(unix)]
+    document_portal_subpath(path).is_some()
+}
+
+#[cfg(unix)]
+fn document_portal_subpath(path: &Path) -> Option<&Path> {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && let Ok(relative) = path.strip_prefix(Path::new(&runtime_dir).join("doc"))
     {
-        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let doc_portal = Path::new(&runtime_dir).join("doc");
-            if path.starts_with(&doc_portal) {
-                return true;
-            }
-        }
-        if let Ok(rest) = path.strip_prefix("/run/user") {
-            let mut c = rest.components();
-            if c.next().and_then(|u| u.as_os_str().to_str()).is_some_and(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()))
-                && c.next().is_some_and(|d| d.as_os_str() == "doc")
-            {
-                return true;
-            }
-        }
-        // Inside the Flatpak sandbox the portal shows up here.
-        if path.starts_with("/run/flatpak/doc") {
-            return true;
-        }
+        return Some(relative);
     }
-    #[cfg(not(unix))]
-    let _ = path;
-    false
+    if let Ok(relative) = path.strip_prefix("/run/flatpak/doc") {
+        return Some(relative);
+    }
+    let mut components = path.strip_prefix("/run/user").ok()?.components();
+    let uid = components.next()?.as_os_str().to_str()?;
+    if uid.is_empty() || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    components.as_path().strip_prefix("doc").ok()
+}
+
+#[cfg(not(unix))]
+fn document_portal_subpath(_path: &Path) -> Option<&Path> {
+    None
+}
+
+/// Whether this is a Document Portal grant's synthetic parent (doc/<id>). A directory
+/// grant exposes the real directory one level below that parent. Files created directly
+/// in the synthetic parent can appear under temporary names on the host.
+pub fn is_document_portal_grant_parent(path: &Path) -> bool {
+    document_portal_subpath(path).is_some_and(|relative| {
+        let mut components = relative.components();
+        matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+    })
 }
 
 /// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
@@ -1782,6 +1792,20 @@ mod tests {
         assert!(is_document_portal(Path::new("/run/flatpak/doc/mcJmI00tnfPW0n4s09JqYw/xyz.sc")));
         assert!(!is_document_portal(Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=cad/doc/part.sc")));
         assert!(!is_document_portal(Path::new("/home/user/designs/xyz.sc")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn document_portal_grants_use_a_synthetic_parent() {
+        for mount in ["/run/user/1000/doc", "/run/flatpak/doc"] {
+            let mount = Path::new(mount);
+            let grant = mount.join("abc123");
+            assert!(is_document_portal_grant_parent(&grant));
+            assert!(!is_document_portal_grant_parent(&mount));
+            assert!(!is_document_portal_grant_parent(&grant.join("selected-folder")));
+        }
+        assert!(!is_document_portal_grant_parent(Path::new("/run/user/alice/doc/abc123")));
+        assert!(!is_document_portal_grant_parent(Path::new("/home/user/doc/abc123")));
     }
 
     #[test]
