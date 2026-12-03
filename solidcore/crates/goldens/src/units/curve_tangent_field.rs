@@ -8,7 +8,7 @@
 //! reached through unported `SmSurface` members on the Rust side (those cases are
 //! deferred), so the Rust side stands in a plain struct holding its corners. Binary
 //! streams are never truncated inside the tangent-field members (a short read is
-//! undefined upstream, see `plan/findings.md`).
+//! undefined upstream).
 //!
 //! `write_read` cases (their own seed stream, named `wrNNNN`) build a real field (data
 //! constructor or `Create`, B-spline UV curve, the bilinear surface) on each side, write

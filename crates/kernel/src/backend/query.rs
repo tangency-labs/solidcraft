@@ -28,6 +28,35 @@ impl Queries for Solidcore {
             .map_err(|e| QueryRefused(e.to_string()))
     }
 
+    fn face_rise_in_cylinder(
+        &self,
+        body: &crate::Body,
+        face: usize,
+        foot: [f64; 3],
+        face_normal: [f64; 3],
+        axis: [f64; 3],
+        radius: f64,
+        tolerance: f64,
+    ) -> Result<Option<f64>, QueryRefused> {
+        let form = body.ops_body().ok_or_else(|| QueryRefused("face rise: the body has no exact form".into()))?;
+        let (ops_body, order) = &*form;
+        solidcore_ops::face_rise::face_rise_in_cylinder(ops_body, order, body.record(), face, foot, face_normal, axis, radius, tolerance)
+            .map_err(|e| QueryRefused(e.to_string()))
+    }
+
+    fn material_reentry_along(
+        &self,
+        body: &crate::Body,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        reach: f64,
+        top: f64,
+        slack: f64,
+    ) -> Result<Option<f64>, QueryRefused> {
+        let form = body.ops_body().ok_or_else(|| QueryRefused("material re-entry: the body has no exact form".into()))?;
+        solidcore_ops::face_rise::material_reentry_along(&form.0, origin, direction, reach, top, slack).map_err(|e| QueryRefused(e.to_string()))
+    }
+
     fn query<'a>(&self, record: &'a Brep) -> Query<'a> {
         Query::new(record)
     }
@@ -79,7 +108,15 @@ impl Queries for Solidcore {
         query.faces_against(normal, samples, accept)
     }
 
-    fn query_ray(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
-        query.ray(o, d, accept)
+    fn query_ray(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+        query.ray(o, d, accept, reach)
+    }
+
+    fn face_form_turns(&self, face: &solidcore_record::brep::Face) -> Option<bool> {
+        solidcore_ops::label::form_turns(face)
+    }
+
+    fn query_ray_known(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        query.ray_known(o, d, accept, reach)
     }
 }

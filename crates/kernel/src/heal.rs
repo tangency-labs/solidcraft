@@ -56,8 +56,13 @@ pub(crate) fn on_split_line(pts: &[Vec3], keep: &[Vec<Vec3>]) -> bool {
 /// (the middle one at the middle of its interval).
 pub(crate) fn edge_points(b: &Brep, e: u32) -> Vec<Vec3> {
     let Some(edge) = b.edges.get(e as usize) else { return Vec::new() };
-    let Ok(c) = CurveEval::new(edge.parameters()) else { return Vec::new() };
-    let [t0, t1] = edge.interval;
+    curve_points(edge.parameters(), edge.interval)
+}
+
+/// [`edge_points`] of an edge on `curve` over `interval`.
+pub(crate) fn curve_points(curve: &solidcore_record::brep::Curve, interval: [f64; 2]) -> Vec<Vec3> {
+    let Ok(c) = CurveEval::new(curve) else { return Vec::new() };
+    let [t0, t1] = interval;
     (0..=4).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 4.0)).collect()
 }
 
@@ -65,7 +70,7 @@ pub(crate) fn edge_points(b: &Brep, e: u32) -> Vec<Vec3> {
 /// Identity (`order.edges` and `order.pieces` empty) returns the record indices directly;
 /// otherwise every SMLib edge whose mapped canonical edge or split piece is kept is returned,
 /// sorted and deduplicated.
-pub(crate) fn smlib_edges_for_record(keep_record: &[usize], record_edge_count: usize, order: &solidcraft_smlib::history::Order) -> Vec<usize> {
+pub(crate) fn smlib_edges_for_record(keep_record: &[usize], record_edge_count: usize, order: &solidcore_ops::isolated::history::Order) -> Vec<usize> {
     if order.edges.is_empty() && order.pieces.is_empty() {
         return keep_record.to_vec();
     }
@@ -97,7 +102,8 @@ pub(crate) fn smlib_edges_for_record(keep_record: &[usize], record_edge_count: u
 /// merged into it), over `[body]`.
 pub(crate) fn heal(body: &Body, keep: &[Vec<Vec3>]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "heal");
-    let record = crate::native::brep_record(body)?;
+    // SMLib's heal, on solidcore's own form of the body.
+    let record = crate::native::shared_brep_record(body)?;
     // Each edge along a split line, by its record edge index.
     let mut kept_edges: Vec<usize> = Vec::new();
     if !keep.is_empty() {
@@ -118,7 +124,7 @@ pub(crate) fn heal(body: &Body, keep: &[Vec<Vec3>]) -> Result<Body> {
             for &e in &kept_edges {
                 let pts = edge_points(&record, e as u32);
                 let Some(mid) = pts.get(2) else {
-                    return Err(solidcraft_smlib::Error::Argument);
+                    return Err(solidcore_ops::isolated::Error::Argument);
                 };
                 kept_pts.push([mid.x, mid.y, mid.z]);
             }
@@ -131,7 +137,7 @@ pub(crate) fn heal(body: &Body, keep: &[Vec<Vec3>]) -> Result<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_smlib::history::{Order, Piece};
+    use solidcore_ops::isolated::history::{Order, Piece};
 
     #[test]
     fn smlib_edges_for_record_handles_identity_permuted_and_split_pieces() {
@@ -153,7 +159,7 @@ mod tests {
     }
 
     /// Regression test for #21834: `heal` and `offset_faces` succeed on a body with more than
-    /// `solidcraft_smlib::MAX_POINTS` (4096) edges lying along split lines instead of failing
+    /// `solidcore_ops::isolated::MAX_POINTS` (4096) edges lying along split lines instead of failing
     /// with `SMLib healing: operation: invalid argument for SMLib`.
     #[test]
     fn heal_and_offset_face_handle_more_than_max_points_split_edges() {
@@ -188,7 +194,7 @@ mod tests {
             vec![Vec3::new(0.0, w, h), Vec3::new(len, w, h)],
             vec![Vec3::new(500.0, 0.0, 0.0), Vec3::new(500.0, 0.0, h)],
         ];
-        assert!(segs * 4 + 1 > solidcraft_smlib::MAX_POINTS);
+        assert!(segs * 4 + 1 > solidcore_ops::isolated::MAX_POINTS);
 
         // Direct heal with 4,101 kept split-line edges succeeds: unkept vertical coplanar seams
         // merge (2054 -> 7 faces), while the kept vertical split at x=500 on y=0 stays apart.

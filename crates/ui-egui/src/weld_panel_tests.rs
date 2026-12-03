@@ -261,7 +261,7 @@ fn weld_panel_advanced_header_is_frameless_and_stays_inside_the_card() {
             for shape in &output.shapes {
                 inspect(&shape.shape, card, row, shape.clip_rect, &mut bounds, &mut text);
             }
-            assert_eq!(text.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), [tr("ui.weld.section.advanced")]);
+            assert_eq!(text.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), [tr!("ui.weld.section.advanced")]);
             close(row.height(), 36.0, 0.5);
             println!("dark={dark}, open={open}: card {card:?}, painted {bounds:?}, Advanced {row:?}, text {text:?}");
         }
@@ -509,7 +509,7 @@ fn weld_panel_700_point_card_pins_chrome_while_only_body_scrolls() {
         let mut reference = None;
         let mut output = ctx.run_ui(RawInput::default(), |ui| {
             ui.set_width(342.0);
-            crate::ui_kit::footer(ui, "OK", tr("ui.weld.cancel"), true, crate::ui_kit::Footer::default());
+            crate::ui_kit::footer(ui, "OK", tr!("ui.weld.cancel"), true, crate::ui_kit::Footer::default());
             reference = Some((solidcraft_ui_registry::rect_of("dialog:cancel").unwrap(), solidcraft_ui_registry::rect_of("dialog:ok").unwrap()));
         });
         output.textures_delta.clear();
@@ -600,7 +600,7 @@ fn weld_symbol_flipped_side_moves_the_weld_to_the_other_side_of_the_line() {
 
 #[test]
 fn weld_symbol_record_maps_size_contour_sides_flags_and_process() {
-    use solidcraft_engine::geom::weld::{Contour, Kind, Size};
+    use solidcraft_feature_weld::symbol_drawing::{Contour, Kind, Size};
     crate::i18n::install();
     let mut state = WeldPanelState {
         size_by_leg: true,
@@ -680,7 +680,7 @@ fn weld_panel_type_defaults_and_filtered_process_tables() {
 
 #[test]
 fn weld_symbol_full_penetration_keeps_contour_side_and_tail() {
-    use solidcraft_engine::geom::weld::{Contour, Kind};
+    use solidcraft_feature_weld::symbol_drawing::{Contour, Kind};
     let mut state = WeldPanelState::default();
     state.pick_type(WeldType::Butt);
     state.side = 1;
@@ -692,7 +692,10 @@ fn weld_symbol_full_penetration_keeps_contour_side_and_tail() {
     assert_eq!(side.contour, Some(Contour::Flush));
     assert_eq!(record.tail.as_deref(), Some("135"));
     state.pick_type(WeldType::Tack);
-    assert!(symbol::record(&state).is_err());
+    // A tack weld is the ISO 2553 basic symbol: no elementary symbol on either side, "tack" in the tail.
+    let tack = symbol::record(&state).unwrap();
+    assert!(tack.arrow_side.is_none() && tack.other_side.is_none());
+    assert!(tack.tail.as_deref().is_some_and(|tail| tail == "tack" || tail.ends_with("/tack")), "{:?}", tack.tail);
 }
 
 #[test]
@@ -778,7 +781,7 @@ fn weld_symbol_settings_change_painted_geometry_or_labels() {
 
 #[test]
 fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
-    use solidcraft_engine::geom::weld::{Convention, IdentificationLine};
+    use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine};
     let mut state = WeldPanelState::default();
     assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Above });
     state.side = 1;

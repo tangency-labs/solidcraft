@@ -1,6 +1,7 @@
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::{Vec2, Vec3};
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 fn run(s: &mut Session, cmd: &str, params: Value) -> Value {
@@ -496,7 +497,7 @@ fn perforated_sheet_hole_a_later_fold_runs_through_weighs_as_the_same_hole_cut_a
 }
 
 /// The session's first body's volume, centre and inertia at unit density, integrated by SMLib on
-/// its exact faces (at `solidcraft_smlib::MEASURE_ACCURACY`, 1e-8).
+/// its exact faces (at `solidcore_ops::isolated::MEASURE_ACCURACY`, 1e-8).
 fn exact_mass(s: &Session) -> solidcraft_geom::MassProperties {
     let state = s.model.state();
     let m = state.bodies[0].body.smlib().unwrap().mass_properties(1e-8).unwrap();
@@ -1192,4 +1193,175 @@ fn a_reported_placement_goes_back_into_occurrence_move() {
             close(x, y.as_f64().unwrap());
         }
     }
+}
+
+/// A closed B-rep body (its portable record decodes cleanly and it reports closed) that the
+/// kernel cannot measure ("nonpositive mass or volume"), as an invalid imported solid would be.
+fn unmeasurable_closed_body() -> solidcraft_kernel::Body {
+    let body = crate::cmd::view_pick::tests::body_without_solidcore_form();
+    assert!(!body.is_surface(), "body must still report as topologically closed");
+    assert!(solidcraft_kernel::measure_mass(&body).is_err(), "measure_mass must reject this body");
+    body
+}
+
+/// Adds the unmeasurable body to the model as one of the bodies of the last feature's component.
+fn inject_unmeasurable(s: &mut Session, name: &str) {
+    let last = s.model.results.last_mut().unwrap();
+    let mut next = (*last.state).clone();
+    let broken = solidcraft_doc::ModelBody::new(name.into(), unmeasurable_closed_body(), last.id);
+    assert!(broken.is_closed(), "injected test body must report as closed");
+    next.bodies.push(broken);
+    last.state = std::sync::Arc::new(next);
+}
+
+#[test]
+fn a_body_the_kernel_cannot_measure_is_skipped_with_a_warning_instead_of_failing_the_properties() {
+    use crate::schema::component::{OccurrencePropertiesResult, PropertiesResult};
+    use crate::schema::output_schema_for;
+    use crate::schema::tests::conforms;
+
+    let mut s = Session::default();
+    let (_, occ_a, body_a) = box_in(&mut s, "Partner");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (comp_b, occ_b, body_b) = box_at(&mut s, "Valid", 30.0);
+    inject_unmeasurable(&mut s, "BrokenBox");
+    let (ra, rb) = (s.doc.density(&body_a), s.doc.density(&body_b));
+
+    // The whole design: the totals cover the two valid cubes, the broken body is counted and named.
+    let root = run(&mut s, "component.properties", json!({"component": "root"}));
+    assert_eq!(root["body_count"], 2, "{root}");
+    assert_eq!(root["total"]["open_bodies_skipped"], 0, "{root}");
+    assert_eq!(root["unmeasured_bodies"], json!(["BrokenBox"]), "{root}");
+    close(&root["total"]["volume_mm3"], 2000.0);
+    close(&root["total"]["mass_g"], ra + rb);
+    close(&root["total"]["center_of_mass"][0], (5.0 * ra + 35.0 * rb) / (ra + rb));
+    close(&root["total"]["bbox"]["max"][0], 40.0);
+    assert!(root["total"]["inertia_g_mm2"].is_array(), "the valid bodies still give an inertia: {root}");
+    let names: Vec<&str> = root["bodies"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str()).collect();
+    assert_eq!(names, [body_a.as_str(), body_b.as_str()]);
+    let warnings: Vec<&str> = root["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("`BrokenBox`") && warnings[0].contains("could not be measured") && warnings[0].contains("adds no mass"),
+        "{warnings:?}"
+    );
+
+    // The component that holds it.
+    let valid = run(&mut s, "component.properties", json!({"component": comp_b}));
+    assert_eq!(valid["body_count"], 1, "{valid}");
+    assert_eq!(valid["total"]["open_bodies_skipped"], 0, "{valid}");
+    assert_eq!(valid["unmeasured_bodies"], json!(["BrokenBox"]), "{valid}");
+    close(&valid["total"]["volume_mm3"], 1000.0);
+    close(&valid["total"]["mass_g"], rb);
+    assert_eq!(valid["warnings"].as_array().map(Vec::len), Some(1), "{valid}");
+
+    // The occurrence that places it.
+    let placed = run(&mut s, "occurrence.properties", json!({"occurrence": occ_b}));
+    assert_eq!(placed["body_count"], 1, "{placed}");
+    assert_eq!(placed["total"]["open_bodies_skipped"], 0, "{placed}");
+    assert_eq!(placed["unmeasured_bodies"], json!(["BrokenBox"]), "{placed}");
+    close(&placed["total"]["mass_g"], rb);
+    close(&placed["total"]["center_of_mass"][0], 35.0);
+    let placed_warnings: Vec<&str> = placed["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(placed_warnings.len() == 1 && placed_warnings[0].contains("`BrokenBox`"), "{placed_warnings:?}");
+
+    // The other occurrence is as before: nothing skipped, no warnings.
+    let other = run(&mut s, "occurrence.properties", json!({"occurrence": occ_a}));
+    assert_eq!(other["total"]["open_bodies_skipped"], 0, "{other}");
+    assert!(other.get("warnings").is_none() && other.get("unmeasured_bodies").is_none(), "{other}");
+
+    // The replies keep matching their output schemas, the new `warnings` included.
+    let schema = output_schema_for::<PropertiesResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &root), "{root} doesn't match {}", schema.as_value());
+    let schema = output_schema_for::<OccurrencePropertiesResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &placed), "{placed} doesn't match {}", schema.as_value());
+}
+
+#[test]
+fn replies_have_no_warnings_when_every_body_measures() {
+    let mut s = Session::default();
+    let (component, occurrence, _) = box_in(&mut s, "Block");
+    let keys = |v: &Value| {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    let by_component = run(&mut s, "component.properties", json!({"component": component}));
+    assert_eq!(
+        keys(&by_component),
+        ["bodies", "body_count", "component", "coordinate_frame", "descendants", "name", "path", "placement_count", "total"]
+    );
+    assert_eq!(
+        keys(&by_component["total"]),
+        [
+            "area_mm2",
+            "bbox",
+            "center_of_mass",
+            "edges",
+            "faces",
+            "first_moment_g_mm",
+            "inertia_g_mm2",
+            "mass_g",
+            "open_bodies_skipped",
+            "principal_axes",
+            "principal_moments_g_mm2",
+            "vertices",
+            "volume_mm3"
+        ]
+    );
+    assert_eq!(by_component["total"]["open_bodies_skipped"], 0);
+    let by_occurrence = run(&mut s, "occurrence.properties", json!({"occurrence": occurrence}));
+    assert!(by_occurrence.get("warnings").is_none(), "{by_occurrence}");
+    assert_eq!(by_occurrence["total"]["open_bodies_skipped"], 0);
+}
+
+/// A closed mesh body (a cube of 5e-5 mm) so small that its mesh encloses less than the 1e-12 mm³
+/// an inertia is worked out from: it measures as a closed solid of tiny mass, but has no inertia.
+fn tiny_mesh_body() -> solidcraft_kernel::Body {
+    let e = 5e-5;
+    let p = |x: f64, y: f64, z: f64| Vec3::new(x * e, y * e, z * e);
+    let positions = [
+        p(0.0, 0.0, 0.0),
+        p(1.0, 0.0, 0.0),
+        p(1.0, 1.0, 0.0),
+        p(0.0, 1.0, 0.0),
+        p(0.0, 0.0, 1.0),
+        p(1.0, 0.0, 1.0),
+        p(1.0, 1.0, 1.0),
+        p(0.0, 1.0, 1.0),
+    ];
+    let triangles: [[u32; 3]; 12] =
+        [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+    solidcraft_kernel::mesh_body(&positions, &triangles).unwrap()
+}
+
+#[test]
+fn a_body_of_unknown_inertia_keeps_the_total_null_and_reports_the_partial_tensor_of_the_others() {
+    use crate::schema::component::PropertiesResult;
+    use crate::schema::output_schema_for;
+    use crate::schema::tests::conforms;
+
+    let mut s = Session::default();
+    let (component, _, body) = box_in(&mut s, "Block");
+    let last = s.model.results.last_mut().unwrap();
+    let mut next = (*last.state).clone();
+    let tiny = solidcraft_doc::ModelBody::new("TinyShell".into(), tiny_mesh_body(), last.id);
+    assert!(tiny.is_closed(), "injected test body must report as closed");
+    next.bodies.push(tiny);
+    last.state = std::sync::Arc::new(next);
+    let m = s.doc.density(&body);
+
+    let r = run(&mut s, "component.properties", json!({"component": component, "about": [1, 2, 3]}));
+    assert_eq!(r["total"]["open_bodies_skipped"], 0, "{r}");
+    // The inertia and what comes from it stay null, as before.
+    for key in ["inertia_g_mm2", "principal_moments_g_mm2", "principal_axes"] {
+        assert_eq!(r["total"][key], Value::Null, "{key}");
+    }
+    assert_eq!(r["total"]["inertia_about"]["inertia_g_mm2"], Value::Null);
+    // The cube's own tensor, about the centre of mass of all the closed bodies (the tiny one weighs nothing).
+    assert_eq!(r["total"]["inertia_omitted_bodies"], json!(["TinyShell"]), "{r}");
+    let each = m * 200.0 / 12.0;
+    tensor_close(&r["total"]["partial_inertia_g_mm2"], [[each, 0.0, 0.0], [0.0, each, 0.0], [0.0, 0.0, each]], 1e-9);
+    let schema = output_schema_for::<PropertiesResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &r), "{r} doesn't match {}", schema.as_value());
 }

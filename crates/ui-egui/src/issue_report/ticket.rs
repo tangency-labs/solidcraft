@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use egui::{ColorImage, Id, Ui, vec2};
 use serde_json::{Value, json};
-use solidcraft_ui_text::{format, tr};
+use solidcraft_ui_text::tr_by_id;
 
 use super::Draft;
 use crate::tickets::{self, Outcome, api, payload};
@@ -37,6 +37,10 @@ pub struct TicketDraft {
     /// This report, among the reports sent in this run: what is being sent, and how it went, is
     /// this dialog's only when it is this report's (`tickets::Tickets::owner`).
     pub id: u64,
+    /// The pictures the person attached (Attach image), kept when the details are retaken.
+    pub images: Vec<(String, Vec<u8>)>,
+    /// Why the last picture chosen was not attached.
+    pub image_refused: Option<String>,
 }
 
 /// Whether this build can file reports on the ticket server (the GitHub draft otherwise).
@@ -355,7 +359,7 @@ fn design_for(app: &SolveApp, crash: Option<&Value>) -> DesignChoice {
             let name: String = entry.name.chars().filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).take(80).collect();
             let name = format!("{}.sc", if name.trim().is_empty() { "recovered" } else { name.trim() });
             // A container, as the design's own file is: it carries binary data a JSON design can't.
-            if let Ok(bytes) = solidcraft_engine::io::write_design_container(&doc) {
+            if let Ok(bytes) = solidcraft_engine::io::write_design_container_as_is(&doc) {
                 return (
                     Some((name, bytes)),
                     Some("report.design_from_recovery"),
@@ -364,8 +368,9 @@ fn design_for(app: &SolveApp, crash: Option<&Value>) -> DesignChoice {
             }
         }
     }
-    // A container, as the design's own file is: it carries binary data a JSON design can't.
-    (solidcraft_engine::io::write_design_container(&app.session.doc).ok().map(|bytes| (design_name(app), bytes)), None, None)
+    // A container, as the design's own file is: it carries binary data a JSON design can't. Kept
+    // even when it would not open again: that may be the fault being reported.
+    (solidcraft_engine::io::write_design_container_as_is(&app.session.doc).ok().map(|bytes| (design_name(app), bytes)), None, None)
 }
 
 /// A failed importer reads a separate file; its error does not require the open design.
@@ -448,6 +453,7 @@ pub fn evidence(
         design,
         design_from,
         crash,
+        images: Vec::new(),
     }
 }
 
@@ -502,7 +508,7 @@ fn template(label: &str, failing: &payload::Failing) -> String {
             s.push_str(&format!("**Settings:** {}\n", key.join(", ")));
         }
     }
-    s.push_str(&format!("\n{}\n", tr("report.trying_to_do")));
+    s.push_str(&format!("\n{}\n", tr!("report.trying_to_do")));
     s
 }
 
@@ -535,9 +541,31 @@ pub fn outgoing(draft: &Draft, ticket: &TicketDraft) -> payload::Outgoing {
     if ticket.ticks.screenshot {
         evidence.screenshot = draft.view.as_ref().or(draft.image.as_ref()).and_then(|i| png(i));
     }
+    evidence.images.clone_from(&ticket.images);
     // An agent's report sent from this dialog: the person pressed Send, with what they ticked.
     let via = if ticket.agent.is_some() { payload::Via::Agent { confirmed_by: Some("user".into()) } } else { payload::Via::Dialog };
     payload::build_via(&ticket.form, ticket.ticks, &evidence, &format!("solidcraft {}", crate::help::VERSION), &via)
+}
+
+/// Attach the picture at `path` (from the file picker) to the open report: a PNG or JPEG, by its
+/// bytes, of at most [`payload::MAX_IMAGE_BYTES`]. Anything else is refused and the form says why.
+pub(crate) fn attach_image(app: &mut SolveApp, path: &str) {
+    let Some(ticket) = app.issue_report.draft.as_mut().and_then(|d| d.ticket.as_mut()) else { return };
+    if ticket.images.len() >= payload::MAX_IMAGES || app.tickets.sending.is_some() {
+        return;
+    }
+    let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).map_or_else(|| "image".to_string(), |n| readable(n, 120));
+    let bytes = solidcraft_engine::io::vfs::read(path, payload::MAX_IMAGE_BYTES).ok().filter(|b| payload::image_type(b).is_some());
+    match bytes {
+        Some(bytes) => {
+            ticket.images.push((name, bytes));
+            ticket.image_refused = None;
+        }
+        None => {
+            let size = payload::size_text(payload::MAX_IMAGE_BYTES);
+            ticket.image_refused = Some(tr!("report.image_refused", name = &name, size = &size).to_string());
+        }
+    }
 }
 
 /// The form for a draft, pre-filled with what the app knows.
@@ -568,11 +596,20 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
         }
     }
     let id = tickets::new_owner(app);
-    TicketDraft { form, ticks, evidence, from_failure: failing.is_some(), agent: draft.agent.as_ref().map(|a| a.id.clone()), id }
+    TicketDraft {
+        form,
+        ticks,
+        evidence,
+        from_failure: failing.is_some(),
+        agent: draft.agent.as_ref().map(|a| a.id.clone()),
+        id,
+        images: Vec::new(),
+        image_refused: None,
+    }
 }
 
 fn heading(ui: &mut Ui, id: &str) {
-    ui_kit::text(ui, tr(id), ui_kit::Text::Heading(id));
+    ui_kit::text(ui, tr_by_id(id), ui_kit::Text::Heading(id));
 }
 
 fn note(ui: &mut Ui, id: &str, text: &str) {
@@ -580,7 +617,7 @@ fn note(ui: &mut Ui, id: &str, text: &str) {
 }
 
 fn check(ui: &mut Ui, id: &str, value: &mut bool) {
-    let r = ui_kit::checkbox(ui, tr(id), value);
+    let r = ui_kit::checkbox(ui, tr_by_id(id), value);
     crate::scenario::publish_target(&format!("report:{id}"), r.rect);
 }
 
@@ -598,27 +635,28 @@ fn model_box(ticket: &mut TicketDraft, ui: &mut Ui) {
     let Some((name, bytes)) = ticket.evidence.design.clone() else {
         // Said rather than attaching the design open now, which is not the one it is about.
         if let Some(id) = ticket.evidence.design_from {
-            note(ui, "report.design_from", tr(id));
+            note(ui, "report.design_from", tr_by_id(id));
         }
         return;
     };
     check(ui, "report.design", &mut ticket.ticks.design);
-    note(ui, "report.design_note", tr("report.design_note"));
-    note(ui, "report.design_file", &format("report.design_file", &[("name", &name), ("size", &payload::size_text(bytes.len()))]));
+    note(ui, "report.design_note", tr!("report.design_note"));
+    note(ui, "report.design_file", &tr!("report.design_file", name = &name, size = &payload::size_text(bytes.len())));
     if let Some(id) = ticket.evidence.design_from {
-        note(ui, "report.design_from", tr(id));
+        note(ui, "report.design_from", tr_by_id(id));
     }
     if !ticket.ticks.design {
         if ticket.from_failure {
-            ui_kit::text(ui, tr("report.design_warning"), ui_kit::Text::Error("report.design_warning"));
+            ui_kit::text(ui, tr!("report.design_warning"), ui_kit::Text::Error("report.design_warning"));
         } else {
-            note(ui, "report.design_hint", tr("report.design_hint"));
+            note(ui, "report.design_hint", tr!("report.design_hint"));
         }
     }
 }
 
-/// The other attachment boxes, each with what it holds.
-fn attachments(app: &SolveApp, draft: &mut Draft, ticket: &mut TicketDraft, ui: &mut Ui) -> bool {
+/// The other attachment boxes, each with what it holds. Returns whether to retake the screenshot
+/// and whether to choose a picture to attach.
+fn attachments(app: &SolveApp, draft: &mut Draft, ticket: &mut TicketDraft, ui: &mut Ui) -> (bool, bool) {
     let mut retake = false;
     heading(ui, "report.attach");
     check(ui, "report.screenshot", &mut ticket.ticks.screenshot);
@@ -629,32 +667,57 @@ fn attachments(app: &SolveApp, draft: &mut Draft, ticket: &mut TicketDraft, ui: 
     } else if !draft.note.is_empty() {
         note(ui, "report.screenshot_state", &draft.note);
     }
-    let r = ui_kit::button(ui, tr("report.retake"), ui_kit::Button::Enabled(app.tickets.sending.is_none()));
+    let r = ui_kit::button(ui, tr!("report.retake"), ui_kit::Button::Enabled(app.tickets.sending.is_none()));
     crate::scenario::publish_target("report:retake", r.rect);
     retake |= r.clicked();
+
+    // The person's own pictures: each sent as it is, so each is listed and can be taken off.
+    note(ui, "report.image_note", tr!("report.image_note"));
+    let mut removed = None;
+    for (i, (name, bytes)) in ticket.images.iter().enumerate() {
+        // The button first: the name after it wraps in what is left of the row.
+        ui.horizontal(|ui| {
+            let r = ui_kit::button(ui, tr!("report.image_remove"), ui_kit::Button::Enabled(app.tickets.sending.is_none()));
+            crate::scenario::publish_target(&format!("report:image_remove:{i}"), r.rect);
+            if r.clicked() {
+                removed = Some(i);
+            }
+            note(ui, "report.image_file", &tr!("report.design_file", name = name, size = &payload::size_text(bytes.len())));
+        });
+    }
+    if let Some(i) = removed {
+        ticket.images.remove(i);
+    }
+    if let Some(why) = &ticket.image_refused {
+        ui_kit::text(ui, why, ui_kit::Text::Error("report.image_refused"));
+    }
+    let room = ticket.images.len() < payload::MAX_IMAGES;
+    let r = ui_kit::button(ui, tr!("report.attach_image"), ui_kit::Button::Enabled(room && app.tickets.sending.is_none() && !app.file_picker_busy()));
+    crate::scenario::publish_target("report:attach_image", r.rect);
+    let attach = r.clicked();
 
     let ev = &ticket.evidence;
     check(ui, "report.log", &mut ticket.ticks.log);
     if ev.log.is_empty() {
-        note(ui, "report.log_note", tr("report.log_empty"));
+        note(ui, "report.log_note", tr!("report.log_empty"));
     } else {
-        note(ui, "report.log_note", &format("report.log_note", &[("count", &ev.log.len().to_string())]));
-        shown(ui, "report-log", tr("report.log_show"), &ev.log.join("\n"));
+        note(ui, "report.log_note", &tr!("report.log_note", count = &ev.log.len().to_string()));
+        shown(ui, "report-log", tr!("report.log_show"), &ev.log.join("\n"));
     }
 
     check(ui, "report.system", &mut ticket.ticks.system);
-    note(ui, "report.system_note", tr("report.system_note"));
-    shown(ui, "report-system", tr("report.system_show"), &ev.system);
+    note(ui, "report.system_note", tr!("report.system_note"));
+    shown(ui, "report-system", tr!("report.system_show"), &ev.system);
 
     check(ui, "report.repro", &mut ticket.ticks.repro);
-    note(ui, "report.repro_note", tr("report.repro_note"));
-    shown(ui, "report-repro", tr("report.repro_show"), &payload::repro_text(ev, ticket.ticks.design && ev.design.is_some()));
+    note(ui, "report.repro_note", tr!("report.repro_note"));
+    shown(ui, "report-repro", tr!("report.repro_show"), &payload::repro_text(ev, ticket.ticks.design && ev.design.is_some()));
 
     if ev.crash.is_some() {
         check(ui, "report.crash", &mut ticket.ticks.crash);
-        note(ui, "report.crash_note", tr("report.crash_note"));
+        note(ui, "report.crash_note", tr!("report.crash_note"));
     }
-    retake
+    (retake, attach)
 }
 
 /// A title for a report sent without one: the description's first line, else a plain one.
@@ -665,7 +728,7 @@ pub fn title_or_default(title: &str, description: &str) -> String {
     }
     let first = description.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("**")).unwrap_or_default();
     let first = first.trim_start_matches('#').trim();
-    if first.is_empty() { tr("report.default_title").to_string() } else { readable(first, 120) }
+    if first.is_empty() { tr!("report.default_title").to_string() } else { readable(first, 120) }
 }
 
 /// The form as it goes: the question the description ends with dropped when it was left
@@ -694,7 +757,7 @@ pub fn readable(text: &str, max: usize) -> String {
 /// The description without the "What were you trying to do?" line it started with, when nothing
 /// was written after it.
 pub fn without_unanswered(description: &str) -> String {
-    let question = tr("report.trying_to_do").trim();
+    let question = tr!("report.trying_to_do").trim();
     let trimmed = description.trim_end();
     match trimmed.rsplit_once('\n') {
         Some((before, last)) if last.trim() == question => format!("{}\n", before.trim_end()),
@@ -741,7 +804,7 @@ fn link_with_copy(ui: &mut Ui, url: &str) {
     let shown = url.split('#').next().unwrap_or(url).trim_start_matches("https://");
     let r = ui.hyperlink_to(shown, url);
     crate::scenario::publish_target("report:link", r.rect);
-    let r = ui_kit::button(ui, tr("report.copy_link"), ui_kit::Button::Normal);
+    let r = ui_kit::button(ui, tr!("report.copy_link"), ui_kit::Button::Normal);
     crate::scenario::publish_target("report:copy_link", r.rect);
     if r.clicked() {
         ui.ctx().copy_text(url.to_string());
@@ -756,11 +819,11 @@ fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
         Phase::Sending { done, total } => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui_kit::text(ui, tr("report.sending_title"), ui_kit::Text::Heading("report.sending_title"));
+                ui_kit::text(ui, tr!("report.sending_title"), ui_kit::Text::Heading("report.sending_title"));
             });
-            note(ui, "report.sending", &format("report.sending", &[("done", &payload::size_text(done)), ("total", &payload::size_text(total))]));
+            note(ui, "report.sending", &tr!("report.sending", done = &payload::size_text(done), total = &payload::size_text(total)));
             ui_kit::progress(ui, "report-progress", done as f32 / total as f32);
-            let r = ui_kit::button(ui, tr("report.cancel_send"), ui_kit::Button::Normal);
+            let r = ui_kit::button(ui, tr!("report.cancel_send"), ui_kit::Button::Normal);
             crate::scenario::publish_target("report:cancel_send", r.rect);
             if r.clicked() {
                 tickets::cancel(app);
@@ -768,38 +831,38 @@ fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
         Phase::Opened(url) => {
-            ui_kit::text(ui, tr("report.thanks"), ui_kit::Text::Heading("report.thanks"));
-            note(ui, "report.opened", tr("report.opened"));
+            ui_kit::text(ui, tr!("report.thanks"), ui_kit::Text::Heading("report.thanks"));
+            note(ui, "report.opened", tr!("report.opened"));
             link_with_copy(ui, &url);
-            let r = ui_kit::button(ui, tr("report.open_again"), ui_kit::Button::Normal);
+            let r = ui_kit::button(ui, tr!("report.open_again"), ui_kit::Button::Normal);
             crate::scenario::publish_target("report:open_again", r.rect);
             if r.clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
         }
         Phase::AlreadySent(url) => {
-            ui_kit::text(ui, tr("report.already_sent_title"), ui_kit::Text::Heading("report.already_sent_title"));
-            note(ui, "report.already_sent", tr("report.already_sent"));
+            ui_kit::text(ui, tr!("report.already_sent_title"), ui_kit::Text::Heading("report.already_sent_title"));
+            note(ui, "report.already_sent", tr!("report.already_sent"));
             link_with_copy(ui, &url);
-            let r = ui_kit::button(ui, tr("report.open_again"), ui_kit::Button::Normal);
+            let r = ui_kit::button(ui, tr!("report.open_again"), ui_kit::Button::Normal);
             crate::scenario::publish_target("report:open_again", r.rect);
             if r.clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
         }
         Phase::Error { why, kept } => {
-            ui_kit::text(ui, tr("report.error_title"), ui_kit::Text::Heading("report.error_title"));
+            ui_kit::text(ui, tr!("report.error_title"), ui_kit::Text::Heading("report.error_title"));
             ui_kit::text(ui, &why, ui_kit::Text::Error("report.error"));
             if kept {
-                note(ui, "report.kept", tr("report.kept"));
+                note(ui, "report.kept", tr!("report.kept"));
             }
             ui.horizontal_wrapped(|ui| {
-                let r = ui_kit::button(ui, tr("report.retry"), ui_kit::Button::Normal);
+                let r = ui_kit::button(ui, tr!("report.retry"), ui_kit::Button::Normal);
                 crate::scenario::publish_target("report:retry", r.rect);
                 if r.clicked() {
                     tickets::retry(app, id);
                 }
-                let r = ui_kit::button(ui, tr("report.copy_details"), ui_kit::Button::Normal);
+                let r = ui_kit::button(ui, tr!("report.copy_details"), ui_kit::Button::Normal);
                 crate::scenario::publish_target("report:copy_details", r.rect);
                 if r.clicked() {
                     ui.ctx().copy_text(format!(
@@ -821,6 +884,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
         None => Box::new(new_ticket(app, draft, Some(ctx))),
     };
     let mut retake = false;
+    let mut attach = false;
     let mut github = false;
     let t = solidcraft_theme::Tokens::get();
     let screen = ctx.content_rect();
@@ -828,13 +892,13 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     let current = phase(app, ticket.id);
     let on_form = matches!(current, Phase::Form);
     // Once sent (or sending), the form makes way for how it goes: Send is gone until it closes.
-    let ok = if on_form { tr("report.send") } else { "" };
-    let (closed, action) = ui_kit::Window::new(Id::unique("sc_issue_report"), "bug_report", tr("report.title"))
+    let ok = if on_form { tr!("report.send") } else { "" };
+    let (closed, action) = ui_kit::Window::new(Id::unique("sc_issue_report"), "bug_report", tr!("report.title"))
         .cards(cards)
         .placed(egui::Align2::CENTER_TOP, egui::pos2(screen.center().x, screen.top() + t.space_16))
         .fields()
         .keep_open_on_escape()
-        .actions(ok, tr("report.close"), None)
+        .actions(ok, tr!("report.close"), None)
         .show(ctx, on_form && app.tickets.sending.is_none(), |ui| {
             if !on_form {
                 after_send(app, ui, ticket.id, current);
@@ -849,9 +913,9 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
                     .min_scrolled_height(scroll)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui_kit::row(ui, tr("report.type"), |ui| {
+                        ui_kit::row(ui, tr!("report.type"), |ui| {
                             let mut kind = payload::Kind::ALL.iter().position(|k| *k == ticket.form.kind).unwrap_or(0);
-                            let labels = [tr("report.type_bug"), tr("report.type_feature"), tr("report.type_question")];
+                            let labels = [tr!("report.type_bug"), tr!("report.type_feature"), tr!("report.type_question")];
                             if ui_kit::segmented(
                                 ui,
                                 &mut kind,
@@ -869,7 +933,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
                             ui,
                             Id::unique("ticket_report_title"),
                             &mut ticket.form.title,
-                            tr("report.summary_hint"),
+                            tr!("report.summary_hint"),
                             false,
                             payload::MAX_TITLE,
                         );
@@ -877,7 +941,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
                         heading(ui, "report.description");
                         let r = ui_kit::text_area(
                             ui,
-                            tr("report.description"),
+                            tr!("report.description"),
                             Id::unique("ticket_report_body"),
                             &mut ticket.form.description,
                             5,
@@ -891,9 +955,9 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
                         ui_kit::divider(ui, "report-model");
                         model_box(&mut ticket, ui);
                         ui_kit::divider(ui, "report-attach");
-                        retake = attachments(app, draft, &mut ticket, ui);
+                        (retake, attach) = attachments(app, draft, &mut ticket, ui);
                         ui_kit::divider(ui, "report-other");
-                        let r = ui.link(tr("report.github_instead"));
+                        let r = ui.link(tr!("report.github_instead"));
                         crate::scenario::publish_target("report:github", r.rect);
                         github = r.clicked();
                     });
@@ -904,6 +968,15 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
         ready_to_send(&mut ticket.form);
         let report = outgoing(draft, &ticket);
         tickets::send_for(app, report, ticket.id);
+    }
+    if attach {
+        // Through the app's Open dialog (the browser's file chooser on the web); the picture joins
+        // the report when the person has chosen it.
+        app.pick_open_for(&["png", "jpg", "jpeg"], |app, path| {
+            if let Some(path) = path {
+                attach_image(app, &path);
+            }
+        });
     }
     if retake {
         // Retake brings the whole report up to date, not only its picture; what was typed and

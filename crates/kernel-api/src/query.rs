@@ -4,7 +4,7 @@
 //! kernel's own form ([`Queries::Query`]), held by the router; so is a face's exact surface
 //! ([`Queries::FaceSurface`]), which finds the point of it nearest a given point.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcore_record::brep::Brep;
 
 use crate::Backend;
@@ -100,10 +100,21 @@ pub trait Queries: Backend {
     /// curve and its direction there, a face through it meant to face along that direction crossed
     /// with `normal`.
     fn query_faces_against(&self, query: &Self::Query<'_>, normal: Vec3, samples: &[(Vec3, Vec3)], accept: f64) -> Vec<usize>;
-    /// Where the ray from `o` along `d` meets the faces ahead of `o`: each meeting's distance, face
-    /// and point, nearest first; the first face it cannot meet exactly (a torus, a spline, a
-    /// revolution or a blend) as the error.
-    fn query_ray(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize>;
+    /// Where the ray from `o` along `d` meets the faces ahead of `o`, no further than `reach`
+    /// (`f64::INFINITY` for the whole ray): each meeting's distance, face and point, nearest first;
+    /// the first face it cannot meet exactly (a torus, a spline, a revolution or a blend) and may
+    /// reach as the error.
+    fn query_ray(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize>;
+    /// As `query_ray`, but answering what it can: the meetings with every face the ray meets
+    /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
+    /// meeting given is certain; the untested face could come before it.
+    fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
+
+    /// Whether face `face`'s NURBS form turns its natural normal against its surface's: a
+    /// shell's `forward` is about the face's surface, so the side the form is used on is
+    /// `forward != turns`. `Some(false)` for a face without a form or whose form is its
+    /// geometry (a blend, a sweep); `None` where the form does not evaluate.
+    fn face_form_turns(&self, face: &solidcore_record::brep::Face) -> Option<bool>;
 
     /// A body face's exact surface, in the kernel's own form.
     type FaceSurface: std::fmt::Debug;
@@ -114,4 +125,41 @@ pub trait Queries: Backend {
     /// The point of the face's surface nearest `p`, from the guess `guess` (the face's (u, v)),
     /// within the face's parameter box.
     fn face_surface_closest(&self, surface: &Self::FaceSurface, p: [f64; 3], guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused>;
+
+    /// How far face `face` of `body` rises along `axis` (a unit vector) above the plane through
+    /// `foot` normal to `axis`, inside the cylinder of `radius` about the line through `foot`
+    /// along `axis`. `face_normal` is the face's outward unit normal at `foot`; `tolerance` is
+    /// the model's length tolerance. The method follows the face's surface: a spline net is
+    /// bounded by subdividing its net, any other face (and a net whose bound does not settle) is
+    /// scanned by rays. `None` where the face is not reached.
+    ///
+    /// # Errors
+    /// The kernel's refusal: a face the body does not have, a body it cannot read, a failed query.
+    fn face_rise_in_cylinder(
+        &self,
+        body: &Self::Form,
+        face: usize,
+        foot: [f64; 3],
+        face_normal: [f64; 3],
+        axis: [f64; 3],
+        radius: f64,
+        tolerance: f64,
+    ) -> Result<Option<f64>, QueryRefused>;
+
+    /// Where a ray from `origin` along `direction` re-enters `body`'s material after leaving it:
+    /// the lowest such height along the ray among samples within `reach` of the ray's line,
+    /// heights in `[0, top]`; `slack` is the separation a sample must clear. `None` where no
+    /// sample re-enters.
+    ///
+    /// # Errors
+    /// The kernel's refusal: a body it cannot read, a failed ray or classification.
+    fn material_reentry_along(
+        &self,
+        body: &Self::Form,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        reach: f64,
+        top: f64,
+        slack: f64,
+    ) -> Result<Option<f64>, QueryRefused>;
 }

@@ -41,6 +41,16 @@ impl<'a> Query<'a> {
         Query { record, form: kernel().query(record) }
     }
 
+    /// `body` made ready: the record of the form the kernel answering queries holds it in
+    /// (solidcore's own form, also behind a body the loopback holds). A body another kernel holds
+    /// has its record made, and that read counted where this is asked from
+    /// ([`crate::record_reads`]), until that kernel answers these queries itself.
+    #[must_use]
+    #[track_caller]
+    pub fn of(body: &'a crate::Body) -> Query<'a> {
+        Query::new(body.kernel_record())
+    }
+
     /// The record it reads.
     #[must_use]
     pub fn record(&self) -> &'a Brep {
@@ -64,6 +74,13 @@ impl<'a> Query<'a> {
     #[must_use]
     pub fn edge_faces(&self, e: usize) -> Vec<usize> {
         kernel().query_edge_faces(&self.form, e)
+    }
+
+    /// Whether edge `e` is a straight line, as the record names its curve (`false` for an edge
+    /// the record does not have).
+    #[must_use]
+    pub fn edge_is_line(&self, e: usize) -> bool {
+        self.record.edges.get(e).is_some_and(|x| matches!(x.curve, solidcore_record::brep::Curve::Line { .. }))
     }
 
     /// Points of edge `e` from its start to its end, each with its parameter, as many as keep the
@@ -121,14 +138,23 @@ impl<'a> Query<'a> {
         kernel().query_faces_against(&self.form, normal, samples, accept)
     }
 
-    /// Where the ray from `o` along `d` meets the faces ahead of `o`: each meeting's distance, face
-    /// and point, nearest first; the first face it cannot meet exactly (a torus, a spline, a
-    /// revolution or a blend) as the error.
+    /// Where the ray from `o` along `d` meets the faces ahead of `o`, no further than `reach`
+    /// (`f64::INFINITY` for the whole ray): each meeting's distance, face and point, nearest first;
+    /// the first face it cannot meet exactly (a torus, a spline, a revolution or a blend) and may
+    /// reach as the error.
     ///
     /// # Errors
     /// The kernel's refusal.
-    pub fn ray(&self, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
-        kernel().query_ray(&self.form, o, d, accept)
+    pub fn ray(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+        kernel().query_ray(&self.form, o, d, accept, reach)
+    }
+
+    /// As [`Query::ray`], but answering what it can: the meetings with every face the ray meets
+    /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
+    /// meeting given is certain; the untested face could come before it.
+    #[must_use]
+    pub fn ray_known(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        kernel().query_ray_known(&self.form, o, d, accept, reach)
     }
 }
 
@@ -164,6 +190,50 @@ impl FaceSurface {
     }
 }
 
+/// Whether face `face` of `record` has a NURBS form that turns its normal against the face's own
+/// (a shell's side is then read `forward != turns`). `Some(false)` without a form; `None` where
+/// the form does not evaluate or the record has no such face.
+#[must_use]
+pub fn face_form_turns(record: &Brep, face: usize) -> Option<bool> {
+    kernel().face_form_turns(record.faces.get(face)?)
+}
+
+/// How far face `face` of `body` rises along `axis` (a unit vector) above the plane through
+/// `foot` normal to `axis`, inside the cylinder of `radius` about the line through `foot` along
+/// `axis`. `face_normal` is the face's outward unit normal at `foot`; `tolerance` the model's
+/// length tolerance. `None` where the face is not reached.
+///
+/// # Errors
+/// The kernel's refusal: a face the body does not have, a body it cannot read, a failed query.
+pub fn face_rise_in_cylinder(
+    body: &crate::Body,
+    face: usize,
+    foot: [f64; 3],
+    face_normal: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    tolerance: f64,
+) -> Result<Option<f64>, QueryRefused> {
+    kernel().face_rise_in_cylinder(body, face, foot, face_normal, axis, radius, tolerance)
+}
+
+/// Where a ray from `origin` along `direction` re-enters `body`'s material after leaving it: the
+/// lowest such height among samples within `reach` of the ray's line, heights in `[0, top]`;
+/// `slack` is the separation a sample must clear. `None` where no sample re-enters.
+///
+/// # Errors
+/// The kernel's refusal: a body it cannot read, a failed ray or classification.
+pub fn material_reentry_along(
+    body: &crate::Body,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    reach: f64,
+    top: f64,
+    slack: f64,
+) -> Result<Option<f64>, QueryRefused> {
+    kernel().material_reentry_along(body, origin, direction, reach, top, slack)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,7 +251,7 @@ mod tests {
         }
         let o = Vec3::new(1.0, 1.0, 10.0);
         let d = Vec3::new(0.0, 0.0, -1.0);
-        assert_eq!(routed.ray(o, d, 1e-6), direct.ray(o, d, 1e-6));
+        assert_eq!(routed.ray(o, d, 1e-6, f64::INFINITY), direct.ray(o, d, 1e-6, f64::INFINITY));
         // a refusal carries solidcore's words whole
         let words = direct.outline_stretches(Vec3::new(0.0, 0.0, 2.0), 10.0).unwrap_err().to_string();
         assert_eq!(routed.outline_stretches(Vec3::new(0.0, 0.0, 2.0), 10.0), Err(QueryRefused(words)));

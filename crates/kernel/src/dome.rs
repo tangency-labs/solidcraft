@@ -1,11 +1,9 @@
 //! A dome on a planar face of a body (#19532): the face raised along its outward normal into a
-//! cap. The cap is built and sewn onto the body by solidcore-ops ([`solidcore_ops::dome`]); here
+//! cap. The cap is built and sewn onto the body by solidcore-ops (`solidcore_ops::dome`); here
 //! its refusals become the kernel's own error.
 
-use solidcore_ops::dome::DomeShape;
-
 use crate::body::Body;
-use crate::{KernelError, Result};
+use crate::{DomeShape, KernelError, Result};
 
 /// The dome of `height` on face `face` of `b` (a face index of the body's record): `shape` is
 /// the cap's shape, and `reverse` would cut it into the body (refused until it is built).

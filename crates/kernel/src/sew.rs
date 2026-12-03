@@ -941,6 +941,7 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
     let faces = welded.as_deref().unwrap_or(faces);
     let (mut lo, mut hi) =
         (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+    let mut shortest = f64::INFINITY;
     for f in faces {
         for l in &f.loops {
             if l.is_empty() {
@@ -954,12 +955,23 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
                 }
                 lo = lo.min(a).min(b);
                 hi = hi.max(a).max(b);
+                let length = match e {
+                    EdgeSpec::Line { .. } => a.dist(b),
+                    EdgeSpec::Arc { mid, .. } => a.dist(*mid) + mid.dist(b),
+                    EdgeSpec::Chain { .. } => f64::INFINITY,
+                };
+                shortest = shortest.min(length);
             }
         }
     }
     // The record's working tolerance: 10⁻⁶ of the solid's size, at least 10⁻⁵ mm (the tolerance
-    // of a fitted face, `fill::face_tolerance`).
+    // of a fitted face, `fill::face_tolerance`). SMLib's check holds an edge to its zone, half
+    // the record's tolerance, so an edge whose ends lie nearer than that fails it (a cut's outline
+    // that runs a hair inside a sheet's edge leaves one, #23744). Where a line or an arc is that
+    // short (an arc no longer than its two chords through its middle), the record is as fine as
+    // that edge, though never finer than 10⁻⁵ mm.
     let tol = (lo.dist(hi) * 1e-6).max(1e-5);
+    let tol = if shortest * 2.0 < tol { shortest.max(1e-5) } else { tol };
     guard("sew", || {
         // Separate fans at a point only where contact is expected (as for edge sheets); a plain
         // sew refuses bodies touching at a vertex.
@@ -1018,7 +1030,7 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
             }
         }
         let made = assemble(Parts { vertices, edges, faces: out, tolerance: tol }, true)?;
-        let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| KernelError::smlib("sew: SMLib", e))?;
+        let smlib = solidcore_ops::isolated::Brep::from_record(&made.brep, true).map_err(|e| KernelError::smlib("sew: SMLib", e))?;
         let (body, order) = crate::native::body_from_smlib_ordered(&smlib)?;
         // The face of `faces` each face of the body was built from: record face `c` is SMLib's
         // face `c`, which the order places in the body.
@@ -1053,6 +1065,13 @@ fn join_touching_loops(faces: &mut [PartFace], edges: &[PartEdge]) -> Result<()>
         Ok(if u.forward { e.vertices[0] } else { e.vertices[1] })
     };
     for f in faces {
+        // Loops that share no vertex (a perforated plate's thousands of holes) need no join: one
+        // pass over the face's edges says so, rather than a search of every pair of its loops.
+        let mut first: HashMap<u32, usize> = HashMap::new();
+        let mut uses = f.loops.iter().enumerate().flat_map(|(li, l)| l.iter().map(move |u| (li, u)));
+        if !uses.try_fold(false, |shared, (li, u)| Ok::<_, KernelError>(shared || *first.entry(start(u)?).or_insert(li) != li))? {
+            continue;
+        }
         // Each join takes one loop away.
         'join: while f.loops.len() > 1 {
             for a in 0..f.loops.len() {
@@ -1740,6 +1759,46 @@ mod tests {
             record.faces.iter().filter(|f| f.loops.len() == 1 && matches!(&f.loops[0], b::Loop::Edges { edges } if edges.len() == 8)).collect();
         assert_eq!(caps.len(), 2, "each cap one loop of the outline's five edges and the cut-out's three");
         assert_eq!(record.vertices.len(), 14, "the corner one vertex on each cap");
+        let v = crate::validity(&body);
+        assert!(v.ok(), "{v:?}");
+    }
+
+    /// A 40 x 40 x 1 plate with a grid of 400 square holes, as a perforated sheet's caps carry
+    /// them: the holes touch nothing, so each cap keeps its outline and every hole as a loop of
+    /// its own, and no wall's vertex is shared with another loop.
+    #[test]
+    fn a_plate_of_many_holes_keeps_each_hole_a_loop_of_its_own() {
+        let n = 20;
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let ring = |pts: &[(f64, f64)], z: f64| -> Vec<EdgeSpec> {
+            (0..pts.len())
+                .map(|i| EdgeSpec::Line { a: at(pts[i].0, pts[i].1, z), b: at(pts[(i + 1) % pts.len()].0, pts[(i + 1) % pts.len()].1, z) })
+                .collect()
+        };
+        let down = |l: Vec<EdgeSpec>| -> Vec<EdgeSpec> { l.into_iter().rev().map(|e| e.reversed()).collect() };
+        let side = 2.0 * n as f64;
+        let outline = vec![(0.0, 0.0), (side, 0.0), (side, side), (0.0, side)];
+        // Clockwise: holes, 1 x 1 on a 2 mm grid.
+        let holes: Vec<Vec<(f64, f64)>> = (0..n)
+            .flat_map(|i| (0..n).map(move |j| (2.0 * i as f64 + 0.5, 2.0 * j as f64 + 0.5)))
+            .map(|(x, y)| vec![(x, y), (x, y + 1.0), (x + 1.0, y + 1.0), (x + 1.0, y)])
+            .collect();
+        let loops = std::iter::once(&outline).chain(&holes);
+        let mut faces = vec![
+            FaceSpec { loops: loops.clone().map(|l| ring(l, 1.0)).collect(), surface: SurfSpec::Plane, probe: None },
+            FaceSpec { loops: loops.clone().map(|l| down(ring(l, 0.0))).collect(), surface: SurfSpec::Plane, probe: None },
+        ];
+        for pts in loops {
+            for i in 0..pts.len() {
+                let ((ax, ay), (bx, by)) = (pts[i], pts[(i + 1) % pts.len()]);
+                faces.push(quad(at(ax, ay, 0.0), at(bx, by, 0.0), at(bx, by, 1.0), at(ax, ay, 1.0)));
+            }
+        }
+        let body = sew_touching(&faces).unwrap();
+        let record = crate::brep_record(&body).unwrap();
+        assert_eq!(record.faces.len(), 2 + 4 + 4 * n * n);
+        assert_eq!(record.faces.iter().filter(|f| f.loops.len() == 1 + n * n).count(), 2, "each cap: the outline and every hole");
+        assert_eq!(record.vertices.len(), 8 * (1 + n * n), "no vertex shared between loops");
         let v = crate::validity(&body);
         assert!(v.ok(), "{v:?}");
     }
