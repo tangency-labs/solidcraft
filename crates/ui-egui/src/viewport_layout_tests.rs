@@ -1285,18 +1285,21 @@ fn moving_the_view_keeps_an_open_extrude_and_its_preview() {
     use egui::{Event, Modifiers, PointerButton};
     let mut failed = Vec::new();
     for preset in NAV_PRESETS {
-        let mut drags: Vec<(PointerButton, Modifiers)> = preset
-            .bindings
+        // The mapping's own one-button drags (not its chords or a held ordinary key).
+        let mut drags: Vec<(PointerButton, Modifiers)> = crate::nav_bindings::base(preset.id)
             .iter()
-            .filter_map(|b| {
-                let button = match b.button {
-                    NavButton::Left => PointerButton::Primary,
-                    NavButton::Middle => PointerButton::Middle,
-                    NavButton::Right => PointerButton::Secondary,
+            .filter(|e| e.origin == crate::nav_bindings::Origin::Preset && e.binding.keys.key.is_none())
+            .filter_map(|e| {
+                let crate::nav_bindings::Trigger::Buttons(set, crate::nav_bindings::Gesture::Drag) = e.binding.trigger else { return None };
+                let mut buttons = set.buttons();
+                let button = match (buttons.next(), buttons.next()) {
+                    (Some(NavButton::Left), None) => PointerButton::Primary,
+                    (Some(NavButton::Middle), None) => PointerButton::Middle,
+                    (Some(NavButton::Right), None) => PointerButton::Secondary,
                     _ => return None,
                 };
-                let ctrl = b.keys.ctrl;
-                Some((button, Modifiers { shift: b.keys.shift, alt: b.keys.alt, ctrl, command: ctrl, mac_cmd: false }))
+                let keys = e.binding.keys;
+                Some((button, Modifiers { shift: keys.shift, alt: keys.alt, ctrl: keys.ctrl, command: keys.ctrl, mac_cmd: false }))
             })
             .collect();
         drags.push((PointerButton::Primary, Modifiers { ctrl: true, command: true, ..Modifiers::NONE }));
