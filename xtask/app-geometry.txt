@@ -632,7 +632,6 @@ crates/engine/src/mesh_lines/projection.rs:merge_lines dot
 crates/engine/src/mesh_lines/scene.rs:Facing::of cross
 crates/engine/src/mesh_lines/scene.rs:Projected::new triangles
 crates/engine/src/mesh_lines/scene.rs:Shared::new triangles
-crates/engine/src/mesh_lines/scene.rs:drawing triangles
 crates/engine/src/mesh_lines/scene.rs:edge_on dot,triangles
 crates/engine/src/mesh_lines/scene.rs:triangle triangles
 crates/engine/src/pick_pieces.rs:grouped_selection_in triangles

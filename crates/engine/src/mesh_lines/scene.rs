@@ -542,7 +542,7 @@ pub(crate) fn index(scene: &Scene, sketch: &[Part]) -> Result<Index, Refused> {
     let eps = scale * 1e-8;
     // Indexed input can have many triangles but very few positions. Bound adjacency/sort
     // scratch space as well as the retained mesh bytes before starting parallel builders.
-    let unique_triangles = scene.meshes.iter().try_fold(0usize, |n, m| n.checked_add(m.triangles.len()));
+    let unique_triangles = scene.meshes.iter().try_fold(0usize, |n, m| n.checked_add(m.triangle_count()));
     if unique_triangles.is_none_or(|n| n > MAX_SHARED_TRIANGLES) {
         return Err(Refused::MeshTriangles(MAX_SHARED_TRIANGLES));
     }
