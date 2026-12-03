@@ -49,11 +49,12 @@ use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_PARAM, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::p3::EdgeEnds;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::crv_fit::p1::approx_knots;
 use crate::nurbs::crv_fit::within::refit_within;
 use crate::nurbs::crv_tool::p2::make_compatible;
 use crate::nurbs::knots::KnotVector;
-use crate::nurbs::math::NOW;
+use crate::nurbs::math::{CPoint, NOW};
 use crate::query::curve_surface_gap::{
     curve_face_gap_bound, point_face_gap_bound, trim_same_parameter_gap_bound_within,
 };
@@ -162,7 +163,7 @@ pub fn heal_curve_cusps(
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
     heal_3d_edge_cusps(k, b, env, &mut out)?;
-    heal_2d_uv_trim_cusps(k, b, &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, env, &mut out)?;
     Ok(out)
 }
 
@@ -440,6 +441,249 @@ fn sync_trims_for_replaced_3d_curve(
     Ok(true)
 }
 
+/// Collects `(holder, trim)` pairs for all edgeuses on `e` that own a UV trim curve.
+fn save_uv_trims(b: &Brep, e: EdgeId) -> Result<Vec<(EdgeuseId, Curve)>> {
+    let mut saved = Vec::new();
+    let mut seen = BTreeSet::new();
+    for eu in edge::edgeuses(b, e, None, None)? {
+        let (trim_opt, holder_opt) = eu1::uv_trim_curve(b, eu)?;
+        if let (Some(trim), Some(holder)) = (trim_opt, holder_opt) {
+            if seen.insert(holder) {
+                saved.push((holder, trim.clone()));
+            }
+        }
+    }
+    Ok(saved)
+}
+
+/// Re-installs previously saved UV trim curves without growing tolerances.
+fn restore_uv_trims(b: &mut Brep, trims: Vec<(EdgeuseId, Curve)>) -> Result<()> {
+    for (holder, trim) in trims {
+        eu1::set_uv_trim_curve(
+            b,
+            holder,
+            eu1::UvTrimCurveArg::New(Box::new(trim)),
+            0.0,
+            false,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// Replaces `e`'s 3D curve while preserving its existing UV trim curves.
+fn replace_3d_curve_preserving_trims(
+    b: &mut Brep,
+    e: EdgeId,
+    new_curve: Curve,
+    env: &mut NotifyEnv<'_>,
+) -> Result<()> {
+    let saved = save_uv_trims(b, e)?;
+    edge::replace_3d_curve(b, e, Some(new_curve), env)?;
+    restore_uv_trims(b, saved)
+}
+
+/// Linearly maps `curve` so its sub-interval `old_ivl` maps onto `new_ivl` with exact geometry.
+fn reparam_curve_to_edge_interval(
+    k: &Kernel,
+    curve: &Curve,
+    old_ivl: Extent1d,
+    new_ivl: Extent1d,
+) -> Result<Option<Curve>> {
+    let old_len = old_ivl.length();
+    let new_len = new_ivl.length();
+    if !(old_len.is_finite() && old_len > EFF_ZERO_PARAM && new_len.is_finite() && new_len > 0.0) {
+        return Ok(None);
+    }
+    let mut copy = curve.clone_for_evaluation()?;
+    if let CurveKind::BSpline(bs) = copy.kind_mut() {
+        let nat = bs.natural_interval();
+        let zero_min = 100.0 * old_ivl.min().scaled_zero();
+        let zero_max = 100.0 * old_ivl.max().scaled_zero();
+        if old_ivl.min() > nat.min() + zero_min || old_ivl.max() < nat.max() - zero_max {
+            let Some(trimmed) = bs.trimmed(k, old_ivl.min(), old_ivl.max())? else {
+                return Ok(None);
+            };
+            *bs = trimmed;
+        }
+        copy.edit_parameterization_exactly(k, &new_ivl)?;
+        return Ok(Some(copy));
+    }
+    let nat = copy.natural_interval();
+    let scale = new_len / old_len;
+    let new_nat_min = (nat.min() - old_ivl.min()) * scale + new_ivl.min();
+    let new_nat_max = (nat.max() - old_ivl.min()) * scale + new_ivl.min();
+    if !(new_nat_min.is_finite() && new_nat_max.is_finite() && new_nat_min < new_nat_max) {
+        return Ok(None);
+    }
+    copy.edit_parameterization(k, &Extent1d::from_min_max(new_nat_min, new_nat_max))?;
+    Ok(Some(copy))
+}
+
+/// Reparameterizes `e` and all its UV trims linearly onto `[0.0, len.max(1.0)]` when `ivl` is
+/// compressed far below physical length, clearing scale-inflated `Test #13/#14` failures without
+/// altering geometry.
+fn try_reparameterize_edge_cusp(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    ivl: Extent1d,
+    require_3d_pass: bool,
+    target_holder: Option<EdgeuseId>,
+    env: &mut NotifyEnv<'_>,
+) -> Result<bool> {
+    let Some(orig_curve) = b.edge(e)?.curve.clone() else {
+        return Ok(false);
+    };
+    let len = orig_curve.approximate_length(k, &ivl, 5, false)?.0;
+    if !(len.is_finite() && len > EFF_ZERO) {
+        return Ok(false);
+    }
+    let target_hi = len.max(1.0);
+    if ivl.length() >= 0.5 * target_hi {
+        return Ok(false);
+    }
+    let new_ivl = Extent1d::from_min_max(0.0, target_hi);
+    let edge_tol = edge::tolerance(b, e)?;
+
+    b.with_rollback(
+        |b| {
+            let Some(new_3d) = reparam_curve_to_edge_interval(k, &orig_curve, ivl, new_ivl)? else {
+                return Ok(false);
+            };
+            let saved = save_uv_trims(b, e)?;
+            let mut new_trims = Vec::new();
+            let mut was_valid = Vec::new();
+            let mut orig_gaps = Vec::new();
+            let old_ends = edge_ends(k, b, e)?;
+            let orig_eval = prepared_curve_for_eval(k, &orig_curve)?;
+            for &(holder, ref trim) in &saved {
+                let Some(f) = eu1::face(b, holder)? else {
+                    return Ok(false);
+                };
+                let Some(surface) = b
+                    .face(f)?
+                    .surface
+                    .as_ref()
+                    .map(Surface::clone_for_evaluation)
+                    .transpose()?
+                else {
+                    return Ok(false);
+                };
+                let prev_ok = match trim.kind() {
+                    CurveKind::BSpline(bs) => {
+                        let (ok, list) = check_bspline(
+                            k,
+                            bs,
+                            ObjectKey(u64::from(holder.index())),
+                            Some(&surface),
+                            Some(&old_ends),
+                        )?;
+                        !has_any_failure(ok, &list)
+                    }
+                    _ => true,
+                };
+                let og = trim_same_parameter_gap_bound_within(
+                    k,
+                    &surface,
+                    &orig_eval,
+                    trim,
+                    [ivl.min(), ivl.max()],
+                    1e-12,
+                    [edge_tol, edge_tol * 100.0],
+                    None,
+                )?;
+                let Some(reparam_trim) = reparam_curve_to_edge_interval(k, trim, ivl, new_ivl)?
+                else {
+                    return Ok(false);
+                };
+                new_trims.push((holder, surface, reparam_trim));
+                was_valid.push(prev_ok);
+                orig_gaps.push(og);
+            }
+
+            edge::replace_3d_curve(b, e, Some(new_3d.clone()), env)?;
+            for (holder, _, reparam_trim) in &new_trims {
+                eu1::set_uv_trim_curve(
+                    b,
+                    *holder,
+                    eu1::UvTrimCurveArg::New(Box::new(reparam_trim.clone())),
+                    0.0,
+                    false,
+                    None,
+                )?;
+            }
+
+            let new_ends = edge_ends(k, b, e)?;
+            if let CurveKind::BSpline(bs) = new_3d.kind() {
+                if require_3d_pass {
+                    if validate_3d_replacement(k, b, e, bs, new_ivl, &new_3d, None)?.is_err() {
+                        return Ok(false);
+                    }
+                } else {
+                    let (ok, list) = check_bspline(
+                        k,
+                        bs,
+                        ObjectKey(u64::from(e.index())),
+                        None,
+                        Some(&new_ends),
+                    )?;
+                    if has_any_failure(ok, &list) {
+                        return Ok(false);
+                    }
+                }
+            }
+
+            let new_eval = prepared_curve_for_eval(k, &new_3d)?;
+            let mut target_cleared = target_holder.is_none();
+            for ((&(holder, ref surface, ref reparam_trim), &prev_ok), &og) in
+                new_trims.iter().zip(was_valid.iter()).zip(orig_gaps.iter())
+            {
+                let allowed = match og {
+                    Some(g) if g.is_finite() && g > edge_tol => g,
+                    _ => edge_tol,
+                };
+                let gap_ok = trim_same_parameter_gap_bound_within(
+                    k,
+                    surface,
+                    &new_eval,
+                    reparam_trim,
+                    [new_ivl.min(), new_ivl.max()],
+                    1e-12,
+                    [allowed, allowed],
+                    None,
+                )?
+                .is_some_and(|g| g.is_finite() && g <= allowed);
+                if !gap_ok {
+                    return Ok(false);
+                }
+                let trim_ok = match reparam_trim.kind() {
+                    CurveKind::BSpline(bs) => {
+                        let (ok, list) = check_bspline(
+                            k,
+                            bs,
+                            ObjectKey(u64::from(holder.index())),
+                            Some(surface),
+                            Some(&new_ends),
+                        )?;
+                        !has_any_failure(ok, &list)
+                    }
+                    _ => true,
+                };
+                if prev_ok && !trim_ok {
+                    return Ok(false);
+                }
+                if target_holder == Some(holder) && trim_ok {
+                    target_cleared = true;
+                }
+            }
+
+            Ok(target_cleared)
+        },
+        |r| matches!(r, Ok(true)),
+    )
+}
+
 /// Phase 1: repairs 3D edge curves failing `SmBSplineCurve::Test #14`.
 fn heal_3d_edge_cusps(
     k: &mut Kernel,
@@ -489,11 +733,17 @@ fn heal_3d_edge_cusps(
                     && (t_nat.max() - ivl.max()).abs() <= zero_max
                     && validate_3d_replacement(k, b, e, &trimmed, ivl, &orig_curve, None)?.is_ok()
                 {
-                    edge::replace_3d_curve(b, e, Some(Curve::from(trimmed)), env)?;
+                    replace_3d_curve_preserving_trims(b, e, Curve::from(trimmed), env)?;
                     out.trimmed_edges.push(e);
                     continue;
                 }
             }
+        }
+
+        // Strategy 14.1b: linearly reparameterize compressed parameter domains to length scale.
+        if try_reparameterize_edge_cusp(k, b, e, ivl, true, None, env)? {
+            out.trimmed_edges.push(e);
+            continue;
         }
 
         // Strategy 14.2: split at sharp ends and/or interior cusp parameter(s).
@@ -502,9 +752,9 @@ fn heal_3d_edge_cusps(
             continue;
         }
 
-        // Strategy 14.3: tolerance-bounded smooth cubic refit (within 0.5 * edge_tol).
+        // Strategy 14.3: tolerance-bounded smooth cubic refit (excising hooks or refitting within tol).
         if let Some(gap) =
-            try_refit_3d_cusp_edge(k, b, e, orig_bs, &orig_curve, ivl, edge_tol, env)?
+            try_refit_3d_cusp_edge(k, b, e, orig_bs, &orig_curve, ivl, &t_fails, edge_tol, env)?
         {
             out.refit_edges.push(RefitCuspEdge {
                 edge: e,
@@ -825,7 +1075,381 @@ fn split_edge_preserving_trims(
     Ok(Some((new_edge, nv)))
 }
 
-/// Attempts a tolerance-bounded smooth cubic refit of `orig_bs` on `ivl` within `0.5 * edge_tol`.
+/// Validates `cand` on `e`, replaces `e`'s 3D curve while keeping/rebuilding all UV trims,
+/// and rolls back `b` if any certification or trim sync fails.
+/// Validates `cand` on `e` and installs it while updating UV trims within tolerance.
+#[allow(clippy::too_many_arguments)]
+fn try_accept_3d_candidate(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    cand: &BSplineCurve,
+    ivl: Extent1d,
+    orig_curve: &Curve,
+    max_shift: Option<f64>,
+    env: &mut NotifyEnv<'_>,
+) -> Result<Option<f64>> {
+    b.with_rollback(
+        |b| {
+            let Ok(gap) = validate_3d_replacement(k, b, e, cand, ivl, orig_curve, max_shift)?
+            else {
+                return Ok(None);
+            };
+            let cand_curve = Curve::from(cand.clone());
+            replace_3d_curve_preserving_trims(b, e, cand_curve.clone(), env)?;
+            if sync_trims_for_replaced_3d_curve(k, b, e, &cand_curve, ivl)? {
+                Ok(Some(gap))
+            } else {
+                Ok(None)
+            }
+        },
+        |r| matches!(r, Ok(Some(_))),
+    )
+}
+
+/// Shortest Euclidean distance from `p` to segment `[a, b]`.
+fn point_to_segment_distance(p: Point3, a: Point3, b: Point3) -> f64 {
+    let ab = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+    let ap = Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z);
+    let len_sq = ab.dot(ab);
+    if len_sq <= EFF_ZERO * EFF_ZERO {
+        return ap.length();
+    }
+    let s = (ap.dot(ab) / len_sq).clamp(0.0, 1.0);
+    let closest = Point3::new(a.x + s * ab.x, a.y + s * ab.y, a.z + s * ab.z);
+    p.distance(closest)
+}
+
+/// Maximum point-to-polyline distance across `samples` against `poly`.
+fn max_polyline_deviation(samples: &[Point3], poly: &[Point3]) -> f64 {
+    let mut worst = 0.0_f64;
+    for &p in samples {
+        let mut best = f64::INFINITY;
+        for pair in poly.windows(2) {
+            if let [a, b] = *pair {
+                best = best.min(point_to_segment_distance(p, a, b));
+            }
+        }
+        if !best.is_finite() {
+            return f64::INFINITY;
+        }
+        worst = worst.max(best);
+    }
+    worst
+}
+
+/// Checks that `[t_a, t_b]` on `cand` stays geometrically within `limit` of `orig_bs` (independent
+/// of velocity differences caused by excising a foldback hook) and that untouched outer spans match
+/// `orig_bs` parametrically within `0.5 * limit`.
+fn bridge_geometry_within(
+    k: &Kernel,
+    orig_bs: &BSplineCurve,
+    orig_curve: &Curve,
+    cand: &BSplineCurve,
+    ivl: Extent1d,
+    [t_a, t_b]: [f64; 2],
+    limit: f64,
+) -> Result<bool> {
+    const SAMPLE_COUNT: usize = 48;
+    let [t0, t1] = [ivl.min(), ivl.max()];
+    let scaled_zero = EFF_ZERO_PARAM * (1.0 + t0.abs().max(t1.abs()));
+    if t_a > t0 + scaled_zero {
+        let Some(cand_head) = cand.trimmed(k, t0, t_a)? else {
+            return Ok(false);
+        };
+        let s =
+            certified_3d_curve_shift(k, orig_curve, &cand_head, Extent1d::from_min_max(t0, t_a))?;
+        if !(s.is_finite() && s <= GAP_SHARE * limit) {
+            return Ok(false);
+        }
+    }
+    if t_b < t1 - scaled_zero {
+        let Some(cand_tail) = cand.trimmed(k, t_b, t1)? else {
+            return Ok(false);
+        };
+        let s =
+            certified_3d_curve_shift(k, orig_curve, &cand_tail, Extent1d::from_min_max(t_b, t1))?;
+        if !(s.is_finite() && s <= GAP_SHARE * limit) {
+            return Ok(false);
+        }
+    }
+    let mut orig_pts = Vec::new();
+    let mut cand_pts = Vec::new();
+    for i in 0..=SAMPLE_COUNT {
+        let u = (i as f64) / (SAMPLE_COUNT as f64);
+        let t = t_a + (t_b - t_a) * u;
+        orig_pts.push(orig_bs.evaluate_point(t)?);
+        cand_pts.push(cand.evaluate_point(t)?);
+    }
+    // Account for piecewise-linear discretization sag on each segment.
+    let mut max_seg_half = 0.0_f64;
+    for pts in [&orig_pts, &cand_pts] {
+        for w in pts.windows(2) {
+            if let [a, b] = *w {
+                max_seg_half = max_seg_half.max(0.5 * a.distance(b));
+            }
+        }
+    }
+    let d1 = max_polyline_deviation(&orig_pts, &cand_pts);
+    let d2 = max_polyline_deviation(&cand_pts, &orig_pts);
+    Ok(d1.is_finite() && d2.is_finite() && d1.max(d2) + max_seg_half <= limit)
+}
+
+/// Evaluates point and 1st derivative of `bs` at `t`, returning `(point, unit_tangent)`.
+fn eval_point_and_unit_tangent(
+    bs: &BSplineCurve,
+    t: f64,
+    upper: bool,
+) -> Result<Option<(Point3, Vec3)>> {
+    let Some(v) = ignored(bs.evaluate(t, 1, upper, false))? else {
+        return Ok(None);
+    };
+    let Some(&pt) = v.first() else {
+        return Ok(None);
+    };
+    let Some(&der) = v.get(1) else {
+        return Ok(None);
+    };
+    let Ok(unit) = der.unitize() else {
+        return Ok(None);
+    };
+    Ok(Some((Point3::new(pt.x, pt.y, pt.z), unit)))
+}
+
+/// Builds a single clamped cubic Bézier `BSplineCurve` over `[t_a, t_b]` from `p_a` to `p_b`
+/// matching given unit end tangents (or reflected smooth end tangent when one is `None`).
+fn build_g1_cubic_bridge(
+    [t_a, t_b]: [f64; 2],
+    p_a: Point3,
+    p_b: Point3,
+    tan_a: Option<Vec3>,
+    tan_b: Option<Vec3>,
+) -> Option<BSplineCurve> {
+    if !(t_a.is_finite() && t_b.is_finite() && t_b > t_a) {
+        return None;
+    }
+    let chord = Vec3::new(p_b.x - p_a.x, p_b.y - p_a.y, p_b.z - p_a.z);
+    let len = chord.length();
+    if !(len.is_finite() && len > EFF_ZERO) {
+        return None;
+    }
+    let chord_hat = chord / len;
+    let reflect = |t_hat: Vec3| -> Vec3 {
+        let r = 2.0 * chord_hat.dot(t_hat) * chord_hat - t_hat;
+        if r.dot(chord_hat) > 0.1 {
+            r.unitize().unwrap_or(chord_hat)
+        } else {
+            chord_hat
+        }
+    };
+    let t_hat_a = match tan_a {
+        Some(t) => t,
+        None => match tan_b {
+            Some(tb) => reflect(tb),
+            None => chord_hat,
+        },
+    };
+    let t_hat_b = match tan_b {
+        Some(t) => t,
+        None => match tan_a {
+            Some(ta) => reflect(ta),
+            None => chord_hat,
+        },
+    };
+    let arm = len / 3.0;
+    let b0 = CPoint::new(p_a.x, p_a.y, p_a.z, NOW);
+    let b1 = CPoint::new(
+        p_a.x + arm * t_hat_a.x,
+        p_a.y + arm * t_hat_a.y,
+        p_a.z + arm * t_hat_a.z,
+        NOW,
+    );
+    let b2 = CPoint::new(
+        p_b.x - arm * t_hat_b.x,
+        p_b.y - arm * t_hat_b.y,
+        p_b.z - arm * t_hat_b.z,
+        NOW,
+    );
+    let b3 = CPoint::new(p_b.x, p_b.y, p_b.z, NOW);
+    let knots = vec![t_a, t_a, t_a, t_a, t_b, t_b, t_b, t_b];
+    let Ok(nurb) = NlCurve::new(vec![b0, b1, b2, b3], 3, knots) else {
+        return None;
+    };
+    let bs = BSplineCurve::from_nurb(nurb, 3, false);
+    let _ = ignored(bs.nurb_ref());
+    Some(bs)
+}
+
+/// Joins `segments` over `[t0, t1]` and sets exact natural interval `ivl`.
+fn join_segments_on_interval(segments: &mut [BSplineCurve], ivl: Extent1d) -> Option<BSplineCurve> {
+    let Ok(mut joined) = BSplineCurve::create_by_joining(segments, None) else {
+        return None;
+    };
+    let _ = ignored(joined.reparam_to(&ivl));
+    Some(joined)
+}
+
+/// Excises local foldback hooks or interior cusps around `t_fails` by replacing the small
+/// failing interval with a G1 smooth cubic Bézier bridge while keeping the clean spans exact.
+#[allow(clippy::too_many_arguments)]
+fn try_bridge_3d_cusp_hooks(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    source_bs: &BSplineCurve,
+    orig_curve: &Curve,
+    ivl: Extent1d,
+    t_fails: &[f64],
+    edge_tol: f64,
+    env: &mut NotifyEnv<'_>,
+) -> Result<Option<f64>> {
+    let [t0, t1] = [ivl.min(), ivl.max()];
+    let span = t1 - t0;
+    if !(span.is_finite() && span > EFF_ZERO_PARAM) {
+        return Ok(None);
+    }
+    let p0 = source_bs.evaluate_point(t0)?;
+    let p1 = source_bs.evaluate_point(t1)?;
+    let scaled_zero = EFF_ZERO_PARAM * (1.0 + t0.abs().max(t1.abs()));
+
+    for &tf in t_fails {
+        if !(tf.is_finite() && tf > t0 + scaled_zero && tf < t1 - scaled_zero) {
+            continue;
+        }
+        let pf = source_bs.evaluate_point(tf)?;
+
+        // 1. Hook near start vertex (`t_a == t0`): bridge `[t0, t_b]` and keep `[t_b, t1]` exact.
+        if p0.distance(pf) <= 1.5 * edge_tol {
+            for &frac_past in &[0.005, 0.01, 0.02, 0.025, 0.03, 0.04, 0.06, 0.10, 0.16] {
+                let t_b = tf + frac_past * span;
+                if t_b >= t1 - scaled_zero {
+                    continue;
+                }
+                let Some((p_b, tan_b)) = eval_point_and_unit_tangent(source_bs, t_b, true)? else {
+                    continue;
+                };
+                let chord = Vec3::new(p_b.x - p0.x, p_b.y - p0.y, p_b.z - p0.z);
+                if chord.length() <= EFF_ZERO || chord.dot(tan_b) <= 0.0 {
+                    continue;
+                }
+                let Some(bridge) = build_g1_cubic_bridge([t0, t_b], p0, p_b, None, Some(tan_b))
+                else {
+                    continue;
+                };
+                let Some(tail) = source_bs.trimmed(k, t_b, t1)? else {
+                    continue;
+                };
+                let mut segs = [bridge, tail];
+                let Some(cand) = join_segments_on_interval(&mut segs, ivl) else {
+                    continue;
+                };
+                if !bridge_geometry_within(
+                    k,
+                    source_bs,
+                    orig_curve,
+                    &cand,
+                    ivl,
+                    [t0, t_b],
+                    edge_tol,
+                )? {
+                    continue;
+                }
+                if let Some(gap) =
+                    try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, None, env)?
+                {
+                    return Ok(Some(gap));
+                }
+            }
+        }
+
+        // 2. Hook near end vertex (`t_b == t1`): keep `[t0, t_a]` exact and bridge `[t_a, t1]`.
+        if p1.distance(pf) <= 1.5 * edge_tol {
+            for &frac_before in &[0.005, 0.01, 0.02, 0.025, 0.03, 0.04, 0.06, 0.10, 0.16] {
+                let t_a = tf - frac_before * span;
+                if t_a <= t0 + scaled_zero {
+                    continue;
+                }
+                let Some((p_a, tan_a)) = eval_point_and_unit_tangent(source_bs, t_a, false)? else {
+                    continue;
+                };
+                let chord = Vec3::new(p1.x - p_a.x, p1.y - p_a.y, p1.z - p_a.z);
+                if chord.length() <= EFF_ZERO || chord.dot(tan_a) <= 0.0 {
+                    continue;
+                }
+                let Some(head) = source_bs.trimmed(k, t0, t_a)? else {
+                    continue;
+                };
+                let Some(bridge) = build_g1_cubic_bridge([t_a, t1], p_a, p1, Some(tan_a), None)
+                else {
+                    continue;
+                };
+                let mut segs = [head, bridge];
+                let Some(cand) = join_segments_on_interval(&mut segs, ivl) else {
+                    continue;
+                };
+                if !bridge_geometry_within(
+                    k,
+                    source_bs,
+                    orig_curve,
+                    &cand,
+                    ivl,
+                    [t_a, t1],
+                    edge_tol,
+                )? {
+                    continue;
+                }
+                if let Some(gap) =
+                    try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, None, env)?
+                {
+                    return Ok(Some(gap));
+                }
+            }
+        }
+
+        // 3. Interior cusp: excise `[t_a, t_b]` straddling `tf` and bridge smoothly.
+        for &half in &[0.015, 0.03, 0.06, 0.10] {
+            let t_a = tf - half * span;
+            let t_b = tf + half * span;
+            if t_a <= t0 + scaled_zero || t_b >= t1 - scaled_zero {
+                continue;
+            }
+            let Some((p_a, tan_a)) = eval_point_and_unit_tangent(source_bs, t_a, false)? else {
+                continue;
+            };
+            let Some((p_b, tan_b)) = eval_point_and_unit_tangent(source_bs, t_b, true)? else {
+                continue;
+            };
+            let chord = Vec3::new(p_b.x - p_a.x, p_b.y - p_a.y, p_b.z - p_a.z);
+            if chord.dot(tan_a) <= 0.0 || chord.dot(tan_b) <= 0.0 {
+                continue;
+            }
+            let (Some(head), Some(bridge), Some(tail)) = (
+                source_bs.trimmed(k, t0, t_a)?,
+                build_g1_cubic_bridge([t_a, t_b], p_a, p_b, Some(tan_a), Some(tan_b)),
+                source_bs.trimmed(k, t_b, t1)?,
+            ) else {
+                continue;
+            };
+            let mut segs = [head, bridge, tail];
+            let Some(cand) = join_segments_on_interval(&mut segs, ivl) else {
+                continue;
+            };
+            if !bridge_geometry_within(k, source_bs, orig_curve, &cand, ivl, [t_a, t_b], edge_tol)?
+            {
+                continue;
+            }
+            if let Some(gap) = try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, None, env)?
+            {
+                return Ok(Some(gap));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Attempts a tolerance-bounded smooth cubic refit of `orig_bs` on `ivl` within edge tolerance.
+#[allow(clippy::too_many_arguments)]
 fn try_refit_3d_cusp_edge(
     k: &mut Kernel,
     b: &mut Brep,
@@ -833,6 +1457,7 @@ fn try_refit_3d_cusp_edge(
     orig_bs: &BSplineCurve,
     orig_curve: &Curve,
     ivl: Extent1d,
+    t_fails: &[f64],
     edge_tol: f64,
     env: &mut NotifyEnv<'_>,
 ) -> Result<Option<f64>> {
@@ -854,38 +1479,32 @@ fn try_refit_3d_cusp_edge(
             if let Ok(fit) = refit_within(&source_nurb, 3, target, None, None, 128) {
                 if fit.bound.is_finite() && fit.bound <= allowed_shift {
                     let cand = BSplineCurve::from_nurb(fit.curve, 3, false);
-                    let res = b.with_rollback(
-                        |b| {
-                            let Ok(Ok(gap)) = validate_3d_replacement(
-                                k,
-                                b,
-                                e,
-                                &cand,
-                                ivl,
-                                orig_curve,
-                                Some(allowed_shift),
-                            ) else {
-                                return Ok(None);
-                            };
-                            let cand_curve = Curve::from(cand.clone());
-                            if sync_trims_for_replaced_3d_curve(k, b, e, &cand_curve, ivl)? {
-                                edge::replace_3d_curve(b, e, Some(cand_curve), env)?;
-                                Ok(Some(gap))
-                            } else {
-                                Ok(None)
-                            }
-                        },
-                        |r| matches!(r, Ok(Some(_))),
-                    )?;
-                    if res.is_some() {
-                        return Ok(res);
+                    if let Some(gap) = try_accept_3d_candidate(
+                        k,
+                        b,
+                        e,
+                        &cand,
+                        ivl,
+                        orig_curve,
+                        Some(allowed_shift),
+                        env,
+                    )? {
+                        return Ok(Some(gap));
                     }
                 }
             }
         }
     }
 
-    // 2. Fallback: smooth uniform-knot cubic least-squares fit (`approx_knots`).
+    // 2. Try local G1 cubic bridge across end foldbacks / interior cusps within `edge_tol`
+    //    (face gaps remain strictly certified within `0.5 * edge_tol`).
+    if let Some(gap) =
+        try_bridge_3d_cusp_hooks(k, b, e, &source_bs, orig_curve, ivl, t_fails, edge_tol, env)?
+    {
+        return Ok(Some(gap));
+    }
+
+    // 3. Fallback: smooth uniform-knot cubic least-squares fit (`approx_knots`).
     let [t0, t1] = [ivl.min(), ivl.max()];
     let mut samples = Vec::new();
     let mut params = Vec::new();
@@ -907,25 +1526,10 @@ fn try_refit_3d_cusp_edge(
         let Some(cand) = fit_clamped_cubic(&samples, &params, [t0, t1], spans, 3)? else {
             continue;
         };
-        let res = b.with_rollback(
-            |b| {
-                let Ok(Ok(gap)) =
-                    validate_3d_replacement(k, b, e, &cand, ivl, orig_curve, Some(allowed_shift))
-                else {
-                    return Ok(None);
-                };
-                let cand_curve = Curve::from(cand.clone());
-                if sync_trims_for_replaced_3d_curve(k, b, e, &cand_curve, ivl)? {
-                    edge::replace_3d_curve(b, e, Some(cand_curve), env)?;
-                    Ok(Some(gap))
-                } else {
-                    Ok(None)
-                }
-            },
-            |r| matches!(r, Ok(Some(_))),
-        )?;
-        if res.is_some() {
-            return Ok(res);
+        if let Some(gap) =
+            try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, Some(allowed_shift), env)?
+        {
+            return Ok(Some(gap));
         }
     }
 
@@ -933,7 +1537,12 @@ fn try_refit_3d_cusp_edge(
 }
 
 /// Phase 2: repairs 2D UV trim curves failing `SmBSplineCurve::Test #13`.
-fn heal_2d_uv_trim_cusps(k: &mut Kernel, b: &mut Brep, out: &mut CurveCuspHealed) -> Result<()> {
+fn heal_2d_uv_trim_cusps(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    out: &mut CurveCuspHealed,
+) -> Result<()> {
     let faces = p1::faces(b, None)?;
     let mut visited_holders = BTreeSet::new();
     for f in faces {
@@ -987,6 +1596,10 @@ fn heal_2d_uv_trim_cusps(k: &mut Kernel, b: &mut Brep, out: &mut CurveCuspHealed
             }
 
             let ivl = b.edge(e)?.interval;
+            if try_reparameterize_edge_cusp(k, b, e, ivl, false, Some(holder), env)? {
+                out.trimmed_edges.push(e);
+                continue;
+            }
             let edge_tol = edge::tolerance(b, e)?;
             let Some(edge_curve) = b.edge(e)?.curve.as_ref() else {
                 out.refused_trims.push((e, f, CuspRefusal::MissingGeometry));
@@ -1403,6 +2016,58 @@ fn trace_projected_uv(
     Ok(uvs)
 }
 
+/// Validates a candidate 2D UV trim `cand` against domain bounds, periodic jumps, `Test #13`,
+/// pole dog-leg check, and `trim_same_parameter_gap_bound_within`, returning `(cand, gap)` on pass.
+#[allow(clippy::too_many_arguments)]
+fn validate_2d_uv_trim_candidate(
+    k: &Kernel,
+    b: &mut Brep,
+    holder: EdgeuseId,
+    surface: &Surface,
+    edge_curve: &Curve,
+    mut cand: BSplineCurve,
+    [t0, t1]: [f64; 2],
+    clamp: &UvClamp,
+    allowed_gap: f64,
+    ends: &EdgeEnds,
+) -> Result<Option<(BSplineCurve, f64)>> {
+    if !clamp.control_points_within(&cand) {
+        cand = clamp.clamp_bspline_interior(&cand)?;
+        if !clamp.control_points_within(&cand) {
+            return Ok(None);
+        }
+    }
+    if !cand.assert_no_periodic_jump(clamp.closed_u, clamp.closed_v, &clamp.surf_domain)? {
+        return Ok(None);
+    }
+    let (ok, list) = check_bspline(k, &cand, ObjectKey(0), Some(surface), Some(ends))?;
+    if has_any_failure(ok, &list) {
+        return Ok(None);
+    }
+    if !trim_clears_pole_dog_leg(k, b, holder, &cand)? {
+        return Ok(None);
+    }
+    let cand_curve = Curve::from(cand.clone());
+    let Some(gap) = trim_same_parameter_gap_bound_within(
+        k,
+        surface,
+        edge_curve,
+        &cand_curve,
+        [t0, t1],
+        1e-12,
+        [allowed_gap, allowed_gap],
+        None,
+    )?
+    else {
+        return Ok(None);
+    };
+    if gap.is_finite() && gap <= allowed_gap {
+        Ok(Some((cand, gap)))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Rebuilds a smooth clamped cubic 2D UV trim on `ivl` approximating `edge_curve` on `surface`,
 /// keeping exact endpoints `orig_uv(t0)` and `orig_uv(t1)` and certifying `|C(t) - S(W(t))| <= allowed_gap`.
 #[allow(clippy::too_many_arguments)]
@@ -1464,45 +2129,109 @@ fn rebuild_smooth_uv_trim(
         let pts_v3: Vec<Vec3> = trace.iter().map(|&[u, v]| Vec3::new(u, v, 0.0)).collect();
         for &spans in &[8usize, 12, 24, 48] {
             k.check_cancelled(OP)?;
-            let Some(mut cand) = fit_clamped_cubic(&pts_v3, &params, [t0, t1], spans, 2)? else {
+            let Some(cand) = fit_clamped_cubic(&pts_v3, &params, [t0, t1], spans, 2)? else {
                 continue;
             };
-            if !clamp.control_points_within(&cand) {
-                cand = clamp.clamp_bspline_interior(&cand)?;
-                if !clamp.control_points_within(&cand) {
-                    continue;
-                }
-            }
-            if !cand.assert_no_periodic_jump(clamp.closed_u, clamp.closed_v, &clamp.surf_domain)? {
-                continue;
-            }
-            let (ok, list) = check_bspline(k, &cand, ObjectKey(0), Some(surface), Some(ends))?;
-            if has_any_failure(ok, &list) {
-                continue;
-            }
-            if !trim_clears_pole_dog_leg(k, b, holder, &cand)? {
-                continue;
-            }
-            let cand_curve = Curve::from(cand.clone());
-            let Some(gap) = trim_same_parameter_gap_bound_within(
+            if let Some((accepted, gap)) = validate_2d_uv_trim_candidate(
                 k,
+                b,
+                holder,
                 surface,
                 edge_curve,
-                &cand_curve,
+                cand,
                 [t0, t1],
-                1e-12,
-                [allowed_gap, allowed_gap],
-                None,
-            )?
-            else {
-                continue;
-            };
-            if gap.is_finite() && gap <= allowed_gap {
+                &clamp,
+                allowed_gap,
+                ends,
+            )? {
                 if gap <= edge_tol {
-                    return Ok(Some((cand, gap)));
+                    return Ok(Some((accepted, gap)));
                 }
                 if best.as_ref().is_none_or(|(_, g)| gap < *g) {
-                    best = Some((cand, gap));
+                    best = Some((accepted, gap));
+                }
+            }
+        }
+    }
+
+    // Fallback: when `edge_curve` has non-uniform knot spans, fit a C2 cubic with matching
+    // interior breaks and dense per-span samples along the projected trace.
+    if let CurveKind::BSpline(edge_bs) = edge_curve.kind() {
+        if let Ok((raw_knots, _)) = edge_bs.knots(None) {
+            let scaled_zero = EFF_ZERO_PARAM * (1.0 + t0.abs().max(t1.abs()));
+            let mut breaks = vec![t0];
+            for &kv in &raw_knots {
+                if kv > t0 + scaled_zero
+                    && kv < t1 - scaled_zero
+                    && breaks.last().is_none_or(|&prev| kv - prev > scaled_zero)
+                {
+                    breaks.push(kv);
+                }
+            }
+            breaks.push(t1);
+            if breaks.len() >= 3 && breaks.len() <= 65 {
+                let mut nu_params = Vec::new();
+                let mut nu_p3s = Vec::new();
+                for pair in breaks.windows(2) {
+                    let [a, b_t] = *pair else {
+                        continue;
+                    };
+                    let sub_steps = 4usize;
+                    let start_j = usize::from(!nu_params.is_empty());
+                    for j in start_j..=sub_steps {
+                        let t = if j == sub_steps {
+                            b_t
+                        } else {
+                            a + (b_t - a) * (j as f64) / (sub_steps as f64)
+                        };
+                        nu_params.push(t);
+                        nu_p3s.push(edge_curve.evaluate_point(k, t)?);
+                    }
+                }
+                let nu_trace = trace_projected_uv(
+                    k,
+                    surface,
+                    orig_uv,
+                    &nu_params,
+                    &nu_p3s,
+                    &clamp,
+                    edge_tol,
+                    allowed_gap,
+                )?;
+                let nu_pts: Vec<Vec3> = nu_trace
+                    .iter()
+                    .map(|&[u, v]| Vec3::new(u, v, 0.0))
+                    .collect();
+                let mut nu_knots = Vec::new();
+                for _ in 0..=3 {
+                    nu_knots.push(t0);
+                }
+                for &kv in breaks.get(1..breaks.len().saturating_sub(1)).unwrap_or(&[]) {
+                    nu_knots.push(kv);
+                }
+                for _ in 0..=3 {
+                    nu_knots.push(t1);
+                }
+                if let Some(cand) = fit_clamped_cubic_knots(&nu_pts, &nu_params, &nu_knots, 2)? {
+                    if let Some((accepted, gap)) = validate_2d_uv_trim_candidate(
+                        k,
+                        b,
+                        holder,
+                        surface,
+                        edge_curve,
+                        cand,
+                        [t0, t1],
+                        &clamp,
+                        allowed_gap,
+                        ends,
+                    )? {
+                        if gap <= edge_tol {
+                            return Ok(Some((accepted, gap)));
+                        }
+                        if best.as_ref().is_none_or(|(_, g)| gap < *g) {
+                            best = Some((accepted, gap));
+                        }
+                    }
                 }
             }
         }
@@ -1510,6 +2239,28 @@ fn rebuild_smooth_uv_trim(
 
     let _ = UNDEF_DOUBLE;
     Ok(best)
+}
+
+/// Fits a clamped cubic B-spline (`dim == 2` or `3`) over explicit knot slice `knots`.
+fn fit_clamped_cubic_knots(
+    pts: &[Vec3],
+    params: &[f64],
+    knots: &[f64],
+    dim: u64,
+) -> Result<Option<BSplineCurve>> {
+    const DEGREE: usize = 3;
+    let n_ctrl = knots.len().saturating_sub(DEGREE + 1);
+    if n_ctrl <= DEGREE || pts.len() != params.len() || pts.len() < n_ctrl {
+        return Ok(None);
+    }
+    let last_ctrl = n_ctrl - 1;
+    let knt = KnotVector::from_slice(knots)?;
+    let Ok(nurb) = approx_knots(pts, params, &knt, last_ctrl, DEGREE) else {
+        return Ok(None);
+    };
+    let bs = BSplineCurve::from_nurb(nurb, dim, false);
+    let _ = ignored(bs.nurb_ref());
+    Ok(Some(bs))
 }
 
 /// Builds a clamped cubic B-spline (`dim == 2` or `3`) with `spans` uniform spans over `[t0, t1]`
@@ -1525,8 +2276,6 @@ fn fit_clamped_cubic(
     if spans == 0 || pts.len() != params.len() || pts.len() < spans + DEGREE {
         return Ok(None);
     }
-    let n_ctrl = spans + DEGREE;
-    let last_ctrl = n_ctrl - 1;
     let mut knots = Vec::new();
     for _ in 0..=DEGREE {
         knots.push(t0);
@@ -1537,13 +2286,7 @@ fn fit_clamped_cubic(
     for _ in 0..=DEGREE {
         knots.push(t1);
     }
-    let knt = KnotVector::from_slice(&knots)?;
-    let Ok(nurb) = approx_knots(pts, params, &knt, last_ctrl, DEGREE) else {
-        return Ok(None);
-    };
-    let bs = BSplineCurve::from_nurb(nurb, dim, false);
-    let _ = ignored(bs.nurb_ref());
-    Ok(Some(bs))
+    fit_clamped_cubic_knots(pts, params, &knots, dim)
 }
 
 #[cfg(test)]
@@ -1578,5 +2321,47 @@ mod tests {
         let p1 = clamped.evaluate_point(1.0).unwrap();
         assert!((p0.y - 0.0).abs() < 1e-12);
         assert!((p1.y - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reparam_and_g1_bridge_preserve_endpoints_and_tangents() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let c0 = NlCurve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.0276, 0.0, 0.0, NOW),
+                CPoint::new(0.05, 0.0224, 0.0, NOW),
+                CPoint::new(0.05, 0.05, 0.0, NOW),
+            ],
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 8e-5, 8e-5, 8e-5, 8e-5],
+        )
+        .unwrap();
+        let curve = Curve::from(BSplineCurve::from_nurb(c0, 3, false));
+        let old_ivl = Extent1d::from_min_max(0.0, 8e-5);
+        let new_ivl = Extent1d::from_min_max(0.0, 1.0);
+        let reparam = reparam_curve_to_edge_interval(&k, &curve, old_ivl, new_ivl)
+            .unwrap()
+            .expect("reparam curve");
+        assert!(
+            reparam
+                .evaluate_point(&k, 0.5)
+                .unwrap()
+                .distance(curve.evaluate_point(&k, 4e-5).unwrap())
+                < 1e-12
+        );
+
+        let bridge = build_g1_cubic_bridge(
+            [0.8, 1.0],
+            Point3::new(0.8, 0.0, 0.0),
+            Point3::new(1.0, 0.02, 0.0),
+            Some(Vec3::new(1.0, 0.0, 0.0)),
+            None,
+        )
+        .expect("bridge");
+        let p_a = bridge.evaluate_point(0.8).unwrap();
+        let p_b = bridge.evaluate_point(1.0).unwrap();
+        assert!(p_a.distance(Point3::new(0.8, 0.0, 0.0)) < 1e-12);
+        assert!(p_b.distance(Point3::new(1.0, 0.02, 0.0)) < 1e-12);
     }
 }
