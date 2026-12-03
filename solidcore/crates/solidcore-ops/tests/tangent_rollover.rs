@@ -726,11 +726,6 @@ fn ball_on_foot_round(x: f64, y: f64, d: f64) -> ([f64; 3], [f64; 3]) {
 }
 
 fn edge_near(b: &Body, p: [f64; 3]) -> usize {
-    edge_near_within(b, p, 1e-4)
-}
-
-/// The edge of `b` nearest `p`, which lies within `tol` of it.
-fn edge_near_within(b: &Body, p: [f64; 3], tol: f64) -> usize {
     use solidcore::query::api_queries::edge_closest_point;
     let (k, brep) = common::kernel_copy(b);
     let q = solidcore::Vec3::new(p[0], p[1], p[2]);
@@ -749,7 +744,7 @@ fn edge_near_within(b: &Body, p: [f64; 3], tol: f64) -> usize {
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap();
-    assert!(d < tol, "no edge near {p:?}: {d}");
+    assert!(d < 1e-4, "no edge near {p:?}: {d}");
     i
 }
 
@@ -4619,7 +4614,24 @@ fn a_tangent_chain_round_beside_wide_faces_builds() {
     let side = extrude_planar_regions(&yz, &[side], -60.0, 60.0).unwrap();
     let b = boolean(front, side, BooleanOp::Intersect).unwrap().unwrap();
     let before = b.volume(1e-9).unwrap();
-    let pick = edge_near_within(&b, [30.6, 21.2, 85.0], 0.5);
+    // the issue's pick, a little off the edge, snapped to the nearest edge as the app snaps it
+    let pick = {
+        use solidcore::query::api_queries::edge_closest_point;
+        let (k, brep) = common::kernel_copy(&b);
+        let q = solidcore::Vec3::new(30.6, 21.2, 85.0);
+        let distance = |&e| {
+            edge_closest_point(&k, &brep, e, q)
+                .unwrap()
+                .closest
+                .distance
+        };
+        let edges = brep.edge_list();
+        let nearest = (0..edges.len())
+            .min_by(|&i, &j| distance(&edges[i]).total_cmp(&distance(&edges[j])))
+            .unwrap();
+        assert!(distance(&edges[nearest]) < 0.5);
+        nearest
+    };
     let chain = tangent_chain(&b, None, &[pick], &[], 2.0 * PI / 180.0)
         .unwrap()
         .members;
