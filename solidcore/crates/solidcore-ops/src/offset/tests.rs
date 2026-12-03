@@ -2798,6 +2798,11 @@ fn a_half_balls_flat_face_moves_out_with_its_poles_on_the_rim() {
         let [f, e, v] = b.counts().unwrap();
         assert_eq!(f, faces, "poles on the rim {poles_on_rim}");
         assert_eq!(v + f, e + 2, "poles on the rim {poles_on_rim}: {f} {e} {v}");
+        // the flat face is the disc at x = -0.5
+        let o = order(&b);
+        face(&b, &o, |bx| {
+            (bx.min().x + 0.5).abs() < 1e-9 && (bx.max().x + 0.5).abs() < 1e-9
+        });
         let measured = volume(&b);
         assert!(
             rel(measured, expected) < 1e-9,
@@ -6592,6 +6597,19 @@ mod drafts {
             let [f, e, v] = b.counts().unwrap();
             assert_eq!(f, faces, "poles on the rim {poles_on_rim}");
             assert_eq!(v + f, e + 2, "poles on the rim {poles_on_rim}: {f} {e} {v}");
+            // leaning in as it rises (`the_sides_of_a_block`), the face is the plane
+            // x = z tan 3 degrees: 0.47 at z = 9, -0.47 at z = -9; a draft the other way, or
+            // none, puts these two points on the other side
+            for (point, wanted) in [
+                ([0.3, 0.0, 9.0], crate::PointClass::Outside),
+                ([-0.3, 0.0, -9.0], crate::PointClass::Inside),
+            ] {
+                assert_eq!(
+                    b.classify_point(point).unwrap(),
+                    wanted,
+                    "poles on the rim {poles_on_rim}: {point:?}"
+                );
+            }
             let measured = volume(&b);
             assert!(
                 rel(measured, expected) < 1e-9,
