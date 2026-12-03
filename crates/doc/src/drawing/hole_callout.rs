@@ -69,10 +69,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::Vec3;
+use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
 use solidcraft_kernel::affine;
-use solidcraft_kernel::bore_copies;
 
 use super::dimension::DIAMETER_SIGN;
 use crate::display_units::NumberFormat;

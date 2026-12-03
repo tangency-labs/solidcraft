@@ -140,7 +140,7 @@ fn kind_of(record: &Brep) -> ExactKind {
 
 /// The record an exact body assembles into, and where each of its faces and edges came from.
 pub fn assemble(exact: &ExactBody) -> Result<(Brep, ExactAssembled)> {
-    let trims = solidcraft_smlib::pcurves::SmlibImportTrims;
+    let trims = solidcore_ops::isolated::pcurves::SmlibImportTrims;
     let mut asm = Assembly::new(exact.tolerance, Some(&trims));
     for p in &exact.vertices {
         asm.add_vertex(*p).map_err(refused)?;
