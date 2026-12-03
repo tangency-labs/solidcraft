@@ -624,10 +624,17 @@ impl OffsetExecutive {
                 } else {
                     whole_of(kernel, pieces, original.tolerance())?
                 };
-                if at > kept.len() {
-                    return Err(missing("piece slot out of its loop"));
+                // the pieces' one slot where the first of them was
+                let mut one = Some(one);
+                let mut placed = Vec::new();
+                for (i, slot) in kept.into_iter().enumerate() {
+                    if i == at {
+                        placed.extend(one.take());
+                    }
+                    placed.push(slot);
                 }
-                kept.insert(at, one);
+                placed.extend(one.take());
+                kept = placed;
             }
             start_closed_curves_at_neighbours(kernel, &mut kept)?;
             c_loops.push(kept);
@@ -1127,7 +1134,12 @@ fn chain_orientations(k: &Kernel, slots: &mut [Slot]) -> Result<()> {
         if !slots.get(i).is_some_and(|s| s.chain) {
             continue;
         }
-        let prev = (i + count - 1) % count;
+        // the slot before, the last one before the first
+        let prev = if i == 0 {
+            count.saturating_sub(1)
+        } else {
+            i - 1
+        };
         let Some(before) = slots.get(prev) else {
             continue;
         };
