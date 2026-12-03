@@ -11,17 +11,19 @@ use solidcraft_engine::Session;
 use solidcraft_ui_egui::SolveApp;
 
 struct IpadApp {
-    app: SolveApp,
+    // Keep the large shared state off UIKit's 1 MiB main-thread stack, including
+    // while the host is moved into eframe's boxed app at launch.
+    app: Box<SolveApp>,
     ctx: egui::Context,
     pointers: winit_pointers::WinitPointers,
     files: files::Files,
 }
 
 impl IpadApp {
-    fn new(cc: &eframe::CreationContext<'_>, documents: std::path::PathBuf) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, documents: std::path::PathBuf, recovery: &std::path::Path) -> Self {
         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
         let files = files::Files::new(documents, cc.egui_ctx.clone());
-        let mut app = SolveApp::new(Session::default(), files.services());
+        let mut app = Box::new(SolveApp::new(Session::default(), files.services()));
         let prefs = cc.storage.and_then(|storage| solidcraft_ui_egui::prefs::stored(|key| storage.get_string(key)));
         if let Some(prefs) = prefs {
             app.load_prefs(&prefs);
@@ -43,13 +45,10 @@ impl IpadApp {
                 Err(error) => app.set_status(format!("sample: {error}"), true),
             }
         }
-        let recovery = std::env::home_dir().map(|home| home.join("Library/Application Support/SolidCraft/recovery"));
-        if let Some(recovery) = recovery {
-            solidcraft_ui_egui::recovery_ui::start(&mut app, &recovery, std::time::Duration::MAX);
-            solidcraft_ui_egui::prefs::set_autosave(&mut app);
-            if let Some(autosave) = &mut app.autosave {
-                autosave.keep_current = true;
-            }
+        solidcraft_ui_egui::recovery_ui::start(&mut app, recovery, std::time::Duration::MAX);
+        solidcraft_ui_egui::prefs::set_autosave(&mut app);
+        if let Some(autosave) = &mut app.autosave {
+            autosave.keep_current = true;
         }
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             solidcraft_ui_egui::gpu::watch_window(rs, 1);
@@ -132,5 +131,36 @@ fn main() -> eframe::Result {
         wgpu_options,
         ..Default::default()
     };
-    eframe::run_native("SolidCraft", options, Box::new(move |cc| Ok(Box::new(IpadApp::new(cc, documents)))))
+    let recovery = home.join("Library/Application Support/SolidCraft/recovery");
+    eframe::run_native("SolidCraft", options, Box::new(move |cc| Ok(Box::new(IpadApp::new(cc, documents, &recovery)))))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipad_launch_and_drop_fit_the_device_main_thread_stack() {
+        let root = std::env::temp_dir().join(format!("solidcraft-ipad-startup-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let sandbox = root.clone();
+        // TestFlight build 1 overflowed the physical iPad's 1008 KiB main stack.
+        // Simulator's larger main stack and the normal test stack hid the failure.
+        std::thread::Builder::new()
+            .stack_size(1008 * 1024)
+            .spawn(move || {
+                let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+                let app = Box::new(IpadApp::new(&cc, sandbox.join("Documents"), &sandbox.join("recovery")));
+                assert!(app.app.preferences.tablet_layout);
+                assert!(app.app.preferences.pencil_mode);
+                assert!(app.app.preferences.touchscreen_navigation);
+                assert!(app.app.autosave.as_ref().is_some_and(|autosave| autosave.keep_current));
+                drop(app);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
