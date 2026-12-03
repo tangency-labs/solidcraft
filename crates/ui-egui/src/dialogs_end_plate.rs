@@ -218,26 +218,27 @@ fn placed(inspect: &Value) -> Vec<(String, bool)> {
     .collect()
 }
 
-/// The Plates row: one line, `first … last (n)`, with a fold that shows every name.
+/// The Plates row: one line, `first … last (n)`; a click on it shows every name, and another
+/// folds them again.
 fn plates_row(ui: &mut egui::Ui, label: &str, names: &[String], open: &mut bool) {
+    let foldable = names.len() > 2;
     let line = match names {
-        [first, .., last] if names.len() > 2 => format!("{first} … {last} ({})", names.len()),
+        [first, .., last] if foldable && !*open => format!("{first} … {last} ({})", names.len()),
         _ => names.join(", "),
     };
-    let t = solidcraft_theme::Tokens::get();
-    row(ui, label, |ui| {
-        ui.horizontal(|ui| {
-            if names.len() > 2 {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
-                if crate::ui_kit::disclosure_button_at(ui, rect, *open, label).clicked() {
-                    *open = !*open;
-                }
-            }
-            ui.label(egui::RichText::new(line).size(t.font_label).color(t.form_ink));
-        });
-    });
-    if *open && names.len() > 2 {
-        value_row(ui, "", &names.join(", "));
+    let shown = value_row(ui, label, &line);
+    if foldable {
+        let t = solidcraft_theme::Tokens::get();
+        // The whole row, label and all (`shown` is its value), folds; the arrow follows the label.
+        let left = ui.max_rect().left();
+        let row = egui::Rect::from_min_max(egui::pos2(left, shown.rect.top()), shown.rect.max);
+        let fold = ui.interact(row, ui.scope_id().with("end_plate_plates"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let label_width = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink).size().x;
+        let at = egui::pos2(left + label_width + t.space_4 + t.form_section_icon_size / 2.0, row.top() + t.control_height / 2.0);
+        crate::ui_kit::disclosure(ui.painter(), at, *open, if fold.hovered() { t.form_ink } else { t.form_dim });
+        if fold.clicked() {
+            *open = !*open;
+        }
     }
 }
 
