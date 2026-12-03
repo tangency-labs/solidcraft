@@ -291,22 +291,28 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> Spli
     // Only the spans [a, b] meets shape the segment: their control points, from the one p before
     // the span of `a` to the last of the span `b` ends, and the knots between. The insertions
     // run on them alone (knot insertion changes control points only within p spans of the
-    // knot), so a segment costs the same however many spans the curve has, where copying the
-    // whole curve for each insertion made cutting a curve into its spans quadratic in them.
+    // knot), where copying the whole curve for each insertion made cutting a curve into its
+    // spans quadratic in them.
     let ia = knots.get(..n).map_or(p, |k| k.partition_point(|&x| x <= a)).saturating_sub(1).max(p);
     let ib = knots.get(p + 1..=n).map_or(n, |k| p + 1 + k.partition_point(|&x| x < b)).min(n);
     let (lk, lc) = match (knots.get(ia - p..ib + p + 1), ctrl.get(ia - p..ib)) {
         (Some(k), Some(c)) => (k, c),
         _ => (knots, ctrl),
     };
-    // The whole curve's checks, as the insertions made on it: its knots valid, and its knot count
-    // with the insertions still below the most.
-    let insertions: usize = [a, b].iter().map(|&t| p.saturating_sub(knots.iter().filter(|&&x| x == t).count())).sum();
+    // The checks the insertions make: the whole curve's knot count with the insertions still
+    // below the most (its length alone), and the knots the insertions read valid. Those are the
+    // window's: a knot equal to `a` or `b` lies in it (the window runs p knots past each end's
+    // span), so counting there gives the multiplicity, and no step reads a knot outside it. A
+    // cut costs O(p) besides the two binary searches, however many spans the curve has.
+    let insertions: usize = [a, b].iter().map(|&t| p.saturating_sub(lk.iter().filter(|&&x| x == t).count())).sum();
     if insertions > 0 {
+        if knots.len() > MAX_KNOTS {
+            return Err(SplineError::TooLarge(format!("{} knots (at most {MAX_KNOTS})", knots.len())));
+        }
         if knots.len() + insertions > MAX_KNOTS {
             return Err(SplineError::TooLarge("too many knots".into()));
         }
-        check_knots(knots)?;
+        check_knots(lk)?;
     }
     let (mut k, mut c) = (lk.to_vec(), lc.to_vec());
     for t in [a, b] {
@@ -988,6 +994,25 @@ pub(crate) mod tests {
                 assert!(q.dist(r) < 1e-12, "[{a}, {b}] at {t}: {q:?} vs {r:?}");
             }
         }
+    }
+
+    /// A segment reads only the knots of the spans it cuts (and p past each end): a bad knot
+    /// there is refused, one far from the cut is not read. So cutting a curve into its spans
+    /// costs the same per cut however long the curve is.
+    #[test]
+    fn a_segment_checks_the_knots_it_cuts() {
+        let p = 3;
+        let mut knots = vec![0.0; p + 1];
+        knots.extend((1..40).map(|i| f64::from(i) / 40.0));
+        knots.extend([1.0; 4]);
+        let ctrl: Vec<HPoint> = (0..knots.len() - p - 1).map(|i| HPoint::weighted(Vec3::new(i as f64, 0.0, 0.0), 1.0)).collect();
+        let (a, b) = (0.1 + 0.01, 0.2 - 0.01);
+        let mut far = knots.clone();
+        far[30] = 0.71; // out of order, far from [a, b]
+        assert!(segment(p, &far, &ctrl, a, b).is_ok());
+        let mut near = knots.clone();
+        near[6] = 0.12; // out of order, inside the cut
+        assert!(segment(p, &near, &ctrl, a, b).is_err());
     }
 
     #[test]
