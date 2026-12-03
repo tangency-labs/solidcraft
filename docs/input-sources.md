@@ -57,7 +57,7 @@ these are supported capabilities, not proof that the pen in hand has every butto
 support is not proof of hover. Descriptor discovery never manufactures a last pen sample.
 
 WebHID is an optional Chromium desktop capability (Chrome and Edge); browser policy and device
-permissions can prevent detection. Linux needs permission to the relevant hidraw device.
+permissions can prevent detection. Linux uses hidraw; device permissions can limit access.
 Chromium has no blanket Digitizers-page blocklist rule. Windows gives Raw Input Manager
 exclusive input access to pen digitizers, so direct input reports cannot be relied on. Its HID
 backend falls back to a handle with no read/write access and still obtains preparsed descriptor

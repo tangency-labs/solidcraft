@@ -32,7 +32,8 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                 |ui| {
                     if caps.pen {
                         ui_kit::text(ui, tr!(app, "ui.pen"), ui_kit::Text::Inline);
-                        ui_kit::settings_state_badge(ui, tr!(app, "ui.pen_in_use"), ui_kit::SettingsBadgeTone::Success);
+                        let state = if app.pointers.pen_reading().is_some() { tr!(app, "ui.pen_in_use") } else { tr!(app, "ui.pen_detected") };
+                        ui_kit::settings_state_badge(ui, state, ui_kit::SettingsBadgeTone::Success);
                         for (has, name) in [
                             (caps.eraser, "ui.pen_eraser"),
                             (caps.barrel, "ui.pen_barrel_button"),
