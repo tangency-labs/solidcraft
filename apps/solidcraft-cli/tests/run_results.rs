@@ -251,6 +251,8 @@ fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
         (&["--quality", "best"][..], "--quality must be standard, fine or finest, not `best`"),
         (&["--quality", "standard", "--quality", "best"][..], "--quality is given more than once"),
         (&["second.json"][..], "run takes one script or design, and `second.json` is a second one"),
+        // The second file is named before `--params-file` is read, not a read error about it.
+        (&["second.json", "--params-file", "missing.json"][..], "run takes one script or design, and `second.json` is a second one"),
     ];
     for existing in [false, true] {
         let saved = dir.0.join(format!("{existing}.solidcraft"));
@@ -288,6 +290,12 @@ fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
             }
         }
     }
+    // A short option before the script is refused as one, not taken for the script.
+    let exported = dir.0.join("short.stl");
+    let output = cli().arg("run").arg("-o").arg(&exported).arg(&script).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("run doesn't take -o"), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!script_saved.exists() && !exported.exists());
 }
 
 #[test]
@@ -301,6 +309,7 @@ fn eval_and_inspect_reject_invalid_options_before_script_execution_or_reporting(
         (&["--unknown"][..], "doesn't take --unknown"),
         // `eval edit.json part.sc` measured the script on an empty design: the design goes after --in.
         (&["part.sc"][..], "takes one script or design, and `part.sc` is a second one; to run a script on a design, give the design with --in"),
+        (&["part.sc", "--params-file", "missing.json"][..], "takes one script or design, and `part.sc` is a second one"),
     ];
     for command in ["eval", "inspect"] {
         for existing in [false, true] {

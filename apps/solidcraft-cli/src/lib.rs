@@ -835,12 +835,17 @@ const SCRIPT_ON_A_DESIGN: &str = "; to run a script on a design, give the design
 /// refused, since the command would otherwise leave it out without a word.
 fn one_positional<'a>(cmd: &str, takes: &str, hint: &str, args: &'a [String]) -> Result<Option<&'a String>, String> {
     let Some(i) = positional_index(args) else { return Ok(None) };
+    let first = args.get(i);
     let rest = args.get(i + 1..).unwrap_or_default();
-    match positional_index(rest).and_then(|j| rest.get(j)) {
-        // A short option such as `-o` is no file: say so, as `known_args` does for `--o`.
-        Some(extra) if extra.starts_with('-') && extra != "-" => Err(format!("{cmd} doesn't take {extra}")),
+    let second = positional_index(rest).and_then(|j| rest.get(j));
+    // A short option such as `-o` is no file, before the file or after it: say so, as `known_args`
+    // does for `--o`. `-` alone is stdin.
+    if let Some(option) = [first, second].into_iter().flatten().find(|word| word.starts_with('-') && word.as_str() != "-") {
+        return Err(format!("{cmd} doesn't take {option}"));
+    }
+    match second {
         Some(extra) => Err(format!("{cmd} takes {takes}, and `{extra}` is a second one{hint}")),
-        None => Ok(args.get(i)),
+        None => Ok(first),
     }
 }
 
@@ -915,8 +920,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if quality.is_some() && chord.is_some() {
         return Err("run: give --quality or --chord, not both: --chord sets the tolerance --quality would".into());
     }
-    let overrides = param_overrides("run", args)?;
+    // The file check comes before `--params-file` is read, so a second file is named, not a read error.
     let path = one_positional("run", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
+    let overrides = param_overrides("run", args)?;
     if args.iter().any(|a| a == "--script-relative") {
         return run_from_script_directory(args);
     }
@@ -1437,8 +1443,8 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         true,
     )?;
     let validation = validation_flag("eval", args)?;
-    let overrides = param_overrides("eval", args)?;
     let path = one_positional("eval", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
+    let overrides = param_overrides("eval", args)?;
     let mut s =
         open_overriding(flag(args, "--in"), path, solidcraft_engine::schema::ParamCheck::Off, validation, "eval", &overrides, &mut Vec::new())?;
     let m = s.execute("inspect.measure", &json!({})).map_err(|e| e.to_string())?;
@@ -2453,6 +2459,9 @@ mod tests {
             (&["--quiet", "a.json", "--in", "base.sc", "b.json"][..], "`b.json` is a second one"),
             (&["a.json", "-"][..], "`-` is a second one"),
             (&["part.json", "-o", "part.stl"][..], "run doesn't take -o"),
+            // Before the file too: `-o` is not taken for the file, nor `part.stl` for a second one.
+            (&["-o", "part.stl", "part.json"][..], "run doesn't take -o"),
+            (&["--quiet", "-x"][..], "run doesn't take -x"),
         ] {
             let err = one(args).unwrap_err();
             assert!(err.contains(says), "{args:?}: {err}");
