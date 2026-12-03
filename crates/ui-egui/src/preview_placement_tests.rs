@@ -8,10 +8,10 @@
 //! the preview draws.
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::{FeatureKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"))
@@ -105,6 +105,23 @@ fn extrude_cut_preview_on_a_face_sketch_in_a_translated_component_sits_at_the_sk
     assert_tool_at(&built, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
     // The sketch is anchored to the face of the placed body, as in the issue.
     let FeatureKind::Sketch { plane: PlaneRef::Face { .. }, .. } = s.doc.feature(sketch).unwrap().kind else { panic!("a sketch on a face") };
+}
+
+#[test]
+fn transform_face_preview_and_redefine_draw_the_placed_support() {
+    let (mut s, _, _) = ear(false);
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let params = |rise| json!({"body":"EarBlock","face":[30,30,10],"translate":[0,0,rise]});
+    let command = "solid.transform_face";
+    let check = |s: &Session, id: &str, p: Value, height: f64| {
+        let built = crate::preview::compute(s, &[(id.into(), p)], colors).unwrap();
+        assert!(built.layer.is_none(), "a face edit must not move the whole body as a GPU layer");
+        assert!(built.bounds.min.dist(Vec3::new(10.0, 20.0, 0.0)) < 1e-6, "{:?}", built.bounds);
+        assert!(built.bounds.max.dist(Vec3::new(50.0, 40.0, height)) < 1e-6, "{:?}", built.bounds);
+    };
+    check(&s, command, params(2), 12.0);
+    let feature = run(&mut s, command, params(2))["feature"].as_u64().unwrap();
+    check(&s, "timeline.redefine", json!({"feature":feature,"command":command,"params":params(4)}), 14.0);
 }
 
 /// #2103: the shape of the STEP repro — a component whose body was mirrored, placed as a copy

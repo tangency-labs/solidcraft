@@ -24,6 +24,8 @@ mod bstuv_trim_rows;
 pub(crate) mod certify;
 pub mod compare;
 pub mod constructor;
+#[cfg(test)]
+mod copied_trim_rows;
 pub mod dump;
 pub mod fixtures;
 pub mod flat;
@@ -43,7 +45,6 @@ mod operand_trim_rows;
 pub mod output;
 pub(crate) mod own_builder;
 pub(crate) mod own_reader;
-pub mod plan;
 pub mod rng;
 pub mod runner;
 pub mod script;

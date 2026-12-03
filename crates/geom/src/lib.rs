@@ -9,7 +9,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-mod aabb2;
 mod arcfit;
 mod ball;
 pub mod blend;
@@ -18,7 +17,6 @@ pub mod bspline;
 mod bvh;
 pub mod catmull_rom;
 pub mod cell;
-mod chain;
 pub mod compare;
 pub mod drawing_arrange;
 pub mod drawing_break;
@@ -30,6 +28,7 @@ pub mod fill;
 pub mod fill_general;
 pub mod fill_iso;
 pub mod fill_matched;
+mod fill_solve;
 mod grid;
 pub mod ids;
 pub mod inertia;
@@ -39,22 +38,78 @@ pub mod mesh_distance;
 pub mod paper;
 pub mod pixel_grid;
 pub mod plain_text;
-mod plane;
-mod profile;
 pub mod revision;
 pub mod section;
 pub mod simplify;
 pub mod spline_space;
 pub mod stderr;
+pub mod subdivision;
 pub mod surface_texture;
 pub mod table;
 /// The plan evaluator and the display plan, solidcore-tess's (RFC 0003, items 1.1 and 1.8;
 /// `solidcore_tess::eval`), under their old path.
 pub mod tess {
+    use solidcore_tess::SurfaceJet as PlanSurfaceJet;
     pub use solidcore_tess::eval::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS, MAX_SPLINE_DEGREE, basis, basis_ders, span_of, uv};
+    pub use solidcore_tess::nurbs_derivs;
     pub use solidcore_tess::{EvalCurve, EvalSurface, FacePlan, TessPlan};
 
     use solidcore_record::Vec3;
+
+    /// The plan representation of a fitted, nonperiodic spline patch.
+    pub fn nurbs_surface(surface: &crate::bspline::NurbsSurface) -> EvalSurface {
+        EvalSurface::Nurbs {
+            degree: surface.degree(),
+            knots: surface.knots().clone(),
+            count: surface.count(),
+            ctrl: surface.homogeneous().iter().map(|p| [p.x, p.y, p.z, p.w]).collect(),
+            closed: [false, false],
+        }
+    }
+
+    /// A surface differential in record coordinates.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SurfaceJet {
+        pub point: Vec3,
+        pub du: Vec3,
+        pub dv: Vec3,
+        pub duu: Vec3,
+        pub duv: Vec3,
+        pub dvv: Vec3,
+    }
+
+    impl SurfaceJet {
+        pub fn from_kernel(jet: PlanSurfaceJet) -> Self {
+            Self {
+                point: from_kernel(jet.point),
+                du: from_kernel(jet.du),
+                dv: from_kernel(jet.dv),
+                duu: from_kernel(jet.duu),
+                duv: from_kernel(jet.duv),
+                dvv: from_kernel(jet.dvv),
+            }
+        }
+
+        fn to_kernel(self) -> PlanSurfaceJet {
+            PlanSurfaceJet {
+                point: to_kernel(self.point),
+                du: to_kernel(self.du),
+                dv: to_kernel(self.dv),
+                duu: to_kernel(self.duu),
+                duv: to_kernel(self.duv),
+                dvv: to_kernel(self.dvv),
+            }
+        }
+
+        pub fn normal(&self) -> Option<Vec3> {
+            self.to_kernel().normal().map(from_kernel)
+        }
+
+        /// Normal curvature for two tangent directions on this surface.
+        pub fn curvature(&self, a: Vec3, b: Vec3) -> Option<f64> {
+            self.to_kernel().curvature(to_kernel(a), to_kernel(b))
+        }
+    }
 
     /// A vector of SolidCraft's as the kernel's.
     pub fn to_kernel(v: Vec3) -> solidcore_tess::eval::Vec3 {
@@ -113,11 +168,7 @@ pub mod tess {
 }
 pub mod title_block;
 pub mod tspline;
-mod unit_vec3;
-mod vec;
-pub mod weld;
 
-pub use aabb2::Aabb2;
 pub use arcfit::Loop2ArcFit;
 pub use arcfit::MAX_FIT_PIECES;
 pub use arcfit::Region2ArcFit;
@@ -126,36 +177,39 @@ pub use ball::Ball;
 pub use blend::hermite_bezier;
 pub use bvh::Bvh;
 pub use bvh::MeshIndex;
+pub use bvh::MeshIndexWire;
 pub use bvh::PointCloudIndex;
-pub use chain::Chain;
-pub use chain::Closed;
-pub use chain::Ends;
-pub use chain::Open;
-pub use chain::Path;
-pub use chain::Planar;
-pub use chain::Ring;
 pub use grid::Grid;
 pub use mesh::Aabb3;
 pub use mesh::BoxedTriangle;
 pub use mesh::InsideIndex;
 pub use mesh::MassProperties;
 pub use mesh::Mesh;
+pub use mesh::MeshBufferLimits;
 pub use mesh::MeshGeom;
 pub use mesh::MeshMeasure;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
-pub use plane::PlaneGeom;
-pub use profile::ArcMap;
-pub use profile::Loop2Geom;
-pub use profile::MAX_DERIVATIVE_ORDER;
-pub use profile::Region2Geom;
-pub use profile::Seg2Geom;
-pub use profile::Similarity2;
-pub use profile::bezier;
-pub use profile::regions_apart;
-pub use unit_vec3::UnitVec3;
-pub use vec::Vec2Geom;
-pub use vec::Vec3Geom;
+pub use solidcraft_math::Aabb2;
+pub use solidcraft_math::ArcMap;
+pub use solidcraft_math::Chain;
+pub use solidcraft_math::Closed;
+pub use solidcraft_math::Ends;
+pub use solidcraft_math::Loop2Geom;
+pub use solidcraft_math::MAX_DERIVATIVE_ORDER;
+pub use solidcraft_math::Open;
+pub use solidcraft_math::Path;
+pub use solidcraft_math::Planar;
+pub use solidcraft_math::PlaneGeom;
+pub use solidcraft_math::Region2Geom;
+pub use solidcraft_math::Ring;
+pub use solidcraft_math::Seg2Geom;
+pub use solidcraft_math::Similarity2;
+pub use solidcraft_math::UnitVec3;
+pub use solidcraft_math::Vec2Geom;
+pub use solidcraft_math::Vec3Geom;
+pub use solidcraft_math::bezier;
+pub use solidcraft_math::regions_apart;
 
 /// The geometry traits of the record's plain data ([`solidcore_record::Vec3`],
 /// [`solidcore_record::Plane`], the profile types), in scope with `use solidcraft_geom::prelude::*`.
@@ -173,7 +227,7 @@ pub mod prelude {
 }
 
 /// Geometric tolerance for coincidence tests (mm).
-pub const EPS: f64 = 1e-9;
+pub use solidcraft_math::EPS;
 /// Linear tolerance used for "same point" decisions in modelling (mm).
 pub const LINEAR_TOL: f64 = 1e-6;
 

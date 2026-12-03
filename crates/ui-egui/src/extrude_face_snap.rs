@@ -13,10 +13,10 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use egui::{Pos2, Stroke};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::ModelState;
-use solidcraft_engine::geom::{Mesh, prelude::*};
+use solidcraft_engine::geom::{Aabb3, Mesh, prelude::*};
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -49,13 +49,61 @@ struct FlatFace {
     points: Vec<Vec3>,
 }
 
-type Faces = (Option<Arc<ModelState>>, Arc<Vec<FlatFace>>);
+/// What is known of the bodies of the last model state looked at, by body: its mesh's box and
+/// its flat faces, each worked out when first asked.
+#[derive(Default)]
+struct Known {
+    state: Option<Arc<ModelState>>,
+    boxes: Vec<Option<Option<Aabb3>>>,
+    faces: Vec<Option<Arc<Vec<FlatFace>>>>,
+}
+
+impl Known {
+    /// What is known of `st`'s bodies: forgotten when the state is another.
+    fn of(&mut self, st: &Arc<ModelState>) -> &mut Self {
+        if !self.state.as_ref().is_some_and(|known| Arc::ptr_eq(known, st)) {
+            *self = Known { state: Some(st.clone()), boxes: vec![None; st.bodies.len()], faces: vec![None; st.bodies.len()] };
+        }
+        self
+    }
+
+    /// The flat faces of body `i`.
+    fn faces(&mut self, st: &ModelState, i: usize) -> Arc<Vec<FlatFace>> {
+        let (Some(slot), Some(b)) = (self.faces.get_mut(i), st.bodies.get(i)) else { return Arc::default() };
+        #[cfg(test)]
+        if slot.is_none() {
+            BODIES_FACED.with(|n| n.borrow_mut().push(b.name.clone()));
+        }
+        slot.get_or_insert_with(|| Arc::new(flat_faces_of(&b.name, &b.mesh()))).clone()
+    }
+
+    /// The box of body `i`'s mesh, which holds every point of its faces; None when a corner is
+    /// not a finite number, and the body's faces are then all looked at.
+    fn bounds(&mut self, st: &ModelState, i: usize) -> Option<Aabb3> {
+        let (Some(slot), Some(b)) = (self.boxes.get_mut(i), st.bodies.get(i)) else { return None };
+        *slot.get_or_insert_with(|| {
+            let bx = b.mesh().bounds();
+            [bx.min, bx.max].iter().all(|c| c.is_finite()).then_some(bx)
+        })
+    }
+}
 
 thread_local! {
     /// The face the arrow stopped at this frame (for the outline, scenarios and tests).
     static CURRENT: RefCell<Option<Stop>> = const { RefCell::new(None) };
-    /// The flat faces of the last model state looked at.
-    static FACES: RefCell<Faces> = RefCell::new((None, Arc::new(Vec::new())));
+    /// The boxes and flat faces of the last model state's bodies.
+    static KNOWN: RefCell<Known> = RefCell::new(Known::default());
+}
+
+#[cfg(test)]
+thread_local! {
+    static BODIES_FACED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The bodies whose flat faces were worked out on this thread, in turn (tests).
+#[cfg(test)]
+pub(crate) fn bodies_faced() -> Vec<String> {
+    BODIES_FACED.with(|n| n.borrow().clone())
 }
 
 /// The face the arrow stopped at in the last frame drawn, if any.
@@ -100,19 +148,6 @@ fn flat_faces_of(body: &str, m: &Mesh) -> Vec<FlatFace> {
         .collect()
 }
 
-/// The flat faces of every body in `st`, kept while the state stays the same.
-fn flat_faces(st: &Arc<ModelState>) -> Arc<Vec<FlatFace>> {
-    if let Some(known) = FACES.with(|c| {
-        let c = c.borrow();
-        c.0.as_ref().filter(|k| Arc::ptr_eq(k, st)).map(|_| c.1.clone())
-    }) {
-        return known;
-    }
-    let faces: Arc<Vec<FlatFace>> = Arc::new(st.bodies.iter().flat_map(|b| flat_faces_of(&b.name, &b.mesh())).collect());
-    FACES.with(|c| *c.borrow_mut() = (Some(st.clone()), faces.clone()));
-    faces
-}
-
 /// The bounds, in the plane's own coordinates, of `points` seen along the plane's normal.
 fn bounds_2d(plane: &Plane, points: impl IntoIterator<Item = Vec3>) -> Option<(Vec2, Vec2)> {
     let mut out: Option<(Vec2, Vec2)> = None;
@@ -130,8 +165,7 @@ fn bounds_2d(plane: &Plane, points: impl IntoIterator<Item = Vec3>) -> Option<(V
 }
 
 /// What the extrude starts from, as world points: its profiles' outlines, or its faces' points.
-fn footprint(app: &SolveApp, d: &Dialog, faces: &[FlatFace]) -> Vec<Vec3> {
-    let Ok(st) = app.session.world_state() else { return Vec::new() };
+fn footprint(app: &SolveApp, d: &Dialog, st: &ModelState, known: &mut Known) -> Vec<Vec3> {
     let mut out = Vec::new();
     for item in d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default() {
         match item {
@@ -142,7 +176,11 @@ fn footprint(app: &SolveApp, d: &Dialog, faces: &[FlatFace]) -> Vec<Vec3> {
                 }
             }
             Sel::Face { body, index, .. } => {
-                if let Some(f) = faces.iter().find(|f| f.body == *body && f.face == *index) {
+                // The first body of that name with that flat face, in the model's order.
+                let face = (0..st.bodies.len())
+                    .filter(|i| st.bodies.get(*i).is_some_and(|b| b.name == *body))
+                    .find_map(|i| known.faces(st, i).iter().find(|f| f.face == *index).cloned());
+                if let Some(f) = face {
                     out.extend(f.points.iter().copied());
                 }
             }
@@ -160,25 +198,59 @@ pub(crate) fn stops(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Stop
     }
     let Some(plane) = Plane::from_normal(base, n) else { return Vec::new() };
     let Ok(st) = app.session.world_state() else { return Vec::new() };
-    let faces = flat_faces(&st);
-    let Some((lo, hi)) = bounds_2d(&plane, footprint(app, d, &faces)) else { return Vec::new() };
-    let size = lo.dist(hi).max(1.0);
-    let tol = size * 1e-6;
-    let mut out: Vec<Stop> = faces
-        .iter()
-        .filter(|f| f.normal.dot(n).abs() >= PARALLEL && app.body_visible(&f.body))
-        .filter_map(|f| {
-            let distance = (f.point - base).dot(n);
-            if !distance.is_finite() || distance.abs() <= tol {
-                return None;
+    KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        let known = known.of(&st);
+        let Some((lo, hi)) = bounds_2d(&plane, footprint(app, d, &st, known)) else { return Vec::new() };
+        let size = lo.dist(hi).max(1.0);
+        let tol = size * 1e-6;
+        let over = |(flo, fhi): (Vec2, Vec2), margin: f64| {
+            flo.x <= hi.x + tol + margin && fhi.x >= lo.x - tol - margin && flo.y <= hi.y + tol + margin && fhi.y >= lo.y - tol - margin
+        };
+        let mut out = Vec::new();
+        for (i, b) in st.bodies.iter().enumerate() {
+            if !app.body_visible(&b.name) {
+                continue;
             }
-            let (flo, fhi) = bounds_2d(&plane, f.points.iter().copied())?;
-            let over = flo.x <= hi.x + tol && fhi.x >= lo.x - tol && flo.y <= hi.y + tol && fhi.y >= lo.y - tol;
-            over.then(|| Stop { body: f.body.clone(), face: f.face, distance })
-        })
-        .collect();
-    out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-    out
+            // Every point of a body's faces is in its box, so a body whose box, seen along the
+            // arrow, misses the footprint has no face over it: its faces are not worked out. A
+            // design of thousands of bodies took a tenth of a second to find every flat face of
+            // every body when the arrow was first pressed. The box is taken a little wider, for
+            // the rounding of points projected one by one.
+            if let Some(bx) = known.bounds(&st, i)
+                && let Some(seen) = bounds_2d(&plane, box_corners(&bx))
+                && !over(seen, (seen.0.x.abs().max(seen.0.y.abs()).max(seen.1.x.abs()).max(seen.1.y.abs()) * 1e-9).max(tol))
+            {
+                continue;
+            }
+            for f in known.faces(&st, i).iter().filter(|f| f.normal.dot(n).abs() >= PARALLEL) {
+                let distance = (f.point - base).dot(n);
+                if !distance.is_finite() || distance.abs() <= tol {
+                    continue;
+                }
+                if bounds_2d(&plane, f.points.iter().copied()).is_some_and(|seen| over(seen, 0.0)) {
+                    out.push(Stop { body: f.body.clone(), face: f.face, distance });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        out
+    })
+}
+
+/// The eight corners of a box.
+fn box_corners(b: &Aabb3) -> [Vec3; 8] {
+    let (lo, hi) = (b.min, b.max);
+    [
+        Vec3::new(lo.x, lo.y, lo.z),
+        Vec3::new(hi.x, lo.y, lo.z),
+        Vec3::new(lo.x, hi.y, lo.z),
+        Vec3::new(hi.x, hi.y, lo.z),
+        Vec3::new(lo.x, lo.y, hi.z),
+        Vec3::new(hi.x, lo.y, hi.z),
+        Vec3::new(lo.x, hi.y, hi.z),
+        Vec3::new(hi.x, hi.y, hi.z),
+    ]
 }
 
 /// The stop nearest the arrow's tip on screen when the tip is at `along` (from `base` along

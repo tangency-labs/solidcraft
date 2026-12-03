@@ -20,12 +20,15 @@ use solidcore::mass::integrator::properties::{
     face_centroid, face_centroid_prepared, region_material, AreaAbout, EstimatedMassProperties,
     MassPropertyRequest, PropertyAttributes,
 };
+pub use solidcore::prism::measure::FaceRun;
+pub use solidcore::prism::measure::StraightBy;
 use solidcore::query::api_queries::{
     self as q, brep_bounding_box, brep_is_manifold_solid, brep_material_census,
-    edge_face_gap_samples, face_normal_at_edge,
+    edge_face_gap_samples, edge_trim_gap_bound, face_internal_point, face_normal_at_edge,
 };
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LiveBrepObjects, Ray};
 use solidcore::query::face::p1 as face_p1;
+use solidcore::query::face_normal_angle::normal_angle_interval;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::outward_solid_failure;
 use solidcore::topology::brep::p3::{
@@ -41,12 +44,12 @@ use solidcore::topology::{Brep, BrepId, EdgeId, FaceId, FaceuseId, RegionId, Ver
 use solidcore::{Kernel, Point3, Vec3};
 
 use crate::blend::middle;
-use crate::body::Body;
+use crate::body::{Body, RayCache};
 use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{
-    answer, measure_body, note, note_back, read_body, read_else_edit, run_on, with_body, Answer,
-    Note,
+    answer, measure_body, note, note_back, read_body, read_else_edit, run_on, with_body,
+    with_body_rays, Answer, Note,
 };
 use crate::split::copies_of;
 use crate::{Error, Result};
@@ -520,6 +523,25 @@ pub struct RayHit {
     pub distance: f64,
 }
 
+/// The record entity the kernel's `entity` a ray met stands for in `order`
+/// ([`Body::fire_ray`], [`Body::fire_rays`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an entity `order` does not hold, or one that is no face, edge or
+/// vertex.
+fn ray_entity(order: &Order, entity: EntityRef) -> Result<RayEntity> {
+    /// Where kernel entity `id` stands in the record's `list`.
+    fn at<T: PartialEq>(list: &[T], id: &T) -> Result<usize> {
+        list.iter().position(|x| x == id).ok_or(Error::Argument)
+    }
+    match entity {
+        EntityRef::Face(f) => Ok(RayEntity::Face(at(&order.faces, &f)?)),
+        EntityRef::Edge(e) => Ok(RayEntity::Edge(at(&order.edges, &e)?)),
+        EntityRef::Vertex(v) => Ok(RayEntity::Vertex(at(&order.vertices, &v)?)),
+        _ => Err(Error::Argument),
+    }
+}
+
 /// A face's area and the centroid of that area ([`Body::face_centroid`]), from one
 /// integration. **Estimated, not proved** ([`MassPropertiesEstimate`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -548,6 +570,61 @@ pub struct Normal {
 pub fn point_distance(a: [f64; 3], b: [f64; 3]) -> Result<Distance> {
     let (a, b) = (point(a)?, point(b)?);
     q::point_distance(a, b).map(Distance::from).map_err(status)
+}
+
+/// The centre of the tight 3D box around the finite input points.
+pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]> {
+    Extent3d::point_bounds_center(points.into_iter().map(Vec3::from_array)).map(Vec3::to_array)
+}
+
+/// The least-squares plane through `points` within `tol`: a point on it and its normal, `None`
+/// for a set that is a point or a line.
+///
+/// # Errors
+/// The kernel's refusal of the point set.
+pub fn best_fit_plane(points: &[[f64; 3]], tol: f64) -> Result<Option<([f64; 3], [f64; 3])>> {
+    use solidcore::geom::geom_utility::p1::PointSetType;
+    let kernel: Vec<Point3> = points
+        .iter()
+        .map(|p| Point3::new(p[0], p[1], p[2]))
+        .collect();
+    let raw = solidcore::geom::geom_utility::p2::best_fit_plane_to_points(&kernel, tol)
+        .map_err(status)?;
+    Ok(
+        matches!(raw.set_type, PointSetType::Planar | PointSetType::Scattered)
+            .then(|| (raw.point.to_array(), raw.normal.to_array())),
+    )
+}
+
+/// The finite point where the line meets a plane.
+pub fn line_plane_point(
+    plane: &solidcore_record::Plane,
+    origin: solidcore_record::Vec3,
+    direction: solidcore_record::Vec3,
+) -> Option<solidcore_record::Vec3> {
+    use solidcore_convert::{record_vec3, vec3};
+    solidcore::geom::geom_utility::line_plane_point(
+        vec3(origin),
+        vec3(direction),
+        vec3(plane.origin),
+        vec3(plane.x),
+        vec3(plane.y),
+    )
+    .map(record_vec3)
+}
+
+/// Approximate a polyline within the given tolerance and merge points closer than `min_step`.
+pub fn simplify_polyline(
+    points: &[solidcore_record::Vec3],
+    tolerance: f64,
+    min_step: f64,
+) -> Vec<solidcore_record::Vec3> {
+    use solidcore_convert::{record_vec3, vec3};
+    let points: Vec<_> = points.iter().copied().map(vec3).collect();
+    solidcore::geom::polyline::simplify(&points, tolerance, min_step)
+        .into_iter()
+        .map(record_vec3)
+        .collect()
 }
 
 /// A 2D point set's centroid and mean distance from that centroid.
@@ -622,6 +699,20 @@ pub fn segment_2d_intersection(
             .map_err(status)?
             .map(solidcore::Point2::to_array),
     )
+}
+
+/// A point of the trace inside the axis's linearly varying radius, including its round caps.
+pub fn segment_band_contact(
+    trace: [[f64; 2]; 2],
+    axis: [[f64; 2]; 2],
+    radii: [f64; 2],
+) -> Option<[f64; 2]> {
+    solidcore::geom::segment_band::contact(
+        trace.map(solidcore::Vec2::from_array),
+        axis.map(solidcore::Vec2::from_array),
+        radii,
+    )
+    .map(solidcore::Vec2::to_array)
 }
 
 /// All segment-segment intersections between two 2D polylines within tolerance `tol`.
@@ -724,6 +815,67 @@ pub fn turn_to_parallel(
         return Err(ParallelTurnError::AlongAxis);
     }
     Ok(m.turn)
+}
+
+/// Whether two 3D directions agree within cosine threshold `min_cos` (`a·b >= min_cos`, or
+/// `|a·b| >= min_cos` when `unsigned` is true).
+#[must_use]
+pub fn directions_aligned(a: [f64; 3], b: [f64; 3], min_cos: f64, unsigned: bool) -> bool {
+    solidcore::query::edge_turn::directions_aligned(Vec3::from(a), Vec3::from(b), min_cos, unsigned)
+}
+
+/// How far two stretches of one line overlap: each of `a` and `b` is an axis (origin, direction)
+/// and a span along it from its origin; 0 unless the axes are one line within `dist_tol` and
+/// `turn_tol` (`query::edge_turn::coaxial_overlap`).
+#[must_use]
+pub fn coaxial_overlap(
+    a: ([f64; 3], [f64; 3], (f64, f64)),
+    b: ([f64; 3], [f64; 3], (f64, f64)),
+    dist_tol: f64,
+    turn_tol: f64,
+) -> f64 {
+    let axis =
+        |(o, d, span): ([f64; 3], [f64; 3], (f64, f64))| (Vec3::from(o), Vec3::from(d), span);
+    solidcore::query::edge_turn::coaxial_overlap(axis(a), axis(b), dist_tol, turn_tol)
+}
+
+/// The angle in degrees, from 0 to 180, between two directions (their lengths do not matter),
+/// exact for the tiny angles a leaning hole's axis makes with its face's normal
+/// (`query::edge_turn::angle_between_deg`).
+#[must_use]
+pub fn angle_between_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::angle_between_deg(Vec3::from(a), Vec3::from(b))
+}
+
+/// How far point `p` lies from the line through `origin` along the direction `dir`
+/// (`query::edge_turn::distance_to_line`).
+#[must_use]
+pub fn distance_to_line(origin: [f64; 3], dir: [f64; 3], p: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::distance_to_line(
+        Vec3::from(origin),
+        Vec3::from(dir),
+        Vec3::from(p),
+    )
+}
+
+/// The radius of a cone of half angle `half_angle` (radians) at `from_apex` along its axis from
+/// the apex (`query::edge_turn::cone_radius`).
+#[must_use]
+pub fn cone_radius(from_apex: f64, half_angle: f64) -> f64 {
+    solidcore::query::edge_turn::cone_radius(from_apex, half_angle)
+}
+
+/// How far a frame's origin and Z axis moved between two column-major 4×4 transforms:
+/// `(origin_shift_mm, z_angle_deg)`.
+#[must_use]
+pub fn frame_z_deviation(before: &[[f64; 4]; 4], after: &[[f64; 4]; 4]) -> (f64, f64) {
+    solidcore::query::edge_turn::frame_z_deviation(before, after)
+}
+
+/// How far two rigid column-major 4×4 transforms differ: `(translation_mm, rotation_deg)`.
+#[must_use]
+pub fn rigid_pose_delta(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> (f64, f64) {
+    solidcore::query::edge_turn::rigid_pose_delta(a, b)
 }
 
 /// Whether the endless line through `origin` along `dir` meets the box with corners `min` and
@@ -926,6 +1078,26 @@ impl Body {
         } else {
             Err(refused("non-finite gap"))
         }
+    }
+
+    /// A proved bound on how far the trims of record edge `edge` (`order`) stand from it: for
+    /// every use of the edge that stores a trim, the use's face at the trim is within the
+    /// returned distance of the edge's curve at the same parameter, over the edge's whole
+    /// interval (enclosed, not sampled). `None` where a trim is not proved within `within` mm;
+    /// 0 for an edge whose uses store no trim.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the edges; the kernel's error.
+    pub fn edge_trim_gap_bound(
+        &self,
+        order: &Order,
+        edge: usize,
+        within: f64,
+    ) -> Result<Option<f64>> {
+        let e = order::edge(order, edge)?;
+        read_body("edge_trim_gap_bound", self, |k, b| {
+            edge_trim_gap_bound(k, b, e, within)
+        })
     }
 
     /// Where `p` lies against this body (`SmBrep::Point3DClassify` at the body's own zone
@@ -1428,6 +1600,14 @@ impl Body {
     /// this names the edge or vertex a ray passes through, as a pick needs. Both take the ray
     /// as [`Ray::new`] makes it.
     ///
+    /// The search structure the solve walks (the B-rep cache) is made by the first ray fired at
+    /// the body and kept with it for the next (#24499): a pick of one ray a call
+    /// no longer makes it again each call. It is used again only while the body is as it was
+    /// made from: a ray whose solve made UV trims or raised tolerances has the next ray make it
+    /// again, and any other change of the body drops it. Each call is otherwise as before: the
+    /// body's snapshot is taken first and put back when the ray fails, and a failure is
+    /// reported as any call's is.
+    ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
     /// as [`Ray::new`] refuses them) or a hit the conversion's [`Order`] does not hold; the
@@ -1439,16 +1619,12 @@ impl Body {
         origin: [f64; 3],
         direction: [f64; 3],
     ) -> Result<Option<RayHit>> {
-        /// Where kernel entity `id` stands in the record's `list`.
-        fn at<T: PartialEq>(list: &[T], id: &T) -> Result<usize> {
-            list.iter().position(|x| x == id).ok_or(Error::Argument)
-        }
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
-        let hit = with_body("fire_ray", self, |k, b| {
+        let hit = with_body_rays("fire_ray", self, |k, b, kept| {
             let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
             let query = BrepQuery::of_brep(b);
             let identity = query.effective_identity();
-            let cache = query.cache(k, b)?;
+            let cache = RayCache::kept(kept, k, b, identity.keys)?;
             let fired = solidcore::topology::brep::p2::ray_fire(
                 k,
                 b,
@@ -1470,13 +1646,33 @@ impl Body {
         let Some((entity, distance)) = hit else {
             return Ok(None);
         };
-        let entity = match entity {
-            EntityRef::Face(f) => RayEntity::Face(at(&order.faces, &f)?),
-            EntityRef::Edge(e) => RayEntity::Edge(at(&order.edges, &e)?),
-            EntityRef::Vertex(v) => RayEntity::Vertex(at(&order.vertices, &v)?),
-            _ => return Err(Error::Argument),
-        };
-        Ok(Some(RayHit { entity, distance }))
+        Ok(Some(RayHit {
+            entity: ray_entity(order, entity)?,
+            distance,
+        }))
+    }
+
+    /// [`Body::fire_ray`] for each of `rays` (`(origin, direction)`), in order: each ray is fired
+    /// as [`Body::fire_ray`] fires it alone, one call a ray, so each answer, each rollback of a
+    /// ray that fails and each report of its failure are that call's. The search structure the
+    /// rays' solves walk is the one the body keeps: made by the first ray fired at the body, and
+    /// again only after a ray's solve changed what it reads, not once a ray (#24499).
+    ///
+    /// # Errors
+    /// [`Error::Cancelled`] once a ray's call is cancelled: the rays after it are not fired.
+    pub fn fire_rays(
+        &self,
+        order: &Order,
+        rays: &[([f64; 3], [f64; 3])],
+    ) -> Result<Vec<Result<Option<RayHit>>>> {
+        let mut fired = Vec::new();
+        for &(origin, direction) in rays {
+            match self.fire_ray(order, origin, direction) {
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                one => fired.push(one),
+            }
+        }
+        Ok(fired)
     }
 
     /// The distance from each of `points` to record face `face` as it is trimmed
@@ -2171,6 +2367,77 @@ impl Body {
         })
     }
 
+    /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between `direction`
+    /// and record face `face`'s outward normal at every point of the face
+    /// ([`solidcore::query::face_normal_angle::normal_angle_interval`]: plane, cylinder, cone,
+    /// sphere, ring torus and ball patch over a ball that holds the face; B-spline nets and
+    /// extrusions of B-spline generators over the face's proved UV box). An upper end below a
+    /// quarter turn makes the face's projection along `direction` a local diffeomorphism, not
+    /// a one-to-one one (the kernel's docs). `None` where nothing is proved (another surface
+    /// kind, a fitted net, a pole, a cone a quarter turn or wider, ...), or for a `direction`
+    /// of no length.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces, a `direction` that is not finite, or a
+    /// face without two uses; [`Error::Unsupported`] for a face with material on both sides;
+    /// the errors of the session.
+    pub fn face_normal_angle_interval(
+        &self,
+        order: &Order,
+        face: usize,
+        direction: [f64; 3],
+    ) -> Result<Option<[f64; 2]>> {
+        let f = order::face(order, face)?;
+        let d = point(direction)?;
+        read_body("face_normal_angle_interval", self, |k, b| {
+            let fu = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(normal_angle_interval(k, b, f, fu, d)?))
+        })?
+    }
+
+    /// What record face `face` gives towards the direction a set of faces runs straight along
+    /// ([`straight_direction`]), with its band for the zone tolerance `zone`: its plane's normal,
+    /// its cylinder's axis, or neither ([`solidcore::prism::measure::face_run`]). A unit `d`
+    /// inside the band is one along which [`Body::face_straying`] is within `zone`.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces; the errors of the session.
+    pub fn face_run(&self, order: &Order, face: usize, zone: f64) -> Result<FaceRun> {
+        let f = order::face(order, face)?;
+        read_body("face_run", self, |k, b| {
+            Ok(Ok::<FaceRun, Error>(solidcore::prism::measure::face_run(
+                k, b, f, zone,
+            )))
+        })?
+    }
+
+    /// The unit direction into record face `face` from the middle of its record edge `edge`'s
+    /// interval: in the face's tangent plane there, square to the edge, pointing into the face.
+    /// It is the binormal of the face's use of the edge
+    /// ([`solidcore::query::api_queries::edge_inward`]: the face use's normal crossed with the
+    /// edge use's tangent), so which side is "into" comes from the face's loop and its
+    /// normal, not from where the face's points lie: a face that is not convex is read as a
+    /// convex one is. The vector is rounded, not certified; its side is the topology's.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the edges or faces, or an edge that does not bound
+    /// the face; the kernel's error for a seam of the face (an edge it lies on both sides of, as
+    /// a cylinder's), an edge use in no loop, no usable tangent or binormal, or an edge interval
+    /// that is not finite.
+    pub fn edge_inward(&self, order: &Order, edge: usize, face: usize) -> Result<[f64; 3]> {
+        let (e, f) = (order::edge(order, edge)?, order::face(order, face)?);
+        let v = with_body("edge_inward", self, |k, b| {
+            if edge::edgeuse_of_face(b, e, Some(f))?.is_none() {
+                return Ok(Err(Error::Argument));
+            }
+            q::edge_inward(k, b, e, f).map(Ok)
+        })??;
+        Ok(array(v))
+    }
+
     /// The length of record edge `edge` (`SmApiEdgeComputeLength`) at `relative_accuracy`, as
     /// the kernel's contract takes it (ops passes it on as given).
     ///
@@ -2242,6 +2509,50 @@ impl Body {
             return Err(Error::Status(crate::error::INVALID_INPUT));
         }
         Ok(points)
+    }
+
+    /// An interior point of record face `face` (`SmFace::CalculateAnInternalPoint`): on the
+    /// face's surface and inside its trims. The line classifications run on the body in place
+    /// so lazy UV trim curves and caches stay on it (rolled back on error, refusal, cancel or
+    /// panic).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a `face` index past `order.faces`; [`Error::Status`]
+    /// `SM_ERR_INVALID_INPUT` for a point that is not finite; the kernel's error (a face
+    /// without a surface, a face where no isoparameter line meets the interior, a dangling
+    /// face in `order`, unported steps, cancellation or fuel exhaustion).
+    pub fn face_internal_point(&self, order: &Order, face: usize) -> Result<[f64; 3]> {
+        let f = order::face(order, face)?;
+        with_body("face_internal_point", self, |k, b| {
+            let p = array(face_internal_point(k, b, f)?);
+            if !p.iter().all(|x| x.is_finite()) {
+                return Ok(Err(Error::Status(crate::error::INVALID_INPUT)));
+            }
+            Ok(Ok(p))
+        })?
+    }
+
+    /// An interior point of every face in `order.faces`, in `order`'s face order
+    /// ([`Body::face_internal_point`] for each, under one lock and one rollback snapshot of the
+    /// body).
+    ///
+    /// # Errors
+    /// [`Error::Status`] `SM_ERR_INVALID_INPUT` for a point that is not finite; the kernel's
+    /// error for the first face that fails (the body is rolled back on error, refusal, cancel
+    /// or panic).
+    pub fn face_internal_points(&self, order: &Order) -> Result<Vec<[f64; 3]>> {
+        with_body("face_internal_points", self, |k, b| {
+            let mut out = Vec::new();
+            for &f in &order.faces {
+                k.check_cancelled("face_internal_points")?;
+                let p = array(face_internal_point(k, b, f)?);
+                if !p.iter().all(|x| x.is_finite()) {
+                    return Ok(Err(Error::Status(crate::error::INVALID_INPUT)));
+                }
+                out.push(p);
+            }
+            Ok(Ok(out))
+        })?
     }
 }
 
@@ -2367,7 +2678,7 @@ fn face_point_tol(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<f64> {
 /// Membership precedes material-side selection: an unrelated partition has no normal
 /// to request and must not refuse a query on another face. Membership is tested at
 /// [`face_point_tol`], so a point classification puts on `f` is found on `f`.
-fn face_normal_in_body(
+pub(crate) fn face_normal_in_body(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
@@ -2846,6 +3157,114 @@ fn across(b: &Brep, e: EdgeId, set: &[FaceId]) -> solidcore::Result<Result<FaceI
     })
 }
 
+/// The direction a set of faces runs straight along, as [`straight_direction`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Straight {
+    /// Every face runs straight along the unit `direction` within the zone tolerance
+    /// ([`Body::face_straying`]). `direction` is in a canonical sense (its largest component
+    /// positive); `by` says which faces gave it (indices into the faces passed).
+    Along {
+        /// The unit direction, in its canonical sense.
+        direction: [f64; 3],
+        /// Which faces gave it.
+        by: StraightBy,
+    },
+    /// The faces give no direction: no two planes among them are proved apart, and none is a
+    /// cylinder.
+    Undetermined,
+    /// Face `face` (an index into the faces passed) strays across the first direction tried by
+    /// more than the zone tolerance, and no other candidate proves every face straight: no
+    /// direction is one [`Body::face_straying`] accepts for every plane and cylinder among the
+    /// faces ([`solidcore::prism::measure::straight_candidates`] proved it). A face with no band
+    /// (a ruled spline net) that strays while some candidate is inside every band proves nothing,
+    /// and gives [`Straight::Undecided`] instead.
+    NotStraight {
+        /// The face, as an index into the faces passed.
+        face: usize,
+    },
+    /// No bound is proved for face `face` (an index into the faces passed) along the first
+    /// direction tried (a surface kind [`Body::face_straying`] does not cover), and no other
+    /// candidate proves every face straight.
+    Unproved {
+        /// The face, as an index into the faces passed.
+        face: usize,
+    },
+    /// No candidate proves every face straight, and the search for a direction inside every
+    /// plane's and cylinder's band was not decided (past its budget of constraints, or a band
+    /// that may lie out of its reach): there may be a direction that does. Not a refusal of the
+    /// faces; the caller reports it as its own.
+    Undecided,
+}
+
+/// The direction a set of `faces` (record faces, each with its body and order: the faces may be
+/// of several bodies) runs straight along, proved.
+///
+/// The candidates are the kernel's ([`solidcore::prism::measure::straight_candidates`]): first the
+/// cross product of the two plane normals furthest from parallel, when they are proved apart (a
+/// plane pair wins); when that one is outside a plane's or cylinder's band (how far a direction
+/// may lean for the face to stay within the zone), a direction inside every band; then each
+/// cylinder axis. The order of the faces and the senses of their normals change neither the
+/// candidates nor their order; the faces named are positions in `faces`, and of faces with one
+/// plane normal or axis in either sense the first passed is named. Each candidate is tried in
+/// turn: the first along which every face strays by no more than the zone tolerance
+/// ([`crate::sweep::zone_tolerance`]) is the answer. Faces of other kinds give no candidate and
+/// no band but are proved along one when [`Body::face_straying`] covers them (a ruled spline net);
+/// an extruded surface gives none, so faces of extrusions and parallel planes alone are
+/// [`Straight::Undetermined`]. When no candidate proves every face and the kernel's search for a
+/// direction inside every band was not decided, the answer is [`Straight::Undecided`], never
+/// [`Straight::NotStraight`]; so is it when the first face to stray has no band and a candidate
+/// is inside every band, since the bands then prove no refusal.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past a body's faces; the errors of the session and the zone
+/// tolerance.
+pub fn straight_direction(faces: &[(&Body, &Order, usize)]) -> Result<Straight> {
+    let zone = crate::sweep::zone_tolerance()?;
+    let mut runs = Vec::with_capacity(faces.len());
+    for &(body, order, face) in faces {
+        runs.push(body.face_run(order, face, zone)?);
+    }
+    let mut first = None;
+    let candidates = solidcore::prism::measure::straight_candidates(&runs);
+    for &(d, by) in &candidates.directions {
+        let d = array(d);
+        let mut failed = None;
+        for (i, &(body, order, face)) in faces.iter().enumerate() {
+            match body.face_straying(order, face, d)? {
+                None => failed = Some(Straight::Unproved { face: i }),
+                Some(e) if e > zone => failed = Some(Straight::NotStraight { face: i }),
+                Some(_) => {}
+            }
+            if failed.is_some() {
+                break;
+            }
+        }
+        match failed {
+            None => return Ok(Straight::Along { direction: d, by }),
+            Some(f) => {
+                first.get_or_insert(f);
+            }
+        }
+    }
+    if !candidates.complete {
+        return Ok(Straight::Undecided);
+    }
+    // a face with no band proves no refusal while a candidate is inside every band (CodeRabbit
+    // on #22066)
+    if let Some(Straight::NotStraight { face }) = first {
+        let unbanded = matches!(runs.get(face), Some(FaceRun::Other));
+        if unbanded
+            && candidates
+                .directions
+                .iter()
+                .any(|&(d, _)| solidcore::prism::measure::inside(d, &runs))
+        {
+            return Ok(Straight::Undecided);
+        }
+    }
+    Ok(first.unwrap_or(Straight::Undetermined))
+}
+
 /// `direction` made unit at any finite length, `None` for a coordinate that is not finite or a
 /// direction of no length (`solidcore::query::line_unit_direction`).
 #[must_use]
@@ -2903,6 +3322,21 @@ pub(crate) mod tests {
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    }
+
+    /// Two stretches of one line overlap by their common length, whichever way each axis runs;
+    /// off the line, tilted or apart, by nothing.
+    #[test]
+    fn coaxial_stretches_overlap_by_their_common_length() {
+        let a = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], (-10.0, 0.0));
+        let b = ([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 12.0));
+        assert!((coaxial_overlap(a, b, 1e-6, 1e-9) - 7.0).abs() < 1e-9);
+        let off = ([1.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 12.0));
+        let tilted = ([0.0, 0.0, 5.0], [0.01, 0.0, -1.0], (2.0, 12.0));
+        let apart = ([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 4.0));
+        for other in [off, tilted, apart] {
+            assert_eq!(coaxial_overlap(a, other, 1e-6, 1e-9), 0.0);
+        }
     }
 
     /// The selected walls of nested cylinders are 35 - 20 = 15 apart, even though their
