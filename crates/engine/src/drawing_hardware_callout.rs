@@ -53,20 +53,20 @@ pub fn holes(s: &Session, d: &Drawing, view: u64) -> Vec<(u64, u32, String)> {
         Some(of) => {
             let Ok(reply) = crate::cmd::flat_reply(s, Some(&of.body), "drawing.hardware_callout.add") else { return Vec::new() };
             let all = reply.get("hardware").and_then(|h| h.as_array()).into_iter().flatten();
-            for feature in all.filter_map(|h| h.get("feature")?.as_u64()) {
-                let copy = u32::try_from(seen.iter().filter(|(f, _)| *f == feature).count()).unwrap_or(u32::MAX);
-                seen.push((feature, copy));
+            for h in all {
+                let (Some(feature), Some(copy)) =
+                    (h.get("feature").and_then(serde_json::Value::as_u64), h.get("copy").and_then(serde_json::Value::as_u64))
+                else {
+                    continue;
+                };
+                seen.push((feature, u32::try_from(copy).unwrap_or(u32::MAX)));
             }
         }
         None => {
             // A feature's holes are numbered in the sheet that has them first, as `hardware_callout::read` does.
             let mut done: Vec<u64> = Vec::new();
             for sheet in &state.surface_sheets {
-                let mut own: Vec<(u64, u32)> = Vec::new();
-                for h in sheet.hardware_holes() {
-                    let copy = u32::try_from(own.iter().filter(|(f, _)| *f == h.feature).count()).unwrap_or(u32::MAX);
-                    own.push((h.feature, copy));
-                }
+                let own: Vec<(u64, u32)> = sheet.hardware_copies().into_iter().map(|(h, copy)| (h.feature, copy)).collect();
                 let edges = sheet.hardware_edge_points();
                 let fresh: Vec<u64> = own.iter().map(|(f, _)| *f).filter(|f| !done.contains(f)).collect();
                 seen.extend(own.iter().zip(&edges).filter(|((f, _), e)| e.is_some() && fresh.contains(f)).map(|(h, _)| *h));

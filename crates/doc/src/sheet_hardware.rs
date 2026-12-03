@@ -152,6 +152,22 @@ impl SurfaceSheet {
         let circles: Vec<(Vec2, f64)> = self.regions.iter().flat_map(|r| &r.holes).filter_map(loop_circle).collect();
         self.hardware.iter().filter(|h| circles.iter().any(|c| same_circle(*c, (h.center, h.radius), SAME))).collect()
     }
+
+    /// The holes [`Self::hardware_holes`] lists, in its order, each with its copy: its place (from 0) among
+    /// all its feature's hardware as cut. A later cut that removes another of the feature's holes doesn't
+    /// change it, so a callout that names a hole keeps naming that hole, and is lost when that hole goes.
+    pub fn hardware_copies(&self) -> Vec<(&SheetHardware, u32)> {
+        let present = self.hardware_holes();
+        let mut seen: Vec<u64> = Vec::new();
+        self.hardware
+            .iter()
+            .filter_map(|h| {
+                let copy = u32::try_from(seen.iter().filter(|f| **f == h.feature).count()).unwrap_or(u32::MAX);
+                seen.push(h.feature);
+                present.iter().any(|p| std::ptr::eq(*p, h)).then_some((h, copy))
+            })
+            .collect()
+    }
 }
 
 impl SurfaceSheet {

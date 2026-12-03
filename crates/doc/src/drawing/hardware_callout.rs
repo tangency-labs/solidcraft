@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 use solidcore_record::Vec3;
 
-use super::hole_callout::TextStyle;
+use super::hole_callout::{CountPlace, TextStyle};
 use crate::hardware_catalog::HardwareKind;
 use crate::{DocError, Result, SurfaceSheet, display_units};
 
@@ -61,13 +61,11 @@ pub struct Hardware {
 /// sheet with the same kind, thread and length: a pattern's or a mirror's copies are holes of their own
 /// feature, and a callout reads "4×" for all the hardware a shop fits alike.
 pub fn read(sheets: &[SurfaceSheet], hole: &HardwareRef) -> std::result::Result<Hardware, String> {
-    let copy = usize::try_from(hole.copy).unwrap_or(usize::MAX);
     let mut any = false;
     for sheet in sheets {
+        any |= sheet.hardware.iter().any(|h| h.feature == hole.feature);
         let holes = sheet.hardware_holes();
-        let mut own = holes.iter().filter(|h| h.feature == hole.feature);
-        any |= own.clone().next().is_some();
-        if let Some(h) = own.nth(copy) {
+        if let Some((h, _)) = sheet.hardware_copies().into_iter().find(|(h, copy)| h.feature == hole.feature && *copy == hole.copy) {
             return Ok(Hardware {
                 body: sheet.body.clone(),
                 kind: h.kind,
@@ -77,17 +75,16 @@ pub fn read(sheets: &[SurfaceSheet], hole: &HardwareRef) -> std::result::Result<
             });
         }
     }
-    Err(if any { format!("the feature has no hardware hole {copy} now") } else { "the feature has no press-in hardware hole now".into() })
+    Err(if any { format!("the feature has no hardware hole {} now", hole.copy) } else { "the feature has no press-in hardware hole now".into() })
 }
 
 /// A point on each circular edge (one on each face of the sheet) of the hole `hole` names, in the design's
 /// frame as the sheet is folded, found as [`read`] finds the hole: the way to name the hole's edge on a
 /// view of the model. Refused when the hole is in no flat panel (a bend).
 pub fn edge_points(sheets: &[SurfaceSheet], hole: &HardwareRef) -> std::result::Result<[Vec3; 2], String> {
-    let copy = usize::try_from(hole.copy).unwrap_or(usize::MAX);
     for sheet in sheets {
-        let holes = sheet.hardware_holes();
-        let at = holes.iter().enumerate().filter(|(_, h)| h.feature == hole.feature).nth(copy).map(|(i, _)| i);
+        // `hardware_copies` lists the holes in `hardware_edge_points`' order.
+        let at = sheet.hardware_copies().iter().position(|(h, copy)| h.feature == hole.feature && *copy == hole.copy);
         if let Some(at) = at {
             return sheet
                 .hardware_edge_points()
@@ -100,12 +97,17 @@ pub fn edge_points(sheets: &[SurfaceSheet], hole: &HardwareRef) -> std::result::
     Err("the feature has no press-in hardware hole now".into())
 }
 
-/// The text of `h`, one line: the count when more than one, the kind in capitals, the thread, and a
-/// stud's or standoff's length after a `×`. A length in whole millimetres has no decimals, as a size
-/// in a catalogue is written; any other length has the style's.
+/// The text of `h`, one line: the count when more than one (before or after, as the style puts a hole
+/// callout's), the kind in capitals in the style's language, the thread, and a stud's or standoff's length
+/// after a `×`. A length in whole millimetres has no decimals, as a size in a catalogue is written; any
+/// other length has the style's.
 pub fn text(h: &Hardware, style: &TextStyle) -> Result<Vec<String>> {
     style.validate()?;
-    let count = if h.count > 1 { format!("{}× ", h.count) } else { String::new() };
+    let (count, after) = match (h.count > 1, style.count) {
+        (false, _) => (String::new(), String::new()),
+        (true, CountPlace::Before) => (format!("{}× ", h.count), String::new()),
+        (true, CountPlace::After) => (String::new(), format!(" (x{})", h.count)),
+    };
     let length = match h.length.filter(|_| h.kind.has_length()) {
         Some(mm) => {
             let whole = style.units == "mm" && (mm - mm.round()).abs() < 1e-9;
@@ -114,7 +116,23 @@ pub fn text(h: &Hardware, style: &TextStyle) -> Result<Vec<String>> {
         }
         None => String::new(),
     };
-    Ok(vec![format!("{count}{} {}{length}", h.kind.label().to_uppercase(), h.thread)])
+    Ok(vec![format!("{count}{} {}{length}{after}", name(h.kind, &style.language), h.thread)])
+}
+
+/// The name of `kind` on a drawing in `language` (its primary subtag), in capitals; English for a
+/// language without its own words yet, as a hole callout's words are.
+fn name(kind: HardwareKind, language: &str) -> &'static str {
+    let primary = language.split('-').next().unwrap_or_default().to_ascii_lowercase();
+    match (primary.as_str(), kind) {
+        ("de", HardwareKind::Nut) => "EINPRESSMUTTER",
+        ("de", HardwareKind::FlushNut) => "BÜNDIGE EINPRESSMUTTER",
+        ("de", HardwareKind::Stud) => "EINPRESSBOLZEN",
+        ("de", HardwareKind::Standoff) => "EINPRESS-DISTANZBOLZEN",
+        (_, HardwareKind::Nut) => "NUT",
+        (_, HardwareKind::FlushNut) => "FLUSH NUT",
+        (_, HardwareKind::Stud) => "STUD",
+        (_, HardwareKind::Standoff) => "STANDOFF",
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +155,21 @@ mod tests {
         assert_eq!(text(&hardware(HardwareKind::Standoff, Some(6.35), 1), &style()).unwrap(), ["STANDOFF M4 × 6.35"]);
         let bad = TextStyle { units: "furlong".into(), ..style() };
         assert!(text(&nuts, &bad).is_err());
+    }
+
+    /// The name follows the drawing's language as a hole callout's words do, and the count goes where
+    /// the style puts a hole callout's.
+    #[test]
+    fn the_name_follows_the_language_and_the_count_its_place() {
+        let nuts = Hardware { thread: "M5".into(), ..hardware(HardwareKind::FlushNut, None, 2) };
+        let de = TextStyle { language: "de-DE".into(), ..style() };
+        assert_eq!(text(&nuts, &de).unwrap(), ["2× BÜNDIGE EINPRESSMUTTER M5"]);
+        // A language without its own words yet is written in English.
+        assert_eq!(text(&nuts, &TextStyle { language: "ja".into(), ..style() }).unwrap(), ["2× FLUSH NUT M5"]);
+        let after = TextStyle { count: CountPlace::After, ..style() };
+        assert_eq!(text(&nuts, &after).unwrap(), ["FLUSH NUT M5 (x2)"]);
+        let stud = hardware(HardwareKind::Stud, Some(10.0), 1);
+        assert_eq!(text(&stud, &de).unwrap(), ["EINPRESSBOLZEN M4 × 10"]);
     }
 
     #[test]

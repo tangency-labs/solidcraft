@@ -108,6 +108,32 @@ fn a_callout_follows_the_record_and_a_deleted_hardware_makes_it_lost() {
     assert!(crate::drawing_hardware_callout::flat_tip(&s, &d, d.notes.by_id(note).unwrap(), "test").is_none(), "no hole, no leader");
 }
 
+/// A cut that removes one of a pattern's holes loses only that hole's callout: the next copy's callout
+/// keeps its own hole rather than moving onto the removed one's number.
+#[test]
+fn a_cut_away_copy_loses_only_its_own_callout() {
+    let mut s = sheet_plate();
+    in_the_model(&mut s, "sheet.hardware", json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2], "name": "Nut"}));
+    let p = json!({"features": ["Nut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25});
+    let pattern = in_the_model(&mut s, "solid.pattern.rectangular", p)["feature"].as_u64().unwrap();
+    let p = json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1", "position_mm": [200, 150]});
+    let view = ids::encode(ids::decode(run(&mut s, "drawing.view.flat", p)["view"].as_str().unwrap()).unwrap());
+    let first = note_id(&run(&mut s, ADD, json!({"view": view, "feature": pattern, "copy": 0, "at": [60, 40]})));
+    let second = note_id(&run(&mut s, ADD, json!({"view": view, "feature": pattern, "copy": 1, "at": [60, 40]})));
+    let d = s.drawing("test").unwrap().clone();
+    let before = crate::drawing_hardware_callout::flat_tip(&s, &d, d.notes.by_id(second).unwrap(), "test").unwrap();
+    // The pattern's first copy is the nut at x 45: a box round it cuts its hole away.
+    in_the_model(&mut s, "solid.box", json!({"corner": [40, 25, -5], "length": 10, "width": 10, "height": 20, "operation": "cut"}));
+    assert_eq!(inspect(&mut s, first)["status"], "lost", "the cut took its hole");
+    assert_eq!(inspect(&mut s, second)["status"], "ok", "its hole is still there");
+    let listed = flat_hardware(&mut s);
+    assert!(listed.iter().any(|h| h["feature"].as_u64() == Some(pattern) && h["copy"] == 1), "{listed:?}");
+    assert!(!listed.iter().any(|h| h["feature"].as_u64() == Some(pattern) && h["copy"] == 0), "{listed:?}");
+    let d = s.drawing("test").unwrap().clone();
+    let after = crate::drawing_hardware_callout::flat_tip(&s, &d, d.notes.by_id(second).unwrap(), "test").unwrap();
+    assert!((after.x - before.x).abs() < 1e-6 && (after.y - before.y).abs() < 1e-6, "the leader stays on its hole: {before:?} then {after:?}");
+}
+
 /// On a view of the model the text reads the record the same way (the leader is the note's anchor).
 #[test]
 fn a_callout_on_a_view_of_the_model_reads_the_record() {
