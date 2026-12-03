@@ -1493,6 +1493,18 @@ impl SpaceMouse {
         self.tick_at(app, ctx, Instant::now());
     }
 
+    /// smed's display: the jobs of the device it reads, and whether the window has the focus. Part of
+    /// every frame; the app also runs it on its own while a file picker holds the other input, so
+    /// the focus the picker takes still reaches smed.
+    pub fn show_display(&self, app: &SolveApp, ctx: &Context) {
+        #[cfg(target_os = "linux")]
+        if let Some(device) = app.space_mouse.device.as_deref().filter(|device| device.starts_with("smed ")) {
+            self.drivers.show(lcd::page(app, device), ctx.input(|input| input.focused));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (app, ctx);
+    }
+
     /// The frame at `now`. Tests pass their own clock, so a slow runner can't age a reading.
     fn tick_at(&mut self, app: &mut SolveApp, ctx: &Context, now: Instant) {
         let seconds = now.duration_since(self.last_frame).as_secs_f64();
@@ -1522,11 +1534,6 @@ impl SpaceMouse {
             seen
         };
         app.space_mouse.device = reading.device.map(Source::key);
-        // smed's display: the jobs of the device it reads, and whether the window has the focus.
-        #[cfg(target_os = "linux")]
-        if let Some(device) = app.space_mouse.device.as_deref().filter(|device| device.starts_with("smed ")) {
-            self.drivers.show(lcd::page(app, device), ctx.input(|input| input.focused));
-        }
         // One line per connect or reconnect: which device, which read path, and what is saved for it.
         if app.space_mouse.logged_device != app.space_mouse.device {
             // Read through smed for the first time: it starts from what was saved for it read directly.
@@ -1548,6 +1555,8 @@ impl SpaceMouse {
             }
             app.space_mouse.logged_device = app.space_mouse.device.clone();
         }
+        // After the settings carried over from a direct read, so the first page shows those jobs.
+        self.show_display(app, ctx);
         let calibration = calibration(app);
         self.calibration = reading.device.zip(calibration);
         // While this device is being calibrated, an axis with nothing fresh reads 0, as a HID
@@ -2941,22 +2950,7 @@ mod tests {
         use smed_client::ClientMessage;
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
-        let now = Instant::now();
-        let drivers: Arc<Drivers> = Arc::default();
-        let mut reading = Reading::new(now);
-        reading.device = Some(Source::Hid(Some((0x256f, 0xc633))));
-        let shared = Arc::new(Mutex::new(reading));
-        let mut mouse = SpaceMouse {
-            inactive: false,
-            shared: Arc::clone(&shared),
-            drivers: Arc::clone(&drivers),
-            last_frame: now - Duration::from_millis(20),
-            driver_mapping: DriverMapping::default(),
-            mapping_checked_at: now,
-            wheel: WheelGuard::default(),
-            started: now,
-            calibration: None,
-        };
+        let (mut mouse, shared, drivers) = display_mouse(Source::Hid(Some((0x256f, 0xc633))));
         let ctx = Context::default();
         let frame = |mouse: &mut SpaceMouse, app: &mut SolveApp, focused: bool| {
             ctx.run_ui(egui::RawInput { focused, ..Default::default() }, |_| {}).textures_delta.clear();
@@ -2994,6 +2988,66 @@ mod tests {
             again.ends_with(&["set_commands", "set_environments", "set_environment", "focus"].map(String::from)),
             "a new connection gets the whole page again, though nothing changed: {again:?}"
         );
+    }
+
+    /// A SpaceMouse whose reader has published `device`, with the display's state to look at.
+    #[cfg(target_os = "linux")]
+    fn display_mouse(device: Source) -> (SpaceMouse, Arc<Mutex<Reading>>, Arc<Drivers>) {
+        let now = Instant::now();
+        let drivers: Arc<Drivers> = Arc::default();
+        let mut reading = Reading::new(now);
+        reading.device = Some(device);
+        let shared = Arc::new(Mutex::new(reading));
+        let mouse = SpaceMouse {
+            inactive: false,
+            shared: Arc::clone(&shared),
+            drivers: Arc::clone(&drivers),
+            last_frame: now - Duration::from_millis(20),
+            driver_mapping: DriverMapping::default(),
+            mapping_checked_at: now,
+            wheel: WheelGuard::default(),
+            started: now,
+            calibration: None,
+        };
+        (mouse, shared, drivers)
+    }
+
+    /// The first time a device is read through smed, its first page already shows the jobs it
+    /// takes over from the same device read directly, not the defaults for one frame.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_first_smed_page_shows_the_jobs_carried_over_from_a_direct_read() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        app.home.open = false;
+        let mut jobs = solidcraft_ui_egui::space_mouse::button_jobs(&app, "hid 256f:c633");
+        jobs.insert(smed_client::key_id("1").unwrap(), solidcraft_ui_egui::space_mouse::ButtonJob::View("front".into()));
+        app.preferences.space_mouse_buttons.insert("hid 256f:c633".into(), jobs);
+        let (mut mouse, _shared, drivers) = display_mouse(Source::Smed(Some((0x256f, 0xc633))));
+        let ctx = Context::default();
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |_| {}).textures_delta.clear();
+        mouse.tick_at(&mut app, &ctx, Instant::now());
+        let commands =
+            drivers.take_display(true).iter().map(smed_client::to_line).find(|line| line.contains("\"set_commands\"")).expect("the page's commands");
+        assert!(commands.contains("\"Front\""), "key 1's job read directly is on the first page: {commands}");
+    }
+
+    /// While a file picker holds the app, the frame's 3D mouse work is skipped, but the display
+    /// still learns that the window lost the focus, and smed shows its own page again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_display_loses_the_focus_to_a_file_picker() {
+        use smed_client::ClientMessage;
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        app.home.open = false;
+        let (mut mouse, _shared, drivers) = display_mouse(Source::Smed(Some((0x256f, 0xc633))));
+        let ctx = Context::default();
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |_| {}).textures_delta.clear();
+        mouse.tick_at(&mut app, &ctx, Instant::now());
+        assert_eq!(drivers.take_display(true).last(), Some(&ClientMessage::Focus { on: true }));
+        // The picker's frame: only the display runs, as in the app's update.
+        ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |_| {}).textures_delta.clear();
+        mouse.show_display(&app, &ctx);
+        assert_eq!(drivers.take_display(false), vec![ClientMessage::Focus { on: false }]);
     }
 
     /// The rotation lock switched in Preferences reaches the reader at the next frame, once.
