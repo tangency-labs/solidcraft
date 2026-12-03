@@ -23,6 +23,7 @@ pub mod crash;
 mod crash_symbols;
 pub mod drawing_balloon_paper;
 pub mod drawing_dimension_paper;
+pub mod drawing_hardware_callout;
 pub mod drawing_note_paper;
 pub mod drawing_picture;
 pub mod drawing_pictures;
