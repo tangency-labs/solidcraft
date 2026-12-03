@@ -788,10 +788,10 @@ fn assign_materials(s: &mut Session, feature: u64, stated: &[(&str, &solidcraft_
 
 /// The design's material for one a STEP file states, by name and density (g/cm³):
 /// - with a name and a density: the built-in material of that name when its density is the
-///   file's, else this design's material of that name, or a copy of it named `<name> (imported
-///   N)`, with the file's density; else a new design material with the file's name and density,
-///   named `<name> (imported N)` (the first N free) when the name is taken by a material of
-///   another density;
+///   file's, else this design's material of that name, or a copy named `<name> (imported N)` for
+///   that very name, with the file's density; else a new design material with the file's name
+///   and density, named `<name> (imported N)` (the first N free) when the name is taken by a
+///   material of another density;
 /// - with a name alone: the built-in or design material of that name, if there is one;
 /// - with a density alone, or a density no material may have: none (nothing names it).
 ///
@@ -805,9 +805,12 @@ fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::File
     if !solidcraft_doc::valid_density(density) {
         return None;
     }
-    let base: String = name.chars().take(64).collect();
+    // A copy keeps the whole name, so a copy made for one name is never taken for another that
+    // begins the same way.
     let copy = |n: &str| {
-        n.strip_prefix(base.as_str())
+        n.get(..name.len())
+            .filter(|head| head.eq_ignore_ascii_case(&name))
+            .and_then(|_| n.get(name.len()..))
             .and_then(|rest| rest.strip_prefix(" (imported "))
             .and_then(|rest| rest.strip_suffix(')'))
             .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
@@ -824,7 +827,7 @@ fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::File
     let new = if doc.material_name(&name).is_none() {
         name
     } else {
-        (1..=solidcraft_doc::MAX_USER_MATERIALS + 1).map(|k| format!("{base} (imported {k})")).find(|n| doc.material_name(n).is_none())?
+        (1..=solidcraft_doc::MAX_USER_MATERIALS + 1).map(|k| format!("{name} (imported {k})")).find(|n| doc.material_name(n).is_none())?
     };
     doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None });
     Some(new)
