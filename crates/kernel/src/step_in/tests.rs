@@ -9253,3 +9253,196 @@ impl Synthetic {
         )
     }
 }
+
+/// The stepped block of #25731 as a STEP file at an uncertainty of 1e-5 mm: the section (0,0)
+/// (10,0) (10,2) (5,2) (5,1) (0,1) in (y, z), extruded from x = 0 to 10, 15 mm² × 10 = 150 mm³.
+/// With `lens` the radius of an arc: between x = 4.9999 and 5 the edge where the step face
+/// (y = 5) meets the lower top face (z = 1) is two edges between the same two vertices, a line
+/// the top face uses and that arc (in y = 5, over the top) the step face uses, and a face of the
+/// plane y = 5 between them. Without, one plain edge.
+fn stepped_block_step(lens: Option<f64>) -> String {
+    use std::collections::HashMap;
+    type P = [f64; 3];
+    let mut out: Vec<String> = Vec::new();
+    fn add(out: &mut Vec<String>, body: String) -> usize {
+        out.push(format!("#{}={body};\n", out.len() + 1));
+        out.len()
+    }
+    let point = |out: &mut Vec<String>, p: P| add(out, format!("CARTESIAN_POINT('',({:.17E},{:.17E},{:.17E}))", p[0], p[1], p[2]));
+    let direction = |out: &mut Vec<String>, d: P| add(out, format!("DIRECTION('',({:.17E},{:.17E},{:.17E}))", d[0], d[1], d[2]));
+    let frame = |out: &mut Vec<String>, o: P, z: P, x: P| {
+        let (o, z, x) = (point(out, o), direction(out, z), direction(out, x));
+        add(out, format!("AXIS2_PLACEMENT_3D('',#{o},#{z},#{x})"))
+    };
+    let section = [("A", 0.0, 0.0), ("B", 10.0, 0.0), ("C", 10.0, 2.0), ("D", 5.0, 2.0), ("E", 5.0, 1.0), ("F", 0.0, 1.0)];
+    let mut verts: HashMap<String, (usize, P)> = HashMap::new();
+    let mut vertex = |out: &mut Vec<String>, name: String, p: P| {
+        let at = point(out, p);
+        verts.insert(name, (add(out, format!("VERTEX_POINT('',#{at})")), p));
+    };
+    for (x, tag) in [(0.0, "0"), (10.0, "1")] {
+        for (n, y, z) in section {
+            vertex(&mut out, format!("{n}{tag}"), [x, y, z]);
+        }
+    }
+    let (x1, x2) = (4.9999, 5.0);
+    if lens.is_some() {
+        vertex(&mut out, "V1".into(), [x1, 5.0, 1.0]);
+        vertex(&mut out, "V2".into(), [x2, 5.0, 1.0]);
+    }
+    let key = |a: &str, b: &str| if a < b { format!("{a}-{b}") } else { format!("{b}-{a}") };
+    // Each edge by its key: the vertex it starts at, and its entity.
+    let mut edges: HashMap<String, (String, usize)> = HashMap::new();
+    let mut line = |out: &mut Vec<String>, a: &str, b: &str, k: String| {
+        let ((va, pa), (vb, pb)) = (verts[a], verts[b]);
+        let d = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let (o, d) = (point(out, pa), direction(out, d.map(|c| c / n)));
+        let vector = add(out, format!("VECTOR('',#{d},1.)"));
+        let curve = add(out, format!("LINE('',#{o},#{vector})"));
+        edges.insert(k, (a.to_string(), add(out, format!("EDGE_CURVE('',#{va},#{vb},#{curve},.T.)"))));
+    };
+    for i in 0..6 {
+        let (n, m) = (section[i].0, section[(i + 1) % 6].0);
+        for t in ["0", "1"] {
+            let (a, b) = (format!("{n}{t}"), format!("{m}{t}"));
+            line(&mut out, &a, &b, key(&a, &b));
+        }
+    }
+    for (n, ..) in section {
+        if n != "E" || lens.is_none() {
+            let (a, b) = (format!("{n}0"), format!("{n}1"));
+            line(&mut out, &a, &b, key(&a, &b));
+        }
+    }
+    if let Some(r) = lens {
+        line(&mut out, "E0", "V1", key("E0", "V1"));
+        line(&mut out, "V2", "E1", key("V2", "E1"));
+        line(&mut out, "V1", "V2", "lens-line".into());
+        // The circle through V1 and V2 centred below them, run about +y from +z towards +x.
+        let half = 0.5 * (x2 - x1);
+        let centre = [0.5 * (x1 + x2), 5.0, 1.0 - (r * r - half * half).sqrt()];
+        let placement = frame(&mut out, centre, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let circle = add(&mut out, format!("CIRCLE('',#{placement},{r:.17E})"));
+        let (va, vb) = (verts["V1"].0, verts["V2"].0);
+        edges.insert("lens-arc".into(), ("V1".into(), add(&mut out, format!("EDGE_CURVE('',#{va},#{vb},#{circle},.T.)"))));
+    }
+    let planar = |out: &mut Vec<String>, uses: &[(usize, bool)], outward: P, origin: P| {
+        let oriented: Vec<String> =
+            uses.iter().map(|&(e, s)| format!("#{}", add(out, format!("ORIENTED_EDGE('',*,*,#{e},{})", if s { ".T." } else { ".F." })))).collect();
+        let lp = add(out, format!("EDGE_LOOP('',({}))", oriented.join(",")));
+        let bound = add(out, format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        let reference = if outward[0].abs() < 0.5 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let placement = frame(out, origin, outward, reference);
+        let plane = add(out, format!("PLANE('',#{placement})"));
+        add(out, format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))
+    };
+    // A face through the named vertices, turned to run counter-clockwise about `outward`;
+    // `special` names the edge between V1 and V2 where the face uses one.
+    let face = |out: &mut Vec<String>, names: &[String], outward: P, origin: P, special: Option<&str>| {
+        let pts: Vec<P> = names.iter().map(|n| verts[n].1).collect();
+        let mut nw = [0.0; 3];
+        for (i, p) in pts.iter().enumerate() {
+            let q = pts[(i + 1) % pts.len()];
+            nw[0] += (p[1] - q[1]) * (p[2] + q[2]);
+            nw[1] += (p[2] - q[2]) * (p[0] + q[0]);
+            nw[2] += (p[0] - q[0]) * (p[1] + q[1]);
+        }
+        let mut names = names.to_vec();
+        if nw[0] * outward[0] + nw[1] * outward[1] + nw[2] * outward[2] < 0.0 {
+            names.reverse();
+        }
+        let uses: Vec<(usize, bool)> = (0..names.len())
+            .map(|i| {
+                let (a, b) = (&names[i], &names[(i + 1) % names.len()]);
+                let k = match special {
+                    Some(s) if key(a, b) == key("V1", "V2") => s.to_string(),
+                    _ => key(a, b),
+                };
+                let (start, e) = &edges[&k];
+                (*e, start == a)
+            })
+            .collect();
+        planar(out, &uses, outward, origin)
+    };
+    let names = |ns: &[&str]| ns.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let side = |a: &str, b: &str| vec![format!("{a}0"), format!("{a}1"), format!("{b}1"), format!("{b}0")];
+    let ends = |t: &str| section.iter().map(|s| format!("{}{t}", s.0)).collect::<Vec<_>>();
+    let mut faces = vec![
+        face(&mut out, &ends("0"), [-1.0, 0.0, 0.0], [0.0; 3], None),
+        face(&mut out, &ends("1"), [1.0, 0.0, 0.0], [10.0, 0.0, 0.0], None),
+        face(&mut out, &side("A", "B"), [0.0, 0.0, -1.0], [0.0; 3], None),
+        face(&mut out, &side("B", "C"), [0.0, 1.0, 0.0], [0.0, 10.0, 0.0], None),
+        face(&mut out, &side("C", "D"), [0.0, 0.0, 1.0], [0.0, 10.0, 2.0], None),
+        face(&mut out, &side("F", "A"), [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], None),
+    ];
+    if lens.is_some() {
+        faces.push(face(&mut out, &names(&["D0", "E0", "V1", "V2", "E1", "D1"]), [0.0, -1.0, 0.0], [0.0, 5.0, 2.0], Some("lens-arc")));
+        faces.push(face(&mut out, &names(&["E0", "F0", "F1", "E1", "V2", "V1"]), [0.0, 0.0, 1.0], [0.0, 5.0, 1.0], Some("lens-line")));
+        // Line V1 to V2, the arc back.
+        let uses = [(edges["lens-line"].1, true), (edges["lens-arc"].1, false)];
+        faces.push(planar(&mut out, &uses, [0.0, -1.0, 0.0], [x1, 5.0, 1.0]));
+    } else {
+        faces.push(face(&mut out, &side("D", "E"), [0.0, -1.0, 0.0], [0.0, 5.0, 2.0], None));
+        faces.push(face(&mut out, &side("E", "F"), [0.0, 0.0, 1.0], [0.0, 5.0, 1.0], None));
+    }
+    let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+    let shell = add(&mut out, format!("CLOSED_SHELL('',({}))", list.join(",")));
+    let solid = add(&mut out, format!("MANIFOLD_SOLID_BREP('Lens',#{shell})"));
+    let origin = frame(&mut out, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let length = add(&mut out, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+    let angle = add(&mut out, "(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+    let solid_angle = add(&mut out, "(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())".into());
+    let uncertainty = add(&mut out, format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#{length},'distance_accuracy_value','')"));
+    let context = add(
+        &mut out,
+        format!(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{uncertainty}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{length},#{angle},#{solid_angle}))REPRESENTATION_CONTEXT('',''))"
+        ),
+    );
+    add(&mut out, format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid},#{origin}),#{context})"));
+    format!("{HEAD}{}{TAIL}", out.concat())
+}
+
+/// #25731: a face between two edges on the same two vertices that lie within the file's
+/// uncertainty of each other (the arc bulges R − √(R² − h²) = 1.54e-9 mm off the line, h the
+/// half chord of 5e-5) imported as it was, and SMLib's check failed it (Face tests #33, #34), so
+/// every split of the body failed. It is left out as the file is read: the body is the plain
+/// block's, 8 faces and 150 mm³, its check passes, and it splits at y = 5 (into 5 × 1 × 10 = 50
+/// and 5 × 2 × 10 = 100 mm³), y = 2.5 (25 and 125), x = 2 (15 × 2 = 30 and 15 × 8 = 120),
+/// z = 1.5 (10 × 1.5 − 5 × 0.5 = 12.5 mm² × 10 = 125, and 25) and x = 4.99995, across the lens
+/// (15 × 4.99995 = 74.99925 and 15 × 5.00005 = 75.00075), as the plain block does. An arc bulging
+/// 2e-5, twice the uncertainty, bounds a face the check takes, and it is kept.
+#[test]
+fn a_face_between_two_coincident_edges_imports_as_the_plain_block_and_splits() {
+    let splits: [(Vec3, Vec3, [f64; 2]); 5] = [
+        (Vec3::new(0.0, 5.0, 0.0), Vec3::Y, [50.0, 100.0]),
+        (Vec3::new(0.0, 2.5, 0.0), Vec3::Y, [25.0, 125.0]),
+        (Vec3::new(2.0, 0.0, 0.0), Vec3::X, [30.0, 120.0]),
+        (Vec3::new(0.0, 0.0, 1.5), Vec3::Z, [25.0, 125.0]),
+        (Vec3::new(4.99995, 0.0, 0.0), Vec3::X, [74.99925, 75.00075]),
+    ];
+    for (what, lens) in [("plain", None), ("lens", Some(0.8128))] {
+        let imp = step_import(&stepped_block_step(lens)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        let body = &imp.bodies[0].body;
+        let m = measure(body).unwrap();
+        assert_eq!(m.faces, 8, "{what}: {:?}", imp.warnings);
+        assert!((m.volume - 150.0).abs() < 1e-9, "{what}: {}", m.volume);
+        assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None, "{what}");
+        for (origin, normal, expected) in &splits {
+            let parts =
+                crate::split_by_plane(body, &Plane::from_normal(*origin, *normal).unwrap()).unwrap_or_else(|e| panic!("{what} at {origin:?}: {e}"));
+            let mut volumes: Vec<f64> = parts.iter().map(|p| measure(p).unwrap().volume).collect();
+            volumes.sort_by(f64::total_cmp);
+            assert_eq!(volumes.len(), 2, "{what} at {origin:?}");
+            for (got, want) in volumes.iter().zip(expected) {
+                assert!((got - want).abs() < 1e-9, "{what} at {origin:?}: {volumes:?} vs {expected:?}");
+            }
+        }
+    }
+    let wide = step_import(&stepped_block_step(Some((5e-5_f64.powi(2) + 2e-5_f64.powi(2)) / 4e-5))).unwrap();
+    let body = &wide.bodies[0].body;
+    assert_eq!(body.face_count(), 9, "{:?}", wide.warnings);
+    assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None);
+}

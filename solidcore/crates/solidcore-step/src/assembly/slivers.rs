@@ -17,14 +17,25 @@
 //! the tolerance of each other, and its edges leave every loop they are in. In both the face's
 //! neighbours meet where it was, and the body is read again: if that read is refused the first
 //! refusal stands, so a body that does not close is refused as it was.
+//!
+//! One shape is collapsed whether the read refuses it or not ([`Assembly::collapse_coincident_pairs`]):
+//! a face whose one loop is two edges between the same two vertices, proved within the
+//! tolerance of each other everywhere, on a surface where such a loop bounds only what lies
+//! between its two edges (a plane, a cylinder or a cone). Every point of that face lies within
+//! the tolerance of either edge, so it is no face at the tolerance: kept, it fails SMLib's check
+//! (`SmFace` tests #33 and #34, two coincident edges of one face) and every operation on the
+//! body after it. It has no short edges, so it is no chamfer a few µm wide either (that has
+//! four). The faces either side of it meet along the edge kept.
 
 use crate::vec::Vec3Geom as _;
 use std::collections::{HashMap, HashSet};
 
-use crate::kernel;
+use crate::kernel::{self, CurveEval, SurfaceEval};
+use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
+use solidcore_record::brep::Surface as BSurface;
 
-use super::{Assembly, Bound, R, index};
+use super::{Assembly, Bound, MAX_TOLERANCE, R, gap_samples, index};
 
 /// The most pieces a certified length bound may halve an edge into, asked whether it is no
 /// longer than the tolerance ([`Assembly::edge_length_within`]): a sliver's short edge is at most
@@ -108,8 +119,15 @@ impl Assembly<'_> {
                 dropped.push((origin, c.wide));
             }
         }
+        let mut shells = shells;
+        self.drop_faces(&gone, &mut shells)?;
+        Ok((shells, dropped))
+    }
+
+    /// Faces `gone` out of the assembly, the rest renumbered in `shells`.
+    fn drop_faces(&mut self, gone: &HashSet<usize>, shells: &mut [Vec<(u32, bool)>]) -> R<()> {
         if gone.is_empty() {
-            return Ok((shells, Vec::new()));
+            return Ok(());
         }
         let mut renumber = vec![None; self.faces.len()];
         let mut next = 0usize;
@@ -124,11 +142,93 @@ impl Assembly<'_> {
             at += 1;
             !gone.contains(&(at - 1))
         });
-        let shells = shells
-            .into_iter()
-            .map(|s| s.into_iter().filter_map(|(f, fwd)| renumber.get(f as usize).copied().flatten().map(|n| (n, fwd))).collect())
-            .collect();
-        Ok((shells, dropped))
+        for shell in shells.iter_mut() {
+            shell.retain_mut(|(f, _)| match renumber.get(*f as usize).copied().flatten() {
+                Some(n) => {
+                    *f = n;
+                    true
+                }
+                None => false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Leaves out each face that is two coincident edges (module docs), whether or not the read
+    /// would refuse it, its two edges made one, and renumbers the rest in `shells`. Returns how
+    /// many faces were left out.
+    ///
+    /// A face is taken only where nothing the read does after this can refuse what the collapse
+    /// makes of it, decided here and not by reading it: one loop of exactly two uses of two
+    /// different edges between the same two vertices, both longer than the tolerance; each
+    /// edge used by one other face, not the same one for both; no other edge run from a vertex
+    /// to itself and no other loop left empty (all [`Self::sliver`]'s); the two proved within
+    /// the tolerance of each other over their whole spans ([`Self::edges_together`], the
+    /// kernel's enclosure); the face on a plane, a cylinder or a cone, where its loop bounds only
+    /// what lies between its edges, never the rest of a closed surface round them (a sphere's
+    /// or a torus's outside, which [`Self::complete_outsides`] reads); and the edge kept lying
+    /// within what an edge's tolerance may cover of the face across from it.
+    ///
+    /// Which edge is kept is the geometry's choice, not the loop's order: the one that lies
+    /// nearer the surface of the face across from it (the face that used the other edge), so
+    /// that face's edge tolerance grows least; on equal gaps the one of smaller tolerance, then
+    /// the earlier edge. Both lie within the tolerance of each other, so the body is the same
+    /// at the tolerance either way.
+    pub(crate) fn collapse_coincident_pairs(&mut self, shells: &mut [Vec<(u32, bool)>]) -> R<usize> {
+        let mut gone: HashSet<usize> = HashSet::new();
+        for fi in 0..self.faces.len() {
+            let Some(face) = self.faces.get(fi) else { continue };
+            let [Bound::Edges(es)] = face.loops.as_slice() else { continue };
+            if es.len() != 2
+                || !matches!(face.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. } | BSurface::Cylinder { .. } | BSurface::Cone { .. })
+            {
+                continue;
+            }
+            let Some(mut c) = self.sliver(fi)? else { continue };
+            let ([pair], true, true) = (c.pairs.as_mut_slice(), c.short.is_empty(), c.merged.is_empty()) else { continue };
+            // The face across from each edge: the other face that uses the other one.
+            let across = |e: u32| {
+                self.faces
+                    .iter()
+                    .enumerate()
+                    .find(|(gi, g)| *gi != fi && g.loops.iter().any(|l| matches!(l, Bound::Edges(us) if us.iter().any(|u| u.0 == e))))
+            };
+            let (Some((_, on_gone)), Some((_, on_kept))) = (across(pair.gone), across(pair.kept)) else { continue };
+            let (Some(kept_gap), Some(gone_gap)) = (self.gap_to(pair.kept, &on_gone.surface)?, self.gap_to(pair.gone, &on_kept.surface)?) else {
+                continue;
+            };
+            let tolerance = |e: u32| self.edges.get(e as usize).map_or(f64::INFINITY, |x| x.tolerance);
+            let swap = (gone_gap, tolerance(pair.gone), pair.gone) < (kept_gap, tolerance(pair.kept), pair.kept);
+            let gap = if swap { gone_gap } else { kept_gap };
+            // The edge kept covers its gap to the face it is new to, as the read raises it to:
+            // one past what a tolerance holds would refuse the body.
+            if !(pcurve::SURFACE_GAP_MARGIN * gap <= MAX_TOLERANCE) {
+                continue;
+            }
+            if swap {
+                (pair.kept, pair.gone) = (pair.gone, pair.kept);
+            }
+            self.apply(&c);
+            gone.insert(fi);
+        }
+        self.drop_faces(&gone, shells)?;
+        Ok(gone.len())
+    }
+
+    /// The largest gap between edge `e`'s curve and `surface` at the points the read measures an
+    /// edge's gap to its face's surface at (a measure that picks which edge to keep, not a
+    /// bound: the read covers the kept edge's gap as it covers any edge's); `None` where the
+    /// curve or the surface cannot be evaluated or a point does not project, and no edge is kept.
+    fn gap_to(&self, e: u32, surface: &BSurface) -> R<Option<f64>> {
+        let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+        let (Ok(on), Ok(curve)) = (SurfaceEval::new(surface), CurveEval::new(&edge.curve)) else { return Ok(None) };
+        let mut gap = 0.0f64;
+        for t in gap_samples(&edge.curve, edge.interval, matches!(surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. })) {
+            let Some(p) = curve.point(t) else { return Ok(None) };
+            let Some(s) = on.project(p, None, f64::INFINITY).and_then(|q| on.point(q)) else { return Ok(None) };
+            gap = gap.max(s.dist(p));
+        }
+        Ok(Some(gap))
     }
 
     /// How face `fi` collapses, where it is a sliver: one loop of edges, the long ones in pairs
