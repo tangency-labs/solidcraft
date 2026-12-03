@@ -13,10 +13,11 @@ use solidcraft_engine::doc::shop_presets::slug;
 use solidcraft_engine::doc::shop_rules::{self, Profile};
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, form_row};
+use crate::dialogs::Kind;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs_sheet::Sm;
 use crate::prefs::Prefs;
-use crate::ui_kit::{self, Text};
+use crate::tool_form::{Content, Field};
 
 /// A shop the window can check against: Generic, or one of the presets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,106 +86,109 @@ fn select(app: &mut SolveApp, id: &str) {
     }
 }
 
-#[derive(Clone, Default)]
-struct PanelState {
+/// The presets section's state, kept with the Shop Check window.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Panel {
     /// The name being typed for a new preset, while it is asked for.
     naming: Option<String>,
     confirming_delete: bool,
     /// Why the last save was refused.
     error: Option<String>,
-    import: bool,
-}
-
-fn panel_id() -> egui::Id {
-    egui::Id::unique("shop_presets_panel")
 }
 
 /// The presets section of the Shop Check window, under its Shop row: save the shop shown as a
 /// preset (Generic's values for a new one), import a profile file, delete a preset.
-pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, shop: &mut usize) {
-    let id = panel_id();
-    let mut state = ui.ctx().data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default();
+pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, shop: &mut usize, state: &mut Panel) {
     let shown = shops(app).get(*shop).cloned();
-    ui_kit::section(ui, "sm_shop_presets", tr!("ui.shop_presets_title"), true, |ui| {
-        ui_kit::text(ui, tr!("ui.shop_presets_note"), Text::Report("shop_presets_note", false));
-        let button = |ui: &mut egui::Ui, action: &str, label: &str, enabled: bool| {
-            let response = ui_kit::button(ui, label, ui_kit::Button::Enabled(enabled));
-            crate::scenario::publish_handle(&format!("dialog:shop_presets:{action}"), response.rect.center());
-            response.clicked()
-        };
+    let (mut save, mut import, mut delete) = (false, false, false);
+    let (mut save_confirm, mut save_cancel, mut delete_confirm, mut delete_cancel) = (false, false, false, false);
+    let can_save = shown.is_some() && state.naming.is_none();
+    let can_delete = shown.as_ref().is_some_and(|s| s.preset);
+    let prompt = shown
+        .as_ref()
+        .filter(|s| s.preset && state.confirming_delete)
+        .map(|preset| solidcraft_ui_text::format("ui.shop_presets_delete_prompt", &[("name", &preset.name)]));
+    let naming = shown.is_some() && state.naming.is_some();
+    let named = state.naming.as_ref().is_some_and(|n| !n.trim().is_empty());
+    let error = state.error.clone();
+    {
         // One under another: in a row they widen the window past its fields.
-        ui.vertical(|ui| {
-            if button(ui, "save", tr!("ui.shop_presets_save"), shown.is_some() && state.naming.is_none()) {
-                state.naming = Some(String::new());
+        let mut children = vec![
+            Field::content("shop_presets_note", Content::Note(tr!("ui.shop_presets_note"))),
+            Field::action("shop_presets_save", tr!("ui.shop_presets_save"), can_save, &mut save).target("dialog:shop_presets:save"),
+            Field::action("shop_presets_import", tr!("ui.shop_presets_import"), true, &mut import).target("dialog:shop_presets:import"),
+            Field::action("shop_presets_delete", tr!("ui.shop_presets_delete"), can_delete, &mut delete).target("dialog:shop_presets:delete"),
+        ];
+        if let (true, Some(name)) = (naming, state.naming.as_mut()) {
+            children.push(Field::text("shop_presets_name", tr!("ui.shop_presets_name"), name, tr!("ui.shop_presets_name_hint")));
+            children.push(
+                Field::action("shop_presets_save_confirm", solidcraft_ui_text::tr_label("Save"), named, &mut save_confirm)
+                    .target("dialog:shop_presets:save_confirm"),
+            );
+            children.push(Field::action("shop_presets_save_cancel", tr!("ui.cancel"), true, &mut save_cancel));
+        }
+        if let Some(prompt) = &prompt {
+            children.push(Field::content("shop_presets_delete_prompt", Content::Note(prompt)));
+            children.push(
+                Field::action("shop_presets_delete_confirm", tr!("ui.shop_presets_delete_confirm"), true, &mut delete_confirm)
+                    .target("dialog:shop_presets:delete_confirm"),
+            );
+            children.push(Field::action("shop_presets_delete_cancel", tr!("ui.cancel"), true, &mut delete_cancel));
+        }
+        if let Some(error) = &error {
+            children.push(Field::error_status("shop_presets_error", error));
+        }
+        render(host, [Field::section("sm_shop_presets", tr!("ui.shop_presets_title"), true, children)]);
+    }
+    if save {
+        state.naming = Some(String::new());
+        state.error = None;
+        state.confirming_delete = false;
+    }
+    if delete {
+        state.confirming_delete = true;
+        state.naming = None;
+    }
+    if import {
+        state.confirming_delete = false;
+    }
+    // A name is short; keep what the field holds bounded.
+    if let Some(name) = state.naming.as_mut()
+        && name.chars().count() > 200
+    {
+        *name = name.chars().take(200).collect();
+    }
+    if save_confirm && let (Some(name), Some(from)) = (state.naming.clone(), shown.as_ref()) {
+        match save_as(app, &from.id, &name) {
+            Ok(new) => {
+                if let Some(index) = shops(app).iter().position(|s| s.id == new) {
+                    *shop = index;
+                }
+                app.set_status(solidcraft_ui_text::format("ui.shop_presets_saved", &[("name", name.trim())]), false);
                 state.error = None;
-                state.confirming_delete = false;
-            }
-            if button(ui, "import", tr!("ui.shop_presets_import"), true) {
-                state.import = true;
-                state.confirming_delete = false;
-            }
-            if button(ui, "delete", tr!("ui.shop_presets_delete"), shown.as_ref().is_some_and(|s| s.preset)) {
-                state.confirming_delete = true;
                 state.naming = None;
             }
-        });
-        if let (Some(name), Some(from)) = (state.naming.as_mut(), shown.as_ref()) {
-            form_row(ui, "ui.shop_presets_name", |ui| ui_kit::focused_text_field(ui, name, tr!("ui.shop_presets_name_hint")));
-            // A name is short; keep what the field holds bounded.
-            if name.chars().count() > 200 {
-                *name = name.chars().take(200).collect();
+            Err(e) => state.error = Some(e),
+        }
+    }
+    if save_cancel {
+        state.error = None;
+        state.naming = None;
+    }
+    if delete_confirm && let Some(preset) = shown.as_ref().filter(|s| s.preset) {
+        match app.run("sheet.delete_shop_preset", json!({"id": preset.id})) {
+            Ok(_) => {
+                *shop = 0;
+                app.set_status(solidcraft_ui_text::format("ui.shop_presets_deleted", &[("name", &preset.name)]), false);
             }
-            let mut done = false;
-            ui.horizontal_wrapped(|ui| {
-                if button(ui, "save_confirm", solidcraft_ui_text::tr_label("Save"), !name.trim().is_empty()) {
-                    match save_as(app, &from.id, name) {
-                        Ok(new) => {
-                            let saved = solidcraft_ui_text::format("ui.shop_presets_saved", &[("name", name.trim())]);
-                            // The window's own state is borrowed while it draws: set its shop here.
-                            if let Some(index) = shops(app).iter().position(|s| s.id == new) {
-                                *shop = index;
-                            }
-                            app.set_status(saved, false);
-                            state.error = None;
-                            done = true;
-                        }
-                        Err(e) => state.error = Some(e),
-                    }
-                }
-                if ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked() {
-                    state.error = None;
-                    done = true;
-                }
-            });
-            if done {
-                state.naming = None;
-            }
+            Err(e) => app.set_status(e, true),
         }
-        if state.confirming_delete
-            && let Some(preset) = shown.as_ref().filter(|s| s.preset)
-        {
-            ui.label(solidcraft_ui_text::format("ui.shop_presets_delete_prompt", &[("name", &preset.name)]));
-            ui.horizontal_wrapped(|ui| {
-                if button(ui, "delete_confirm", tr!("ui.shop_presets_delete_confirm"), true) {
-                    match app.run("sheet.delete_shop_preset", json!({"id": preset.id})) {
-                        Ok(_) => {
-                            *shop = 0;
-                            app.set_status(solidcraft_ui_text::format("ui.shop_presets_deleted", &[("name", &preset.name)]), false);
-                        }
-                        Err(e) => app.set_status(e, true),
-                    }
-                    state.confirming_delete = false;
-                }
-                if ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked() {
-                    state.confirming_delete = false;
-                }
-            });
-        }
-        if let Some(error) = &state.error {
-            ui_kit::text(ui, error, Text::Report("shop_presets_error", true));
-        }
-    });
-    if std::mem::take(&mut state.import) {
+        state.confirming_delete = false;
+    }
+    if delete_cancel {
+        state.confirming_delete = false;
+    }
+    if import {
         app.pick_file(tr!("ui.shop_presets_file_kind"), &["json"], |app, path| {
             let Some(path) = path else { return };
             match app.run("sheet.save_shop_preset", json!({"path": path})) {
@@ -197,5 +201,4 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, shop: &mut usize) {
             }
         });
     }
-    ui.ctx().data_mut(|data| data.insert_temp(id, state));
 }
