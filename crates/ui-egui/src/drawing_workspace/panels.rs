@@ -460,7 +460,15 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         }
         if !holes.is_empty() {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.press_in_hardware"));
+            // One button per callout: holes alike read the same ("2× FLUSH NUT M5") and a drawing calls out
+            // one of them, so a second button with the same words would only leave the user guessing which
+            // hole it is. `drawing.hardware_callout.add` still takes any hole by feature and copy.
+            let mut shown: Vec<&str> = Vec::new();
             for (feature, copy, label) in &holes {
+                if shown.contains(&label.as_str()) {
+                    continue;
+                }
+                shown.push(label.as_str());
                 ui.push_id((feature, copy), |ui| {
                     if ui_kit::button(ui, label.as_str(), Button::Normal).clicked() {
                         callout = Some((*feature, *copy));
