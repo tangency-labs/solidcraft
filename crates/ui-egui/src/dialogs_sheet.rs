@@ -18,7 +18,7 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, face_sel, form_row, profile_indices};
+use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, edge_sel_on, face_sel, form_row, profile_indices};
 use crate::selection::{AXES, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PROFILES, SelInput, SelectionExt as _, items, point_value as pt};
 use solidcraft_theme::Tokens;
 
@@ -697,6 +697,19 @@ pub(crate) fn recognize_inputs() -> Vec<SelInput> {
         SelInput::new("Skip Faces", FACES, true),
         SelInput::new("Bend Edges", EDGES, true),
     ]
+}
+
+/// The world body name every picked edge in input 0 lies on, when all picked edges belong to one
+/// occurrence (#25467). Keeping the world name preserves the exact occurrence frame in
+/// `solidcraft_engine::frames` (for nested or repeated placements) and ensures coincident edges on
+/// a hidden or inactive component are never targeted instead of the picked sheet.
+fn picked_edge_body(inputs: &[SelInput]) -> Option<String> {
+    let mut names = items(inputs, 0).iter().filter_map(|sel| match sel {
+        Sel::Edge { body, .. } if !body.is_empty() => Some(body.as_str()),
+        _ => None,
+    });
+    let first = names.next()?;
+    names.all(|n| n == first).then(|| first.to_string())
 }
 
 /// The body a dialog's picks are on: the body picked, or the one its faces or edges are on.
@@ -1961,6 +1974,11 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                 1 => {
                     let mut p = json!({"type": "edge", "edges": flange_edges_segmented(inputs, own, segments)?, "height": height, "angle": angle,
                         "position": POSITIONS.get(*position).copied().unwrap_or("inside")});
+                    if (s.model.state().surface_sheets.len() > 1 || extra.contains_key("body"))
+                        && let Some(body) = picked_edge_body(inputs)
+                    {
+                        p["body"] = json!(body);
+                    }
                     put(&mut p, &[("radius", radius), ("offset", offset)]);
                     for ((key, _), value) in FLANGE_ENDS.iter().zip(ends.iter()) {
                         put(&mut p, &[(key, value)]);
@@ -2058,6 +2076,11 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                 return Err("select sheet edges first".into());
             }
             let mut p = json!({"edges": edges});
+            if (s.model.state().surface_sheets.len() > 1 || extra.contains_key("body"))
+                && let Some(body) = picked_edge_body(inputs)
+            {
+                p["body"] = json!(body);
+            }
             put(&mut p, &[("gap", gap)]);
             ("sheet.hem", p)
         }
@@ -2098,6 +2121,11 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             let sketch = crate::dialogs::picks_sketch(app, picks, None).ok_or("the path's sketch is gone")?;
             let mut p = json!({"edge": edge, "sketch": sketch, "curves": curves});
+            if (s.model.state().surface_sheets.len() > 1 || extra.contains_key("body"))
+                && let Some(body) = picked_edge_body(inputs)
+            {
+                p["body"] = json!(body);
+            }
             put(&mut p, &[("radius", radius)]);
             ("sheet.path_flange", p)
         }
@@ -2305,8 +2333,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             // The edges, and the angle and height some have of their own (kept by the point the
             // edge's selection carries).
             let (mut picked, mut own) = (Vec::new(), Vec::new());
+            let body_filter = body.as_ref().map(|b| b.0.as_str());
             for e in edges {
-                let Some(sel) = edge_sel(s, e.point.0) else { continue };
+                let Some(sel) = edge_sel_on(s, body_filter, e.point.0) else { continue };
                 let Sel::Edge { point, .. } = &sel else { continue };
                 if e.angle.is_some() || e.height.is_some() {
                     own.push((
@@ -2383,7 +2412,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
-            (Sm::simple_restore(kind)?, edges.iter().filter_map(|p| edge_sel(s, p.0)).collect())
+            let body_filter = body.as_ref().map(|b| b.0.as_str());
+            (Sm::simple_restore(kind)?, edges.iter().filter_map(|p| edge_sel_on(s, body_filter, p.0)).collect())
         }
         FeatureKind::SheetFold { sketch, curve, a, b, fixed, stays, body, .. } => {
             if let Some(bd) = body {
@@ -2422,7 +2452,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             let k = Sm::simple_restore(kind)?;
             let (_, mut ins) = start(app, "sheet.path_flange")?;
             if let Some(i) = ins.first_mut() {
-                i.items = edge_sel(s, edge.0).into_iter().collect();
+                i.items = edge_sel_on(s, body.as_ref().map(|b| b.0.as_str()), edge.0).into_iter().collect();
             }
             if let Some(i) = ins.get_mut(1) {
                 i.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, app.session.active_sketch)).collect();

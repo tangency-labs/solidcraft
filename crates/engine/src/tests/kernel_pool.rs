@@ -1,5 +1,5 @@
 //! A design's bodies are made and used on whichever kernel of the pool is free
-//! (`solidcraft_smlib`'s `core::Pool`). What it builds must not depend on which: to the last
+//! (`solidcore_ops::isolated`'s `core::Pool`). What it builds must not depend on which: to the last
 //! number, on a new kernel or one that has done much, while another is busy, with bodies made on
 //! one kernel going into operations on another, through the evaluation cache, undo and redo.
 

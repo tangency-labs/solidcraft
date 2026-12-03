@@ -16,7 +16,9 @@
 //! [`widest_wedge_bound`] is enclosed, not evaluated: an upper bound on the wedge between an
 //! edge's faces anywhere along it, by interval enclosures of the faces' normals along their
 //! trim curves, branch and bound over the edge's parameter. No recursion: the pieces are a
-//! list, at most [`MAX_WEDGE_PIECES`].
+//! list, at most [`MAX_WEDGE_PIECES`]. [`narrowest_wedge_station`] runs the same search for
+//! the least wedge and gives the parameter where it was proved, for a chamfer measured where
+//! its edge's wedge is narrowest (#25530).
 
 use crate::math::det;
 use std::collections::BinaryHeap;
@@ -465,6 +467,50 @@ fn normals_cos_over(sides: &[Side; 2], t: Ivl) -> Result<Ivl> {
 /// that is no B-spline, a face with no net or one whose normal's side cannot be told; those of
 /// the enclosures.
 pub fn widest_wedge_bound(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Result<WedgeBound> {
+    let (sides, t0, t1, t_mid) = edge_sides(k, b, e)?;
+    let (top, _, pieces) = cosine_search(&sides, (t0, t1), &[t_mid], 1.0, gap, MAX_WEDGE_PIECES)?;
+    // the wedge is pi less the normals' angle: acos(-c), rounded up; a cosine enclosed at 1 or
+    // above (or not at all) is clamped to -1, a wedge of pi
+    Ok(WedgeBound {
+        wedge: round_up(det::acos((-top).max(-1.0))).min(crate::math::PI),
+        pieces,
+    })
+}
+
+/// The parameter of edge `e` at which its faces' wedge is narrowest, to within `gap` of the
+/// least cosine of their outward normals along it where [`NARROWEST_PIECES`] allows: the
+/// station at which the least cosine was proved at a single parameter (the edge's middle and
+/// its ends among those tried). The search is [`widest_wedge_bound`]'s on the cosine's
+/// negative. A station, not a bound: where a piece's enclosure is the whole line (a normal
+/// that vanishes, a cone's apex) or the pieces run out, the station is still one the faces
+/// have, so the wedge measured there is one the edge has. Where the search meets its gap, the
+/// wedge there does not depend on where the edge's vertices lie, which a closed face's seam
+/// places (#25530); where the pieces run out, only as far as the pieces do.
+///
+/// # Errors
+/// As [`widest_wedge_bound`].
+pub fn narrowest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Result<f64> {
+    let (sides, t0, t1, t_mid) = edge_sides(k, b, e)?;
+    let (_, at, _) = cosine_search(
+        &sides,
+        (t0, t1),
+        &[t_mid, t0, t1],
+        -1.0,
+        gap,
+        NARROWEST_PIECES,
+    )?;
+    Ok(at)
+}
+
+/// The most pieces [`narrowest_wedge_station`] splits an edge into: fewer than a bound's, as
+/// a station only measures the wedge, which is flat in the parameter at its least, and a
+/// constant wedge on faces whose enclosures are loose (a rim on a tilted cylinder) would
+/// otherwise halve to [`MAX_WEDGE_PIECES`] on every edge chamfered.
+pub const NARROWEST_PIECES: usize = 1 << 8;
+
+/// The two faces of `e` as [`widest_wedge_bound`] encloses them, and the ends and the middle
+/// of its parameter interval.
+fn edge_sides(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<([Side; 2], f64, f64, f64)> {
     let u0 =
         edge::blend_edgeuse(k, b, e)?.ok_or_else(|| invalid("the edge has no blend edge use"))?;
     let u1 = eu1::radial(b, u0)?.ok_or_else(|| invalid("the edge lies on one face only"))?;
@@ -472,16 +518,45 @@ pub fn widest_wedge_bound(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Resu
     let t_mid = interval.evaluate(0.5);
     let sides = [side(k, b, u0, t_mid)?, side(k, b, u1, t_mid)?];
     let (t0, t1) = (interval.evaluate(0.0), interval.evaluate(1.0));
-    let (t0, t1) = (t0.min(t1), t0.max(t1));
-    // the largest cosine proved at one parameter: a lower bound on the largest of all
-    let mut least = normals_cos_over(&sides, Ivl::from(t_mid))?.lo;
+    Ok((sides, t0.min(t1), t0.max(t1), t_mid))
+}
+
+/// The branch and bound of [`widest_wedge_bound`] on `sign` times the normals' cosine over
+/// `[t0, t1]`: the upper end of its enclosure, within `gap` of the largest value proved at a
+/// single parameter where `max_pieces` allows; that parameter (the first of `seeds`
+/// at the start, which are tried first); and the pieces enclosed.
+fn cosine_search(
+    sides: &[Side; 2],
+    (t0, t1): (f64, f64),
+    seeds: &[f64],
+    sign: f64,
+    gap: f64,
+    max_pieces: usize,
+) -> Result<(f64, f64, usize)> {
+    let over = |t: Ivl| -> Result<Ivl> {
+        let c = normals_cos_over(sides, t)?;
+        Ok(if sign < 0.0 {
+            Ivl::new(-c.hi, -c.lo)
+        } else {
+            c
+        })
+    };
+    // the largest value proved at one parameter: a lower bound on the largest of all
+    let mut least = f64::NEG_INFINITY;
+    let mut at = seeds.first().copied().unwrap_or(t0);
+    for &t in seeds {
+        let lo = over(Ivl::from(t))?.lo;
+        if lo > least {
+            (least, at) = (lo, t);
+        }
+    }
     let mut pieces = BinaryHeap::new();
     pieces.push(Piece {
-        hi: normals_cos_over(&sides, Ivl::new(t0, t1))?.hi,
+        hi: over(Ivl::new(t0, t1))?.hi,
         a: t0,
         z: t1,
     });
-    while pieces.len() <= MAX_WEDGE_PIECES {
+    while pieces.len() <= max_pieces {
         let Some(piece) = pieces.pop() else {
             break;
         };
@@ -493,19 +568,17 @@ pub fn widest_wedge_bound(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Resu
             pieces.push(piece);
             break;
         }
-        least = least.max(normals_cos_over(&sides, Ivl::from(m))?.lo);
+        let lo = over(Ivl::from(m))?.lo;
+        if lo > least {
+            (least, at) = (lo, m);
+        }
         for (a, z) in [(a, m), (m, z)] {
-            let hi = normals_cos_over(&sides, Ivl::new(a, z))?.hi;
+            let hi = over(Ivl::new(a, z))?.hi;
             pieces.push(Piece { hi, a, z });
         }
     }
     let top = pieces.iter().fold(f64::NEG_INFINITY, |t, p| t.max(p.hi));
-    // the wedge is pi less the normals' angle: acos(-c), rounded up; a cosine enclosed at 1 or
-    // above (or not at all) is clamped to -1, a wedge of pi
-    Ok(WedgeBound {
-        wedge: round_up(det::acos((-top).max(-1.0))).min(crate::math::PI),
-        pieces: pieces.len(),
-    })
+    Ok((top, at, pieces.len()))
 }
 
 #[cfg(test)]
@@ -577,6 +650,40 @@ mod tests {
         for e in b.edge_list().to_vec() {
             let w = wedge_at_middle(&k, &mut b, e).unwrap();
             assert!((w - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{w}");
+        }
+    }
+
+    /// Every edge of a box, and a cylinder's closed rims, meet square all along: the station
+    /// where the wedge is narrowest lies on the edge, and the wedge there is a right angle.
+    #[test]
+    fn the_narrowest_wedge_of_a_square_edge_is_a_right_angle() {
+        let mut k = Kernel::default();
+        let mut boxed = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 1.0, 2.0, 3.0).unwrap();
+        let mut can = create_cylinder(&mut k, Vec3::new(0.0, 0.0, 0.0), 2.0, 5.0).unwrap();
+        for b in [&mut boxed, &mut can] {
+            for e in b.edge_list().to_vec() {
+                let u0 = edge::blend_edgeuse(&k, b, e).unwrap();
+                let Some(u0) = u0 else { continue };
+                let Some(u1) = eu1::radial(b, u0).unwrap() else {
+                    continue;
+                };
+                let t = narrowest_wedge_station(&k, b, e, 1e-9).unwrap();
+                let on = b.edge(e).unwrap().interval;
+                assert!(on.min() <= t && t <= on.max(), "{t} off {on:?}");
+                let mut w = |u| {
+                    evaluate_binormal(&k, b, u, t, false, &BinormalOptions::default())
+                        .unwrap()
+                        .binormal
+                        .unitize()
+                        .unwrap()
+                };
+                let (a, z) = (w(u0), w(u1));
+                let wedge = det::acos(a.dot(z).clamp(-1.0, 1.0));
+                assert!(
+                    (wedge - std::f64::consts::FRAC_PI_2).abs() < 1e-9,
+                    "{wedge}"
+                );
+            }
         }
     }
 
