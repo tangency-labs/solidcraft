@@ -21896,9 +21896,27 @@ fn height_at(st: &ModelState, face: Option<(usize, usize)>, plane: &Plane, centr
     }
     // A curved or slanted face: where the profile's middle meets it. A surface round the sketch
     // plane is met both ways, and the end is on the side the pick is on (#23614): the level nearer
-    // the pick's, the one along the normal when they are as near.
-    let [along, against] =
-        [n, n * -1.0].map(|dir| ray_face(b, centre, dir).filter(|(_, hit_face)| *hit_face == fi).map(|(t, _)| h(centre + dir * t)));
+    // the pick's, the one along the normal when they are as near. Each way it is the first place
+    // the line meets the picked face, past any other face it meets before (a profile whose middle
+    // is in a bore meets the bore first, then the face round it): every exact crossing along the
+    // line, a meeting at the middle itself (a sketch on the face, within the body's tolerance of
+    // it) not being an end. A mesh body, which has no exact crossings, and a line the kernel
+    // cannot follow: the first hit.
+    let meets = |dir: Vec3| -> Option<f64> {
+        if !b.body.is_mesh()
+            && let Ok(hits) = b.body.face_hits_by_ray([centre.x, centre.y, centre.z], [dir.x, dir.y, dir.z])
+        {
+            let on_face = b.body.record().tolerance;
+            return hits
+                .into_iter()
+                .filter(|hit| hit.face == fi && hit.distance > on_face)
+                .map(|hit| hit.distance)
+                .min_by(f64::total_cmp)
+                .map(|t| h(centre + dir * t));
+        }
+        ray_face(b, centre, dir).filter(|(_, hit_face)| *hit_face == fi).map(|(t, _)| h(centre + dir * t))
+    };
+    let [along, against] = [n, n * -1.0].map(meets);
     let away = |level: f64| (level - h(p)).abs();
     match (along, against) {
         (Some(along), Some(against)) if away(against) < away(along) => against,
