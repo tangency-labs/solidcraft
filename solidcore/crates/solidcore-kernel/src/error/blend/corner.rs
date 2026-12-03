@@ -139,12 +139,12 @@ pub enum CornerInput {
     /// corner's one).
     FilletedEdgeUsesNotGiven {
         /// The corner's kind.
-        kind: crate::blend::fillet_corner::p3::FilletCornerKind,
+        kind: crate::blend::ids::FilletCornerKind,
     },
     /// An Nx2 corner of kind `kind` with `given` filleted edge uses, not two.
     FilletedEdgeUsesNotTwo {
         /// The corner's kind.
-        kind: crate::blend::fillet_corner::p3::FilletCornerKind,
+        kind: crate::blend::ids::FilletCornerKind,
         /// The filleted edge uses it holds.
         given: usize,
     },

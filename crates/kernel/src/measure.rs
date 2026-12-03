@@ -46,10 +46,10 @@ pub struct MassMeasure {
 }
 
 /// The relative accuracy SMLib integrates at: the finest the C API takes
-/// ([`solidcraft_smlib::MEASURE_ACCURACY`], 1e-8). `smlib_brep_mass_properties` calls the
+/// ([`solidcore_ops::isolated::MEASURE_ACCURACY`], 1e-8). `smlib_brep_mass_properties` calls the
 /// kernel's integration directly because SmApiBrepComputeMassProperties clamps to [1e-4, 1e-1],
 /// which leaves curved faces off by 1e-5 to 1e-3; asking 1e-4 here threw that away.
-const ACCURACY: f64 = solidcraft_smlib::MEASURE_ACCURACY;
+const ACCURACY: f64 = solidcore_ops::isolated::MEASURE_ACCURACY;
 
 /// Measure a body. A B-rep body's volume, area and centre are SMLib's, integrated on its exact
 /// surfaces over its material regions (a sheet's: its faces' area and their centre, volume 0),
@@ -217,7 +217,9 @@ pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2
     if len.is_finite() && len > 0.0 && !b.is_mesh() {
         let n = n / len;
         let axes = [n.x, n.y, n.z];
-        if let Some(axis) = axes.iter().position(|c| (c.abs() - 1.0).abs() <= 1e-12) {
+        // Only a normal along an axis: the others' components nil to 1e-12, so none of the box's far corners is missed.
+        let axis = axes.iter().position(|c| (c.abs() - 1.0).abs() <= 1e-12);
+        if let Some(axis) = axis.filter(|&k| axes.iter().enumerate().all(|(j, c)| j == k || c.abs() <= 1e-12)) {
             let sign = axes.get(axis).copied().unwrap_or(1.0).signum();
             let bb = b.exact_bounds()?;
             let pick = |v: solidcore_record::Vec3| [v.x, v.y, v.z].get(axis).copied().unwrap_or(f64::NAN);

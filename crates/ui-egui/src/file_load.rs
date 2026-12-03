@@ -4278,7 +4278,7 @@ M30
         app.file_load.import_question =
             Some(solidcraft_engine::plugin::import_consent::Question { plugin: "Sample Importer".into(), folder: "/parts".into(), reply });
         let ctx = crate::fonts::test_context();
-        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.viewport.dialog_rect.is_some());
         assert!(app.file_load.import_question.is_some(), "drawing must not approve access");
         let request = Request::new("next.step", Kind::Open);
@@ -4292,7 +4292,7 @@ M30
         let (reply, next_answer) = std::sync::mpsc::channel();
         sender.send(solidcraft_engine::plugin::import_consent::Question { plugin: "Next Importer".into(), folder: "/next".into(), reply }).unwrap();
         app.file_load.import_questions = Some(questions);
-        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert_eq!(app.file_load.import_question.as_ref().unwrap().plugin, "Next Importer");
         assert!(next_answer.try_recv().is_err(), "the next question needs its own answer");
         app.file_load.cancel_running();

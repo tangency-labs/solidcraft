@@ -379,8 +379,10 @@ type LeftOut = (solidcraft_io::StepFeature, Vec<Vec<String>>, bool, Vec<MeshData
 
 /// Cache key for a linked design read during one open ([`Reading::read`]): target path,
 /// configuration selection, allowed folder root, and current nesting depth (`opening.len()`) so a
-/// shallow read is never reused at a depth where nested links would exceed [`OPENING_DEPTH`].
-type ReadKey = (PathBuf, Option<(u64, Option<u64>)>, Option<PathBuf>, usize);
+/// shallow read is never reused at a depth where nested links would exceed [`OPENING_DEPTH`], and
+/// whether the link keeps the design's components ([`read_once`]'s `structure`), which changes
+/// which bodies the read gives.
+type ReadKey = (PathBuf, Option<(u64, Option<u64>)>, Option<PathBuf>, usize, bool);
 
 /// Cache key for a linked STEP file read during one open: `(absolute_path, mode, step_names)`,
 /// so a STEP file linked into many components is read, parsed and hashed once per open.
@@ -853,7 +855,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
     if links.len() > 1 && budget > 1 && parent_refused == 0 && parent_again == 0 && !solidcraft_doc::progress::cancelled() {
         enum LeftOutJob {
             Step { link_indices: Vec<usize>, key: StepReadKey, file: PathBuf, mode: StepImportMode, step_names: String },
-            Design { link_indices: Vec<usize>, key: ReadKey, file: PathBuf, configuration: Option<SelectedConfiguration> },
+            Design { link_indices: Vec<usize>, key: ReadKey, file: PathBuf, configuration: Option<SelectedConfiguration>, structure: bool },
         }
         enum LeftOutJobOut {
             Cancelled,
@@ -916,7 +918,8 @@ pub(super) fn read_left_out_bodies_with_repairs(
                 continue;
             }
             let configuration = selected_configuration(link);
-            let key: ReadKey = (target, configuration.map(|c| (c.row, c.identity)), allowed_by.clone(), depth);
+            let structure = link.tree.is_some();
+            let key: ReadKey = (target, configuration.map(|c| (c.row, c.identity)), allowed_by.clone(), depth, structure);
             if reading_read_get(&key).is_some() {
                 continue;
             }
@@ -927,7 +930,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
             } else {
                 let job_idx = jobs.len();
                 design_job_by_key.insert(key.clone(), job_idx);
-                jobs.push(LeftOutJob::Design { link_indices: vec![link_idx], key, file, configuration });
+                jobs.push(LeftOutJob::Design { link_indices: vec![link_idx], key, file, configuration, structure });
             }
         }
         if jobs.len() > 1 {
@@ -968,7 +971,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                                         step_reads,
                                     }
                                 }
-                                LeftOutJob::Design { link_indices, key, file, configuration } => {
+                                LeftOutJob::Design { link_indices, key, file, configuration, structure } => {
                                     let branch = BranchReading::enter(
                                         parent_opening.clone(),
                                         parent_which,
@@ -980,7 +983,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                                     let (read, evals, reuses, step_reads) = match reading_read_acquire(key) {
                                         ReadAcquire::Ready(read) => (*read, 0usize, 0usize, 0usize),
                                         ReadAcquire::Claimed(claim) => {
-                                            let run = || read_once(file, from, *configuration, validation);
+                                            let run = || read_once(file, from, *configuration, *structure, validation);
                                             #[cfg(test)]
                                             let (read, evals, reuses, step_reads) = measure_eval_counts(run);
                                             #[cfg(not(test))]
@@ -990,7 +993,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                                             (read, evals, reuses, step_reads)
                                         }
                                         ReadAcquire::Bypass => {
-                                            let run = || read_once(file, from, *configuration, validation);
+                                            let run = || read_once(file, from, *configuration, *structure, validation);
                                             #[cfg(test)]
                                             let (read, evals, reuses, step_reads) = measure_eval_counts(run);
                                             #[cfg(not(test))]
@@ -1245,11 +1248,12 @@ fn left_out_bodies(link: &DesignLink, from: Option<&str>, mode: StepImportMode, 
         return refuse(format!("{}: linked designs saved without bodies are nested more than {OPENING_DEPTH} deep", file.display()));
     }
     let configuration = selected_configuration(link);
+    let structure = link.tree.is_some();
     let allowed_by = READING.with(|reading| {
         let reading = reading.borrow();
         (reading.which == LinkedRead::Folder).then(|| reading.opening.get(1).cloned().flatten()).flatten()
     });
-    let key = (target, configuration.map(|c| (c.row, c.identity)), allowed_by, depth);
+    let key = (target, configuration.map(|c| (c.row, c.identity)), allowed_by, depth, structure);
     let read = match reading_read_acquire(&key) {
         ReadAcquire::Ready(read) => *read,
         acquired => {
@@ -1264,7 +1268,7 @@ fn left_out_bodies(link: &DesignLink, from: Option<&str>, mode: StepImportMode, 
                     file.display()
                 ));
             }
-            let read = read_once(&file, from, configuration, validation);
+            let read = read_once(&file, from, configuration, structure, validation);
             // What a design gives after a link below it was refused for its place in this chain
             // is not what another chain gets.
             let cacheable = READING.with(|reading| {
@@ -1327,10 +1331,21 @@ fn left_out_step(
 }
 
 /// [`left_out_bodies`]' read of the design at `file`, for a design opened from `from`.
-fn read_once(file: &Path, from: Option<&str>, configuration: Option<SelectedConfiguration>, validation: solidcraft_kernel::Validation) -> ReadOnce {
+/// `structure`: the link keeps the design's components (`DesignLink::tree`), so its Import
+/// feature holds the bodies of each component's first placement only, and the link shows the
+/// other placements itself ([`session_bodies`]). Read flat, every placement would be a body of
+/// its own there, and a component placed twice would show its second placement twice (#25325).
+fn read_once(
+    file: &Path,
+    from: Option<&str>,
+    configuration: Option<SelectedConfiguration>,
+    structure: bool,
+    validation: solidcraft_kernel::Validation,
+) -> ReadOnce {
     let bytes = read_link(file, from, false).map_err(|e| e.to_string())?;
     let ((_, feature, faces, _, _, meshes, repair_notes), _, _) =
-        design_bodies_reusing(&Source::File(file.to_path_buf()), &bytes, configuration, validation, false, false, true).map_err(|e| e.to_string())?;
+        design_bodies_reusing(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, false, true)
+            .map_err(|e| e.to_string())?;
     let solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import } = feature;
     Ok((name, kind, body_names, invisible, warnings, import, faces, FileDigests::of(&bytes, false), meshes, repair_notes))
 }
@@ -2316,13 +2331,13 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     let inputs: Vec<solidcraft_kernel::NativeRecordBody<'_>> =
         record_bodies.iter().map(|(body_name, body)| solidcraft_kernel::NativeRecordBody { name: body_name.clone(), body }).collect();
     let mut feature = solidcraft_io::native_records_import_feature(&name, &inputs, shown).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
-    let meshes: Vec<MeshData> =
-        world.bodies.iter().filter(|b| b.body.is_mesh() && linked(b)).map(|b| super::file::mesh_data(&part.doc, b, &b.mesh())).collect();
-    // Each kept body's component and the frame that takes it from where the design shows it into
-    // that component's own frame, in the order the Import feature builds them.
+    let mesh_sources: Vec<&solidcraft_doc::ModelBody> = world.bodies.iter().filter(|b| b.body.is_mesh() && linked(b)).collect();
+    let meshes: Vec<MeshData> = mesh_sources.iter().map(|b| super::file::mesh_data(&part.doc, b, &b.mesh())).collect();
+    // Each kept solid and mesh body's component and the frame that takes it from where the design
+    // shows it into that component's own frame, in the order its feature builds it (#25326).
     if !source.is_empty() {
         let mut frames: std::collections::BTreeMap<u64, solidcraft_doc::Mat> = std::collections::BTreeMap::new();
-        for body in &sources {
+        let mut body_owner = |body: &solidcraft_doc::ModelBody| -> Result<(u64, solidcraft_doc::Mat)> {
             let component = owners.get(&body.name).map_or(0, |(component, _)| *component);
             let frame = match frames.get(&component) {
                 Some(frame) => *frame,
@@ -2334,7 +2349,13 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                     frame
                 }
             };
-            source.bodies.push((component, frame));
+            Ok((component, frame))
+        };
+        for body in &sources {
+            source.bodies.push(body_owner(body)?);
+        }
+        for body in &mesh_sources {
+            source.mesh_bodies.push(body_owner(body)?);
         }
     }
     let mut properties: Vec<SourceProperties> = sources
@@ -3636,8 +3657,15 @@ fn apply_evaluated_link(
             kept.source_names = eval.body_names;
         }
         // The same bodies: the design may still place, name or count its parts differently.
+        // If the design's meshes changed, wait until after Phase 4's refresh builds the updated
+        // Mesh Import feature so `tree::sync` sees the new mesh bodies (#25326).
         let moved = if keep.structure() {
-            tree::sync(ctx.s, comp, link.feature, &eval.source, keep, None, &mut ctx.link_warnings[slot])?.changed
+            if mesh_changed {
+                ctx.tree_queue.push((slot, comp, link.feature, eval.source, keep, None));
+                false
+            } else {
+                tree::sync(ctx.s, comp, link.feature, &eval.source, keep, None, &mut ctx.link_warnings[slot])?.changed
+            }
         } else {
             false
         };

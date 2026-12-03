@@ -1426,10 +1426,14 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             let (o, dir) = plane_plane(&pa, &pb).ok_or_else(|| bad("two of the planes are parallel"))?;
             line_plane(o, dir, &pc).ok_or_else(|| bad("the planes don't meet in a point"))
         }
-        PointDef::EdgeAndPlane { edge, plane: p } => {
-            let (o, dir) = line(ctx, edge)?;
-            line_plane(o, dir, &plane(ctx, p)?).ok_or_else(|| bad("the edge is parallel to the plane"))
-        }
+        PointDef::EdgeAndPlane { edge, plane: p } => match line(ctx, edge) {
+            Ok((o, dir)) => line_plane(o, dir, &plane(ctx, p)?).ok_or_else(|| bad("the edge is parallel to the plane")),
+            // A sketch curve or model edge that is no line and has no axis meets the plane itself.
+            Err(e) => match curve_pieces(ctx, edge)? {
+                pieces if pieces.is_empty() => Err(e),
+                pieces => curve_plane(&pieces, &plane(ctx, p)?),
+            },
+        },
         PointDef::AlongPath { path, t } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
             along(ctx, path, t).map(|(p, _)| p)
@@ -1444,6 +1448,46 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             }
             Ok(sum * (1.0 / points.len() as f64))
         }
+    }
+}
+
+/// The exact curves of a picked sketch curve or model edge, each over its interval; none for a
+/// curve held only as points or as a 3D sketch arc or fit-point spline without them.
+fn curve_pieces(ctx: &Ctx, g: &GeoRef) -> Result<Vec<solidcraft_sketch::WireCurve>> {
+    Ok(match g {
+        GeoRef::SketchCurve { sketch, curve } => {
+            let ss = ctx.st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+            match ss.sketch.wires.iter().find(|wire| wire.id == *curve) {
+                Some(wire) => wire.control_curve().map_or_else(|| wire.exact.clone(), |c| vec![c]),
+                None => {
+                    let ci = ss.sketch.curve_index(curve).ok_or_else(|| DocError::Unknown(format!("curve `{curve}`")))?;
+                    crate::project::sketch_curves(ss, ci)
+                }
+            }
+        }
+        GeoRef::Edge { at, name } => {
+            let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+            let edge = b.body.record().edges.get(i);
+            edge.map(|e| solidcraft_sketch::WireCurve { curve: e.parameters().clone(), interval: e.interval }).into_iter().collect()
+        }
+        _ => Vec::new(),
+    })
+}
+
+/// Where a curve crosses or touches a plane, when it does so at one point only.
+fn curve_plane(pieces: &[solidcraft_sketch::WireCurve], p: &Plane) -> Result<Vec3> {
+    let failed = |e: kernel::curves::CurveRefused| bad(e.to_string());
+    for piece in pieces {
+        match kernel::curves::plane_section(&piece.curve, piece.interval, p).map_err(failed)? {
+            kernel::curves::PlaneSection::Meets { in_plane, .. } if in_plane.is_empty() => {}
+            _ => return Err(bad("the curve lies in the plane, or part of it does")),
+        }
+    }
+    let refs: Vec<_> = pieces.iter().map(|piece| (&piece.curve, piece.interval)).collect();
+    match kernel::curves::piece_plane_crossings(&refs, p).map_err(failed)?.as_slice() {
+        [q] => Ok(p.to_world(*q)),
+        [] => Err(bad("the curve does not cross the plane")),
+        _ => Err(bad("the curve crosses the plane more than once")),
     }
 }
 

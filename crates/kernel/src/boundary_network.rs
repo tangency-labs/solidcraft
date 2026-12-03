@@ -527,7 +527,7 @@ fn free_ends(label: &str, curves: &[(solidcore_record::brep::Curve, [f64; 2])]) 
 /// (`SmSurface::Test #1 Bad Surf FlatCorner`), and Stitch runs that check: the surface is refused
 /// here, naming the two `boundary` curves that meet there, rather than left for the next
 /// operation to fail on. Whether a corner is flat is the kernel's own test of the built face
-/// ([`solidcraft_smlib::Brep::face_flat_corners`]); the curves named are the sides with an end
+/// ([`solidcore_ops::isolated::Brep::face_flat_corners`]); the curves named are the sides with an end
 /// at the corner, within [`CROSS_TOLERANCE`] ([`meet`]).
 fn flat_corner_refusal(corner: Vec3, boundary: &[&BoundaryCurve]) -> Result<KernelError> {
     // the sides with an end at the corner
@@ -963,7 +963,7 @@ mod tests {
     fn flat(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> (Body, f64) {
         let body = boundary_surface(u, v).unwrap();
         assert!(body.is_surface() && body.face_count() == 1);
-        let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        let check = body.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
         assert!(check.is_valid(), "{check}");
         let area = body.faces(0.01).unwrap().iter().map(|f| f.area).sum();
         (body, area)
