@@ -9,11 +9,11 @@
 
 use solidcore::curve::curve::{Curve, CurveKind};
 use solidcore::curve::length_bound::MAX_PIECES;
-use solidcore::error::curve::CurveFailure;
 use solidcore::error::Reason;
+use solidcore::error::curve::CurveFailure;
 use solidcore::geom::extent1d::Extent1d;
-use solidcore::math::det;
 use solidcore::math::Point3;
+use solidcore::math::det;
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_basic::Curve as Nurb;
 use solidcore::nurbs::math::{CPoint, NOW};
@@ -386,4 +386,36 @@ fn a_length_limit_is_settled_from_the_enclosure_where_narrowing_to_it_is_not() {
         None,
         "a degenerate curve settles neither, and stops at the pieces allowed"
     );
+}
+
+#[test]
+fn a_length_limit_proof_observes_cancellation_during_refinement() {
+    let mut k = Kernel::default();
+    let parabola = spline(
+        &[[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [3.0, 0.0, 0.0]],
+        2,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    );
+    let ivl = parabola.natural_interval();
+    // The exact length lies inside the initial chord/tangent-cone enclosure,
+    // so this limit requires refinement rather than settling at the first poll.
+    let exact = quadratic_root_integral(68.0, -56.0, 20.0);
+    let token = solidcore::kernel::CancelToken::after_polls(2);
+    k.set_cancel_token(token.clone());
+    let error = parabola
+        .proved_length_at_most(&k, &ivl, exact, MAX_PIECES)
+        .unwrap_err();
+    assert!(error.is_cancelled());
+    assert_eq!(token.polls(), Some(2));
+
+    k.clear_cancel_token();
+    // Limits below and above the exact length retain their certified answers.
+    for (limit, expected) in [(0.5 * exact, false), (2.0 * exact, true)] {
+        assert_eq!(
+            parabola
+                .proved_length_at_most(&k, &ivl, limit, MAX_PIECES)
+                .unwrap(),
+            Some(expected)
+        );
+    }
 }
