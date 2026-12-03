@@ -837,6 +837,87 @@ fn vertex_node(k: usize) -> Result<i64> {
 }
 
 #[track_caller]
+/// (not upstream, #25013) Whether two edges of the one loop in `loop_edgeuses` cross: their
+/// curves, over their edges' intervals, meet at a single point (within `tol`, the offset's
+/// approximation tolerance) more than ten times the larger of `tol` and both edges'
+/// tolerances from every end of both edges, where their tangents make more than the angle
+/// whose sine is `sine`. Only the edges' own curves are read: no UV trim is made. A search
+/// that fails (other than by cancellation) finds no crossing.
+///
+/// # Errors
+///
+/// A cancellation; those of the topology lookups and the curves' evaluations.
+fn loop_crosses_itself(
+    kernel: &Kernel,
+    b: &Brep,
+    loop_edgeuses: &[Vec<EdgeuseId>],
+    tol: f64,
+    sine: f64,
+) -> Result<bool> {
+    let Some(list) = loop_edgeuses.first() else {
+        return Ok(false);
+    };
+    let mut edges: Vec<(EdgeId, Extent1d, [Point3; 2], f64)> = Vec::new();
+    for &edgeuse in list {
+        let e = edge_of(b, edgeuse)?;
+        if edges.iter().any(|(seen, ..)| *seen == e) {
+            continue;
+        }
+        let interval = b.edge(e)?.interval;
+        let curve = edge_curve(b, e)?;
+        let ends = [
+            curve.evaluate_point(kernel, interval.min())?,
+            curve.evaluate_point(kernel, interval.max())?,
+        ];
+        edges.push((e, interval, ends, b.edge(e)?.tolerance));
+    }
+    for (i, (e_a, ivl_a, ends_a, tol_a)) in edges.iter().enumerate() {
+        let curve_a = edge_curve(b, *e_a)?;
+        for (e_b, ivl_b, ends_b, tol_b) in edges.iter().skip(i + 1) {
+            let curve_b = edge_curve(b, *e_b)?;
+            let solutions = match curve_a.global_curve_intersect(
+                kernel,
+                ivl_a,
+                curve_b,
+                ivl_b,
+                tol,
+                &CurveIntersectOptions::<NoObject>::default(),
+            ) {
+                Ok(solutions) => solutions,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            let near = 10.0 * tol.max(*tol_a).max(*tol_b);
+            for solution in solutions.as_slice() {
+                if solution.solution_type != SolutionType::SingleValue {
+                    continue;
+                }
+                let (t_a, t_b) = (solution.start.param(0)?, solution.start.param(1)?);
+                let p = curve_a.evaluate_point(kernel, t_a)?;
+                if ends_a
+                    .iter()
+                    .chain(ends_b.iter())
+                    .any(|end| p.distance(*end) <= near)
+                {
+                    continue;
+                }
+                let tangent = |c: &Curve, t: f64| -> Result<Option<Vec3>> {
+                    Ok(c.evaluate(kernel, t, 1, false, false)?.get(1).copied())
+                };
+                let (Some(d_a), Some(d_b)) = (tangent(curve_a, t_a)?, tangent(curve_b, t_b)?)
+                else {
+                    continue;
+                };
+                let lengths = d_a.length() * d_b.length();
+                if lengths > 0.0 && d_a.cross(d_b).length() > sine * lengths {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
     present(eu::edge(b, edgeuse)?, EU_NO_EDGE)
 }
@@ -1201,9 +1282,18 @@ impl OffsetExecutive {
         // out as a whole (`TrimmedEdge`). (#25013) A face of one loop whose loop crosses
         // itself is resolved too: where the offsets of the faces on two sides of a band meet
         // again across it, the band's two edges with them cross, and its offset is the
-        // pieces of the loop between the crossings that wind the right way. A face of one
-        // loop that is neither is left as it is (below, where its loop crosses nowhere).
+        // pieces of the loop between the crossings that wind the right way. Only a loop two
+        // of whose edges are proved to cross, transversally and away from their ends, is
+        // taken on (`loop_crosses_itself`); any other face of one loop is left exactly as it
+        // is, before its edge uses are given UV trims.
         let inverted_edge = self.inverted_faces.contains(&f);
+        if one_loop && !inverted_edge {
+            let tol = self.approximation_tol_3d();
+            let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
+            if !loop_crosses_itself(kernel, b, &loop_edgeuses, tol, sine)? {
+                return Ok(());
+            }
+        }
 
         // Every edge use, in loop order, with its UV trim curve.
         let mut loop_of: Vec<usize> = Vec::new();
