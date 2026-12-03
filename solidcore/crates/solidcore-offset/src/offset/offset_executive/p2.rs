@@ -2006,6 +2006,8 @@ impl OffsetExecutive {
             }
 
             let mut deferred_shell_tangents = Vec::new();
+            let open_lenses = self.open_lens_candidates(original)?;
+            let mut after_open_lenses = Vec::new();
             for &edgeuse in &mapped {
                 kernel.check_cancelled(OP_EXTENDED)?;
                 let mut radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
@@ -2028,6 +2030,14 @@ impl OffsetExecutive {
                     deferred_shell_tangents.push((edgeuse, radial));
                     continue;
                 }
+                let mut spans = false;
+                for lens in &open_lenses {
+                    spans = spans || lens.spans(original, edge)?;
+                }
+                if spans {
+                    after_open_lenses.push((edgeuse, radial));
+                    continue;
+                }
                 self.mapped_edge_prefix(
                     kernel,
                     original,
@@ -2039,6 +2049,21 @@ impl OffsetExecutive {
                 )?;
             }
 
+            // (not upstream, #24625) a lens on the open face's plane whose offset is empty:
+            // the edges between its vertices run on across it, trimmed once its edges are
+            self.note_open_lenses(original, &open_lenses)?;
+            for (edgeuse, radial) in after_open_lenses {
+                kernel.check_cancelled(OP_EXTENDED)?;
+                self.mapped_edge_prefix(
+                    kernel,
+                    original,
+                    edgeuse,
+                    radial,
+                    mark_type,
+                    &marked,
+                    notifications,
+                )?;
+            }
             for (edgeuse, radial) in deferred_shell_tangents {
                 kernel.check_cancelled(OP_EXTENDED)?;
                 self.mapped_edge_prefix(

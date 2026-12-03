@@ -298,9 +298,19 @@ pub struct OffsetExecutive {
     /// either end (the trim took the drop of both its vertices): where both edges of a
     /// face of two edges are such, the face's offset is empty (`eliminate_empty_lenses`).
     pub(super) unreached_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (#24625): the source uses whose mated offset had for its end at the
+    /// vertex only the vertex's drop (no neighbour's offset bounds it there), with the vertex.
+    pub(super) dropped_ends: BTreeSet<(EdgeuseId, VertexId)>,
     /// Not upstream: the original faces of two edges whose offset is empty, their
     /// neighbours' offsets mated across them (`eliminate_empty_lenses`).
     pub(super) eliminated_lenses: BTreeSet<FaceId>,
+    /// Not upstream (#24625): the original faces of two edges on an open face's plane whose
+    /// offset is empty (`find_open_lenses`): their offsets are deleted.
+    pub(super) open_lenses: BTreeSet<FaceId>,
+    /// Not upstream (#24625): the vertices of those faces, where an edge of the open face's
+    /// neighbours ends at both its ends runs on across the lens: its offset is its whole
+    /// closed curve.
+    pub(super) open_lens_vertices: BTreeSet<VertexId>,
     /// Not upstream (#24992): the vertices where a moved face's boundary touches itself that
     /// a local operation keeps whole, the walls of both sides meeting the face's new surface at
     /// one point (`split_moved_face_pinches`); each offset edge ends there at the vertex's drop.
@@ -377,6 +387,9 @@ impl OffsetExecutive {
             mated_edgeuses: BTreeSet::new(),
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),
+            dropped_ends: BTreeSet::new(),
+            open_lenses: BTreeSet::new(),
+            open_lens_vertices: BTreeSet::new(),
             kept_pinches: BTreeSet::new(),
             local_faces: Vec::new(),
             local_surfaces: Vec::new(),
