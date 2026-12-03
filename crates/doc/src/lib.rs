@@ -224,6 +224,7 @@ pub use eval::MAX_PATTERN_INSTANCES;
 pub use eval::Model;
 pub use eval::ModelBody;
 pub use eval::ModelState;
+pub use eval::ObjectEnd;
 pub use eval::PatternBodyLayout;
 pub use eval::PatternRow;
 pub use eval::PatternRowValues;
