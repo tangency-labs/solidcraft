@@ -362,7 +362,18 @@ mod tests {
         assert_eq!(app.pen_detector.reply, None, "nothing requested on startup");
         app.pen_detector.start();
         let ctx = crate::fonts::test_context();
-        let _ = ctx.run_ui(Default::default(), |ui| super::device(&mut app, ui));
+        let output = ctx.run_ui(Default::default(), |ui| super::device(&mut app, ui));
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for text in ["Detected", "Barrel button", "Side button", "Pressure", "Proximity reporting"] {
+            assert!(texts.iter().any(|t| t == text), "{text} missing from {texts:?}");
+        }
         let caps = app.pointers.pen_caps();
         assert!(caps.pen && caps.barrel && caps.side && caps.eraser);
         assert!(!caps.hover, "in-range support is not proof of hover");
