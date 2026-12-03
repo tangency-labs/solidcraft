@@ -1754,10 +1754,11 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
     }
     // Press-in hardware: what each mounting hole is for, where it is in the flat (as read).
     let hardware: Vec<FlatHardware> = sk
-        .hardware_holes()
+        .hardware_copies()
         .into_iter()
-        .map(|h| FlatHardware {
+        .map(|(h, copy)| FlatHardware {
             feature: h.feature,
+            copy,
             kind: kind_param(h.kind),
             thread: h.thread.clone(),
             length: h.length,
