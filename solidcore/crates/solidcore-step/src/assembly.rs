@@ -3021,7 +3021,13 @@ fn largest_loop(sizes: &[Option<(f64, f64)>]) -> Option<usize> {
 /// and the next edge's start (within the file's tolerance) is closed by a straight chord. `None`
 /// for a malformed pcurve. Only call it on a loop [`loop_area`] found closed.
 fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option<(f64, f64)> {
+    loop_area_pieces(l, pcs, scale).map(|(area, _)| area)
+}
+
+/// [`loop_area_integrated`] and the pieces of curve it integrated (each by one eight-point rule).
+fn loop_area_pieces(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option<((f64, f64), usize)> {
     let floor = 1e-15 * scale;
+    let mut pieces = 0usize;
     let ends = |c: &Curve2, forward: bool| -> Option<([f64; 2], [f64; 2])> {
         let [a, b] = c.interval()?;
         let (p, q) = (solidcore_ops::pcurve::eval(c, a)?, solidcore_ops::pcurve::eval(c, b)?);
@@ -3046,6 +3052,7 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
         for span in breaks.windows(2) {
             let (a, b) = (*span.first()?, *span.get(1)?);
             let whole = green_piece(c, origin, a, b)?;
+            pieces += 1;
             let (value, e) = green_adaptive(c, origin, [a, b], whole, floor, GREEN_DEPTH, &mut budget)?;
             edge += value;
             error += e;
@@ -3058,7 +3065,8 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
         previous_end = Some(end);
     }
     twice += cross(previous_end?, origin);
-    (twice.is_finite() && error.is_finite()).then_some((0.5 * twice, 0.5 * error))
+    let pieces = pieces + (GREEN_BUDGET - budget);
+    (twice.is_finite() && error.is_finite()).then_some(((0.5 * twice, 0.5 * error), pieces))
 }
 
 /// Most halvings of one piece in [`loop_area_integrated`].

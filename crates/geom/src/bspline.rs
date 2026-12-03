@@ -935,6 +935,41 @@ pub(crate) mod tests {
         assert!(segment(p, &KNOTS, &ctrl, 0.2, f64::NAN).is_err());
     }
 
+    /// Every span of a dense cubic (400 spans, a double knot among them, as a fitted trim of a
+    /// modelled thread has) cut out on its own is the curve on that span, its ends exactly the
+    /// span's: the pieces an import cuts a dense pcurve into, one after another.
+    #[test]
+    fn every_span_of_a_dense_curve_is_its_own_segment() {
+        use crate::brep::eval::CurveEval;
+        use solidcore_record::brep::Curve;
+        let p = 3;
+        let mut knots = vec![0.0; p + 1];
+        knots.extend((1..400).map(|i| f64::from(i) / 400.0));
+        knots.push(0.5);
+        knots.sort_by(f64::total_cmp);
+        knots.extend([1.0; 4]);
+        let mut rng = Lcg(23);
+        let ctrl: Vec<HPoint> = (0..knots.len() - p - 1)
+            .map(|_| HPoint::weighted(Vec3::new(rng.unit() * 10.0, rng.unit() * 10.0, rng.unit()), 0.5 + rng.unit()))
+            .collect();
+        let record =
+            |k: &[f64], c: &[HPoint]| Curve::RationalSpline { knots: k.to_vec(), homogeneous: c.iter().map(|h| [h.x, h.y, h.z, h.w]).collect() };
+        let whole = CurveEval::new(&record(&knots, &ctrl)).unwrap();
+        let mut ends: Vec<f64> = knots.clone();
+        ends.dedup();
+        for w in ends.windows(2) {
+            let &[a, b] = w else { continue };
+            let (k, c) = segment(p, &knots, &ctrl, a, b).unwrap();
+            assert_eq!(c.len(), p + 1, "[{a}, {b}]: one Bezier piece");
+            let piece = CurveEval::new(&record(&k, &c)).unwrap();
+            for x in [0.0, 0.3, 0.7, 1.0] {
+                let t = a + (b - a) * x;
+                let (q, r) = (whole.point(t).unwrap(), piece.point(t).unwrap());
+                assert!(q.dist(r) < 1e-12, "[{a}, {b}] at {t}: {q:?} vs {r:?}");
+            }
+        }
+    }
+
     #[test]
     fn single_function_knot_insertion_is_exact() {
         let mut rng = Lcg(7);
