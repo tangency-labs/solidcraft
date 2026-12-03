@@ -203,7 +203,7 @@ pub fn default_block() -> TitleBlock {
         ("scale", [-180.0, 49.0, -158.0, 61.0], "Scale", text(3.5, Centre, most(9), vec![field(Sheet, "scale")])),
         ("document_type", [-158.0, 49.0, -116.0, 61.0], "Document type", text(3.5, Left, most(24), Vec::new())),
         ("document_status", [-116.0, 49.0, -86.0, 61.0], "Document status", text(3.5, Left, most(16), Vec::new())),
-        ("language", [-86.0, 49.0, -68.0, 61.0], "Language", text(3.5, Centre, most(5), vec![field(Drawing, "language")])),
+        ("language", [-86.0, 49.0, -68.0, 61.0], "Lang.", text(3.5, Centre, most(5), vec![field(Drawing, "language")])),
         ("revision", [-68.0, 49.0, -48.0, 61.0], "Revision", text(3.5, Centre, most(6), vec![field(Revision, "revision")])),
         ("department", [-48.0, 49.0, 0.0, 61.0], "Department", text(3.5, Left, most(28), Vec::new())),
     ];
