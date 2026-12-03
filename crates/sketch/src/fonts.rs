@@ -125,11 +125,10 @@ pub fn font_data_styled(name: Option<&str>, bold: bool, italic: bool) -> Result<
 
 fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl Fn() -> Vec<PathBuf>) -> Result<(FontData, bool)> {
     let trimmed = name.map(str::trim).unwrap_or("");
-    // An explicit request for the built-in family's bold style can use the
-    // installed family. Keep unstyled and unnamed text on the embedded font.
+    // Bold text can use the installed default family, including when no family
+    // was named. Keep unstyled text on the embedded font.
     if bold
-        && !trimmed.is_empty()
-        && normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY)
+        && (trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY))
         && let Some((mut data, face_bold, face_italic)) = find_style_in(&dirs(), DEFAULT_FONT_FAMILY, bold, italic)?
     {
         if face_bold {
@@ -894,7 +893,11 @@ mod tests {
         assert!(!slanted);
         assert!(ttf_parser::Face::parse(data.bytes(), data.index).unwrap().is_bold());
         assert!(font_data_styled_in(Some("Liberation Sans"), false, false, dirs).unwrap().0.path().is_none());
-        assert!(font_data_styled_in(None, true, false, dirs).is_err());
+        for name in [None, Some(""), Some("  ")] {
+            let (data, slanted) = font_data_styled_in(name, true, false, dirs).unwrap();
+            assert_eq!(data.path(), Some(file.as_path()));
+            assert!(!slanted);
+        }
         let missing = font_data_styled_in(Some("Liberation Sans"), true, false, || vec![regular_dir.clone()]).err().unwrap();
         assert!(missing.to_string().contains("Liberation Sans Bold"));
         std::fs::remove_dir_all(&root).unwrap();

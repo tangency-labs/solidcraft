@@ -917,11 +917,45 @@ pub fn design_path_stamp(path: &str, design: Option<&str>) -> Option<(std::time:
     design_path_refusal(path, design).is_none().then(|| stamp(path)).flatten()
 }
 
+/// A font read may also use Windows' installed-font folders. This grant applies
+/// only to font reads, never to general file access or writes.
+fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
+    if let Some(why) = design_path_refusal(path, None) {
+        return Err(design_path_error(path, &why));
+    }
+    match check_design_path(path, None) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // PathScope resolves both roots and the file, so a link or .. cannot
+            // turn the font-folder grant into access to another folder.
+            if !dirs.is_empty() && PathScope::new(dirs).check(path).is_ok() {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn windows_font_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let env = |key: &str| std::env::var_os(key).map(std::path::PathBuf::from);
+        let mut dirs = vec![env("WINDIR").or_else(|| env("SystemRoot")).unwrap_or_else(|| r"C:\Windows".into()).join("Fonts")];
+        if let Some(local) = env("LOCALAPPDATA") {
+            dirs.push(local.join("Microsoft").join("Windows").join("Fonts"));
+        }
+        dirs
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
 /// The checks the layers below ask before reading a file a design names (sketch text's font
 /// files), and how the worker threads an evaluation starts keep this thread's scope and the
 /// servers allowed for its action. Done once; every session and agent scope does it.
 pub fn install_checks() {
-    solidcraft_doc::sketch::set_font_file_check(|p| check_design_path(&p.to_string_lossy(), None).map_err(|e| e.to_string()));
+    solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), windows_font_dirs()).map_err(|e| e.to_string()));
     solidcraft_doc::worker_scope::set_carrier(|| {
         let scope = current_scope();
         let hosts = current_allowed_hosts();
@@ -1776,6 +1810,32 @@ mod tests {
         assert!(listed.allows("files.corp") && !listed.allows("evil") && !listed.allows(""));
         assert!(NetworkPolicy { allow_all: true, hosts: vec![] }.allows("anything"));
         assert!(!NetworkPolicy::default().allows("files.corp"), "empty by default");
+    }
+
+    #[test]
+    fn installed_font_folders_grant_only_contained_font_reads() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.lane/font-scope-test");
+        let fonts = root.join("Fonts");
+        std::fs::create_dir_all(&fonts).unwrap();
+        let font = fonts.join("Bold.ttf");
+        let outside = root.join("Outside.ttf");
+        std::fs::write(&font, b"font").unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        super::scoped(Some(super::PathScope::new([])), || {
+            let dirs = || vec![fonts.clone()];
+            assert!(super::check_font_path(&font.to_string_lossy(), dirs()).is_ok());
+            assert!(super::check(&font.to_string_lossy()).is_err());
+            assert!(super::check_font_path(&outside.to_string_lossy(), dirs()).is_err());
+            assert!(super::check_font_path(&fonts.join("../Outside.ttf").to_string_lossy(), dirs()).is_err());
+            assert!(super::check_font_path(r"\\evil.example\fonts\Bold.ttf", dirs()).is_err());
+            #[cfg(unix)]
+            {
+                let link = fonts.join("Escape.ttf");
+                std::os::unix::fs::symlink(&outside, &link).unwrap();
+                assert!(super::check_font_path(&link.to_string_lossy(), dirs()).is_err());
+            }
+        });
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The font file a design's sketch text names follows the same rule.
