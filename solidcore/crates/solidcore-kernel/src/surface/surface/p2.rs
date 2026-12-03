@@ -1400,6 +1400,33 @@ impl Surface {
         }
     }
 
+    /// Proves the offset sheet's net built with "Certify geometry" off against its definition
+    /// ([`OffsetDefinition::prove_in_place`]); `None` for a surface that is no such sheet (none
+    /// kept, or one proved already).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetDefinition::prove_in_place`].
+    pub fn prove_offset_in_place(
+        &mut self,
+        k: &Kernel,
+    ) -> Result<Option<crate::surface::procedural_blend::Proof>> {
+        if !self
+            .offset_definition()
+            .is_some_and(OffsetDefinition::is_uncertified)
+        {
+            return Ok(None);
+        }
+        let SurfaceKind::BSpline(net) = self.kind() else {
+            return Ok(None);
+        };
+        let net = net.clone();
+        match self.definition.as_deref_mut() {
+            Some(KeptDefinition::Offset(offset)) => offset.prove_in_place(k, &net).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// The certified bound of the net from the definition it keeps, 0 when it keeps none.
     #[must_use]
     pub fn certified_bound(&self) -> f64 {

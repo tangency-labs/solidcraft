@@ -659,6 +659,7 @@ pub use route::split_body;
 pub use route::split_body_by_faces;
 pub use route::split_body_by_sheet_where_it_cuts;
 pub use route::split_faces;
+pub use route::split_faces_where_crossed;
 pub use route::split_faces_with_map;
 pub use route::trim_keep;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
