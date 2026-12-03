@@ -299,6 +299,9 @@ impl Document {
                 switched.push((feature, value));
             }
         }
+        if !switched.is_empty() {
+            self.restore_active_configuration_body_names();
+        }
         switched
     }
 
