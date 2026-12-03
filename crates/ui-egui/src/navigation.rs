@@ -5813,12 +5813,12 @@ mod tests {
         assert!(!prefs.touchscreen_navigation);
         assert!(!prefs.pencil_mode);
         let mut app = crate::SolveApp::new(Default::default(), Default::default());
-        crate::prefs::control(&mut app, &json!({"open":"Navigation", "touchscreen_navigation":true})).unwrap();
+        crate::prefs::control(&mut app, &json!({"open":"Pen & Touch", "touchscreen_navigation":true})).unwrap();
         crate::prefs::control(&mut app, &json!({"button":"apply"})).unwrap();
         let mut other = crate::SolveApp::new(Default::default(), Default::default());
         other.load_prefs(&app.prefs());
         assert!(other.preferences.touchscreen_navigation);
-        crate::prefs::control(&mut app, &json!({"open":"Navigation", "button":"defaults"})).unwrap();
+        crate::prefs::control(&mut app, &json!({"open":"Pen & Touch", "button":"defaults"})).unwrap();
         assert!(!app.preferences.touchscreen_navigation);
         crate::prefs::control(&mut app, &json!({"button":"cancel"})).unwrap();
         assert!(app.preferences.touchscreen_navigation);

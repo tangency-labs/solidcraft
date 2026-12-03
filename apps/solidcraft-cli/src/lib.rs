@@ -276,6 +276,11 @@ pub fn run() -> ExitCode {
         solidcraft_engine::kernel::rigor::follow_designs();
     }
     let kernel = install_kernel();
+    // Designs that hold STEP files open from the converted imports this build kept (the rig's
+    // cases read every file themselves).
+    if args.first().map(String::as_str) != Some("kernel-cases") {
+        solidcraft_engine::use_step_import_store();
+    }
     // `--profile` / `--profile-out` (run, eval, bench-open) or SOLIDCRAFT_PROFILE (any command):
     // record from here, and print the table when the command ends.
     let profiling = match args.first().map(String::as_str) {
@@ -2247,6 +2252,18 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
         "{}",
         json!({"step": "mesh", "ms": t.elapsed().as_secs_f64() * 1000.0, "place_ms": place_ms, "bodies": st.bodies.len(), "triangles": triangles})
     );
+    // The imports' checks run on after the design shows, as in the app, which then takes the
+    // parts they healed (an evaluation); each checked import is kept for the next open
+    // (`use_step_import_store`). Waited for here, after the open's own steps are timed, so what
+    // follows works on the design as the app has it and the next run of this build finds them.
+    let t = std::time::Instant::now();
+    for report in s.model.results.iter().filter_map(|r| r.import_report.as_ref()) {
+        report.checks.wait();
+    }
+    let mut s = s;
+    let healed = s.settle_import_checks();
+    solidcraft_engine::kernel::wait_for_kept_imports();
+    println!("{}", json!({"step": "import_checks", "ms": t.elapsed().as_secs_f64() * 1000.0, "healed": healed}));
     let flag = |name: &str| args.iter().position(|a| a == name);
     // `--save PATH`: save the opened design without its model cache (to PATH.plain.sc) and
     // as the app does, with it, then read the cache back.
@@ -2260,7 +2277,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
             let plain_ms = t.elapsed().as_secs_f64() * 1000.0;
             let plain_bytes = std::fs::metadata(&plain).map(|m| m.len()).unwrap_or(0);
             let t = std::time::Instant::now();
-            s.execute("file.save_as", &json!({"path": out})).map_err(|e| e.to_string())?;
+            let saved = s.execute("file.save_as", &json!({"path": out})).map_err(|e| e.to_string())?;
             let save_ms = t.elapsed().as_secs_f64() * 1000.0;
             let bytes = std::fs::read(out).map_err(|e| format!("{out}: {e}"))?;
             let t = std::time::Instant::now();
@@ -2277,7 +2294,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
             }
             println!(
                 "{}",
-                json!({"step": "save", "ms": save_ms, "bytes": bytes.len(), "plain_ms": plain_ms, "plain_bytes": plain_bytes, "cached_bodies": cached, "cache_read_ms": read_ms, "refused": refused})
+                json!({"step": "save", "ms": save_ms, "bytes": bytes.len(), "plain_ms": plain_ms, "plain_bytes": plain_bytes, "cached_bodies": cached, "cache_read_ms": read_ms, "refused": refused, "cache_not_saved": saved.get("cache_not_saved")})
             );
             s
         }
