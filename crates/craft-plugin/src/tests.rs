@@ -2207,8 +2207,13 @@ fn a_command_may_name_its_dialogs_confirm_button() {
     assert_eq!(saved["submit_label"], "Save");
     let again: Entry = serde_json::from_value(saved.clone()).unwrap();
     assert_eq!(serde_json::to_value(&again).unwrap(), saved, "it round-trips");
-    // Refused: too long, a control character, not text, and on an import or export slot.
-    for hostile in [json!("x".repeat(25)), json!("Sa\nve"), json!(1), json!(null)] {
+    // A label with ordinary non-ASCII letters, and one whose only line separator is at the end, are
+    // both fine: the end is trimmed like any other whitespace.
+    value["runtime"]["entries"] = json!([{"name": "job-setup", "submit_label": "Säve \u{2029}"}]);
+    assert_eq!(parse(&value).expect("valid manifest").runtime.unwrap().entries[0].submit_label, "Säve");
+    // Refused: too long, a control character, a Unicode line separator inside it, not text, and on an
+    // import or export slot.
+    for hostile in [json!("x".repeat(25)), json!("Sa\nve"), json!("Sa\u{2028}ve"), json!("Sa\u{2029}ve"), json!(1), json!(null)] {
         let mut bad = manifest();
         bad["runtime"]["entries"] = json!([{"name": "make", "submit_label": hostile.clone()}]);
         assert!(matches!(parse(&bad), Err(HostError::InvalidManifest { .. })), "{hostile}");

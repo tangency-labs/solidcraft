@@ -1419,8 +1419,12 @@ pub fn valid_id(id: &str) -> bool {
 fn valid_command_name(id: &str) -> bool {
     (1..=128).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
+/// Text that fits on one line: not blank, at most `max` characters, and nothing that breaks a line.
+/// Rust keeps U+2028 and U+2029 out of `is_control`, so the two Unicode line separators are named
+/// here: a button's label or a field key is one line (#23537). Ordinary letters, including non-ASCII
+/// ones, and trailing whitespace are left alone.
 fn plain(value: &str, max: usize) -> bool {
-    !value.trim().is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
+    !value.trim().is_empty() && value.chars().count() <= max && !value.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 /// A plugin that keeps data in designs asks for `storage@0.1` and says its data's format number;
