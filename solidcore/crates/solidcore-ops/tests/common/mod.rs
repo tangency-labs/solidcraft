@@ -10,14 +10,14 @@
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, UpstreamFixes};
 use solidcore::query::api_queries::{edge_closest_point, vertex_get_point};
-use solidcore::topology::EdgeuseId;
 use solidcore::topology::api_files::{read_brep_from_file, write_brep_to_file};
 use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::loopuse;
 use solidcore::topology::topology::NotifyRecords;
+use solidcore::topology::EdgeuseId;
 use solidcore::{Brep, EdgeId, FaceId, Vec3};
-use solidcore_ops::{Body, make_box, session};
+use solidcore_ops::{make_box, session, Body};
 
 /// The body `f` builds on a kernel with every fix on, as an ops body (through its `.smb` bytes).
 pub fn built(f: impl FnOnce(&mut Kernel) -> solidcore::Result<Brep>) -> Body {

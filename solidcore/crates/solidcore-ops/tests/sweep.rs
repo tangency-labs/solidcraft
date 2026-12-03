@@ -28,17 +28,17 @@ mod common;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_ops::sweep::{
-    Affine, CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame, SweepRoute,
-    Verdict, arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
+    arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
     join_profile_arcs, loft, loft_sheet, loft_to_point, loft_to_point_tangent,
     loft_to_point_through, planar_faces, project_curves, revolve, screw_sweep, sweep_placed,
-    sweep_stations,
+    sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame,
+    SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
-    LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls, loft_end_frames, loft_leaving,
-    loft_with_ends, screw_sweep_faces_with, screw_sweep_with,
+    loft_end_frames, loft_leaving, loft_with_ends, screw_sweep_faces_with, screw_sweep_with,
+    LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls,
 };
-use solidcore_ops::{Body, CheckLevel, Contract, Error, make_box};
+use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
 const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
@@ -676,7 +676,7 @@ fn screw_sweep_walls_cross_the_record_as_their_definitions() {
 /// screw motion: 0.2 x 0.4 of the tooth at centroid radius 4.1 over the turns.
 #[test]
 fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
-    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
     use solidcore_record::brep::{Curve2, Surface};
     let tooth = polygon(&[
         [4.0, 0.0, 0.5],
@@ -759,7 +759,7 @@ fn screw_sweep_turns_are_bounded_by_its_spans() {
 
 #[test]
 fn screw_sweep_of_turns_that_overlap_cuts_their_union() {
-    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
     // The issue's trapezoid, its axis along x: eight turns of pitch 1.6 about the origin
     // (-1, 0, 0), cut from a tube of radii 7 and 12 along the first ten units of the axis.
     let section = polygon(&[
@@ -1935,7 +1935,7 @@ fn lofted(sections: &[Vec<Curve>], ends: [LoftEnd; 2]) -> Body {
 #[test]
 fn planar_g1_circle_to_slot_keeps_the_original_caps() {
     use solidcore_ops::stitch::{open_edges, sew};
-    use solidcore_ops::sweep::{LoftSection, loft_sheet_planar_g1};
+    use solidcore_ops::sweep::{loft_sheet_planar_g1, LoftSection};
     use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
 
     rig_fixes();
@@ -2025,7 +2025,7 @@ fn planar_g1_circle_to_slot_keeps_the_original_caps() {
 #[test]
 fn planar_g1_keeps_caps_when_their_supporting_planes_cross() {
     use solidcore_ops::stitch::sew;
-    use solidcore_ops::sweep::{LoftSection, loft_sheet_planar_g1};
+    use solidcore_ops::sweep::{loft_sheet_planar_g1, LoftSection};
     use solidcore_record::{Loop2, Plane, Vec2, Vec3};
 
     rig_fixes();
@@ -2081,7 +2081,7 @@ fn planar_g1_keeps_caps_when_their_supporting_planes_cross() {
 fn assert_slot_rims(sheet: &Body, rims: &[usize]) {
     use solidcore::curve::curve::CurveKind;
     use solidcore::curve::from_parameters::from_parameters;
-    use solidcore::nurbs::certificate::{OnCircle, on_circle, turn_about_axis};
+    use solidcore::nurbs::certificate::{on_circle, turn_about_axis, OnCircle};
     use solidcore::{Kernel, Vec3};
 
     let k = Kernel::default();
@@ -2300,7 +2300,7 @@ fn a_loft_s_hostile_ends_are_refused() {
 /// are parallel.
 #[test]
 fn an_apex_rises_to_the_side_of_its_sections_plane_it_is_proved_on() {
-    use solidcore_ops::sweep::{APEX_OFF_PLANE, apex_above};
+    use solidcore_ops::sweep::{apex_above, APEX_OFF_PLANE};
     use solidcore_record::{Plane, Vec3};
     let plane = Plane {
         origin: Vec3::new(1.0, 2.0, 5.0),
@@ -2647,7 +2647,7 @@ fn a_loft_whose_net_turns_back_across_uneven_sections_is_valid() {
 /// seams and six rim edges at each cap) and 12 vertices (six on each cap).
 #[test]
 fn a_loft_from_a_circle_through_upright_ellipses_and_a_flat_slot_is_valid() {
-    use solidcore_ops::sweep::{LoftSection, match_loft_sections};
+    use solidcore_ops::sweep::{match_loft_sections, LoftSection};
     use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
 
     rig_fixes();
@@ -3901,7 +3901,7 @@ fn matched_sections_on_turned_planes_keep_their_starts_through_the_skin() {
 #[test]
 fn smooth_sections_beside_a_cornered_one_are_matched_at_its_corners() {
     use solidcore::topology::edge;
-    use solidcore_ops::sweep::{LoftCurve, LoftRunSection, loft_runs};
+    use solidcore_ops::sweep::{loft_runs, LoftCurve, LoftRunSection};
     let c = std::f64::consts::FRAC_1_SQRT_2;
     let joints = [[10.0, -10.0], [10.0, 10.0], [-10.0, 10.0], [-10.0, -10.0]];
     let next = |k: usize| joints[(k + 1) % 4];
@@ -4029,7 +4029,7 @@ fn smooth_sections_beside_a_cornered_one_are_matched_at_its_corners() {
 /// introduces creases and made the released loft refuse its control net.
 #[test]
 fn uneven_wing_fit_knots_preserve_a_closed_loft() {
-    use solidcore_ops::sweep::{LoftCurve, LoftRunSection, loft_runs};
+    use solidcore_ops::sweep::{loft_runs, LoftCurve, LoftRunSection};
     rig_fixes();
     let points: &[&[[f64; 2]]] = &[
         &[
