@@ -1802,20 +1802,24 @@ impl Document {
     pub fn features_using_param(&self, name: &str) -> Vec<u64> {
         let defs = self.param_defs();
         let mut affected: BTreeSet<String> = BTreeSet::from([name.to_string()]);
-        let propagate = |affected: &mut BTreeSet<String>| {
-            for _ in 0..defs.len().min(MAX_PARAMS * 2) {
-                let before = affected.len();
-                for d in &defs {
-                    if expr::references(&d.expr).iter().any(|r| affected.contains(r)) {
-                        affected.insert(d.name.clone());
+        // Each parameter's readers, so a change walks only the parameters it reaches: one pass
+        // over the list per round took minutes on a long chain of parameters (#23823).
+        let mut readers: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for d in &defs {
+            for r in expr::references(&d.expr) {
+                readers.entry(r).or_default().push(&d.name);
+            }
+        }
+        let propagate = |affected: &mut BTreeSet<String>, mut pending: Vec<String>| {
+            while let Some(changed) = pending.pop() {
+                for reader in readers.get(&changed).into_iter().flatten() {
+                    if affected.insert((*reader).to_string()) {
+                        pending.push((*reader).to_string());
                     }
-                }
-                if affected.len() == before {
-                    break;
                 }
             }
         };
-        propagate(&mut affected);
+        propagate(&mut affected, vec![name.to_string()]);
         let mut out = Vec::new();
         for f in &self.features {
             // A rule that uses it changes every sheet metal (or plastic) feature: the evaluation
@@ -1840,15 +1844,9 @@ impl Document {
                 out.push(f.id);
                 // Any driven dimension exposed by an affected sketch also propagates downstream (#14426).
                 if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                    let mut added = false;
-                    for dp in sketch.driven_dimension_params() {
-                        if affected.insert(dp.clone()) {
-                            added = true;
-                        }
-                    }
-                    if added {
-                        propagate(&mut affected);
-                    }
+                    let added: Vec<String> =
+                        sketch.driven_dimension_params().into_iter().filter(|dp| affected.insert((*dp).clone())).cloned().collect();
+                    propagate(&mut affected, added);
                 }
             }
         }
