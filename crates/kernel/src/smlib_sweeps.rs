@@ -3006,8 +3006,12 @@ mod imp {
         rails: &[Vec<Vec3>],
         fit: crate::RailFit,
     ) -> Result<solidcore_record::brep::Brep> {
-        let sections = skin_sections(&matched(&[(*plane, pieces.to_vec())])?)?;
-        let section = sections.first().ok_or_else(|| KernelError::Invalid("loft to a point: the section".into()))?;
+        let section = skin_sections(&matched(&[(*plane, pieces.to_vec())])?)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| KernelError::Invalid("loft to a point: the section".into()))?;
+        let (origin, normal) = section.plane.ok_or_else(|| KernelError::Invalid("a loft section without a plane".into()))?;
+        let section = solidcore_ops::sweep::railed::RailSection { origin, normal, curves: section.curves };
         let rail_curves: Vec<SkinCurve> = rails
             .iter()
             .map(|r| {
@@ -3022,7 +3026,7 @@ mod imp {
             },
             ..RailLoft::relative(1e-4)
         };
-        let body = solidcore_ops::sweep::railed::loft_rails_to_point(section, [apex.x, apex.y, apex.z], &rail_curves, &how)
+        let body = solidcore_ops::sweep::railed::loft_rails_to_point(&section, [apex.x, apex.y, apex.z], &rail_curves, &how)
             .map_err(|e| KernelError::Invalid(e.to_string()))?;
         let (record, _) = body.to_record().map_err(|e| KernelError::Invalid(e.to_string()))?;
         Ok(record)
