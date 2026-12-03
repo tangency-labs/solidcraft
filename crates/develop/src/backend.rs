@@ -237,6 +237,14 @@ impl Develop for Solidcore {
         ops::tear_slit(from, to, depth, ends, at, outline, place)
     }
 
+    fn inside_corner_slit(&self, region: &Region2, corner: Vec2, a: Vec2, b: Vec2, gap: f64, spread: f64, depth: f64) -> Option<[Vec2; 4]> {
+        ops::inside_corner_slit(region, corner, a, b, gap, spread, depth)
+    }
+
+    fn stretch_through(&self, region: &Region2, a: Vec2, b: Vec2) -> Option<[Vec2; 2]> {
+        ops::stretch_through(region, a, b)
+    }
+
     fn flat_hole_masses(&self, flat: &Rigid3, holes: &[(Vec2, f64)], t: f64) -> Result<Vec<HoleMass>, HoleRefusal> {
         ops::flat_hole_masses(flat, holes, t).map_err(hole_refusal)
     }

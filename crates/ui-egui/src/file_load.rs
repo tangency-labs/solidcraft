@@ -288,11 +288,7 @@ impl From<solidcraft_engine::EngineError> for LoadFailure {
     fn from(error: solidcraft_engine::EngineError) -> Self {
         // Format here, within the worker's language scope, as before.
         let text = error.to_string();
-        let refusal = if let solidcraft_engine::EngineError::PluginFailed(failure) = error {
-            Some(failure)
-        } else {
-            None
-        };
+        let refusal = if let solidcraft_engine::EngineError::PluginFailed(failure) = error { Some(failure) } else { None };
         Self { text, refusal }
     }
 }
@@ -1839,14 +1835,13 @@ pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
         tr!(app, "plugin_import.failed_title")
     };
     let reason = refusal.reason();
-    let (closed, action) =
-        crate::ui_kit::Confirm::new(egui::Id::unique("sc_import_refusal"), "status_warning", &title)
-            .tone(crate::ui_kit::Tone::Warning)
-            .actions(tr!(app, "ui.heading_ok"), "", None)
-            .show(ctx, true, |ui| {
-                crate::ui_kit::text(ui, &refusal.plugin, crate::ui_kit::Text::Report("plugin", false));
-                crate::ui_kit::text(ui, &reason, crate::ui_kit::Text::Report("message", false));
-            });
+    let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique("sc_import_refusal"), "status_warning", &title)
+        .tone(crate::ui_kit::Tone::Warning)
+        .actions(tr!(app, "ui.heading_ok"), "", None)
+        .show(ctx, true, |ui| {
+            crate::ui_kit::text(ui, &refusal.plugin, crate::ui_kit::Text::Report("plugin", false));
+            crate::ui_kit::text(ui, &reason, crate::ui_kit::Text::Report("message", false));
+        });
     app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
     if closed || action != crate::ui_kit::Action::None {
         app.file_load.refusals.pop_front();
