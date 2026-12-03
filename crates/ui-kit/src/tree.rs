@@ -546,7 +546,14 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         (None, Some(state)) if elided => resp.backing_on_hover_text(format!("{label_display}\n{state}")),
         (None, Some(state)) => resp.backing_on_hover_text(state),
         (None, None) if !row.secondary.is_empty() || !row.count.is_empty() => {
-            resp.backing_on_hover_text(format!("{label_display}\n{}\n{}", row.secondary, row.count))
+            let mut tip = label_display.to_string();
+            for part in [row.secondary, row.count] {
+                if !part.is_empty() {
+                    tip.push('\n');
+                    tip.push_str(part);
+                }
+            }
+            resp.backing_on_hover_text(tip)
         }
         (None, None) if elided => resp.backing_on_hover_text(label_display.to_string()),
         (None, None) => resp,

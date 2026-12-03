@@ -1150,6 +1150,8 @@ struct Modelled {
     sharp: (Vec3, Vec3),
     /// The cylinder's inside radius, as modelled.
     inside: f64,
+    /// A point of the cylinder's axis.
+    center: Vec3,
 }
 
 impl Modelled {
@@ -1328,8 +1330,12 @@ fn read_surfaces(
     // tolerances, that stands no farther than that off their plane (a pad drawn a hair off the face
     // it widens). The sheet runs on across it: its edge to the first of the two joins them, and
     // the second's edge to it (below) is that joint's on the second; its other edges join
-    // nothing.
+    // nothing. A step that is a strip of a larger face (a wall's end, where a pad a hair off the
+    // wall widens it) is found by its two edges to the level faces, one lying along the other
+    // within ten tolerances: the one lying along the other joins the two faces, read on the
+    // other's face too, and the other still joins the larger face to its own.
     let (mut stepped, mut unjoined): (BTreeMap<usize, (usize, usize, usize)>, BTreeSet<usize>) = (BTreeMap::new(), BTreeSet::new());
+    let mut partial: BTreeSet<usize> = BTreeSet::new();
     if recognizing && !surface {
         let mut around: Vec<Vec<(usize, usize)>> = vec![Vec::new(); count];
         for e in 0..edge_count {
@@ -1341,23 +1347,32 @@ fn read_surfaces(
                 a.push((e, x));
             }
         }
+        let level = |r: usize, g: usize| match (probe(r), probe(g)) {
+            (Some(Shape::Plane { out: nr, .. }), Some(Shape::Plane { plane, out })) if out.cross(nr).len() > 1e-9 => Some((plane, out)),
+            _ => None,
+        };
+        let beside = |gx: usize, gy: usize| match (probe(gx), probe(gy)) {
+            (Some(sx), Some(sy)) => matches!(level_of(&sx, &sy, tol), Some((depth, true)) if gx != gy && depth.abs() <= tol * 10.0),
+            _ => false,
+        };
+        let mut risers = BTreeSet::new();
         for (r, meets) in around.iter().enumerate() {
-            let Some(Shape::Plane { out: nr, .. }) = probe(r) else { continue };
-            let level = |g: usize| match probe(g) {
-                Some(Shape::Plane { plane, out }) if out.cross(nr).len() > 1e-9 => Some((plane, out)),
-                _ => None,
-            };
+            if !matches!(probe(r), Some(Shape::Plane { .. })) {
+                continue;
+            }
             let points: Vec<Vec3> = meets.iter().filter_map(|(e, _)| q.edge_points(*e, sag)).flatten().map(|(_, p)| p).collect();
             let mut found = Vec::new();
             for (i, &(e1, g1)) in meets.iter().enumerate() {
                 for &(e2, g2) in meets.iter().skip(i + 1) {
-                    let (Some((p1, n1)), Some(_), Some(s1), Some(s2)) = (level(g1), level(g2), probe(g1), probe(g2)) else { continue };
-                    let beside = matches!(level_of(&s1, &s2, tol), Some((depth, true)) if g1 != g2 && depth.abs() <= tol * 10.0);
+                    let (Some((p1, n1)), Some(_)) = (level(r, g1), level(r, g2)) else { continue };
                     let low = points.iter().all(|p| (*p - p1.origin).dot(n1).abs() <= tol * 10.0);
-                    if beside && low {
+                    if beside(g1, g2) && low {
                         found.push((e1, g1, e2, g2));
                     }
                 }
+            }
+            if !found.is_empty() {
+                risers.insert(r);
             }
             let [(e1, g1, e2, g2)] = found.as_slice() else { continue };
             if meets.iter().filter(|(_, g)| g == g1 || g == g2).count() != 2 {
@@ -1365,6 +1380,35 @@ fn read_surfaces(
             }
             stepped.insert(*e1, (*g1, *g2, *e2));
             unjoined.extend(meets.iter().map(|(e, _)| *e).filter(|e| e != e1));
+        }
+        let along = |e: usize| q.edge_points(e, sag).map(|v| v.into_iter().map(|(_, p)| p).collect::<Vec<Vec3>>());
+        let on = |e: usize, ps: &[Vec3]| ps.iter().all(|p| q.edge_distance(e, *p, sag).is_some_and(|d| d <= tol * 10.0));
+        for (r, meets) in around.iter().enumerate() {
+            if risers.contains(&r) || !matches!(probe(r), Some(Shape::Plane { .. })) {
+                continue;
+            }
+            let mut found = Vec::new();
+            for (i, &(ex, gx)) in meets.iter().enumerate() {
+                for &(ey, gy) in meets.iter().skip(i + 1) {
+                    let joined = stepped.values().any(|&(a, b, _)| (a, b) == (gx, gy) || (a, b) == (gy, gx));
+                    let (Some((p1, n1)), Some(_), Some(px), Some(py)) = (level(r, gx), level(r, gy), along(ex), along(ey)) else { continue };
+                    let low = px.iter().chain(&py).all(|p| (*p - p1.origin).dot(n1).abs() <= tol * 10.0);
+                    if joined || !beside(gx, gy) || !low {
+                        continue;
+                    }
+                    if on(ex, &py) {
+                        found.push((ex, gx, ey, gy));
+                    } else if on(ey, &px) {
+                        found.push((ey, gy, ex, gx));
+                    }
+                }
+            }
+            let [(e1, g1, e2, g2)] = found.as_slice() else { continue };
+            if meets.iter().filter(|(_, g)| g == g1 || g == g2).count() != 2 {
+                continue;
+            }
+            stepped.insert(*e2, (*g2, *g1, *e1));
+            partial.insert(*e2);
         }
     }
     // The faces a step joins are one face of the sheet's side: each takes the lowest of them.
@@ -2114,7 +2158,7 @@ fn read_surfaces(
         let (s0, s1) = (at(lo), at(hi));
         // The planes in order, so that the pieces of one bend line up.
         let sides = if a <= bb { [(a, vec![ea], sa), (bb, vec![eb], sb)] } else { [(bb, vec![eb], sb), (a, vec![ea], sa)] };
-        let piece = Modelled { rolls: vec![f], sides, sharp: (s0, s1), inside };
+        let piece = Modelled { rolls: vec![f], sides, sharp: (s0, s1), inside, center: origin };
         // Another piece of a bend already found (cut-outs across it parted them) joins it.
         let same = |m: &&mut Modelled| {
             m.rolls.first().is_some_and(|g| one_bend(*g, f)) && m.sides[0].0 == piece.sides[0].0 && m.sides[1].0 == piece.sides[1].0
@@ -2358,6 +2402,13 @@ fn read_surfaces(
         // edge runs.
         let mut uses = uses;
         for (&e1, &(_, _, e2)) in stepped.iter().filter(|(_, s)| s.1 == f) {
+            if partial.contains(&e1) {
+                let Some(read) = q.edge_points(e1, sag) else { continue };
+                let (ts, points): (Vec<f64>, Vec<Vec3>) = read.into_iter().unzip();
+                let chart = points.iter().map(|p| shape.params(*p)).collect();
+                uses.push(UseChart { edge: e1, loop_index: 0, segments: Vec::new(), forward: true, ts, points, chart });
+                continue;
+            }
             let Some(mut twin) = uses.iter().find(|u| u.edge == e2).cloned() else { continue };
             let start = q.edge_interval(e1).and_then(|[t0, _]| q.edge_at(e1, t0)).map(|d| d.0);
             let (along, _, _) = twin.along();
@@ -2559,19 +2610,18 @@ fn read_surfaces(
         }
         let (a0, a1, b0, b1) = (pa.to_local(s0), pa.to_local(s1), pb.to_local(s0), pb.to_local(s1));
         let (Some(da), Some(db)) = ((a1 - a0).normalized(), (b1 - b0).normalized()) else { continue };
-        // The bend turns toward the material where `b` rises behind `a`'s face.
-        let lift = panels.get(ib).map_or(0.0, |p| {
-            // The height off `a`'s face rises along one way in `b`'s plane: the outline's points
-            // furthest that way and against it (see [`crate::sheet_surface_cuts::extremes`]).
-            let way = Vec2::new(pb.x.dot(*na), pb.y.dot(*na));
-            let pts = p.region.outer.segs.iter().flat_map(|s| crate::sheet_surface_cuts::extremes(s, &[way]));
-            pts.map(|q| (pb.to_world(q) - s0).dot(*na)).fold(0.0, |m: f64, h| if h.abs() > m.abs() { h } else { m })
-        });
+        // The bend turns toward the material where its axis lies behind the faces (they are its
+        // outside, the axis its thickness and inside radius behind them), and away where it lies
+        // in front of them (they are its inside). Read from the bend, it is the same whichever
+        // panel is `a`: how far `b` reaches off `a`'s face is not, where `b` is a plate round an
+        // opening and `a` the tongue bent up from its edge, the plate running on past the tongue's
+        // face on both sides (#11903).
+        let toward_material = (m.center - s0).dot(*na) < 0.0;
         let len = s0.dist(s1);
         let bend = Bend {
             angle: na.dot(*nb).clamp(-1.0, 1.0).acos(),
             radius: rule.bend_radius,
-            toward_material: lift < 0.0,
+            toward_material,
             datum: Datum::Sharp,
             length: len,
             ends: ZoneEnds { near: (0.0, len), far: (0.0, len) },
@@ -4971,8 +5021,11 @@ impl SurfaceSheet {
         let mut edits: BTreeMap<usize, (Vec<(Vec2, f64)>, Vec<Region2>)> = BTreeMap::new();
         for (panel, list) in by_panel {
             let Some(place) = dev.placements.get(panel).copied().flatten() else { continue };
-            let full: Vec<(Vec2, f64)> =
-                list.iter().filter(|c| c.depth >= t - Self::FULL_COUNTERSINK_TOL).map(|c| (place.point(c.center), c.inner_radius())).collect();
+            let full: Vec<(Vec2, f64)> = list
+                .iter()
+                .filter(|c| c.head_clearance + c.depth >= t - Self::FULL_COUNTERSINK_TOL)
+                .map(|c| (place.point(c.center), c.inner_radius()))
+                .collect();
             let has_near = list.iter().any(|c| !c.far);
             let has_far = list.iter().any(|c| c.far);
             let mut patch: Vec<Region2> = Vec::new();
@@ -4982,7 +5035,7 @@ impl SurfaceSheet {
                 if !breakthrough.is_empty() {
                     let non_full_bores: Vec<Region2> = list
                         .iter()
-                        .filter(|c| c.depth < t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6)
+                        .filter(|c| c.head_clearance + c.depth < t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6)
                         .map(|c| Region2 { outer: Loop2::circle(c.center, c.inner_radius()), holes: Vec::new() })
                         .collect();
                     let mut patch_local = breakthrough;
@@ -4996,7 +5049,7 @@ impl SurfaceSheet {
                     patch.extend(patch_local.iter().map(|r| place.region(r)));
                     // If a full-thickness countersink merged with the breakthrough opening, its
                     // exit hole is no longer a standalone circle: include its disc in the patch.
-                    for c in list.iter().filter(|c| c.depth >= t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6) {
+                    for c in list.iter().filter(|c| c.head_clearance + c.depth >= t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6) {
                         patch.push(Region2 { outer: Loop2::circle(place.point(c.center), c.inner_radius()), holes: Vec::new() });
                     }
                 }
@@ -5096,8 +5149,13 @@ impl SurfaceSheet {
             if !(tan_h > 0.0 && tan_h.is_finite() && cs.outer_radius > 0.0 && cs.depth > 0.0) {
                 continue;
             }
-            let full = cs.depth >= t - Self::FULL_COUNTERSINK_TOL;
-            let depth = if full { t } else { cs.depth.min(t) };
+            let hc = cs.head_clearance.max(0.0);
+            let avail = (t - hc).max(0.0);
+            let full = hc + cs.depth >= t - Self::FULL_COUNTERSINK_TOL;
+            let depth = if full { avail } else { cs.depth.min(avail) };
+            if depth <= 0.0 {
+                continue;
+            }
             let r_in = (cs.outer_radius - depth * tan_h).max(0.0);
             // Past the opening face by a hair, as `recessed` does, so no face of the tool lies on
             // the sheet's; above the face the tool stays at `outer_radius` (a cylinder, #5041) so
@@ -5106,11 +5164,12 @@ impl SurfaceSheet {
             // When the cone meets a through-hole or exits the far face, run it a little past its
             // inner rim into air so the cone crosses the bore or exits the sheet cleanly rather
             // than ending on an existing edge. Stop at `depth` when a flat floor sits there.
+            let end_depth = hc + depth;
             let on_floor = !full
                 && self.recesses.iter().any(|r| {
                     r.panel == cs.panel
                         && r.far == cs.far
-                        && (r.depth - depth).abs() <= 1e-4
+                        && (r.depth - end_depth).abs() <= 1e-4
                         && crate::sheet_surface_cuts::region_holds(&r.region, cs.center)
                 });
             let extra = if full {
@@ -5124,16 +5183,17 @@ impl SurfaceSheet {
                     .filter(|r| {
                         r.panel == cs.panel
                             && r.far == cs.far
-                            && r.depth > depth + 1e-4
+                            && r.depth > end_depth + 1e-4
                             && crate::sheet_surface_cuts::region_holds(&r.region, cs.center)
                     })
                     .map(|r| r.depth)
                     .fold(t, f64::min);
-                let max_past = (next_floor - depth) * 0.5;
+                let max_past = (next_floor - end_depth) * 0.5;
                 if r_in > 1e-6 && max_past > 0.0 { ((r_in * 0.1) / tan_h).min(max_past) } else { 0.0 }
             };
             let len = depth + extra;
             let r_end = (cs.outer_radius - len * tan_h).max(0.0);
+            let z_rim = 0.0 - hc;
             // Revolve seam turned 0.613 rad off `frame.x` so it never coincides with the vertical
             // edges where `sheet_surface::halved` splits circular hole walls (at 0 and π).
             let (s, c) = 0.613_f64.sin_cos();
@@ -5143,14 +5203,14 @@ impl SurfaceSheet {
             let rp = Plane::new(origin, radial, up).ok_or_else(|| DocError::Invalid("a countersunk panel has no plane".into()))?;
             let pts = if r_end > 1e-9 {
                 vec![
-                    Vec2::new(cs.outer_radius, 0.0),
-                    Vec2::new(r_end, -len),
-                    Vec2::new(0.0, -len),
+                    Vec2::new(cs.outer_radius, z_rim),
+                    Vec2::new(r_end, z_rim - len),
+                    Vec2::new(0.0, z_rim - len),
                     Vec2::new(0.0, margin),
                     Vec2::new(cs.outer_radius, margin),
                 ]
             } else {
-                vec![Vec2::new(cs.outer_radius, 0.0), Vec2::new(0.0, -len), Vec2::new(0.0, margin), Vec2::new(cs.outer_radius, margin)]
+                vec![Vec2::new(cs.outer_radius, z_rim), Vec2::new(0.0, z_rim - len), Vec2::new(0.0, margin), Vec2::new(cs.outer_radius, margin)]
             };
             let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
             let tool = solidcraft_kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
@@ -5683,6 +5743,7 @@ mod tests {
                 outer_radius: 3.0,
                 half_angle: std::f64::consts::FRAC_PI_4,
                 depth: 1.5,
+                head_clearance: 0.0,
             })
             .collect();
         let dev = sheet.develop().unwrap();

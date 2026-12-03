@@ -161,7 +161,7 @@ pub fn brep_record(body: &Body) -> Result<solidcore_record::brep::Brep> {
 }
 
 /// [`brep_record`] shared with the body rather than copied: the record the body holds.
-pub(crate) fn shared_brep_record(body: &Body) -> Result<std::sync::Arc<solidcore_record::brep::Brep>> {
+pub fn shared_brep_record(body: &Body) -> Result<std::sync::Arc<solidcore_record::brep::Brep>> {
     let _span = solidcraft_profile::span("kernel", "brep_record");
     if body.mesh.is_some() {
         return Err(invalid("mesh bodies are source blobs, not B-rep"));
@@ -214,7 +214,10 @@ pub fn body_from_smlib(brep: &solidcraft_smlib::Brep) -> Result<Body> {
 pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "body_from_smlib_ordered");
     let (record, order) = brep.to_native_ordered().map_err(|e| KernelError::Failed(e.to_string()))?;
-    Ok((Body::from_smlib_record(record)?, Some(order)))
+    // The faces built fast, or carried from an operand built fast, as the kernel reports them.
+    let fast =
+        if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| KernelError::smlib("SMLib", e))? } else { Vec::new() };
+    Ok((Body::from_smlib_record_unchecked(record, fast)?, Some(order)))
 }
 
 /// With healing off, a complete trusted import (or its copy) keeps the record's
@@ -295,8 +298,22 @@ pub(crate) fn smlib_shared_operand_ordered(body: &Body) -> Result<Option<(solidc
 pub(crate) fn smlib_record_ordered(
     record: &solidcore_record::brep::Brep,
 ) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
+    smlib_record_ordered_with(record, false)
+}
+
+/// [`smlib_record_ordered`], keeping the record's shell order as proven where `enclosing_first`
+/// ([`solidcraft_smlib::Brep::from_record_enclosing_first`]).
+pub(crate) fn smlib_record_ordered_with(
+    record: &solidcore_record::brep::Brep,
+    enclosing_first: bool,
+) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "smlib_record_ordered");
-    let brep = solidcraft_smlib::Brep::from_record(record, true).map_err(|e| KernelError::smlib("SMLib", e))?;
+    let brep = if enclosing_first {
+        solidcraft_smlib::Brep::from_record_enclosing_first(record, true)
+    } else {
+        solidcraft_smlib::Brep::from_record(record, true)
+    }
+    .map_err(|e| KernelError::smlib("SMLib", e))?;
     let order = numbering(record, &brep);
     Ok((brep, order))
 }

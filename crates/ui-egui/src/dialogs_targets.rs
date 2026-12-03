@@ -326,6 +326,13 @@ pub(crate) fn stop_choosing(d: &mut Dialog) {
     d.op_auto.manual = true;
 }
 
+/// Whether the window draws Target Bodies apart from its picks, under its Operation
+/// ([`super::target_bodies_row`]): every window with one but Extrude, which shows it among its
+/// picks. A Hole's Target Bodies, which it always cuts, stay among its picks too.
+pub(crate) fn row_apart(kind: &Kind) -> bool {
+    operation(kind).is_some() && !matches!(kind, Kind::Extrude { .. })
+}
+
 /// Where a window's own pick inputs end: at Target Bodies, which stays last, or at the end.
 pub(crate) fn own_inputs_end(inputs: &[SelInput]) -> usize {
     inputs.iter().position(|i| i.label == TARGETS).unwrap_or(inputs.len())

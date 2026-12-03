@@ -585,6 +585,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         app.cancel_view_animation();
         app.viewport.orbit_free = None;
         app.preview.reset();
+        crate::agent_chat::leave_hole_review(app);
         app.viewport.hover = None;
         crate::design_properties::close_object(app);
         crate::sketch_attachment_ui::clear(app);
@@ -4562,10 +4563,12 @@ mod tests {
         let mut input = egui::RawInput::default();
         input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
         let mut prepared = false;
-        let _ = context.run_ui(input, |ui| {
-            crate::view_windows::prepare(&mut app, ui.ctx());
-            prepared = true;
-        });
+        context
+            .run_ui(input, |ui| {
+                crate::view_windows::prepare(&mut app, ui.ctx());
+                prepared = true;
+            })
+            .drop_without_applying_deltas();
         assert!(prepared);
     }
 
@@ -5929,7 +5932,7 @@ mod tests {
         assert!(crate::app_bar::file_drop_place(&h.ctx, tab_strip_id(h.ctx.viewport_id()), Some(on_bar)).is_some());
         // Passes in which nothing draws the bar.
         for _ in 0..3 {
-            let _ = h.ctx.run_ui(Default::default(), |_| {});
+            h.ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
         }
         assert_eq!(crate::app_bar::file_drop_place(&h.ctx, tab_strip_id(h.ctx.viewport_id()), Some(on_bar)), None);
     }

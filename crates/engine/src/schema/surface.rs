@@ -102,8 +102,8 @@ fn bodies_required(schema: &mut Schema) {
     require(schema, "bodies");
 }
 
-/// Sew surface bodies into the first one along the edges they share; a solid when they close. One
-/// undo step.
+/// Sew surface bodies into the first one along the edges they share; a solid when they close.
+/// Keeps the first body's name unless `body_name` is given. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct StitchParams {
@@ -845,6 +845,68 @@ fn sections_required(schema: &mut Schema) {
     require(schema, "sections");
 }
 
+/// A loft's `connectors` (#16528), read as the handler reads them before it counts the sections,
+/// with its messages; `null` is none. Kept as given, for the handler.
+fn loft_connectors<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    crate::cmd::loft_connectors_form(&v).map_err(|e| D::Error::custom(whole(e)))?;
+    Ok(Some(v))
+}
+
+fn loft_connectors_schema(_: &mut SchemaGenerator) -> Schema {
+    let point = json!({
+        "type": "object",
+        "properties": {
+            "curve": {"description": "The id of a curve of the section's sketch.", "type": "string", "minLength": 1, "maxLength": 256},
+            "at": {"description": "The fraction of the curve's own parameter in its drawn direction, 0 at its start and 1 at its end.", "type": "number", "minimum": 0, "maximum": 1}
+        },
+        "required": ["curve", "at"],
+        "additionalProperties": false
+    });
+    json_schema!({
+        "description": "Points the walls join (at most 64): each connector one point on every section, in the sections' order. The vertices between two connectors pair as the loft pairs them without connectors. Planar sketch sections, both ends g0.",
+        "type": ["array", "null"],
+        "maxItems": crate::cmd::MAX_LOFT_CONNECTORS,
+        "items": {"type": "array", "items": point, "minItems": 2, "maxItems": 50}
+    })
+}
+
+/// A loft's `leave` (#16528), read as the handler reads it, with its messages; `null` is none.
+fn loft_leave<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    crate::cmd::loft_leave_form(&v).map_err(|e| D::Error::custom(whole(e)))?;
+    Ok(Some(v))
+}
+
+fn loft_leave_schema(_: &mut SchemaGenerator) -> Schema {
+    let end = json!({
+        "anyOf": [
+            {"type": "null"},
+            {
+                "type": "object",
+                "properties": {
+                    "angle": {"description": "Degrees the direction the loft leaves the section in turns, positive outwards. Default 0.", "type": "number", "minimum": -85, "maximum": 85},
+                    "strength": {"description": "How strongly the loft holds that direction against the loft without it, above 0 and below 3. Default 1.", "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 3}
+                },
+                "additionalProperties": false
+            }
+        ]
+    });
+    json_schema!({
+        "description": "How the loft leaves its first section and arrives at its last: two entries, each null (as without it) or {angle, strength}. Planar sketch sections, both ends g0, no rails.",
+        "type": ["array", "null"],
+        "items": end,
+        "minItems": 2,
+        "maxItems": 2
+    })
+}
+
 /// A surface body through sections in order, ruled between two and smooth through three or more,
 /// with no caps. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -876,6 +938,12 @@ pub struct SurfaceLoftParams {
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    #[serde(default, deserialize_with = "loft_connectors", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "loft_connectors_schema")]
+    pub connectors: Option<Value>,
+    #[serde(default, deserialize_with = "loft_leave", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "loft_leave_schema")]
+    pub leave: Option<Value>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

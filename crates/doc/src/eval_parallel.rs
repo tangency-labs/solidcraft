@@ -622,7 +622,9 @@ fn stamp_local(
 ) {
     let mats = own_copies(doc, vals, before, f).unwrap_or_default();
     let mats = match &f.kind {
-        FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => {
+        FeatureKind::Pattern { features, bodies, components, .. }
+            if bodies.is_empty() && components.is_empty() && !doc.is_component_pattern(f.id) =>
+        {
             copy_instances(doc, vals, before, f, features, &mats).unwrap_or(mats)
         }
         FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => copy_instances(doc, vals, before, f, features, &mats).unwrap_or(mats),
