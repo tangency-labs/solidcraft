@@ -405,6 +405,7 @@ impl Harness {
             || crate::open_meshing::active(&self.app)
             || self.app.stand_up_later.is_some()
             || self.app.op_check.busy()
+            || crate::pattern_skip::busy(&self.app)
             || !crate::drawing_jobs::idle(&self.app))
             && began.elapsed() < std::time::Duration::from_secs(120)
         {
@@ -476,7 +477,13 @@ impl Harness {
         let find = |h: &Self| match near {
             Some(label) => h.widget_near(text, label),
             // A window with Apply calls its OK button Done: a step that says OK finds it too.
-            None => h.widget(text).or_else(|| if text == "OK" { h.widget("Done") } else { None }),
+            None => h.widget(text).or_else(|| (text == "OK").then(|| h.widget("Done")).flatten()).or_else(|| {
+                // A clipped tool editor can have bounds before its accessibility node is visible.
+                let rect = rect_of(&format!("dialog:widget:{text}"))?;
+                h.app.dialog.as_ref()?;
+                let point = rect.center();
+                Some([f64::from(point.x), f64::from(point.y)])
+            }),
         };
         for _ in 0..32 {
             let point = find(self).ok_or_else(|| format!("no widget `{text}` on screen"))?;
