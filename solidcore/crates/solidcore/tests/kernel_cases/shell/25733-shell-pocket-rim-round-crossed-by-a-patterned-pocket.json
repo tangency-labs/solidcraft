@@ -329,13 +329,13 @@
   "case": "25733-shell-pocket-rim-round-crossed-by-a-patterned-pocket",
   "expected": {
     "body_count": 1,
-    "method": "no closed form is known for the round's end where the copy's wall cuts it, so only the outcome, the validity and the count are graded. The shell exists: the same part without the pattern builds at 2 mm (the round, shelled past its radius, collapses to a sharp inner edge, and the 1.25 mm web between the pocket and the end face x = 57.5 stays solid), and this part builds at 0.25 mm; the copy only trims the round and the top face, so the 2 mm shell is one closed solid",
+    "method": "no closed form is known for the round's end where the copy's wall cuts it, so only the outcome, the validity and the count are graded. The shell exists: the same part without the pattern builds at 2 mm (the round, shelled past its radius, collapses to a sharp inner edge, and the 1.25 mm web between the pocket and the end face x = 57.5 stays solid), and with the copy clear of the round (spacing 8.25) it builds; the copy only trims the round and the top face, so the 2 mm shell is one closed solid",
     "outcome": "solid",
     "source": "invariants",
     "sources": [
       "tangency-labs/solidcraft#25733"
     ],
-    "what": "a 57.5 x 10 x 37.5 block with a Ø7.5 pocket 2.5 deep at its top front edge (a half-round notch, axis x 52.5, y 0), the notch's top rim rounded r0.5, the pocket patterned once 7.5 along +Y so the copy's wall crosses the round's band, shelled 2 mm with the front face y = 0 open. SMLib refuses it: 'the offset is refused at face 7: its offset by 2 collapses (a radius of curvature 0.5)'; walls of 1 down to 0.3 mm are refused too, though from 0.45 down the round's offset cannot collapse; 0.25 mm builds, and so do spacings of 7.4 and 8.25 and the part without the pattern (robustness fuzzer seed 189)"
+    "what": "a 57.5 x 10 x 37.5 block with a Ø7.5 pocket 2.5 deep at its top front edge (a half-round notch, axis x 52.5, y 0), the notch's top rim rounded r0.5, the pocket patterned once 7.75 along +Y, so the copy's wall (y 4 at x 52.5) runs through the middle of the round's band (y 3.75 to 4.25 there), shelled 2 mm with the front face y = 0 open. SMLib refuses it: 'the offset is refused at face 7: its offset by 2 collapses (a radius of curvature 0.5)'; walls of 1 down to 0.25 mm are refused too, though from 0.45 down the round's offset cannot collapse; every spacing tried from 7.55 to 7.95 is refused the same way, while 7.4 and 8.25 build, and so does the part without the pattern (robustness fuzzer seed 189 had a spacing of 7.5, which puts the copy's wall exactly on the first pocket's rim; that shell builds since tangency-labs/solidcraft#25686, the band-crossing spacings do not)"
   },
   "expressible": true,
   "operation_expressible": true,
@@ -370,6 +370,6 @@
     "shell"
   ],
   "ungraded": [],
-  "what": "a 57.5 x 10 x 37.5 block with a Ø7.5 pocket 2.5 deep at its top front edge (a half-round notch, axis x 52.5, y 0), the notch's top rim rounded r0.5, the pocket patterned once 7.5 along +Y so the copy's wall crosses the round's band, shelled 2 mm with the front face y = 0 open. SMLib refuses it: 'the offset is refused at face 7: its offset by 2 collapses (a radius of curvature 0.5)'; walls of 1 down to 0.3 mm are refused too, though from 0.45 down the round's offset cannot collapse; 0.25 mm builds, and so do spacings of 7.4 and 8.25 and the part without the pattern (robustness fuzzer seed 189)",
+  "what": "a 57.5 x 10 x 37.5 block with a Ø7.5 pocket 2.5 deep at its top front edge (a half-round notch, axis x 52.5, y 0), the notch's top rim rounded r0.5, the pocket patterned once 7.75 along +Y, so the copy's wall (y 4 at x 52.5) runs through the middle of the round's band (y 3.75 to 4.25 there), shelled 2 mm with the front face y = 0 open. SMLib refuses it: 'the offset is refused at face 7: its offset by 2 collapses (a radius of curvature 0.5)'; walls of 1 down to 0.25 mm are refused too, though from 0.45 down the round's offset cannot collapse; every spacing tried from 7.55 to 7.95 is refused the same way, while 7.4 and 8.25 build, and so does the part without the pattern (robustness fuzzer seed 189 had a spacing of 7.5, which puts the copy's wall exactly on the first pocket's rim; that shell builds since tangency-labs/solidcraft#25686, the band-crossing spacings do not)",
   "why_not": []
 }
