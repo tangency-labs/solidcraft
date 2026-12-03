@@ -222,6 +222,14 @@ impl Affine for Solidcore {
         prism::segment_distance(seg, p)
     }
 
+    fn segment_crossings(&self, a: &Seg2, b: &Seg2) -> Vec<Vec2> {
+        prism::segment_crossings(a, b)
+    }
+
+    fn loop_distance(&self, a: &Loop2, b: &Loop2, tolerance: f64) -> Option<f64> {
+        prism::loop_distance(a, b, tolerance)
+    }
+
     fn same_circle(&self, a: (Vec2, f64), b: (Vec2, f64), tol: f64) -> bool {
         prism::same_circle(a, b, tol)
     }

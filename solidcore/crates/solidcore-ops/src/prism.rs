@@ -911,6 +911,26 @@ pub fn segment_distance(seg: &Seg2, p: Vec2) -> Option<f64> {
     convert::seg2(seg).distance_to(convert::vec2(p))
 }
 
+/// The points where the lines or circles carrying `a` and `b` cross
+/// ([`solidcore::prism::placement::crossings`]): none for parallel lines or circles that miss,
+/// two for a line through a circle or two circles that meet in two places.
+#[must_use]
+pub fn segment_crossings(a: &Seg2, b: &Seg2) -> Vec<Vec2> {
+    solidcore::prism::placement::crossings(&convert::seg2(a), &convert::seg2(b))
+        .into_iter()
+        .map(|c| Vec2::new(c.x, c.y))
+        .collect()
+}
+
+/// The least distance between the closed loops `a` and `b` (in one frame), zero where they cross
+/// or touch within `tol` ([`kp::Loop2::nearest`]). `None` where the kernel does not decide: a
+/// loop of other than lines and arcs, an empty or oversized loop, or a `tol` that is not
+/// positive and finite.
+#[must_use]
+pub fn loop_distance(a: &Loop2, b: &Loop2, tol: f64) -> Option<f64> {
+    convert::loop2(a).nearest(&convert::loop2(b), tol)
+}
+
 /// Whether the circles `a` and `b` (centre and radius) are one hole: their centres and their radii
 /// each less than `tol` apart ([`solidcore::prism::circles::same_circle`]).
 #[must_use]

@@ -403,6 +403,24 @@ pub fn segment_distance(seg: &Seg2, p: Vec2) -> Option<f64> {
     }
 }
 
+/// The points where the lines or circles carrying `a` and `b` cross: none for parallel
+/// lines or circles that miss, two for a line through a circle or two circles that meet in
+/// two places.
+pub fn segment_crossings(a: &Seg2, b: &Seg2) -> Vec<Vec2> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.segment_crossings(a, b),
+    }
+}
+
+/// The least distance between the closed loops `a` and `b` (in one frame): zero where they
+/// cross or touch within `tolerance`. `None` for a loop of other than lines and arcs, an
+/// empty or oversized loop, or a `tolerance` that is not positive and finite.
+pub fn loop_distance(a: &Loop2, b: &Loop2, tolerance: f64) -> Option<f64> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.loop_distance(a, b, tolerance),
+    }
+}
+
 /// Whether the circles `a` and `b` (centre and radius) are one hole: their centres and their
 /// radii each less than `tol` apart.
 pub fn same_circle(a: (Vec2, f64), b: (Vec2, f64), tol: f64) -> bool {
@@ -488,6 +506,18 @@ mod tests {
             square_plane_offset(&id, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
             Ok(ops::square_plane_offset(&id, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]).unwrap())
         );
+    }
+
+    #[test]
+    fn routed_segment_crossings_and_loop_distance_are_solidcores() {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        assert_eq!(segment_crossings(&line((0.0, 0.0), (2.0, 2.0)), &line((0.0, 2.0), (2.0, 0.0))), vec![Vec2::new(1.0, 1.0)]);
+        assert!(segment_crossings(&line((0.0, 0.0), (1.0, 0.0)), &line((0.0, 1.0), (1.0, 1.0))).is_empty());
+        let square = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 1.0, 0.0), Vec2::new(x + 1.0, 1.0), Vec2::new(x, 1.0)]);
+        let gap = loop_distance(&square(0.0), &square(3.0), 1e-9).unwrap();
+        assert!((gap - 2.0).abs() < 1e-9, "{gap}");
+        assert_eq!(loop_distance(&square(0.0), &square(3.0), 1e-9), prism::loop_distance(&square(0.0), &square(3.0), 1e-9));
+        assert_eq!(loop_distance(&square(0.0), &square(3.0), 0.0), None);
     }
 
     #[test]

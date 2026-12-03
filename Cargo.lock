@@ -6478,8 +6478,6 @@ version = "0.54.0"
 dependencies = [
  "cad-values",
  "serde",
- "solidcore",
- "solidcore-convert",
  "solidcore-record",
  "solidcraft-feature-holes",
  "solidcraft-kernel",

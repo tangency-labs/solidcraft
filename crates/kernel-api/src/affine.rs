@@ -248,6 +248,14 @@ pub trait Affine: Backend {
     /// line's ends; on an arc the radial distance where `p` is within its angles, else the
     /// distance to the nearer end. `None` for a free-form segment or a point that is no number.
     fn segment_distance(&self, seg: &Seg2, p: Vec2) -> Option<f64>;
+    /// The points where the lines or circles carrying `a` and `b` cross: none for parallel
+    /// lines or circles that miss, two for a line through a circle or two circles that meet in
+    /// two places.
+    fn segment_crossings(&self, a: &Seg2, b: &Seg2) -> Vec<Vec2>;
+    /// The least distance between the closed loops `a` and `b` (in one frame): zero where they
+    /// cross or touch within `tolerance`. `None` for a loop of other than lines and arcs, an
+    /// empty or oversized loop, or a `tolerance` that is not positive and finite.
+    fn loop_distance(&self, a: &Loop2, b: &Loop2, tolerance: f64) -> Option<f64>;
     /// Whether the circles `a` and `b` (centre and radius) are one hole: their centres and their
     /// radii each less than `tol` apart.
     fn same_circle(&self, a: (Vec2, f64), b: (Vec2, f64), tol: f64) -> bool;
