@@ -5021,8 +5021,11 @@ impl SurfaceSheet {
         let mut edits: BTreeMap<usize, (Vec<(Vec2, f64)>, Vec<Region2>)> = BTreeMap::new();
         for (panel, list) in by_panel {
             let Some(place) = dev.placements.get(panel).copied().flatten() else { continue };
-            let full: Vec<(Vec2, f64)> =
-                list.iter().filter(|c| c.depth >= t - Self::FULL_COUNTERSINK_TOL).map(|c| (place.point(c.center), c.inner_radius())).collect();
+            let full: Vec<(Vec2, f64)> = list
+                .iter()
+                .filter(|c| c.head_clearance + c.depth >= t - Self::FULL_COUNTERSINK_TOL)
+                .map(|c| (place.point(c.center), c.inner_radius()))
+                .collect();
             let has_near = list.iter().any(|c| !c.far);
             let has_far = list.iter().any(|c| c.far);
             let mut patch: Vec<Region2> = Vec::new();
@@ -5032,7 +5035,7 @@ impl SurfaceSheet {
                 if !breakthrough.is_empty() {
                     let non_full_bores: Vec<Region2> = list
                         .iter()
-                        .filter(|c| c.depth < t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6)
+                        .filter(|c| c.head_clearance + c.depth < t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6)
                         .map(|c| Region2 { outer: Loop2::circle(c.center, c.inner_radius()), holes: Vec::new() })
                         .collect();
                     let mut patch_local = breakthrough;
@@ -5046,7 +5049,7 @@ impl SurfaceSheet {
                     patch.extend(patch_local.iter().map(|r| place.region(r)));
                     // If a full-thickness countersink merged with the breakthrough opening, its
                     // exit hole is no longer a standalone circle: include its disc in the patch.
-                    for c in list.iter().filter(|c| c.depth >= t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6) {
+                    for c in list.iter().filter(|c| c.head_clearance + c.depth >= t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6) {
                         patch.push(Region2 { outer: Loop2::circle(place.point(c.center), c.inner_radius()), holes: Vec::new() });
                     }
                 }
@@ -5146,8 +5149,13 @@ impl SurfaceSheet {
             if !(tan_h > 0.0 && tan_h.is_finite() && cs.outer_radius > 0.0 && cs.depth > 0.0) {
                 continue;
             }
-            let full = cs.depth >= t - Self::FULL_COUNTERSINK_TOL;
-            let depth = if full { t } else { cs.depth.min(t) };
+            let hc = cs.head_clearance.max(0.0);
+            let avail = (t - hc).max(0.0);
+            let full = hc + cs.depth >= t - Self::FULL_COUNTERSINK_TOL;
+            let depth = if full { avail } else { cs.depth.min(avail) };
+            if depth <= 0.0 {
+                continue;
+            }
             let r_in = (cs.outer_radius - depth * tan_h).max(0.0);
             // Past the opening face by a hair, as `recessed` does, so no face of the tool lies on
             // the sheet's; above the face the tool stays at `outer_radius` (a cylinder, #5041) so
@@ -5156,11 +5164,12 @@ impl SurfaceSheet {
             // When the cone meets a through-hole or exits the far face, run it a little past its
             // inner rim into air so the cone crosses the bore or exits the sheet cleanly rather
             // than ending on an existing edge. Stop at `depth` when a flat floor sits there.
+            let end_depth = hc + depth;
             let on_floor = !full
                 && self.recesses.iter().any(|r| {
                     r.panel == cs.panel
                         && r.far == cs.far
-                        && (r.depth - depth).abs() <= 1e-4
+                        && (r.depth - end_depth).abs() <= 1e-4
                         && crate::sheet_surface_cuts::region_holds(&r.region, cs.center)
                 });
             let extra = if full {
@@ -5174,16 +5183,17 @@ impl SurfaceSheet {
                     .filter(|r| {
                         r.panel == cs.panel
                             && r.far == cs.far
-                            && r.depth > depth + 1e-4
+                            && r.depth > end_depth + 1e-4
                             && crate::sheet_surface_cuts::region_holds(&r.region, cs.center)
                     })
                     .map(|r| r.depth)
                     .fold(t, f64::min);
-                let max_past = (next_floor - depth) * 0.5;
+                let max_past = (next_floor - end_depth) * 0.5;
                 if r_in > 1e-6 && max_past > 0.0 { ((r_in * 0.1) / tan_h).min(max_past) } else { 0.0 }
             };
             let len = depth + extra;
             let r_end = (cs.outer_radius - len * tan_h).max(0.0);
+            let z_rim = 0.0 - hc;
             // Revolve seam turned 0.613 rad off `frame.x` so it never coincides with the vertical
             // edges where `sheet_surface::halved` splits circular hole walls (at 0 and π).
             let (s, c) = 0.613_f64.sin_cos();
@@ -5193,14 +5203,14 @@ impl SurfaceSheet {
             let rp = Plane::new(origin, radial, up).ok_or_else(|| DocError::Invalid("a countersunk panel has no plane".into()))?;
             let pts = if r_end > 1e-9 {
                 vec![
-                    Vec2::new(cs.outer_radius, 0.0),
-                    Vec2::new(r_end, -len),
-                    Vec2::new(0.0, -len),
+                    Vec2::new(cs.outer_radius, z_rim),
+                    Vec2::new(r_end, z_rim - len),
+                    Vec2::new(0.0, z_rim - len),
                     Vec2::new(0.0, margin),
                     Vec2::new(cs.outer_radius, margin),
                 ]
             } else {
-                vec![Vec2::new(cs.outer_radius, 0.0), Vec2::new(0.0, -len), Vec2::new(0.0, margin), Vec2::new(cs.outer_radius, margin)]
+                vec![Vec2::new(cs.outer_radius, z_rim), Vec2::new(0.0, z_rim - len), Vec2::new(0.0, margin), Vec2::new(cs.outer_radius, margin)]
             };
             let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
             let tool = solidcraft_kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
@@ -5733,6 +5743,7 @@ mod tests {
                 outer_radius: 3.0,
                 half_angle: std::f64::consts::FRAC_PI_4,
                 depth: 1.5,
+                head_clearance: 0.0,
             })
             .collect();
         let dev = sheet.develop().unwrap();

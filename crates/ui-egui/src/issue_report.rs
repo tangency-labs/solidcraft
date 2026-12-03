@@ -3231,7 +3231,7 @@ mod tests {
         let ctx = crate::fonts::test_context();
         help::run(&mut app, &ctx, "report");
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.issue_report.draft.as_ref().unwrap().ticket.is_none(), "the GitHub draft, shown");
 
         let (mut app, _, _, _) = ticket_app(true, None);
@@ -3239,7 +3239,7 @@ mod tests {
         assert!(ticket::enabled(&app));
         help::run(&mut app, &ctx, "report");
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         let t = app.issue_report.draft.as_ref().unwrap().ticket.as_ref().unwrap();
         assert!(t.ticks == payload::Ticks::default() && t.form.app == "solidcraft" && !t.from_failure && t.form.title.is_empty());
         app.issue_report.draft = None;
@@ -3263,7 +3263,7 @@ mod tests {
         draft.github = true;
         app.issue_report.draft = Some(draft);
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.issue_report.draft.as_ref().unwrap().ticket.is_none(), "the GitHub draft, as before");
     }
 
@@ -3351,7 +3351,7 @@ mod tests {
         let id = reply["report"].as_str().unwrap().to_string();
         frames_until(&mut app, &ctx, |a| a.issue_report.draft.is_some());
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert_eq!(agent_status(&mut app, &id)["status"], "awaiting_user");
         assert!(requests.lock().unwrap().iter().all(|r| !r.url.contains("/api/drafts") && !r.url.contains("/api/uploads")), "nothing sent");
         let ticket = app.issue_report.draft.as_ref().unwrap().ticket.as_ref().unwrap();
