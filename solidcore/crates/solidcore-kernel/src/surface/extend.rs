@@ -568,7 +568,7 @@ fn widened(
 /// measured to the stop at the distance `d`: every leaf converged, its truncation part at most
 /// `1e-9 d`, and its rounding part and the extension's rounding bound each at most `1e-6 d`
 /// (owner).
-fn exact(b: &Across, extension: f64, d: f64) -> bool {
+pub fn exact(b: &Across, extension: f64, d: f64) -> bool {
     b.converged
         && b.truncation <= STOP * d
         && b.rounding <= ROUNDING * d
@@ -983,7 +983,7 @@ enum Moved {
 
 /// An extension made: its surface (none when its net overflowed) and the bound on its part
 /// past the side.
-type Made = (Option<Surface>, f64);
+pub type Made = (Option<Surface>, f64);
 
 /// An ask and its across length's middle less the distance.
 type Try = Option<(f64, f64)>;
@@ -1035,7 +1035,7 @@ fn dot4(x: H, y: H) -> f64 {
 /// the extended direction, the side at the rows' high end (a low side reversed: the knots
 /// negated, the rows read backwards, both exact).
 #[derive(Debug, Clone)]
-struct Local {
+pub struct Local {
     rows: Vec<Vec<H>>,
     knots: Vec<f64>,
     p: usize,
@@ -1063,7 +1063,8 @@ fn op_err() -> SolidError {
 }
 
 impl Local {
-    fn of(net: &Net, side: BoxSide) -> Result<Self> {
+    /// The rows of `net` at `side`, as the continuation's source.
+    pub fn of(net: &Net, side: BoxSide) -> Result<Self> {
         let cpts = net.cpts();
         let rational = net.is_rational();
         let h = |c: &CPoint| -> H {
@@ -1153,7 +1154,7 @@ impl Local {
     /// resolution: no extension ([`below_resolution`]).
     ///
     /// [`fixup_knot_vector`]: crate::nurbs::nurbs_crv::fixup_knot_vector
-    pub(super) fn least_step(&self) -> Result<f64> {
+    pub fn least_step(&self) -> Result<f64> {
         let a = self.start()?;
         let b = self.end()?;
         let c = self.before_end(0)?;
@@ -2190,7 +2191,7 @@ fn product_knots(knots: &[f64], joints: &[(f64, usize)], q: usize) -> Result<Vec
 
 /// Whether `out` holds `net`'s points and knots over its box, bit for bit, on side `side`'s
 /// direction, and `net`'s other knots.
-fn keeps(net: &Net, out: &Net, side: BoxSide) -> Result<bool> {
+pub fn keeps(net: &Net, out: &Net, side: BoxSide) -> Result<bool> {
     let (ka, kb, oa, ob) = if side.is_u() {
         (net.u_knots(), out.u_knots(), net.v_knots(), out.v_knots())
     } else {
@@ -2231,11 +2232,24 @@ fn keeps(net: &Net, out: &Net, side: BoxSide) -> Result<bool> {
 mod analytic;
 mod ball;
 mod blend;
-mod local_iso;
+pub mod local_iso;
 mod measure;
 mod sides;
-pub(crate) use sides::round_the_axis;
+pub use sides::round_the_axis;
 pub use sides::{ExtendedSides, SideExtension};
 
+#[cfg(any(test, feature = "test-support"))]
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    dead_code,
+    missing_docs,
+    reason = "test support: test code, built outside `cfg(test)` only for the unit tests of the layer crates above"
+)]
+pub mod test_support;
 #[cfg(test)]
 pub(crate) mod tests;

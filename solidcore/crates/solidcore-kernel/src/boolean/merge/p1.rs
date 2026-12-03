@@ -833,7 +833,7 @@ pub fn boolean_post_process(
 ///
 /// # Errors
 /// As [`boolean_post_process`].
-pub(crate) fn boolean_post_process_with_notifications(
+pub fn boolean_post_process_with_notifications(
     k: &mut Kernel,
     brep: &mut Brep,
     relations: &CleanupRelations,
@@ -1432,7 +1432,7 @@ fn reset_vertex_face_gaps(brep: &mut Brep, v: VertexId) -> Result<()> {
 /// Those of [`face_corner_to_move_to`] and of `SmVertex::SetPoint`; a body that is not a closed
 /// manifold solid is left as it is (#16532: moving its vertices only hides its defect); a vertex the cleanup
 /// deleted ([`SolidError::NotFound`]) is skipped.
-pub(crate) fn place_vertices_on_face_corners(
+pub fn place_vertices_on_face_corners(
     k: &mut Kernel,
     brep: &mut Brep,
     vertices: &[VertexId],

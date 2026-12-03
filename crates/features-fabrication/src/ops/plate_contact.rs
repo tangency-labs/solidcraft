@@ -6,7 +6,7 @@
 use crate::plate_contact::{self as pc, FarSide, PairJoint};
 pub use crate::plate_contact::{Contact, PairSkip, Plane};
 use crate::tab_slot as ts;
-pub use crate::tab_slot::{Layout, SlotSkip, StretchSkip, TabSkip, stretch_seed};
+pub use crate::tab_slot::{Layout, SlotRelief, SlotSkip, StretchSkip, TabSkip, stretch_seed};
 use solidcore::math::Vec2;
 use solidcore::prism::profile::{Loop2, Region2};
 pub use solidcore::{Point3, Vec3};
@@ -69,6 +69,10 @@ pub struct TabSlotSpec {
     /// The chamfer on the two outer corners of each tab's free end (0: none). The slot is not
     /// chamfered.
     pub tip_chamfer: f64,
+    /// The router reliefs of the joint's inside corners (relief design 3, 4.1): `None` cuts the
+    /// laser joint, square slot corners; `Some` relieves each slot's 4 corners for the bit and
+    /// spaces the tabs with [`ts::router_g_min`].
+    pub relief: Option<SlotRelief>,
 }
 
 /// The recipe applied ([`Body::tab_slot_cut`]): T with its tabs joined, S with its slots cut,
@@ -93,7 +97,9 @@ pub struct TabPlan {
     pub start: f64,
     /// The tab's width, the spec's `width` unless varied ([`ts::vary`]).
     pub width: f64,
-    /// The slot's laser outline in P's `(x, y)` frame.
+    /// The slot's outline in P's `(x, y)` frame: the laser rectangle, or with the spec's relief
+    /// the relieved outline ([`ts::relieved_slot_outline_along`], 4 lines and 4 arcs). A slot the
+    /// relief skips (`bit_too_wide`, `reliefs_meet`) keeps the rectangle, never cut.
     pub slot: Region2,
     /// The first failing check of design 7.4, if any.
     pub skip: Option<SlotSkip>,
@@ -204,7 +210,11 @@ pub trait PlateBody {
     /// the pair ([`Body::plate_pair`]), the strip Σ ([`Body::strip`]) and its run
     /// ([`crate::plate_contact::strip_direction`] from the joint's face a), its band and
     /// defects, the stretches, the tabs of each ([`crate::tab_slot::place`] with the laser
-    /// `g_min`), and each slot outline ([`crate::tab_slot::slot_outline_along`], across Σ's
+    /// `g_min`, or with a relief the router one, [`crate::tab_slot::router_g_min`] of the
+    /// [`crate::tab_slot::varied_relief_reach`] of every width the jitter can give), and each
+    /// slot outline
+    /// ([`crate::tab_slot::slot_outline_along`], or with a relief
+    /// [`crate::tab_slot::relieved_slot_outline_along`], whose skip is the slot's; across Σ's
     /// width) checked against S's face in `p` ([`Body::slot_face`]): cut when it passes on any
     /// region, else the first region's skip (`at_edge` when S has no face there). Every number
     /// is the kernel's; neither body changes.
@@ -226,9 +236,11 @@ pub trait PlateBody {
     /// [`Body::tab_slot_plan`] applied (design 7): every tab whose slot passes 7.4 and whose
     /// outline is made is extruded across T ([`tab_prism`]) and joined to a copy of this body,
     /// and its slot ([`slot_prism`], S's thickness under `p`, `spec.overshoot` past each face)
-    /// cut from a copy of `slot`. A skipped slot makes no tab. The tab-plate cuts of 7.3 (root
-    /// dogbones, T-slot cut-outs) belong to router dogbones and bolts; a laser joint has none.
-    /// Neither body changes.
+    /// cut from a copy of `slot`. A skipped slot makes no tab. With a relief whose `tab_roots` is on,
+    /// each made tab's two root reliefs ([`ts::root_reliefs_for`], the lands of T's end face to
+    /// the stretch's made neighbours or ends, [`ts::tab_lands`]) are extruded across T and cut from
+    /// it after the tabs are joined (relief design 4.2); a laser joint has none. T-slot cut-outs
+    /// belong to bolts. Neither body changes.
     ///
     /// # Errors
     /// Those of [`Body::tab_slot_plan`], of the prisms and of the booleans.
@@ -348,11 +360,13 @@ impl PlateBody for Body {
         let across = pc::strip_across(&sigma, d, tol).map_err(status)?;
         let face = slot.slot_face(p, tol)?;
         let t_s = slot.slot_thickness(p, tol)?;
-        let level = match joint.contact {
-            Contact::Touch { delta } => delta,
-            _ => 0.0,
-        };
-        let g_min = ts::laser_g_min(spec.clearance, spec.min_land).map_err(status)?;
+        let level = level_of(joint.contact);
+        let g_min = match &spec.relief {
+            None => ts::laser_g_min(spec.clearance, spec.min_land),
+            Some(relief) => ts::varied_relief_reach(spec.width, spec.width_jitter, across, spec.clearance, spec.thickness_clearance, relief)
+                .and_then(|reach| ts::router_g_min(spec.clearance, spec.min_land, reach)),
+        }
+        .map_err(status)?;
         let mut out = Vec::new();
         for (index, stretch) in pc::stretches(band, &defects, tol).map_err(status)?.into_iter().enumerate() {
             let starts = ts::place(stretch, spec.layout, spec.width, spec.end_distance, g_min).map_err(status)?;
@@ -362,16 +376,32 @@ impl PlateBody for Body {
                     let sized = ts::vary(stretch, &starts, spec.width, spec.end_distance, g_min, stretch_seed(spec.seed, index), spec.width_jitter)
                         .map_err(status)?;
                     let mut tabs = Vec::with_capacity(sized.len());
-                    for (start, width) in sized {
-                        let outline = ts::slot_outline_along(start, width, across, spec.clearance, spec.thickness_clearance, d).map_err(status)?;
-                        let mut skip = Some(SlotSkip::AtEdge);
-                        for (i, region) in face.iter().enumerate() {
-                            let s = ts::check_slot(&outline, region, spec.min_land, tol).map_err(status)?;
-                            if s.is_none() || i == 0 {
-                                skip = s;
+                    // The lands beside each planned tab, for its root reliefs' check below.
+                    let lands = ts::tab_lands(stretch, &sized).map_err(status)?;
+                    for ((start, width), land) in sized.into_iter().zip(lands) {
+                        let square = || ts::slot_outline_along(start, width, across, spec.clearance, spec.thickness_clearance, d).map_err(status);
+                        let (outline, relief_skip) = match &spec.relief {
+                            None => (square()?, None),
+                            Some(relief) => {
+                                match ts::relieved_slot_outline_along(start, width, across, spec.clearance, spec.thickness_clearance, relief, d)
+                                    .map_err(status)?
+                                {
+                                    Ok(relieved) => (relieved, None),
+                                    Err(skip) => (square()?, Some(skip)),
+                                }
                             }
-                            if s.is_none() {
-                                break;
+                        };
+                        let mut skip = relief_skip;
+                        if relief_skip.is_none() {
+                            skip = Some(SlotSkip::AtEdge);
+                            for (i, region) in face.iter().enumerate() {
+                                let s = ts::check_slot(&outline, region, spec.min_land, tol).map_err(status)?;
+                                if s.is_none() || i == 0 {
+                                    skip = s;
+                                }
+                                if s.is_none() {
+                                    break;
+                                }
                             }
                         }
                         let t_k = match slot.slot_thickness_under(p, &outline.outer, tol)? {
@@ -384,6 +414,18 @@ impl PlateBody for Body {
                             }
                         };
                         let tab = ts::tab_outline_for(start, width, t_k, spec.protrusion, level, spec.tip_chamfer).map_err(status)?;
+                        // Root reliefs that meet across the tab would sever it: the tab is
+                        // skipped as `roots_meet` (review of PR 24576); roots off keeps it.
+                        let roots = spec.relief.as_ref().filter(|r| r.tab_roots);
+                        let tab = match (tab, roots, t_k) {
+                            (Ok(outline), Some(relief), Some(t)) if skip.is_none() => {
+                                match ts::roots_skip_for(start, width, t, spec.protrusion, level, land, relief).map_err(status)? {
+                                    Some(roots_skip) => Err(roots_skip),
+                                    None => Ok(outline),
+                                }
+                            }
+                            (tab, _, _) => tab,
+                        };
                         tabs.push(TabPlan { start, width, slot: outline, skip, tab, faces: across });
                     }
                     Ok(tabs)
@@ -400,22 +442,53 @@ impl PlateBody for Body {
             Err(skip) => return Ok(Err(skip)),
         };
         let (d, plan) = self.tab_slot_plan_for(slot, p, &joint, spec, tol)?;
-        // An overlap joint (T sunk into S) is planned as T trimmed to P [M2]; the tabs are joined
-        // to that trimmed plate, so T keeps no material on S's side of P but its tabs.
-        let base = if joint.contact == Contact::Overlap { trim_to(self, p)? } else { self.copy()? };
-        let mut tabs = vec![base];
+        let level = level_of(joint.contact);
+        let mut tabs = Vec::new();
         let mut slots = Vec::new();
-        for t in plan.iter().filter_map(|st| st.tabs.as_ref().ok()).flatten() {
-            let (Ok(outline), None) = (&t.tab, t.skip) else {
+        let mut roots = Vec::new();
+        for st in &plan {
+            let Ok(planned) = &st.tabs else {
                 continue;
             };
-            let FarSide::Thickness(t_k) = slot.slot_thickness_under(p, &t.slot.outer, tol)? else {
+            let mut made = Vec::new();
+            for t in planned {
+                let (Ok(outline), None) = (&t.tab, t.skip) else {
+                    continue;
+                };
+                let FarSide::Thickness(t_k) = slot.slot_thickness_under(p, &t.slot.outer, tol)? else {
+                    continue;
+                };
+                tabs.push(tab_prism(p, d, outline, t.faces)?);
+                slots.push(slot_prism(p, &t.slot, t_k, spec.overshoot)?);
+                made.push((t, t_k));
+            }
+            // Relief design 4.2: each made tab's two roots, with the lands of T's end face to its
+            // made neighbours or the stretch's ends, cut through T.
+            let Some(relief) = spec.relief.as_ref().filter(|r| r.tab_roots) else {
                 continue;
             };
-            tabs.push(tab_prism(p, d, outline, t.faces)?);
-            slots.push(slot_prism(p, &t.slot, t_k, spec.overshoot)?);
+            let spans: Vec<(f64, f64)> = made.iter().map(|(t, _)| (t.start, t.width)).collect();
+            let lands = ts::tab_lands(st.stretch, &spans).map_err(status)?;
+            for ((t, t_k), land) in made.iter().zip(lands) {
+                let circles = ts::root_reliefs_for(t.start, t.width, *t_k, spec.protrusion, level, land, relief).map_err(status)?;
+                // Planned with the lands to every planned neighbour; a skipped neighbour only
+                // widens a land here. Never cut roots that would sever the tab.
+                if ts::roots_skip(t.start, t.width, &circles).is_some() {
+                    continue;
+                }
+                for circle in &circles {
+                    roots.push(tab_prism(p, d, circle, t.faces)?);
+                }
+            }
         }
-        let tab_plate = union_all(tabs)?;
+        // An overlap joint (T sunk into S) is planned as T trimmed to P [M2]; the tabs are joined
+        // to that trimmed plate, so T keeps no material on S's side of P but its tabs. A joint
+        // that makes no tab (every slot skipped) leaves T as it was.
+        let base = if joint.contact == Contact::Overlap && !slots.is_empty() { trim_to(self, p)? } else { self.copy()? };
+        let mut all = vec![base];
+        all.extend(tabs);
+        let joined = union_all(all)?;
+        let tab_plate = if roots.is_empty() { joined } else { boolean(joined, union_all(roots)?, BooleanOp::Subtract)?.ok_or(Error::Empty)? };
         let slot_plate =
             if slots.is_empty() { slot.copy()? } else { boolean(slot.copy()?, union_all(slots)?, BooleanOp::Subtract)?.ok_or(Error::Empty)? };
         Ok(Ok(TabSlotCut { tab_plate, slot_plate, d, plan }))
@@ -425,16 +498,32 @@ impl PlateBody for Body {
 /// The tool faces one pair's cuts bring to each plate's boolean (design v2 6.4, counted against
 /// `MAX_TOOL_FACES` and `SLOW_TOOL_FACES` per plate): `(T's, S's)`, over the tabs that
 /// [`Body::tab_slot_cut`] makes (tab outline made and slot not skipped). A prism of a region has
-/// one face per segment of each of its loops and two caps.
+/// one face per segment of each of its loops and two caps, so a relieved slot (8 segments) brings
+/// 10. With `tab_roots` (a relief whose [`SlotRelief::tab_roots`] is on) each made tab also brings
+/// T its two root reliefs, a circle prism each (2 arcs and 2 caps, [`ROOT_RELIEF_FACES`]; relief
+/// design 6).
 #[must_use]
-pub fn tool_faces(plan: &[StretchPlan]) -> (usize, usize) {
+pub fn tool_faces(plan: &[StretchPlan], tab_roots: bool) -> (usize, usize) {
     let prism = |r: &Region2| r.holes.iter().fold(r.outer.segs.len(), |n, h| n + h.segs.len()) + 2;
+    let roots = if tab_roots { 2 * ROOT_RELIEF_FACES } else { 0 };
     plan.iter()
         .filter_map(|st| st.tabs.as_ref().ok())
         .flatten()
         .filter(|t| t.skip.is_none())
-        .filter_map(|t| t.tab.as_ref().ok().map(|tab| (prism(tab), prism(&t.slot))))
+        .filter_map(|t| t.tab.as_ref().ok().map(|tab| (prism(tab) + roots, prism(&t.slot))))
         .fold((0, 0), |(a, b), (t, s)| (a + t, b + s))
+}
+
+/// The tool faces of one root relief's prism (relief design 6): a circle of two arcs, and two caps.
+pub const ROOT_RELIEF_FACES: usize = 4;
+
+/// The level `δ` of T's end face above `p` in T's `(u, z)` frame: the touch's gap, 0 for an
+/// overlap (T trimmed to `p`).
+const fn level_of(contact: Contact) -> f64 {
+    match contact {
+        Contact::Touch { delta } => delta,
+        _ => 0.0,
+    }
 }
 
 /// `t` trimmed to `p`: a copy with everything on the back of `p` (against its normal) cut away
@@ -681,8 +770,9 @@ pub fn tab_slot_tool_faces_each(
 ) -> Result<(Vec<Option<JointSkip>>, Vec<usize>)> {
     let planned = plan_joints(plates, joints, specs, tol)?;
     let mut faces = vec![0_usize; plates.len()];
-    for (&(t, s, _), (_, plan)) in joints.iter().zip(&planned) {
-        let (on_t, on_s) = tool_faces(plan);
+    for ((&(t, s, _), (_, plan)), spec) in joints.iter().zip(&planned).zip(specs) {
+        let roots = spec.relief.as_ref().is_some_and(|r| r.tab_roots);
+        let (on_t, on_s) = tool_faces(plan, roots);
         for (plate, n) in [(t, on_t), (s, on_s)] {
             if let Some(f) = faces.get_mut(plate) {
                 *f = f.saturating_add(n);
@@ -825,6 +915,7 @@ mod tests {
             seed: 0,
             width_jitter: 0.0,
             tip_chamfer: 0.0,
+            relief: None,
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let (d, plan) = wall.tab_slot_plan(&s, p, spec, TOL).unwrap().expect("joint");
@@ -893,6 +984,7 @@ mod tests {
             seed: 42,
             width_jitter: 3.0,
             tip_chamfer: 0.0,
+            relief: None,
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let widths = |spec: TabSlotSpec| -> Vec<f64> {
@@ -931,6 +1023,7 @@ mod tests {
             seed: 42,
             width_jitter: 3.0,
             tip_chamfer: 0.0,
+            relief: None,
         };
         let tabs = |length: f64| -> Vec<(f64, f64)> {
             let wall = make_box([20.0, 30.0, 6.0], [length, 6.0, 60.0]).unwrap();
@@ -964,6 +1057,7 @@ mod tests {
             seed: 1,
             width_jitter: 0.0,
             tip_chamfer: 2.0,
+            relief: None,
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let plain = wall.tab_slot_cut(&s, p, TabSlotSpec { tip_chamfer: 0.0, ..spec }, TOL).unwrap().expect("joint");
@@ -994,6 +1088,7 @@ mod tests {
             seed: 0,
             width_jitter: 0.0,
             tip_chamfer: 0.0,
+            relief: None,
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
@@ -1025,6 +1120,7 @@ mod tests {
             seed: 0,
             width_jitter: 0.0,
             tip_chamfer: 0.0,
+            relief: None,
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
@@ -1032,6 +1128,140 @@ mod tests {
         assert!((v(&cut.tab_plate) - 44040.0).abs() < 1e-6, "{}", v(&cut.tab_plate));
         let want = 96000.0 - 2.0 * (10.0 + 2.0 * 0.1) * (6.0 + 2.0 * 0.4) * 6.0;
         assert!((v(&cut.slot_plate) - want).abs() < 1e-6, "{}", v(&cut.slot_plate));
+    }
+
+    fn relief(d: f64, style: crate::dogbone::Style) -> SlotRelief {
+        SlotRelief { options: crate::dogbone::Options { radius: d / 2.0, style, max_angle: core::f64::consts::FRAC_PI_2 }, tab_roots: true }
+    }
+
+    /// The slots of each planned tab of `wall` on `s`, with their skips.
+    fn planned_slots(wall: &Body, s: &Body, p: Plane, spec: TabSlotSpec) -> Vec<(Region2, Option<SlotSkip>)> {
+        let (_, plan) = wall.tab_slot_plan(s, p, spec, TOL).unwrap().unwrap();
+        plan.iter().flat_map(|st| st.tabs.clone().unwrap()).map(|t| (t.slot, t.skip)).collect()
+    }
+
+    /// Relief design O1: with a dogbone or a T-bone (bit 3) each planned slot is the relieved
+    /// outline, 4 lines and 4 arcs, and is cut; no relief keeps the 4-line rectangle. A bit of
+    /// 6.3 (> 6.2) skips every slot `bit_too_wide`, a 4.4 dogbone (2√2 · 2.2 ≥ 6.2)
+    /// `reliefs_meet`; those keep the rectangle.
+    #[test]
+    fn a_relieved_plan_has_eight_segment_slots() {
+        use crate::dogbone::{Side, Style};
+        let (s, p) = bottom();
+        let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
+        // An arc's midpoint lies off its chord; a line's on it.
+        let arcs = |r: &Region2| {
+            r.outer
+                .segs
+                .iter()
+                .filter(|g| {
+                    let (a, b, m) = (g.start(), g.end(), g.point_at(0.5));
+                    ((b.x - a.x) * (m.y - a.y) - (b.y - a.y) * (m.x - a.x)).abs() > 1e-6
+                })
+                .count()
+        };
+        let plain = planned_slots(&wall, &s, p, spec2());
+        assert_eq!(plain.len(), 2);
+        assert!(plain.iter().all(|(r, k)| r.outer.segs.len() == 4 && k.is_none()));
+        for style in [Style::Normal, Style::TBone { side: Side::Longer }, Style::TBone { side: Side::Shorter }] {
+            let spec = TabSlotSpec { relief: Some(relief(3.0, style)), ..spec2() };
+            let slots = planned_slots(&wall, &s, p, spec);
+            assert_eq!(slots.len(), 2, "{style:?}");
+            for (r, k) in &slots {
+                assert_eq!((r.outer.segs.len(), arcs(r), *k), (8, 4, None), "{style:?}");
+            }
+        }
+        for (d, why) in [(6.3, SlotSkip::BitTooWide), (4.4, SlotSkip::ReliefsMeet)] {
+            let spec = TabSlotSpec { relief: Some(relief(d, Style::Normal)), ..spec2() };
+            let slots = planned_slots(&wall, &s, p, spec);
+            assert_eq!(slots.len(), 2, "{d}");
+            for (r, k) in &slots {
+                assert_eq!((r.outer.segs.len(), *k), (4, Some(why)), "{d}");
+            }
+        }
+    }
+
+    /// Relief design O2 (8): a relieved slot is cut as planned. Each 10.2 x 6.2 slot through S's 6
+    /// (379.44) loses 4 corners more: a 3 mm dogbone `r²(π/2 − 1)` each, 410.2630 a slot; a
+    /// T-bone on either wall `πr²/2` each (chords 3 + 3 < 6.2), 464.2630. Two slots. Without
+    /// root reliefs T only gains its two 10 x 6 x 7 tabs (44040).
+    #[test]
+    fn a_relieved_slot_is_cut_with_its_corners() {
+        use crate::dogbone::{Side, Style};
+        use std::f64::consts::PI;
+        let (s, p) = bottom();
+        let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
+        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let dog = 379.44 + 54.0 * (PI / 2.0 - 1.0);
+        let tbone = 379.44 + 27.0 * PI;
+        assert!((dog - 410.2630).abs() < 1e-4 && (tbone - 464.2630).abs() < 1e-4);
+        for (style, slot) in [(Style::Normal, dog), (Style::TBone { side: Side::Longer }, tbone), (Style::TBone { side: Side::Shorter }, tbone)] {
+            let spec = TabSlotSpec { relief: Some(SlotRelief { tab_roots: false, ..relief(3.0, style) }), ..spec2() };
+            let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
+            let want = 96000.0 - 2.0 * slot;
+            let got = v(&cut.slot_plate);
+            assert!((got - want).abs() < 1e-6, "{style:?} {got} {want}");
+            let t = v(&cut.tab_plate);
+            assert!((t - 44040.0).abs() < 1e-6, "{style:?} {t}");
+        }
+    }
+
+    /// Relief design O3 (4.2, 8): with root reliefs T also loses each made tab's two roots
+    /// through its 6, per tab a 3 mm dogbone `27(π/2 − 1)` = 15.4115, a T-bone `13.5π` =
+    /// 42.4115 (lands 5, 90, 5 and tab sides 7, so each bite is whole, whichever wall it takes).
+    /// Two tabs. S loses the same slots as without them.
+    #[test]
+    fn root_reliefs_are_cut_from_the_tab_plate() {
+        use crate::dogbone::{Side, Style};
+        use std::f64::consts::PI;
+        let (s, p) = bottom();
+        let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
+        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let dog = 27.0 * (PI / 2.0 - 1.0);
+        let tbone = 13.5 * PI;
+        assert!((dog - 15.4115).abs() < 1e-4 && (tbone - 42.4115).abs() < 1e-4);
+        for (style, root) in [(Style::Normal, dog), (Style::TBone { side: Side::Longer }, tbone), (Style::TBone { side: Side::Shorter }, tbone)] {
+            let spec = TabSlotSpec { relief: Some(relief(3.0, style)), ..spec2() };
+            let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
+            let t = v(&cut.tab_plate);
+            let want = 44040.0 - 2.0 * root;
+            assert!((t - want).abs() < 1e-6, "{style:?} {t} {want}");
+            let off = TabSlotSpec { relief: Some(SlotRelief { tab_roots: false, ..relief(3.0, style) }), ..spec2() };
+            let plain = wall.tab_slot_cut(&s, p, off, TOL).unwrap().expect("joint");
+            let (a, b) = (v(&cut.slot_plate), v(&plain.slot_plate));
+            assert!((a - b).abs() < 1e-6, "{style:?} {a} {b}");
+        }
+    }
+
+    /// Relief design 6 through the plan: 10 tabs of 10 in the 120 stretch with ends of 5 need
+    /// `110 + 9 g_min` ≤ 120, so `g_min` ≤ 1.111. Laser (0.7) and a T-bone on the long walls
+    /// (reach 0, 0.7) fit; a 3 mm dogbone (reach `1.5 (1 − 1/√2)`, `g_min` 1.57868) is
+    /// `too_short`, needing 110 + 9 × 1.57868; a T-bone on the short walls (reach 1.5,
+    /// `g_min` 3.7) too.
+    #[test]
+    fn a_relief_widens_the_space_between_tabs() {
+        use crate::dogbone::{Side, Style};
+        let (s, p) = bottom();
+        let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
+        let ten = |relief| TabSlotSpec { layout: Layout::Count(10), relief, ..spec2() };
+        let tabs = |spec| {
+            let (_, plan) = wall.tab_slot_plan(&s, p, spec, TOL).unwrap().unwrap();
+            assert_eq!(plan.len(), 1);
+            plan.into_iter().next().unwrap().tabs.map(|t| t.len())
+        };
+        assert_eq!(tabs(ten(None)), Ok(10));
+        assert_eq!(tabs(ten(Some(relief(3.0, Style::TBone { side: Side::Longer })))), Ok(10));
+        let g_dog = 2.0 * (0.1 + 1.5 * (1.0 - core::f64::consts::FRAC_1_SQRT_2)) + 0.5;
+        assert!((g_dog - 1.578_680).abs() < 1e-6);
+        for (style, g) in [(Style::Normal, g_dog), (Style::TBone { side: Side::Shorter }, 3.7)] {
+            match tabs(ten(Some(relief(3.0, style)))) {
+                Err(StretchSkip::TooShort { length, need, .. }) => {
+                    assert!((length - 120.0).abs() < 1e-6, "{length}");
+                    assert!((need - (110.0 + 9.0 * g)).abs() < 1e-6, "{style:?} {need}");
+                }
+                other => panic!("{style:?} {other:?}"),
+            }
+        }
     }
 
     fn spec2() -> TabSlotSpec {
@@ -1047,6 +1277,7 @@ mod tests {
             seed: 0,
             width_jitter: 0.0,
             tip_chamfer: 0.0,
+            relief: None,
         }
     }
 
@@ -1084,6 +1315,29 @@ mod tests {
         let cut = sunk.tab_slot_cut(&s, p, spec2(), TOL).unwrap().expect("joint");
         let v = cut.slot_plate.mass_properties(1e-9).unwrap().volume;
         assert!((v - (96000.0 - 2.0 * 10.2 * 6.2 * 6.0)).abs() < 1e-6, "{v}");
+    }
+
+    /// Review of PR 24576: an overlap joint whose relief skips every slot (a 6.3 mm dogbone is
+    /// `bit_too_wide` on the 6.2 slots) makes no tab and leaves T untrimmed (120 x 6 x 64,
+    /// 46080), S whole; one that cuts (a 3 mm dogbone) still joins its tabs to T trimmed to P,
+    /// as the wall already trimmed is cut.
+    #[test]
+    fn an_overlap_with_every_slot_skipped_keeps_its_plate() {
+        use crate::dogbone::Style;
+        let (s, p) = bottom();
+        let sunk = make_box([20.0, 30.0, 2.0], [120.0, 6.0, 64.0]).unwrap();
+        let trimmed = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
+        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let with = |d| TabSlotSpec { relief: Some(relief(d, Style::Normal)), ..spec2() };
+        let none = sunk.tab_slot_cut(&s, p, with(6.3), TOL).unwrap().expect("joint");
+        assert!(none.plan.iter().flat_map(|st| st.tabs.as_ref().unwrap()).all(|t| t.skip == Some(SlotSkip::BitTooWide)));
+        assert!((v(&none.tab_plate) - 46080.0).abs() < 1e-6, "{}", v(&none.tab_plate));
+        assert!((v(&none.slot_plate) - 96000.0).abs() < 1e-6);
+        let cut = sunk.tab_slot_cut(&s, p, with(3.0), TOL).unwrap().expect("joint");
+        let want = trimmed.tab_slot_cut(&s, p, with(3.0), TOL).unwrap().expect("joint");
+        assert!(v(&cut.tab_plate) < 46080.0 - 1.0);
+        assert!((v(&cut.tab_plate) - v(&want.tab_plate)).abs() < 1e-6);
+        assert!((v(&cut.slot_plate) - v(&want.slot_plate)).abs() < 1e-6);
     }
 
     /// The overlap applied [M2]: Wall sunk 4 into Bottom gets the tabs of the wall trimmed to P,
@@ -1265,7 +1519,8 @@ mod tests {
     }
 
     /// Design v2 6.4: two made laser tabs bring 6 + 6 faces to each plate; a skipped slot, a
-    /// tab too short and a stretch with no tabs bring none.
+    /// tab too short and a stretch with no tabs bring none. With root reliefs each made tab
+    /// brings T 2 × 4 more (relief design O4).
     #[test]
     fn tool_faces_count_made_tabs() {
         use crate::tab_slot::{StretchSkip, TabSkip, tab_outline};
@@ -1287,8 +1542,9 @@ mod tests {
             },
             StretchPlan { stretch: (110.0, 115.0), tabs: Err(StretchSkip::TooShort { length: 5.0, need: 24.0, most: 0 }) },
         ];
-        assert_eq!(tool_faces(&plan), (12, 12));
-        assert_eq!(tool_faces(&[]), (0, 0));
+        assert_eq!(tool_faces(&plan, false), (12, 12));
+        assert_eq!(tool_faces(&plan, true), (12 + 2 * 2 * 4, 12));
+        assert_eq!(tool_faces(&[], false), (0, 0));
     }
 
     /// Design v2 6.4 per plate: two walls apart on Bottom, 2 laser tabs each, bring 6 faces a tab
@@ -1305,6 +1561,14 @@ mod tests {
         let (skips, faces) = tab_slot_tool_faces(&plates, &[(1, 0, p), (2, 0, p)], spec2(), TOL).unwrap();
         assert_eq!(skips, vec![None, None]);
         assert_eq!(faces, vec![24, 12, 12, 0]);
+        // Relief design O4: a relieved slot brings 10 faces, and each made tab's two root
+        // reliefs 4 each to its wall (6 + 8 a tab), none with `tab_roots` off.
+        let dog = |tab_roots| TabSlotSpec { relief: Some(SlotRelief { tab_roots, ..relief(3.0, crate::dogbone::Style::Normal) }), ..spec2() };
+        let (skips, faces) = tab_slot_tool_faces(&plates, &[(1, 0, p), (2, 0, p)], dog(true), TOL).unwrap();
+        assert_eq!(skips, vec![None, None]);
+        assert_eq!(faces, vec![40, 28, 28, 0]);
+        let (_, faces) = tab_slot_tool_faces(&plates, &[(1, 0, p), (2, 0, p)], dog(false), TOL).unwrap();
+        assert_eq!(faces, vec![40, 12, 12, 0]);
         let (skips, faces) = tab_slot_tool_faces(&plates, &[(1, 0, p), (3, 0, p)], spec2(), TOL).unwrap();
         assert_eq!(skips, vec![None, Some(JointSkip::MeetsOtherJoint(0))]);
         assert_eq!(faces, vec![12, 12, 0, 0]);

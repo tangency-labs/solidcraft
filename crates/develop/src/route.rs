@@ -128,6 +128,25 @@ pub fn tear_slit(from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outli
     kernel().tear_slit(from, to, depth, ends, at, outline, place)
 }
 
+/// The slit that parts two flanges at an inside corner of a panel (#11903): where two straight
+/// edges of `region` meet at `corner`, running to `a` and to `b`, and the panel's material does
+/// not fill the angle between them (a hole's corner, or one the outline turns in at), along the
+/// corner's bisector into the panel, `gap` wide and wider by `spread` (how much further out than
+/// the panel unfolded about its sharp each flange lies flat) at the cosine of half the corner's
+/// angle, reaching `depth` square to either edge. Its four corners, in turn round it; `None` where
+/// there is no inside corner.
+#[must_use]
+pub fn inside_corner_slit(region: &Region2, corner: Vec2, a: Vec2, b: Vec2, gap: f64, spread: f64, depth: f64) -> Option<[Vec2; 4]> {
+    kernel().inside_corner_slit(region, corner, a, b, gap, spread, depth)
+}
+
+/// The straight stretch of `region`'s outline or holes that the edge from `a` to `b` is part of
+/// once a slit has shortened it, running `a`'s way to `b`'s; `None` where none runs there.
+#[must_use]
+pub fn stretch_through(region: &Region2, a: Vec2, b: Vec2) -> Option<[Vec2; 2]> {
+    kernel().stretch_through(region, a, b)
+}
+
 /// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
 /// bend in space ([`Fold::bends`]), and the tabs the cuts left of the zone, each with the panel it
 /// lies flat with.
