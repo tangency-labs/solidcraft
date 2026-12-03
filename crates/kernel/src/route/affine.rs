@@ -2,7 +2,7 @@
 //! affine maps as row-vector matrices, points, axes and lines through them, reaches along a
 //! direction, parallelograms on a plane, and the planar angle and curve helpers placement reads.
 
-use solidcore_record::{Loop2, Seg2, Vec2};
+use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_kernel_api::{Affine, OpKind};
 
 pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, FlangeReach, Matrix, OffsetQuad};
