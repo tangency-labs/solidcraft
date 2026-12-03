@@ -134,6 +134,19 @@ fn caught_but_refusal(result: Result<()>) -> Result<Result<()>> {
 
 /// [`failure`] keeping `cause`, the error of the stage that failed (guide rule 6, #13790):
 /// the same operation, phrase and status.
+/// (not the fork's, solidcraft#25137) Whether `e`, or an error it was caused by, is a rail's
+/// trim whose ends passed each other ([`BlendFailure::RailEndsCross`]).
+fn rail_ends_crossed(e: &SolidError) -> bool {
+    let mut at = Some(e);
+    while let Some(e) = at {
+        if matches!(e.blend_failure(), Some(BlendFailure::RailEndsCross { .. })) {
+            return true;
+        }
+        at = e.cause();
+    }
+    false
+}
+
 fn failure_after(cause: SolidError) -> SolidError {
     keeping_cause(failure(), cause)
 }
@@ -3693,6 +3706,17 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             self.error.edge = Some(edge);
             return refused;
         }
+        // (not the fork's, solidcraft#25137) no corner past its face, but the corners at the
+        // blend's two ends cut its rail back past each other: no room, with the fit the access
+        // noted where the corners give one (`BlendFailure::RailEndsCross`)
+        if rail_ends_crossed(&failed) {
+            let refused = self.record_no_room(
+                NoRoomReason::CornersTakeWholeEdge,
+                "Fillet Error: the blend's corners take the whole of its edge: where they cut its rail back, the rail's ends pass each other (the blend is larger than its edge allows)",
+            );
+            self.error.edge = Some(edge);
+            return refused;
+        }
         Err(failed)
     }
 
@@ -4041,17 +4065,6 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         while let Some(solver) = self.solvers.get(index).copied() {
             k.check_cancelled(OP)?;
             if let Err(stage) = caught(access.rails_trim(k, solver, self))? {
-                // (not upstream, solidcraft#25137) the corners at the rail's ends cut it
-                // back past each other: no room, with the fit the access noted
-                if matches!(
-                    stage.blend_failure(),
-                    Some(BlendFailure::RailEndsCross { .. })
-                ) {
-                    return self.record_no_room(
-                        NoRoomReason::CornersTakeWholeEdge,
-                        "Fillet Error: the blend's corners take the whole of its edge: where they cut its rail back, the rail's ends pass each other (the blend is larger than its edge allows)",
-                    );
-                }
                 return self.record_solver_failure(
                     access.geometry_edge(solver)?,
                     7,
