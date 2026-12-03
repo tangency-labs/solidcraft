@@ -2328,9 +2328,7 @@ fn row_turn(pts: &[H], h: f64) -> Option<f64> {
         let l = u.length().max(v.length()).max(d.length());
         let e1 = 4.0 * d_in * l + 3.0 * d_in * d_in + gamma(3) * l * l;
         let eta = 4.0 * l * l * e1 + 2.0 * e1 * e1 + 2.0 * gamma(3) * l * l * l * l;
-        if !(gram > eta) {
-            return None;
-        }
+        (gram > eta).then_some(())?;
         let (du, dv) = (d.dot(u), d.dot(v));
         let (a, b) = ((du * vv - dv * uv) / gram, (dv * uu - du * uv) / gram);
         let ab = eta * (1.0 + a.abs() + b.abs()) / (gram - eta) + gamma(2) * (a.abs() + b.abs());
@@ -2369,19 +2367,17 @@ fn row_turn(pts: &[H], h: f64) -> Option<f64> {
         // (`x . q = 1`), its normalised middle weight the cosine of half its angle
         let (k, cos) = (w1 / det::sqrt(w0 * w2), dot(x0, x2));
         let on = [dot(x0, x0), dot(x2, x2), dot(x1, x0), dot(x1, x2)];
-        if !(w0 > 0.0 && w1 > 0.0 && w2 > 0.0)
-            || on.iter().any(|&(at, e)| !((at - 1.0).abs() <= e))
-            || !((k * k - 0.5 * (1.0 + cos.0)).abs() <= gamma(16) * k * k + 0.5 * cos.1)
-        {
-            return None;
-        }
+        let on_circle = w0 > 0.0
+            && w1 > 0.0
+            && w2 > 0.0
+            && on.iter().all(|&(at, e)| (at - 1.0).abs() <= e)
+            && (k * k - 0.5 * (1.0 + cos.0)).abs() <= gamma(16) * k * k + 0.5 * cos.1;
+        on_circle.then_some(())?;
         // its weights positive, the arc the short way between its ends, the way the last
         // piece turns (a piece turning back, at a cusp, is no turn)
         let (p, q) = (x0.0, x2.0);
         let sin = (p[0] * q[1] - p[1] * q[0], err(x0, x2));
-        if !(sin.0 > sin.1) {
-            return None;
-        }
+        (sin.0 > sin.1).then_some(())?;
         turn += det::atan2(sin.0, cos.0);
         turn_err += sin.1 + cos.1 + gamma(4) * std::f64::consts::PI;
     }
@@ -2395,9 +2391,7 @@ fn row_turn(pts: &[H], h: f64) -> Option<f64> {
     let rho = (t_half * cx + sx) / (t_half * cx - sx);
     let r = rho / det::sqrt(a2[3] / a0[3]);
     // at or past `t` infinite (r = -1): beyond the continuation's reach
-    if !(r < -1.0) {
-        return None;
-    }
+    (r < -1.0).then_some(())?;
     Some(-h / (1.0 + r))
 }
 
