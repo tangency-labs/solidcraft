@@ -1133,7 +1133,7 @@ struct Made {
 /// entity only the turn made (a piece of an edge the turned seam split, away from the chain) is
 /// named by none, as any entity the body does not hold. `stopped` keeps what the pass whose
 /// result is given noted (the first pass's notes are dropped with it): the chain's edges and vertices, whose identities the turn keeps. Only
-/// cylinders are turned: see `chain_seams`.
+/// cylinders and spheres are turned: see `chain_seams`.
 fn pass(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1197,13 +1197,18 @@ fn pass_turning_seams(
 /// Whether `e` is how a pass fails when the rail crosses a closed face's seam in the band
 /// (solidcore#3459): insertion finds no vertex sector for the rail's piece one period off
 /// (status 1006), or a closed round's end row misses its start at the Join, which the corners
-/// step reports as "Corner Edge Computation Failure" (status 1001).
+/// step reports as "Corner Edge Computation Failure" (status 1001), or a round's end on a
+/// sphere crosses the sphere's seam, where its end curve has no one piece through both its ends
+/// ("failure to calculate intersection of fillet surface with side face", status 1001,
+/// solidcraft#25576).
 fn seam_crossing(e: &Error) -> bool {
     match e {
         Error::Status(1006) => true,
         Error::BlendFailed { status, phrase, .. } => {
             *status == 1006
-                || (*status == 1001 && phrase.contains("Corner Edge Computation Failure"))
+                || (*status == 1001
+                    && (phrase.contains("Corner Edge Computation Failure")
+                        || phrase.contains("intersection of fillet surface with side face")))
         }
         _ => false,
     }

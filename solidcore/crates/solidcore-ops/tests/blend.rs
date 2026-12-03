@@ -14058,7 +14058,7 @@ fn two_distance_and_angle_chamfers_on_revolved_plane_cone_edge() {
 
 /// SolidCraft #25576 (the case #19679 left): a sphere r 2 cut flat at z = 1.2 (its rim a circle
 /// r 1.6), a notch r 0.19 from z = -0.4 up through the rim, its axis at 1.6 (cos a, sin a), then
-/// R0.22 on the rim (every edge it is split into) and on the notch's edge on the flat, the notch
+/// R0.22 on the rim (its smooth chain: every edge it is split into) and on the notch's edge on the flat, the notch
 /// built as SolidCraft's cylinder is (its circle from 0.6131 rad). Before the notch the body is a solid of
 /// revolution about z, so where the notch lies along the rim cannot change the result: turned
 /// by t about z, the part is the first one turned by t. At a = 6.805 degrees the notch's side
@@ -14067,7 +14067,6 @@ fn two_distance_and_angle_chamfers_on_revolved_plane_cone_edge() {
 /// to 29.823861188 (0.53.0 and main 23ccfa4da2). All three build valid, to that volume and to
 /// each other's.
 #[test]
-#[ignore = "#25576: the notch beside the seam fails in the side-face intersection"]
 #[allow(clippy::disallowed_methods)] // the test's turn of the picks, not ops geometry
 fn a_cut_sphere_s_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere() {
     all_fixes();
@@ -14116,21 +14115,17 @@ fn a_cut_sphere_s_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_else
             solidcore_ops::boolean::boolean(cut, notch(axis), solidcore_ops::BooleanOp::Subtract)
                 .unwrap()
                 .unwrap();
-        // the rim, whatever edges it is split into (each one rounded, as SolidCraft's fillet
-        // takes the rim's smooth chain), and the notch's edge on the flat
-        let mut edges = vec![edge_at(&part, [pick[0], pick[1], 1.2])];
-        for k in 0..12 {
-            let phi = f64::from(k) * PI / 6.0 + 0.1;
-            let p = [1.6 * det::cos(phi), 1.6 * det::sin(phi)];
-            // clear of the notch, which spans 0.19 about its axis
-            if (p[0] - axis[0]).hypot(p[1] - axis[1]) < 0.3 {
-                continue;
-            }
-            let e = edge_at(&part, [p[0], p[1], 1.2]);
-            if !edges.contains(&e) {
-                edges.push(e);
-            }
-        }
+        // the issue's two picks, the rim's and the notch's edge on the flat, each with its smooth
+        // chain, as SolidCraft's fillet takes them: the rim is split where the sphere's seam
+        // crosses it (into a piece 0.00002 long beside the notch, before the turn)
+        let rim = at([0.0, -1.6]);
+        let picks = [
+            edge_at(&part, [rim[0], rim[1], 1.2]),
+            edge_at(&part, [pick[0], pick[1], 1.2]),
+        ];
+        let edges = tangent_chain(&part, None, &picks, &[], PI / 90.0)
+            .unwrap()
+            .members;
         blend(&part, Blend::Round, &edges, &[0.22], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("turned {turn}: {e:?}"));
         assert!(

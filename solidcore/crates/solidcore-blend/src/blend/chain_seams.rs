@@ -16,10 +16,22 @@
 //! loop to meet the chain while requiring the seam itself to stay clear of the
 //! selected edge and its vertices.
 //!
-//! Cylinders only. On a true cone or a sphere the turn builds an invalid blend where the
-//! untouched twin builds a valid one (solidcore#3459): [`turn_seam`] makes the face's UV trim
-//! curves again, and the blend's rails then carry coincident control points where the chain
-//! crosses the surface's u knot lines. Those faces keep the refusal they have without the turn.
+//! Cylinders, and spheres. On a true cone the turn builds an invalid blend where the untouched
+//! twin builds a valid one (solidcore#3459): [`turn_seam`] makes the face's UV trim curves
+//! again, and the blend's rails then carry coincident control points where the chain crosses
+//! the surface's u knot lines. Those faces keep the refusal they have without the turn.
+//!
+//! A sphere (solidcraft#25576): a cut sphere's rim rounded on to a notch whose side lies beside
+//! the sphere's seam ends the notch's round on the sphere across the seam, where the round's end
+//! curve on the sphere (the fillet surface's intersection with it) has no one piece through both
+//! its ends ("failure to calculate intersection of fillet surface with side face"). The seam
+//! meets no edge of the chain there; the edge of the sphere that meets the chain is the notch
+//! wall's, at the round's end. So a sphere is taken where its seam meets no chain edge or
+//! vertex, though its other edges may (the round ends on it), and turned about its axis into
+//! the widest gap the chain's arcs leave (the notch's), on the second pass only, as a
+//! cylinder's. Its seam is not put back after the blend ([`seams_back`] puts back cylinders):
+//! back at the old ruling it would cross the round's end again, as [`crate::blend::seam_pieces`]
+//! leaves its turns.
 //!
 //! | Rust                      | What                                                       |
 //! |---------------------------|------------------------------------------------------------|
@@ -149,7 +161,8 @@ fn chain_seam_turns(
         let Some(was) = b.face(f)?.surface.clone() else {
             continue;
         };
-        if !matches!(was.kind(), SurfaceKind::Cone(c) if c.is_cylinder()) {
+        let sphere = matches!(was.kind(), SurfaceKind::Sphere(_));
+        if !sphere && !matches!(was.kind(), SurfaceKind::Cone(c) if c.is_cylinder()) {
             continue;
         }
         let mut seamed = false;
@@ -171,7 +184,9 @@ fn chain_seam_turns(
             seam_meets |= seam && touches_chain;
             meets |= !selected && touches_chain;
         }
-        if !seamed || seam_meets || (meets && !include_end_boundaries) {
+        // (#25576) a round may end on a sphere beside its seam: an edge of the sphere off the
+        // chain meets the chain there, the seam itself does not
+        if !seamed || seam_meets || (meets && !include_end_boundaries && !sphere) {
             continue;
         }
         let mut on: Vec<EdgeId> = Vec::new();
@@ -190,10 +205,10 @@ fn chain_seam_turns(
         };
         // [`seams_back`] finds the turned faces by their turned surface: no other face, before
         // or turned, may already lie on it
-        let key = cylinder_placed(&turned);
-        let mut taken = turns.iter().any(|(_, t)| cylinder_placed(&t.turned) == key);
+        let key = turned_placed(&turned);
+        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
         for &g in b.face_list() {
-            taken |= g != f && b.face(g)?.surface.as_ref().and_then(cylinder_placed) == key;
+            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
         }
         if taken {
             continue;
@@ -282,6 +297,15 @@ pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result
         }
     }
     Ok(())
+}
+
+/// A turned surface's placement and radius, a cylinder's ([`cylinder_placed`]) or a sphere's: no
+/// other face may already lie on a surface a face is turned onto.
+fn turned_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
+    match s.kind() {
+        SurfaceKind::Sphere(sphere) => Some((*sphere.base().position(), sphere.radius().to_bits())),
+        _ => cylinder_placed(s),
+    }
 }
 
 /// A cylinder's placement and radius, the key [`seams_back`] finds a turned cylinder's faces by.
