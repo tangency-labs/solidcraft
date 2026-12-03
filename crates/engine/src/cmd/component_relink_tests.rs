@@ -1972,6 +1972,38 @@ fn linked_configurations_follow_a_source_rebuilt_by_the_same_steps() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A row undone and made again under the same name lands on the same id and gets the same
+/// identity, as it does when the design is built again by the same steps (#24267): Update Links
+/// follows it and its values.
+#[test]
+fn linked_configurations_follow_a_row_made_again_under_the_same_name_after_undo() {
+    let dir = folder("configuration-undo-same-name");
+    let file = dir.join("family.sc");
+    let (mut source, _, _) = configured_part(&file);
+    run(&mut source, "config.row", json!({"name": "Extra", "values": {"L": "35 mm"}}));
+    let row = source.doc.configs.rows.iter().find(|r| r.name == "Extra").unwrap().id;
+    run(&mut source, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": row}));
+    let component = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    let identity = s.doc.links[&component].configuration_identity;
+    assert!(identity.is_some());
+    assert_variant_length(&mut s, occurrence, 35.0);
+
+    run(&mut source, "edit.undo", json!({}));
+    assert!(source.doc.configs.rows.iter().all(|r| r.name != "Extra"));
+    run(&mut source, "config.row", json!({"name": "Extra", "values": {"L": "40 mm"}}));
+    let again = source.doc.configs.rows.iter().find(|r| r.name == "Extra").unwrap().id;
+    assert_eq!(again, row, "the source counter rewound with undo");
+    assert_eq!(source.doc.configs.row_identity(row), identity);
+    run(&mut source, "file.save", json!({"path": file}));
+    run(&mut s, "component.update_links", json!({"component": component}));
+    assert_variant_length(&mut s, occurrence, 40.0);
+    assert_eq!(s.doc.links[&component].configuration_identity, identity);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
     for legacy in [false, true] {

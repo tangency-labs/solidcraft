@@ -57,8 +57,10 @@ pub struct ConfigRow {
 pub struct ConfigTable {
     pub columns: Vec<Column>,
     pub rows: Vec<ConfigRow>,
-    /// Creation identities for rows made by this version. Unlike the numeric row id, a new
-    /// identity is not reused after undo. Legacy rows have no entry and keep that absence.
+    /// Creation identities for rows made by this version, seeded from the row id and the name the
+    /// row is made with. A row made again on the same id under the same name, after undo or by
+    /// building the design again, gets the same identity; under another name it gets another.
+    /// Legacy rows have no entry and keep that absence.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub row_identities: BTreeMap<u64, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
