@@ -81,6 +81,11 @@ fn pin() -> Body {
 /// The index of the edge of `b` nearest `p`, which lies within 1e-6 of it: the opening is the
 /// two cylinders' intersection curve, which the edge holds within its tolerance.
 fn edge_near(b: &Body, p: [f64; 3]) -> usize {
+    edge_within(b, p, 1e-6)
+}
+
+/// The index of the edge of `b` nearest `p`, which lies within `tol` of it.
+fn edge_within(b: &Body, p: [f64; 3], tol: f64) -> usize {
     let (k, brep) = kernel_copy(b);
     let q = solidcore::Vec3::new(p[0], p[1], p[2]);
     let distances: Vec<f64> = brep
@@ -98,13 +103,17 @@ fn edge_near(b: &Body, p: [f64; 3]) -> usize {
         .enumerate()
         .min_by(|a, z| a.1.total_cmp(z.1))
         .unwrap();
-    assert!(*d < 1e-6, "no edge through {p:?}: the nearest is {d} off");
+    assert!(*d < tol, "no edge through {p:?}: the nearest is {d} off");
     i
 }
 
 /// `kind` of `size` on the edge of `b` through `at`: its volume and its face count.
 fn blended(b: &Body, kind: Blend, size: f64, at: [f64; 3]) -> Result<(f64, usize), String> {
-    let e = edge_near(b, at);
+    blended_edge(b, kind, size, edge_near(b, at))
+}
+
+/// `kind` of `size` on edge `e` of `b`: its volume and its face count.
+fn blended_edge(b: &Body, kind: Blend, size: f64, e: usize) -> Result<(f64, usize), String> {
     blend(b, kind, &[e], &[size], &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
     b.check_solid().map_err(|e| format!("{e:?}"))?;
     if !b.check(CheckLevel::All).unwrap().is_valid() {
@@ -450,4 +459,112 @@ fn a_swept_cut_rounds_at_the_cylinder_seam() {
         }
         assert!(stock_seams > 0, "stock seam at {seam}°");
     }
+}
+
+/// A cylinder r 15 along X (x -30 to 30), its seam at `xseam` degrees about X from +Y toward
+/// +Z, joined with a cylinder r 10 along Z (z -30 to 30), its seam at `zseam` degrees about Z
+/// from +X. The two intersection curves are mirror images under z -> -z. The X seam at 90
+/// crosses the top one at (+-10, 0, 15) and splits it in two, at -90 the bottom one, at 0
+/// neither; the Z seam puts each curve's vertex at its angle (#25530).
+fn crossed_cylinders(xseam: f64, zseam: f64) -> Body {
+    let x = make_cylinder([0.0; 3], 15.0, 60.0).unwrap();
+    let turn = (xseam + 90.0 - seam_angle(&x)).to_radians();
+    let spin = rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap();
+    let lay = rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap();
+    let map = then(
+        &then(&spin, &lay).unwrap(),
+        &translation([-30.0, 0.0, 0.0]).unwrap(),
+    )
+    .unwrap();
+    x.transform(&map).unwrap();
+    let z = make_cylinder([0.0, 0.0, -30.0], 10.0, 60.0).unwrap();
+    let spin = (zseam - seam_angle(&z)).to_radians();
+    z.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], spin).unwrap())
+        .unwrap();
+    boolean(x, z, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// A blend of the cylinders' intersection curve is the same solid wherever either cylinder's
+/// seam lies: across the curve, splitting it in two, or at another point of it (#25530: a
+/// chamfer 1 across the X seam, or with the Z seam at 90 or 45, added 84.48 or 33.82 mm3
+/// against 16.92, a valid body). Each piece the seams' vertices cut the curve into takes a blend
+/// face, as a round's does.
+#[test]
+fn a_blend_across_the_other_cylinders_seam_equals_its_twin() {
+    all_fixes();
+    // the curves' points at 20 degrees about Z, off every seam placed below
+    let (c, s) = (
+        10.0 * 20f64.to_radians().cos(),
+        10.0 * 20f64.to_radians().sin(),
+    );
+    let h = (225.0 - s * s).sqrt();
+    let (top, bottom) = ([c, s, h], [c, s, -h]);
+    for (kind, size) in [(Blend::Chamfer, 1.0), (Blend::Round, 1.0)] {
+        let plain = crossed_cylinders(0.0, 0.0);
+        let given = volume(&plain);
+        // the intersection curves are fitted: their edges hold the exact curve within 1e-5
+        let reference = blended_edge(&plain, kind, size, edge_within(&plain, top, 1e-5))
+            .unwrap_or_else(|e| panic!("{kind:?} with the seams off the curves' middles: {e}"));
+        let mut failed = Vec::new();
+        // `more`: the pieces the seams' vertices add to the curve, a blend face each, as the
+        // round's are today (deliberately exact: a change in that is to be seen)
+        for (xseam, zseam, at, more) in [
+            (0.0, 0.0, bottom, 0),
+            (90.0, 0.0, top, 1),
+            (90.0, 0.0, bottom, 0),
+            (-90.0, 0.0, bottom, 1),
+            (-90.0, 0.0, top, 0),
+            (0.0, 90.0, top, 0),
+            (0.0, 45.0, bottom, 0),
+            (90.0, 45.0, top, 2),
+        ] {
+            let b = crossed_cylinders(xseam, zseam);
+            let faces = reference.1 + more;
+            match blended_edge(&b, kind, size, edge_within(&b, at, 1e-5)) {
+                Ok(got) if rel(got.0, reference.0) < 1e-7 && got.1 == faces => {}
+                Ok(got) => failed.push(format!(
+                    "seams {xseam}, {zseam} at z {:.3}: added {:.4} with {} faces against {:.4} with {faces}",
+                    at[2],
+                    got.0 - given,
+                    got.1,
+                    reference.0 - given,
+                )),
+                Err(e) => failed.push(format!("seams {xseam}, {zseam} at z {:.3}: {e}", at[2])),
+            }
+        }
+        assert!(failed.is_empty(), "{kind:?}: {failed:#?}");
+    }
+}
+
+/// The station where the faces' wedge is narrowest along a curve whose wedge varies: with the
+/// Z seam at 90 the top curve's middle is at (0, -10, 11.18), where the faces open to 131.8
+/// degrees, and the station is where they meet square, at (+-10, 0, 15) (#25530).
+#[test]
+fn the_narrowest_wedge_of_the_crossing_curve_is_off_its_middle() {
+    use solidcore::blend::chamfer_side::{narrowest_wedge_station, wedge_at_middle};
+    all_fixes();
+    let b = crossed_cylinders(0.0, 90.0);
+    let (c, s) = (
+        10.0 * 20f64.to_radians().cos(),
+        10.0 * 20f64.to_radians().sin(),
+    );
+    let i = edge_within(&b, [c, s, (225.0 - s * s).sqrt()], 1e-5);
+    let (k, mut brep) = kernel_copy(&b);
+    let e = brep.edge_list()[i];
+    let middle = wedge_at_middle(&k, &mut brep, e).unwrap().to_degrees();
+    // the outward normals there are 48.19 degrees apart (the faces open to 131.81), not square
+    assert!(
+        (middle - 90.0).abs() > 30.0,
+        "the middle's normals {middle}"
+    );
+    let t = narrowest_wedge_station(&k, &mut brep, e, 1e-9).unwrap();
+    let p = edge::curve(&brep, e)
+        .unwrap()
+        .unwrap()
+        .evaluate_point(&k, t)
+        .unwrap();
+    assert!(
+        (p.x.abs() - 10.0).abs() < 1e-3 && p.y.abs() < 1e-3 && (p.z - 15.0).abs() < 1e-3,
+        "the station {p:?}"
+    );
 }
