@@ -43,7 +43,9 @@ pub struct MeshRepaired {
     pub holes_filled: usize,
     /// Triangles the fills added.
     pub triangles_added: usize,
-    /// Triangles taken out: given twice, fins, flaps off edges of more than two, loose debris.
+    /// Triangles taken out: given twice, fins, flaps off edges of more than two, loose debris,
+    /// slivers, and those a collapse, a merge or a fold laid flat leaves without area. A triangle
+    /// split in two is not counted.
     pub triangles_removed: usize,
     /// Edges still of one triangle: none when the mesh is closed.
     pub open_edges: usize,
@@ -66,10 +68,13 @@ pub trait Meshes: Backend {
     /// `triangles` over `positions` rebuilt as a solid within `tolerance` (mm), keeping its facets
     /// where no analytic form is certified. Source normals and display settings are not used.
     fn reconstruct_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshRebuilt, MeshRefused>;
-    /// `triangles` over `positions` repaired without moving them: corners a hair apart made one,
-    /// doubled facets and fins taken out, faces that meet part way along an edge split there,
-    /// edges of more than two facets left with two, every sheet turned one way and outward,
-    /// holes filled over their own corners, loose debris taken out. A mesh that cannot be closed
-    /// comes back as far as it got, its open and crowded edges counted.
+    /// `triangles` over `positions` repaired keeping its shape: corners within a micrometre made
+    /// one, doubled facets and fins taken out, faces that meet part way along an edge split
+    /// there, edges of more than two facets left with two, every sheet turned one way, holes
+    /// filled over their own corners, loose debris and slivers taken out, and folds in one plane
+    /// laid flat. `positions` keep their places, but a repaired triangle may use another corner
+    /// in place of one within 10 µm of it: the short edge of a needle is collapsed, and corners
+    /// crowded round a fold are made one. A closed result faces out of its material. A mesh that
+    /// cannot be closed comes back as far as it got, its open and crowded edges counted.
     fn repair_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<MeshRepaired, MeshRefused>;
 }

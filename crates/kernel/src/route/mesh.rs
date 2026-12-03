@@ -26,7 +26,8 @@ pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f
     }
 }
 
-/// `triangles` over `positions` repaired without moving them, toward a closed mesh that
+/// `triangles` over `positions` repaired keeping its shape (no corner taken more than 10 µm
+/// from where it was), toward a closed mesh that
 /// [`reconstruct_mesh`] takes: see [`Meshes::repair_mesh`].
 ///
 /// # Errors

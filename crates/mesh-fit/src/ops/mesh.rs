@@ -63,7 +63,8 @@ pub struct MeshRepair {
 }
 
 /// Repair a damaged source mesh (holes, flipped, doubled and stray facets, corners a hair apart,
-/// edges of more than two facets) without moving it, under the current cooperative
+/// edges of more than two facets, slivers, folds) keeping its shape (no triangle uses a corner
+/// more than 10 µm from where its own was), under the current cooperative
 /// cancellation context: `solidcore_ops::faceted_exchange::repair`. A mesh it cannot close comes
 /// back as far as it got; its report counts what is still open.
 ///

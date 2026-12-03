@@ -23052,7 +23052,15 @@ fn eval_finger_joint(
 /// A mesh repaired for Convert Mesh's Repair option, refused with what is still wrong when the
 /// repair cannot close it.
 fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<kernel::mesh::MeshRepaired> {
-    let repaired = kernel::mesh::repair_mesh(positions, triangles).map_err(|error| DocError::Invalid(error.to_string()))?;
+    // A cancelled repair stays a cancelled kernel step (the words of the kernel's own), not a
+    // refusal of the mesh.
+    let repaired = kernel::mesh::repair_mesh(positions, triangles).map_err(|error| {
+        if kernel::watch::cancelled() || crate::progress::cancelled() {
+            DocError::Kernel(kernel::KernelError::Failed("mesh repair cancelled".into()))
+        } else {
+            DocError::Invalid(error.to_string())
+        }
+    })?;
     if !repaired.closed() {
         return Err(DocError::Invalid(format!(
             "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left",

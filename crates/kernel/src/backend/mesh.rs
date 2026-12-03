@@ -26,7 +26,7 @@ impl Meshes for Solidcore {
             triangles,
             holes_filled: r.holes_filled,
             triangles_added: r.triangles_added,
-            triangles_removed: (r.triangles_before + r.triangles_added).saturating_sub(r.triangles_after),
+            triangles_removed: r.triangles_removed,
             open_edges: r.open_edges,
             crowded_edges: r.crowded_edges,
         })

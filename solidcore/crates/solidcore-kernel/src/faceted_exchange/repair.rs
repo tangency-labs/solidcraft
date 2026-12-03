@@ -111,6 +111,10 @@ pub struct RepairReport {
     pub triangles_added: usize,
     /// Loose open pieces taken out.
     pub pieces_removed: usize,
+    /// Triangles of the mesh taken out: doubled, unhooked, of loose pieces, slivers, and those a
+    /// collapse, a merge or a fold laid flat leaves without area or room. Triangles split in two
+    /// are not counted, nor fills undone before they were kept.
+    pub triangles_removed: usize,
     /// Slivers (facets thinner than [`SLIVER`]) taken out in step 6.
     pub slivers_removed: usize,
     /// Places where the surface folded back on itself in one plane, laid flat in step 6.
@@ -191,12 +195,22 @@ pub fn repair(
     // micrometres; those near each other are made one, and the mesh goes through a pass again,
     // which puts right what the merge leaves (facets given twice, edges of more than two).
     for _ in 1..MOST_PASSES {
-        let merged = merge_crowded_folds(&points, &mut tris);
+        let (tris_before, report_before) = (tris.clone(), report.clone());
+        let merged = merge_crowded_folds(&points, &mut tris, &mut report.triangles_removed);
         if merged == 0 {
             break;
         }
         report.corners_merged += merged;
-        one_pass(&points, &mut tris, &mut report, &stop)?;
+        match one_pass(&points, &mut tris, &mut report, &stop) {
+            Ok(()) => {}
+            // The whole mesh was one fold (a solid of next to no thickness): merging its corners
+            // leaves nothing, so the merge is undone and the mesh kept as the last pass left it.
+            Err(RepairError::Invalid) => {
+                (tris, report) = (tris_before, report_before);
+                break;
+            }
+            Err(other) => return Err(other),
+        }
     }
 
     // 7. Every shell facing out.
@@ -223,7 +237,9 @@ fn one_pass(
     report: &mut RepairReport,
     stop: &dyn Fn() -> Result<(), RepairError>,
 ) -> Result<(), RepairError> {
-    report.facets_doubled += drop_doubles(tris);
+    let doubled = drop_doubles(tris);
+    report.facets_doubled += doubled;
+    report.triangles_removed += doubled;
     if tris.is_empty() {
         return Err(RepairError::Invalid);
     }
@@ -242,6 +258,7 @@ fn one_pass(
     stop()?;
     let unhooked = untangle(points, tris);
     report.facets_unhooked += unhooked;
+    report.triangles_removed += unhooked;
     if unhooked > 0 {
         difference::orient(points, tris).map_err(|_| RepairError::Invalid)?;
     }
@@ -283,16 +300,18 @@ fn one_pass(
 
     // 5. Loose debris.
     stop()?;
+    let before = tris.len();
     report.pieces_removed += remove_debris(points, tris);
+    report.triangles_removed += before - tris.len();
 
     // 6. Slivers taken out and folds laid flat, so that the solid built on the mesh passes its
     // checks.
     stop()?;
-    report.slivers_removed += remove_slivers(points, tris);
-    let laid = unfold(points, tris);
+    report.slivers_removed += remove_slivers(points, tris, &mut report.triangles_removed);
+    let laid = unfold(points, tris, &mut report.triangles_removed);
     report.folds_laid_flat += laid;
     if laid > 0 {
-        report.slivers_removed += remove_slivers(points, tris);
+        report.slivers_removed += remove_slivers(points, tris, &mut report.triangles_removed);
     }
     Ok(())
 }
@@ -307,7 +326,7 @@ const MOST_FOLD_CORNERS: usize = 4096;
 /// corner becomes the first (by number) within that distance, so none moves farther. Such folds
 /// are corners crowded within micrometres whose facets overlap (#25209); no corner elsewhere
 /// moves. Returns how many corners were merged.
-fn merge_crowded_folds(points: &[V3], tris: &mut Vec<Tri>) -> usize {
+fn merge_crowded_folds(points: &[V3], tris: &mut Vec<Tri>, dropped: &mut usize) -> usize {
     let mut along: HashMap<(u32, u32), usize> = HashMap::new();
     for (i, t) in tris.iter().enumerate() {
         for (a, b) in sides(*t) {
@@ -385,7 +404,9 @@ fn merge_crowded_folds(points: &[V3], tris: &mut Vec<Tri>) -> usize {
             }
         }
     }
+    let before = tris.len();
     tris.retain(|[a, b, c]| a != b && b != c && c != a);
+    *dropped += before - tris.len();
     into.len()
 }
 
@@ -476,7 +497,21 @@ fn untangle(points: &[V3], tris: &mut Vec<Tri>) -> usize {
             .filter(|(a, b)| on.get(&key(*a, *b)).is_some_and(|f| f.len() == 2))
             .count()
     };
-    let normal = |t: Tri| unit(area_vector(points, t[0], t[1], t[2]));
+    // Each facet's ordinary edges and normal, worked out once.
+    let scored: HashMap<usize, (usize, Option<V3>)> = on
+        .values()
+        .filter(|facets| facets.len() > 2)
+        .flatten()
+        .filter_map(|f| {
+            let t = *tris.get(*f)?;
+            Some((
+                *f,
+                (ordinary(t), unit(area_vector(points, t[0], t[1], t[2]))),
+            ))
+        })
+        .collect();
+    let score = |f: usize| scored.get(&f).copied().unwrap_or((0, None));
+    let mut budget = MOST_PAIRS;
     let mut gone: BTreeSet<usize> = BTreeSet::new();
     for (&(a, b), facets) in &on {
         let live: Vec<usize> = facets
@@ -488,16 +523,24 @@ fn untangle(points: &[V3], tris: &mut Vec<Tri>) -> usize {
             continue;
         }
         let runs = |f: usize| tris.get(f).is_some_and(|t| sides(*t).contains(&(a, b)));
-        let (forth, back): (Vec<usize>, Vec<usize>) = live.iter().partition(|f| runs(**f));
+        let (mut forth, mut back): (Vec<usize>, Vec<usize>) = live.iter().partition(|f| runs(**f));
+        // Past the budget, only the best held facets each way are paired: the most held pair is
+        // among them, and only its bend is chosen among fewer.
+        if forth.len().saturating_mul(back.len()) > budget {
+            let side = budget.isqrt().max(MOST_SIDE_LEFT);
+            for list in [&mut forth, &mut back] {
+                list.sort_by_key(|f| (std::cmp::Reverse(score(*f).0), *f));
+                list.truncate(side);
+            }
+        }
+        budget = budget.saturating_sub(forth.len().saturating_mul(back.len()));
         // (held, -bend, first, second): the best pair has the most ordinary edges, then bends least.
         let mut best: Option<(usize, f64, usize, usize)> = None;
         for &f in &forth {
             for &g in &back {
-                let (Some(&tf), Some(&tg)) = (tris.get(f), tris.get(g)) else {
-                    continue;
-                };
-                let held = ordinary(tf) + ordinary(tg);
-                let bent = bend(normal(tf), normal(tg));
+                let ((hf, nf), (hg, ng)) = (score(f), score(g));
+                let held = hf + hg;
+                let bent = bend(nf, ng);
                 let better = match best {
                     None => true,
                     Some((h, b, _, _)) => held > h || (held == h && bent < b),
@@ -514,7 +557,7 @@ fn untangle(points: &[V3], tris: &mut Vec<Tri>) -> usize {
             let one = live
                 .iter()
                 .copied()
-                .max_by_key(|f| tris.get(*f).map_or(0, |t| ordinary(*t)))
+                .max_by_key(|f| (score(*f).0, std::cmp::Reverse(*f)))
                 .unwrap_or(0);
             [one, one]
         };
@@ -531,6 +574,12 @@ fn untangle(points: &[V3], tris: &mut Vec<Tri>) -> usize {
     });
     gone.len()
 }
+
+/// Most facet pairs [`untangle`] weighs over the whole mesh; past it, an edge pairs only its
+/// best held facets each way.
+const MOST_PAIRS: usize = 4_000_000;
+/// Facets each way an edge still pairs once the budget is spent.
+const MOST_SIDE_LEFT: usize = 8;
 
 /// Most grid cells one open edge is looked up in; a longer edge is checked against every open
 /// corner.
@@ -758,7 +807,7 @@ fn fill_holes(
                 .into_iter()
                 .collect(),
             n if n <= MOST_OPTIMAL => least_bending(points, &hole, &rim, &uses, work)?,
-            _ => by_ears(points, &hole, &uses),
+            _ => by_ears(points, &hole, &uses, work, stop)?,
         };
         if !fill.is_empty() && !fill.iter().any(|t| existing.contains(&sorted(*t))) {
             filled.push(fill);
@@ -819,9 +868,13 @@ struct Weight {
     area: f64,
 }
 
+/// Two bends (radians) closer than this weigh the same.
+const SAME_BEND: f64 = 1e-9;
+/// The bend a chord along an edge the mesh has counts as: more than any facet can bend (π).
+const CROSSING: f64 = 2.0 * std::f64::consts::PI;
+
 impl Weight {
     fn less(self, other: Self) -> bool {
-        const SAME_BEND: f64 = 1e-9;
         if (self.bend - other.bend).abs() > SAME_BEND {
             self.bend < other.bend
         } else {
@@ -886,7 +939,7 @@ fn least_bending(
                     || (k > m + 1 && taken(m, k))
                     || (span < n - 1 && taken(i, k));
                 if crossing {
-                    bent = 2.0 * std::f64::consts::PI;
+                    bent = CROSSING;
                 } else if own.is_none() {
                     // A facet of no area is the worst choice, taken only when nothing else fits.
                     bent = std::f64::consts::PI;
@@ -915,6 +968,14 @@ fn least_bending(
             }
         }
     }
+    // Every fill of this rim lays a chord on an edge the mesh has: it would cross the mesh there
+    // and give that edge a third facet, so the hole stays open.
+    if weight
+        .get(at(0, n - 1))
+        .is_none_or(|w| w.bend >= CROSSING - SAME_BEND)
+    {
+        return Ok(Vec::new());
+    }
     let mut fill = Vec::new();
     let mut spans = vec![(0, n - 1)];
     while let Some((i, k)) = spans.pop() {
@@ -934,20 +995,67 @@ fn least_bending(
     Ok(fill)
 }
 
-/// A large hole's loop of corners filled one ear at a time: the corner where the rim turns most
-/// sharply is cut off with the triangle over it and its two neighbours, until three are left.
-fn by_ears(points: &[V3], hole: &[u32], edges: &HashMap<(u32, u32), u32>) -> Vec<Tri> {
+/// A large hole's loop of corners filled one ear at a time: of the corners where the rim turns
+/// inward (seen along the hole's mean normal), with no other corner of the rim in their ear and
+/// no edge of the mesh along its new side, the one where the rim turns most sharply is cut off
+/// with the triangle over it and its two neighbours, until three are left. Only corners where the
+/// rim turns back can lie in an ear, so only they are looked at. A rim that runs out of such ears
+/// (it folds over itself, or every ear would cross the mesh) is left open. The checks are charged
+/// to `work`, against [`MOST_FILL_WORK`].
+fn by_ears(
+    points: &[V3],
+    hole: &[u32],
+    edges: &HashMap<(u32, u32), u32>,
+    work: &mut u64,
+    stop: &dyn Fn() -> Result<(), RepairError>,
+) -> Result<Vec<Tri>, RepairError> {
     let n = hole.len();
     let corner = |i: usize| hole.get(i).copied().unwrap_or(0);
+    let Some(at) = hole
+        .iter()
+        .map(|c| points.get(*c as usize).copied())
+        .collect::<Option<Vec<V3>>>()
+    else {
+        return Ok(Vec::new());
+    };
+    let point = |i: usize| at.get(i).copied().unwrap_or([0.0; 3]);
+    // The hole's mean normal (its vector area), and the rim seen along it.
+    let mut total = [0.0; 3];
+    for i in 0..n {
+        let next = if i + 1 == n { 0 } else { i + 1 };
+        let c = cross(point(i), point(next));
+        total = [total[0] + c[0], total[1] + c[1], total[2] + c[2]];
+    }
+    let Some(normal) = unit(total) else {
+        return Ok(Vec::new());
+    };
+    let axis = if normal[0].abs() < 0.6 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let Some(u) = unit(cross(axis, normal)) else {
+        return Ok(Vec::new());
+    };
+    let v = cross(normal, u);
+    let flat: Vec<[f64; 2]> = at.iter().map(|p| [dot(*p, u), dot(*p, v)]).collect();
+    let q = |i: usize| flat.get(i).copied().unwrap_or([0.0; 2]);
+    let twice = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    // Turns under this (twice an area, mm²) are straight: a corner there is no ear.
+    let tiny = {
+        let mut low = [f64::INFINITY; 2];
+        let mut high = [f64::NEG_INFINITY; 2];
+        for p in &flat {
+            low = [low[0].min(p[0]), low[1].min(p[1])];
+            high = [high[0].max(p[0]), high[1].max(p[1])];
+        }
+        let size = (high[0] - low[0]).max(high[1] - low[1]);
+        (size * size * 1e-12).max(f64::MIN_POSITIVE)
+    };
     let angle = |a: usize, b: usize, c: usize| {
-        let (Some(&pa), Some(&pb), Some(&pc)) = (
-            points.get(corner(a) as usize),
-            points.get(corner(b) as usize),
-            points.get(corner(c) as usize),
-        ) else {
-            return std::f64::consts::PI;
-        };
-        let (u, v) = (sub(pa, pb), sub(pc, pb));
+        let (u, v) = (sub(point(a), point(b)), sub(point(c), point(b)));
         let lengths = (dot(u, u) * dot(v, v)).sqrt();
         if lengths <= 0.0 {
             std::f64::consts::PI
@@ -960,46 +1068,107 @@ fn by_ears(points: &[V3], hole: &[u32], edges: &HashMap<(u32, u32), u32>) -> Vec
         .map(|i| if i == 0 { n.saturating_sub(1) } else { i - 1 })
         .collect();
     let mut after: Vec<usize> = (0..n).map(|i| if i + 1 == n { 0 } else { i + 1 }).collect();
-    let mut on: Vec<bool> = vec![true; n];
-    let mut fill = Vec::new();
-    // Each ear takes one corner off the ring, until three are left.
-    for _ in 3..n {
-        let sharpest = (0..n)
-            .filter(|i| on.get(*i).copied().unwrap_or(false))
-            .map(|i| {
-                let (b, a) = (
-                    before.get(i).copied().unwrap_or(i),
-                    after.get(i).copied().unwrap_or(i),
-                );
-                // An ear whose new edge the mesh has already would cross it: taken last.
-                let crossing = edges.contains_key(&key(corner(b), corner(a)));
-                (angle(b, i, a) + if crossing { 4.0 } else { 0.0 }, i)
-            })
-            .min_by(|x, y| x.0.total_cmp(&y.0))
-            .map(|(_, i)| i);
-        let Some(ear) = sharpest else { break };
-        let (b, a) = (
-            before.get(ear).copied().unwrap_or(ear),
-            after.get(ear).copied().unwrap_or(ear),
-        );
-        fill.push([corner(b), corner(ear), corner(a)]);
-        if let Some(slot) = on.get_mut(ear) {
-            *slot = false;
+    let around = |i: usize, before: &[usize], after: &[usize]| {
+        (
+            before.get(i).copied().unwrap_or(i),
+            after.get(i).copied().unwrap_or(i),
+        )
+    };
+    // Corners where the rim does not turn inward: only they can lie in an ear.
+    let mut back: BTreeSet<usize> = (0..n)
+        .filter(|i| {
+            let (b, a) = around(*i, &before, &after);
+            twice(q(b), q(*i), q(a)) <= tiny
+        })
+        .collect();
+    // The angle of corner `i` as an ear, if it is one.
+    let ear =
+        |i: usize, before: &[usize], after: &[usize], back: &BTreeSet<usize>, work: &mut u64| {
+            let (b, a) = around(i, before, after);
+            let (pb, pi, pa) = (q(b), q(i), q(a));
+            if twice(pb, pi, pa) <= tiny || edges.contains_key(&key(corner(b), corner(a))) {
+                return None;
+            }
+            *work = work.saturating_add(back.len() as u64 + 1);
+            let blocked = back.iter().any(|m| {
+                *m != b
+                    && *m != a
+                    && *m != i
+                    && twice(pb, pi, q(*m)) >= 0.0
+                    && twice(pi, pa, q(*m)) >= 0.0
+                    && twice(pa, pb, q(*m)) >= 0.0
+            });
+            (!blocked).then(|| angle(b, i, a))
+        };
+    // Ears by angle (an angle in [0, π] orders as its bits do), then corner.
+    let mut ears: BTreeSet<(u64, usize)> = BTreeSet::new();
+    let mut ear_of: Vec<Option<u64>> = vec![None; n];
+    for i in 0..n {
+        if let Some(angle) = ear(i, &before, &after, &back, work) {
+            ears.insert((angle.to_bits(), i));
+            if let Some(slot) = ear_of.get_mut(i) {
+                *slot = Some(angle.to_bits());
+            }
         }
+    }
+    if *work > MOST_FILL_WORK {
+        return Err(RepairError::Limit);
+    }
+    let mut left = n;
+    // A corner still on the ring, where the last three are read from.
+    let mut on_ring = 0;
+    let mut fill = Vec::new();
+    while left > 3 {
+        if fill.len() % 1024 == 0 {
+            stop()?;
+        }
+        let Some((_, tip)) = ears.pop_first() else {
+            return Ok(Vec::new());
+        };
+        if let Some(slot) = ear_of.get_mut(tip) {
+            *slot = None;
+        }
+        let (b, a) = around(tip, &before, &after);
+        fill.push([corner(b), corner(tip), corner(a)]);
+        left -= 1;
+        on_ring = b;
+        back.remove(&tip);
         if let Some(slot) = after.get_mut(b) {
             *slot = a;
         }
         if let Some(slot) = before.get_mut(a) {
             *slot = b;
         }
+        // The tip's neighbours have a new corner next to them: whether they turn inward, and
+        // are ears, is worked out again.
+        for c in [b, a] {
+            let (cb, ca) = around(c, &before, &after);
+            if twice(q(cb), q(c), q(ca)) > tiny {
+                back.remove(&c);
+            } else {
+                back.insert(c);
+            }
+            if let Some(old) = ear_of.get(c).copied().flatten() {
+                ears.remove(&(old, c));
+            }
+            let now = ear(c, &before, &after, &back, work).map(f64::to_bits);
+            if let Some(bits) = now {
+                ears.insert((bits, c));
+            }
+            if let Some(slot) = ear_of.get_mut(c) {
+                *slot = now;
+            }
+        }
+        if *work > MOST_FILL_WORK {
+            return Err(RepairError::Limit);
+        }
     }
-    let last: Vec<usize> = (0..n)
-        .filter(|i| on.get(*i).copied().unwrap_or(false))
-        .collect();
-    if let [x, y, z] = last[..] {
-        fill.push([corner(x), corner(y), corner(z)]);
+    let (x, z) = around(on_ring, &before, &after);
+    if twice(q(x), q(on_ring), q(z)) <= tiny {
+        return Ok(Vec::new());
     }
-    fill
+    fill.push([corner(x), corner(on_ring), corner(z)]);
+    Ok(fill)
 }
 
 /// The group `i` is in: the index its chain of parents ends at (union–find).
@@ -1045,6 +1214,17 @@ struct Piece {
     volume: f64,
     open: bool,
     origin: Option<V3>,
+    /// The piece's bounding box, over the corners its triangles use.
+    low: V3,
+    high: V3,
+}
+
+impl Piece {
+    /// The diagonal of the piece's bounding box (mm).
+    fn size(&self) -> f64 {
+        let d = sub(self.high, self.low);
+        dot(d, d).sqrt()
+    }
 }
 
 fn measure(points: &[V3], tris: &[Tri], piece: &[usize]) -> BTreeMap<usize, Piece> {
@@ -1055,6 +1235,21 @@ fn measure(points: &[V3], tris: &[Tri], piece: &[usize]) -> BTreeMap<usize, Piec
         let [Some(&a), Some(&b), Some(&c)] = t.map(|i| points.get(i as usize)) else {
             continue;
         };
+        if entry.origin.is_none() {
+            (entry.low, entry.high) = (a, a);
+        }
+        for p in [a, b, c] {
+            entry.low = [
+                entry.low[0].min(p[0]),
+                entry.low[1].min(p[1]),
+                entry.low[2].min(p[2]),
+            ];
+            entry.high = [
+                entry.high[0].max(p[0]),
+                entry.high[1].max(p[1]),
+                entry.high[2].max(p[2]),
+            ];
+        }
         let o = *entry.origin.get_or_insert(a);
         let n = cross(sub(b, a), sub(c, a));
         entry.area += dot(n, n).sqrt() / 2.0;
@@ -1067,25 +1262,9 @@ fn measure(points: &[V3], tris: &[Tri], piece: &[usize]) -> BTreeMap<usize, Piec
 }
 
 /// Which triangles are in a piece that encloses next to nothing: a surface folded onto itself,
-/// its mean thickness (three times its volume over its area) under a millionth of the mesh's
-/// size.
+/// its mean thickness (three times its volume over its area) under a millionth of the piece's own
+/// size (the diagonal of the corners it uses, so corners no triangle uses play no part).
 fn flat_pieces(points: &[V3], tris: &[Tri]) -> Vec<bool> {
-    let size = {
-        let mut low = [f64::INFINITY; 3];
-        let mut high = [f64::NEG_INFINITY; 3];
-        for p in points {
-            for axis in 0..3 {
-                if let (Some(l), Some(h), Some(c)) =
-                    (low.get_mut(axis), high.get_mut(axis), p.get(axis))
-                {
-                    *l = l.min(*c);
-                    *h = h.max(*c);
-                }
-            }
-        }
-        let d = sub(high, low);
-        dot(d, d).sqrt()
-    };
     let piece = pieces(tris);
     let measured = measure(points, tris, &piece);
     piece
@@ -1093,7 +1272,7 @@ fn flat_pieces(points: &[V3], tris: &[Tri]) -> Vec<bool> {
         .map(|of| {
             measured
                 .get(of)
-                .is_some_and(|p| 3.0 * p.volume.abs() <= 1e-6 * size * p.area)
+                .is_some_and(|p| 3.0 * p.volume.abs() <= 1e-6 * p.size() * p.area)
         })
         .collect()
 }
@@ -1170,7 +1349,7 @@ fn stays_clean(points: &[V3], before: Tri, after: Tri) -> bool {
 /// one) has its short edge collapsed, where that keeps every edge to two facets (the link
 /// condition: the corners next to both ends of the edge are the two across it). Returns how many
 /// slivers went.
-fn remove_slivers(points: &[V3], tris: &mut Vec<Tri>) -> usize {
+fn remove_slivers(points: &[V3], tris: &mut Vec<Tri>, dropped: &mut usize) -> usize {
     let mut removed = 0;
     for _ in 0..MOST_SLIVER_ROUNDS {
         let found: Vec<(usize, Sliver)> = tris
@@ -1244,6 +1423,28 @@ fn remove_slivers(points: &[V3], tris: &mut Vec<Tri>) -> usize {
                     {
                         continue;
                     }
+                    // The link condition on edges too: an edge across from both ends (a facet
+                    // over it at each end) would leave two copies of one facet, looking apart.
+                    let link = |v: u32, other: u32| -> BTreeSet<(u32, u32)> {
+                        around
+                            .get(&v)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|f| tris.get(*f))
+                            .filter(|t| !t.contains(&other))
+                            .filter_map(|t| {
+                                let rest: Vec<u32> =
+                                    t.iter().copied().filter(|c| *c != v).collect();
+                                match rest[..] {
+                                    [x, y] => Some(key(x, y)),
+                                    _ => None,
+                                }
+                            })
+                            .collect()
+                    };
+                    if !link(from, to).is_disjoint(&link(to, from)) {
+                        continue;
+                    }
                     // Every facet that stays keeps facing its way and is no sliver after.
                     let clean = around
                         .get(&from)
@@ -1296,6 +1497,8 @@ fn remove_slivers(points: &[V3], tris: &mut Vec<Tri>) -> usize {
                     }
                     added.push([b, c, d]);
                     added.push([c, a, d]);
+                    // The sliver goes; its neighbour is split, not taken out.
+                    *dropped += 1;
                     changed += 1;
                 }
             }
@@ -1318,7 +1521,9 @@ fn remove_slivers(points: &[V3], tris: &mut Vec<Tri>) -> usize {
             }
         }
         // The two facets on a collapsed edge are left with a corner twice.
+        let before = tris.len();
         tris.retain(|[a, b, c]| a != b && b != c && c != a);
+        *dropped += before - tris.len();
         tris.extend(added);
     }
     removed
@@ -1335,7 +1540,7 @@ const MOST_PATCH: usize = 256;
 /// one simple loop) is laid again ear by ear over its rim's corners, all facing the way most of
 /// the patch faces. The patch is flat, so its shape does not change; corners inside it, which
 /// only the folded facets used, are left out. Returns how many folds were laid flat.
-fn unfold(points: &[V3], tris: &mut Vec<Tri>) -> usize {
+fn unfold(points: &[V3], tris: &mut Vec<Tri>, dropped: &mut usize) -> usize {
     let mut unfolded = 0;
     for _ in 0..MOST_SLIVER_ROUNDS {
         let mut along: HashMap<(u32, u32), usize> = HashMap::new();
@@ -1437,6 +1642,8 @@ fn unfold(points: &[V3], tris: &mut Vec<Tri>) -> usize {
                     *slot = true;
                 }
             }
+            // The patch laid again has fewer facets where corners inside it are left out.
+            *dropped += patch.len().saturating_sub(fill.len());
             added.extend(fill);
             changed += 1;
         }

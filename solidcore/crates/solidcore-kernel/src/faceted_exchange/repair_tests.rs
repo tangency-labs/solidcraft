@@ -154,13 +154,31 @@ fn a_missing_cap_is_filled_in_its_plane_and_the_rest_keeps_its_place() {
             sides as usize - 2,
             "the cap's own corners, no new ones"
         );
-        // Every facet of the fill lies in the cap's plane.
-        for t in &r.mesh.triangles {
+        // The facets the fill added (those over corners no facet given has) all lie in the
+        // cap's plane.
+        let sorted = |t: &Tri| {
+            let mut c = t.map(|i| r.mesh.positions[i as usize].map(f64::to_bits));
+            c.sort_unstable();
+            c
+        };
+        let given: BTreeSet<[[u64; 3]; 3]> = open
+            .iter()
+            .map(|t| {
+                let mut c = t.map(|i| points[i as usize].map(f64::to_bits));
+                c.sort_unstable();
+                c
+            })
+            .collect();
+        let added: Vec<&Tri> = r
+            .mesh
+            .triangles
+            .iter()
+            .filter(|t| !given.contains(&sorted(t)))
+            .collect();
+        assert_eq!(added.len(), sides as usize - 2);
+        for t in added {
             let z = t.map(|i| r.mesh.positions[i as usize][2]);
-            assert!(
-                z.iter().all(|z| z.abs() < 1e-12) || z.iter().any(|z| *z > 1e-12),
-                "{z:?}"
-            );
+            assert!(z.iter().all(|z| *z == 0.0), "{z:?}");
         }
         // No corner moved.
         for p in &r.mesh.positions {
@@ -507,13 +525,146 @@ fn coordinates_that_are_not_numbers_are_refused() {
 }
 
 #[test]
+fn a_needle_whose_collapse_would_double_a_facet_stays() {
+    // A tetrahedron whose edge AB is 5 µm long: collapsing it would leave two copies of ACD,
+    // as CD is across from both A and B.
+    let points = vec![
+        [0.0, 0.0, 0.0],
+        [0.005, 0.0, 0.0],
+        [1.0, 0.001, 0.0],
+        [0.0, 1.0, 1.0],
+    ];
+    let mut triangles = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    if volume(&points, &triangles) < 0.0 {
+        for t in &mut triangles {
+            t.swap(1, 2);
+        }
+    }
+    // The needle is not collapsed.
+    let mut tris = triangles.clone();
+    let mut dropped = 0;
+    assert_eq!(remove_slivers(&points, &mut tris, &mut dropped), 0);
+    assert_eq!(tris, triangles);
+    let whole = volume(&points, &triangles);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, whole, 1e-15);
+    assert_eq!(r.mesh.triangles.len(), 4, "{:?}", r.report);
+    let mut seen = BTreeSet::new();
+    for t in &r.mesh.triangles {
+        let mut c = *t;
+        c.sort_unstable();
+        assert!(seen.insert(c), "{t:?} twice");
+    }
+}
+
+#[test]
+fn a_hole_every_fill_of_which_crosses_the_mesh_stays_open() {
+    // A four-edge rim whose two diagonals the mesh already has.
+    let points = vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+    let rim = HashMap::new();
+    let mut edges = HashMap::new();
+    let mut work = 0;
+    assert_eq!(
+        least_bending(&points, &[0, 1, 2, 3], &rim, &edges, &mut work)
+            .unwrap()
+            .len(),
+        2
+    );
+    edges.insert(key(0, 2), 2);
+    let one = least_bending(&points, &[0, 1, 2, 3], &rim, &edges, &mut work).unwrap();
+    assert_eq!(one.len(), 2, "the free diagonal is used");
+    assert!(one.iter().all(|t| t.contains(&1) && t.contains(&3)));
+    edges.insert(key(1, 3), 2);
+    assert!(
+        least_bending(&points, &[0, 1, 2, 3], &rim, &edges, &mut work)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_large_hole_with_a_deep_notch_is_filled_inside_its_rim() {
+    // A 100 mm square rim, its bottom edge in 400 pieces, with a V-notch 0.2 mm wide down to
+    // y = 10 from the middle of its top edge: anticlockwise, in z = 0.
+    let mut ring: Vec<V3> = (0..400)
+        .map(|i| [100.0 * f64::from(i) / 400.0, 0.0, 0.0])
+        .collect();
+    ring.extend([
+        [100.0, 0.0, 0.0],
+        [100.0, 100.0, 0.0],
+        [50.1, 100.0, 0.0],
+        [50.0, 10.0, 0.0],
+        [49.9, 100.0, 0.0],
+        [0.0, 100.0, 0.0],
+    ]);
+    let hole: Vec<u32> = (0..ring.len() as u32).collect();
+    let mut work = 0;
+    let fill = by_ears(&ring, &hole, &HashMap::new(), &mut work, &|| Ok(())).unwrap();
+    assert_eq!(fill.len(), ring.len() - 2);
+    let twice = |t: &Tri| area_vector(&ring, t[0], t[1], t[2])[2];
+    for t in &fill {
+        assert!(twice(t) > 0.0, "{t:?} lies outside the rim");
+    }
+    let area: f64 = fill.iter().map(twice).sum::<f64>() / 2.0;
+    let notch = 0.2 * 90.0 / 2.0;
+    assert!((area - (10_000.0 - notch)).abs() < 1e-6, "area {area}");
+}
+
+#[test]
+fn a_corner_no_facet_uses_does_not_undo_a_fill() {
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    triangles.drain(2..4);
+    points.push([1e8, 0.0, 0.0]);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+    assert_eq!(r.report.triangles_added, 2);
+}
+
+#[test]
+fn removed_triangles_are_counted_where_they_go() {
+    // A missing top and one side given twice: one goes, two are added.
+    let (points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    triangles.drain(2..4);
+    triangles.push(triangles[4]);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+    assert_eq!(
+        (r.report.triangles_removed, r.report.triangles_added),
+        (1, 2)
+    );
+    // A facet split at a corner on its edge takes nothing out.
+    let (points, triangles) = cube_with_a_flat_facet(0.5);
+    let r = repaired(&points, &triangles);
+    assert_eq!(r.report.triangles_removed, 1, "only the facet of no area");
+}
+
+#[test]
+fn an_edge_of_thousands_of_facets_is_untangled_within_its_budget() {
+    // 6,000 facets each way on the edge from corner 0 to corner 1, fanned round it.
+    let mut points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let mut triangles = Vec::new();
+    for i in 0..12_000u32 {
+        let a = std::f64::consts::TAU * f64::from(i) / 12_000.0;
+        points.push([0.5, det::cos(a), det::sin(a)]);
+        let c = i + 2;
+        triangles.push(if i % 2 == 0 { [0, 1, c] } else { [1, 0, c] });
+    }
+    let unhooked = untangle(&points, &mut triangles);
+    assert_eq!(unhooked, 12_000 - 2);
+    assert_eq!(edge_uses(&triangles).get(&key(0, 1)), Some(&2));
+}
+
+#[test]
 #[ignore = "reads a local STL named by REPAIR_STL"]
 fn zz_real_file() {
     let path = std::env::var("REPAIR_STL").unwrap();
     let bytes = std::fs::read(&path).unwrap();
     let mut soup: Vec<V3> = Vec::new();
-    let ascii = bytes.starts_with(b"solid")
-        && std::str::from_utf8(&bytes[..bytes.len().min(2000)]).is_ok_and(|t| t.contains("facet"));
+    // Binary when the record count in the header matches the length; a binary header may also
+    // start with "solid".
+    let binary = bytes.len() >= 84
+        && 84 + 50 * u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize == bytes.len();
+    let ascii = !binary;
     if ascii {
         let text = String::from_utf8_lossy(&bytes);
         for line in text.lines() {
