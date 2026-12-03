@@ -39,6 +39,10 @@ struct App {
     /// The host builds the token, so no plugin can make it too big: the size check is there for a
     /// host that does, and its refusal has to name the size it refused (#25891).
     design_token_json_bytes: usize,
+    /// A command reply of this many bytes (more than the 11 bytes of JSON around it); 0 keeps the
+    /// small default every other test uses. A reply over the host's JSON limit is refused, and the
+    /// refusal has to say which call it refused and how large the reply was (#25866).
+    reply_bytes: usize,
 }
 impl PluginHost for App {
     fn time_limit_clock_stopped(&self) -> bool {
@@ -93,6 +97,10 @@ impl PluginHost for App {
         ]
     }
     fn run_command(&mut self, name: &str, _: &Value) -> Result<Value> {
+        if self.reply_bytes > 0 {
+            // The JSON around the text is 11 bytes, so the reply comes to exactly `reply_bytes`.
+            return Ok(json!({"blob": "x".repeat(self.reply_bytes - 11)}));
+        }
         if name == "document.inspect" {
             return Ok(json!({"name":"Bracket","bodies":1}));
         }
@@ -924,6 +932,20 @@ fn raised_host_call_budget_commits_three_hundred_calls_and_exhaustion_rolls_back
         run(&mut app, &request, &bytes, "make", &json!({})).unwrap();
         assert_eq!((app.value, app.commits, app.rollbacks), (307, 1, 1));
     }
+}
+
+#[test]
+fn an_over_large_command_reply_names_the_command_and_both_sizes() {
+    // #25866: a plugin's run ended with "plugin limit exceeded: command result size", which named no
+    // command and no size, so its author could not tell which call to make smaller.
+    let reply = MAX_JSON_BYTES + 1;
+    let mut app = App { reply_bytes: reply, ..App::default() };
+    let failure = run(&mut app, &manifest(), &component("call $box"), "make", &json!({})).unwrap_err();
+    let HostError::LimitExceeded { limit } = failure else { panic!("not the size refusal: {failure:?}") };
+    assert!(limit.contains("command result size") && limit.contains("app.write"), "{limit}");
+    // Both numbers exactly: the limit the host holds, and the reply's own serialized size above it.
+    let sizes: Vec<u64> = limit.split(|c: char| !c.is_ascii_digit()).filter_map(|part| part.parse().ok()).collect();
+    assert_eq!(sizes, vec![MAX_JSON_BYTES as u64, reply as u64], "the two sizes are not in it: {limit}");
 }
 
 #[test]
