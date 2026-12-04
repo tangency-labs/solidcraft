@@ -4455,6 +4455,54 @@ fn each_action_computes_only_the_features_it_changes() {
     assert_eq!(step(&mut reopened, "solid.hole", hole), 1, "a feature added after opening is the only one computed");
 }
 
+#[test]
+fn timeline_move_missing_shell_support_names_the_pick_and_feature() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20, "width":12, "height":10, "name":"Base", "body_name":"Case"}));
+    run(&mut s, "solid.shell", json!({"faces":[[5,6,10]], "thickness":2, "name":"Shell"}));
+    run(&mut s, "sketch.create", json!({"plane":{"face":[18,6,5]}, "project_edges":false, "name":"Sketch2"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[1,1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.clone();
+    let error = s.execute("timeline.move_many", &json!({"features":["Sketch2"], "position":1})).unwrap_err().to_string();
+    assert!(error.contains("breaks Sketch2"), "{error}");
+    assert!(error.contains("face `") && error.contains("of Shell on `Case`"), "{error}");
+    assert!(error.contains("shell planar face certificate is missing or ambiguous"), "{error}");
+    assert_eq!(s.doc, before, "a refused move leaves the design unchanged");
+}
+
+/// T-3945: Shell1 removes the bottom cap; its outer top cap is still Extrude1's
+/// original support. Sketch2 projects that cap and Extrude2 makes a separate body.
+#[test]
+fn timeline_move_shell_outer_sketch_before_shell_keeps_support_and_projection() {
+    let bytes = include_bytes!("../tests/fixtures/shell-outer-sketch-timeline.sc");
+    let doc = solidcraft_io::read_design(bytes).unwrap();
+    for (command, params) in [
+        ("timeline.move_many", json!({"features":["Sketch2", "Extrude2"], "position":2})),
+        ("timeline.reorder_many", json!({"features":["Sketch2", "Extrude2"], "position":2})),
+        ("timeline.reorder", json!({"feature":"Shell1", "position":5})),
+    ] {
+        let mut s = Session::new(doc.clone());
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let before = s.doc.clone();
+        let shapes = [body_shape(&s, "Body1"), body_shape(&s, "Body2")];
+        run(&mut s, command, params);
+        assert_eq!(feature_names(&s), ["Sketch1", "Extrude1", "Sketch2", "Extrude2", "Shell1"]);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        same_body_shape(shapes[0], body_shape(&s, "Body1"));
+        same_body_shape(shapes[1], body_shape(&s, "Body2"));
+        // Rebuild from scratch too, so a warm timeline cache cannot conceal a lost pick.
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        cold.refresh();
+        assert!(cold.model.results.iter().all(|r| r.error.is_none()), "{:?}", cold.model.results);
+        same_body_shape(shapes[0], body_shape(&cold, "Body1"));
+        same_body_shape(shapes[1], body_shape(&cold, "Body2"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+    }
+}
+
 /// A face selection follows its boundary when a later hole moves before the round (#25469).
 #[test]
 fn face_fillet_re_resolves_hole_edges_after_timeline_move() {
