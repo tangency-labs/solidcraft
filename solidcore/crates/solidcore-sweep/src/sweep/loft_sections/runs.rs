@@ -839,6 +839,9 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
             break;
         }
     }
+    for ((m, b), n) in moved.iter_mut().zip(&breaks).zip(&needed) {
+        carry_unneeded(m, b, n);
+    }
     let mut curves: Vec<SectionCurve> = Vec::new();
     for (c, b) in chains.iter().zip(&moved) {
         if b.iter().any(|u| !(*u > 0.0 && *u < 1.0))
@@ -884,6 +887,29 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
         return Err(failed("a column's curves do not share their knots"));
     }
     Ok(curves)
+}
+
+/// Moves each break of one chain its curve does not need (`needed` false) with the needed breaks
+/// round it: `given` are the chain's breaks, `moved` the same after the sharing moved the needed
+/// ones. Between two needed breaks (or an end, 0 or 1) the unneeded ones follow the affine map
+/// that takes the two from where they were to where they are, so they keep their order, and the
+/// widths of the spans between the two keep their ratios: a cut made inside one span stays exactly
+/// removable.
+fn carry_unneeded(moved: &mut [f64], given: &[f64], needed: &[bool]) {
+    let mut from = (0.0, 0.0);
+    let mut i = 0;
+    while i < given.len() {
+        let next = (i..given.len()).find(|&k| needed.get(k).copied().unwrap_or(true));
+        let to = next
+            .and_then(|k| Some((*given.get(k)?, *moved.get(k)?)))
+            .unwrap_or((1.0, 1.0));
+        let end = next.unwrap_or(given.len());
+        for (x, u) in moved.iter_mut().zip(given).take(end).skip(i) {
+            *x = from.1 + (u - from.0) * (to.1 - from.1) / (to.0 - from.0);
+        }
+        from = to;
+        i = end + 1;
+    }
 }
 
 /// Where a section curve starts and ends, in space.
@@ -1952,6 +1978,80 @@ mod tests {
             };
             let knots = interior(3, &run.curve.knots);
             assert!(knots.iter().all(|e| e.1 == 1), "{s}: {knots:?}");
+        }
+    }
+
+    /// A cut no curve needs between two joints of different sections that share their mean,
+    /// past the mean: the cut moves with its own chain's joint, so it stays before it and is
+    /// still removed, leaving the shared joint and the second joint of each. Kept where it was,
+    /// the joint moved past the cut, the column's knots lost their order and the loft was
+    /// refused.
+    #[test]
+    fn a_cut_past_the_mean_of_a_shared_knot_moves_with_its_joint() {
+        // Small sections (30 µm), so knots share within 1e-4 (the control gap over the length)
+        // and a cut that close to a joint is still a piece the curve can lose.
+        let a = [
+            [0.0, 0.0, 0.0],
+            [0.01, 0.004, 0.0],
+            [0.02, 0.003, 0.0],
+            [0.03, 0.003, 0.0],
+        ];
+        let chords = |pts: &[[f64; 3]]| -> Vec<f64> {
+            pts.windows(2)
+                .map(|w| {
+                    let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+                    (dx * dx + dy * dy).sqrt()
+                })
+                .collect()
+        };
+        let ca = chords(&a);
+        let ta: f64 = ca.iter().sum();
+        let ja = ca[0] / ta;
+        // The second the same but its last chord longer, so its first joint is 6e-5 before the
+        // first's: they share their mean, 3e-5 before `ja`.
+        let mut b = a;
+        for q in &mut b {
+            q[2] = 0.01;
+        }
+        b[3][0] += 6e-5 * ta * ta / (ca[0] - 6e-5 * ta);
+        let cb = chords(&b);
+        let jb = cb[0] / cb.iter().sum::<f64>();
+        assert!((ja - jb - 6e-5).abs() < 1e-12, "{}", ja - jb);
+        // The first's first span cut 1e-5 before its joint: past the mean.
+        let t = (ja - 1e-5) * ta / ca[0];
+        let mut pieces = fit(&a);
+        let (l, r) = halves(&pieces[0], t);
+        pieces.splice(0..1, [l, r]);
+        let sections = [
+            RunSection {
+                joins: vec![true; pieces.len()],
+                pieces,
+            },
+            RunSection {
+                pieces: fit(&b),
+                joins: vec![true; 3],
+            },
+        ];
+        let runs = loft_runs(&sections, false, true).unwrap();
+        for (s, section) in runs.iter().enumerate() {
+            let [run] = section.as_slice() else {
+                panic!("one run: {section:?}")
+            };
+            let knots = interior(3, &run.curve.knots);
+            assert_eq!(knots.len(), 3, "{s}: {knots:?}");
+        }
+    }
+
+    /// Unneeded breaks keep their place between the needed breaks round them (or an end).
+    #[test]
+    fn unneeded_breaks_follow_the_needed_ones_round_them() {
+        let given = [0.2, 0.4, 0.5, 0.8];
+        let needed = [false, true, false, false];
+        let mut moved = [0.2, 0.3, 0.5, 0.8];
+        carry_unneeded(&mut moved, &given, &needed);
+        let want = [0.15, 0.3, 0.3 + 0.1 * 0.7 / 0.6, 0.3 + 0.4 * 0.7 / 0.6];
+        for (m, w) in moved.iter().zip(want) {
+            assert!((m - w).abs() < 1e-15, "{moved:?}");
         }
     }
 
