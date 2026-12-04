@@ -25,9 +25,10 @@
 //!   pointer input in screen points; `ui.scroll {x, y, delta}`: mouse-wheel input in
 //!   points (zooms); `ui.key {key, cmd?, shift?}`, `ui.text {text}`
 //! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?}`:
-//!   headless CPU render of the model with the current camera, in the window's theme, with the
-//!   section the viewport shows (no window needed); the ground grid and the origin's axes as the
-//!   window shows them, unless `grid` or `axes` says
+//!   render of the model with the current camera, drawn on the app's GPU device, or by the CPU
+//!   rasterizer in the web app and where the device cannot draw it (the reply's `renderer` names
+//!   which), in the window's theme, with the section the viewport shows (no window needed); the
+//!   ground grid and the origin's axes as the window shows them, unless `grid` or `axes` says
 //! - `ui.icon_audit {reset?, stop?}`: collect/drain requested icon names, resolved masters and placeholder flags;
 //! - `ui.panel_fixture {enabled?, preset?, translucency_percent?, reduced_motion?}`: opt-in synthetic content in the real panel host;
 //!   `{}` observes the current host, probe and Session without ticking or model commands
@@ -78,8 +79,29 @@ pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
     // The opened and closed events go first: a connection woken by the publish sends what is
     // posted by then, so they come ahead of this frame's `design.changed`.
     post_open_close(app, watch);
+    publish_revision(app, watch);
+}
+
+/// Publish the active design's id and revision on `watch`, with its features' components and own
+/// fingerprints while a connection asked for the features that changed and the watch lacks this
+/// revision's (#25222). The revision.
+fn publish_revision(app: &mut SolveApp, watch: &DocumentWatch) -> u64 {
     let revision = app.session.design_revision();
-    watch.publish(&app.session.document_id, revision);
+    let id = &app.session.document_id;
+    if watch.wants_features(id, revision) {
+        let doc = &app.session.doc;
+        let fingerprints = app.session.model.own_fingerprints(doc);
+        let features = doc
+            .features
+            .iter()
+            .zip(fingerprints)
+            .map(|(f, (id, fingerprint))| solidcraft_control::KeptFeature { id, component: f.component, fingerprint })
+            .collect();
+        watch.publish_features(id, revision, features);
+    } else {
+        watch.publish(id, revision);
+    }
+    revision
 }
 
 /// Compares the open designs after one control request, so a design that one request opens and
@@ -656,7 +678,7 @@ pub(crate) fn view_scene_for(
     let mut scene = solidcraft_engine::view::scene_with_thread_markings(
         session,
         cam,
-        &session.section,
+        &session.section_cuts(),
         solidcraft_engine::view::world_curve_parts,
         &palette,
         guides,
@@ -899,25 +921,21 @@ fn with<T: DeserializeOwned>(p: &Value, f: impl FnOnce(T) -> Outcome) -> Outcome
     }
 }
 
-/// Active viewport selection plus (for external callers only) any validated, referenced pills in
-/// the Assistant composer.
+/// Active viewport selection in `selection`, plus (for external callers only) any validated,
+/// referenced pills in the Assistant composer under `picked_context`.
 fn document_selection(app: &mut SolveApp, in_chat_turn: bool) -> Value {
     let viewport = solidcraft_engine::selection_context::selection_reply(&mut app.session);
     if in_chat_turn {
         return json!({"selection": viewport});
     }
-    let picked = crate::agent_chat::composer_context_block(app);
-    match (viewport, picked) {
-        (None, None) => json!({"selection": null}),
-        (Some(v), None) => json!({"selection": v}),
-        (None, Some(p)) => json!({
-            "selection": p,
-            "picked_context": crate::agent_chat::composer_context_json(app),
-        }),
-        (Some(v), Some(p)) => json!({
-            "selection": format!("{v}\n\n{p}"),
-            "picked_context": crate::agent_chat::composer_context_json(app),
-        }),
+    let picked = crate::agent_chat::composer_context_json(app);
+    if picked.is_empty() {
+        json!({"selection": viewport})
+    } else {
+        json!({
+            "selection": viewport,
+            "picked_context": picked,
+        })
     }
 }
 
@@ -959,9 +977,8 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         // The connection already counts as subscribed (`DocumentWatch::join`), and its events start
         // from this answer: published first, so no event repeats it and none older follows.
         "control.subscribe" => {
-            let revision = app.session.design_revision();
             let watch = app.design_watch;
-            watch.publish(&app.session.document_id, revision);
+            let revision = publish_revision(app, watch);
             // The open designs are taken here too, so a tab opened before the next frame is reported.
             if app.open_designs_seen.is_none() {
                 app.open_designs_seen = Some(open_designs(app));
@@ -4113,6 +4130,60 @@ pub(crate) mod tests {
         assert!(!WATCH.subscribed());
     }
 
+    /// #25222: while a connection asked for the features that changed, each published revision
+    /// carries the features, and two revisions compare to what a person did between them. A box
+    /// whose width reads a parameter is changed when the parameter is; a cylinder after it, which
+    /// rebuilds but reads nothing that changed, is not. Each feature is named with its component:
+    /// the root, a component, a component inside it, and for a deleted feature the one it was in.
+    /// A feature moved to another component is changed, in its new component.
+    #[test]
+    fn subscribed_frames_name_the_features_created_changed_and_deleted() {
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let mut h = crate::scenario::Harness::new();
+        // The subscribe answer publishes on the app's watch: this test's.
+        h.app.design_watch = &WATCH;
+        let counted = WATCH.join_with(true);
+        let subscribed = h.call("control.subscribe", json!({"changes": true}));
+        let id = subscribed["result"]["document_id"].as_str().unwrap().to_string();
+        let mut seen = (id, subscribed["result"]["revision"].as_u64().unwrap());
+        let mut step = |h: &mut crate::scenario::Harness, command: &str, params: Value| {
+            h.app.run(command, params).unwrap();
+            publish_design(&mut h.app, &WATCH);
+            let now = WATCH.current().unwrap();
+            let changes = WATCH.changes(&seen, &now).unwrap().to_json();
+            seen = now;
+            changes
+        };
+        let last = |h: &crate::scenario::Harness| h.app.session.doc.features.last().map(|f| f.id).unwrap();
+        // Each feature as (id, component).
+        let named = |features: &[(u64, u64)]| features.iter().map(|&(id, component)| json!({"id": id, "component": component})).collect::<Vec<_>>();
+        let lists = |c: &[(u64, u64)], m: &[(u64, u64)], x: &[(u64, u64)]| json!({"created": named(c), "changed": named(m), "deleted": named(x)});
+
+        step(&mut h, "parameters.add", json!({"name": "w", "expression": "10", "unit": "mm"}));
+        let made = step(&mut h, "solid.box", json!({"length": 10, "width": "w", "height": 10}));
+        let block = last(&h);
+        assert_eq!(made, lists(&[(block, 0)], &[], &[]));
+        // A component, and a component inside it; each becomes the active one.
+        step(&mut h, "component.create", json!({"name": "Outer"}));
+        let outer = h.app.session.active_component;
+        let made = step(&mut h, "solid.cylinder", json!({"base": [40, 0, 0], "radius": 5, "height": 10}));
+        let cylinder = last(&h);
+        assert_eq!(made, lists(&[(cylinder, outer)], &[], &[]));
+        step(&mut h, "component.create", json!({"name": "Inner"}));
+        let inner = h.app.session.active_component;
+        assert!(outer != 0 && h.app.session.doc.components.iter().any(|c| c.id == inner && c.parent == outer), "Inner is inside Outer");
+        let made = step(&mut h, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+        let small = last(&h);
+        assert_eq!(made, lists(&[(small, inner)], &[], &[]));
+
+        assert_eq!(step(&mut h, "parameters.change", json!({"name": "w", "expression": "20"})), lists(&[], &[(block, 0)], &[]));
+        assert_eq!(step(&mut h, "timeline.delete", json!({"feature": small})), lists(&[], &[], &[(small, inner)]), "deleted from Inner");
+        assert_eq!(step(&mut h, "edit.undo", json!({})), lists(&[(small, inner)], &[], &[]), "undone: the box is back as it was");
+        let moved = step(&mut h, "component.move_features", json!({"features": [block], "component": outer}));
+        assert_eq!(moved, lists(&[], &[(block, outer)], &[]), "moved from the root to Outer");
+        drop(counted);
+    }
+
     /// The control events `watch` holds from `cursor` on; `cursor` moves past them.
     fn events_since(watch: &DocumentWatch, cursor: &mut u64) -> Vec<Value> {
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -5783,7 +5854,7 @@ pub(crate) mod tests {
         let edge_sel = Sel::Edge { body: "Body1".into(), index: edge["index"].as_u64().unwrap_or(0) as usize, point: vec3(&edge["mid"]) };
         let body_sel = Sel::Body { name: "Body1".into() };
 
-        // Empty 3D selection + validated Pick Context pill -> returns picked block & picked_context.
+        // Empty 3D selection + validated Pick Context pill -> `selection` stays null, `picked_context` exposes the pill.
         h.app.session.selection.clear();
         crate::agent_chat::start_pick(&mut h.app, Some(0));
         let mut d = h.app.dialog.take().expect("the picker is open");
@@ -5798,11 +5869,7 @@ pub(crate) mod tests {
         let reply = h.call("document.selection", json!({}));
         assert_eq!(reply["ok"], true, "{reply}");
         let result = &reply["result"];
-        let block = result["selection"].as_str().expect("selection block");
-        assert!(block.starts_with("Picked context in Assistant composer:\n[Selected in SolidCraft when this message was sent:"), "{block}");
-        assert!(block.contains(&face_name), "{block}");
-        assert!(block.contains(&edge_name), "{block}");
-        assert!(block.contains("Body1"), "{block}");
+        assert_eq!(result["selection"], Value::Null, "{result}");
         let picked = result["picked_context"].as_array().expect("picked_context array");
         assert_eq!(picked.len(), 1, "{result}");
         assert_eq!(picked[0]["id"], 1);
@@ -5820,12 +5887,12 @@ pub(crate) mod tests {
         assert_eq!(turn_reply["ok"], true, "{turn_reply}");
         assert_eq!(turn_reply["result"], json!({"selection": null}), "{turn_reply}");
 
-        // Viewport selection + active composer pill -> combines both for external callers, but only viewport for chat_turn.
+        // Viewport selection + active composer pill -> `selection` stays viewport-only and `picked_context` is exposed to external callers only.
         h.app.session.selection = vec![face_sel.clone()];
         let combined = h.call("document.selection", json!({}));
-        let combined_text = combined["result"]["selection"].as_str().expect("combined selection");
+        let combined_text = combined["result"]["selection"].as_str().expect("viewport selection");
         assert!(combined_text.starts_with("[Selected in SolidCraft right now:"), "{combined_text}");
-        assert!(combined_text.contains("\n\nPicked context in Assistant composer:\n"), "{combined_text}");
+        assert!(!combined_text.contains("Picked context in Assistant composer:"), "{combined_text}");
         assert!(combined["result"].get("picked_context").is_some(), "{combined}");
 
         let (mut turn_req2, _rx2) = ControlRequest::new("document.selection", json!({}));

@@ -601,6 +601,31 @@ fn handshake_and_tools_list() {
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
         assert!(t["description"].as_str().unwrap().len() > 20, "{t}");
     }
+    // No text an agent reads in the listing (the default and the compact one) or the instructions has
+    // the run of spaces a line continuation without its `\` leaves inside a string. Tools of plugins
+    // installed on this machine are not ours to check.
+    fn texts<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+        match v {
+            Value::String(s) => out.push(s),
+            Value::Array(items) => items.iter().for_each(|item| texts(item, out)),
+            Value::Object(map) => map.values().for_each(|item| texts(item, out)),
+            _ => {}
+        }
+    }
+    let compact = crate::tool_definitions_with(crate::Options { compact: true, ..Default::default() });
+    let mut listed = vec![init["result"]["instructions"].as_str().unwrap()];
+    for t in tools["result"]["tools"].as_array().unwrap().iter().filter(|t| t.get("plugin").is_none()).chain(&compact) {
+        texts(t, &mut listed);
+    }
+    for text in listed {
+        assert!(!text.contains("    "), "a run of spaces in {text:?}");
+    }
+    // Headless pictures are drawn on a GPU, by the CPU rasterizer only where no GPU driver can draw
+    // them or SOLIDCRAFT_GPU=cpu (#1555), and the reply names what drew them: the description says
+    // so, not that each is a CPU render.
+    let screenshot = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "screenshot").unwrap();
+    let described = screenshot["description"].as_str().unwrap();
+    assert!(!described.contains("CPU render") && described.contains("on a GPU") && described.contains("`renderer`"), "{described}");
 
     let cmds = tool(&mut s, "list_commands", json!({"filter": "fillet"}));
     assert!(cmds.as_array().unwrap().iter().any(|c| c["id"] == "solid.fillet"), "{cmds}");
@@ -7855,4 +7880,86 @@ fn remote_external_changes_emit_resource_notifications_via_poll_and_serve() {
 
     drop(to_server);
     handle.join().unwrap();
+}
+
+/// Read-only inspection calls (`execute { command: "document.list" }`) are served concurrently
+/// over a side channel while a long/wedged `open` (`doc.open`) is still in flight on the main
+/// MCP loop, instead of stalling behind it until deadline exceeded.
+#[test]
+fn side_call_serves_document_list_concurrently_while_slow_open_is_in_flight() {
+    use std::io::{BufRead, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let release_open = Arc::new(AtomicBool::new(false));
+    let open_started = Arc::new(AtomicBool::new(false));
+    let release = Arc::clone(&release_open);
+    let started = Arc::clone(&open_started);
+    let (addr, seen) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("engine.execute"), Some("doc.open")) => {
+            started.store(true, Ordering::SeqCst);
+            let began = Instant::now();
+            while !release.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            json!({"ok": true, "result": {"opened": true}})
+        }
+        (Some("engine.execute"), Some("document.list")) => {
+            json!({"ok": true, "result": {"documents": [{"document_id": "doc-1", "name": "Design 1", "active": true}]}})
+        }
+        (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null}}),
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+
+    writeln!(
+        to_server,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "open", "arguments": {"path": "part.solidcraft", "new_tab": true}}})
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !open_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(open_started.load(Ordering::SeqCst));
+
+    // Send document.list while `open` is still blocked inside `scripted_app`.
+    writeln!(
+        to_server,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "execute", "arguments": {"command": "document.list", "params": {}}}})
+    )
+    .unwrap();
+
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut line = String::new();
+    replies.read_line(&mut line).unwrap();
+    let list_reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(list_reply["id"], 2, "document.list must answer before blocked open returns: {list_reply}");
+    assert!(list_reply["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("doc-1"), "{list_reply}");
+
+    // Now release the blocked `open` and verify it completes cleanly too.
+    release_open.store(true, Ordering::SeqCst);
+    line.clear();
+    replies.read_line(&mut line).unwrap();
+    let open_reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(open_reply["id"], 1, "{open_reply}");
+    assert_ne!(open_reply["result"]["isError"], true, "{open_reply}");
+    assert!(open_reply["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"opened\": true"), "{open_reply}");
+    let seen_log = seen.lock().unwrap();
+    assert!(seen_log.0 >= 2, "side call must use a separate connection: {:?}", seen_log);
+    assert!(seen_log.1.iter().any(|m| m == "engine.execute doc.open"), "{:?}", seen_log.1);
+    assert!(seen_log.1.iter().any(|m| m == "engine.execute document.list"), "{:?}", seen_log.1);
+    drop(seen_log);
+
+    drop(to_server);
+    server_thread.join().unwrap();
 }

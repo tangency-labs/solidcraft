@@ -2010,6 +2010,11 @@ jobs:
       - name: Clippy
         if: matrix.check == 'fmt and clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The crate layers of layers.toml, the kernel's upward references against
+      # scripts/ci/layer-violations.tsv (which may only shrink), and the facade holding no code.
+      - name: Layers
+        if: matrix.check == 'fmt and clippy'
+        run: cargo xtask layers
       # Panic-prone calls the deny lints don't see, compared with scripts/ci/panic-sites.tsv, which
       # may only shrink. The checker reads <base>:scripts/ci/panic-sites.tsv from the repository root, so it
       # gets a commit whose tree is the base's solidcore/ (none before solidcore/ existed: the
@@ -2088,7 +2093,7 @@ jobs:
       # The packaging check SolidCore's release workflow runs before publishing (no secrets).
       - name: Publish dry run
         if: matrix.check == 'publish dry run'
-        run: cargo publish -p solidcore-kernel -p solidcore --locked --dry-run
+        run: cargo publish -p solidcore-kernel -p solidcore-sweep -p solidcore-blend -p solidcore-offset -p solidcore --locked --dry-run
 
   # SolidCore's tests, split so a merge group does not wait 35 minutes on one job: one build (a
   # nextest archive of the workspace's tests, goldens profile), six shards that each run a sixth of
