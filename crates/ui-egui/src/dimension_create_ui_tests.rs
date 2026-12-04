@@ -3248,3 +3248,141 @@ fn hovering_a_dimension_names_its_parameter() {
     h.frames(2);
     assert_eq!(crate::dim_view::hover_tip(), None, "off the dimension the tip is gone");
 }
+
+/// #26227: while placing a radial dimension on a circle or arc, the right-click context menu
+/// and `sketch.toggle_diameter` switch between radius and diameter without altering defaults for the next shape.
+#[test]
+fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves_defaults() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [35, 0], "radius": 8})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center": [0, -30], "start": [10, -30], "end": [0, -20]})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center": [35, -30], "start": [43, -30], "end": [35, -22]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 120.0;
+    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(15.0, -15.0, 0.0);
+    h.settle();
+
+    // First circle: defaults to Diameter ("Ø"), right-click menu switches live preview & value to Radius ("R").
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.step(&json!({"click": {"sketch": [10, 0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+    assert!(crate::scenario::rect_of("dim:radial_prefix").is_some());
+
+    crate::context_menu::open_for(&mut h.app, egui::pos2(300.0, 200.0), crate::context_menu::Target::DimensionPlacement);
+    h.frames(1);
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::DimensionPlacement);
+    assert_eq!(menu.len(), 1);
+    assert_eq!(menu[0].label, "Switch to Radius");
+    crate::context_menu::run_item(&mut h.app, &menu[0], egui::pos2(300.0, 200.0));
+    crate::context_menu::close(&mut h.app);
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+
+    // Right-click menu toggles back to Diameter ("Ø"), and `sketch.toggle_diameter` switches to Radius ("R") then commits.
+    crate::context_menu::open_for(&mut h.app, egui::pos2(300.0, 200.0), crate::context_menu::Target::DimensionPlacement);
+    h.frames(1);
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::DimensionPlacement);
+    assert_eq!(menu.len(), 1);
+    assert_eq!(menu[0].label, "Switch to Diameter");
+    crate::context_menu::run_item(&mut h.app, &menu[0], egui::pos2(300.0, 200.0));
+    crate::context_menu::close(&mut h.app);
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+
+    h.app.start("sketch.toggle_diameter");
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::Radius { value, .. }) if (*value - 10.0).abs() < 1e-6));
+
+    // Second circle STILL defaults to Diameter ("Changes a default: no").
+    h.step(&json!({"click": {"sketch": [43, 0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::Diameter { value, .. }) if (*value - 16.0).abs() < 1e-6));
+
+    // First arc: defaults to Radius ("R"), `sketch.toggle_diameter` switches to Diameter ("Ø") and places Diameter.
+    h.step(&json!({"click": {"sketch": [7.071, -22.929]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+    h.app.start("sketch.toggle_diameter");
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::Diameter { value, .. }) if (*value - 20.0).abs() < 1e-6));
+
+    // Second arc STILL defaults to Radius ("Changes a default: no").
+    h.step(&json!({"click": {"sketch": [40.657, -24.343]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+    crate::dim_view::cancel();
+}
+
+/// #26227: editing an existing Radius or Diameter dimension displays an unmistakable `R` or `Ø`
+/// indicator in both the inline box and the floating dimension window, while lengths omit it.
+#[test]
+fn editing_radial_dimension_shows_r_or_diameter_prefix_in_inline_and_window_editors() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let c = h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+    let l = h.app.run("sketch.line", json!({"points": [[25, 0], [45, 0]], "infer": false})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+    let cd = h.app.run("sketch.dimension", json!({"entities": [c], "text_at": [0, 15]})).unwrap();
+    let dia_cid = cd["created"]["dimensions"][0].as_str().unwrap().to_owned();
+    let len_cid =
+        h.app.run("sketch.dimension", json!({"entities": [l], "text_at": [35, 6]})).unwrap()["created"]["dimensions"][0].as_str().unwrap().to_owned();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 90.0;
+    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(15.0, 5.0, 0.0);
+    h.settle();
+
+    // Inline editor: Diameter -> "Ø", toggled to Radius -> "R", Length -> None.
+    let at_dia = crate::dim_view::text_at(&dia_cid).unwrap();
+    h.step(&json!({"click": [at_dia.x, at_dia.y], "double": true})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+    assert!(crate::scenario::rect_of("dim:radial_prefix").is_some());
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    h.app.run("sketch.toggle_diameter", json!({"constraint": dia_cid})).unwrap();
+    h.settle();
+    let at_rad = crate::dim_view::text_at(&dia_cid).unwrap();
+    h.step(&json!({"click": [at_rad.x, at_rad.y], "double": true})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+    assert!(crate::scenario::rect_of("dim:radial_prefix").is_some());
+
+    // Floating dimension window also renders `dimwin:radial_prefix`.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.app.preferences.dimension_input = crate::prefs::DimensionInput::Window;
+    h.frames(40);
+    h.step(&json!({"click": [at_rad.x, at_rad.y], "double": true})).unwrap();
+    h.frames(3);
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+    assert!(crate::scenario::rect_of("dimwin:radial_prefix").is_some());
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    h.app.preferences.dimension_input = crate::prefs::DimensionInput::View;
+    h.frames(40);
+    let at_len = crate::dim_view::text_at(&len_cid).unwrap();
+    h.step(&json!({"click": [at_len.x, at_len.y], "double": true})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), None);
+    crate::dim_view::cancel();
+}
