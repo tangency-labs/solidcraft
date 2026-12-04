@@ -86,7 +86,10 @@ pub fn delete_selection(app: &mut SolveApp) {
     if crate::dialogs_frame::remove_picked(app) {
         return;
     }
-    if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) {
+    if app.session.selection.is_empty() && crate::sketch3d::delete_selected(app) {
+        return;
+    }
+    if crate::sketch_tools::delete_glyph(app) {
         return;
     }
     let mut params = selection_params(app);
