@@ -342,6 +342,30 @@ fn dragging_sideways_over_a_face_does_not_extrude() {
     assert!((volume(&h) - before).abs() < 1e-6);
 }
 
+/// A sideways drag from a face draws a box; a release frame that brings an upward move with it
+/// ends that box and does not start a pull (#26394).
+#[test]
+fn a_sideways_box_drag_released_with_an_upward_move_does_not_extrude() {
+    let mut h = Harness::new();
+    h.app.preferences.direct_interaction = true;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    let [x, y] = h.at(&json!({"world":[10,10,10]})).expect("on screen");
+    let a = egui::pos2(x as f32, y as f32);
+    let (b, c) = (a + egui::vec2(30.0, 0.0), a + egui::vec2(30.0, -200.0));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with(vec![egui::Event::PointerMoved(a)]);
+    h.frame_with(vec![button(a, true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(b)]);
+    h.frame_with(vec![egui::Event::PointerMoved(b)]);
+    assert!(h.app.viewport.boxsel.is_some() && h.app.dialog.is_none(), "sideways: a box");
+    h.frame_with(vec![egui::Event::PointerMoved(c), button(c, false)]);
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "no extrude window");
+}
+
 /// Pulling a face down into the body cuts, and the window waits for OK as well.
 #[test]
 fn pulling_a_face_down_into_the_body_cuts() {

@@ -11410,8 +11410,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::occurrence_drag::end(app);
     }
     // Pulling a face or profile extrudes it; the release applies. A move that arrives with the
-    // release (#26394) is followed first, by the same rule as any move (`drag_at`).
-    if canvas_drag && let Some(p) = drag_at {
+    // release (#26394) is followed first, by the same rule as any move (`drag_at`), when the pull
+    // is already running: the release never starts one.
+    let pulling =
+        resp.dragged_by(egui::PointerButton::Primary) || (resp.drag_stopped_by(egui::PointerButton::Primary) && crate::drag_extrude::started(app));
+    if pulling && let Some(p) = drag_at {
         crate::drag_extrude::to(app, &proj, p);
     }
     if resp.drag_stopped() || !primary_down {
@@ -11486,6 +11489,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else {
         app.viewport.boxsel = None;
+        app.viewport.boxsel_origin = None;
     }
     crate::preview::paint_sketches(app, &painter, &proj);
     crate::ref_images::show(app, ui, &painter, &proj);
