@@ -6837,6 +6837,27 @@ fn trim_cuts_a_circle_or_arc_with_an_offset_and_keeps_the_gap_driving() {
     }
 }
 
+/// #26522: a trim that takes a whole source of an offset mixing lines with arcs, or a whole
+/// curve of a copy that has an offset of its own, failed with "offset source vanished".
+#[test]
+fn trim_removes_a_whole_curve_that_feeds_a_line_and_arc_offset() {
+    for (curve, at) in [("l2", [0.0, 0.0]), ("a1", [20.0, 0.0]), ("l5", [-2.0, 0.0])] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[10, 10], [0, 10], [0, -10], [10, -10]], "ids": ["l1", "l2", "l3"]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [10, 0], "start": [10, -10], "end": [10, 10]}));
+        let first = ids(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 2, "side": [30, 0]}))["curves"]);
+        run(&mut s, "sketch.offset", json!({"curves": [first[0]], "distance": 2, "side": [30, 0]}));
+        assert!(sketch(&s).curve_index(curve).is_some(), "{curve}: {first:?}");
+        let before = s.doc.to_json();
+        let r = run(&mut s, "sketch.trim", json!({"curve": curve, "at": at}));
+        assert_eq!(r["result"]["deleted"], json!(curve), "{r}");
+        assert!(sketch(&s).curve_index(curve).is_none(), "{curve}");
+        sketch(&s).validate_offset_topologies().unwrap();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{curve}: one undo restores it");
+    }
+}
+
 /// #8074: trimming a piece of an offset's copy was refused ("`l3` is an offset, and its ends
 /// follow its source curves") whenever the copy came from more than one curve, which is the usual
 /// case: Offset takes the connected outline. The trim now releases the whole copy first, as a
