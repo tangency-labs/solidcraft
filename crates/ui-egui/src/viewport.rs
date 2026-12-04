@@ -10745,7 +10745,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.tool.is_some()
         {
             crate::tools::on_hover(app, &proj, p, mods.shift);
-            crate::tools::on_click(app, &proj, p, mods.shift);
+            if crate::pencil::tap_ends_chain(app, &proj, p) {
+                crate::tools::finish(app);
+            } else {
+                crate::tools::on_click(app, &proj, p, mods.shift);
+            }
         }
     }
     // A two-point shape being dragged out (#1630) follows the pointer and ends where it is let go,
@@ -14433,6 +14437,53 @@ mod tests {
         assert_eq!(curves(&h), 2, "nothing drawn yet: the tap draws the first segment");
         pen_tap(&mut h, a);
         assert_eq!(curves(&h), 3, "a tap on a sketch point draws to it");
+        // Ten points crosses egui's drag threshold, but stays within the pen tap's twelve.
+        let end = c + vec2(10.0, 0.0);
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let down = crate::pencil::PlatformTaps { pen_down: true, ..Default::default() };
+        h.frame_with_taps(vec![egui::Event::PointerMoved(c), button(c, true)], down.clone());
+        h.frame_with_taps(vec![egui::Event::PointerMoved(end)], down);
+        assert!(h.app.viewport.tool_click, "the small pen movement uses the drag-release path");
+        h.frame_with_taps(vec![button(end, false)], crate::pencil::PlatformTaps { pen_release: Some(end), ..Default::default() });
+        h.frames(2);
+        assert_eq!(curves(&h), 3, "a pen tap with a small movement still ends the chain without drawing");
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 0)));
+    }
+
+    #[test]
+    fn a_pen_tap_on_model_snaps_without_sketch_ids_keeps_the_chain() {
+        use solidcraft_engine::snap::SnapKind;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pencil_mode = true;
+        h.app.preferences.snap_points = true;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Box","operation":"new"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius":5,"height":10,"base":[40,0,0],"body_name":"Round","operation":"new"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[0,0,10],"distance":200}));
+        h.step(&json!({"start":"sketch.line"})).unwrap();
+        let a = screen(&mut h, [-40.0, -20.0, 10.0]);
+        let b = screen(&mut h, [-20.0, -20.0, 10.0]);
+        pen_tap(&mut h, a);
+        pen_tap(&mut h, b);
+        assert!(h.app.tool.as_ref().unwrap().chain.drawn());
+        let middle = crate::dialogs::edge_sel_on(&h.app.session, Some("Box"), Vec3::new(10.0, 0.0, 10.0)).unwrap();
+        let face = crate::dialogs::face_sel_on(&h.app.session, Some("Box"), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let rim = crate::dialogs::edge_sel_on(&h.app.session, Some("Round"), Vec3::new(43.0, 4.0, 10.0)).unwrap();
+        for (item, kind) in [(middle, SnapKind::Middle), (face, SnapKind::FaceCentre), (rim, SnapKind::Centre)] {
+            let point = solidcraft_engine::snap::snap_points(&h.app.session, &item).into_iter().find(|p| p.kind == kind).unwrap();
+            let at = point.at;
+            h.app.viewport.woken =
+                crate::snap_wake::Woken { item: Some(item), points: vec![point], revision: h.app.session.revision, ..Default::default() };
+            let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+            let p = proj.to_screen(at).unwrap();
+            h.app.pen_release = Some(p);
+            assert!(pick_for_tool(&h.app, &proj, p).iter().any(|hit| matches!(hit, Hit::Vertex { point, .. } if *point == at)), "{kind:?}");
+            assert!(sketch_point_at(&h.app, &proj, p).unwrap().1.is_none(), "{kind:?}: no sketch constraint ID");
+            assert!(!crate::pencil::tap_ends_chain(&h.app, &proj, p), "{kind:?}: a picked model snap still draws");
+        }
     }
 
     /// Pencil mode: a finger tap in the view selects nothing (fingers move the view); with the
