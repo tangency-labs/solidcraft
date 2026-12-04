@@ -1715,12 +1715,30 @@ pub(crate) fn request_completions(ctx: &egui::Context) {
     }
 }
 
-/// Populate the completion cache before dialogs and inline editors run when a focused text box
-/// receives identifier-editing or caret-moving input (`Text`, `ImeEvent::Commit`, `Paste`,
+fn cache_current(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let doc_revision = app.session.doc_revision();
+    let doc_weak = Arc::downgrade(&app.session.doc);
+    let state = app.session.model.state();
+    let state_weak = Arc::downgrade(&state);
+    let every =
+        usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
+    ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_some_and(|c| {
+        c.doc_revision == doc_revision
+            && c.every == every
+            && std::sync::Weak::ptr_eq(&c.doc, &doc_weak)
+            && std::sync::Weak::ptr_eq(&c.state, &state_weak)
+    })
+}
+
+/// Evict any stale completion cache before dialogs run, and populate it early when a focused text
+/// box receives identifier-editing or caret-moving input (`Text`, `ImeEvent::Commit`, `Paste`,
 /// `Ctrl+Space`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `Backspace`, `Delete`),
 /// so a cold cache still opens its popup on that very frame and never misses a next-frame `Tab`
 /// or `Enter` completion (#24011).
 pub(crate) fn publish_if_typing(app: &mut SolveApp, ctx: &egui::Context) {
+    if !cache_current(app, ctx) {
+        ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+    }
     if ctx.memory(|m| m.focused().is_none()) {
         return;
     }
@@ -1770,20 +1788,15 @@ pub(crate) mod publish_count {
 /// Keep the completion list (parameters, functions, constants, units) for this revision of the
 /// design where expression boxes can reach it. Called once per frame.
 pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
+    if cache_current(app, ctx) {
+        return;
+    }
     let doc_revision = app.session.doc_revision();
     let doc_weak = Arc::downgrade(&app.session.doc);
     let state = app.session.model.state();
     let state_weak = Arc::downgrade(&state);
     let every =
         usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
-    if ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_some_and(|c| {
-        c.doc_revision == doc_revision
-            && c.every == every
-            && std::sync::Weak::ptr_eq(&c.doc, &doc_weak)
-            && std::sync::Weak::ptr_eq(&c.state, &state_weak)
-    }) {
-        return;
-    }
     #[cfg(test)]
     publish_count::record();
     let mut all: Vec<Suggestion> = Vec::new();
@@ -4489,13 +4502,13 @@ mod tests {
         h.frames(3);
         assert_eq!(publish_count::take(), 0, "focusing a default numeric+unit Radius box (`2 mm`) must not rebuild parameter completions");
 
-        // Moving the caret inside an existing expression (`2 in|` -> Left exposes `i`, which is
+        // Moving the caret inside an existing expression (`2 * i |` -> Left exposes `i`, which is
         // not a registered unit) on a cold cache must populate completions before dialogs run so
-        // next-frame Tab accepts (`inner` / `in`).
+        // next-frame Tab accepts `inner` and produces the valid expression `2 * inner `.
         h.app.run("parameters.add", json!({"name": "inner", "expression": "4 mm"})).unwrap();
         if let Some(d) = h.app.dialog.as_mut() {
             if let crate::dialogs::Kind::Fillet { radius, .. } = &mut d.kind {
-                *radius = "2 in".to_string();
+                *radius = "2 * i ".to_string();
             }
             d.restore_value_focus = true;
         }
@@ -4511,10 +4524,7 @@ mod tests {
             crate::dialogs::Kind::Fillet { radius, .. } => Some(radius.clone()),
             _ => None,
         });
-        assert!(
-            after_caret.as_deref().is_some_and(|s| s != "2 in"),
-            "next-frame Tab after ArrowLeft on a cold cache must accept a completion, got {after_caret:?}"
-        );
+        assert_eq!(after_caret.as_deref(), Some("2 * inner "), "next-frame Tab after ArrowLeft on a cold cache must accept `inner`");
 
         // Reset the cache and verify typing a prefix into a cold-cache Radius box and pressing Tab
         // on the very next frame completes `wall` (no dropped first completion on cold cache, #24011).

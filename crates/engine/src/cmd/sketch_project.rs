@@ -306,7 +306,7 @@ fn world_body(s: &Session, name: &str, path: Option<&[u64]>) -> Option<WorldBody
     }
     if let Some(target_path) = path
         && let Some((component, placement)) = doc.path_placement(target_path)
-        && let Some(b) = state.bodies.iter().filter(|b| doc.model_body_component(b) == component).find(|b| b.definition_name() == name)
+        && let Some(b) = state.bodies.iter().find(|b| b.definition_name() == name && doc.model_body_component(b) == component)
     {
         let frame = doc.placed_body_frame(b, &placement);
         return Some(WorldBody { own: b.definition_name().to_string(), component, path: target_path.to_vec(), frame });
@@ -761,6 +761,9 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
         || !sk.constraints.is_empty()
         || !sk.wires.is_empty()
         || !sk.wire_constraints.is_empty()
+        || !sk.equations.is_empty()
+        || !sk.patterns.is_empty()
+        || sk.points.iter().any(|p| p.exprs.is_some())
         || sk.links.iter().any(|l| link_source_needs_params(&l.source));
     let vals = if needs_params { doc.param_values().0 } else { std::collections::BTreeMap::new() };
     // A text's outlines are rebuilt from its numbers: the ones its expressions give come first
