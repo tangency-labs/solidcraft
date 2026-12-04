@@ -258,6 +258,9 @@ pairs whose meshes stay apart without intersecting them, intersects the rest in 
 returns after `budget_s` seconds (default 240) at most, listing the pairs it had no time for as
 not checked.
 
+In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and
+unchecked pairs on the clipboard, with volume, distance and location in millimetres.
+
 Mesh bodies (STL, 3MF and OBJ imports) are not checked by either command: each is listed in
 `unchecked` as `{a: name, b: null, reason: "mesh body: not checked"}`, so `count: 0` or an empty
 `overlaps` is not mistaken for "no overlap" when a mesh body was in the design. A pair with an
@@ -1070,7 +1073,8 @@ ignoring case. With `*` (any text) or `?` (any one character) in it, the whole n
 placed six times is listed six times, each under the components that hold it.
 
 Only the matches and their parents stay in the tree, opened for the search; closing a row there
-leaves the tree's own folds as they were. The filter narrows the search to the kinds
+leaves the tree's own folds as they were, and the row stays closed while you tick other kinds (new
+text opens it again). The filter narrows the search to the kinds
 you tick, each with how many it matches, or with nothing typed lists everything of those kinds;
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**

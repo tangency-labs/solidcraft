@@ -687,16 +687,19 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         ],
         Target::Body { name } => {
             let mut v = body_items(app, std::slice::from_ref(name), true);
-            // A selected browser body hands every selected body to Export, the mesh dialogs
-            // (#18902), Isolate, Show/Hide and Edge Lines. A row outside the selection still
-            // targets only that row.
+            // Commands that work on several bodies keep the selection when opened on one of its
+            // rows. A row outside the selection still targets only that body.
             let selected = sel_bodies(app);
             if selected.len() > 1 && selected.contains(name) {
                 let all_hidden = selected.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
                 let all_edgeless = selected.iter().all(|b| app.session.doc.edgeless_bodies.contains(b));
                 for item in &mut v {
                     match item.id.as_str() {
-                        "ui.export" | "ui.saveMesh" | "ui.sendToSlicer" | "ui.isolate" => {
+                        "ui.moveBodies" => {
+                            item.enabled = !selected.iter().any(|b| app.session.visibility.locked_bodies.contains(b));
+                            item.params = Some(json!({ "bodies": selected }));
+                        }
+                        "component.from_bodies" | "ui.export" | "ui.saveMesh" | "ui.sendToSlicer" | "ui.isolate" => {
                             item.params = Some(json!({ "bodies": selected }));
                         }
                         "ui.hide" | "ui.show" => {
@@ -3225,6 +3228,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.folderVisible" => {
             if let Some(key) = p.get("key").and_then(Value::as_str) {
                 crate::browser::toggle_folder(app, key);
+            }
+        }
+        "ui.groupContentsVisible" => {
+            if let (Some(group), Some(scope)) = (id_of(&p, "group"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_group_contents(app, group, scope);
             }
         }
         "ui.originAll" => {

@@ -1217,3 +1217,19 @@ fn feature_search_keeps_repeated_placement_rows_and_search_folds() {
     h.frames(2);
     assert_eq!((total(&h), count("Shape C")), (6, 6));
 }
+
+/// #26338: ticking another kind keeps the rows closed in the filtered tree; new text opens them.
+#[test]
+fn another_kind_keeps_the_rows_closed_in_the_filtered_tree() {
+    let mut h = assembly();
+    h.app.tree.search.show();
+    h.app.tree.search.kinds = [Kind::Body].into();
+    h.frames(2);
+    h.app.tree.search.toggle_closed("row");
+    h.app.tree.search.kinds = [Kind::Body, Kind::Sketch].into();
+    h.frames(2);
+    assert!(h.app.tree.search.closed("row"), "still closed with another kind ticked");
+    h.app.tree.search.text = "bolt".into();
+    h.frames(2);
+    assert!(!h.app.tree.search.closed("row"), "another text opens it again");
+}
