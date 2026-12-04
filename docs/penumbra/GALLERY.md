@@ -25,6 +25,7 @@ The cards are made from archived actual renderer outputs or explicitly labeled e
 | ![Machined finish controls](gallery/machined-finishes.jpg) | Isotropic, linear and concentric conductor response under one lighting rig. |
 | ![Editable brushing](gallery/assembly-editable-brushing.jpg) | Rotate one occurrence while the other instance and its finish remain unchanged. |
 | ![Brushing with an embedded normal map](gallery/embedded-normal-map.jpg) | Raw native display output from a saved embedded map and independent 90-degree edit. |
+| ![FDM printed layers with an unmapped reference](gallery/fdm-native-scale.jpg) | Native Radeon: 0.20 mm along two orthogonal directions and 0.40 mm along one direction, all sourced from embedded CAD maps. |
 
 ## Lights, color, optics and motion
 

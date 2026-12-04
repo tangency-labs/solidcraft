@@ -10,7 +10,7 @@
 | Spectral reference | Wavelength-specific CAD passes and CIE observer integration to XYZ; focused Opus result separates 480 and 660 nm centroids by about 1.06 mm versus about 0.00012 mm with fixed index. | The displayed focused image is a native receiver seeded from a certified flux case, not upstream native transport in that view. No claim of broad-area visible rainbow. |
 | Sequence durability | RX 9070 XT native, five 408 × 312 frames at 384 spp. Pause after two; resume three; no renders on verified replay. All PNG/EXR pairs identical to the uninterrupted run. Missing, stale, untracked and concurrent-writer cases fail. | Proof covers pass-boundary pause and per-frame commit admission, not system power loss or production queue integration. |
 | OIDN | External derivative tests showed error reductions on some scenes but sometimes lost calibrated edge contrast and leaked RGB under alpha zero; temporal holdouts did not justify enabling it by default. | Keep raw EXR immutable; edge-protection and temporal qualification pending. |
-| Nonmetal families | Acceptance distinguishes reflection width, build pitch and direction, grain, rubber response and coat shoulder. Archived Radeon walnut/ABS preserve spatial clearcoat differences. FDM 0.20/0.40 mm survived CAD packaging and CPU-profile validation. | New native rendered FDM and complete matched native qualification across all five families remain pending. |
+| Nonmetal families | Acceptance distinguishes reflection width, build pitch and direction, grain, rubber response and coat shoulder. Archived Radeon walnut/ABS preserve spatial clearcoat differences. FDM 0.20/0.40 mm survived CAD packaging and were recovered from native Radeon and software Vulkan renderings at the expected directions. | Complete matched native qualification across all five families and additional FDM views remains pending. |
 
 ## Checkpoint lineage
 
@@ -22,3 +22,10 @@ The native source was developed against upstream `0cd36f5a03a9a826bc1e9e6dffa4e7
 2. Run both a physical hardware Vulkan lane and software Vulkan. Keep the two results distinct. For each, save the scene, renderer settings, sample budget and actual device metadata.
 3. Compare raw EXR and tone-mapped derivatives separately. A same-image claim means exact bytes or a recorded numerical tolerance, not visual inspection alone.
 4. Start with self-contained CAD examples. The legacy Opus probes which accept a user-supplied authored project or flux directory do not grant rights to any external content.
+
+
+## Native FDM checkpoint
+
+Three independent 8 mm square PLA-style CAD coupons use the same material and lighting; only the embedded tangent-space normal map or its orientation changes. The test reopens the saved designs after removing the original PNG from its import location. The Radeon lane used 64 spp, and the software Vulkan lane used 12 spp at 256 × 256. At 0.025 mm/px in the central crop, the renderer recovered 0.20 mm along each axis and 0.40 mm along X. In each backend all unmapped controls were identical and alpha was unchanged. Three wrong-output controls (missing map, wrong pitch, wrong rotation) were rejected from the rendered EXRs.
+
+This is normal-only shading on a planar sidewall, not displaced geometry, sub-surface behavior, or a full print-material library. The reference derives pitch from the image, independently of the CAD setup label. [Machine-readable results](../../tools/penumbra/evidence/fdm-native-controls.json) and [gallery example](gallery/fdm-native-scale.jpg).
