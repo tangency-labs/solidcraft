@@ -39,6 +39,13 @@ pub trait Expressions: Send + Sync {
     /// Returns true when either changed the text; that frame's Enter then accepts the change
     /// instead of submitting.
     fn complete(&self, ui: &mut Ui, response: &Response, text: &mut String) -> bool;
+    /// This frame's wheel notches, signed (scrolling up is positive), for the drag-or-type number
+    /// field `id` while it is being edited, with `hovered` for the pointer over it. The field
+    /// steps its value by that many arrow presses, so the wheel steps it as Up and Down do. A
+    /// host that does not step with the wheel answers 0.
+    fn wheel_steps(&self, _ui: &Ui, _id: egui::Id, _hovered: bool) -> i64 {
+        0
+    }
     /// The display unit for the design unit name `units`: units per millimetre and the unit's
     /// name, as a length field's suffix shows it.
     fn unit_scale(&self, units: &str) -> (f64, &'static str);
