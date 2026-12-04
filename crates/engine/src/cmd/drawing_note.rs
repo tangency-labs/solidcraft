@@ -316,7 +316,7 @@ fn off_paper(d: &solidcraft_doc::drawing::Drawing, note: &Note, text: &str, at: 
 /// dimension's inspect does ([`view_on_sheet`]) and reads the model as it is evaluated.
 fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &str, at: usize) -> (Option<NoteLayoutResult>, Option<String>) {
     let (tips, centre, size, line_mm) = match note.anchor.view() {
-        Some(view) => match view_on_sheet(s, d, view, INSPECT) {
+        Some(view) => match view_on_sheet(s, d, view, note.paths().next().is_some(), INSPECT) {
             Ok(on) => (note_tips(s, d, note, r, &on.frame, INSPECT), on.centre, on.size, LineKind::Thin.width_mm(on.line_group)),
             Err(why) => return (None, Some(why.to_string())),
         },
