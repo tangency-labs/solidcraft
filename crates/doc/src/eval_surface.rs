@@ -240,6 +240,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if refined_form && !b.body.is_surface() {
                     return Err(DocError::Invalid("Thicken requires an open refined Form surface".into()));
                 }
+                if !b.body.is_mesh() && !b.is_surface() {
+                    return Err(DocError::Invalid(format!(
+                        "`{n}` is a solid, not a surface body: use Shell for a hollow solid, or Unstitch it into surfaces first"
+                    )));
+                }
                 let source = b.traced();
                 let planar = saved_for(form_planar_walls, index);
                 let halves = saved_for(form_half_walls, index);

@@ -2686,6 +2686,22 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!err.contains("invalid argument"), "expected clear refusal, got: {err}");
+
+        // An ordinary closed solid (not a surface body) is refused by name.
+        let mut s_solid = Session::default();
+        run(&mut s_solid, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Solid"}));
+        assert!(!s_solid.world_state().unwrap().body("Solid").unwrap().is_surface());
+        for sym in [false, true] {
+            let err = s_solid
+                .execute(
+                    "surface.thicken",
+                    &json!({"bodies": ["Solid"], "thickness": "2 mm", "symmetric": sym, "operation": "new_body", "body_name": "Rind"}),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("is a solid, not a surface body"), "sym={sym}: {err}");
+            assert!(s_solid.world_state().unwrap().body("Rind").is_none());
+        }
     }
 
     /// Surface Sweep: a line along y carried up a path in the XZ plane, straight then round a
