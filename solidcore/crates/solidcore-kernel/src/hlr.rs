@@ -2840,17 +2840,19 @@ fn crossings_past(
     };
     // The places after `k` in a cell's list of the chords that chord `k` is tested against,
     // ascending, into `out`: a crowded cell's finer grid says which are near, and no chord of
-    // another curve of its own group is among them.
+    // another curve of its own group is among them. Says how many places it listed before it
+    // left any out: the work it did, which the pair budget counts.
     let partners_of = |crowd: &Option<Crowd>,
                        lying: &Option<(usize, Vec<usize>)>,
                        cellv: &[usize],
                        k: usize,
-                       out: &mut Vec<usize>| {
+                       out: &mut Vec<usize>|
+     -> usize {
         let track_at = |l: usize| cellv.get(l).and_then(|i| segs.get(*i)).map(|s| s.track);
         let group_at = |l: usize| track_at(l).and_then(|t| group_of.get(t).copied());
         let (Some(track), Some(own)) = (track_at(k), group_at(k)) else {
             out.clear();
-            return;
+            return 0;
         };
         match lying {
             Some((g, outside)) if *g == own => {
@@ -2864,9 +2866,11 @@ fn crossings_past(
                 }
                 let from = outside.partition_point(|p| *p <= k);
                 out.extend(outside.get(from..).unwrap_or_default());
+                let listed = out.len();
                 if let Some(crowd) = crowd {
                     out.retain(|l| crowd.meets(k, *l));
                 }
+                listed
             }
             _ => {
                 match crowd {
@@ -2876,15 +2880,21 @@ fn crossings_past(
                         out.extend(k + 1..cellv.len());
                     }
                 }
+                let listed = out.len();
                 if grouped.get(track) == Some(&true) {
                     out.retain(|l| group_at(*l) != Some(own) || track_at(*l) == Some(track));
                 }
+                listed
             }
         }
     };
     // A pair of segments is visited once per cell they share, so the number of visits is
-    // known before the search starts: counted by rows, as the search runs them.
+    // known before the search starts: counted by rows, as the search runs them. Where curves
+    // lie on each other, what is counted is the places listed before any is left out, the work
+    // the search does whatever it then tests. The count is shared by the rows, so it stops
+    // once the budget is past whichever rows got there.
     let rows: Vec<usize> = (0..n).collect();
+    let listed = AtomicUsize::new(0);
     let visits = ctx.map(&rows, 4, |&y| {
         let mut visits = 0usize;
         let mut partners = Vec::new();
@@ -2899,9 +2909,13 @@ fn crossings_past(
                         if k % 1024 == 0 && ctx.cancelled() {
                             return Err(HlrError::Cancelled);
                         }
-                        partners_of(&crowd, &lying, cellv, k, &mut partners);
-                        visits = visits.saturating_add(partners.len());
-                        if visits > 500_000_000 {
+                        let work = partners_of(&crowd, &lying, cellv, k, &mut partners);
+                        visits = visits.saturating_add(work);
+                        if listed
+                            .fetch_add(work, Ordering::Relaxed)
+                            .saturating_add(work)
+                            > 500_000_000
+                        {
                             return Ok(visits);
                         }
                     }
@@ -2911,9 +2925,14 @@ fn crossings_past(
                         if k % 1024 == 0 && ctx.cancelled() {
                             return Err(HlrError::Cancelled);
                         }
-                        visits = visits.saturating_add(crowd.count(k, cellv.len(), &mut partners));
+                        let work = crowd.count(k, cellv.len(), &mut partners);
+                        visits = visits.saturating_add(work);
                         // Past the budget the sum is refused whatever the rest adds.
-                        if visits > 500_000_000 {
+                        if listed
+                            .fetch_add(work, Ordering::Relaxed)
+                            .saturating_add(work)
+                            > 500_000_000
+                        {
                             return Ok(visits);
                         }
                     }
@@ -2928,7 +2947,7 @@ fn crossings_past(
         Ok(visits)
     })?;
     let pairs = visits.iter().fold(0usize, |n, v| n.saturating_add(*v));
-    if pairs > 500_000_000 {
+    if pairs > 500_000_000 || listed.load(Ordering::Relaxed) > 500_000_000 {
         return Err(HlrError::Budget("crossing pair"));
     }
     let tol = 1e-9 * ctx.scale;
@@ -3012,7 +3031,7 @@ fn crossings_past(
             // crossings come out in the order they always did.
             let (crowd, lying) = (crowd_of(x, y, cellv), lying_of(cellv));
             for (k, &i) in cellv.iter().enumerate() {
-                partners_of(&crowd, &lying, cellv, k, &mut partners);
+                let _ = partners_of(&crowd, &lying, cellv, k, &mut partners);
                 for &j in partners.iter().filter_map(|l| cellv.get(*l)) {
                     visits += 1;
                     if visits % 65536 == 0 && ctx.cancelled() {

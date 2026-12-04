@@ -7106,6 +7106,56 @@ fn curves_lying_on_each_other_are_split_as_one_curve_is() {
     assert!(tests * 20 < tests_every, "{tests} of {tests_every}");
 }
 
+/// The pair budget counts what the search lists, the chords it then leaves out too (SolidCraft
+/// #26230): 40,000 short lines in two groups that lie on each other, in two places of one cell.
+/// Every line of one group would list every later line of the other before leaving it out,
+/// about 800 million places for no pair tested, and the budget refuses it before the search.
+#[test]
+fn the_pair_budget_counts_the_places_listed() {
+    let def = prepare(&cuboid([0.; 3], [1.; 3]), &Options::default()).unwrap();
+    let scene = [identity(0, [0.; 3])];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let defs = [def];
+    let ctx = context(&defs, &scene, &view, &Options::default(), &never).unwrap();
+    // One line sets the scene's extent; the two groups lie in the grid's first cell.
+    let mut curves = vec![C3::Line {
+        a: Vec3::ZERO,
+        b: Vec3::new(40., 40., 0.),
+    }];
+    for at in [0.01, 0.03] {
+        curves.extend((0..20_000).map(|_| C3::Line {
+            a: Vec3::new(at, 0.01, 0.),
+            b: Vec3::new(at + 0.001, 0.011, 0.),
+        }));
+    }
+    let mut tracks: Vec<Track> = curves
+        .iter()
+        .map(|curve| Track {
+            placement: 0,
+            curve,
+            range: [0., 1.],
+            source: Source::Edge {
+                edge: 0,
+                tangent: false,
+            },
+            acc: CurveAccuracy::Analytic,
+            own: Vec::new(),
+            bound: 0.,
+            own_eps: 1e-6,
+            samples: vec![
+                (0., view.screen(curve.at(0.))),
+                (1., view.screen(curve.at(1.))),
+            ],
+            sags: vec![0.],
+            splits: Vec::new(),
+        })
+        .collect();
+    assert!(matches!(
+        crossings(&mut tracks, &ctx),
+        Err(HlrError::Budget("crossing pair"))
+    ));
+}
+
 /// What the crossing search tests on shapes that crowd its grid (SolidCraft #25781): a plate of
 /// 256 holes seen from the top, where each hole's two rims lie on each other, and 64 pins seen
 /// from the side, eight behind each other. Before a crowded cell had a grid of its own these
