@@ -3,7 +3,7 @@
 
 use solidcore_ops::{affine as ops, prism};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea};
+use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, CircleArc, LoopPlacement, Matrix, OffsetQuad, SignedArea};
 
 use super::Solidcore;
 
@@ -135,6 +135,12 @@ impl Affine for Solidcore {
 
     fn same_sense(&self, direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
         ops::same_sense(direction, like)
+    }
+
+    fn arcs_span_across(&self, arcs: &[CircleArc], of: usize, way: [f64; 3], tol: f64) -> bool {
+        let arcs: Vec<ops::CircleArc> =
+            arcs.iter().map(|a| ops::CircleArc { center: a.center, axis: a.axis, radius: a.radius, start: a.start, angle: a.angle }).collect();
+        ops::arcs_span_across(&arcs, of, way, tol)
     }
 
     fn rect_of_aspect(&self, bl: [f64; 2], br: [f64; 2], top_left: Option<[f64; 2]>, aspect: f64) -> Option<[[f64; 2]; 4]> {

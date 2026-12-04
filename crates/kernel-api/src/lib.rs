@@ -55,7 +55,7 @@ pub mod tessellate;
 pub mod threads;
 pub mod topology;
 
-pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
+pub use affine::{Affine, AffineRefused, AxisRefusal, CircleArc, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
 pub use curves::{CurveRefused, CurveSample, Curves};
 pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;

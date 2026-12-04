@@ -610,6 +610,42 @@ impl Transform {
         Some([x, y])
     }
 
+    /// Not upstream: whether the arcs in `arcs` that lie on the circle of `arcs[of]` (centre and
+    /// radius within `tol`) together reach both points of that circle farthest along `way` and
+    /// against it: an edge's circle bounds a body that way from end to end only where its arcs
+    /// reach both. `way`'s part square to the circle's axis is taken, so a `way` along the axis,
+    /// or one with no length, reaches nothing. An arc spans from its `start` counter-clockwise
+    /// about its `axis` through its `angle`; one of a whole turn (within `1e-9`) spans every
+    /// point, and its start is on it. `false` for `of` out of range or a coordinate, radius,
+    /// angle or `tol` not finite.
+    #[must_use]
+    pub fn arcs_span_across(arcs: &[CircleArc], of: usize, way: Vec3, tol: f64) -> bool {
+        let Some(c) = arcs.get(of) else { return false };
+        let sound = |a: &CircleArc| {
+            finite3(a.center)
+                && finite3(a.axis)
+                && finite3(a.start)
+                && a.radius.is_finite()
+                && a.angle.is_finite()
+        };
+        if !(sound(c) && finite3(way) && tol.is_finite() && tol >= 0.0) {
+            return false;
+        }
+        let Ok(axis) = c.axis.unitize() else {
+            return false;
+        };
+        let Ok(w) = (way - axis * way.dot(axis)).unitize() else {
+            return false;
+        };
+        let same = |a: &CircleArc| {
+            sound(a) && a.center.distance(c.center) <= tol && (a.radius - c.radius).abs() <= tol
+        };
+        [w, -w].iter().all(|&w| {
+            let extreme = c.center + w * c.radius;
+            arcs.iter().any(|a| same(a) && arc_spans(a, extreme))
+        })
+    }
+
     /// Not upstream: the axes `x` and `y` of a frame whose normal runs along `d`: `x` is the unit
     /// cross product of `v`'s part square to `d` with `d`, and `y = d × x`; so `x`, `y` and `d` are
     /// unit and square to each other within a few ulps for any `v` taken, `x × y` runs along `d`,
@@ -757,6 +793,39 @@ const OP_MAPS: &str = "math::Transform";
 /// the difference and the length (an ulp each). So a remainder no longer than 16 ulps is
 /// rounding, not `v`, and gives no direction (brett19 on #22066).
 pub const FRAME_LEAN: f64 = 16.0 * f64::EPSILON;
+
+/// Not upstream: an arc of a circle, as [`Transform::arcs_span_across`] reads it: about `center`
+/// at `radius`, from `start` counter-clockwise about `axis` through `angle` radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CircleArc {
+    /// Its circle's centre.
+    pub center: Vec3,
+    /// Its circle's axis, the way it turns counter-clockwise about.
+    pub axis: Vec3,
+    /// Its circle's radius.
+    pub radius: f64,
+    /// Its start point.
+    pub start: Vec3,
+    /// The angle it spans, `TWO_PI` for a whole circle.
+    pub angle: f64,
+}
+
+/// Whether `point`, on `a`'s circle, lies on the arc `a` spans. A point at the start, which reads
+/// as just short of a whole turn, is on it.
+fn arc_spans(a: &CircleArc, point: Vec3) -> bool {
+    if a.angle >= TWO_PI - 1e-9 {
+        return true;
+    }
+    let (from, to) = (a.start - a.center, point - a.center);
+    if to.distance(from) <= 1e-9 * a.radius.max(1.0) {
+        return true;
+    }
+    let Ok(axis) = a.axis.unitize() else {
+        return false;
+    };
+    let turned = det::atan2(axis.dot(from.cross(to)), from.dot(to)).rem_euclid(TWO_PI);
+    turned <= a.angle + 1e-9
+}
 
 /// Whether every coordinate of `v` is finite.
 fn finite3(v: Vec3) -> bool {
@@ -1655,6 +1724,57 @@ pub fn left_side_inside_circle_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A circle of radius 20 about the origin in the XY plane, along X: the whole circle reaches
+    /// both ends; its upper half (from (20, 0) a half turn counter-clockwise) reaches both, ends
+    /// included; a quarter only one; a quarter and the opposite quarter together both; an arc of
+    /// another circle helps nothing; a way along the axis reaches nothing.
+    #[test]
+    fn arcs_span_across_a_circle_only_where_they_reach_both_ends() {
+        let arc = |center: Vec3, start: Vec3, angle: f64| CircleArc {
+            center,
+            axis: Vec3::Z,
+            radius: 20.0,
+            start,
+            angle,
+        };
+        let o = Vec3::ZERO;
+        let (east, west) = (Vec3::new(20.0, 0.0, 0.0), Vec3::new(-20.0, 0.0, 0.0));
+        let span = |arcs: &[CircleArc], way: Vec3| Transform::arcs_span_across(arcs, 0, way, 1e-9);
+        assert!(span(&[arc(o, east, TWO_PI)], Vec3::X));
+        assert!(span(&[arc(o, east, PI)], Vec3::X));
+        assert!(
+            !span(&[arc(o, east, PI)], Vec3::Y),
+            "the upper half misses (0, -20)"
+        );
+        assert!(
+            !span(&[arc(o, east, HALF_PI)], Vec3::X),
+            "a quarter misses (-20, 0)"
+        );
+        assert!(span(
+            &[arc(o, east, HALF_PI), arc(o, west, HALF_PI)],
+            Vec3::X
+        ));
+        assert!(!span(
+            &[
+                arc(o, east, HALF_PI),
+                arc(Vec3::new(1.0, 0.0, 0.0), west, HALF_PI)
+            ],
+            Vec3::X
+        ));
+        assert!(!span(&[arc(o, east, TWO_PI)], Vec3::Z));
+        assert!(
+            span(&[arc(o, east, TWO_PI)], Vec3::new(1.0, 0.0, 5.0)),
+            "the way's part in the plane counts"
+        );
+        assert!(!Transform::arcs_span_across(&[], 0, Vec3::X, 1e-9));
+        assert!(!Transform::arcs_span_across(
+            &[arc(o, east, f64::NAN)],
+            0,
+            Vec3::X,
+            1e-9
+        ));
+    }
 
     #[test]
     fn translation_between_brings_the_first_point_to_the_second() {

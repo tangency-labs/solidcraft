@@ -72,6 +72,17 @@ pub enum AxisRefusal {
     FlatMap,
 }
 
+/// An arc of a circle ([`crate::OpKind::Affine`]): about `center` at `radius`, from `start`
+/// counter-clockwise about `axis` through `angle` radians (`2π` for a whole circle).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CircleArc {
+    pub center: [f64; 3],
+    pub axis: [f64; 3],
+    pub radius: f64,
+    pub start: [f64; 3],
+    pub angle: f64,
+}
+
 /// A planar face square to a direction ([`crate::OpKind::Affine`]): its level and tolerance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SquareFaceLevel {
@@ -164,6 +175,10 @@ pub trait Affine: Backend {
     /// `direction`, reversed when it points more than a right angle away from `like`. `None`
     /// when either has no length or a number not finite.
     fn same_sense(&self, direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]>;
+    /// Whether the arcs of `arcs` on the circle of `arcs[of]` (centre and radius within `tol`)
+    /// together reach both of that circle's points farthest along `way` and against it: the
+    /// circle then bounds what it is on that way, end to end.
+    fn arcs_span_across(&self, arcs: &[CircleArc], of: usize, way: [f64; 3], tol: f64) -> bool;
     /// The corners (bottom-left, bottom-right, top-right, top-left) of a parallelogram on a plane:
     /// its bottom edge from `bl` to `br`, its top-left corner `top_left` when it may stretch, else
     /// `aspect` (height over width) times as high as wide. `None` for no area.

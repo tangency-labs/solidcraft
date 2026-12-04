@@ -1377,6 +1377,22 @@ fn an_overall_size_of_a_round_body_is_its_diameter() {
     assert!(width["record"]["kind"].get("faces").is_some(), "{width}");
 }
 
+/// A shaft with one flat, Ø40 × 60 along Z with the side past x = 12 cut away, is bounded across
+/// the front view by that flat on one side and its round on the other (32 wide, −20 to 12): no
+/// two flat faces bound it and no round's diameter is 32, so the overall width is refused, and
+/// the refusal says it is a flat on one side only, not that its flat faces are one plane.
+#[test]
+fn an_overall_size_of_a_shaft_with_one_flat_is_refused_for_what_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "body_name": "D"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 50, "height": 70, "corner": [12, -25, -5], "operation": "cut", "targets": ["D"]}));
+    let (mut s, front) = drawn_from(s, NamedView::Front);
+    let e = refused(&mut s, json!({"view": ids::encode(front), "kind": {"overall": {"body": "D"}}}));
+    assert!(e.contains("a flat face square to the view's width on one side only"), "{e}");
+    assert!(e.contains("(32.000 mm)"), "{e}");
+    assert!(!e.contains("one plane"), "{e}");
+}
+
 /// A length whose edge stops short of its body, where a corner is rounded, says so and where the
 /// overall size is (#20123): the top edge of the rounded plate reads 70 of 80. The same edge of the
 /// plain box, and an edge the body reaches no farther than, say nothing.
