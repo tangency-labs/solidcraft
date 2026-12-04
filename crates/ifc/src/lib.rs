@@ -20,6 +20,7 @@
 
 mod advanced;
 pub mod bodies;
+pub mod catalog;
 pub mod csg;
 pub mod export;
 mod faceted_exchange;
@@ -31,6 +32,7 @@ pub use faceted_exchange::mend;
 pub mod model;
 pub mod pierce;
 pub mod pset;
+pub mod pset_catalog;
 pub mod quantities;
 pub mod schema;
 mod shapes;

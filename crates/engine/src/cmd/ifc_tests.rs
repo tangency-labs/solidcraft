@@ -1,5 +1,8 @@
 use serde_json::{Value, json};
-use solidcraft_ifc::{Element, ElementClass, ExportElement, ExportInput, Extrusion, GlobalId, IfcModel, IfcVersion, PValue, Placement, Storey};
+use solidcraft_ifc::{
+    Element, ElementClass, ExportElement, ExportInput, Extrusion, GlobalId, IfcModel, IfcVersion, Layer, LayerSet, Material, PValue, Placement,
+    Storey,
+};
 
 use crate::Session;
 
@@ -32,6 +35,155 @@ fn scratch(name: &str) -> std::path::PathBuf {
 const WALL_VOLUME: f64 = 4000.0 * 200.0 * 3000.0;
 const ROOF_VOLUME: f64 = 4000.0 * 4000.0 * 200.0;
 
+#[test]
+fn picker_class_change_survives_design_and_ifc_and_refuses_incompatible_exports() {
+    let dir = scratch("class-picker");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": house(&dir)}));
+    let query = json!({"body":"Wall"});
+    let original = run(&mut s, "ifc.element", query.clone());
+    let choose = json!({"body":"Wall","schema":"ifc4","entity":"IfcPipeSegment","subtype":"RIGIDSEGMENT"});
+    let history = s.undo.len();
+    for (schema, entity, subtype) in [
+        ("ifc4", "IfcPipeSegment", "SKYLIGHT"),
+        ("ifc2x3", "IfcReinforcingBar", "MAIN"),
+        ("ifc4", "IfcWallStandardCase", "STANDARD"),
+        ("ifc4", "IfcPumpType", "USERDEFINED"),
+    ] {
+        refused(&mut s, "ifc.class.set", json!({"id":original["id"],"schema":schema,"entity":entity,"subtype":subtype}));
+    }
+    assert_eq!(s.undo.len(), history);
+    assert_eq!(run(&mut s, "ifc.class.set", choose.clone())["changed"], true);
+    assert_eq!(run(&mut s, "ifc.class.set", choose.clone())["changed"], false);
+    assert_eq!(s.undo.len(), history + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "ifc.element", query.clone()), original);
+    run(&mut s, "ifc.class.set", choose);
+    let path = dir.join("classified.sc");
+    run(&mut s, "file.save_as", json!({"path":path}));
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path":path}));
+    let now = run(&mut again, "ifc.element", query);
+    for key in ["name", "id", "bodies", "properties", "storey"] {
+        assert_eq!(now[key], original[key]);
+    }
+    assert_eq!(now["entity"], "IfcPipeSegment");
+    let out = dir.join("classified.ifc");
+    run(&mut again, "file.export", json!({"path":out, "format":"ifc4"}));
+    let bytes = std::fs::read_to_string(&out).unwrap();
+    let step = solidcraft_ifc::step::parse(&bytes).unwrap();
+    let row = step.of_type("IFCPIPESEGMENT").next().unwrap();
+    assert_eq!(row.attr(8).as_enum(), Some("RIGIDSEGMENT"));
+    assert!(row.attr(6).as_ref_id().is_some(), "same body representation");
+    assert_eq!(row.attr(0).as_str(), original["id"].as_str());
+    let back = solidcraft_ifc::import_ifc(&bytes).unwrap();
+    let pipe = back.model.element_by_source("Wall").unwrap();
+    assert_eq!(pipe.classification.as_ref().unwrap().entity, "IfcPipeSegment");
+    assert_eq!(pipe.predefined_type.as_deref(), Some("RIGIDSEGMENT"));
+    assert!(refused(&mut again, "file.export", json!({"path":out,"format":"ifc2x3"})).contains("IfcPipeSegment"));
+    assert_eq!(std::fs::read_to_string(out).unwrap(), bytes);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn class_set_saves_required_values() {
+    let dir = scratch("class-requirements");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path":house(&dir)}));
+    let wall = run(&mut s, "ifc.element", json!({"body":"Wall"}));
+    let required = json!({
+        "id":wall["id"],
+        "schema":"ifc2x3",
+        "entity":"IfcReinforcingBar",
+        "subtype":"MAIN",
+        "required_attributes":{"NominalDiameter":16.0,"CrossSectionArea":201.0}
+    });
+    let undo = s.undo.len();
+    let mut invalid = required.clone();
+    invalid["required_attributes"]["NominalDiameter"] = json!(0.0);
+    refused(&mut s, "ifc.class.set", invalid);
+    assert_eq!(s.undo.len(), undo, "invalid required data must not create an undo step");
+    run(&mut s, "ifc.class.set", required);
+    let required_attributes = s.doc.ifc.element(wall["id"].as_str().unwrap()).unwrap().classification.as_ref().unwrap().required_attributes.clone();
+    assert_eq!(required_attributes["NominalDiameter"], 16.0);
+    assert_eq!(required_attributes["CrossSectionArea"], 201.0);
+    let saved = dir.join("required-attributes.sc");
+    run(&mut s, "file.save_as", json!({"path":saved}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path":saved}));
+    let stored = reopened.doc.ifc.element(wall["id"].as_str().unwrap()).unwrap().classification.as_ref().unwrap();
+    assert_eq!(stored.required_attributes, required_attributes);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn class_set_changes_the_material_association_and_keeps_an_imported_class() {
+    let dir = scratch("material-association");
+    let path = house_of(&dir, false, IfcVersion::Ifc2x3, |model| {
+        model.materials.extend([Material::named("Concrete"), Material::named("Insulation")]);
+        // Archicad's build-up names can end in a space.
+        model.layer_sets.push(LayerSet {
+            name: "Exterior ".into(),
+            layers: vec![Layer { material: "Concrete".into(), thickness_mm: 200.0 }, Layer { material: "Insulation".into(), thickness_mm: 160.0 }],
+        });
+        model.elements[0].layer_set = Some("Exterior ".into());
+        model.elements[1].material = Some("Concrete".into());
+    });
+    // As Archicad writes its walls.
+    let text = std::fs::read_to_string(&path).unwrap().replace("IFCWALL(", "IFCWALLSTANDARDCASE(");
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path":path}));
+    let wall = run(&mut s, "ifc.element", json!({"body":"Wall"}));
+    assert_eq!(wall["entity"], "IfcWallStandardCase");
+    assert_eq!((wall["layer_set"].as_str(), wall["layers"].as_array().map(Vec::len)), (Some("Exterior "), Some(2)));
+    assert_eq!(run(&mut s, "ifc.model", json!({}))["layer_sets"], json!(["Exterior "]), "the names layer_set takes");
+    let id = wall["id"].as_str().unwrap().to_owned();
+    let element = |s: &Session| s.doc.ifc.element(&id).unwrap().clone();
+    let imported = element(&s).classification.unwrap();
+    assert!(!imported.assigned);
+    let keep = |key: &str, value: &str| {
+        let mut p = json!({"id":id,"schema":"ifc2x3","entity":"IfcWallStandardCase"});
+        p[key] = json!(value);
+        p
+    };
+
+    let undo = s.undo.len();
+    let standard = json!({"id":id,"schema":"ifc4","entity":"IfcWallStandardCase","subtype":"STANDARD"});
+    assert!(refused(&mut s, "ifc.class.set", standard).contains("choose IfcWall"));
+    assert!(refused(&mut s, "ifc.class.set", keep("layer_set", "Interior")).contains("Interior"));
+    let mut both = keep("material", "Concrete");
+    both["layer_set"] = json!("Exterior");
+    assert!(refused(&mut s, "ifc.class.set", both).contains("not both"));
+    assert_eq!(s.undo.len(), undo);
+
+    assert_eq!(run(&mut s, "ifc.class.set", keep("material", " Concrete "))["changed"], true);
+    let now = element(&s);
+    assert_eq!((now.material.as_deref(), now.layer_set.as_deref()), (Some("Concrete"), None));
+    assert_eq!(s.doc.ifc.model().unwrap().materials.iter().filter(|material| material.name.contains("Concrete")).count(), 1);
+    assert_eq!(now.classification.as_ref(), Some(&imported), "a material alone keeps the class as the file gives it");
+    run(&mut s, "ifc.class.set", keep("layer_set", "Exterior"));
+    let now = element(&s);
+    assert_eq!((now.material.as_deref(), now.layer_set.as_deref()), (None, Some("Exterior ")), "the model's own spelling");
+    run(&mut s, "ifc.class.set", keep("material", "Timber"));
+    assert!(s.doc.ifc.model().unwrap().material_named("Timber").is_some());
+    assert_eq!(s.undo.len(), undo + 3);
+
+    let out = dir.join("timber.ifc");
+    run(&mut s, "file.export", json!({"path":out,"format":"ifc2x3"}));
+    let step = solidcraft_ifc::step::parse(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert!(step.of_type("IFCWALLSTANDARDCASE").next().is_none(), "IFC2X3 needs a layer set usage, axis and SweptSolid for it");
+    let wall_row = step.of_type("IFCWALL").next().unwrap().id;
+    let timber = step.of_type("IFCMATERIAL").find(|material| material.attr(0).as_str() == Some("Timber")).unwrap().id;
+    assert!(step.of_type("IFCRELASSOCIATESMATERIAL").any(|relation| relation.attr(5).as_ref_id() == Some(timber)
+        && relation.attr(4).as_list().unwrap().iter().any(|related| related.as_ref_id() == Some(wall_row))));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.ifc.model().unwrap().material_named("Timber").is_none(), "the new material goes with its association");
+    assert_eq!(element(&s).layer_set.as_deref(), Some("Exterior "));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A house of one storey as an IFC file: a wall 4 m long, 200 mm thick and 3 m high, given as an
 /// extrusion, with two properties; and a roof slab 4 m square and 200 mm thick on top of it,
 /// given as triangles.
@@ -40,6 +192,11 @@ fn house(dir: &std::path::Path) -> String {
 }
 
 fn house_with_roof(dir: &std::path::Path, solid_roof: bool) -> String {
+    house_of(dir, solid_roof, IfcVersion::Ifc4, |_| {})
+}
+
+/// [`house_with_roof`] in `version`, its model changed by `edit` before it is written.
+fn house_of(dir: &std::path::Path, solid_roof: bool, version: IfcVersion, edit: impl FnOnce(&mut IfcModel)) -> String {
     let extrusion = |profile: Vec<[f64; 2]>, depth_mm: f64, z: f64| Extrusion {
         profile,
         holes: Vec::new(),
@@ -58,6 +215,7 @@ fn house_with_roof(dir: &std::path::Path, solid_roof: bool) -> String {
     let mut roof = Element::new(GlobalId::from_u128(2), "Roof", ElementClass::Roof);
     roof.storey = Some("Ground floor".into());
     model.elements = vec![wall, roof];
+    edit(&mut model);
     let roof_shape = extrusion(vec![[0.0, 0.0], [4000.0, 0.0], [4000.0, 4000.0], [0.0, 4000.0]], 200.0, 3000.0);
     let geometry = vec![
         ExportElement {
@@ -73,8 +231,8 @@ fn house_with_roof(dir: &std::path::Path, solid_roof: bool) -> String {
             ..Default::default()
         },
     ];
-    let text = solidcraft_ifc::export_ifc(&ExportInput { model: &model, geometry, version: IfcVersion::Ifc4, file_name: "house.ifc".into() })
-        .expect("valid IFC fixture");
+    let text =
+        solidcraft_ifc::export_ifc(&ExportInput { model: &model, geometry, version, file_name: "house.ifc".into() }).expect("valid IFC fixture");
     let path = dir.join("house.ifc");
     std::fs::write(&path, text).unwrap();
     path.to_string_lossy().to_string()

@@ -4,6 +4,10 @@
 //! older design has none, which reads as a design without a building model; nothing in it is
 //! rewritten. The last release doesn't know the section: it asks for an update, opens the design's
 //! bodies and components as they are, and keeps the section for the next save.
+//! An element's optional `classification` also records its exact occurrence entity, schema,
+//! subtype, ObjectType and any schema-required numeric attributes (lengths in millimetres and
+//! areas in square millimetres). An explicit assignment is distinguished from source metadata so
+//! export cannot silently replace a user's choice. Older designs without it retain their family.
 //!
 //! `"ifc_proxy_ids"` also keeps the GlobalIds allocated by a successful IFC export for
 //! unmapped bodies. Keys use the saved feature, body slot or frame line, and occurrence path,

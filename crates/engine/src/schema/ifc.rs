@@ -71,6 +71,9 @@ pub struct IfcModelResult {
     pub storeys: Vec<IfcStorey>,
     /// The materials, by name.
     pub materials: Vec<String>,
+    /// The layered build-ups, by name: what `ifc.class.set` takes as `layer_set`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_sets: Vec<String>,
     /// How many elements there are of each class.
     pub classes: BTreeMap<String, usize>,
     /// How many elements there are.
@@ -131,6 +134,9 @@ pub struct IfcElementResult {
     pub name: String,
     /// Its class (see `ifc.model`).
     pub class: String,
+    /// Exact occurrence (e.g. IfcPipeSegment), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
     /// Its IFC predefined type, such as `STUD` for a member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predefined_type: Option<String>,
@@ -146,6 +152,9 @@ pub struct IfcElementResult {
     /// Its material, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<String>,
+    /// Its layered build-up, by name (see `ifc.model`'s `layer_sets`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_set: Option<String>,
     /// Its layered build-up, outside to inside or bottom to top.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<IfcLayer>,
@@ -206,6 +215,38 @@ pub struct IfcPropertySetResult {
     /// False when the property already was so.
     pub changed: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Atomically replace one element's classification. Optional subtype means the STEP field is unset.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct IfcClassSetParams {
+    pub id: Option<String>,
+    pub body: Option<String>,
+    pub schema: String,
+    pub entity: String,
+    pub subtype: Option<String>,
+    pub object_type: Option<String>,
+    /// Schema-required numeric attributes, in the IFC model's canonical units.
+    #[serde(default)]
+    pub required_attributes: BTreeMap<String, f64>,
+    /// A material to associate with the element instead of its layer set or material; one the
+    /// model lacks is added to it.
+    #[serde(default)]
+    pub material: Option<String>,
+    /// A layer set of the model to associate with the element instead of its material.
+    #[serde(default)]
+    pub layer_set: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IfcClassSetResult {
+    pub id: String,
+    pub entity: String,
+    pub subtype: Option<String>,
+    pub changed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

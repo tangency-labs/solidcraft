@@ -152,6 +152,7 @@ mod i18n_ui_tests;
 pub mod icon_svg;
 pub mod icons;
 pub mod ifc_dialog;
+mod ifc_properties;
 pub mod import_options;
 pub mod inference;
 pub mod input_sources;
@@ -964,6 +965,7 @@ pub struct SolveApp {
     pub design_report: Option<design_report::DesignReport>,
     /// The IFC schema choice, when exporting a design to IFC.
     pub ifc_export: Option<ifc_dialog::ExportDialog>,
+    ifc_properties: Option<ifc_properties::Inspector>,
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
@@ -1442,6 +1444,7 @@ impl SolveApp {
             sketch_report: None,
             design_report: None,
             ifc_export: None,
+            ifc_properties: None,
             bom: None,
             material_card_review: None,
             menu: context_menu::MenuState::default(),
@@ -2788,6 +2791,7 @@ impl SolveApp {
                     dim_view::cancel();
                     self.bom = None;
                     design_properties::close_object(self);
+                    self.ifc_properties = None;
                     timeline::stop_playback(self);
                     self.menu.props = None;
                     sketch_attachment_ui::clear(self);
@@ -5794,6 +5798,7 @@ impl SolveApp {
         // A file's import options are asked on Home too, where Open and Import start.
         import_options::show(self, ui.ctx());
         ifc_dialog::show_export(self, ui.ctx());
+        ifc_properties::show(self, ui.ctx());
         open_meshing::show(self, ui.ctx());
         documents::prompt(self, ui.ctx());
         open_elsewhere::show(self, ui.ctx());

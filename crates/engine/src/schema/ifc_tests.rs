@@ -1,7 +1,10 @@
 use serde_json::{Value, json};
 use solidcraft_ifc::{Element, ElementClass, ExportElement, ExportInput, Extrusion, GlobalId, IfcModel, IfcVersion, PValue, Placement, Storey};
 
-use super::{IfcElementParams, IfcElementResult, IfcModelParams, IfcModelResult, IfcPropertySetParams, IfcPropertySetResult};
+use super::{
+    IfcClassSetParams, IfcClassSetResult, IfcElementParams, IfcElementResult, IfcModelParams, IfcModelResult, IfcPropertySetParams,
+    IfcPropertySetResult,
+};
 use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -51,6 +54,10 @@ fn matches(schema: schemars::Schema, id: &str, reply: &Value, warned: bool) {
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<IfcModelParams>(), &["elements"]);
     assert_keys(input_schema_for::<IfcElementParams>(), &["body", "id"]);
+    assert_keys(
+        input_schema_for::<IfcClassSetParams>(),
+        &["body", "entity", "id", "layer_set", "material", "object_type", "required_attributes", "schema", "subtype"],
+    );
     assert_keys(input_schema_for::<IfcPropertySetParams>(), &["body", "id", "name", "set", "value"]);
 }
 
@@ -108,6 +115,8 @@ fn the_commands_reply_with_their_schemas() {
     }
     let wall = run(&mut s, "ifc.element", json!({"body": "Wall"}));
     matches(output_schema_for::<IfcElementResult>(), "ifc.element", &wall, false);
+    let p = json!({"body":"Wall","schema":"ifc4","entity":"IfcWindow","subtype":"SKYLIGHT"});
+    matches(output_schema_for::<IfcClassSetResult>(), "ifc.class.set", &run(&mut s, "ifc.class.set", p), false);
     matches(output_schema_for::<IfcElementResult>(), "ifc.element", &run(&mut s, "ifc.element", json!({"id": wall["id"], "bodies": 1})), true);
     for (value, warned) in [(json!("REI 60"), false), (json!(0.25), false), (json!(3), false), (json!(false), false), (Value::Null, false)] {
         let p = json!({"body": "Wall", "set": "Pset_WallCommon", "name": "Extra", "value": value});

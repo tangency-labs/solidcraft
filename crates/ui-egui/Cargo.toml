@@ -35,6 +35,7 @@ solidcraft-views = { workspace = true }
 solidcore-record = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-engine = { workspace = true }
+solidcraft-ifc = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-control-egui = { workspace = true }
 # The UI kit and its components (ribbon, app bar, history bar, navigation bar, view compass,

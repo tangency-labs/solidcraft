@@ -1,6 +1,7 @@
 //! IFC schema versions this crate reads and writes.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum IfcVersion {
     Ifc2x3,
     Ifc4,

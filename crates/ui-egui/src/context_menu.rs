@@ -1262,6 +1262,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
         v.push(act("ui.appearance", "Appearance", "appearance").key("A"));
         v.push(act("ui.properties", "Properties", "measure").with(json!({ "bodies": [face] })));
+        if matches!(sel, [Sel::Face { .. }]) {
+            v.extend(crate::ifc_properties::item(app, &face));
+        }
         v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": [face] })));
         v.push(Item::sep());
         v.push(act("ui.delete", "Delete", "delete").key("Del"));
@@ -1464,6 +1467,12 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
             .with(json!({ "bodies": names, "show": all_edgeless })),
         isolate_bodies_item(app, bodies),
     ];
+    if let [body] = bodies
+        && let Some(item) = crate::ifc_properties::item(app, body)
+        && let Some(at) = v.iter().position(|i| i.id == "ui.properties")
+    {
+        v.insert(at + 1, item);
+    }
     // A row of several selected bodies sets them all, as its Appearance does.
     let selected = sel_bodies(app);
     let faded = if browser && bodies.iter().all(|b| selected.contains(b)) { selected } else { bodies.to_vec() };
@@ -2857,6 +2866,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             let fallback = if bodies.len() == 1 { bodies.join("") } else { format!("{} bodies", bodies.len()) };
             crate::design_properties::open_object(app, command, &params, fallback);
         }
+        "ui.ifcProperties" => crate::ifc_properties::open(app, &p),
         "ui.designProperties" => app.start("document.metadata"),
         "ui.insertOpenDesign" => {
             let (Some(path), name) = (p.get("path").and_then(Value::as_str), p.get("name").and_then(Value::as_str).unwrap_or_default()) else {

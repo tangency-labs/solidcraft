@@ -279,7 +279,8 @@ pub fn import_ifc_watched(text: &str, watch: &dyn Watch) -> Result<ImportedModel
     let total = file.entities.len();
     for (done, entity) in file.entities.values().enumerate() {
         check(watch, "importing", done, total)?;
-        let Some(class) = class_of(&entity.name, placed.contains(&entity.id)) else { continue };
+        let exact = out.version.and_then(|v| crate::catalog::lookup(v, &entity.name).map(|c| (c, v)));
+        let Some(class) = exact.map(|(c, _)| c.family()).or_else(|| class_of(&entity.name, placed.contains(&entity.id))) else { continue };
         let global_id = element_id(entity);
         let raw_name = entity.attr(2).as_str().unwrap_or("").trim().to_string();
         let base = if raw_name.is_empty() { format!("{}-{}", capitalized(class.as_snake()), entity.id) } else { raw_name };
@@ -287,7 +288,15 @@ pub fn import_ifc_watched(text: &str, watch: &dyn Watch) -> Result<ImportedModel
 
         let mut el = Element::new(global_id, source.clone(), class);
         el.name = base;
-        el.predefined_type = predefined_type(entity, out.version);
+        el.classification = exact.map(|(c, v)| c.read(v, entity, units.length_to_mm, units.area_to_mm2));
+        el.predefined_type = if let Some(exact) = &el.classification {
+            match exact.subtype.as_deref() {
+                None | Some("USERDEFINED" | "NOTDEFINED") => exact.object_type.clone(),
+                _ => exact.subtype.clone(),
+            }
+        } else {
+            predefined_type(entity, out.version)
+        };
         // Part of another element (a stud of a framed wall): it is where
         // its whole is, unless the file places it itself.
         let whole = whole_of.get(&entity.id).and_then(|id| file.get(*id));
@@ -988,14 +997,14 @@ fn read_pset(file: &StepFile, units: &UnitScales, def: &StepEntity, issues: &mut
             match read.len() {
                 0 => None,
                 1 => read.pop(),
-                _ => Some(PValue::Text(read.iter().map(value_text).collect::<Vec<_>>().join(", "))),
+                _ => Some(PValue::Text(read.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))),
             }
         };
         let value = match p.name.as_str() {
             "IFCPROPERTYSINGLEVALUE" => one(p.attr(2)),
             "IFCPROPERTYENUMERATEDVALUE" | "IFCPROPERTYLISTVALUE" => several(p.attr(2)),
             "IFCPROPERTYBOUNDEDVALUE" => match (one(p.attr(3)), one(p.attr(2))) {
-                (Some(low), Some(high)) => Some(PValue::Text(format!("{} – {}", value_text(&low), value_text(&high)))),
+                (Some(low), Some(high)) => Some(PValue::Text(format!("{low} – {high}"))),
                 (low, high) => low.or(high),
             },
             other => {
@@ -1033,19 +1042,6 @@ fn finite_value(value: &PValue) -> bool {
     match value {
         PValue::Real(x) | PValue::LengthMm(x) | PValue::AreaMm2(x) | PValue::VolumeMm3(x) | PValue::MassG(x) => x.is_finite(),
         PValue::Text(_) | PValue::Bool(_) | PValue::Integer(_) => true,
-    }
-}
-
-fn value_text(value: &PValue) -> String {
-    match value {
-        PValue::Text(text) => text.clone(),
-        PValue::Bool(b) => b.to_string(),
-        PValue::Integer(n) => n.to_string(),
-        PValue::Real(x) => x.to_string(),
-        PValue::LengthMm(x) => format!("{x} mm"),
-        PValue::AreaMm2(x) => format!("{x} mm²"),
-        PValue::VolumeMm3(x) => format!("{x} mm³"),
-        PValue::MassG(x) => format!("{x} g"),
     }
 }
 

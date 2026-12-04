@@ -298,6 +298,7 @@ generator.insert                  an ordering code inserted as a parametric part
 generator.list                    lists installed generator packages: crates/engine/src/generator/tests.rs and crates/engine/src/cmd/generator_tests.rs
 generator.parse                   reads an ordering code against a package, no geometry: crates/engine/src/generator/tests.rs and crates/engine/src/cmd/generator_tests.rs
 generator.template                tries a field template alone: crates/engine/src/cmd/generator_tests.rs and crates/engine/src/generator/code_template_tests.rs
+ifc.class.set                    IFC occurrence classification and undo: crates/engine/src/cmd/ifc_tests.rs
 ifc.element                      IFC metadata query: crates/engine/src/cmd/ifc_tests.rs and crates/engine/src/schema/ifc_tests.rs
 ifc.model                        IFC model query: crates/engine/src/cmd/ifc_tests.rs and crates/engine/src/schema/ifc_tests.rs
 ifc.property.set                 IFC property edits and undo: crates/engine/src/cmd/ifc_tests.rs and crates/engine/src/schema/ifc_tests.rs

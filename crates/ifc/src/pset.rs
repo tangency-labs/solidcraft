@@ -49,6 +49,37 @@ pub enum PValue {
     MassG(f64),
 }
 
+impl PValue {
+    pub fn unit(&self) -> Option<&'static str> {
+        match self {
+            Self::LengthMm(_) => Some("mm"),
+            Self::AreaMm2(_) => Some("mm²"),
+            Self::VolumeMm3(_) => Some("mm³"),
+            Self::MassG(_) => Some("g"),
+            _ => None,
+        }
+    }
+
+    pub fn bare_text(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Bool(b) => b.to_string(),
+            Self::Integer(n) => n.to_string(),
+            Self::Real(x) | Self::LengthMm(x) | Self::AreaMm2(x) | Self::VolumeMm3(x) | Self::MassG(x) => x.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for PValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.bare_text())?;
+        if let Some(unit) = self.unit() {
+            write!(f, " {unit}")?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

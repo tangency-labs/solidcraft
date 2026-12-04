@@ -70,6 +70,208 @@ fn every_class_comes_back_as_itself_in_every_version() {
 }
 
 #[test]
+fn picker_writes_schema_specific_enum_slots_and_user_defined_names() {
+    use solidcraft_ifc::catalog::Classification;
+    for (schema, name, kind, slot, object_type) in [
+        (IfcVersion::Ifc2x3, "IfcRoof", Some("GABLE_ROOF"), 8, None),
+        (IfcVersion::Ifc2x3, "IfcElectricDistributionPoint", Some("USERDEFINED"), 8, Some("Meter cabinet")),
+        (IfcVersion::Ifc4, "IfcWindow", Some("SKYLIGHT"), 10, None),
+        (IfcVersion::Ifc4x3, "IfcPipeSegment", None, 8, None),
+    ] {
+        let mut model = model_of(&[ElementClass::Wall]);
+        model.elements[0].classification = Some(Classification {
+            schema,
+            entity: name.into(),
+            subtype: kind.map(str::to_owned),
+            object_type: object_type.map(str::to_owned),
+            assigned: true,
+            required_attributes: Default::default(),
+        });
+        let export =
+            |m: &IfcModel| export_ifc(&ExportInput { model: m, geometry: Vec::new(), version: schema, file_name: "picker.ifc".into() }).unwrap();
+        let text = export(&model);
+        let imported = import_ifc(&text).unwrap();
+        let second = export(&imported.model);
+        for bytes in [&text, &second] {
+            let file = parse(bytes).unwrap();
+            let upper = name.to_ascii_uppercase();
+            let row = file.of_type(&upper).next().unwrap();
+            assert_eq!(row.attr(slot).as_enum(), kind, "{schema:?} {name}");
+            assert_eq!(row.attr(4).as_str(), object_type);
+            if name == "IfcElectricDistributionPoint" {
+                assert_eq!(row.attr(9).as_str(), object_type);
+            }
+        }
+    }
+}
+
+#[test]
+fn class_requirements_are_saved_and_exported_without_faking_geometry_or_relationships() {
+    use solidcraft_ifc::catalog::Classification;
+
+    let mut reinforcement = model_of(&[ElementClass::Reinforcement]);
+    reinforcement.elements[0].classification = Some(Classification {
+        schema: IfcVersion::Ifc2x3,
+        entity: "IfcReinforcingBar".into(),
+        subtype: Some("MAIN".into()),
+        object_type: None,
+        assigned: true,
+        required_attributes: [("NominalDiameter".into(), 16.0), ("CrossSectionArea".into(), 201.0)].into(),
+    });
+    let text = export_ifc(&ExportInput { model: &reinforcement, geometry: Vec::new(), version: IfcVersion::Ifc2x3, file_name: "bar.ifc".into() })
+        .expect("required bar attributes are present");
+    let file = parse(&text).unwrap();
+    let bar = file.of_type("IFCREINFORCINGBAR").next().unwrap();
+    assert_eq!(bar.attr(9).as_f64(), Some(16.0));
+    assert!((bar.attr(10).as_f64().unwrap() - 0.000201).abs() < 1e-12);
+    let imported = import_ifc(&text).expect("required bar attributes are imported");
+    let imported_bar = imported.model.elements.iter().find(|element| element.name == reinforcement.elements[0].name).unwrap();
+    assert_eq!(imported_bar.classification.as_ref().unwrap().required_attributes["NominalDiameter"], 16.0);
+    assert_eq!(imported_bar.classification.as_ref().unwrap().required_attributes["CrossSectionArea"], 201.0);
+    let cross_schema =
+        export_ifc(&ExportInput { model: &reinforcement, geometry: Vec::new(), version: IfcVersion::Ifc4, file_name: "bar-ifc4.ifc".into() })
+            .expect("IFC2X3-only required attributes do not invalidate a compatible IFC4 class");
+    assert!(parse(&cross_schema).unwrap().of_type("IFCREINFORCINGBAR").next().is_some());
+}
+
+#[test]
+fn import_only_classes_export_as_their_supertype_with_their_relationships() {
+    use solidcraft_ifc::catalog::Classification;
+    use solidcraft_ifc::{Layer, LayerSet};
+
+    let layered = |model: &mut IfcModel| {
+        model.layer_sets.push(LayerSet { name: "Exterior".into(), layers: vec![Layer { material: "Steel".into(), thickness_mm: 360.0 }] });
+        model.elements[0].material = None;
+        model.elements[0].layer_set = Some("Exterior".into());
+    };
+    let export = |model: &IfcModel, version| export_ifc(&ExportInput { model, geometry: Vec::new(), version, file_name: "wall.ifc".into() });
+    let layer_set_of = |text: &str| {
+        let file = parse(text).unwrap();
+        assert!(file.of_type("IFCWALLSTANDARDCASE").next().is_none(), "deprecated or unbacked StandardCase written");
+        let wall = file.of_type("IFCWALL").next().unwrap();
+        let set = file.of_type("IFCMATERIALLAYERSET").next().unwrap().id;
+        assert!(file.of_type("IFCRELASSOCIATESMATERIAL").any(|relation| relation.attr(5).as_ref_id() == Some(set)
+            && relation.attr(4).as_list().unwrap().iter().any(|id| id.as_ref_id() == Some(wall.id))));
+        wall.attr(8).as_enum().map(str::to_owned)
+    };
+
+    // A StandardCase an earlier build assigned needs no SweptSolid or opening to be written.
+    let mut assigned = model_of(&[ElementClass::Wall]);
+    layered(&mut assigned);
+    assigned.elements[0].classification = Some(Classification {
+        schema: IfcVersion::Ifc4,
+        entity: "IfcWallStandardCase".into(),
+        subtype: Some("STANDARD".into()),
+        object_type: None,
+        assigned: true,
+        required_attributes: Default::default(),
+    });
+    assert_eq!(layer_set_of(&export(&assigned, IfcVersion::Ifc4).expect("written as IfcWall")).as_deref(), Some("STANDARD"));
+
+    // A file's own IFC2X3 IfcWallStandardCase, read and written again unedited.
+    let mut plain = model_of(&[ElementClass::Wall]);
+    layered(&mut plain);
+    let text = export(&plain, IfcVersion::Ifc2x3).unwrap().replace("IFCWALL(", "IFCWALLSTANDARDCASE(");
+    let imported = import_ifc(&text).unwrap();
+    let wall = imported.model.elements.iter().find(|element| element.name == "wall-1").unwrap();
+    let selection = wall.classification.as_ref().unwrap();
+    assert_eq!((selection.entity.as_str(), selection.assigned), ("IfcWallStandardCase", false));
+    assert_eq!(wall.layer_set.as_deref(), Some("Exterior"));
+    for version in [IfcVersion::Ifc2x3, IfcVersion::Ifc4, IfcVersion::Ifc4x3] {
+        layer_set_of(&export(&imported.model, version).unwrap_or_else(|e| panic!("{version:?}: {e}")));
+    }
+
+    let mut assembly = model_of(&[ElementClass::Wall, ElementClass::Member]);
+    let parent = assembly.elements[0].global_id.clone();
+    assembly.elements[0].classification = Some(Classification {
+        schema: IfcVersion::Ifc4,
+        entity: "IfcWallElementedCase".into(),
+        subtype: Some("ELEMENTEDWALL".into()),
+        object_type: None,
+        assigned: true,
+        required_attributes: Default::default(),
+    });
+    assembly.elements[1].parent = Some(parent);
+    let text = export(&assembly, IfcVersion::Ifc4).expect("an ElementedCase is written as IfcWall with its parts");
+    let file = parse(&text).unwrap();
+    assert!(file.of_type("IFCWALLELEMENTEDCASE").next().is_none());
+    let wall = file.of_type("IFCWALL").next().unwrap();
+    assert_eq!(wall.attr(8).as_enum(), Some("ELEMENTEDWALL"));
+    let relation = file.of_type("IFCRELAGGREGATES").find(|relation| relation.attr(4).as_ref_id() == Some(wall.id)).unwrap();
+    let child_step_id = file.of_type("IFCMEMBER").next().unwrap().id;
+    assert!(relation.attr(5).as_list().unwrap().iter().any(|id| id.as_ref_id() == Some(child_step_id)));
+}
+
+#[test]
+fn standard_pset_properties_export_with_their_ifc_datatypes_and_enumerations() {
+    use solidcraft_ifc::catalog::Classification;
+
+    let mut model = model_of(&[ElementClass::Wall]);
+    model.elements[0].classification = Some(Classification {
+        schema: IfcVersion::Ifc4,
+        entity: "IfcWall".into(),
+        subtype: None,
+        object_type: None,
+        assigned: true,
+        required_attributes: Default::default(),
+    });
+    let set = model.elements[0].pset_mut("Pset_WallCommon");
+    set.set("FireRating", PValue::Text("REI 60".into()));
+    set.set("IsExternal", PValue::Bool(true));
+    set.set("Status", PValue::Text("EXISTING".into()));
+    let text = export_ifc(&ExportInput { model: &model, geometry: Vec::new(), version: IfcVersion::Ifc4, file_name: "psets.ifc".into() }).unwrap();
+    let file = parse(&text).unwrap();
+    let single = |name| file.of_type("IFCPROPERTYSINGLEVALUE").find(|property| property.attr(0).as_str() == Some(name)).unwrap();
+    assert!(matches!(single("FireRating").attr(2), StepValue::Typed(kind, value) if kind == "IFCLABEL" && value.as_str() == Some("REI 60")));
+    assert!(matches!(single("IsExternal").attr(2), StepValue::Typed(kind, value) if kind == "IFCBOOLEAN" && value.as_enum() == Some("T")));
+    let status = file.of_type("IFCPROPERTYENUMERATEDVALUE").find(|property| property.attr(0).as_str() == Some("Status")).unwrap();
+    let status_values = status.attr(2).as_list().unwrap();
+    assert!(matches!(&status_values[0], StepValue::Typed(kind, value) if kind == "IFCLABEL" && value.as_str() == Some("EXISTING")));
+    let enumeration = file.deref(status.attr(3)).unwrap();
+    assert_eq!(enumeration.attr(0).as_str(), Some("PEnum_ElementStatus"));
+    assert!(
+        enumeration.attr(1).as_list().unwrap().iter().any(|value| matches!(value, StepValue::Typed(_, inner) if inner.as_str() == Some("EXISTING")))
+    );
+}
+
+#[test]
+fn imported_standard_property_values_export_in_every_schema() {
+    use solidcraft_ifc::catalog::Classification;
+
+    // Archicad writes IFCCOUNTMEASURE(17.), read as an integer; IfcCountMeasure is a NUMBER in
+    // IFC2X3 and IFC4 but an INTEGER in IFC4X3. A value no standard type holds keeps its own type.
+    let mut model = model_of(&[ElementClass::Stair]);
+    model.elements[0].classification = Some(Classification {
+        schema: IfcVersion::Ifc2x3,
+        entity: "IfcStair".into(),
+        subtype: None,
+        object_type: None,
+        assigned: false,
+        required_attributes: Default::default(),
+    });
+    let set = model.elements[0].pset_mut("Pset_StairCommon");
+    set.set("NumberOfRiser", PValue::Integer(17));
+    set.set("NumberOfTreads", PValue::Real(16.0));
+    set.set("RiserHeight", PValue::Text("170 – 175".into()));
+    set.set("Status", PValue::Text("Existing".into()));
+    let label = |text: &str| StepValue::Typed("IFCLABEL".into(), Box::new(StepValue::Str(text.into())));
+    for (version, riser, treads) in [
+        (IfcVersion::Ifc2x3, StepValue::Real(17.0), StepValue::Real(16.0)),
+        (IfcVersion::Ifc4, StepValue::Real(17.0), StepValue::Real(16.0)),
+        (IfcVersion::Ifc4x3, StepValue::Integer(17), StepValue::Integer(16)),
+    ] {
+        let text = export_ifc(&ExportInput { model: &model, geometry: Vec::new(), version, file_name: "stair.ifc".into() })
+            .unwrap_or_else(|error| panic!("{version:?}: {error}"));
+        let file = parse(&text).unwrap();
+        let value = |name| file.of_type("IFCPROPERTYSINGLEVALUE").find(|property| property.attr(0).as_str() == Some(name)).unwrap().attr(2).clone();
+        assert_eq!(value("NumberOfRiser"), StepValue::Typed("IFCCOUNTMEASURE".into(), Box::new(riser)), "{version:?}");
+        assert_eq!(value("NumberOfTreads"), StepValue::Typed("IFCCOUNTMEASURE".into(), Box::new(treads)), "{version:?}");
+        assert_eq!(value("RiserHeight"), label("170 – 175"), "{version:?}");
+        assert_eq!(value("Status"), label("Existing"), "{version:?}");
+    }
+}
+
+#[test]
 fn ifc2x3_uses_open_surface_models_for_open_meshes_and_breps_for_closed_parts() {
     use solidcraft_ifc::step::parse;
 

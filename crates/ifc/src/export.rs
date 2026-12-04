@@ -455,8 +455,16 @@ pub fn export_ifc(input: &ExportInput) -> Result<String, String> {
     for g in &input.geometry {
         geometry_of.entry(g.source.as_str()).or_insert(g);
     }
+    let parents: std::collections::HashSet<_> = m.elements.iter().filter_map(|e| e.parent.as_ref()).collect();
     for el in &m.elements {
         let geo = geometry_of.get(el.source.as_str()).copied();
+        if geo.is_some()
+            && parents.contains(&el.global_id)
+            && let Some(selection) = el.classification.as_ref().filter(|s| s.assigned)
+            && crate::catalog::export_class(v, &selection.entity).is_some_and(|c| !c.allows_parts_with_body(v))
+        {
+            return Err(format!("{}: {} cannot have both its own shape and decomposed parts in {}", el.name, selection.entity, v.schema_name()));
+        }
         // Each body in its own look, or in its material's.
         let follows = m.material_look(el);
         let look = |body: usize| el.look_of_body(body).or(follows);
@@ -908,6 +916,23 @@ fn write_element<'a>(
         shape.map(rf).unwrap_or(StepValue::Null),
         StepValue::Null, // Tag
     ];
+    if let Some(selection) = &el.classification {
+        // StandardCase and ElementedCase classes go out as their supertype (`Class::import_only`).
+        let exact = crate::catalog::export_class(v, &selection.entity)
+            .ok_or_else(|| format!("{} is not an occurrence class in {}", selection.entity, v.schema_name()))
+            .and_then(|c| c.attributes(v, selection).map(|extra| (c, extra)));
+        match exact {
+            Ok((c, extra)) => {
+                attrs[4] = opt_s(selection.object_type.as_deref());
+                attrs.extend(extra);
+                return Ok(w.add(&c.name.to_ascii_uppercase(), &attrs));
+            }
+            Err(reason) if selection.assigned => return Err(format!("{}: {reason}", v.schema_name())),
+            // Unedited imports keep the historical export mapping when they require
+            // source relationships or engineering attributes the design doesn't carry.
+            Err(_) => {}
+        }
+    }
     attrs.extend(tail(el.class, v, object_type.is_some(), predefined));
     Ok(w.add(entity_name(el.class, v), &attrs))
 }
@@ -1206,7 +1231,6 @@ fn write_faces(w: &mut StepWriter, points: &mut PointIds, faces: &faces::Faces) 
 }
 
 fn write_psets(w: &mut StepWriter, ids: &mut GuidSeq, v: IfcVersion, oh: u64, el: &Element, elem_id: u64) {
-    let _ = v;
     // A cold-formed profile travels as its own property set so it survives any
     // viewer and round-trips without schema-specific profile entities.
     let mut psets = el.psets.clone();
@@ -1227,7 +1251,43 @@ fn write_psets(w: &mut StepWriter, ids: &mut GuidSeq, v: IfcVersion, oh: u64, el
         }
         let mut props = Vec::new();
         for p in &ps.properties {
-            let value = match &p.value {
+            let standard = el
+                .classification
+                .as_ref()
+                .and_then(|classification| crate::pset_catalog::for_class(v, &classification.entity).find(|set| set.name == ps.name))
+                .and_then(|set| set.properties.iter().find(|property| property.name == p.name));
+            let fitted = match (standard, &p.value) {
+                (Some(property), PValue::Text(text)) if property.kind == "enumeration" && property.choices().any(|choice| choice == text) => {
+                    let values = list(vec![typed("IFCLABEL", s(text))]);
+                    let enumeration = w.add(
+                        "IFCPROPERTYENUMERATION",
+                        &[s(property.enumeration), list(property.choices().map(|choice| typed("IFCLABEL", s(choice))).collect()), StepValue::Null],
+                    );
+                    let enumerated = w.add("IFCPROPERTYENUMERATEDVALUE", &[s(&p.name), StepValue::Null, values, rf(enumeration)]);
+                    props.push(rf(enumerated));
+                    continue;
+                }
+                (Some(property), value) if matches!(property.kind, "boolean" | "integer" | "real" | "text") => match value {
+                    PValue::Text(text) if property.kind == "text" => Some(s(text)),
+                    PValue::Bool(value) if property.kind == "boolean" => Some(StepValue::Enum(if *value { "T" } else { "F" }.into())),
+                    PValue::Integer(value) if property.kind == "integer" => Some(i(*value)),
+                    // A count is a NUMBER in IFC2X3 and IFC4 but an INTEGER in IFC4X3, and files
+                    // write it either way (Archicad: IFCCOUNTMEASURE(17.)): a whole number is both.
+                    PValue::Integer(value) if property.kind == "real" => Some(r(*value as f64)),
+                    PValue::Real(value) if property.kind == "integer" && value.fract() == 0.0 && value.abs() < 9e15 => Some(i(*value as i64)),
+                    PValue::Real(value) if property.kind == "real" => Some(r(*value)),
+                    PValue::LengthMm(value) if property.kind == "real" => Some(r(*value)),
+                    PValue::AreaMm2(value) if property.kind == "real" => Some(r(*value / 1e6)),
+                    PValue::VolumeMm3(value) if property.kind == "real" => Some(r(*value / 1e9)),
+                    PValue::MassG(value) if property.kind == "real" => Some(r(*value / 1e3)),
+                    _ => None,
+                }
+                .map(|raw| typed(&property.data_type.to_ascii_uppercase(), raw)),
+                _ => None,
+            };
+            // A value its standard type cannot hold (a file's own, or a range or list read as
+            // text) is written with its own type, as it was read, rather than refusing the file.
+            let value = fitted.unwrap_or_else(|| match &p.value {
                 PValue::Text(t) => typed("IFCLABEL", s(t)),
                 PValue::Real(x) => typed("IFCREAL", r(*x)),
                 PValue::Integer(n) => typed("IFCINTEGER", i(*n)),
@@ -1236,7 +1296,7 @@ fn write_psets(w: &mut StepWriter, ids: &mut GuidSeq, v: IfcVersion, oh: u64, el
                 PValue::AreaMm2(x) => typed("IFCAREAMEASURE", r(*x / 1e6)),
                 PValue::VolumeMm3(x) => typed("IFCVOLUMEMEASURE", r(*x / 1e9)),
                 PValue::MassG(x) => typed("IFCMASSMEASURE", r(*x / 1e3)),
-            };
+            });
             props.push(rf(single_value(w, &p.name, value)));
         }
         let pset = w.add("IFCPROPERTYSET", &[s(ids.next()), rf(oh), s(&ps.name), StepValue::Null, list(props)]);

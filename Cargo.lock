@@ -6952,6 +6952,7 @@ dependencies = [
  "solidcraft-feature-frames",
  "solidcraft-feature-weld",
  "solidcraft-gpu",
+ "solidcraft-ifc",
  "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",

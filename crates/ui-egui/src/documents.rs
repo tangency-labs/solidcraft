@@ -83,6 +83,7 @@ struct DocWork {
     bom: Option<crate::bom_panel::BomPanel>,
     params: Option<crate::params_dialog::ParamsDialog>,
     design_properties: Option<crate::design_properties::DesignProperties>,
+    ifc_properties: Option<crate::ifc_properties::Inspector>,
     dialog: Option<crate::dialogs::Dialog>,
     /// A New Sketch of that dialog (#6383): its checkpoint is in this design's session.
     inline_sketch: Option<crate::command_sketch::InlineSketch>,
@@ -112,6 +113,7 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         bom,
         params: presenting.then(|| app.params.take()).flatten(),
         design_properties: presenting.then(|| app.design_properties.take()).flatten(),
+        ifc_properties: presenting.then(|| app.ifc_properties.take()).flatten(),
         dialog: app.dialog.take(),
         inline_sketch: app.inline_sketch.take(),
         editing_state: app.editing_state.take(),
@@ -127,6 +129,7 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
     app.bom = work.bom;
     app.params = work.params;
     app.design_properties = work.design_properties;
+    app.ifc_properties = work.ifc_properties;
     crate::bom_panel::set_focus_pending(app, true);
     // Session::invalidate_view accounts for the tab's view-only revision jump.
     // Keep the editor's original source counters paired: restore_editor accepts
@@ -2308,6 +2311,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     app.tool = None;
     app.bom = None;
     crate::design_properties::close_object(app);
+    app.ifc_properties = None;
     crate::sketch_attachment_ui::clear(app);
     app.session.replace_design(session);
     forget_sketch_views(app);

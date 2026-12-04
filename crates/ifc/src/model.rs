@@ -440,6 +440,9 @@ pub struct Element {
     pub cavity_bodies: Vec<String>,
     pub name: String,
     pub class: ElementClass,
+    /// Exact occurrence classification. Older designs only carry the family and predefined type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<crate::catalog::Classification>,
     /// IFC-style predefined type, e.g. "STUD", "TRACK", "BRACE" for members.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predefined_type: Option<String>,
@@ -487,6 +490,7 @@ impl Element {
             bodies: Vec::new(),
             cavity_bodies: Vec::new(),
             class,
+            classification: None,
             predefined_type: None,
             storey: None,
             holder: None,

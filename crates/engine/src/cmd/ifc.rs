@@ -14,15 +14,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::ifc::IfcData;
-use solidcraft_ifc::{Element, IfcVersion, PValue};
+use solidcraft_ifc::catalog::{self, Classification};
+use solidcraft_ifc::{Element, IfcVersion, Material, PValue};
 use solidcraft_io::IfcBodies;
 
 use super::CommandSpec;
 use super::file::import;
 use crate::params::{bad, bool_, str_};
 use crate::schema::ifc::{
-    IfcElementParams, IfcElementResult, IfcElementRow, IfcLayer, IfcModelParams, IfcModelResult, IfcOpened, IfcPropertySetParams,
-    IfcPropertySetResult, IfcQuantities, IfcStorey,
+    IfcClassSetParams, IfcClassSetResult, IfcElementParams, IfcElementResult, IfcElementRow, IfcLayer, IfcModelParams, IfcModelResult, IfcOpened,
+    IfcPropertySetParams, IfcPropertySetResult, IfcQuantities, IfcStorey,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -30,6 +31,7 @@ use crate::{EngineError, Result, Session};
 const MODEL_CONTRACT: TypedContract<IfcModelParams> = TypedContract::new();
 const ELEMENT_CONTRACT: TypedContract<IfcElementParams> = TypedContract::new();
 const PROPERTY_SET_CONTRACT: TypedContract<IfcPropertySetParams> = TypedContract::new();
+const CLASS_SET_CONTRACT: TypedContract<IfcClassSetParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("ifc.model", "IFC Model", crate::checked!("ifc.model", model))
@@ -40,7 +42,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<IfcModelResult>)
         .params(
             "elements?: bool (default false; true lists every element) → project, site, buildings: [names], storeys: [{name, elevation (mm), \
-         building, elements}], materials: [names], classes: {class: count}, count, without_bodies, elements?: [{id, name, class, storey?, \
+         building, elements}], materials: [names], layer_sets?: [names] (the build-ups ifc.class.set takes as layer_set), classes: \
+         {class: count}, count, without_bodies, elements?: [{id, name, class, storey?, \
          bodies}]. The building model a design opened from an IFC file keeps; refused for a design without one",
         ),
     CommandSpec::new("ifc.element", "IFC Properties", crate::checked!("ifc.element", element))
@@ -51,10 +54,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<IfcElementResult>)
         .params(
             "body: a body's name (the element it shows) | id: the element's IFC GlobalId → id, name, class, predefined_type?, storey?, \
-         held_by? (`site` or a building's name, for one on no storey), part_of?, material?, layers?: [{material, thickness}], bodies, \
-         missing_bodies?, openings, properties: {set: {property: value}}, quantities?: {length?, area?, volume?, mass?}, \
+         held_by? (`site` or a building's name, for one on no storey), part_of?, material?, layer_set?, layers?: [{material, thickness}], \
+         bodies, missing_bodies?, openings, properties: {set: {property: value}}, quantities?: {length?, area?, volume?, mass?}, \
          quantity_sets?: {set: {quantity: value}} (mm, mm², mm³, g; counts unitless)",
         ),
+    CommandSpec::new("ifc.class.set", "Change IFC Class", crate::checked!("ifc.class.set", class_set))
+        .icon("settings").doc_only().contract(&CLASS_SET_CONTRACT).output(output_schema_for::<IfcClassSetResult>)
+        .params("body | id; schema: ifc2x3, ifc4 or ifc4x3; entity: physical occurrence (e.g. IfcPipeSegment; StandardCase and ElementedCase classes are import-only); subtype?: its enum; object_type?: user-defined name; required_attributes?: schema-required numeric attributes; material?: associate this material (added to the model if new) | layer_set?: associate this layer set of the model. Changing only the material association keeps the class as it is. One undo step; preserves geometry and properties"),
     CommandSpec::new("ifc.property.set", "Change IFC Property", crate::checked!("ifc.property.set", property_set))
         .icon("settings")
         .doc_only()
@@ -306,6 +312,7 @@ fn model(s: &mut Session, p: &Value) -> Result<Value> {
                 })
                 .collect(),
             materials: model.materials.iter().map(|m| m.name.clone()).collect(),
+            layer_sets: model.layer_sets.iter().map(|set| set.name.clone()).collect(),
             classes,
             count: model.elements.len(),
             without_bodies,
@@ -339,6 +346,7 @@ fn element(s: &mut Session, p: &Value) -> Result<Value> {
             id: e.global_id.as_str().to_string(),
             name: e.name.clone(),
             class: e.class.as_snake().to_string(),
+            entity: e.classification.as_ref().map(|c| c.entity.clone()),
             predefined_type: e.predefined_type.clone(),
             storey: e.storey.clone(),
             held_by: e.holder.map(|holder| match holder {
@@ -349,6 +357,7 @@ fn element(s: &mut Session, p: &Value) -> Result<Value> {
             }),
             part_of: e.parent.as_ref().map(|id| id.as_str().to_string()),
             material: e.material.clone(),
+            layer_set: e.layer_set.clone(),
             layers,
             bodies,
             missing_bodies,
@@ -368,8 +377,10 @@ fn element(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A set's or a property's name as the model keeps it: not empty, not long, no control characters.
-fn checked_name<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<&'a str> {
-    let name = str_(p, key).map(str::trim).filter(|name| !name.is_empty()).ok_or_else(|| bad(cmd, format!("`{key}` must be a name")))?;
+fn checked_name<'a>(p: &'a Value, key: &str, cmd: &str, exists: impl FnOnce(&str) -> bool) -> Result<&'a str> {
+    let raw = str_(p, key).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(cmd, format!("`{key}` must be a name")))?;
+    // Prefer the exact imported name; trim incidental whitespace only on a new name or a lookup without an exact match.
+    let name = if exists(raw) { raw } else { raw.trim() };
     if name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control) {
         return Err(bad(cmd, format!("`{key}` must be at most {MAX_NAME_CHARS} characters, without control characters")));
     }
@@ -400,14 +411,108 @@ fn new_value(value: &Value, was: Option<&PValue>, cmd: &str) -> Result<Option<PV
     }))
 }
 
+fn class_set(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "ifc.class.set";
+    let found = named_element(s, p, cmd)?;
+    let input: IfcClassSetParams = serde_json::from_value(p.clone()).map_err(|why| bad(cmd, why.to_string()))?;
+    let schema = IfcVersion::from_name(&input.schema).ok_or_else(|| bad(cmd, "schema must be ifc2x3, ifc4 or ifc4x3"))?;
+    let class = catalog::lookup(schema, &input.entity)
+        .ok_or_else(|| bad(cmd, format!("{} is not a physical occurrence in {}", input.entity, schema.schema_name())))?;
+    let label = |value: Option<String>, what: &str| -> Result<Option<String>> {
+        if value.as_ref().is_some_and(|s| s.chars().count() > MAX_NAME_CHARS || s.chars().any(char::is_control)) {
+            return Err(bad(cmd, format!("{what} must be at most 255 characters without control characters")));
+        }
+        Ok(value)
+    };
+    let object_type = label(input.object_type, "ObjectType")?.or_else(|| found.classification.as_ref().and_then(|c| c.object_type.clone()));
+    let model = s.doc.ifc.model().ok_or_else(|| bad(cmd, "the IFC model no longer exists"))?;
+    let new_material = label(input.material, "material")?.and_then(|name| spelt(model.materials.iter().map(|m| m.name.as_str()), name));
+    let new_layer_set = label(input.layer_set, "layer_set")?.and_then(|name| spelt(model.layer_sets.iter().map(|set| set.name.as_str()), name));
+    let (material, layer_set) = match (new_material, new_layer_set) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give either `material` or `layer_set`, not both")),
+        (Some(material), None) => (Some(material), None),
+        (None, Some(set)) if model.layer_set_named(&set).is_none() => {
+            return Err(bad(cmd, format!("the IFC model has no layer set named `{set}`")));
+        }
+        (None, Some(set)) => (None, Some(set)),
+        (None, None) => (found.material.clone(), found.layer_set.clone()),
+    };
+    let required_attributes = if input.required_attributes.is_empty() {
+        found
+            .classification
+            .as_ref()
+            .filter(|selection| selection.schema == schema && selection.entity == class.name)
+            .map(|selection| selection.required_attributes.clone())
+            .unwrap_or_default()
+    } else {
+        input.required_attributes
+    };
+    let mut selection = Classification {
+        schema,
+        entity: class.name.into(),
+        subtype: input.subtype,
+        object_type,
+        assigned: found.classification.as_ref().is_some_and(|c| c.assigned),
+        required_attributes,
+    };
+    // Only a new classification is checked: an imported one stays as the file gave it, so its
+    // material association can change on its own.
+    let reclassified = Some(&selection) != found.classification.as_ref();
+    if reclassified {
+        class
+            .validate_for(selection.subtype.as_deref(), selection.object_type.as_deref(), &selection.required_attributes)
+            .map_err(|why| bad(cmd, why))?;
+        if !class.allows_parts_with_body(schema) && model.parts_of(&found.global_id).next().is_some() {
+            return Err(bad(cmd, format!("{} cannot have both its own shape and decomposed parts in {}", class.name, schema.schema_name())));
+        }
+    }
+    let id = found.global_id.as_str().to_string();
+    let changed = reclassified || material != found.material || layer_set != found.layer_set;
+    let result = IfcClassSetResult {
+        id: id.clone(),
+        entity: selection.entity.clone(),
+        subtype: selection.subtype.clone(),
+        changed,
+        param_warnings: Vec::new(),
+    };
+    if changed {
+        let model = s.doc_mut().ifc.model_mut().ok_or_else(|| bad(cmd, "the IFC model no longer exists"))?;
+        if let Some(name) = material.as_deref().filter(|name| model.material_named(name).is_none()) {
+            model.materials.push(Material::named(name));
+        }
+        let element =
+            model.elements.iter_mut().find(|element| element.global_id.as_str() == id).ok_or_else(|| bad(cmd, "the IFC element no longer exists"))?;
+        if reclassified {
+            selection.assigned = true;
+            element.class = class.family();
+            element.predefined_type = match selection.subtype.as_deref() {
+                Some("USERDEFINED") => selection.object_type.clone(),
+                _ => selection.subtype.clone(),
+            };
+            element.classification = Some(selection);
+        }
+        element.material = material;
+        element.layer_set = layer_set;
+    }
+    reply(cmd, result)
+}
+
+/// A material's or layer set's name as the model spells it: the same name, else one that differs
+/// only in the spaces around it (Archicad's can end in one); a name the model lacks, trimmed.
+fn spelt<'a>(mut names: impl Iterator<Item = &'a str> + Clone, name: String) -> Option<String> {
+    let known = names.clone().find(|known| *known == name).or_else(|| names.find(|known| known.trim() == name.trim()));
+    Some(known.map_or_else(|| name.trim().to_owned(), str::to_owned)).filter(|name| !name.is_empty())
+}
+
 fn property_set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "ifc.property.set";
     let value = p.get("value").ok_or_else(|| bad(cmd, "`value` is required"))?;
-    let (set, name) = (checked_name(p, "set", cmd)?, checked_name(p, "name", cmd)?);
     let found = named_element(s, p, cmd)?;
+    let set = checked_name(p, "set", cmd, |raw| found.psets.iter().any(|ps| ps.name == raw))?;
     let id = found.global_id.as_str().to_string();
     let mut psets = found.psets.clone();
     let at = psets.iter().position(|pset| pset.name == set);
+    let name = checked_name(p, "name", cmd, |raw| at.is_some_and(|i| psets[i].get(raw).is_some()))?;
     let was = at.and_then(|at| psets.get(at)).and_then(|pset| pset.get(name)).cloned();
     let now = new_value(value, was.as_ref(), cmd)?;
     match (&now, at.and_then(|at| psets.get_mut(at))) {
