@@ -170,6 +170,21 @@ use crate::surface::surface::p1::SurfaceBoxes;
 use crate::surface::surface::p5::SS_NONE;
 use crate::surface::surface::{Surface, SurfaceKind};
 
+thread_local! {
+    /// The polar boxes of surface patches this thread's cache trees computed (each a pass over
+    /// the patch's control net): a count of work read by tests, the same on every machine. Only
+    /// counting: nothing reads it to decide anything.
+    static POLAR_BOXES_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many polar boxes of surface patches this thread's surface caches have computed so far
+/// (a count of work, never of time). Tests read it before and after a call to see the work the
+/// call did; nothing else reads it.
+#[must_use]
+pub fn polar_boxes_built() -> u64 {
+    POLAR_BOXES_BUILT.with(std::cell::Cell::get)
+}
+
 /// `SmSurfaceCache_TYPE` (`SURF_BASE_TYPE + 100`).
 pub const TYPE: i64 = 15100;
 
@@ -3046,6 +3061,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             expand_by_zone_tol: true,
             expand_tolerance: None,
         };
+        POLAR_BOXES_BUILT.with(|n| n.set(n.get().saturating_add(1)));
         let boxes = ignored(calculate_bounding_box(k, surface, &domain, &req))?;
         Ok(boxes.and_then(|b| b.polar))
     }

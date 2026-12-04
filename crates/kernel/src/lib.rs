@@ -61,6 +61,8 @@ mod form_cell;
 pub mod rigor;
 pub use solidcore_ops::form_curves;
 mod freeform;
+/// The kernel's count of polar boxes computed on this thread (a count of work, for tests).
+pub use solidcore_ops::fuel::polar_boxes_built;
 pub mod fuzz;
 mod heal;
 mod held;
