@@ -25,7 +25,7 @@
   ],
   "prior_exports_byte_identical": 60,
   "cpu_modules_and_origin_guard_tests": 18,
-  "gallery_sha256": "5b584bfae13f3d5b14919e43e4636cd46924a99c8449fed422c0ba334ff55aa3",
+  "gallery_sha256": "ab2628a9df886eed8340fb13cfb325a5f3a17c9a668e9da5f714e84c78c81254",
   "backend_export_sha256": {
     "radeon": {
       "exr": "bceef1749590cd2d61857a11ffa373c6d61ddc75176d6a617d3645e33f1bdf6b",
