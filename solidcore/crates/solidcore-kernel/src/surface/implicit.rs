@@ -579,7 +579,7 @@ pub fn distance_bound(form: &BSplineSurface, a: &Implicit, delta: [f64; 2]) -> R
 /// # Errors
 ///
 /// `SM_ERR` without NURB data; those of the Bézier decomposition.
-pub(crate) fn off_surface_bound(
+pub fn off_surface_bound(
     form: &BSplineSurface,
     a: &Implicit,
     source: &BSplineSurface,
@@ -1116,8 +1116,9 @@ fn net_size(net: &crate::nurbs::srf_basic::Surface, origin: Vec3) -> Option<(f64
 /// `ρ_P ≥ √(R_min² − below s_max²)`, `R_min` the least `|R|` over the heights (`R` linear
 /// in `s`, of one sign over them, so reached at an end) and `s_max` the largest `|s|`. The
 /// heights lie between the Euclidean points' (the patch is in their convex hull, `s`
-/// linear), widened by their rounding as [`clear_of_apex`]'s. `None` where `R` changes
-/// sign over them, the floor is not positive, or a value is not a number.
+/// linear), widened by their rounding as [`clear_of_apex`]'s ([`radius_at_height_ends`]).
+/// `None` where `R` changes sign over them, the floor is not positive, or a value is not a
+/// number.
 fn radius_floor<'a>(
     points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
     origin: Vec3,
@@ -1126,6 +1127,33 @@ fn radius_floor<'a>(
     tan_angle: f64,
     below: f64,
 ) -> Option<f64> {
+    let (r_lo, r_hi, s_max) = radius_at_height_ends(points, origin, axis, radius, tan_angle, 0.0)?;
+    let r_min = if r_lo.lo > 0.0 && r_hi.lo > 0.0 {
+        r_lo.lo.min(r_hi.lo)
+    } else if r_lo.hi < 0.0 && r_hi.hi < 0.0 {
+        (-r_lo.hi).min(-r_hi.hi)
+    } else {
+        return None;
+    };
+    let floor2 = Ivl::from(r_min) * Ivl::from(r_min)
+        - Ivl::from(below) * Ivl::from(s_max) * Ivl::from(s_max);
+    let floor = floor2.sqrt().lo;
+    (floor > 0.0 && floor.is_finite()).then_some(floor)
+}
+
+/// The cone's `R = r + t |a| s` enclosed at the least and at the largest height `s` along
+/// its unit axis of the homogeneous points `points`, and the largest `|s|` there: the
+/// heights of their Euclidean points, widened by their rounding as [`clear_of_apex`]'s and
+/// by `moved`, how far each point may lie from the one it stands for. `None` where a weight
+/// is not positive or a value is not a number.
+fn radius_at_height_ends<'a>(
+    points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
+    origin: Vec3,
+    axis: Vec3,
+    radius: f64,
+    tan_angle: f64,
+    moved: f64,
+) -> Option<(Ivl, Ivl, f64)> {
     let length = axis.length();
     if !(length > 0.0 && length.is_finite()) {
         return None;
@@ -1144,8 +1172,11 @@ fn radius_floor<'a>(
         hi = hi.max(s);
         size = size.max(x.x.abs().max(x.y.abs()).max(x.z.abs()));
     }
+    // (a point moved by `moved` moves its height along the unit axis, of length within a
+    // few ε of 1, by at most that)
     let spread =
-        32.0 * f64::EPSILON * (size + origin.x.abs().max(origin.y.abs()).max(origin.z.abs()));
+        32.0 * f64::EPSILON * (size + origin.x.abs().max(origin.y.abs()).max(origin.z.abs()))
+            + moved * (1.0 + 4.0 * f64::EPSILON);
     let (lo, hi) = (lo - spread, hi + spread);
     if !(lo <= hi && spread.is_finite()) {
         return None;
@@ -1157,19 +1188,83 @@ fn radius_floor<'a>(
             length * (1.0 + 4.0 * f64::EPSILON),
         );
     let r_at = |s: f64| Ivl::from(radius) + slope * Ivl::from(s);
-    let (r_lo, r_hi) = (r_at(lo), r_at(hi));
-    let r_min = if r_lo.lo > 0.0 && r_hi.lo > 0.0 {
-        r_lo.lo.min(r_hi.lo)
-    } else if r_lo.hi < 0.0 && r_hi.hi < 0.0 {
-        (-r_lo.hi).min(-r_hi.hi)
-    } else {
-        return None;
+    Some((r_at(lo), r_at(hi), lo.abs().max(hi.abs())))
+}
+
+/// Not upstream (solidcore#3472): a lower bound of the cone `a`'s radius function
+/// `R = r + t |a| s` over every point of the surface `form`, `s` the point's height along
+/// `a`'s unit axis, `source` the net `form` was cut from (or `form` itself) as
+/// [`off_surface_bound`] takes it. Positive where all of `form` stands at heights of the
+/// cone's own nappe (the half where `R` is its radius, not the other half through its
+/// apex), and at least the bound in radius from the apex. `None` for an `a` that is not a
+/// cone, a weight that is not positive, or a value that is not a number.
+///
+/// PROVEN: `R` is linear in `s`, and the surface lies in the convex hull of its Euclidean
+/// control points (its weights positive), so over the surface `R` lies between its values
+/// at the least and at the largest of their heights ([`radius_at_height_ends`]). Each
+/// height is widened by its rounding and by how far a control point of a net cut from
+/// `source` may lie from the exact one: [`off_surface_bound`]'s slack
+/// `2 γ A (1 / W₀ + (1 + γ) W_max / (W₀ (W₀ − γ W_max)))`, `γ = γ_{8L+16}` of the net's
+/// degrees, which counts the extraction's knot insertions and more.
+///
+/// # Errors
+///
+/// `SM_ERR` without NURB data.
+pub fn cone_radius_floor(
+    form: &BSplineSurface,
+    a: &Implicit,
+    source: &BSplineSurface,
+) -> Result<Option<f64>> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *a
+    else {
+        return Ok(None);
     };
-    let s_max = lo.abs().max(hi.abs());
-    let floor2 = Ivl::from(r_min) * Ivl::from(r_min)
-        - Ivl::from(below) * Ivl::from(s_max) * Ivl::from(s_max);
-    let floor = floor2.sqrt().lo;
-    (floor > 0.0 && floor.is_finite()).then_some(floor)
+    let nurb = form.gw_nurb().ok_or_else(|| {
+        Failure::new(OP, SurfaceFailure::NoNurb)
+            .with_status(SM_ERR)
+            .into_error()
+    })?;
+    let Some(net) = source.gw_nurb() else {
+        return Ok(None);
+    };
+    let (Some(from), Some(own)) = (net_size(net, origin), net_size(nurb, origin)) else {
+        return Ok(None);
+    };
+    let (absolute, wmax) = (from.0.max(own.0), from.1.max(own.1));
+    // the least weight (a weight not a number fails the test below, which `min` would not)
+    let mut w0 = f64::INFINITY;
+    for c in nurb.rows().flatten() {
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        if w.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return Ok(None);
+        }
+        w0 = w0.min(w);
+    }
+    let (p, q) = nurb.degrees();
+    let g = gamma(rounding_index(p, q));
+    // (the true weight is at least `W₀ − γ W_max`)
+    let low = w0 - g * wmax;
+    if !(low > 0.0 && low.is_finite()) {
+        return Ok(None);
+    }
+    let slack = 2.0 * g * absolute * (1.0 / w0 + (1.0 + g) * wmax / (w0 * low));
+    let Some((r_lo, r_hi, _)) = radius_at_height_ends(
+        nurb.rows().flatten(),
+        origin,
+        axis,
+        radius,
+        tan_angle,
+        slack,
+    ) else {
+        return Ok(None);
+    };
+    let least = r_lo.lo.min(r_hi.lo);
+    Ok(least.is_finite().then_some(least))
 }
 
 /// Whether every height `s` of the Bézier patch with homogeneous points `points` along
