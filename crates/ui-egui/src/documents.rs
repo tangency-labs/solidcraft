@@ -75,8 +75,9 @@ pub struct DocSlot {
 
 /// What a design was doing when its tab was left, with the "Keep dialogs and tools open when
 /// switching designs" preference (`keep_work_on_tab_switch`, #9360): the open dialog with its
-/// picks and values, the tool, and the toolbar tab. They act on that design's session, which
-/// waits in the same slot, so showing the tab again picks up exactly where it was left.
+/// picks and values, the Parameters and Design Properties windows with what was typed in them
+/// (#26352), the tool, and the toolbar tab. They act on that design's session, which waits in
+/// the same slot, so showing the tab again picks up exactly where it was left.
 #[derive(Default)]
 struct DocWork {
     /// Shared panel content belongs to the design, independently of its current placement.
@@ -93,10 +94,11 @@ struct DocWork {
     tab: Option<(String, Option<String>, Option<String>)>,
 }
 
-/// Take the active design's dialog, tool and toolbar tab, to keep with its tab. A feature still
-/// computing after OK can't wait (its result belongs to the window thread): that dialog is
-/// cancelled, as without the preference. Without the preference the toolbar tab is still kept
-/// (`remember_toolbar_tab`), once the dialog and tool are gone, so it is a tab they leave behind.
+/// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
+/// tab, to keep with its tab. A feature still computing after OK can't wait (its result belongs
+/// to the window thread): that dialog is cancelled, as without the preference. Without the
+/// preference the toolbar tab is still kept (`remember_toolbar_tab`), once the dialog and tool
+/// are gone, so it is a tab they leave behind.
 fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
     let bom = app.bom.take();
     if !presenting && (!app.preferences.keep_work_on_tab_switch || app.applying.is_some()) {
@@ -104,14 +106,17 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         // A sketch still open for a New Sketch stays, as any open sketch does.
         crate::command_sketch::forget(app);
         app.tool = None;
+        // Closed as their close buttons close them: what was typed and not applied goes.
+        app.params = None;
+        app.design_properties = None;
         crate::drawing_workspace::close_panel(app);
         let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone()));
         return DocWork { bom, tab, ..DocWork::default() };
     }
     DocWork {
         bom,
-        params: presenting.then(|| app.params.take()).flatten(),
-        design_properties: presenting.then(|| app.design_properties.take()).flatten(),
+        params: app.params.take(),
+        design_properties: app.design_properties.take(),
         dialog: app.dialog.take(),
         inline_sketch: app.inline_sketch.take(),
         editing_state: app.editing_state.take(),
@@ -8070,6 +8075,39 @@ mod tests {
         switch(&mut a, 1);
         switch(&mut a, 0);
         assert!(a.dialog.is_none() && a.ui.tab == "MODEL");
+    }
+
+    /// Parameters and Design Properties have places of their own beside the dialog. With "Keep
+    /// dialogs and tools open when switching designs" they stay with their design, as Config
+    /// Table does, with what was typed in them; without it a switch closes them.
+    #[test]
+    fn parameters_and_design_properties_stay_with_their_design_with_the_preference() {
+        let mut a = app();
+        a.preferences.keep_work_on_tab_switch = true;
+        a.run("solid.box", json!({"length": 3, "width": 4, "height": 12})).unwrap();
+        a.run("parameters.add", json!({"name": "width", "expression": "80 mm"})).unwrap();
+        let saved = a.session.doc.param("width").map(|p| p.expr.clone());
+        crate::params_dialog::open(&mut a);
+        a.params.as_mut().unwrap().editing.insert("width".into(), "90 mm".into());
+        crate::design_properties::open(&mut a);
+        *a.design_properties.as_mut().unwrap().fields.first_mut().unwrap() = "Typed, not saved".into();
+        new_design(&mut a);
+        assert!(a.params.is_none() && a.design_properties.is_none(), "both windows stay with the first design");
+        switch(&mut a, 0);
+        let held = a.params.as_ref().and_then(|d| d.editing.get("width")).map(String::as_str);
+        assert_eq!(held, Some("90 mm"), "Parameters is open again with its held edit");
+        let typed = a.design_properties.as_ref().and_then(|d| d.fields.first()).map(String::as_str);
+        assert_eq!(typed, Some("Typed, not saved"), "Design Properties is open again with what was typed");
+        assert_eq!(a.session.doc.param("width").map(|p| p.expr.clone()), saved, "the held edit is not applied");
+        switch(&mut a, 1);
+        assert!(a.params.is_none() && a.design_properties.is_none());
+        // Without the preference a switch closes them, as before.
+        a.preferences.keep_work_on_tab_switch = false;
+        switch(&mut a, 0);
+        assert!(a.params.is_some() && a.design_properties.is_some(), "kept windows come back");
+        switch(&mut a, 1);
+        switch(&mut a, 0);
+        assert!(a.params.is_none() && a.design_properties.is_none());
     }
 
     /// Without the preference (the default), a switch cancels the dialog and the tool, as before
