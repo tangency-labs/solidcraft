@@ -23,6 +23,7 @@ use std::{
 mod adaptive;
 mod denoise;
 mod dispatch;
+mod display_resolve;
 mod image_pages;
 mod media_hierarchy;
 mod photons;
@@ -230,6 +231,8 @@ struct Context {
     // Optical hard-light connections are specialized away in the legacy program.
     glass: std::sync::OnceLock<GlassPipelines>,
     photon_glass: std::sync::OnceLock<GlassPipelines>,
+    // Built by the first live-viewport preview that the GPU display resolve can produce.
+    display_resolve: std::sync::OnceLock<display_resolve::Pipeline>,
     // The same two with the indirect clamp compiled in, built by the first clamped job needing one.
     clamped_glass: std::sync::OnceLock<GlassPipelines>,
     clamped_photon_glass: std::sync::OnceLock<GlassPipelines>,
@@ -451,6 +454,7 @@ impl Executor {
             photons: std::sync::OnceLock::new(),
             glass: std::sync::OnceLock::new(),
             photon_glass: std::sync::OnceLock::new(),
+            display_resolve: std::sync::OnceLock::new(),
             clamped_glass: std::sync::OnceLock::new(),
             clamped_photon_glass: std::sync::OnceLock::new(),
             scene_cache,
@@ -1130,6 +1134,8 @@ struct Task {
     encoding_preview: bool,
     preview_enabled: bool,
     preview: Option<solidcraft_render::job::ImageWorkPreview>,
+    /// Interactive-viewport preview state (`JobOptions::live_preview`).
+    live: display_resolve::Live,
     exr_work: Option<solidcraft_render::job::linear_exr::ExrTask>,
     bloom_work: Option<solidcraft_render::job::bloom::BloomTask>,
     exr: Option<Vec<u8>>,
@@ -1413,6 +1419,7 @@ impl Task {
             encoding_preview: false,
             preview_enabled: false,
             preview: None,
+            live: Default::default(),
             exr_work: None,
             bloom_work: None,
             exr: None,
@@ -2044,6 +2051,9 @@ impl ImageWork for Task {
     fn take_preview(&mut self) -> Option<solidcraft_render::job::ImageWorkPreview> {
         self.preview.take()
     }
+    fn take_raw_preview(&mut self) -> Option<solidcraft_render::job::ImageWorkRawPreview> {
+        self.live.raw.take()
+    }
     fn sampling_report(&self) -> Option<solidcraft_render::job::adaptive::SamplingReport> {
         self.sampling_report.clone()
     }
@@ -2057,6 +2067,7 @@ impl ImageWork for Task {
         // here never changes accumulated samples or final output. The image host
         // takes every publication immediately after this quantum.
         self.preview = None;
+        self.live.raw = None;
         if let Some(png) = &mut self.denoise_mask_png {
             if let TaskPoll::Complete(bytes) = png.step(units)? {
                 self.denoise_mask = Some(bytes);
@@ -2112,6 +2123,26 @@ impl ImageWork for Task {
             if self.preview_enabled && self.sample > before && self.sample < self.target_samples() {
                 // sample advances only after every tile and Fresnel stratum of
                 // the pass. Readback cannot observe a partially updated film.
+                if self.options.live_preview {
+                    // The interactive viewport shows a pass at most every few milliseconds and
+                    // on power-of-two ordinals, as raw RGBA8 whenever the GPU reproduces its
+                    // presentation. Every other pass is only accumulated.
+                    if !self.live.due(self.sample, Instant::now()) {
+                        return Ok(TaskPoll::Pending(Progress {
+                            phase: Phase::Running,
+                            done: u64::from(self.sample),
+                            total: u64::from(self.target_samples()),
+                        }));
+                    }
+                    if self.resolve_live_preview()? {
+                        return Ok(TaskPoll::Pending(Progress {
+                            phase: Phase::Running,
+                            done: u64::from(self.sample),
+                            total: u64::from(self.target_samples()),
+                        }));
+                    }
+                    self.live.published(Instant::now());
+                }
                 self.encoding_preview = true;
                 let linear = if self.denoised_replaces_film() {
                     self.validate_failures(None)?;
@@ -2212,14 +2243,9 @@ impl Task {
         }
         self.encode_output(linear, None)
     }
-    fn encode_output(&mut self, linear: Vec<[f32; 4]>, bloom: Option<Vec<[f32; 3]>>) -> Result<TaskPoll> {
-        let encoded_len = linear.len().checked_mul(4).ok_or_else(|| gpu("display byte length overflow"))?;
-        if bloom.as_ref().is_some_and(|pixels| pixels.len() != linear.len()) {
-            return Err(gpu("bloom and display pixel counts differ"));
-        }
-        let mut rgba = scene::reserved(encoded_len)?;
-        rgba.resize(encoded_len, 0);
-        let display = Display {
+    /// The CPU presentation of this job. The live display resolve reproduces it on the GPU.
+    fn display(&self) -> Display {
+        Display {
             finishing: self.options.finishing,
             backdrop: self.options.backdrop,
             width: self.output_request.width,
@@ -2228,7 +2254,16 @@ impl Task {
             tone_map: self.options.tone_map,
             background: self.request.background.map(solidcraft_viewport::surface::srgb8_to_linear),
             transparent: self.request.transparent_background,
-        };
+        }
+    }
+    fn encode_output(&mut self, linear: Vec<[f32; 4]>, bloom: Option<Vec<[f32; 3]>>) -> Result<TaskPoll> {
+        let encoded_len = linear.len().checked_mul(4).ok_or_else(|| gpu("display byte length overflow"))?;
+        if bloom.as_ref().is_some_and(|pixels| pixels.len() != linear.len()) {
+            return Err(gpu("bloom and display pixel counts differ"));
+        }
+        let mut rgba = scene::reserved(encoded_len)?;
+        rgba.resize(encoded_len, 0);
+        let display = self.display();
         // Pixels are independent: encode contiguous chunks on every core.
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16);
         let chunk = linear.len().div_ceil(workers).max(1);
