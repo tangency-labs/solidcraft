@@ -2054,7 +2054,8 @@ fn measure(ui: &egui::Ui, strip: &TabStrip, tab: &DocTab, name: &str, view_typed
     let kind = if view_typed.is_some() && kind == SelectedLayout::Plain { SelectedLayout::Switcher } else { kind };
     let shown = tab.views.get(active).map_or("", |v| v.name);
     let switch_w = 8.0 + 15.0 + 6.0 + text_width(ui, shown, view_font(true)).min(VIEW_LABEL_MAX) + 6.0 + badge_width(ui, n) + 6.0 + 13.0 + 4.0;
-    let switcher = 13.0 + dot + name_w + 8.0 + SLASH + 8.0 + switch_w + 8.0 + 22.0 + 4.0;
+    // The 2 points the tab's painted frame is narrower than its allocation (see below).
+    let switcher = 2.0 + 13.0 + dot + name_w + 8.0 + SLASH + 8.0 + switch_w + 8.0 + 22.0 + 4.0;
     let incoming = ui.ctx().data(|data| {
         let lifted_here = data.get_temp::<ViewDrag>(strip.id.with("view_drag")).is_some_and(|drag| !drag.cancelled);
         if lifted_here { 0.0 } else { data.get_temp::<(usize, f32)>(strip.id.with("view_drag_slot")).map_or(0.0, |(_, width)| width + VIEW_GAP) }
@@ -3071,6 +3072,8 @@ fn draw_switcher(ui: &mut egui::Ui, strip: &TabStrip, tab: &DocTab, pr: Rect, g:
             let galley = painter.layout_no_wrap(view.name.to_string(), view_font(true), t.app_bar_text);
             let label_x = btn.left() + 29.0;
             let label_w = galley.size().x.min(VIEW_LABEL_MAX).min((btn.width() - 29.0 - badge_width(ui, tab.views.len()) - 29.0).max(0.0));
+            // A name too long for its room ends in "…"; the badge and ▾ keep their place after the room.
+            let galley = if galley.size().x > label_w + 0.5 { elided_name(ui, view.name, view_font(true), t.app_bar_text, label_w) } else { galley };
             let label_y = cy - galley.size().y / 2.0;
             painter.with_clip_rect(Rect::from_min_size(pos2(label_x, btn.top()), vec2(label_w, VIEW_HEIGHT)).intersect(btn)).galley(
                 pos2(label_x, label_y),

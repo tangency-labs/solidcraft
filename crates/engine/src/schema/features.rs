@@ -16,9 +16,9 @@ use super::check::whole;
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDirExpr, AxisLine, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation,
-    FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName,
-    LengthExpr, NumberExpr, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3,
+    AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
+    FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
+    NumberExpr, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3,
     ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
     feature_common, present,
 };
@@ -56,6 +56,11 @@ pub struct BoxParams {
     /// `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
@@ -198,14 +203,20 @@ pub struct ExtrudeParams {
     /// How far past `to` to go.
     #[serde(default)]
     pub to_offset: Option<LengthExpr>,
-    /// On a Join To Object, leave the bodies the `to` and `to2` picks are on as their own
-    /// bodies, so the join changes only the bodies in `targets`. Needs a Join with `to` or `to2`.
-    /// Default: a call that names its targets leaves those bodies apart; a call that names none
-    /// takes them too.
+    /// Kept for older designs. A Join To Object joins the bodies `to` and `to2` lie on only when
+    /// they are among the targets (true, the default). False is the value designs saved before
+    /// that keep: those bodies join whatever the targets say. An edit that leaves it out keeps
+    /// the extrude's own. Needs a Join with `to` or `to2`.
     // `skip_serializing_if` keeps schemars from writing `default: null`, which `bool` refuses.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub to_body_apart: Option<bool>,
+    /// True with no `targets`: a Join or Cut takes every body it touches each time the model
+    /// rebuilds, hidden or not, without the default a Join from a body's face stores or the
+    /// shown bodies kept as its participants.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     /// With `to` a face: carry the face's surface on past its edges (a plane without end; a
     /// cylinder, cone, sphere or torus along its surface), so a profile wider than the face, or
     /// over a bore in it, ends on it instead of being refused. Default: false.
@@ -221,7 +232,7 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub operation: Option<ExtrudeOperation>,
     /// The bodies a join, cut or intersect works on. Default for a join from a body's face:
-    /// that body.
+    /// that body, and the body a Join To Object runs to.
     #[serde(default)]
     pub targets: Option<StringList>,
     /// What a join makes of pieces that share no face. Default: separate.
@@ -331,6 +342,11 @@ pub struct RevolveParams {
     /// from a sketch on one: that body. Explicit `targets` or `participants` replace it.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
@@ -401,6 +417,11 @@ pub struct CylinderParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -427,6 +448,11 @@ pub struct SphereParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -451,6 +477,11 @@ pub struct TorusParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -503,6 +534,11 @@ pub struct ConeParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -540,6 +576,11 @@ pub struct PipeParams {
     /// those the pipe doesn't meet), or for a cut or intersect where it has none, every body.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -604,6 +645,11 @@ pub struct SweepParams {
     /// or for a cut or intersect where it has none, every body.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
@@ -930,17 +976,19 @@ pub struct OffsetPlaneParams {
     pub common: PlaneCommon,
 }
 
-/// Add a construction plane: `base` turned by `angle` about an axis.
+/// Add a construction plane: `base` turned by `angle` about an axis, or a plane through one line
+/// turned about it.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneAtAngleParams {
     /// The plane to turn. Omitted with a body edge as `axis`: a flat face that meets the edge, so
-    /// the plane goes through the edge and `angle` is measured from that face (#20233).
+    /// the plane goes through the edge and `angle` is measured from that face (#20233). Omitted with
+    /// a sketch line as `axis`: the plane goes through the line, square to its sketch at 0 (#17274).
     #[serde(default)]
     pub base: Option<PlaneOrFace>,
     /// The axis it turns about. A picked edge's or face's axis points the way its largest
-    /// component is positive.
-    pub axis: AxisLine,
+    /// component is positive. A sketch line `{sketch, curve}` only with no `base`.
+    pub axis: PlaneAxis,
     /// How far to turn, counterclockwise looking back along `axis`'s direction.
     pub angle: AngleExpr,
     /// Use only the axis direction (projected onto `base`), not the axis as a full line.

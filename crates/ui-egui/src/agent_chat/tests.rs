@@ -1631,6 +1631,137 @@ fn the_plan_comes_with_the_question_that_asks_to_approve_it() {
     assert_eq!(status(&app)["items"][0]["plan"], json!(plan));
 }
 
+/// In the agent's plan mode nothing in the design changes (#19571): a modelling command, a file
+/// action that would ask and a Hole review are refused with the reason, under every permission
+/// setting and after "always allow"; reads still run, and the same command runs once the agent
+/// leaves plan mode.
+#[test]
+fn plan_mode_changes_nothing_in_the_design() {
+    let get = |r: Receiver<Value>| r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    for mode in agents::Mode::ALL {
+        let (mut app, tx) = app_in_a_turn();
+        app.preferences.ai_permissions = mode;
+        agents::remember(&mut app.preferences, "", &gate::tool_key("engine.execute", &boxed(0.0)));
+        app.agent_chat.mode = "plan".into();
+        let undo = app.session.undo.len();
+        let change = ask(&tx, "engine.execute", boxed(0.0));
+        let save = ask(&tx, "engine.execute", json!({"command": "file.save", "params": {"path": "/tmp/x.sc"}}));
+        let read = ask(&tx, "document.inspect", json!({}));
+        frame(&mut app);
+        let refused = get(change);
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("plan mode")), "{mode:?}: {refused}");
+        assert!(get(save)["error"].as_str().is_some_and(|e| e.contains("plan mode")), "{mode:?}");
+        assert_eq!(get(read)["ok"], true, "{mode:?}: reads run");
+        assert_eq!(app.session.undo.len(), undo, "{mode:?}: nothing changed");
+        assert!(app.agent_chat.held.is_empty(), "{mode:?}: nothing waits for the user");
+        assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, .. } if text.contains("plan mode"))), "{mode:?}");
+
+        app.agent_chat.on_event(Event::Modes { current: "default".into(), available: Vec::new() });
+        let after = ask(&tx, "engine.execute", boxed(20.0));
+        frame(&mut app);
+        assert!(app.agent_chat.held.is_empty(), "{mode:?}: remembered, so it doesn't ask");
+        assert_eq!(get(after)["ok"], true, "{mode:?}: out of plan mode it runs");
+    }
+
+    // A change held before the agent went into plan mode isn't run by Allow while it plans.
+    let (mut app, tx) = app_in_a_turn();
+    app.preferences.ai_permissions = agents::Mode::Ask;
+    app.agent_chat.mode = "default".into();
+    let undo = app.session.undo.len();
+    let held = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(app.agent_chat.held.len(), 1, "Ask holds it");
+    app.agent_chat.on_event(Event::Modes { current: "plan".into(), available: Vec::new() });
+    let id = app.agent_chat.held[0].id;
+    approve(&mut app, id, true);
+    frame(&mut app);
+    assert!(get(held)["error"].as_str().is_some_and(|e| e.contains("plan mode")), "refused, with the reason");
+    assert_eq!(app.session.undo.len(), undo, "nothing changed");
+    assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Approval { answer: Some(false), .. })), "the card shows it wasn't run");
+}
+
+/// A plan approved with "Yes, manually approve edits" makes each design change ask, even under
+/// Auto-allow model edits, until the agent's mode moves on from the one that answer chose; New
+/// chat ends it too. Approved with "auto mode", changes go by the permission setting (#19571).
+#[test]
+fn manually_approving_a_plan_asks_before_each_change() {
+    let get = |r: Receiver<Value>| r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    let plan_card = |app: &mut SolveApp| {
+        app.agent_chat.mode = "plan".into();
+        app.agent_chat.items.push(Item::Permission {
+            key: 1,
+            title: "Ready to code?".into(),
+            options: vec![
+                PermissionOption { id: "exit-plan-auto".into(), name: "Yes, and use auto mode".into(), kind: "allow_always".into() },
+                PermissionOption { id: "exit-plan-default".into(), name: "Yes, manually approve edits".into(), kind: "allow_once".into() },
+                PermissionOption { id: "reject".into(), name: "No, keep planning".into(), kind: "reject_once".into() },
+            ],
+            answer: None,
+            plan: Some("# Plan\n\n1. Two boxes.".into()),
+        });
+        app.agent_chat.items.len() - 1
+    };
+    let answer_plan = |app: &mut SolveApp, option: &str| {
+        let index = plan_card(app);
+        app.agent_chat.answer(index, Some(option));
+    };
+    let (mut app, tx) = app_in_a_turn();
+    answer_plan(&mut app, "exit-plan-default");
+    let early = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(app.agent_chat.held.len(), 1, "asks before the agent's mode switch is reported");
+    app.agent_chat.on_event(Event::Modes { current: "default".into(), available: Vec::new() });
+    let asked = ask(&tx, "engine.execute", boxed(20.0));
+    frame(&mut app);
+    assert_eq!(app.agent_chat.held.len(), 2, "asks under Auto-allow model edits");
+    assert!(matches!(app.agent_chat.items.last(), Some(Item::Approval { answer: None, .. })));
+    let read = ask(&tx, "document.inspect", json!({}));
+    frame(&mut app);
+    assert_eq!(get(read)["ok"], true, "reads run");
+    let first = app.agent_chat.held[0].id;
+    approve(&mut app, first, true);
+    frame(&mut app);
+    assert_eq!(get(early)["ok"], true, "runs once allowed");
+    drop(asked);
+
+    app.agent_chat.on_event(Event::Modes { current: "acceptEdits".into(), available: Vec::new() });
+    let moved_on = ask(&tx, "engine.execute", boxed(40.0));
+    frame(&mut app);
+    assert_eq!(get(moved_on)["ok"], true, "the mode moved on: the permission setting decides again");
+
+    // Back to plan mode after the switch is moving on too: the next default mode, reached
+    // without a plan answered, goes by the permission setting.
+    answer_plan(&mut app, "exit-plan-default");
+    for mode in ["default", "plan", "default"] {
+        app.agent_chat.on_event(Event::Modes { current: mode.into(), available: Vec::new() });
+    }
+    let after_replan = ask(&tx, "engine.execute", boxed(60.0));
+    frame(&mut app);
+    assert_eq!(get(after_replan)["ok"], true, "a return to plan mode ended manual approval");
+
+    answer_plan(&mut app, "exit-plan-default");
+    new_chat(&mut app);
+    assert!(app.agent_chat.manual_edits.is_none(), "New chat ends it");
+
+    // A plan's question left open when its message ended can't approve a later plan, and one
+    // answered outside a message approves nothing.
+    let (mut app, _tx) = app_in_a_turn();
+    let stale = plan_card(&mut app);
+    end_turn(&mut app);
+    app.agent_chat.answer(stale, Some("exit-plan-default"));
+    assert!(matches!(&app.agent_chat.items[stale], Item::Permission { answer: Some(_), .. }), "retired when the message ended");
+    let late = plan_card(&mut app);
+    app.agent_chat.answer(late, Some("exit-plan-default"));
+    assert!(!app.agent_chat.plan_approved && app.agent_chat.manual_edits.is_none(), "no plan approved");
+
+    let (mut app, tx) = app_in_a_turn();
+    answer_plan(&mut app, "exit-plan-auto");
+    app.agent_chat.on_event(Event::Modes { current: "auto".into(), available: Vec::new() });
+    let auto = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(get(auto)["ok"], true, "auto mode: Auto-allow model edits runs it");
+}
+
 /// Plans not changed for a week are deleted when the agent starts; newer ones, anything that isn't
 /// a file (a folder, a link) and what a link leads to stay. A missing folder is made.
 #[test]
@@ -9751,6 +9882,74 @@ fn shared_session_open_document_on_blank_other_tab_preserves_busy_turn() {
     crate::documents::switch(&mut app, 0);
     assert_eq!(app.session.doc.features.len(), 2);
     assert_eq!(app.session.undo.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// External MCP `doc.open` (`new_tab: true`) and `document.activate` while the built-in Assistant
+/// has an active turn must complete cleanly without cancelling or dropping that Assistant turn.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn external_mcp_doc_open_and_document_activate_keep_busy_assistant_turn_alive() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-open-activate-keep-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("mcp_part.solidcraft");
+    save_box_design(&doc_path, 90.0);
+
+    for shared in [false, true] {
+        let (mut app, script, ctx) = app_with_script();
+        let (agent_tx, agent_rx) = channel();
+        let (mcp_tx, mcp_rx) = channel();
+        app.agent_chat.tools_rx = Some(agent_rx);
+        app.control_rx = Some(mcp_rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+
+        let origin_id = app.session.document_id.clone();
+        send(&mut app, &ctx, "keep working during external mcp".into());
+        assert_eq!(app.agent_chat.state(), State::Busy);
+        let turn_active = app.agent_chat.active_turn().expect("turn is active");
+
+        let path_str = doc_path.to_string_lossy().into_owned();
+        let open_reply = ask(&mcp_tx, "engine.execute", json!({"command": "doc.open", "params": {"path": path_str, "new_tab": true}}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let opened = loop {
+            crate::file_load::tick(&mut app, &ctx);
+            app.poll_control_jobs(&ctx);
+            app.drain_control(&ctx);
+            poll(&mut app, &ctx);
+            if let Ok(v) = open_reply.try_recv() {
+                break v;
+            }
+            assert!(std::time::Instant::now() < deadline, "MCP doc.open timed out (shared={shared})");
+            std::thread::yield_now();
+        };
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1), "opened in new tab (shared={shared})");
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed), "Assistant turn must remain alive (shared={shared})");
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        // Assistant tool mutation lands on Tab 0 cleanly even while Tab 1 is foreground.
+        let added = ask(&agent_tx, "engine.execute", boxed(30.0));
+        frame(&mut app);
+        assert_eq!(added.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), 1);
+        assert_eq!(app.session.doc.features.len(), 1);
+
+        // External MCP activates Tab 0 again; turn still must not be cancelled.
+        let activate_reply = ask(&mcp_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": origin_id}}));
+        frame(&mut app);
+        assert_eq!(activate_reply.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.docs.active, 0);
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        ended(&script, "");
+        frame(&mut app);
+        assert!(!turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(app.session.doc.features.len(), 1);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

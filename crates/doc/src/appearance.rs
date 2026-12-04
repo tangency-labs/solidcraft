@@ -509,13 +509,18 @@ impl Document {
                 }
                 continue;
             }
-            // By name (every piece of a split face; a Split Face piece by its own name, that piece
-            // alone), else by the point.
+            // By name: the named face, every piece a later feature cut it into and the same-named
+            // pieces joined to them (a Split Face piece by its own name, that piece alone). The cap of
+            // one profile of an extrude is named by its own sides, so the other profiles' caps are
+            // not it. Else by the point.
             if let Some(n) = &f.name {
-                let hits = if crate::history_names::names_split_piece(n) {
-                    (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect()
-                } else {
+                let named: Vec<usize> = (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect();
+                let hits = if crate::name_lookup::is_split_piece_match(b, n, &named) {
+                    named
+                } else if named.is_empty() {
                     near_pieces(b, crate::naming::faces_with_stem(b, n), p)
+                } else {
+                    joined(b, &crate::naming::faces_with_stem(b, n), named)
                 };
                 if !hits.is_empty() {
                     for i in hits {
@@ -552,9 +557,9 @@ impl Document {
     }
 }
 
-/// Of faces sharing one name, those joined (by shared B-rep edges) to the one that holds `p`:
-/// pieces of one split face stay together, while the same-named caps of separate profiles of one
-/// extrude are left out.
+/// Of faces sharing one name stem, those joined (by shared B-rep edges) to the one that holds `p`:
+/// when the stored name no longer names any face, the same-named caps of separate profiles of one
+/// extrude are still left out.
 fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
     if hits.len() < 2 {
         return hits;
@@ -563,9 +568,13 @@ fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
     let size = b.body.size();
     let seed = [1e-6, 1e-4, 1e-2].iter().find_map(|k| faces_within(b, p, size * k + 1e-9).into_iter().find(|f| hits.contains(f)));
     let Some(seed) = seed.or_else(|| faces_within(b, p, pick_tolerance(b)).into_iter().find(|f| hits.contains(f))) else { return hits };
+    joined(b, &hits, vec![seed])
+}
+
+/// `group` with every face of `hits` joined to it through shared B-rep edges, sorted.
+fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<usize> {
     let edges = &b.body.record().edges;
     let touch = |x: usize, y: usize| edges.iter().any(|e| e.uses.iter().any(|u| u.face as usize == x) && e.uses.iter().any(|u| u.face as usize == y));
-    let mut group = vec![seed];
     while let Some(h) = hits.iter().copied().find(|h| !group.contains(h) && group.iter().any(|&g| touch(g, *h))) {
         group.push(h);
     }
@@ -673,6 +682,21 @@ mod tests {
             let z = if pick == top { 0.1 } else { 0. };
             assert_eq!(near_pieces(&b, vec![pick, other], Vec3::new(5., 5., z)), vec![pick]);
         }
+    }
+
+    /// A face found by its name brings the same-named pieces joined to it through edges (as the
+    /// stem lookup did), and not those it does not touch (the cap of another profile).
+    #[test]
+    fn joined_adds_the_touching_pieces_only() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+        let faces = body.faces(0.01).unwrap();
+        let at = |c: Vec3| faces.iter().find(|f| f.centroid.dist(c) < 1e-6).unwrap().index;
+        let (top, bottom, side) = (at(Vec3::new(5., 5., 10.)), at(Vec3::new(5., 5., 0.)), at(Vec3::new(10., 5., 5.)));
+        let b = crate::ModelBody::new("Box".into(), body, 1);
+        assert_eq!(joined(&b, &[top, bottom], vec![top]), vec![top], "the bottom does not touch the top");
+        let mut want = vec![top, bottom, side];
+        want.sort_unstable();
+        assert_eq!(joined(&b, &[top, bottom, side], vec![top]), want, "the side joins both");
     }
 
     fn imported_box() -> crate::ModelBody {

@@ -425,8 +425,16 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   the curve passes through the neighbour's offset by more than the face's tolerance
   (`passes_through`): the curve's second-order model locates the deepest point, the depth is
   that point's height under the offset where it drops square onto it (the model's own value
-  where it falls past the offset's extension), and the contact rule reads it (`within_contact_tol`,
-  [booleans.md](booleans.md) §6). A boss overhanging its face's edge by the contact tolerance
+  where it falls past the offset's extension), and the contact rule reads it
+  (`within_contact_tol`, [booleans.md](booleans.md) §6). Where that point lies over the offset
+  by more than the tolerance, the curve is back through the offset before the model's deepest
+  point, as an offset edge crossing on a cubic is: the point is in no dip, and the model's depth
+  is of no use. The crossing then passes through only where a point of the curve between the
+  crossing and that point is measured under the offset by more than the tolerance
+  (`dips_past`: eight points in each of pieces that halve towards the crossing, until the
+  curve is within the tolerance of it). Without such a point it reads as a touch, as before;
+  that is no proof that no dip is there, a dip that falls between the points is not seen. A
+  boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
 - **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is
@@ -490,7 +498,12 @@ old line, unless the reach proves that the new surfaces, a plane and a quadric, 
 normal section of the edge (`LocalReach::crossing`, `local_extension_reach`). The plane then cuts
 the quadric on both sides of the old edge, about √(2rδ) away for a round of radius r moved by δ,
 so the nearest midpoint decides nothing: the mitre keeps the cut on the curved face's side, where
-the plane is extended past its edge. An edge mated next to such a tangent edge, once that one is
+the plane is extended past its edge. A sphere and a cylinder tangent along a circle (equal
+radii, the centre on the axis line, the axis of unit length exactly) meet, once their radii are
+moved apart with the sphere's the larger, on two circles square to the axis, one on each side of
+the old one (`quadric::Radical::planes`), crossing at an angle; the reach bounds both, and the
+cut is on the sphere's side, where the cylinder runs on along its rulings past its edge, as a
+plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, stays refused. An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
 
