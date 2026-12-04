@@ -1182,8 +1182,11 @@ pub(super) fn project_3d_coincident_operands(s: &mut Session, p: &Value, cmd: &s
     project_operands_with(s, p, cmd, &["a", "b"], LinkKind::Include)
 }
 
+fn middle_of(v: &Value) -> Option<Value> {
+    v.get("midpoint").filter(|m| (m.get("edge").is_some() || m.get("curve").is_some()) && model_ref(m)).cloned()
+}
+
 fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], edge_kind: LinkKind) -> Result<Value> {
-    let middle_of = |v: &Value| v.get("midpoint").filter(|m| m.get("edge").is_some() && model_ref(m)).cloned();
     if !keys.iter().any(|k| p.get(*k).is_some_and(|v| model_ref(v) || middle_of(v).is_some())) {
         return Ok(p.clone());
     }
@@ -1209,11 +1212,15 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
     Ok(out)
 }
 
-/// A model's reference among a command's operands (#6348): an `{edge: [x,y,z], body?}` or a
-/// `{vertex: [x,y,z], body?}`, or an origin axis `{axis: X|Y|Z}`.
+/// A model's or other sketch's reference among a command's operands (#6348, #25898): an
+/// `{edge: [x,y,z], body?}`, `{vertex: [x,y,z], body?}`, another sketch's `{sketch, curve}` or
+/// `{sketch, point}`, or an origin axis `{axis: X|Y|Z}`.
 pub(crate) fn model_ref(v: &Value) -> bool {
     // Either case, as `source` takes it.
-    v.get("edge").is_some() || v.get("vertex").is_some() || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+    v.get("edge").is_some()
+        || v.get("vertex").is_some()
+        || (v.get("sketch").is_some() && (v.get("curve").is_some() || v.get("point").is_some()))
+        || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
 }
 
 /// Link a model reference and return its included wire, projected curve, or projected point.
@@ -1227,8 +1234,9 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     {
         return Ok(wire.id.clone());
     }
-    // An edge or axis stands for its curve (a point when it is seen end on), a vertex for its point.
-    let curve = if v.get("edge").is_some() || v.get("axis").is_some() {
+    // An edge, another sketch's curve, or an axis stands for its curve (a point when it is seen end
+    // on), a vertex or another sketch's point for its point.
+    let curve = if v.get("edge").is_some() || v.get("axis").is_some() || v.get("curve").is_some() {
         sk.link_curves(&link).first().and_then(|c| sk.curves.get(*c)).map(|c| c.id.clone())
     } else {
         None
@@ -1242,16 +1250,23 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
 /// so the count is capped before any of them is projected.
 pub(crate) const MAX_PROJECTED_ENTITIES: usize = 1_000;
 
-/// A dimension's entities may be model geometry (#7912): an `{edge: [x,y,z], body?}` or
-/// `{vertex: [x,y,z], body?}` among them is projected into the sketch first, as Project does,
-/// and stands for the projected curve (or point) in the entities returned.
-pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
-    let Some(Value::Array(entities)) = p.get("entities") else { return Ok(p.clone()) };
+/// An external point reference among a command's point operands: `{vertex: [x,y,z], body?}` or
+/// another sketch's `{sketch, point}`.
+pub(crate) fn model_point_ref(v: &Value) -> bool {
+    v.get("vertex").is_some() || (v.get("sketch").is_some() && v.get("point").is_some())
+}
+
+/// Project any external references matching `matches` inside array parameter `key` into the sketch
+/// first, replacing each with the projected curve or point id (or `{midpoint: <curve>}` for an
+/// edge midpoint).
+pub(super) fn project_operand_array(s: &mut Session, p: &Value, cmd: &str, key: &str, points_only: bool) -> Result<Value> {
+    let Some(Value::Array(entities)) = p.get(key) else { return Ok(p.clone()) };
     // A long list is refused before anything is projected, so it costs nothing.
     if entities.len() > MAX_PROJECTED_ENTITIES {
-        return Err(bad(cmd, format!("`entities` may list at most {MAX_PROJECTED_ENTITIES} entities")));
+        return Err(bad(cmd, format!("`{key}` may list at most {MAX_PROJECTED_ENTITIES} entities")));
     }
-    if !entities.iter().any(model_ref) {
+    let is_ref = |v: &Value| if points_only { model_point_ref(v) } else { model_ref(v) };
+    if !entities.iter().any(|v| is_ref(v) || middle_of(v).is_some()) {
         return Ok(p.clone());
     }
     if s.sheet_sketching() {
@@ -1263,18 +1278,26 @@ pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<
     refresh(s, &doc, id, &mut sk);
     let mut out = entities.clone();
     for entity in out.iter_mut().take(MAX_PROJECTED_ENTITIES) {
-        if !model_ref(entity) {
-            continue;
+        if let Some(m) = middle_of(entity) {
+            *entity = json!({"midpoint": project_ref(s, &doc, id, &mut sk, &m, cmd, LinkKind::Project)?});
+        } else if is_ref(entity) {
+            *entity = json!(project_ref(s, &doc, id, &mut sk, entity, cmd, LinkKind::Project)?);
         }
-        *entity = json!(project_ref(s, &doc, id, &mut sk, entity, cmd, LinkKind::Project)?);
     }
     let mut params = p.clone();
     if let Some(o) = params.as_object_mut() {
-        o.insert("entities".into(), Value::Array(out));
+        o.insert(key.into(), Value::Array(out));
     }
     sketch_store::write(&mut doc, id, sk)?;
     *s.doc_mut() = doc;
     Ok(params)
+}
+
+/// A dimension's entities may be model geometry (#7912): an `{edge: [x,y,z], body?}` or
+/// `{vertex: [x,y,z], body?}` among them is projected into the sketch first, as Project does,
+/// and stands for the projected curve (or point) in the entities returned.
+pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
+    project_operand_array(s, p, cmd, "entities", false)
 }
 
 /// Add one link from `src` to the active sketch and report it.

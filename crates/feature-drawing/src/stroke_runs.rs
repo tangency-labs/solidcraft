@@ -6,6 +6,8 @@
 //! is sharp when the cosine of its angle is below the caller's bound; where two points coincide
 //! the turn has no angle and counts as sharp.
 
+use std::borrow::Cow;
+
 use cad_values::Vec2;
 use solidcraft_math::prelude::*;
 
@@ -22,18 +24,32 @@ pub struct Run {
 
 /// Whether the turn at `here`, coming from `prev` and leaving for `next`, is sharper than the
 /// angle whose cosine is `smooth_turn_cos`.
-fn sharp(prev: Vec2, here: Vec2, next: Vec2, smooth_turn_cos: f64) -> bool {
+fn sharp(prev: [f64; 2], here: [f64; 2], next: [f64; 2], smooth_turn_cos: f64) -> bool {
+    let [prev, here, next] = [prev, here, next].map(Vec2::from);
     let (into, out) = (here - prev, next - here);
     let scale = into.length() * out.length();
     !(scale > 0.0 && into.dot(out) >= smooth_turn_cos * scale)
 }
 
-/// Whether the last of `points` is closer than `min_step` to the first.
-fn repeats_start(points: &[Vec2], min_step: f64) -> bool {
-    match (points.first(), points.last()) {
-        (Some(first), Some(last)) => last.distance(*first) < min_step,
-        _ => false,
+/// Whether two points are closer than the minimum step.
+fn too_close(a: [f64; 2], b: [f64; 2], min_step: f64) -> bool {
+    Vec2::from(a).distance(Vec2::from(b)) < min_step
+}
+
+/// Borrow the path if its adjacent points are far enough apart. Otherwise return a copy
+/// that retains only points at least `min_step` from the last retained point.
+fn distinct_points(points: &[[f64; 2]], min_step: f64) -> Cow<'_, [[f64; 2]]> {
+    let Some(repeat) = points.iter().zip(points.iter().skip(1)).position(|(&a, &b)| too_close(a, b, min_step)) else {
+        return Cow::Borrowed(points);
+    };
+    let mut points = points.iter().copied();
+    let mut distinct: Vec<_> = points.by_ref().take(repeat + 1).collect();
+    for point in points.skip(1) {
+        if !distinct.last().is_some_and(|&last| too_close(last, point, min_step)) {
+            distinct.push(point);
+        }
     }
+    Cow::Owned(distinct)
 }
 
 /// The runs of the polyline through `points`, cut at every turn sharper than the angle whose
@@ -44,45 +60,43 @@ fn repeats_start(points: &[Vec2], min_step: f64) -> bool {
 /// one with a sharp turn starts and ends at its first sharp turn. A single point is a run of one
 /// point, and no points are no runs.
 pub fn runs(points: &[[f64; 2]], closed: bool, min_step: f64, smooth_turn_cos: f64) -> Vec<Run> {
-    let mut distinct: Vec<Vec2> = Vec::new();
-    for point in points.iter().copied().map(Vec2::from) {
-        let repeated = distinct.last().is_some_and(|last| last.distance(point) < min_step);
-        if !repeated {
-            distinct.push(point);
-        }
+    let distinct = distinct_points(points, min_step);
+    let mut points = distinct.as_ref();
+    while closed
+        && let Some((&last, rest)) = points.split_last()
+        && rest.first().is_some_and(|&first| too_close(last, first, min_step))
+    {
+        points = rest;
     }
-    if closed {
-        while distinct.len() > 1 && repeats_start(&distinct, min_step) {
-            distinct.pop();
-        }
-    }
-    let n = distinct.len();
+    let n = points.len();
     if closed && n > 2 {
-        let before = distinct.iter().cycle().skip(n.saturating_sub(1));
-        let after = distinct.iter().cycle().skip(1);
-        let start = distinct.iter().zip(before).zip(after).position(|((here, prev), next)| sharp(*prev, *here, *next, smooth_turn_cos));
-        let Some(start) = start else {
-            let points = distinct.into_iter().map(<[f64; 2]>::from).collect();
-            return vec![Run { points, closed: true }];
+        let before = points.iter().cycle().skip(n - 1);
+        let after = points.iter().cycle().skip(1);
+        let start = points.iter().zip(before).zip(after).position(|((&here, &prev), &next)| sharp(prev, here, next, smooth_turn_cos));
+        return match start {
+            // An open line from its first sharp turn round to that turn again.
+            Some(start) => split_open(points.iter().cycle().skip(start).take(n + 1).copied(), smooth_turn_cos),
+            None => vec![Run { points: points.to_vec(), closed: true }],
         };
-        // An open line from its first sharp turn round to that turn again.
-        distinct = distinct.iter().cycle().skip(start).take(n.saturating_add(1)).copied().collect();
     }
-    let Some(first) = distinct.first() else {
+    split_open(points.iter().copied(), smooth_turn_cos)
+}
+
+/// Split an open path at its sharp turns, sharing each turn point between the adjacent runs.
+fn split_open(mut points: impl Iterator<Item = [f64; 2]>, smooth_turn_cos: f64) -> Vec<Run> {
+    let Some(mut prev) = points.next() else {
         return Vec::new();
     };
     let mut runs = Vec::new();
-    let mut run = vec![<[f64; 2]>::from(*first)];
-    let turns = distinct.iter().zip(distinct.iter().skip(1)).zip(distinct.iter().skip(2));
-    for ((prev, here), next) in turns {
-        run.push(<[f64; 2]>::from(*here));
-        if sharp(*prev, *here, *next, smooth_turn_cos) {
-            let points = std::mem::replace(&mut run, vec![<[f64; 2]>::from(*here)]);
+    let mut run = vec![prev];
+    let mut points = points.peekable();
+    while let Some(here) = points.next() {
+        run.push(here);
+        if points.peek().is_some_and(|&next| sharp(prev, here, next, smooth_turn_cos)) {
+            let points = std::mem::replace(&mut run, vec![here]);
             runs.push(Run { points, closed: false });
         }
-    }
-    if let Some(last) = distinct.last().filter(|_| distinct.len() > 1) {
-        run.push(<[f64; 2]>::from(*last));
+        prev = here;
     }
     runs.push(Run { points: run, closed: false });
     runs
@@ -167,6 +181,19 @@ mod tests {
         assert_eq!(runs(&dot, false, 1e-3, COS_30), [Run { points: vec![[3.0, 4.0]], closed: false }]);
         assert_eq!(runs(&dot, true, 1e-3, COS_30), [Run { points: vec![[3.0, 4.0]], closed: false }]);
         assert!(runs(&[], true, 1e-3, COS_30).is_empty());
+    }
+
+    #[test]
+    fn consecutive_near_points_are_compared_with_the_last_point_kept() {
+        let points = [[0.0, 0.0], [0.0006, 0.0], [0.0012, 0.0], [0.0018, 0.0], [2.0, 0.0]];
+        assert_eq!(runs(&points, false, 1e-3, COS_30), [Run { points: vec![points[0], points[2], points[4]], closed: false }]);
+    }
+
+    #[test]
+    fn a_closed_loop_drops_a_near_duplicate_and_its_repeated_start() {
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let repeated = [square[0], square[1], [10.0, 0.0004], square[2], square[3], square[0]];
+        assert_eq!(runs(&repeated, true, 1e-3, COS_30), runs(&square, true, 1e-3, COS_30));
     }
 
     #[test]

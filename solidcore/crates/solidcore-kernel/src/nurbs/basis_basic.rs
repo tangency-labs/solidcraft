@@ -484,6 +484,15 @@ fn not_done(knot_indices: &[i64], knots: &[Vec<f64>]) -> bool {
 /// write more new knots than it allocated, or would loop forever (an iteration that
 /// matches no knot: `tol <= 0` or NaN knots).
 pub fn compatible_knot_vectors_to_tol(knots: &mut [Vec<f64>], tol: f64) -> Result<Vec<Vec<f64>>> {
+    merge_knot_multiplicities(knots, Some(tol))
+}
+
+/// The knots to insert when the distinct values of every knot vector must be kept exactly.
+pub(crate) fn compatible_knot_vectors_exact(knots: &mut [Vec<f64>]) -> Result<Vec<Vec<f64>>> {
+    merge_knot_multiplicities(knots, None)
+}
+
+fn merge_knot_multiplicities(knots: &mut [Vec<f64>], tol: Option<f64>) -> Result<Vec<Vec<f64>>> {
     const OP: &str = "nurbs::basis_basic::compatible_knot_vectors_to_tol";
     if knots.is_empty() {
         return Err(SolidError::InvalidInput {
@@ -491,7 +500,7 @@ pub fn compatible_knot_vectors_to_tol(knots: &mut [Vec<f64>], tol: f64) -> Resul
             reason: "no knot vectors",
         });
     }
-    let mut ms = Vec::with_capacity(knots.len());
+    let mut ms = Vec::new();
     for u in knots.iter() {
         ms.push(sgn(last_index(u, OP)?, OP)?);
     }
@@ -537,18 +546,21 @@ pub fn compatible_knot_vectors_to_tol(knots: &mut [Vec<f64>], tol: f64) -> Resul
         }
 
         // Watch out for gaps smaller than tol: reduce tol below the next gap size.
-        let u_tol = if gap_size < tol && gap_size != -1.0 {
-            0.99999 * gap_size
-        } else {
-            tol
-        };
+        let u_tol = tol.map(|tol| {
+            if gap_size < tol && gap_size != -1.0 {
+                0.99999 * gap_size
+            } else {
+                tol
+            }
+        });
 
         // Compute multiplicities.
         for (u, ((ki, ml), &m)) in knots
             .iter()
             .zip(knot_indices.iter_mut().zip(mlt.iter_mut()).zip(ms.iter()))
         {
-            if (rdi(u, *ki, OP)? - us).abs() < u_tol {
+            let next = rdi(u, *ki, OP)?;
+            if u_tol.map_or(next == us, |tol| (next - us).abs() < tol) {
                 let s = *ki;
                 // Use <= not ==: allow for slightly out-of-order knot values. [B168]
                 while *ki < m && rdi(u, *ki + 1, OP)? <= rdi(u, *ki, OP)? {
@@ -565,28 +577,30 @@ pub fn compatible_knot_vectors_to_tol(knots: &mut [Vec<f64>], tol: f64) -> Resul
             return Err(endless(OP));
         }
 
-        // Adjust knots: average the next knots within u_tol of the smallest one.
-        let mut num_ave = 0i64;
-        let mut u_ave = 0.0;
-        for (u, (&ki, &ml)) in knots.iter().zip(knot_indices.iter().zip(mlt.iter())) {
-            if ml > 0 {
-                let v = rdi(u, ki, OP)?;
-                if (v - us).abs() < u_tol {
-                    u_ave += v;
-                    num_ave += 1;
+        if let Some(u_tol) = u_tol {
+            // Adjust knots: average the next knots within u_tol of the smallest one.
+            let mut num_ave = 0i64;
+            let mut u_ave = 0.0;
+            for (u, (&ki, &ml)) in knots.iter().zip(knot_indices.iter().zip(mlt.iter())) {
+                if ml > 0 {
+                    let v = rdi(u, ki, OP)?;
+                    if (v - us).abs() < u_tol {
+                        u_ave += v;
+                        num_ave += 1;
+                    }
                 }
             }
-        }
-        us = u_ave / num_ave as f64;
+            us = u_ave / num_ave as f64;
 
-        // Move all next knots within u_tol of the average to the average. (Upstream
-        // also tests vectors with no match, at index ki = -1 or the previous knot; it
-        // then moves nothing.)
-        for (u, (&ki, &ml)) in knots.iter_mut().zip(knot_indices.iter().zip(mlt.iter())) {
-            if ml > 0 && (rdi(u, ki, OP)? - us).abs() < u_tol {
-                for s in 1..=ml {
-                    let at = usize::try_from(ki - ml + s).map_err(|_| out_of_range(OP))?;
-                    wr(u, at, us, OP)?;
+            // Move all next knots within u_tol of the average to the average. (Upstream
+            // also tests vectors with no match, at index ki = -1 or the previous knot; it
+            // then moves nothing.)
+            for (u, (&ki, &ml)) in knots.iter_mut().zip(knot_indices.iter().zip(mlt.iter())) {
+                if ml > 0 && (rdi(u, ki, OP)? - us).abs() < u_tol {
+                    for s in 1..=ml {
+                        let at = usize::try_from(ki - ml + s).map_err(|_| out_of_range(OP))?;
+                        wr(u, at, us, OP)?;
+                    }
                 }
             }
         }

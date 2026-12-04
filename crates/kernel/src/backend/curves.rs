@@ -3,7 +3,7 @@
 
 use solidcore_ops::{curve, curve_fit, fit_projection, pcurve, point_identity, spline};
 use solidcore_record::brep::{Curve, Curve2};
-use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlaneSection};
+use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
 use solidcraft_kernel_api::{CurveRefused, CurveSample, Curves};
@@ -115,6 +115,22 @@ impl Curves for Solidcore {
 
     fn natural_spans(&self, p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>, CurveRefused> {
         fit_projection::natural_spans(p).map_err(refused)
+    }
+
+    fn bspline_closest(
+        &self,
+        ctrl: &[Vec2],
+        degree: u8,
+        periodic: bool,
+        knots: Option<&[f64]>,
+        weights: Option<&[f64]>,
+        q: Vec2,
+    ) -> Option<PlanarBsplineClosest> {
+        fit_projection::bspline_closest(ctrl, degree, periodic, knots, weights, q)
+    }
+
+    fn seg_ctrl_aabb_dist2(&self, seg: &Seg2, q: Vec2) -> f64 {
+        fit_projection::seg_ctrl_aabb_dist2(seg, q)
     }
 
     fn ordered_nearby_points(&self, old: &[Vec2], new: &[Vec2], within: f64, work: usize) -> Result<bool, CurveRefused> {
