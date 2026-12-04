@@ -8433,9 +8433,11 @@ fn gpu_scene_preparation_cache_reuses_buffers_and_preserves_bit_identical_output
     let image = request(8);
     let options = JobOptions { samples: 2, max_depth: 3, seed: 19, ..Default::default() };
 
-    // Preflight on a cold cache validates without populating GPU cache state.
+    // Preflight on a cold cache prepares and uploads once; the job that follows reuses it.
     executor.validate_prepared(&scene, &image, options, &CancelToken::default()).unwrap();
-    assert!(executor.context.scene_cache.lock().unwrap().is_empty(), "preflight must not retain GPU buffers on a miss");
+    assert!(!executor.context.scene_cache.lock().unwrap().is_empty(), "preflight keeps what it prepared for the job that follows");
+    executor.context.clear_scene_cache();
+    assert!(executor.context.scene_cache.lock().unwrap().is_empty());
 
     // First job misses and populates the single-entry cache.
     let mut cold = Task::new(executor.context.clone(), scene.clone(), image.clone(), options, CancelToken::default()).unwrap();
@@ -8504,6 +8506,94 @@ fn quantum_size_never_changes_the_film_or_the_filtered_image() {
     let small = render(dispatch::Budget::default());
     let whole = render(dispatch::Budget::starting_at(dispatch::MAX_PATHS, dispatch::MAX_PATHS));
     assert!(small == whole, "tile size changed the image");
+}
+
+fn restart_hdr(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes =
+        format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nPRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n\n-Y {height} +X {width}\n").into_bytes();
+    for index in 0..width * height {
+        bytes.extend_from_slice(&[100 + (index % 17) as u8, 120, 140 + (index % 5) as u8, 129]);
+    }
+    bytes
+}
+fn restart_textures(size: u32) -> Arc<solidcraft_render::job::textures::RuntimeTextures> {
+    use image::ImageEncoder;
+    use solidcraft_render::{
+        job::textures::{PlanarFrame, RuntimeTextures, TextureBinding, TextureMap},
+        texture_input::MapRole,
+    };
+    let pixels: Vec<u8> = (0..size * size).flat_map(|i| [(i % 251) as u8, ((i / size) % 253) as u8, ((i * 7) % 255) as u8, 255]).collect();
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes).write_image(&pixels, size, size, image::ExtendedColorType::Rgba8).unwrap();
+    Arc::new(
+        RuntimeTextures::new(vec![TextureBinding {
+            body_index: 0,
+            body_name: "original sphere".into(),
+            frame: PlanarFrame { origin: [0.0; 3], u: [2.0, 0.0, 0.0], v: [0.0, 2.0, 0.0] },
+            normal_strength: 1.0,
+            base_color: Some(TextureMap::new(bytes, MapRole::BaseColor).unwrap()),
+            normal: None,
+            roughness: None,
+            metallic: None,
+            base_color_mode: Default::default(),
+            flip_v: false,
+        }])
+        .unwrap(),
+    )
+}
+#[test]
+fn gpu_camera_restart_reuses_prepared_scene_textures_and_environment() {
+    use solidcraft_render::lighting::environment::EnvironmentSource;
+    let Some(executor) = executor() else { return };
+    let scene = sphere_grid(white(), 256, 512);
+    let mut image = request(8);
+    image.environment = Some(Arc::new(EnvironmentSource::hdr(restart_hdr(512, 256), 0.3, 1.0, true).unwrap()));
+    image.textures = Some(restart_textures(1024));
+    let options = JobOptions { samples: 1, max_depth: 2, seed: 5, ..Default::default() };
+    let token = CancelToken::default();
+    let restart = |request: &ImageRequest| {
+        let validating = Instant::now();
+        executor.validate_prepared(&scene, request, options, &token).unwrap();
+        let validate = validating.elapsed();
+        let starting = Instant::now();
+        let task = Task::new(executor.context.clone(), scene.clone(), request.clone(), options, token.clone()).unwrap();
+        (validate, starting.elapsed(), task)
+    };
+
+    assert!(executor.context.scene_cache.lock().unwrap().is_empty());
+    let (validate, new, cold) = restart(&image);
+    // Validation prepares and uploads once; Task::new reuses it instead of preparing it a second time.
+    assert!(cold.scene_cache_hit, "Task::new must reuse the scene validate_prepared built");
+    assert_eq!(cold.resident_uploads, (0, 0, 0), "Task::new must reuse what validate_prepared prepared");
+    eprintln!("RESTART cold: validate {validate:?}, Task::new {new:?}");
+
+    let mut orbit = image.clone();
+    orbit.camera.yaw += 0.5;
+    orbit.camera.pitch -= 0.2;
+    let mut zoom = image.clone();
+    zoom.camera.distance *= 0.7;
+    let mut exposure = image.clone();
+    exposure.environment = Some(Arc::new(EnvironmentSource::hdr(restart_hdr(512, 256), 1.1, 0.5, true).unwrap()));
+    for (name, moved) in [("orbit", &orbit), ("zoom", &zoom), ("environment rotation/intensity", &exposure)] {
+        let (validate, new, task) = restart(moved);
+        eprintln!("RESTART {name}: validate {validate:?}, Task::new {new:?}, uploaded {:?} (BVH {:.1} ms)", task.resident_uploads, task.metrics.0);
+        assert!(task.scene_cache_hit, "{name}: the BVH must not be rebuilt");
+        assert_eq!(task.resident_uploads, (0, 0, 0), "{name}: geometry, BVH, textures and HDRI stay resident");
+        assert!(task.metrics.1 < 4096, "{name}: only placeholders and per-job buffers, got {} bytes", task.metrics.1);
+    }
+    // Changing the texture content or the HDRI itself uploads that resource again, and only it.
+    // (Task::new directly: validate_prepared would do the upload and leave the job nothing to send.)
+    let job = |request: &ImageRequest| Task::new(executor.context.clone(), scene.clone(), request.clone(), options, token.clone()).unwrap();
+    let mut retextured = image.clone();
+    retextured.textures = Some(restart_textures(512));
+    let task = job(&retextured);
+    assert!(task.scene_cache_hit && task.resident_uploads.0 == 0 && task.resident_uploads.1 > 0 && task.resident_uploads.2 == 0);
+    let mut relit = retextured.clone();
+    relit.environment = Some(Arc::new(EnvironmentSource::hdr(restart_hdr(256, 128), 0.3, 1.0, true).unwrap()));
+    let task = job(&relit);
+    assert!(task.scene_cache_hit && task.resident_uploads.0 == 0 && task.resident_uploads.1 == 0 && task.resident_uploads.2 > 0);
+    let task = job(&relit);
+    assert_eq!(task.resident_uploads, (0, 0, 0));
 }
 
 #[test]

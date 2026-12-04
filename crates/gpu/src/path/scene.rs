@@ -1,10 +1,11 @@
-//! Sixteen-bin SAH BVH and immutable scene upload packing. World geometry is rebased around the camera target for f32.
+//! Sixteen-bin SAH BVH and immutable scene upload packing. World geometry is rebased around the the camera target for f32.
 #[path = "planar_patches.rs"]
 mod planar_patches;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
@@ -116,6 +117,47 @@ pub(super) struct PreparedKey {
     scene_hash: [u8; 32],
     origin_bits: [u64; 3],
     nested_media: bool,
+}
+
+/// Content digest of one immutable mesh, remembered by the identity of its `Arc`.
+/// A `Weak` keeps the allocation (so its address cannot be reused by another mesh) without
+/// keeping the vertex data alive; the mesh cannot change while an `Arc` to it exists.
+struct MeshFacts {
+    mesh: std::sync::Weak<solidcraft_geom::Mesh>,
+    digest: [u8; 32],
+}
+
+/// Per-device memory of mesh digests, so that restarting a job over the same meshes (camera
+/// moves, validation followed by the job itself) hashes no geometry again.
+#[derive(Default)]
+pub(super) struct MeshMemo {
+    entries: std::sync::Mutex<HashMap<usize, MeshFacts>>,
+}
+
+const MESH_MEMO_LIMIT: usize = 1 << 16;
+
+impl MeshMemo {
+    fn digest(&self, mesh: &Arc<solidcraft_geom::Mesh>, cancel: &CancelToken) -> Result<[u8; 32]> {
+        let id = Arc::as_ptr(mesh) as usize;
+        if let Some(found) = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id)
+            && found.mesh.strong_count() > 0
+        {
+            return Ok(found.digest);
+        }
+        let mut hasher = Sha256::new();
+        hash_slice_parallel(&mut hasher, &mesh.positions, cancel, hash_vec3_chunk)?;
+        hash_slice_parallel(&mut hasher, &mesh.normals, cancel, hash_vec3_chunk)?;
+        hash_slice_parallel(&mut hasher, &mesh.triangles, cancel, hash_tri_chunk)?;
+        hash_slice_parallel(&mut hasher, &mesh.tri_face, cancel, hash_u32_chunk)?;
+        let digest: [u8; 32] = hasher.finalize().into();
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries.len() >= MESH_MEMO_LIMIT {
+            entries.clear();
+        }
+        entries.retain(|_, facts| facts.mesh.strong_count() > 0);
+        entries.insert(id, MeshFacts { mesh: Arc::downgrade(mesh), digest });
+        Ok(digest)
+    }
 }
 
 fn hash_vec3(hasher: &mut Sha256, v: Vec3) {
@@ -279,7 +321,13 @@ fn hash_slice_parallel<T: Sync>(hasher: &mut Sha256, slice: &[T], cancel: &Cance
 }
 
 impl PreparedKey {
+    /// Key for an explicit `origin`, hashing every mesh (no memo): tests and one-off callers.
+    #[cfg(test)]
     pub(super) fn from_scene(scene: &ProductScene, origin: Vec3, nested_media: bool, cancel: &CancelToken) -> Result<Self> {
+        Self::with_memo(scene, origin, nested_media, cancel, &MeshMemo::default())
+    }
+
+    fn with_memo(scene: &ProductScene, origin: Vec3, nested_media: bool, cancel: &CancelToken, memo: &MeshMemo) -> Result<Self> {
         cancel.check()?;
         let mut hasher = Sha256::new();
         hasher.update((scene.meshes.len() as u64).to_le_bytes());
@@ -302,13 +350,21 @@ impl PreparedKey {
                 hash_option_surface(&mut hasher, face.surface);
                 hash_option_transmission(&mut hasher, face.transmission);
             }
-            let mesh = &body.mesh;
-            hash_slice_parallel(&mut hasher, &mesh.positions, cancel, hash_vec3_chunk)?;
-            hash_slice_parallel(&mut hasher, &mesh.normals, cancel, hash_vec3_chunk)?;
-            hash_slice_parallel(&mut hasher, &mesh.triangles, cancel, hash_tri_chunk)?;
-            hash_slice_parallel(&mut hasher, &mesh.tri_face, cancel, hash_u32_chunk)?;
+            hasher.update(memo.digest(&body.mesh, cancel)?);
         }
         Ok(Self { scene_hash: hasher.finalize().into(), origin_bits: [origin.x.to_bits(), origin.y.to_bits(), origin.z.to_bits()], nested_media })
+    }
+
+    /// The rebase origin (the camera target) and the key of the scene prepared around it. Mesh
+    /// digests are memoized, so a repeat costs no hashing.
+    pub(super) fn identify(
+        scene: &ProductScene,
+        camera_target: Vec3,
+        nested_media: bool,
+        cancel: &CancelToken,
+        memo: &MeshMemo,
+    ) -> Result<(Vec3, Self)> {
+        Ok((camera_target, Self::with_memo(scene, camera_target, nested_media, cancel, memo)?))
     }
 }
 
@@ -327,7 +383,8 @@ impl<T> Default for PreparedSceneCache<T> {
 }
 
 impl<T> PreparedSceneCache<T> {
-    /// Non-mutating lookup for read-only preflight validation.
+    /// Non-mutating lookup.
+    #[cfg(test)]
     pub(super) fn peek(&self, key: &PreparedKey) -> Option<&T> {
         self.entry.as_ref().filter(|(cached, _)| cached == key).map(|(_, value)| value)
     }
