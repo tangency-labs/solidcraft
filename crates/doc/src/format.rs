@@ -1072,13 +1072,7 @@ fn finish_decode(
         // solver would drop what a pattern or an offset needs); a file that marks one suppressed
         // opens with it driving, as the command would leave it (#26053).
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
-            let refused: Vec<usize> =
-                sketch.constraints.iter().enumerate().filter(|(_, c)| c.suppressed && sketch.suppress_refusal(c).is_some()).map(|(i, _)| i).collect();
-            for i in refused {
-                if let Some(c) = sketch.constraints.get_mut(i) {
-                    c.suppressed = false;
-                }
-            }
+            sketch.clear_refused_suppression();
         }
     }
     for feature in &mut d.features {

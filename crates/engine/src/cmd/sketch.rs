@@ -968,7 +968,8 @@ fn can_merge_points(sk: &Sketch, survive: usize, remove: usize) -> bool {
     if sk.curves.iter().any(|c| c.kind.uses(survive) && c.kind.uses(remove)) {
         return false;
     }
-    !sk.constraints.iter().any(|other| {
+    // A suppressed constraint is as if deleted: it does not stop the merge.
+    !sk.driving_constraints().any(|other| {
         let points = other.kind.indices().0;
         !matches!(other.kind, ConstraintKind::Coincident { .. }) && points.contains(&survive) && points.contains(&remove)
     })
@@ -981,17 +982,33 @@ fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize>
     for c in sk.curves.iter_mut() {
         c.kind.map_points(&|x| if x == remove { survive } else { x });
     }
+    // A suppressed constraint between the two points would name one point twice once they are
+    // one, and could not be brought back: it goes, as a deleted one would (#26053).
+    sk.constraints.retain(|k| {
+        let points = k.kind.indices().0;
+        !(k.suppressed && !matches!(k.kind, ConstraintKind::Coincident { .. }) && points.contains(&survive) && points.contains(&remove))
+    });
     for k in sk.constraints.iter_mut() {
         k.kind.remap(&|x| Some(if x == remove { survive } else { x }), &Some);
     }
+    // A pair said twice is said once, by a driving constraint when there is one: a suppressed
+    // twin is as if deleted, so it never stands for a driving one (#26053).
+    let pair = |k: &solidcraft_sketch::Constraint| match k.kind {
+        ConstraintKind::Coincident { p, q } => Some(if p <= q { (p, q) } else { (q, p) }),
+        _ => None,
+    };
+    let driving: std::collections::HashSet<(usize, usize)> = sk.driving_constraints().filter_map(pair).collect();
     let mut seen_coincident = std::collections::HashSet::new();
     sk.constraints.retain(|k| {
         if let ConstraintKind::Coincident { p, q } = k.kind {
             if p == q {
                 return false;
             }
-            let pair = if p <= q { (p, q) } else { (q, p) };
-            return seen_coincident.insert(pair);
+            let Some(pair) = pair(k) else { return true };
+            if k.suppressed && driving.contains(&pair) {
+                return false;
+            }
+            return seen_coincident.insert((pair, k.suppressed));
         }
         true
     });
@@ -1318,12 +1335,8 @@ pub(super) fn ids_of(sk: &Sketch, curves: &[usize]) -> Vec<String> {
 }
 
 pub(super) fn add_c(sk: &mut Sketch, k: ConstraintKind) -> Result<String> {
-    // Saying again what a suppressed constraint says brings that one back, not a second copy.
-    if let Some(twin) = sk.same_constraint(&k).map(str::to_string)
-        && let Some(c) = sk.constraints.iter_mut().find(|c| c.id == twin)
-    {
-        c.suppressed = false;
-    }
+    // Saying again what a suppressed constraint says brings that one back, not a second copy
+    // (`Sketch::add_constraint` does it, for every caller).
     Ok(sk.add_constraint(k, None)?)
 }
 
@@ -1357,7 +1370,10 @@ pub(crate) fn created(before: Option<&Sketch>, after: &Sketch) -> Value {
     let new = |id: &&str| !old.contains(*id);
     let points: Vec<&str> = after.points.iter().map(|x| x.id.as_str()).filter(new).collect();
     let curves: Vec<&str> = after.curves.iter().map(|x| x.id.as_str()).filter(new).collect();
-    let (dims, cons): (Vec<_>, Vec<_>) = after.constraints.iter().filter(|c| new(&c.id.as_str())).partition(|c| c.kind.is_dimension());
+    // A suppressed constraint a command brought back is listed with the new ones (#26053).
+    let revived: HashSet<&str> = before.constraints.iter().filter(|c| c.suppressed).map(|c| c.id.as_str()).collect();
+    let listed = |c: &&solidcraft_sketch::Constraint| new(&c.id.as_str()) || (!c.suppressed && revived.contains(c.id.as_str()));
+    let (dims, cons): (Vec<_>, Vec<_>) = after.constraints.iter().filter(listed).partition(|c| c.kind.is_dimension());
     let ids = |v: Vec<&solidcraft_sketch::Constraint>| v.into_iter().map(|c| c.id.clone()).collect::<Vec<_>>();
     let wires: Vec<String> = after.wires.iter().map(|x| x.id.as_str()).filter(new).map(str::to_string).collect();
     let owned = |v: Vec<&str>| v.into_iter().map(str::to_string).collect::<Vec<_>>();
@@ -3563,11 +3579,12 @@ fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
         let rep = solve_with(&mut t, &Hold::default(), None, Analysis::StatusOnly, None);
         rep.ok() && shrunk(s, &t).is_none() && !flung(s, &t)
     };
-    if sk.constraints.len() > CONFLICT_PROBE_MAX || holds(sk) {
+    // A suppressed constraint is as if deleted (#26053): it is neither counted nor named.
+    if sk.driving_constraints().count() > CONFLICT_PROBE_MAX || holds(sk) {
         return Vec::new();
     }
-    let mut keep: std::collections::HashSet<String> = sk.constraints.iter().filter(|c| !is_new(c)).map(|c| c.id.clone()).collect();
-    for id in sk.constraints.iter().filter(|c| !is_new(c)).map(|c| c.id.clone()).collect::<Vec<_>>() {
+    let mut keep: std::collections::HashSet<String> = sk.driving_constraints().filter(|c| !is_new(c)).map(|c| c.id.clone()).collect();
+    for id in sk.driving_constraints().filter(|c| !is_new(c)).map(|c| c.id.clone()).collect::<Vec<_>>() {
         if !keep.contains(&id) {
             continue;
         }
@@ -3591,8 +3608,7 @@ fn direction_conflicts(sk: &Sketch, new: &[String]) -> Vec<String> {
         _ => None,
     });
     let Some((a, b)) = pair else { return Vec::new() };
-    sk.constraints
-        .iter()
+    sk.driving_constraints()
         .filter(|c| !new.contains(&c.id))
         .filter(|c| {
             matches!(c.kind,

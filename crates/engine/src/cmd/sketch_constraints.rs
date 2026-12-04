@@ -124,7 +124,9 @@ fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
         // tie the endpoints with Coincident so the joint stays attached while solving G2.
         if let Some((pa, pb)) = sk.smooth_ends(a, b)
             && pa != pb
-            && !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == pa && q == pb) || (p == pb && q == pa)))
+            && !sk
+                .driving_constraints()
+                .any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == pa && q == pb) || (p == pb && q == pa)))
         {
             add_c(sk, ConstraintKind::Coincident { p: pa, q: pb })?;
         }

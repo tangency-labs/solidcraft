@@ -8146,3 +8146,23 @@ fn trim_and_extend_3d_handle_non_orthogonal_arcs_and_edge_cases() {
     let bad_z = s.execute("sketch.trim", &json!({"curve": ray, "at": {"x": 10, "y": -65, "z": "bad"}})).unwrap_err().to_string();
     assert!(bad_z.contains("`at` must be a point"), "{bad_z}");
 }
+
+/// Bringing two lines to their meeting point makes their ends one: a pin that follows the merged
+/// end repeats a suppressed pin already there, and it is the suppressed one that goes (#26053):
+/// a suppressed constraint is as if deleted, so it never stands for a driving one.
+#[test]
+fn meeting_two_lines_keeps_a_driving_pin_over_a_suppressed_twin() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["la"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 10]], "ids": ["lb"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 5]], "ids": ["lc"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "la.end", "b": "lc"}));
+    let pin = sketch(&s).constraints.iter().find(|k| matches!(k.kind, ConstraintKind::PointOnCurve { .. })).map(|k| k.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [pin.clone()], "suppressed": true}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "lb.start", "b": "lc"}));
+    let mut sk = sketch(&s);
+    super::meet_lines(&mut sk, &json!({"a": "la", "b": "lb"}), "sketch.fillet").unwrap();
+    let pins: Vec<_> = sk.constraints.iter().filter(|k| matches!(k.kind, ConstraintKind::PointOnCurve { .. })).collect();
+    assert!(pins.iter().any(|k| !k.suppressed), "the driving pin stays: {:?}", sk.constraints);
+    assert!(pins.len() <= 1 || pins.iter().filter(|k| !k.suppressed).count() == 1, "{pins:?}");
+}

@@ -1318,8 +1318,14 @@ impl Sketch {
 
     pub fn add_constraint(&mut self, kind: ConstraintKind, param: Option<String>) -> Result<String> {
         self.validate(&kind)?;
-        if let Some(same) = self.same_constraint(&kind) {
-            return Ok(same.to_string());
+        if let Some(same) = self.same_constraint(&kind).map(str::to_string) {
+            // Saying again what a suppressed constraint says brings that one back (#26053): the
+            // new one would drive, and a suppressed twin is as if deleted, so it must not stand
+            // for it. Every caller gets this, whichever way it adds a constraint.
+            if let Some(twin) = self.constraints.iter_mut().find(|c| c.id == same) {
+                twin.suppressed = false;
+            }
+            return Ok(same);
         }
         if self.constraints.len() >= crate::limits::max_constraints() {
             return Err(SketchError::TooLarge);
@@ -1330,17 +1336,32 @@ impl Sketch {
     }
 
     /// The id of a geometric (not dimensional) constraint that already says what `kind` says: the
-    /// same kind on the same entities, in either order where the order doesn't matter.
+    /// same kind on the same entities, in either order where the order doesn't matter. A driving
+    /// twin is preferred to a suppressed one (#26053); a suppressed one is found only when there
+    /// is no driving one.
     pub fn same_constraint(&self, kind: &ConstraintKind) -> Option<&str> {
+        let mut found = None;
+        for c in self.constraints.iter().filter(|c| Self::says_same(c, kind)) {
+            if c.drives() {
+                return Some(c.id.as_str());
+            }
+            found.get_or_insert(c.id.as_str());
+        }
+        found
+    }
+
+    /// Does a constraint that takes part in solving already say what `kind` says? A suppressed
+    /// twin does not count: it is as if deleted (#26053).
+    pub fn same_driving_constraint(&self, kind: &ConstraintKind) -> bool {
+        self.constraints.iter().any(|c| c.drives() && Self::says_same(c, kind))
+    }
+
+    fn says_same(c: &Constraint, kind: &ConstraintKind) -> bool {
         use ConstraintKind::*;
         // A pierce names a curve of another sketch by id, so its identity is not a pair of
         // indices: the same point pierced by the same curve of the same sketch.
         if let Pierce { p, sketch, curve, .. } = kind {
-            return self
-                .constraints
-                .iter()
-                .find(|c| matches!(&c.kind, Pierce { p: q, sketch: s, curve: k, .. } if q == p && s == sketch && k == curve))
-                .map(|c| c.id.as_str());
+            return matches!(&c.kind, Pierce { p: q, sketch: s, curve: k, .. } if q == p && s == sketch && k == curve);
         }
         let pair = |x: usize, y: usize| if x <= y { (x, y) } else { (y, x) };
         let key = |k: &ConstraintKind| -> Option<(u8, usize, usize, usize)> {
@@ -1365,8 +1386,7 @@ impl Sketch {
                 _ => return None,
             })
         };
-        let want = key(kind)?;
-        self.constraints.iter().find(|c| key(&c.kind) == Some(want)).map(|c| c.id.as_str())
+        key(kind).is_some() && key(&c.kind) == key(kind)
     }
 
     /// The meeting end points `(end_of_a, end_of_b)` of two distinct open curves `a` and `b` for a
@@ -1389,8 +1409,7 @@ impl Sketch {
         for pa in [a0, a1] {
             for pb in [b0, b1] {
                 let linked = self
-                    .constraints
-                    .iter()
+                    .driving_constraints()
                     .any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == pa && q == pb) || (p == pb && q == pa)));
                 if linked {
                     return Some((pa, pb));
@@ -1877,6 +1896,18 @@ impl Sketch {
     /// (listing, deleting, remapping, restoring it) reads `constraints`.
     pub fn driving_constraints(&self) -> impl Iterator<Item = &Constraint> {
         self.constraints.iter().filter(|c| c.drives())
+    }
+
+    /// Open a design file's suppressed constraints the way a command leaves them: one that
+    /// cannot be suppressed (a held, driven, pattern or offset constraint) opens driving.
+    pub fn clear_refused_suppression(&mut self) {
+        let refused: Vec<usize> =
+            self.constraints.iter().enumerate().filter(|(_, c)| c.suppressed && self.suppress_refusal(c).is_some()).map(|(i, _)| i).collect();
+        for i in refused {
+            if let Some(c) = self.constraints.get_mut(i) {
+                c.suppressed = false;
+            }
+        }
     }
 
     /// Why constraint `c` cannot be suppressed, if it cannot (#26053): the one check behind

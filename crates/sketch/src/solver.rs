@@ -655,7 +655,8 @@ fn wrap_angle(a: f64) -> f64 {
 /// fact about the two sketches, not something the iteration works out.
 fn place_pierced_points(sk: &mut Sketch) {
     let places: Vec<(usize, Vec2)> = sk
-        .driving_constraints()
+        .constraints
+        .iter()
         .filter_map(|c| match &c.kind {
             ConstraintKind::Pierce { p, plane, world, .. } => crate::pierce::pierce_point_world(plane, world).map(|at| (*p, at)),
             _ => None,

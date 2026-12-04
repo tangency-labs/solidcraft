@@ -190,15 +190,22 @@ fn merge(sk: &mut Sketch, ids: &[String], cmd: &str) -> Result<(String, Vec<Stri
         distinct(&ps) && distinct(&cs)
     });
     // What every piece had (each one horizontal) is now said of the kept line more than once.
-    let mut seen: Vec<ConstraintKind> = Vec::new();
+    // A suppressed one is as if deleted (#26053): it never stands for a driving one, which is
+    // kept even when the suppressed one came first.
+    let driving: Vec<ConstraintKind> = sk.driving_constraints().map(|k| k.kind.clone()).collect();
+    let mut seen: Vec<(ConstraintKind, bool)> = Vec::new();
     sk.constraints.retain(|k| {
         if !k.kind.indices().1.contains(&kept) {
             return true;
         }
-        if seen.contains(&k.kind) {
+        if k.suppressed && driving.contains(&k.kind) {
             return false;
         }
-        seen.push(k.kind.clone());
+        let key = (k.kind.clone(), k.suppressed);
+        if seen.contains(&key) {
+            return false;
+        }
+        seen.push(key);
         true
     });
     if let Some(c) = sk.curves.get_mut(kept) {

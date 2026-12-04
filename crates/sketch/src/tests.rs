@@ -5778,3 +5778,89 @@ fn a_suppressed_constraint_does_not_keep_a_spline_end() {
     assert!(sk.clone().extend_spline(s, v(-10.0, 0.0), true).is_ok(), "suppressed, the start is free to extend");
     assert_eq!(sk.remove_spline_point(s, pts[0]), Ok(true), "and to remove");
 }
+
+/// Saying again what a suppressed constraint says brings that one back (#26053), whichever way
+/// the constraint is added: the suppressed twin is not "already there". Where a driving twin
+/// stands beside a suppressed one, the driving one is the one that is already there.
+#[test]
+fn adding_what_a_suppressed_constraint_says_brings_it_back() {
+    let mut sk = Sketch::new();
+    let l = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let k = sk.add_constraint(ConstraintKind::Horizontal { l }, None).unwrap();
+    sk.constraints[0].suppressed = true;
+    assert_eq!(sk.same_constraint(&ConstraintKind::Horizontal { l }), Some(k.as_str()), "a suppressed twin is found when it is the only one");
+    assert!(!sk.same_driving_constraint(&ConstraintKind::Horizontal { l }));
+    let again = sk.add_constraint(ConstraintKind::Horizontal { l }, None).unwrap();
+    assert_eq!(again, k);
+    assert_eq!(sk.constraints.len(), 1, "no second copy");
+    assert!(!sk.constraints[0].suppressed, "it drives again");
+    // Both twins there (a file or a merge can leave them): the driving one is found first.
+    let extra = Constraint {
+        id: "kx".into(),
+        kind: ConstraintKind::Horizontal { l },
+        param: None,
+        driven: false,
+        driven_param: None,
+        suppressed: true,
+        text: None,
+    };
+    sk.constraints.insert(0, extra);
+    assert_eq!(sk.same_constraint(&ConstraintKind::Horizontal { l }), Some(k.as_str()));
+}
+
+/// Points held together only through a point about to go stay together (#26053): when a
+/// suppressed Coincident of the two stands (it is as if deleted), the tie is made by bringing it
+/// back, not left suppressed so that the points come apart.
+#[test]
+fn a_tie_kept_through_a_removed_point_brings_back_a_suppressed_twin() {
+    let mut sk = Sketch::new();
+    let la = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let lb = sk.add_line(v(10.0, 0.0), v(10.0, 10.0), None, None, None).unwrap();
+    let lc = sk.add_line(v(10.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let (&CurveKind::Line { b: p, .. }, &CurveKind::Line { a: r, .. }, &CurveKind::Line { a: q, .. }) =
+        (&sk.curves[la].kind, &sk.curves[lb].kind, &sk.curves[lc].kind)
+    else {
+        panic!()
+    };
+    sk.add_constraint(ConstraintKind::Coincident { p, q }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: r, q }, None).unwrap();
+    let pr = sk.add_constraint(ConstraintKind::Coincident { p, q: r }, None).unwrap();
+    sk.constraints.iter_mut().find(|c| c.id == pr).unwrap().suppressed = true;
+    sk.remove_curves(&[lc]);
+    let (&CurveKind::Line { b: p, .. }, &CurveKind::Line { a: r, .. }) = (&sk.curves[la].kind, &sk.curves[lb].kind) else { panic!() };
+    let held =
+        sk.driving_constraints().any(|c| matches!(c.kind, ConstraintKind::Coincident { p: x, q: y } if (x == p && y == r) || (x == r && y == p)));
+    assert!(held, "the corner stays tied: {:?}", sk.constraints);
+}
+
+/// A suppressed Coincident does not link two curve ends for a Smooth (#26053): with it deleted
+/// they are not linked, and the ends are 5 mm apart.
+#[test]
+fn a_suppressed_coincident_does_not_link_ends_for_a_smooth() {
+    let mut sk = Sketch::new();
+    let a = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let b = sk.add_line(v(15.0, 0.0), v(25.0, 0.0), None, None, None).unwrap();
+    let (&CurveKind::Line { b: pa, .. }, &CurveKind::Line { a: pb, .. }) = (&sk.curves[a].kind, &sk.curves[b].kind) else { panic!() };
+    sk.add_constraint(ConstraintKind::Coincident { p: pa, q: pb }, None).unwrap();
+    assert_eq!(sk.smooth_ends(a, b), Some((pa, pb)));
+    sk.constraints[0].suppressed = true;
+    assert_eq!(sk.smooth_ends(a, b), None);
+}
+
+/// A suppressed ArcSweep does not decide whether a drag keeps a fillet (#26053): `fillets_kept`
+/// answers as with no sweep. The filleted corner with its far end moved to (40, -20), as the
+/// mirrored-corner test does.
+#[test]
+fn a_suppressed_arc_sweep_does_not_change_whether_a_move_keeps_the_fillet() {
+    let (plain, _, arc, _, _, far2) = filleted_corner();
+    let mut swept = plain.clone();
+    swept.add_constraint(ConstraintKind::ArcSweep { c: arc, value: FRAC_PI_2 }, None).unwrap();
+    let last = swept.constraints.len() - 1;
+    swept.constraints[last].suppressed = true;
+    let moved = |sk: &Sketch| {
+        let mut after = sk.clone();
+        after.points[far2].pos = v(40.0, -20.0);
+        after
+    };
+    assert_eq!(fillets_kept(&swept, &moved(&swept)), fillets_kept(&plain, &moved(&plain)));
+}

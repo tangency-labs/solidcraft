@@ -689,6 +689,7 @@ impl Drawing {
                 d.load_warnings.push(format!("{prefix} sketch: {note}"));
             }
             record.sketch.validate_spline_handles().map_err(damaged)?;
+            record.sketch.clear_refused_suppression();
         }
         d.validate().map_err(damaged)?;
         d.check_image_files().map_err(damaged)?;

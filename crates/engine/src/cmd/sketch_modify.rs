@@ -2429,8 +2429,7 @@ fn refuse_group_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
     let joined = |mut at: Vec<usize>| {
         loop {
             let more: Vec<usize> = sk
-                .constraints
-                .iter()
+                .driving_constraints()
                 .filter_map(|k| match k.kind {
                     ConstraintKind::Coincident { p, q } if at.contains(&p) && !at.contains(&q) => Some(q),
                     ConstraintKind::Coincident { p, q } if at.contains(&q) && !at.contains(&p) => Some(p),
@@ -2653,7 +2652,21 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
     let repeats: Vec<bool> = moved
         .iter()
         .enumerate()
-        .map(|(i, (k, changed))| *changed && moved.iter().enumerate().any(|(j, (o, o_changed))| j != i && same(k, o) && (j < i || !*o_changed)))
+        .map(|(i, (k, changed))| {
+            moved.iter().enumerate().any(|(j, (o, o_changed))| {
+                if j == i || !same(k, o) {
+                    return false;
+                }
+                // A suppressed twin is as if deleted (#26053): it never stands for a driving one.
+                // It goes when it or the driving one is this move's; two the move did not touch
+                // stay as they were.
+                match (k.suppressed, o.suppressed) {
+                    (true, false) => *changed || *o_changed,
+                    (false, true) => false,
+                    _ => *changed && (j < i || !*o_changed),
+                }
+            })
+        })
         .collect();
     let kept: Vec<solidcraft_sketch::Constraint> = moved.into_iter().zip(repeats).filter(|(_, repeat)| !repeat).map(|((k, _), _)| k).collect();
     sk.constraints = kept;
@@ -2869,9 +2882,8 @@ fn keep_corner(sk: &mut Sketch, c: usize, [(ca, na), (cb, nb)]: [(usize, usize);
     turn(sk, false);
     for cu in [ca, cb] {
         let k = ConstraintKind::PointOnCurve { p: c, c: cu };
-        if !sk.constraints.iter().any(|x| x.kind == k) {
-            add_c(sk, k)?;
-        }
+        // (`add_c` says nothing twice, and brings a suppressed twin back.)
+        add_c(sk, k)?;
     }
     // A point of its own now: `l1.end` names the line's new end, not the virtual corner.
     let virtual_corner = if used || c == 0 {
@@ -5352,7 +5364,7 @@ fn keep_rectangles(sk: &mut Sketch, level: &[usize], upright: &[usize]) -> Vec<V
         .chain([Perpendicular { a: h, b: v }]);
     let mut added = Vec::new();
     for kind in wanted {
-        if sk.same_constraint(&kind).is_some() {
+        if sk.same_driving_constraint(&kind) {
             continue;
         }
         let name = kind.name();

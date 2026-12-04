@@ -4877,3 +4877,87 @@ fn coincident_brings_back_a_suppressed_coincident_between_the_same_points() {
     assert!(!suppressed(&s, &id), "{:?}", sketch(&s).constraints);
     assert!(at(&s, "l2.start").dist(at(&s, "l1.end")) < 1e-6, "{:?} {:?}", at(&s, "l2.start"), at(&s, "l1.end"));
 }
+
+/// Two line ends joined by a Coincident merge into one point (#26053), and a pair said twice is
+/// said once by the driving constraint: with `l1.end` on the fixed point by a suppressed
+/// Coincident and `l2.end` by a driving one, the merged corner stays held on the point and the
+/// suppressed twin does not stand for it.
+#[test]
+fn a_merge_keeps_the_driving_coincident_over_a_suppressed_twin() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 5], [30, 5]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.point", json!({"point": [15, 2], "id": "cpt"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "cpt"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "cpt"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l2.end", "b": "cpt"}));
+    let first = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Coincident { .. })).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [first], "suppressed": true}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.end"}));
+    let sk = sketch(&s);
+    let corner = sk.resolve_point("l1.end").unwrap();
+    assert_eq!(sk.resolve_point("l2.end"), Some(corner), "the ends are one point");
+    let cpt = sk.resolve_point("cpt").unwrap();
+    let ties: Vec<_> = sk
+        .constraints
+        .iter()
+        .filter(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == corner && q == cpt) || (p == cpt && q == corner)))
+        .collect();
+    assert!(ties.iter().any(|c| !c.suppressed), "the corner is still held on the point: {:?}", sk.constraints);
+    assert!(at(&s, "l1.end").dist(at(&s, "cpt")) < 1e-6, "{:?}", at(&s, "l1.end"));
+}
+
+/// A suppressed distance between two points is as if deleted, so it does not stop their
+/// Coincident merging them (#26053); once they are one point it would name that point twice, so
+/// it goes, as a deleted one would.
+#[test]
+fn a_suppressed_distance_does_not_stop_two_points_merging() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 5], [30, 5]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1.end", "l2.start"], "value": 8}));
+    let id = suppress_first(&mut s, |k| k.is_dimension() && matches!(k.indices().0.len(), 2) && matches!(k, ConstraintKind::Distance { .. }));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.start"}));
+    let sk = sketch(&s);
+    assert_eq!(sk.resolve_point("l1.end"), sk.resolve_point("l2.start"), "one point: {:?}", sk.constraints);
+    assert!(sk.constraints.iter().all(|c| c.id != id), "the suppressed distance went with the merge");
+    assert!(
+        sk.constraints.iter().all(|c| {
+            let (ps, _) = c.kind.indices();
+            ps.len() < 2 || ps[0] != ps[1]
+        }),
+        "{:?}",
+        sk.constraints
+    );
+}
+
+/// Direction conflicts and the conflict message leave a suppressed constraint out (#26053): a
+/// Horizontal suppressed on l1 is not named when l1 is made perpendicular to a horizontal l2.
+#[test]
+fn a_suppressed_direction_is_not_named_in_a_conflict() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 5], [10, 5]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l2", "mode": "horizontal"}));
+    let h1 = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Horizontal { l: 0 })).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [h1.clone()], "suppressed": true}));
+    let e = s.execute("sketch.constraint.perpendicular", &json!({"a": "l1", "b": "l2"})).unwrap_err().to_string();
+    assert!(!e.contains(&h1), "{e}");
+}
+
+/// A group's corner is reached through a Coincident that drives, not one that is suppressed
+/// (#26053): a corner of two free lines tied to a group's corner by a suppressed Coincident is
+/// not the group's, so rounding it is not refused.
+#[test]
+fn a_fillet_is_not_refused_for_a_group_a_suppressed_coincident_would_reach() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "fixed");
+    let corner = at(&s, "l1.start");
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [70, 0], [70, 10]], "ids": ["fa", "fb"], "connect": true, "infer": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "fa.end", "b": "l1.start"}));
+    let _ = corner;
+    suppress_first(&mut s, |k| matches!(k, ConstraintKind::Coincident { .. }));
+    let r = s.execute("sketch.fillet", &json!({"point": "fa.end", "radius": 2}));
+    assert!(r.is_ok(), "{r:?}");
+}
