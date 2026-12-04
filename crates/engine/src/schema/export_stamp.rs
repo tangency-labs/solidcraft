@@ -41,7 +41,8 @@ pub struct StampReport {
     pub signer_fingerprint: Option<String>,
     /// The SolidCraft version that wrote the export.
     pub version: String,
-    /// The line drawn on the sheet (drawing exports only).
+    /// The line drawn on the sheet (drawing exports only). It names the signer by name and the
+    /// last 8 hex digits of its key's fingerprint, never the user id's email address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
 }

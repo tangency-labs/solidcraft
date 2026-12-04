@@ -2370,7 +2370,12 @@ fn a_signed_designs_export_names_the_signed_save_it_came_from() {
     let pdf = folder.path("Signed.pdf");
     let stamp = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "pdf", "path": pdf}))["stamp"].clone();
     let signer = stamp["signer"].as_str().unwrap_or_else(|| panic!("signed: {stamp}")).to_owned();
-    assert!(stamp["line"].as_str().unwrap().ends_with(&format!("| Signed: {signer}")), "{stamp}");
+    // The line names the key by the last 8 hex digits of its fingerprint; the full id and
+    // fingerprint are in the metadata only.
+    let fingerprint = stamp["signer_fingerprint"].as_str().unwrap().to_owned();
+    let key = fingerprint[fingerprint.len() - 8..].to_ascii_uppercase();
+    assert!(stamp["line"].as_str().unwrap().ends_with(&format!("| Signed: key {key}")), "{stamp}");
+    assert!(!stamp["line"].as_str().unwrap().contains(&fingerprint), "{stamp}");
     assert_eq!(stamp["provenance_head"].as_str().map(str::len), Some(64));
     assert!(stamp["signer_fingerprint"].is_string() && String::from_utf8_lossy(&std::fs::read(&pdf).unwrap()).contains("<sc:signer-fingerprint>"));
     let checked = verify_export(&mut s, &pdf);

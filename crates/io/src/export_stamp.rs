@@ -96,9 +96,12 @@ impl ExportStamp {
     }
 
     /// The visible line, for a sheet's footer: `Bracket | Rev B | ID 3f9a1c07e2b4 | Prov
-    /// 9b0c44d1a7e3 | Signed: Jane Doe <jane@example.com>`. A design without a provenance chain
-    /// says `Unsigned`; one whose newest signature covers another version says `Prov <head> |
-    /// Not signed`. The words are the sheet's own, in English as a sheet's fixed words are.
+    /// 9b0c44d1a7e3 | Signed: Jane Doe (key 89ABCDEF)`. The signer shows by name only, never the
+    /// email address in its user id, with the last 8 hex digits of its key's fingerprint; the full
+    /// user id and fingerprint are in the metadata alone ([`Self::xmp`], [`Self::into_svg`]). A
+    /// design without a provenance chain says `Unsigned`; one whose newest signature covers another
+    /// version says `Prov <head> | Not signed`. The words are the sheet's own, in English as a
+    /// sheet's fixed words are.
     pub fn line(&self, revision: Option<&str>) -> String {
         let mut line = self.design.clone();
         if let Some(revision) = revision.filter(|r| !r.trim().is_empty()) {
@@ -107,14 +110,32 @@ impl ExportStamp {
         let _ = write!(line, " | ID {}", short(&self.design_hash));
         match (&self.provenance_head, &self.signer) {
             (None, _) => line.push_str(" | Unsigned"),
-            (Some(head), Some(signer)) => {
-                let _ = write!(line, " | Prov {} | Signed: {signer}", short(head));
+            (Some(head), Some(_)) => {
+                let _ = write!(line, " | Prov {} | {}", short(head), self.visible_signer());
             }
             (Some(head), None) => {
                 let _ = write!(line, " | Prov {} | Not signed", short(head));
             }
         }
         line
+    }
+
+    /// `Signed: <name> (key <last 8 hex>)` for the visible line: the user id's name, the part before
+    /// ` <`, and never an email address (a user id that is only an address shows the key alone); a
+    /// name that is only the start of the key's own id (an Ed25519 key's short id) is left out too.
+    fn visible_signer(&self) -> String {
+        let key: String = self.signer_fingerprint.as_deref().unwrap_or_default().chars().filter(char::is_ascii_hexdigit).collect();
+        let key = key.get(key.len().saturating_sub(8)..).unwrap_or_default().to_ascii_uppercase();
+        let name = self.signer.as_deref().unwrap_or_default();
+        let name = name.split(" <").next().unwrap_or_default().trim();
+        let fingerprint = self.signer_fingerprint.as_deref().unwrap_or_default().to_ascii_lowercase();
+        let shown = !name.is_empty() && !name.contains('@') && !name.starts_with('<') && !fingerprint.starts_with(&name.to_ascii_lowercase());
+        match (shown, key.is_empty()) {
+            (true, false) => format!("Signed: {name} (key {key})"),
+            (true, true) => format!("Signed: {name}"),
+            (false, false) => format!("Signed: key {key}"),
+            (false, true) => "Signed".to_owned(),
+        }
     }
 
     /// The stamp's elements, `<sc:key>value</sc:key>`, one a line.
@@ -445,7 +466,21 @@ mod tests {
 
     #[test]
     fn the_line_names_the_version_and_signer() {
-        assert_eq!(stamp().line(Some("B")), "Bracket <A&B> | Rev B | ID 3f9a1c07e2b4 | Prov 9b0c44d1a7e3 | Signed: Jane Doe <jane@example.com>");
+        assert_eq!(stamp().line(Some("B")), "Bracket <A&B> | Rev B | ID 3f9a1c07e2b4 | Prov 9b0c44d1a7e3 | Signed: Jane Doe (key 23456789)");
+        // The email address stays in the metadata only.
+        assert!(!stamp().line(None).contains("jane@example.com"));
+        assert!(String::from_utf8(stamp().xmp()).unwrap().contains("<sc:signer>Jane Doe &lt;jane@example.com&gt;</sc:signer>"));
+        let address_only = ExportStamp { signer: Some("jane@example.com".into()), ..stamp() };
+        assert!(address_only.line(None).ends_with("| Signed: key 23456789"), "{}", address_only.line(None));
+        let bracketed = ExportStamp { signer: Some("<jane@example.com>".into()), signer_fingerprint: None, ..stamp() };
+        assert!(bracketed.line(None).ends_with("| Signed"), "{}", bracketed.line(None));
+        // An Ed25519 key's label is the start of its own id: the key alone.
+        let ed = ExportStamp {
+            signer: Some("0a1b2c3d4e5f6a7b".into()),
+            signer_fingerprint: Some("0a1b2c3d4e5f6a7b".to_owned() + &"c".repeat(40) + "deadbeef"),
+            ..stamp()
+        };
+        assert!(ed.line(None).ends_with("| Signed: key DEADBEEF"), "{}", ed.line(None));
         let unsigned = ExportStamp { provenance_head: None, signer: None, ..stamp() };
         assert_eq!(unsigned.line(None), "Bracket <A&B> | ID 3f9a1c07e2b4 | Unsigned");
         let later = ExportStamp { signer: None, ..stamp() };
