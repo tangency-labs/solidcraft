@@ -42,8 +42,12 @@ pub(crate) struct Options {
     /// `--base-cli PATH`: the base's build (`main`), which every case also runs on for the speed
     /// and quality gate (`kernel_perf`).
     pub(crate) base_cli: Option<String>,
+    /// `--base-results FILE`: the results main recorded for these cases on its own rig run (its
+    /// `results.json`), compared with this run's instead of running a base build (CI: no second
+    /// build per pull request).
+    pub(crate) base_results: Option<PathBuf>,
     /// `--accepted-base FILE`: the base's `SLOWDOWNS_ACCEPTED`, whose lines are history, not this
-    /// change's acceptances (required with `--base-cli`; a missing file has none).
+    /// change's acceptances (required with `--base-cli` or `--base-results`; a missing file has none).
     pub(crate) accepted_base: Option<String>,
     /// The run is the ladder's (`--ladder`), for the gate's report.
     pub(crate) ladder: bool,
@@ -85,6 +89,15 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         if p.is_absolute() { p } else { root().join(p) }
     });
     let base_cli = arg("--base-cli");
+    let base_results = arg("--base-results").map(PathBuf::from);
+    if base_cli.is_some() && base_results.is_some() {
+        return Err("--base-cli and --base-results are two ways to give the base: give one".into());
+    }
+    if base_results.is_some() && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
+        return Err("--base-results needs --cli (the build whose cases are compared) and --accepted-base FILE (the base's \
+                    tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
+            .into());
+    }
     if base_cli.is_some() && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
         return Err("--base-cli needs --cli (the gate compares two builds, both given) and --accepted-base FILE (the base's                     tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
             .into());
@@ -107,6 +120,7 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         validation,
         export,
         base_cli,
+        base_results,
         accepted_base,
         ladder: rest.contains(&"--ladder"),
         accepted: root().join(crate::kernel_perf::ACCEPTED),

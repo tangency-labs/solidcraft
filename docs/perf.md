@@ -35,10 +35,11 @@ reply carries its own profile while recording.
 
 # Keeping main fast: the speed and quality gate (2026-12-04, #26304)
 
-Every pull request that reaches a kernel rig area runs that area's cases, and the ladder, on its
-own build and on main's, on one machine. It fails on a case it makes more than 2× and 0.25 s slower
-(confirmed by alternating runs), on an output that opens up or gets twice as dense, and on twice
-the calls into the kernel with a slower case. See `tests/kernel-cases/README.md` ("The speed and
+Every pull request that reaches a kernel rig area runs that area's cases, and the ladder, and
+compares them with what main recorded for the same cases on its own rig run (no second build). It
+fails on a case it makes more than 2× and 0.25 s slower (confirmed by 3 more runs of its build), on
+an output that opens up or gets twice as dense, and on twice the calls into the kernel with a
+slower case. See `tests/kernel-cases/README.md` ("The speed and
 quality gate") for the rules, and run `cargo xtask perf` before pushing to see the same comparison.
 The gate sees only what the cases exercise: on the release binaries it caught #25995 (7.5× and 129
 faces against 46), #24689 (3.1×) and #22596 (9.8×), and #25994 failed its checks; #23681 (28 ms a

@@ -205,13 +205,19 @@ job runs for this check on any change to `crates/engine/src/cmd/`, a recipe or `
 
 A case can keep its right answer and still get much worse: 10 times slower, or with a mesh 15
 times as dense and no longer closed (#25995). The rig grades answers, so such a change merged
-green; 15 were reported in one month (#26304). On pull requests and merge groups, the rig also
-runs every case of its areas, and the ladder, on the **base's build** (the main commit the change
-is merged onto; the build job builds both) and compares the two (`xtask/src/kernel_perf.rs`):
+green; 15 were reported in one month (#26304). On pull requests, merge groups and batches, the rig
+compares every case of its areas, and the ladder, with **what main recorded for the same case** on
+its own rig run of the main commit the change is merged onto (`xtask/src/kernel_perf.rs`). Every
+run on main keeps its `results.json` (90 days), so nothing more is built for a pull request. When
+main has no finished run of that commit (a newer push cancelled it), a main run of a commit with the
+same kernel code and cases counts; failing that, main's last run before it is compared in
+report-only mode (a difference may be main's own change), and with none the gate is left out with a
+warning. `cargo xtask perf` runs the same comparison locally against a build of main, both builds
+on one machine:
 
 | A case fails when the change makes it | Measured |
 |---|---|
-| more than 2× **and** 0.25 s slower | the commands' time (`seconds`); a case over the line on its first run gets 3 more runs on each build, alternating, and fails only when the fastest runs still differ that much |
+| more than 2× **and** 0.25 s slower | the commands' time (`seconds`); a case over the line on its first run gets 3 more runs on this build (on each build, alternating, locally), and fails only when the fastest of them is still that much slower |
 | open its mesh (closed on the base), its holes 2× as many edges and 10 more, or more bodies unmeshed | `mesh`: each body's mesh (at the case's `tolerance.mesh_mm`, else 0.01 mm when it asks for `watertight`, else 0.1 mm), its open and over-shared edges |
 | 2× as dense (and 1,000 triangles more), or 2× the faces (and 10 more) | `mesh.triangles` (when the same bodies meshed on both), `measured.faces` |
 | call into the kernel 2× as often (and 100 calls more) **and** be 1.3× slower | `work`: how many times each profiler span ran; `calls.solidcore` is the calls into the kernel. The counts are the same in every run, so they prove a slowdown real; more calls alone (a cheaper algorithm may make more) is a warning |
@@ -226,9 +232,12 @@ failing, for a rollout.
 
 The thresholds are far outside the noise. The gate on one build against itself, on a quiet
 machine, saw the ladder's cases of 0.25 s or more differ by at most 1.07× (median 1.006×), and
-by at most 1.45× on a machine busy with other work (170 cases, #26304). So a failure is the
-change's, not the runner's. Smaller slowdowns are left to a comparison with the best version over
-many changes.
+by at most 1.45× on a machine busy with other work (170 cases, #26304). Between two of main's own CI
+runs on different runners, a case's time differed by 1.11× at the median and 1.30× at most. A
+slow runner only adds time, and this build's fastest of 4 runs is what is compared, so a failure is
+the change's, not the runner's. The exact signals (faces, the mesh, the kernel calls) are the same
+on every machine. Smaller slowdowns are left to a comparison with the best version over many
+changes.
 
 **A slowdown worth its price** (an exact result where an approximate one was, a case that used to
 be refused) is accepted in [`SLOWDOWNS_ACCEPTED`](SLOWDOWNS_ACCEPTED): `<case> <limit> <why>`, one

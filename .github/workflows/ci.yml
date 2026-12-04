@@ -1615,6 +1615,8 @@ jobs:
       batch_base: ${{ needs.changes.outputs.batch_base }}
     permissions:
       contents: read
+      # The rig's speed and quality gate downloads main's recorded results (another run's artifacts).
+      actions: read
 
   # A build without the `usage-stats` feature (distribution packagers, universities; see
   # docs/privacy.md) compiles usage statistics out: the app and the web app build, and the app's

@@ -1,8 +1,8 @@
 # Slowdowns accepted by the speed and quality gate (#26304; xtask/src/kernel_perf.rs).
 #
-# The kernel rig runs every case on a change's build and on its base's (main), and fails a case
-# the change makes dramatically slower or worse: over 2x and 0.25 s slower (the fastest of four
-# runs on each build), a mesh that opens up or gets twice as dense, twice the faces, twice the
+# The kernel rig runs every case on a change's build, compares it with what main recorded for the
+# same case, and fails a case the change makes dramatically slower or worse: over 2x and 0.25 s
+# slower (the fastest of four runs of the change's build), a mesh that opens up or gets twice as dense, twice the faces, twice the
 # calls into the kernel with a slower case. When that is the price of something worth more (an exact result where
 # an approximate one was, a case that used to be refused), the change accepts it here, one line
 # per case:
@@ -18,5 +18,5 @@
 #
 # A line counts only for the change that adds it or raises its limit (CI compares the list with the
 # base's; a raised limit needs the label too, a reworded reason does not): once it
-# is in main, the base build has the slowdown too, and the line stays as the record of why the case
+# is in main, main's own runs have the slowdown too, and the line stays as the record of why the case
 # got slower. A line for a case the change does not make slower or worse fails the gate.
