@@ -13640,7 +13640,7 @@ pub(crate) fn axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focus
     gizmo_menu(app, ui, rect);
     let shown = crate::view_gizmo::shown(app);
     match shown.style {
-        crate::prefs::NavigatorStyle::Custom if shown.shape.is_some() => body_gizmo::show(app, ui, rect, shown),
+        crate::prefs::NavigatorStyle::Custom if shown.shape.is_some() => body_gizmo::show(app, ui, rect, shown, focused_view),
         crate::prefs::NavigatorStyle::Axes | crate::prefs::NavigatorStyle::Custom => signed_axis_view(app, ui, rect, focused_view),
     }
 }
@@ -13671,7 +13671,7 @@ fn signed_axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_v
             let d = Vec3::from(direction);
             let from = app.cam_anim.map_or(app.cam, |a| a.to);
             let dir = if from.back().dot(d) > 0.9999 { -d } else { d };
-            navigator_controls::navigate(app, None, Some(from.to_frame(dir)), None);
+            navigator_controls::navigate(app, None, Some(from.to_frame(dir)), None, None);
         }
         Some(crate::view_compass::ViewAction::Home) => app.animate_view("home"),
         Some(crate::view_compass::ViewAction::TurnAround) => {
