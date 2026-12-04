@@ -1022,7 +1022,10 @@ impl Sketch {
             return Err(plain);
         };
         let us = samples(&raw);
-        match self.add_trimmed_offset(&raw, &us, true) {
+        // A corner of the curve itself (at a closed spline's seam, #26196) has no linked offset on
+        // either side: like a chain's corner, it is rounded where it is outer, with nothing to trim.
+        let cornered = raw.pieces.iter().any(|p| matches!(p, Src::Corner { .. }));
+        match self.add_trimmed_offset(&raw, &us, !cornered) {
             Ok(curves) => Ok(FreeformOffsetOutput::Unlinked(curves)),
             Err(Trim::NothingToTrim) => Err(explain(&raw, &us, distance, plain)),
             Err(Trim::Failed(error)) => Err(explain(&raw, &us, distance, error)),
