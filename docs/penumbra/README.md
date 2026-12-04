@@ -12,7 +12,7 @@ For the full development story, see the [milestone history](HISTORY.md) and the 
 - Native repeatable Opus animation and guarded sequence export. Camera, light and object motions were measured separately. No final 4K video is included.
 - Selective history of alternatives, including rejected proposals. Patches are experiments, **not** an apply-all recipe.
 
-Explore the [editable five-finish material library workflow](MATERIAL_LIBRARY.md) for a single scene and exact CAD-target assignment.
+Explore the [editable five-finish material library workflow](MATERIAL_LIBRARY.md) for a single scene and exact CAD-target assignment. Read the [scanned wood preparation](WOOD_MATERIALS.md) and [denoising qualification gate](DENOISE_QUALIFICATION.md) for separate end-grain maps and reversible image-quality checks.
 
 ### Preview gallery
 
