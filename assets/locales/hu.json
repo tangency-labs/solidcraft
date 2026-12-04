@@ -1374,7 +1374,6 @@
   "dialog.dimension_insert_hint": "Kattintson egy másik hajtó méretre a neve beszúrásához",
   "dialog.dimension_name": "Méret: {name}",
   "dialog.edit_title": "{title} SZERKESZTÉSE",
-  "dialog.no_shown_body": "Nincs módosítható megjelenített test: jelenítsen meg egyet, vagy válassza az Új test lehetőséget",
   "dialog.pattern_sketch_not_object": "Válasszon testeket vagy elemeket: a vázlat egyik sem. Ismételje a görbéit a vázlat saját Minta vagy Tükrözés parancsával, vagy húzza ki előbb.",
   "dialog.right_click_pick": "Előbb jelölje ki ezt: {input}",
   "dialog.select": "↖ Kijelölés",

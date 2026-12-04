@@ -1484,6 +1484,29 @@ fn classify_edge_faces(
                 }
             }
         } else if let Some(found) = sector.radial_edgeuse {
+            // Not upstream (#20838): a lamina edge of the slicing sheet (an edge of the sheet
+            // lying in a face or on an edge of the body) has one sector, the whole turn round
+            // the edge from one side of the sheet to the other, so the body's faces on both
+            // sides of the edge are found in it and the orientation of its face use tells no
+            // side: both got the class of that face use, and neither part of a body cut
+            // through was closed. There the side is the one the face leaves the edge on
+            // (`lamina_side_at_edge`), read below for a flood set that holds the body's faces
+            // on one side of the edge only (`on_one_side`).
+            let lamina_side = if !reverse
+                && operation == BooleanOperation::Slice
+                && eu::edge_is_lamina(other, other_edge)?
+            {
+                edge::lamina_side_at_edge(
+                    kernels.other(),
+                    other,
+                    other_edge,
+                    found,
+                    primary,
+                    edgeuse,
+                )?
+            } else {
+                None
+            };
             let mut collected = Vec::new();
             let (source, source_marks, source_k, mark) = if reverse {
                 (&*other, &mut state.other_marks, kernels.other(), marks.1)
@@ -1528,17 +1551,25 @@ fn classify_edge_faces(
                  the kernel keeps every shell in a region",
             )?;
             let slice_same = if !reverse && operation == BooleanOperation::Slice {
-                Some(
-                    eu::faceuse_orientation(
-                        opposite,
-                        linked(
-                            eu::faceuse(opposite, found)?,
-                            BooleanStage::Classify,
-                            "the radial edge use the sector found has no face use, though the \
-                             sector walks only the edge uses of faces",
-                        )?,
-                    )? == OrientType::Same,
-                )
+                let same = eu::faceuse_orientation(
+                    opposite,
+                    linked(
+                        eu::faceuse(opposite, found)?,
+                        BooleanStage::Classify,
+                        "the radial edge use the sector found has no face use, though the \
+                         sector walks only the edge uses of faces",
+                    )?,
+                )? == OrientType::Same;
+                // Two cases have no side of the sheet to read and keep upstream's reading,
+                // so their results are what they were: a face that leaves the lamina edge
+                // within 10 degrees of the sheet (it lies back on the sheet or runs on in its
+                // plane past the edge), and a flood set holding the body's faces on both
+                // sides of the edge (the sheet touches the body there and parts nothing).
+                let faced = match lamina_side {
+                    Some(faced) if on_one_side(source, &edgeuses, &collected)? => faced,
+                    _ => true,
+                };
+                Some(same == faced)
             } else {
                 None
             };
@@ -1556,6 +1587,32 @@ fn classify_edge_faces(
         }
     }
     Ok(true)
+}
+
+/// Not upstream (#20838): whether `faces`, a flood set, holds exactly one of the face
+/// occurrences round the edge of `edgeuses` (its edge uses as [`edge::edgeuses`] lists them,
+/// two to a face occurrence). The common edges then part the body's faces on the two sides of
+/// the edge, and the set lies on the side its face leaves the edge on. A set holding two (the
+/// face on either side of an edge drawn inside it, or both faces of an edge the sheet only
+/// touches from outside) reaches round to the other side.
+fn on_one_side(
+    b: &Brep,
+    edgeuses: &[crate::topology::EdgeuseId],
+    faces: &[FaceId],
+) -> Result<bool> {
+    let mut found = false;
+    for &edgeuse in edgeuses.iter().step_by(2) {
+        if eu::is_shell_edgeuse(b, edgeuse)? {
+            continue;
+        }
+        if eu::face(b, edgeuse)?.is_some_and(|f| faces.contains(&f)) {
+            if found {
+                return Ok(false);
+            }
+            found = true;
+        }
+    }
+    Ok(found)
 }
 
 /// Not upstream (#23570): [`sector_conflict`] run so that it can change neither operand and fail

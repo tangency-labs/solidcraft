@@ -280,7 +280,7 @@ fn side_edit(
 
 /// Grow the face window and its straight surface spans over a retained trim. A
 /// plane can continue either way and a cone or cylinder along its generator.
-fn include_trim(k: &Kernel, b: &mut Brep, f: FaceId, domain: Extent2d) -> Result<()> {
+pub(super) fn include_trim(k: &Kernel, b: &mut Brep, f: FaceId, domain: Extent2d) -> Result<()> {
     let domain = face::uv_domain(b, f)?.union(&domain);
     face::set_uv_domain(b, f, &domain)?;
     let surface = b
@@ -417,9 +417,31 @@ impl Side {
     }
 }
 
+/// The UV domain of `surface` that takes in `sharp`, a curve on it. A plane's projection is
+/// affine, so the projected eight box corners enclose the entire curve, also for a tilted
+/// plane and a circular edge; any other surface's is its natural domain.
+pub(super) fn support_domain(
+    k: &Kernel,
+    surface: &crate::surface::surface::Surface,
+    sharp: &Curve,
+) -> Result<Extent2d> {
+    match surface.kind() {
+        SurfaceKind::Plane(p) => {
+            let bounds = sharp
+                .certified_bounding_box(k, &sharp.natural_interval())?
+                .ok_or_else(|| stopped(RemovalStop::NoCertifiedBox))?;
+            let mut domain = Extent2d::new();
+            for corner in bounds.corners() {
+                domain.add_point(p.project_point_to_uv_domain(corner));
+            }
+            Ok(domain)
+        }
+        _ => surface.natural_uv_domain_with_nurb(k),
+    }
+}
+
 /// Make enough of each support available to project the sharp curve before deleting
-/// either rail. A plane's projection is affine, so the projected eight box corners
-/// enclose the entire curve, also for a tilted plane and a circular edge.
+/// either rail.
 fn open_supports(
     k: &Kernel,
     b: &mut Brep,
@@ -432,21 +454,7 @@ fn open_supports(
                 continue;
             }
             domains.entry(f).or_insert(face::uv_domain(b, f)?);
-            let surface = face_surface(b, f)?;
-            let domain = match surface.kind() {
-                SurfaceKind::Plane(p) => {
-                    let bounds = s
-                        .sharp
-                        .certified_bounding_box(k, &s.sharp.natural_interval())?
-                        .ok_or_else(|| stopped(RemovalStop::NoCertifiedBox))?;
-                    let mut domain = Extent2d::new();
-                    for corner in bounds.corners() {
-                        domain.add_point(p.project_point_to_uv_domain(corner));
-                    }
-                    domain
-                }
-                _ => surface.natural_uv_domain_with_nurb(k)?,
-            };
+            let domain = support_domain(k, face_surface(b, f)?, &s.sharp)?;
             include_trim(k, b, f, domain)?;
         }
     }
