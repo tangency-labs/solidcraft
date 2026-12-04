@@ -47,7 +47,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use goldens::case::repo_root;
-use goldens::{golden, golden_format1, registry, Case, CaseContext};
+use goldens::{golden_format1, registry, Case, CaseContext};
 use serde_json::{json, Map, Value};
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::math::det;
