@@ -451,6 +451,64 @@ fn unique_cone_meeting(k: &Kernel, first: &Surface, second: &Surface) -> Result<
         .all(|(x, y)| exact::is_zero(&exact::sub(x, y))))
 }
 
+/// (solidcore#3480) Whether `first` (`Some(true)`) or `second` (`Some(false)`) is a sphere
+/// and the other a cylinder whose axis line holds the sphere's centre: the axis of unit
+/// length exactly and `c × a = o × a` exactly (`c` the centre, `o` the cylinder's origin,
+/// `a` its axis), as [`unique_cone_meeting`] shows two cones on one axis line; both new
+/// supports' analytic classes checked. Such a pair meets on circles square to the axis,
+/// and where they were tangent along one, the two new ones lie one on each side of it: the
+/// reach marks the edge crossing only there (the old faces tangent along their axis circle
+/// exactly, `reach::quadric::Radical::touching`), so the side is never taken across a
+/// near-tangent edge. `None` for any other pair or a failed proof.
+#[allow(clippy::float_cmp)] // a cylinder's slope is zero exactly
+fn sphere_beside_cylinder(k: &Kernel, first: &Surface, second: &Surface) -> Result<Option<bool>> {
+    let mut labels = Vec::new();
+    for s in [first, second] {
+        let Some(label) = AnalyticSupport::of(s) else {
+            return Ok(None);
+        };
+        match AnalyticSupport::check(k, s) {
+            Ok(_) => {}
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        }
+        labels.push(label.implicit());
+    }
+    let (sphere_first, centre, origin, axis) = match labels.as_slice() {
+        [Implicit::Sphere { centre, .. }, Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        }] if *tan_angle == 0.0 => (true, *centre, *origin, *axis),
+        [Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        }, Implicit::Sphere { centre, .. }]
+            if *tan_angle == 0.0 =>
+        {
+            (false, *centre, *origin, *axis)
+        }
+        _ => return Ok(None),
+    };
+    let Some(norm) = exact::dot(axis, axis) else {
+        return Ok(None);
+    };
+    if !exact::is_zero(&exact::sub(&norm, &[1.0])) {
+        return Ok(None);
+    }
+    let (Some(c), Some(o)) = (exact::cross(centre, axis), exact::cross(origin, axis)) else {
+        return Ok(None);
+    };
+    let one_line = c
+        .iter()
+        .zip(&o)
+        .all(|(x, y)| exact::is_zero(&exact::sub(x, y)));
+    Ok(one_line.then_some(sphere_first))
+}
+
 /// When [`OffsetGeometryCreation::replace_edge_curves`]'s shortcut keeps an edge whose
 /// curve's ends match the new curve's.
 #[derive(Clone, Copy)]
@@ -7232,14 +7290,27 @@ impl OffsetGeometryCreation {
                 {
                     None
                 }
-                (false, false) => {
-                    // The nearest circle can lie on a curved face's continuation past
-                    // the old edge. Unlike a plane/curved pair, neither face supplies
-                    // the existing one-sided construction; distance proves no branch.
-                    return Err(
-                        Failure::new(OP_MATE, OffsetFailure::TangentBranchUncertified).into_error(),
-                    );
-                }
+                // (solidcore#3480) a sphere and a cylinder on one axis line meet on two
+                // circles, one on each side of their old tangent one: the cut on the
+                // sphere's side, where the cylinder runs on along its rulings past its edge,
+                // as a plane does beside a curved face
+                (false, false) => match sphere_beside_cylinder(
+                    k,
+                    surface_of(brep, surf1)?,
+                    surface_of(brep, surf2)?,
+                )? {
+                    Some(true) => Some(edgeuse),
+                    Some(false) => Some(other_edgeuse),
+                    None => {
+                        // The nearest circle can lie on a curved face's continuation past
+                        // the old edge. Unlike a plane/curved pair, neither face supplies
+                        // the existing one-sided construction; distance proves no branch.
+                        return Err(
+                            Failure::new(OP_MATE, OffsetFailure::TangentBranchUncertified)
+                                .into_error(),
+                        );
+                    }
+                },
                 (true, true) => None,
             };
             match curved {

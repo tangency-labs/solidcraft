@@ -3808,6 +3808,59 @@ fn benchmark_declared_void_order() {
     }
 }
 
+/// A block whose top is one cubic B-spline of 4,400 x 2 control points (more than the 4096 a
+/// spline held before #25446) imports whole, six faces facing out, its volume the closed form
+/// of its poles' outline to within the curve's distance from it. Its orientation check is
+/// bounded by a work budget (`solidcore_step`'s
+/// `a_shell_with_a_net_past_4096_controls_is_oriented_within_a_work_budget`): it evaluated
+/// 27,000 enclosure cells first, half the import's time.
+#[test]
+fn a_block_with_a_4400_point_spline_lid_imports_whole_facing_out() {
+    let mut w = Synthetic::default();
+    let block = w.spline_lid_block(4_400, 3, |x| 10.0 + (x / 40.0).sin());
+    let imp = step_import(&w.file(&[block])).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert_eq!(imp.bodies[0].body.face_count(), 6);
+    // 10 mm deep, under 10 + sin(x / 40) from 0 to 4399
+    let length = 4_399.0_f64;
+    let want = 10.0 * (10.0 * length + 40.0 * (1.0 - (length / 40.0).cos()));
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, want) < 1e-5, "volume {} vs {want}", m.volume);
+}
+
+/// Times importing a block whose top is one B-spline surface of 4,400 x 2 control points (cubic
+/// along its length, a gentle wave; [`Synthetic::spline_lid_block`]), and prints its faces,
+/// volume and warnings. `SPLINE_LID_POLES` and `SPLINE_LID_DEGREE` change the net. Run by hand:
+/// `cargo test -p solidcraft-kernel --release --lib benchmark_spline_lid_block -- --ignored --nocapture`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn benchmark_spline_lid_block() {
+    let env = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (poles, degree) = (env("SPLINE_LID_POLES", 4_400), env("SPLINE_LID_DEGREE", 3));
+    let mut w = Synthetic::default();
+    let block = w.spline_lid_block(poles, degree, |x| 10.0 + (x / 40.0).sin());
+    let text = w.file(&[block]);
+    for run in 0..env("SPLINE_LID_RUNS", 1) {
+        let start = std::time::Instant::now();
+        let imp = step_import(&text);
+        let elapsed = start.elapsed().as_secs_f64();
+        match imp {
+            Ok(imp) => {
+                let faces: usize = imp.bodies.iter().map(|b| b.body.face_count()).sum();
+                let volume: f64 = imp.bodies.iter().filter_map(|b| measure(&b.body).ok()).map(|m| m.volume).sum();
+                println!(
+                    "SPLINE_LID poles={poles} degree={degree} run={run} s={elapsed:.3} bodies={} faces={faces} volume={volume:.6} warnings={:?}",
+                    imp.bodies.len(),
+                    imp.warnings
+                );
+            }
+            Err(e) => println!("SPLINE_LID poles={poles} degree={degree} run={run} s={elapsed:.3} error={e}"),
+        }
+    }
+}
+
 fn boxes_step(count: usize, name: &str) -> String {
     let bodies: Vec<_> = (0..count)
         .map(|i| {
@@ -4339,6 +4392,54 @@ fn step_conformance_parts_read_back_their_exact_shape() {
         let size = Vec3::new(x1 - x0, y1 - y0, z1 - z0).len();
         for (got, want) in [(b.min, Vec3::new(x0, y0, z0)), (b.max, Vec3::new(x1, y1, z1))] {
             assert!(got.dist(want) <= size * 1e-3, "{name}: box corner {got:?} vs {want:?}");
+        }
+    }
+}
+
+/// Synthetic parts (`tests/synthetic-step`, written entity by entity from formulas by
+/// `tools/synthetic-step/generate.py`): shafts and washers of planes, cones, cylinders and tori
+/// (their rims as circles or as rational splines), plates with through holes, blocks with a flat or
+/// a bulged spline top, and one file of nine bodies, among them a box with a void and an open
+/// sheet. Each body reads back under its generated name with the generator's closed-form values in
+/// `truth.json`: whether it is closed, its face count, its exact box and, where the formulas give
+/// one, its volume, all to 1e-6.
+#[test]
+fn synthetic_parts_read_back_their_formula_truth() {
+    let truth: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/synthetic-step/truth.json")).unwrap();
+    #[rustfmt::skip]
+    let files: [(&str, &str); 10] = [
+        ("cr_mix_0054", include_str!("../../../../tests/synthetic-step/step/cr_mix_0054.step")),
+        ("cr_mix_0076", include_str!("../../../../tests/synthetic-step/step/cr_mix_0076.step")),
+        ("cr_plate_0012", include_str!("../../../../tests/synthetic-step/step/cr_plate_0012.step")),
+        ("cr_plate_0014", include_str!("../../../../tests/synthetic-step/step/cr_plate_0014.step")),
+        ("cr_shaft_0000", include_str!("../../../../tests/synthetic-step/step/cr_shaft_0000.step")),
+        ("cr_shaft_0002", include_str!("../../../../tests/synthetic-step/step/cr_shaft_0002.step")),
+        ("cr_spline_block_0020", include_str!("../../../../tests/synthetic-step/step/cr_spline_block_0020.step")),
+        ("cr_spline_block_0022", include_str!("../../../../tests/synthetic-step/step/cr_spline_block_0022.step")),
+        ("cr_washer_0006", include_str!("../../../../tests/synthetic-step/step/cr_washer_0006.step")),
+        ("cr_washer_0008", include_str!("../../../../tests/synthetic-step/step/cr_washer_0008.step")),
+    ];
+    assert_eq!(truth.as_object().map(serde_json::Map::len), Some(files.len()), "truth.json lists the files below");
+    for (name, text) in files {
+        let imp = step_import(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported")), "{name}: {:?}", imp.warnings);
+        let bodies = truth[name]["bodies"].as_array().unwrap();
+        assert_eq!(imp.bodies.len(), bodies.len(), "{name}");
+        for t in bodies {
+            let label = t["name"].as_str().unwrap();
+            let body = imp.bodies.iter().find(|b| b.name == label).unwrap_or_else(|| panic!("{name}: no body {label}"));
+            assert_eq!(body.closed, !t["open"].as_bool().unwrap_or(false), "{label}: closed");
+            let m = measure(&body.body).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(t["faces"], serde_json::json!(m.faces), "{label}: faces");
+            let bbox: Vec<f64> = t["bbox_mm"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            let (lo, hi) = (Vec3::new(bbox[0], bbox[1], bbox[2]), Vec3::new(bbox[3], bbox[4], bbox[5]));
+            let size = hi.dist(lo);
+            for (got, want) in [(m.bbox.min, lo), (m.bbox.max, hi)] {
+                assert!(got.dist(want) <= size * 1e-6, "{label}: box corner {got:?} vs {want:?}");
+            }
+            if let Some(volume) = t["volume_mm3"].as_f64() {
+                assert!(rel(m.volume, volume) < 1e-6, "{label}: volume {} vs {volume}", m.volume);
+            }
         }
     }
 }
@@ -9544,6 +9645,67 @@ impl Synthetic {
             }
         }
         self.add(format_args!("BREP_WITH_VOIDS('',#{shell},({}))", voids.join(",")))
+    }
+
+    /// A clamped B-spline curve of `degree` on `poles`, uniform knots.
+    fn spline_of_degree(&mut self, poles: &[[f64; 3]], degree: usize) -> u64 {
+        let ps: Vec<String> = poles.iter().map(|p| format!("#{}", self.point(*p))).collect();
+        let (mults, knots) = Self::clamped_knots(poles.len(), degree);
+        self.add(format_args!("B_SPLINE_CURVE_WITH_KNOTS('',{degree},({}),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.)", ps.join(",")))
+    }
+
+    /// A clamped uniform knot vector over `count` control points of `degree`, as STEP writes it:
+    /// its multiplicities and its distinct knots.
+    fn clamped_knots(count: usize, degree: usize) -> (String, String) {
+        let spans = count - degree;
+        let mults: Vec<String> = (0..=spans).map(|i| if i == 0 || i == spans { degree + 1 } else { 1 }.to_string()).collect();
+        let knots: Vec<String> = (0..=spans).map(|i| format!("{i}.")).collect();
+        (mults.join(","), knots.join(","))
+    }
+
+    /// A block `length` x 10 x 10 mm from the origin whose top is one B-spline surface of
+    /// `poles` x 2 control points (`degree` along x, 1 across), its poles a millimetre apart
+    /// along x at height `top(x)`; the other five faces planes, the top's two long edges
+    /// B-spline curves on its poles. `length` is `poles - 1`.
+    fn spline_lid_block(&mut self, poles: usize, degree: usize, top: impl Fn(f64) -> f64) -> u64 {
+        let length = (poles - 1) as f64;
+        let (z0, z1) = (top(0.0), top(length));
+        let corners = [[0.0, 0.0, 0.0], [length, 0.0, 0.0], [length, 10.0, 0.0], [0.0, 10.0, 0.0]];
+        let lids = [[0.0, 0.0, z0], [length, 0.0, z1], [length, 10.0, z1], [0.0, 10.0, z0]];
+        let low: Vec<(u64, [f64; 3])> = corners.iter().map(|p| (self.vertex(*p), *p)).collect();
+        let high: Vec<(u64, [f64; 3])> = lids.iter().map(|p| (self.vertex(*p), *p)).collect();
+        let [a, b, c, d] = [low[0], low[1], low[2], low[3]];
+        let [ta, tb, tc, td] = [high[0], high[1], high[2], high[3]];
+        let row = |y: f64| -> Vec<[f64; 3]> { (0..poles).map(|i| [i as f64, y, top(i as f64)]).collect() };
+        let (front_poles, back_poles) = (row(0.0), row(10.0));
+        let front_curve = self.spline_of_degree(&front_poles, degree);
+        let back_curve = self.spline_of_degree(&back_poles, degree);
+        let front = self.add(format_args!("EDGE_CURVE('',#{},#{},#{front_curve},.T.)", ta.0, tb.0));
+        let back = self.add(format_args!("EDGE_CURVE('',#{},#{},#{back_curve},.T.)", td.0, tc.0));
+        let (ab, bc, dc, da) = (self.line_edge(a, b), self.line_edge(b, c), self.line_edge(d, c), self.line_edge(d, a));
+        let (a_up, b_up, c_up, d_up) = (self.line_edge(a, ta), self.line_edge(b, tb), self.line_edge(c, tc), self.line_edge(d, td));
+        let (top_left, top_right) = (self.line_edge(ta, td), self.line_edge(tb, tc));
+        let ids = |s: &mut Self, ps: &[[f64; 3]]| -> Vec<String> { ps.iter().map(|p| format!("#{}", s.point(*p))).collect() };
+        let rows: Vec<String> = ids(self, &front_poles).iter().zip(ids(self, &back_poles)).map(|(f, k)| format!("({f},{k})")).collect();
+        let (mults, knots) = Self::clamped_knots(poles, degree);
+        let lid = self.add(format_args!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',{degree},1,({}),.UNSPECIFIED.,.F.,.F.,.F.,({mults}),(2,2),({knots}),(0.,1.),.UNSPECIFIED.)",
+            rows.join(",")
+        ));
+        let mut faces = vec![self.face(&[(front, true), (top_right, true), (back, false), (top_left, false)], lid)];
+        let floor = self.plane([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(da, false), (dc, true), (bc, false), (ab, false)], floor));
+        let near = self.plane([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(ab, true), (b_up, true), (front, false), (a_up, false)], near));
+        let far = self.plane([0.0, 10.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(d_up, true), (back, true), (c_up, false), (dc, false)], far));
+        let left = self.plane([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        faces.push(self.face(&[(a_up, true), (top_left, true), (d_up, false), (da, true)], left));
+        let right = self.plane([length, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        faces.push(self.face(&[(bc, true), (c_up, true), (top_right, false), (b_up, false)], right));
+        let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+        let shell = self.add(format_args!("CLOSED_SHELL('',({}))", list.join(",")));
+        self.add(format_args!("MANIFOLD_SOLID_BREP('spline lid',#{shell})"))
     }
 
     /// The file: every item in one shape representation, in millimetres.
