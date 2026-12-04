@@ -547,6 +547,42 @@ fn a_tube_whose_windows_together_cover_every_angle_imports_closed() {
     assert!(rel(m.volume, 280.0 * PI) < 1e-6, "volume {} vs {}", m.volume, 280.0 * PI);
 }
 
+/// A shaft of radius 10 and length 20 (z = 0..20) with a central groove of radius 6 and width 4
+/// (z = 8..12) whose two outer cylindrical lands are written as one `ADVANCED_FACE` bounded by
+/// four full-turn circle loops with no seam edges (#25900). The outer face splits into one face
+/// per band, each gets a ruling seam, and the shaft imports as one closed solid of 7 faces, 9
+/// edges and 6 vertices, with volume π·10²·16 + π·6²·4 = 1744π and area 696π.
+#[test]
+fn a_grooved_shaft_with_two_lands_in_one_cylinder_face_imports_closed() {
+    use std::f64::consts::PI;
+    let imp = step_import(include_str!("../../../../tests/step-regressions/grooved_shaft_one_cylinder_face.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("surfaces")), "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.edges, m.vertices, m.shells), (7, 9, 6, 1));
+    assert!(rel(m.volume, 1744.0 * PI) < 1e-6, "volume {} vs {}", m.volume, 1744.0 * PI);
+    assert!(rel(m.area, 696.0 * PI) < 1e-6, "area {} vs {}", m.area, 696.0 * PI);
+}
+
+/// Both lands share one cylindrical STEP face with four interleaved full-circle bounds. All
+/// four use FACE_BOUND, so the reader has no outer-bound hint. The waist and the two lands give
+/// volume π·(8²·6 + 5²·3) = 459π. The three walls, two end disks and two shoulders give area 332π.
+#[test]
+fn a_multi_band_cylinder_face_without_an_outer_bound_imports_closed() {
+    use std::f64::consts::PI;
+
+    let imp = step_import(include_str!("../../../../tests/step-regressions/grooved_shaft_without_outer_bound.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|warning| warning.contains("left out")), "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.shells), (7, 1));
+    assert!(rel(m.volume, 459.0 * PI) < 1e-6, "volume {}", m.volume);
+    assert!(rel(m.area, 332.0 * PI) < 1e-6, "area {}", m.area);
+}
+
 /// A ball of radius 5 and the plane z = 3 written as two faces sharing the plane's circle of
 /// radius 4 about +z (run counter-clockwise about +z): the flat, on the plane with normal
 /// `normal`, its loop the circle run `flat`; the sphere about `axis` (x axis `reference`), its
@@ -4392,6 +4428,54 @@ fn step_conformance_parts_read_back_their_exact_shape() {
         let size = Vec3::new(x1 - x0, y1 - y0, z1 - z0).len();
         for (got, want) in [(b.min, Vec3::new(x0, y0, z0)), (b.max, Vec3::new(x1, y1, z1))] {
             assert!(got.dist(want) <= size * 1e-3, "{name}: box corner {got:?} vs {want:?}");
+        }
+    }
+}
+
+/// Synthetic parts (`tests/synthetic-step`, written entity by entity from formulas by
+/// `tools/synthetic-step/generate.py`): shafts and washers of planes, cones, cylinders and tori
+/// (their rims as circles or as rational splines), plates with through holes, blocks with a flat or
+/// a bulged spline top, and one file of nine bodies, among them a box with a void and an open
+/// sheet. Each body reads back under its generated name with the generator's closed-form values in
+/// `truth.json`: whether it is closed, its face count, its exact box and, where the formulas give
+/// one, its volume, all to 1e-6.
+#[test]
+fn synthetic_parts_read_back_their_formula_truth() {
+    let truth: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/synthetic-step/truth.json")).unwrap();
+    #[rustfmt::skip]
+    let files: [(&str, &str); 10] = [
+        ("cr_mix_0054", include_str!("../../../../tests/synthetic-step/step/cr_mix_0054.step")),
+        ("cr_mix_0076", include_str!("../../../../tests/synthetic-step/step/cr_mix_0076.step")),
+        ("cr_plate_0012", include_str!("../../../../tests/synthetic-step/step/cr_plate_0012.step")),
+        ("cr_plate_0014", include_str!("../../../../tests/synthetic-step/step/cr_plate_0014.step")),
+        ("cr_shaft_0000", include_str!("../../../../tests/synthetic-step/step/cr_shaft_0000.step")),
+        ("cr_shaft_0002", include_str!("../../../../tests/synthetic-step/step/cr_shaft_0002.step")),
+        ("cr_spline_block_0020", include_str!("../../../../tests/synthetic-step/step/cr_spline_block_0020.step")),
+        ("cr_spline_block_0022", include_str!("../../../../tests/synthetic-step/step/cr_spline_block_0022.step")),
+        ("cr_washer_0006", include_str!("../../../../tests/synthetic-step/step/cr_washer_0006.step")),
+        ("cr_washer_0008", include_str!("../../../../tests/synthetic-step/step/cr_washer_0008.step")),
+    ];
+    assert_eq!(truth.as_object().map(serde_json::Map::len), Some(files.len()), "truth.json lists the files below");
+    for (name, text) in files {
+        let imp = step_import(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported")), "{name}: {:?}", imp.warnings);
+        let bodies = truth[name]["bodies"].as_array().unwrap();
+        assert_eq!(imp.bodies.len(), bodies.len(), "{name}");
+        for t in bodies {
+            let label = t["name"].as_str().unwrap();
+            let body = imp.bodies.iter().find(|b| b.name == label).unwrap_or_else(|| panic!("{name}: no body {label}"));
+            assert_eq!(body.closed, !t["open"].as_bool().unwrap_or(false), "{label}: closed");
+            let m = measure(&body.body).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(t["faces"], serde_json::json!(m.faces), "{label}: faces");
+            let bbox: Vec<f64> = t["bbox_mm"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            let (lo, hi) = (Vec3::new(bbox[0], bbox[1], bbox[2]), Vec3::new(bbox[3], bbox[4], bbox[5]));
+            let size = hi.dist(lo);
+            for (got, want) in [(m.bbox.min, lo), (m.bbox.max, hi)] {
+                assert!(got.dist(want) <= size * 1e-6, "{label}: box corner {got:?} vs {want:?}");
+            }
+            if let Some(volume) = t["volume_mm3"].as_f64() {
+                assert!(rel(m.volume, volume) < 1e-6, "{label}: volume {} vs {volume}", m.volume);
+            }
         }
     }
 }

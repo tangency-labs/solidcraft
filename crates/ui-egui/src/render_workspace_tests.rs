@@ -7989,7 +7989,10 @@ fn render_lighting_methods_show_reasons_and_budgets_without_changing_method_or_d
             assert!(crate::scenario::rect_of("dialog:note:render.lighting_shadow_cpu").is_some());
             assert!(crate::scenario::rect_of("dialog:note:render.lighting_samples_cpu").is_some());
         }
-        assert!(h.widget(h.app.tr_by_id("render.lighting_budget_help")).is_some());
+        // What a control does shows on hover, not as a line of its own (#19269).
+        for help in ["render.lighting_budget_help", "render.lighting_custom_help"] {
+            assert!(crate::scenario::rect_of(&format!("dialog:note:{help}")).is_none(), "{help} is a tooltip");
+        }
         assert_eq!(h.app.render_workspace.view.method, method);
         assert_eq!(h.app.session.revision, revision);
         assert!(Arc::ptr_eq(&before, &h.app.session.doc));
@@ -13516,6 +13519,10 @@ fn native_control_does_not_synchronously_hide_render_preparation_inside_engine_b
         assert_eq!(reply["ok"], false, "{method}: {reply}");
         assert_eq!(reply["param_check"], "strict");
         assert!(reply["error"].as_str().unwrap().contains("individual engine.execute"));
+        // #23754: the refusal also has to carry the marker that says nothing ran. Without it the
+        // MCP server's batch reports "it may have run", for a step that never reached the render
+        // host, and tells the caller to inspect the design for a change that cannot have happened.
+        assert!(reply["error"].as_str().unwrap().starts_with(solidcraft_control::NOT_RUN), "{method}: {reply}");
     }
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);

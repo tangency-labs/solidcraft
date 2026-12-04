@@ -27,6 +27,21 @@ fn named(names: &[&str]) -> Vec<Named> {
 }
 
 #[test]
+fn sphere_pieces_keep_their_bounds_without_renaming_their_neighbours() {
+    let mut faces = named(&["F1:top", "F1:top", "F2:side", "F2:side", "F1:bottom", "F3:side"]);
+    for sphere in &mut faces[2..4] {
+        sphere.synonyms.push("F2:sphere".into());
+    }
+    // One top piece touches the sphere, the other a cylinder, also named "side".
+    let names = qualify(faces, &[(0, 2), (1, 5), (3, 4)]);
+    assert_eq!(names.faces[0], "F1:top");
+    assert_eq!(names.faces[1], "F1:top#[F3:side]");
+    assert_eq!(names.faces[2], "F2:side#[F1:top]");
+    assert_eq!(names.faces[3], "F2:side#[F1:bottom]");
+    assert!(names.verified(2) && names.verified(3));
+}
+
+#[test]
 fn pieces_are_told_apart_by_the_faces_only_they_touch() {
     // A top face cut in two by a slot: each piece touches the front and back walls (common),
     // its own end wall and its own slot wall.
@@ -226,6 +241,49 @@ fn a_linked_designs_face_names_keep_their_pieces_and_nothing_else() {
     for n in ["", "#", "#[", "]", "a#[", "#[]", "x#[[]]]", "#1", "a#[b]#", "é#[ü]"] {
         let _ = role(n);
     }
+}
+
+/// #26115: a linked face's Split Face and Fold piece-role qualifiers keep their prefix
+/// (`split:link:…`, `fold:link:…`) through single and nested links so `names_split_piece`
+/// keeps each split piece distinct, while ordinary neighbour qualifiers stay `link:…`.
+#[test]
+fn linked_split_and_fold_piece_roles_survive_single_and_nested_links() {
+    use crate::history_names::names_split_piece;
+    use crate::lineage::link_role;
+
+    let linked = |fid: u64, n: &str| format!("F{fid}:{}", link_role(fid, n, 0));
+
+    let strip1 = linked(7, "F1:+z#[F2:split:-]");
+    let strip2 = linked(7, "F1:+z#[F2:split:+,F3:split:-]");
+    let strip3 = linked(7, "F1:+z#[F2:split:+,F3:split:+]");
+    assert!(names_split_piece(&strip1), "{strip1}");
+    assert!(names_split_piece(&strip2), "{strip2}");
+    assert!(names_split_piece(&strip3), "{strip3}");
+    assert_ne!(strip1, strip2);
+    assert_ne!(strip2, strip3);
+    assert!(strip1.contains("#[F7:split:link:"), "{strip1}");
+    assert!(strip2.contains("#[F7:split:link:") && strip2.contains(",F7:split:link:"), "{strip2}");
+
+    let fold_cap = linked(7, "F2:bottom#[F30:fold:1]");
+    assert!(names_split_piece(&fold_cap), "{fold_cap}");
+    assert!(fold_cap.contains("#[F7:fold:link:"), "{fold_cap}");
+
+    // Ordinary neighbour qualifiers are not split/fold piece roles.
+    let cut_piece = linked(7, "F2:top#[F2:side:l4]");
+    assert!(!names_split_piece(&cut_piece), "{cut_piece}");
+    assert!(cut_piece.contains("#[F7:link:"), "{cut_piece}");
+
+    // Nested link (subassembly linked into a top-level assembly) keeps the piece-role prefix.
+    let nested_strip = linked(11, &strip2);
+    assert!(names_split_piece(&nested_strip), "{nested_strip}");
+    assert!(nested_strip.contains("#[F11:split:link:"), "{nested_strip}");
+    let nested_fold = linked(11, &fold_cap);
+    assert!(names_split_piece(&nested_fold), "{nested_fold}");
+    assert!(nested_fold.contains("#[F11:fold:link:"), "{nested_fold}");
+
+    // Pattern copies of a split piece still count as split pieces.
+    assert!(names_split_piece(&format!("{strip1}@F9.1")));
+    assert!(names_split_piece("F1:+z#[F2:split:-]@F9.1"));
 }
 
 /// A face that was split when a name was stored and is whole again (#11731): the stored piece
@@ -681,4 +739,20 @@ fn qualifier_status_tracks_surviving_and_missing_context_for_whole_and_split_fac
     assert_eq!(split_with_bare_sibling.faces[0], "side#[hole1,hole2,hole3]");
     assert_eq!(split_with_bare_sibling.faces[1], "side");
     assert_eq!(crate::name_lookup::unique_resuffixed_on_body(&split_with_bare_sibling, "side#[bevel,hole1,hole2,hole3]"), Some(0));
+}
+
+#[test]
+fn profile_and_cap_origins_count_as_unnamed_new_faces_when_base_face_survives() {
+    use solidcraft_kernel::history::{Change, FaceOrigin, FaceProv};
+
+    let empty: Vec<OperandNames> = Vec::new();
+    let cap = FaceProv { origins: vec![FaceOrigin::Cap { end: true }], change: Change::Generated };
+    let wall = FaceProv { origins: vec![FaceOrigin::Profile { segment: 0 }], change: Change::Generated };
+    let kept = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }], change: Change::Kept };
+    let mixed = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }, FaceOrigin::Cap { end: true }], change: Change::Modified };
+
+    assert!(built_by_unnamed_tool(&cap, &empty));
+    assert!(built_by_unnamed_tool(&wall, &empty));
+    assert!(!built_by_unnamed_tool(&kept, &empty));
+    assert!(!built_by_unnamed_tool(&mixed, &empty));
 }

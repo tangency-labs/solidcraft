@@ -66,7 +66,7 @@ fn schemas_and_the_key_check_agree() {
         &["angle", "center", "copy", "entities", "rotate_constraints", "sketch", "spatial", "translate", "z"],
     );
     assert_keys(input_schema_for::<ScaleParams>(), &["base", "entities", "factor", "sketch"]);
-    assert_keys(input_schema_for::<TransformParams>(), &["angle", "center", "entities", "factor", "sketch", "translate"]);
+    assert_keys(input_schema_for::<TransformParams>(), &["angle", "center", "entities", "factor", "scale_x", "scale_y", "sketch", "translate"]);
     assert_keys(input_schema_for::<CircularPatternParams>(), &["alignment", "angle", "center", "count", "entities", "pattern", "reversed", "sketch"]);
     assert_keys(
         input_schema_for::<RectangularPatternParams>(),

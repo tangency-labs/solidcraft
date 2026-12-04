@@ -36,6 +36,10 @@ impl Planar for Solidcore {
         sketch_arc::circumcentre(a, b, c)
     }
 
+    fn lines_on_circle(&self, lines: &[[[f64; 2]; 2]], tol: f64) -> Option<([f64; 2], f64)> {
+        sketch_arc::lines_on_circle(lines, tol)
+    }
+
     fn three_point_circle(&self, s: [f64; 2], e: [f64; 2], t: [f64; 2]) -> Option<([f64; 2], f64, f64)> {
         sketch_arc::three_point_circle(s, e, t)
     }
