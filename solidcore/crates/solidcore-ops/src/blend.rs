@@ -1424,18 +1424,24 @@ fn pass_on(
             }
             return Ok(done);
         }
-        // the routed chain of the edge the session failed on, else the first routed chain
+        // the routed chain of the edge the session failed on; where the failure names no
+        // edge of one (no edge, or an offsets chain's), which routed chain it came from is
+        // not known, and every routed chain is kept at once: today's chamfer on every edge
         let (edge, why) = notes.failed.unwrap_or((None, SetbacksKept::Refused(None)));
-        let chain = edge
-            .and_then(|e| notes.routed.iter().find(|c| c.contains(&e)))
-            .or_else(|| notes.routed.first())
-            .cloned()
-            .unwrap_or_default();
-        let Some(&first) = chain.first() else {
+        let chains: Vec<Vec<EdgeId>> =
+            match edge.and_then(|e| notes.routed.iter().find(|c| c.contains(&e))) {
+                Some(chain) => vec![chain.clone()],
+                None => notes.routed.clone(),
+            };
+        if chains.iter().all(Vec::is_empty) {
             return Ok(done);
-        };
-        kept_log.push((first, why));
-        kept.extend(chain);
+        }
+        for chain in chains {
+            if let Some(&first) = chain.first() {
+                kept_log.push((first, why));
+                kept.extend(chain);
+            }
+        }
         *stopped = given.clone();
         crate::session::note_back(note);
     }

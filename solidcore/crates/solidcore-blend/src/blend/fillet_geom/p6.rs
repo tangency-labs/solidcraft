@@ -2886,12 +2886,16 @@ impl FilletBrep {
                     // On an acute edge the chord may point into the retained face. Its
                     // projection towards the piece to remove has the sign of the opposite
                     // offset (see fillet_side_at_rail). The selected edge bounds that piece.
-                    // (a chamfer of setbacks, #13710, has no centre and so no offsets: its
-                    // feet are on their own side of the edge, and the binormal decides)
-                    if let Some(chamfer) = fs.chamfer.filter(|c| !c.is_setbacks()) {
-                        let [r0, r1] = chamfer.offsets()?;
-                        let opposite = if ii == 0 { r1 } else { r0 };
-                        if opposite <= 0.0 {
+                    // A chamfer of setbacks (#13710) has no centre and so no offsets, and its
+                    // chord leans the same way wherever the other setback times the wedge's
+                    // cosine passes this one: its piece is always the one towards the edge,
+                    // the strip between its foot and the edge.
+                    if let Some(chamfer) = fs.chamfer {
+                        let towards_edge = chamfer.is_setbacks() || {
+                            let [r0, r1] = chamfer.offsets()?;
+                            (if ii == 0 { r1 } else { r0 }) <= 0.0
+                        };
+                        if towards_edge {
                             let seed_use = fs.edgeuse(ii)?.ok_or_else(|| {
                                 invalid(OP_TRIM, "a chamfer rail has no selected edge use")
                             })?;

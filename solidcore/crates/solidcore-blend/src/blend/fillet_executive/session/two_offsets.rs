@@ -163,9 +163,14 @@ fn support_class(k: &Kernel, b: &crate::Brep, u: EdgeuseId) -> Result<SupportCla
     let Some(s) = crate::topology::face::p2::surface(b, face)? else {
         return Ok(SupportClass::NotYet);
     };
-    if matches!(s.kind(), SurfaceKind::ProceduralBlend(_))
-        || crate::blend::fillet_section::station::as_b_spline(k, s)?.is_none()
-    {
+    // a surface the setback path cannot read as a B-spline (none, or a conversion that
+    // fails) is one it does not build on yet; a stop or an unported call passes
+    let spline = match crate::blend::fillet_section::station::as_b_spline(k, s) {
+        Ok(spline) => spline,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => None,
+    };
+    if matches!(s.kind(), SurfaceKind::ProceduralBlend(_)) || spline.is_none() {
         return Ok(SupportClass::NotYet);
     }
     Ok(match AnalyticSupport::of(s).map(|a| a.implicit()) {
@@ -924,7 +929,17 @@ impl FilletSession<'_> {
             // a knife edge has no wedge: none to measure, and none its chain could take
             let is_knife = is_knife_edge(k, target, id, knife_tol)?;
             knife.push(is_knife);
-            classes.push([support_class(k, target, u0)?, support_class(k, target, u1)?]);
+            // (#13710) only a candidate for setbacks is classed: two distances, not a conic
+            // and not a knife edge
+            let index = classes.len();
+            let candidate = !conic
+                && !is_knife
+                && matches!(value(OP_ALONG, sizes, index)?, ChamferSize::Distances(_));
+            classes.push(if candidate {
+                [support_class(k, target, u0)?, support_class(k, target, u1)?]
+            } else {
+                [SupportClass::NotYet; 2]
+            });
             if is_knife {
                 wedges.push(0.0);
                 between_planes.push(false);
@@ -984,6 +999,26 @@ impl FilletSession<'_> {
             }
             routed.push(route && !all_exact);
         }
+        // the routed chains, each its edges, for the caller's retry as offsets: recorded now,
+        // before anything below can refuse (a degenerate corner's test, the setback solvers'
+        // set-up), so that such a refusal is retried as offsets too; replaced by the chains
+        // still routed once the degenerate ones are kept
+        let routed_chains = |routed: &[bool]| -> Vec<Vec<EdgeId>> {
+            let mut grouped: Vec<(Option<usize>, Vec<EdgeId>)> = Vec::new();
+            for (index, &id) in edges.iter().enumerate() {
+                if !routed.get(index).copied().unwrap_or(false) {
+                    continue;
+                }
+                let key = chains.get(index).copied();
+                match grouped.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, members)) => members.push(id),
+                    None => grouped.push((key, vec![id])),
+                }
+            }
+            grouped.into_iter().map(|(_, members)| members).collect()
+        };
+        let recorded = self.objects.setbacks_routed.len();
+        self.objects.setbacks_routed.extend(routed_chains(&routed));
         // (#13710) a chain ending at a degenerate corner (`check_nx1_degeneracy`: its side
         // faces' normals parallel at the vertex, where the chamfer runs out and its rails
         // meet) stays today's offsets: setbacks held at every station do not run out there
@@ -1012,18 +1047,9 @@ impl FilletSession<'_> {
                 }
             }
         }
-        // the routed chains, each its edges, for the caller's retry as offsets
-        let mut routed_chains: Vec<(Option<usize>, Vec<EdgeId>)> = Vec::new();
-        for (index, &id) in edges.iter().enumerate() {
-            if !routed.get(index).copied().unwrap_or(false) {
-                continue;
-            }
-            let key = chains.get(index).copied();
-            match routed_chains.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, members)) => members.push(id),
-                None => routed_chains.push((key, vec![id])),
-            }
-        }
+        self.objects.setbacks_routed.truncate(recorded);
+        self.objects.setbacks_routed.extend(routed_chains(&routed));
+        self.objects.setbacks_kept.extend(kept_here);
         // an edge of a closed chain with no planar edge of its size is measured where its
         // wedge is narrowest, not at its middle, which its vertices place (#25530); an open
         // chain keeps its middles, as before (its narrowest is a separate change)
@@ -1278,10 +1304,6 @@ impl FilletSession<'_> {
         let offsets: Vec<[f64; 2]> = first.iter().zip(&second).map(|(&a, &b)| [a, b]).collect();
         self.prepare_two_offsets(k, edges, &first, &second, &[generator], &chamfers)?;
         self.objects.knife_chamfers.extend(knives);
-        self.objects.setbacks_kept.extend(kept_here);
-        self.objects
-            .setbacks_routed
-            .extend(routed_chains.into_iter().map(|(_, members)| members));
         Ok(offsets)
     }
 }

@@ -15134,6 +15134,86 @@ fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
     }
 }
 
+/// #13710: a chamfer of setbacks on an acute edge whose chord points into the retained face.
+/// A rod of radius `R = 25` and length 10, cut by the plane x = -20 (the part with x <= -20):
+/// the straight edge at `E = (-20, 15)` meets the cylinder at a wedge of `acos(0.8)`, about
+/// 36.9 degrees, and a plane and a cylinder whose axis lies in it are not setbacks' exact
+/// class, so the chamfer is routed through setbacks. Its feet stand `d_p` from the edge on the
+/// plane, `P = E - d_p y`, and `d_c` on the cylinder, `Q` on the circle with `|Q - E| = d_c`
+/// (central angle `t = 2 asin(d_c / 2R)`, towards (-25, 0)). With `d_c cos w > d_p` (1 and 3:
+/// 2.4 > 1) or `d_p cos w > d_c` (3 and 1) the chord from one foot leans back towards the
+/// retained face, past the square to the edge. Either way the chamfer takes off the triangle
+/// `E P Q` and the circular segment on the chord `E Q`, over the rod's length.
+#[test]
+fn an_acute_edge_chamfered_by_setbacks_cuts_the_triangle_of_its_feet() {
+    all_fixes();
+    let r = 25.0;
+    let circle = [Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    let e = [-20.0, 15.0];
+    let phi = det::atan2(e[1], e[0]);
+    let cap = 10.0 * 0.5 * r * r * {
+        let a = 2.0 * det::acos(0.8);
+        a - det::sin(a)
+    };
+    for (dp, dc) in [(1.0, 3.0), (3.0, 1.0), (1.0, 1.0), (2.0, 2.0)] {
+        let b = extrude(
+            &circle,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        // the part behind the plane x = -20 (its normal y cross z = x points out of what is kept)
+        let tool = solidcore_ops::split::Tool {
+            surface: solidcore_record::brep::Surface::Plane {
+                origin: [-20.0, 0.0, 0.0],
+                u_axis: [0.0, 1.0, 0.0],
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-100.0, 100.0], [-100.0, 100.0]],
+        };
+        let body = solidcore_ops::split::split_body(&b, &tool)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!((volume(&body) - cap).abs() < 1e-9, "{}", volume(&body));
+        let t = 2.0 * det::asin(dc / (2.0 * r));
+        let p = [e[0], e[1] - dp];
+        let q = [r * det::cos(phi + t), r * det::sin(phi + t)];
+        let triangle = 0.5 * ((p[0] - e[0]) * (q[1] - e[1]) - (p[1] - e[1]) * (q[0] - e[0])).abs();
+        let removed = 10.0 * (triangle + 0.5 * r * r * (t - det::sin(t)));
+        let edge = edge_at(&body, [-20.0, 15.0, 5.0]);
+        // the plane's outward normal is +x; the cylinder's here, (-0.8, 0.6), is not
+        chamfer_sides_facing(
+            &body,
+            &[edge],
+            dp,
+            ChamferSecond::Distance(dc),
+            [1.0, 0.0, 0.0],
+        )
+        .unwrap_or_else(|err| panic!("{dp} / {dc}: {err}"));
+        body.check_solid().unwrap();
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "{dp} / {dc}"
+        );
+        let took = cap - volume(&body);
+        assert!(
+            (took - removed).abs() < 1e-8,
+            "{dp} / {dc}: took off {took}, not {removed}"
+        );
+    }
+}
+
 /// Per-edge turn overrides ([`solidcore_ops::blend_with_turns`]):
 ///
 /// 1. On a clean 90° L-block (`30 x 30 x 10` less a `15 x 15 x 10` notch at `x > 15, y > 15`,
