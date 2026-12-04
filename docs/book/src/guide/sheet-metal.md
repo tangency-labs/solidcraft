@@ -269,9 +269,10 @@ corners its flanges make: `corner_relief_shape` (`notch`, `round`, `rectangular`
 `corner_relief` (the size across, a length or an expression) in `sheet.flange`, or Corner Relief
 Shape and Corner Relief in the Flange dialog. In the dialog, Rule as the shape and an empty size
 take the rule's; either one left out follows the rule while the other is the feature's. Where the
-flanges of two features meet at a corner, the corner takes the relief of the feature that comes
-later in the timeline, so two edge flange features of one part can have different reliefs under
-one rule. A base or contour flange takes its corners from the rule only and refuses both
+flanges of two features meet at a corner, the corner takes the relief of the later feature in the
+timeline that sets one. A later feature that leaves both parameters out keeps the earlier
+feature's relief at that corner, so two edge flange features of one part can have different
+reliefs under one rule. A base or contour flange takes its corners from the rule only and refuses both
 parameters. The flange gap and the rule's other values stay with the rule for every flange. The
 feature's choice is saved with the design (file format 23).
 
