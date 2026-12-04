@@ -1,6 +1,6 @@
 //! Coincident accepts clicked line bodies as well as explicit sketch points: two lines become collinear (#18232).
 
-mod support;
+use crate::support;
 
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;

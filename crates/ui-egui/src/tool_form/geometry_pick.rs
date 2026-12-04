@@ -49,7 +49,10 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
     if let Some(list) = &pick.listed {
         egui::ScrollArea::vertical().id_salt(id).max_height(t.control_height * 6.5).show_rows(ui, kit::row_height(), list.count, |ui, visible| {
             for index in visible {
-                let row = kit::list_row(ui, &format!("{}:{index}", pick.label), &(list.label)(index));
+                let key = format!("{}:{index}", pick.label);
+                // A saved pick that finds nothing any more reads in the error colour (#26245).
+                let ink = if index < list.missing { t.form_error } else { t.form_ink };
+                let row = kit::list_row_inked(ui, &key, &(list.label)(index), ink);
                 if row.hovered() {
                     out.hovered = Some(index);
                 }

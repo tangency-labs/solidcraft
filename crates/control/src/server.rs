@@ -233,7 +233,7 @@ fn accept(
     spawn: &SpawnThread,
     handle: impl Fn(TcpStream) + Clone + Send + 'static,
 ) {
-    for stream in listener.incoming().flatten() {
+    for mut stream in listener.incoming().flatten() {
         if shared.stopped.load(Ordering::SeqCst) {
             break;
         }
@@ -247,10 +247,19 @@ fn accept(
             continue;
         }
         let id = shared.next.fetch_add(1, Ordering::Relaxed);
-        // The socket the connection is served on moves into its thread, so a copy is kept here: one
-        // with no thread still has to answer the client, and `Stop` still has a socket to close.
-        let held = stream.try_clone().ok();
-        if let Some(copy) = held.as_ref().and_then(|copy| copy.try_clone().ok()) {
+        // The socket moves into the thread that serves the connection, so a copy goes there and the
+        // one it was accepted on stays here: a connection with no thread still has to answer the
+        // client, and `Stop` still has a socket to close. A socket that gives no copy cannot be
+        // served on a thread at all, so it is refused here, on the socket itself (#26214).
+        let serving = match stream.try_clone() {
+            Ok(copy) => copy,
+            Err(_) => {
+                open.fetch_sub(1, Ordering::Relaxed);
+                refuse(&mut stream, None, &json!({"ok": false, "error": NO_THREAD}), max_line, drain);
+                continue;
+            }
+        };
+        if let Ok(copy) = serving.try_clone() {
             shared.lock().push((id, copy));
         }
         // Stopped while this one was being accepted: it is closed with the rest.
@@ -259,7 +268,7 @@ fn accept(
         }
         let (handle, serving_open, serving_shared) = (handle.clone(), Arc::clone(&open), Arc::clone(shared));
         if spawn(Box::new(move || {
-            handle(stream);
+            handle(serving);
             serving_open.fetch_sub(1, Ordering::Relaxed);
             serving_shared.lock().retain(|(i, _)| *i != id);
         }))
@@ -268,14 +277,12 @@ fn accept(
             continue;
         }
         // No thread for it: its seat among `max` goes back to someone else, and the client reads
-        // why instead of a reset (#26214). The socket it was accepted on is still here, so the
-        // refusal goes out even with no second handle to read what it sent.
+        // why instead of a reset (#26214). The socket it was accepted on never left this thread, so
+        // the refusal goes out on it; a second handle only buys the read of what it already sent.
         open.fetch_sub(1, Ordering::Relaxed);
         shared.lock().retain(|(i, _)| *i != id);
-        if let Some(mut out) = held {
-            let mut reader = out.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
-            refuse(&mut out, reader.as_mut(), &json!({"ok": false, "error": NO_THREAD}), max_line, drain);
-        }
+        let mut reader = stream.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
+        refuse(&mut stream, reader.as_mut(), &json!({"ok": false, "error": NO_THREAD}), max_line, drain);
     }
     // Before the caller's `Stop` hears the thread end, so the port is free by then (#14752).
     drop(listener);
