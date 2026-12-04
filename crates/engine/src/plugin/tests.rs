@@ -4739,6 +4739,37 @@ mod importers {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn insert_part_routes_an_importer_plugin_file_to_its_importer() {
+        let (mut s, root) = installed("insert-part-linked", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &design());
+        let direct = s.execute("component.insert_design", &json!({"path": file})).unwrap();
+        let params = json!({"path": file, "format": "smp.convert", "options": {}, "name": "Part", "translate": [1, 2, 3]});
+        assert!(crate::cmd::runs_plugin_importer(&s, "file.insert_step", &params));
+        let part = s.execute("file.insert_step", &params).unwrap();
+        assert_eq!(part["bodies"].as_array().map(Vec::len), Some(1));
+        assert_eq!(part["bodies"].as_array().map(Vec::len), direct["bodies"].as_array().map(Vec::len));
+        let component = part["component"].as_u64().unwrap();
+        assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().format, "smp.convert");
+        for extra in [json!({"body_index": 0}), json!({"up": "z"}), json!({"link": false})] {
+            let mut params = json!({"path": file});
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let error = s.execute("file.insert_step", &params).unwrap_err().to_string();
+            assert!(error.contains("importer files"), "{error}");
+        }
+        let error = s.execute("file.insert_step", &json!({"path": root.join("unknown.unclaimed")})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn insert_part_without_an_importer_explains_how_to_install_one() {
+        let mut s = Session::default();
+        let error = s.execute("file.insert_step", &json!({"path": "part.unclaimed"})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        assert!(error.contains("Workshop") && error.contains("Insert Part or Insert Design"), "{error}");
+    }
+
     /// A design's file bytes with a box of the given size: what the fixture hands back.
     fn sized_design(length: f64) -> Vec<u8> {
         let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
