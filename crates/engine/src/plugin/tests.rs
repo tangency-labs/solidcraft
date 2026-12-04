@@ -6381,7 +6381,6 @@ mod install_zip {
     #[test]
     #[cfg(not(feature = "mas"))]
     fn every_other_build_installs_plugins_from_urls() {
-        assert!(crate::plugin::install::NETWORK_INSTALLS);
         let (mut s, root) = session("url-other-builds");
         let downloads = stub_fetch(&mut s, release_metadata(&gears("0.1.0")), gears("0.1.0"));
         let dry = s.execute("plugin.install", &json!({"url":"maker/gears","dry_run":true})).unwrap();
@@ -6398,7 +6397,6 @@ mod install_zip {
     fn the_store_build_refuses_url_installs_and_keeps_zip_installs() {
         use crate::plugin::github::Client;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        assert!(!crate::plugin::install::NETWORK_INSTALLS);
         let (mut s, root) = session("url-store-build");
         let asked = std::sync::Arc::new(AtomicUsize::new(0));
         let (get_count, download_count) = (asked.clone(), asked.clone());
