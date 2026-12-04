@@ -8,6 +8,7 @@ mod app_icons;
 mod assets;
 mod book;
 mod ci;
+mod drawing_corpus;
 mod drawing_standards;
 mod external_corpus;
 mod fast;
@@ -130,6 +131,11 @@ commands:
   book [--no-build]
                   generate docs/book's command reference and screenshots, then mdbook build
                   into target/book
+  drawing-corpus (--manifest FILE | --count N [--seed S]) [--out DIR] [--json-out FILE] [--md-out FILE] [--standards asme,iso] [--timeout SECS] [--jobs N] [--only NAME] [--limit N] [--cli PATH] [--sufficiency-cmd CMD] [--keep-exports] [--no-fail]
+                  run the headless drawing pipeline (ASME B 3rd-angle and ISO A3 1st-angle,
+                  front/top/right + iso, auto dimensions, PDF/SVG export) and checkers
+                  (drawing-standards, its re-measure pass, drawing-sufficiency hook) over a public
+                  synthetic STEP manifest; defaults to tools/synthetic-step/drawing-l0.toml
   drawing-standards (--scene FILE | --design FILE | --step FILE) [--standard asme|asme_inch|iso] [--drawing ID_OR_NAME] [--sheet NAME] [--cli PATH] [--pdf FILE] [--svg FILE] [--dxf FILE] [--export-dir DIR] [--sufficiency] [--remeasure] [--json] [--json-out FILE] [--no-fail]
                   check a drawing's paper scene (drawing.scene) and optional exports against ASME Y14 /
                   ISO 128 / 129 / 5455 / 5457 / AWS A2.4 drafting standards rules; separate from
@@ -253,6 +259,7 @@ fn main() -> ExitCode {
             cmd_action_matrix(rest.contains(&"--bless"), arg("--results"), arg("--from"))
         }
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
+        Some("drawing-corpus") => drawing_corpus::run(&root(), &rest),
         Some("drawing-standards") => drawing_standards::run(&root(), &rest),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
         Some("licences") => licences::run(&root(), rest.contains(&"--check")),
