@@ -17,6 +17,13 @@
 
 #![allow(clippy::disallowed_methods)] // the one caller of the methods clippy.toml bans
 
+/// The correctly rounded IEEE 754 square root, routed through the kernel's math API.
+#[inline]
+#[must_use]
+pub fn sqrt(x: f64) -> f64 {
+    x.sqrt()
+}
+
 /// `sin x`.
 #[inline]
 #[must_use]

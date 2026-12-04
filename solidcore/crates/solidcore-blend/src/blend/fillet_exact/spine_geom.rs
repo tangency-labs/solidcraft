@@ -4,7 +4,7 @@
 use crate::blend::fillet_exact::class::{BlendSpine, ExactBlend, QuadricKind};
 use crate::blend::fillet_exact::rational::{
     conic_param, conic_point, conic_segment, ellipse_param_about_axis, nodal_quartic,
-    plane_section, positive, rational_spine_parts, ConicKind, Segment, MAX_SPINE_SEGMENTS, OP,
+    plane_section_near, positive, rational_spine_parts, ConicKind, Segment, MAX_SPINE_SEGMENTS, OP,
 };
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolverOps, FilletSurfaceGeneratorType};
@@ -134,7 +134,8 @@ pub fn calc_rational_spine_fillet_geom(
         } else {
             (o0, blend.faces[0])
         };
-        let mut kc = plane_section(blend.point, blend.dir, &q)?;
+        let mid = (start + end) * 0.5;
+        let mut kc = plane_section_near(blend.point, blend.dir, &q, mid)?;
         if kc.kind == ConicKind::Hyperbola && (start - kc.c).dot(kc.a1) < 0.0 {
             kc.branch = -1.0;
         }

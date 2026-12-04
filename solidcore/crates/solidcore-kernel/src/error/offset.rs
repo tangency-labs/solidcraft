@@ -50,7 +50,7 @@
 //! | [`OffsetFailure::OffsetBaseKindUnsupported`], [`OffsetFailure::GapCornerBlendNotMade`] | `SM_ERR` (`offset_executive::p1`) |
 //! | [`OffsetFailure::EdgeOffsetsUnpaired`], [`OffsetFailure::GapEndWithoutEdge`], [`OffsetFailure::FaceuseNotGiven`], [`OffsetFailure::SelfIntersectionWithoutUvCurve`], [`OffsetFailure::FaceuseHasNoFace`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`) |
 //! | [`OffsetFailure::BrepNotGiven`] | `SM_ERR_NULL_POINTER`, or the site's through `with_status` (`offset_executive::p2`) |
-//! | [`OffsetFailure::ShellLeavesNoCavity`], [`OffsetFailure::ShellWallUnresolved`], [`OffsetFailure::ShellFaceNotOfBody`] | `SM_ERR_INVALID_INPUT` (`offset_executive::p2`) |
+//! | [`OffsetFailure::ShellLeavesNoCavity`], [`OffsetFailure::ShellWallUnresolved`], [`OffsetFailure::ShellFaceNotOfBody`], [`OffsetFailure::ShellFeatureOverhangsRound`] | `SM_ERR_INVALID_INPUT` (`offset_executive::p2`) |
 //! | [`OffsetFailure::ExtendedFaceCollapses`], [`OffsetFailure::TrimPastExtension`] | `SM_ERR` (`offset_executive::p2`) |
 //! | [`OffsetFailure::FaceHasNoFaceuse`], [`OffsetFailure::FaceuseHasNoShell`], [`OffsetFailure::ShellHasNoRegion`], [`OffsetFailure::FaceuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoEdge`], [`OffsetFailure::EdgeuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoRadial`], [`OffsetFailure::EdgeuseHasNoFaceuse`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`, `offset_executive::p2`) |
 //!
@@ -269,12 +269,15 @@ pub enum OffsetFailure {
     /// surface meets a neighbour's new surface, pass over each other, so keeping the face
     /// would turn it inside out. Decided in closed form where
     /// the three surfaces are planes, cylinders and cones about one axis, before anything
-    /// changes. `largest` is how far the faces could move before the band closes: the
+    /// changes. Also used for a planar shell opening whose opposing edge-tube rails
+    /// meet: each rail advances by the wall thickness, so its largest wall is half
+    /// their original separation. The same cylinder may border both rails.
+    /// `largest` is how far the faces could move before the band closes: the
     /// fraction of the move at which its two edges meet, times the move (#19904).
     FaceCloses {
         /// The face that closes, of the operation's input.
         face: FaceId,
-        /// The faces across its two edges, of the operation's input.
+        /// The faces across its two edges, of the operation's input (possibly the same face).
         beside: [FaceId; 2],
         /// How far the faces could move before it closes.
         largest: f64,
@@ -368,6 +371,8 @@ pub enum OffsetFailure {
         distance: f64,
         /// The largest wall that works.
         largest: f64,
+        /// A point of the face where the offset is proved to fold, where the proof gives one.
+        at: Option<[f64; 3]>,
     },
     /// A followed blend handed to a step of the face move has no blend face or no rail though
     /// it is not marked taken off: the caller's list is not one the move's first step made.
@@ -567,6 +572,17 @@ pub enum OffsetFailure {
     ShellLeavesNoCavity {
         /// The offset distance asked for (signed, as the shell takes it).
         distance: f64,
+    },
+    /// An inset shell opens a face that a feature stands on, and the feature overhangs a face
+    /// tangent to the open face (a boss on a top whose edge is rounded, crossing the round's
+    /// tangent edge onto the round): the feature's underside lies on the open face's plane,
+    /// facing away from it, and meets the tangent face at a cusp. The shell's construction takes
+    /// the cavity up to the open face's plane under the feature, which would then touch the walls
+    /// only along the curve where its underside meets the tangent face: that is not built
+    /// (#25732). Another construction, carrying the wall on under the feature, could build it.
+    ShellFeatureOverhangsRound {
+        /// Where the feature's underside, the open face and the tangent face meet.
+        at: [f64; 3],
     },
     /// Across a shell's tangent gap, the curve between an offset edge's settled vertices is
     /// not certified from the edge's curve within the endpoint bound (its tolerance and the
@@ -944,6 +960,7 @@ impl OffsetFailure {
             | Self::Defect { .. }
             | Self::BrepNotGiven
             | Self::ShellLeavesNoCavity { .. }
+            | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellWallUnresolved { .. }
             | Self::ShellFaceNotOfBody { .. }
             | Self::TrimPastExtension => None,
@@ -982,6 +999,7 @@ impl OffsetFailure {
                 | Self::FaceuseHasNoFace { .. }
                 | Self::BrepNotGiven
                 | Self::ShellLeavesNoCavity { .. }
+                | Self::ShellFeatureOverhangsRound { .. }
                 | Self::ShellWallUnresolved { .. }
                 | Self::ShellFaceNotOfBody { .. }
                 | Self::ExtendedFaceCollapses { .. }
@@ -1102,6 +1120,7 @@ impl OffsetFailure {
             | Self::SeamOpened { .. }
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
+            | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellTangentCurveUncertified
@@ -1201,6 +1220,7 @@ impl OffsetFailure {
             | Self::SeamOpened { .. }
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
+            | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellTangentCurveUncertified
@@ -1316,6 +1336,7 @@ impl OffsetFailure {
             | Self::FaceMoveSurfacesUnmatched { .. }
             | Self::InvalidValue(_)
             | Self::ShellFaceNotOfBody { .. }
+            | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellWallUnresolved { .. } => SM_ERR_INVALID_INPUT,
             Self::Inconsistent(_) => SM_ERR_ASSERT_FAILURE,
@@ -1363,6 +1384,7 @@ impl OffsetFailure {
             | Self::Unsound { .. }
             | Self::VertexArcInPlane
             | Self::VertexArcMissesPlane { .. }
+            | Self::ShellFeatureOverhangsRound { .. }
             | Self::VertexCurveNotArc => ErrorKind::Unsupported,
             Self::Collapses { .. }
             | Self::ExtendedFaceCollapses { .. }
@@ -1545,6 +1567,7 @@ impl core::fmt::Display for OffsetFailure {
                 face,
                 distance,
                 largest,
+                ..
             } => write!(
                 f,
                 "the offset of face {} by {distance} folds: the wall is thicker than a \
@@ -1940,6 +1963,13 @@ impl core::fmt::Display for OffsetFailure {
                 "an inward shell by {distance} leaves no offset of the solid: the wall is as \
                  thick as the solid or thicker, so there is no cavity"
             ),
+            Self::ShellFeatureOverhangsRound { at: [x, y, z] } => write!(
+                f,
+                "a feature standing on the open face overhangs a face tangent to it, at ({x}, {y}, \
+                 {z}): this shell takes the cavity up to the open face under the feature, which \
+                 would then touch the walls only along the curve where its underside meets that \
+                 face, so it is not built"
+            ),
             Self::ShellWallUnresolved { wall, smallest } => write!(
                 f,
                 "invalid input: the shell's wall {wall:e} is below {smallest:e}, twice the \
@@ -2225,6 +2255,7 @@ mod tests {
                 face: FaceId::from_index(1),
                 distance: 2.0,
                 largest: 1.0,
+                at: None,
             },
         );
         assert_eq!(folds.upstream_status(), None);
@@ -2534,6 +2565,7 @@ mod tests {
                     face,
                     distance: 2.0,
                     largest: 1.0,
+                    at: None,
                 },
                 ErrorKind::OffsetFolds,
                 false,
@@ -2719,6 +2751,15 @@ mod tests {
             (
                 O::ShellFaceNotOfBody { index: 1 },
                 ErrorKind::InvalidInput,
+                false,
+                false,
+                true,
+            ),
+            (
+                O::ShellFeatureOverhangsRound {
+                    at: [1.0, 2.0, 3.0],
+                },
+                ErrorKind::Unsupported,
                 false,
                 false,
                 true,
@@ -2992,6 +3033,7 @@ mod tests {
                 O::SeamOpened { .. } => "SeamOpened",
                 O::SelfIntersectionWithoutUvCurve { .. } => "SelfIntersectionWithoutUvCurve",
                 O::ShellFaceNotOfBody { .. } => "ShellFaceNotOfBody",
+                O::ShellFeatureOverhangsRound { .. } => "ShellFeatureOverhangsRound",
                 O::ShellHasNoRegion { .. } => "ShellHasNoRegion",
                 O::ShellLeavesNoCavity { .. } => "ShellLeavesNoCavity",
                 O::ShellTangentCurveUncertified => "ShellTangentCurveUncertified",
@@ -3183,6 +3225,13 @@ mod tests {
                 None,
             ),
             (
+                OffsetFailure::ShellFeatureOverhangsRound {
+                    at: [1.0, 2.0, 3.0],
+                },
+                SM_ERR_INVALID_INPUT,
+                None,
+            ),
+            (
                 OffsetFailure::ShellFaceNotOfBody { index: 1 },
                 SM_ERR_INVALID_INPUT,
                 None,
@@ -3305,6 +3354,7 @@ mod tests {
                     face,
                     distance: 2.0,
                     largest: 1.0,
+                    at: None,
                 },
             ));
             assert!(refusal.is_refusal() && !refusal.is_defect(), "{cause:?}");
@@ -3377,6 +3427,31 @@ mod tests {
     #[test]
     fn the_offset_routines_build_no_bare_statuses() {
         super::super::bare_scan::assert_waiting("offset", 20, &[]);
+    }
+
+    /// The offset routines decide on what an error is, never on its status number: their
+    /// library code calls none of `sm_status`, `upstream_status` and `is_status_answer`
+    /// (RFC 0024 step 2d).
+    #[test]
+    fn the_offset_routines_read_no_status() {
+        use super::super::bare_scan::{is_ident, library_code, library_files};
+        let mut reads = Vec::new();
+        for (rel, text) in library_files("offset", 20) {
+            let code = library_code(&text);
+            for (i, line) in code.lines().enumerate() {
+                for name in ["sm_status", "upstream_status", "is_status_answer"] {
+                    let read = line.match_indices(name).any(|(at, _)| {
+                        let before = line.as_bytes().get(at.wrapping_sub(1)).copied();
+                        let after = line.as_bytes().get(at + name.len()).copied();
+                        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+                    });
+                    if read {
+                        reads.push(format!("{rel}:{}: {name}", i + 1));
+                    }
+                }
+            }
+        }
+        assert!(reads.is_empty(), "status reads: {reads:#?}");
     }
 
     /// The sites that build a offset phrase cause only fall:

@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names]; preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations and placed images ({type: drawing, drawing, object}); each view takes its annotations with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, sketches, fills, images?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names]; preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -58,7 +58,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-/// Deletes the views and annotations `items` name in the drawing open, as one change: the
+/// Deletes the views, annotations and placed symbols `items` name in the drawing open, as one change: the
 /// record's removal ([`solidcraft_doc::drawing::Drawing::remove_objects`]), with no model evaluated. A
 /// view takes its sketches and their fills with it; the reply lists them too.
 fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value> {
@@ -97,18 +97,22 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             notes: None,
             centre_marks: None,
             centre_lines: None,
+            placed_symbols: None,
+            feature_frames: None,
+            datum_features: None,
             sketches: None,
             fills: None,
             images: None,
+            warnings: Vec::new(),
             param_warnings: Vec::new(),
         })
         .map_err(|error| bad(cmd, error.to_string()));
     }
     let with_projected = super::drawing_sheet::contents_delete(cmd, p, "a view goes with the views projected or cut from it")?;
     let open = s.drawing(cmd)?.clone();
-    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines) =
-        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut images = Vec::new();
+    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines, mut placed) =
+        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut images, mut frames, mut datums) = (Vec::new(), Vec::new(), Vec::new());
     for item in items {
         let Sel::Drawing { drawing, object } = item else { return Err(model()) };
         if *drawing != open.id {
@@ -126,8 +130,14 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             centre_marks.push(*object);
         } else if open.centre_line(*object).is_some() {
             centre_lines.push(*object);
+        } else if open.placed_symbols.by_id(*object).is_some() {
+            placed.push(*object);
         } else if open.sheet_images.by_id(*object).is_some() {
             images.push(*object);
+        } else if open.feature_frame(*object).is_some() {
+            frames.push(*object);
+        } else if open.datum_feature(*object).is_some() {
+            datums.push(*object);
         } else {
             return Err(bad(cmd, format!("the drawing open has no selectable object {}", ids::encode(*object))));
         }
@@ -138,7 +148,10 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         && notes.is_empty()
         && centre_marks.is_empty()
         && centre_lines.is_empty()
+        && placed.is_empty()
         && images.is_empty()
+        && frames.is_empty()
+        && datums.is_empty()
     {
         return Err(bad(cmd, "nothing to delete"));
     }
@@ -178,9 +191,22 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     gone.centre_lines.extend(centre_lines);
     gone.centre_lines.sort_unstable();
     gone.centre_lines.dedup();
+    gone.placed_symbols.extend(placed);
+    gone.placed_symbols.sort_unstable();
+    gone.placed_symbols.dedup();
     gone.images.extend(images);
     gone.images.sort_unstable();
     gone.images.dedup();
+    // A frame or datum on a deleted dimension goes with it.
+    let on_gone = |c: &solidcraft_doc::drawing::gdt::Controls| c.dimension().is_some_and(|d| gone.dimensions.binary_search(&d).is_ok());
+    frames.extend(open.feature_frames.iter().filter(|f| on_gone(&f.controls)).map(|f| f.id));
+    datums.extend(open.datum_features.iter().filter(|x| on_gone(&x.controls)).map(|x| x.id));
+    gone.feature_frames.extend(frames);
+    gone.feature_frames.sort_unstable();
+    gone.feature_frames.dedup();
+    gone.datum_features.extend(datums);
+    gone.datum_features.sort_unstable();
+    gone.datum_features.dedup();
     if s.active_sheet_sketch.as_ref().is_some_and(|entry| entry.goes_with(open.id, &gone)) {
         return Err(bad(cmd, "finish or cancel the sketch being edited before deleting its view"));
     }
@@ -202,9 +228,13 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         notes: Some(listed(&gone.notes)),
         centre_marks: Some(listed(&gone.centre_marks)),
         centre_lines: Some(listed(&gone.centre_lines)),
+        placed_symbols: Some(listed(&gone.placed_symbols)),
+        feature_frames: (!gone.feature_frames.is_empty()).then(|| listed(&gone.feature_frames)),
+        datum_features: (!gone.datum_features.is_empty()).then(|| listed(&gone.datum_features)),
         sketches: Some(listed(&gone.sketches)),
         fills: Some(listed(&gone.fills)),
         images: (!gone.images.is_empty()).then(|| listed(&gone.images)),
+        warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
@@ -267,6 +297,15 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`joints` must contain at most 10000 ids or names"));
         }
     }
+    // Sketch edits rebuild the later history once, at Finish Sketch. Keep Delete on
+    // that same path; structural and mixed selections still warn over the full history.
+    let sketch_only = s.active_sketch.is_some()
+        && !items.is_empty()
+        && items.iter().all(|item| {
+            matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
+                || matches!(item, Sel::Profile { sketch, .. } if s.active_sketch == Some(*sketch))
+        })
+        && ["joints", "occurrences", "components", "canvases", "point_clouds"].iter().all(|key| keys(p, key).is_empty());
     let before = s.model.clone();
     let before_doc = s.doc.clone();
     let mut joints = p
@@ -392,8 +431,16 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         done = true;
     }
     // Faces of a body that is going anyway are left to it; the rest become Delete Face features.
+    let mut warnings = Vec::new();
     for (body, points) in faces.iter().filter(|(b, _)| !bodies.contains(b)) {
-        sub(s, "face.delete", json!({ "faces": points, "body": body }))?;
+        // Selection points are in the viewport's frame. A nested feature expects local picks.
+        let params = json!({ "faces": points, "body": body });
+        let params = crate::frames::prepare_world_picks(s, "face.delete", &params)?.unwrap_or(params);
+        let _local = crate::frames::local_geometry();
+        let made = sub(s, "face.delete", params)?;
+        if let Some(id) = made.get("feature").and_then(Value::as_u64) {
+            warnings.extend(s.model.state().grown_faces(id).map(solidcraft_doc::GrownFaces::notice));
+        }
         done = true;
     }
     if !features.is_empty() {
@@ -468,9 +515,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.refresh();
     let deleted: Vec<String> = features_before.iter().filter(|(id, _)| s.doc.feature(*id).is_none()).map(|(_, n)| n.clone()).collect();
-    // Features after a rolled-back marker count too (#3471).
-    let would_fail: Vec<String> =
-        super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model).into_iter().map(|(name, _)| name).collect();
+    // Features after a rolled-back marker count too (#3471), except during a
+    // sketch-only edit: Finish Sketch reports those failures (#24256).
+    let broken = if sketch_only {
+        super::edit::newly_broken(&before, &s.model, false)
+    } else {
+        super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model)
+    };
+    let would_fail: Vec<String> = broken.into_iter().map(|(name, _)| name).collect();
     let reply = SelectionDeleteResult {
         deleted,
         emptied_ink_sketches,
@@ -484,9 +536,13 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         notes: None,
         centre_marks: None,
         centre_lines: None,
+        placed_symbols: None,
+        feature_frames: None,
+        datum_features: None,
         sketches: None,
         fills: None,
         images: None,
+        warnings,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
@@ -605,18 +661,15 @@ mod tests {
         assert!(built < later, "{built} results built for the check");
         let line = json!([{"type": "sketch_curve", "id": lines[1]}]);
         let dry = run(&mut s, "selection.delete", json!({"items": line, "dry_run": true}));
-        assert!(dry["would_fail"].as_array().unwrap().contains(&json!("Plate")), "{dry}");
+        assert_eq!(dry["would_fail"], json!([]), "later failures wait for Finish Sketch: {dry}");
         run(&mut s, "selection.delete", json!({"items": items}));
         assert!(s.model.state().sketch(sk).unwrap().sketch.constraints.iter().all(|c| c.id != angle));
     }
 
-    /// #9917: the check before a delete in a sketch with a rolled-back history after it builds the
-    /// history before the delete only when a feature fails after it. Deleting a hole in the plate
-    /// changes the plate and every cut after it and breaks none of them: the check reports
-    /// nothing. Deleting a side of the plate's outline breaks the plate, and the check still says
-    /// so, with the cache too small to keep a state (as on a large design).
+    /// A geometry-changing delete checks only the open sketch. Finishing the edit
+    /// restores the history and exposes the broken extrusion then, not on Delete.
     #[test]
-    fn a_delete_in_a_rolled_back_history_reports_what_breaks_after_the_marker_and_nothing_else() {
+    fn a_sketch_delete_defers_later_failures_until_finish() {
         let mut s = Session::default();
         let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
         let outline = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [30, 20], [10, 20]], "closed": true}))["curves"][0]
@@ -629,22 +682,48 @@ mod tests {
         for i in 0..6 {
             run(&mut s, "solid.cylinder", json!({"base": [12 + 3 * i, 8, -1], "radius": 1, "height": 10, "operation": "cut"}));
         }
-        run(&mut s, "timeline.roll_to", json!({"position": 1}));
         run(&mut s, "sketch.edit", json!({"sketch": sk}));
         *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
         let doc = s.doc.clone();
         let dry = run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": hole}], "dry_run": true}));
         assert_eq!(dry["would_fail"], json!([]), "{dry}");
         let dry = run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": outline}], "dry_run": true}));
-        assert!(dry["would_fail"].as_array().unwrap().contains(&json!("Plate")), "{dry}");
+        assert_eq!(dry["would_fail"], json!([]), "later failures wait for Finish Sketch: {dry}");
+        let profile = s.model.state().sketch(sk).unwrap().profiles.iter().position(|p| p.outer_curves.contains(&outline)).unwrap();
+        let dry = run(&mut s, "selection.delete", json!({"items": [{"type": "profile", "sketch": sk, "index": profile}], "dry_run": true}));
+        assert_eq!(dry["would_fail"], json!([]), "profile failures also wait for Finish Sketch: {dry}");
         assert_eq!(*s.doc, *doc, "the checks change nothing");
+        let deleted = run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": outline}]}));
+        assert_eq!(deleted["would_fail"], json!([]));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(s.model.results.iter().any(|r| r.name == "Plate" && r.error.is_some()));
     }
 
-    /// #9917: a delete checked ahead (off a front end's window thread) keeps what its dry run
-    /// builds of the history after the marker, and the delete run with that finds all of it:
-    /// nothing is built again on the window thread, where it took half a minute.
+    /// Structural delete preparation must not close the sketch before its curves go.
     #[test]
-    fn a_delete_checked_ahead_keeps_the_history_it_builds_for_the_delete() {
+    fn a_sketch_delete_mixed_with_a_feature_keeps_both_deletions() {
+        let mut s = Session::default();
+        let spare = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.finish", json!({}));
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        let curve = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}))["curves"][0].as_str().unwrap().to_string();
+        let items = json!([{"type": "sketch_curve", "id": curve}, {"type": "feature", "id": spare}]);
+        let before = s.doc.clone();
+        run(&mut s, "selection.delete", json!({"items": items, "dry_run": true}));
+        assert_eq!(*s.doc, *before, "checking leaves both items intact");
+        let deleted = run(&mut s, "selection.delete", json!({"items": items}));
+        assert_eq!(deleted["skipped"], json!([]), "{deleted}");
+        assert!(s.doc.feature(spare).is_none());
+        assert!(s.doc.sketch(sk).unwrap().curve_index(&curve).is_none());
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.feature(spare).is_some());
+        assert!(s.doc.sketch(sk).unwrap().curve_index(&curve).is_some());
+    }
+
+    /// A geometry-changing sketch delete must not evaluate the later extrusion and cuts,
+    /// even with a cache too small to keep states. Count kept results, not elapsed time.
+    #[test]
+    fn a_sketch_delete_builds_no_later_history() {
         let mut s = Session::default();
         let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
         run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [30, 20], [10, 20]], "closed": true}));
@@ -665,7 +744,40 @@ mod tests {
         let replies = ahead.replies(&[("selection.delete".to_string(), json!({"items": items, "dry_run": true}))]);
         assert!(replies.iter().all(Result::is_ok), "{replies:?}");
         let built = kept.len();
-        assert!(built > later, "the check kept the history after the marker: {built} results");
+        assert!(built < later, "only the sketch should be built: {built} results");
+        s.model.keep(Some(kept.clone()));
+        run(&mut s, "selection.delete", json!({"items": items}));
+        s.model.keep(None);
+        assert_eq!(kept.len(), built, "the delete found everything it builds among what the check kept");
+        assert!(s.model.state().sketch(sk).unwrap().sketch.curves.iter().all(|c| c.id != hole));
+    }
+
+    /// A geometry-changing sketch delete must not evaluate the later extrusion and cuts,
+    /// even with a cache too small to keep states. Count kept results, not elapsed time.
+    #[test]
+    fn an_active_profile_delete_builds_no_later_history() {
+        let mut s = Session::default();
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [30, 20], [10, 20]], "closed": true}));
+        let hole = run(&mut s, "sketch.circle.center", json!({"center": [30, 15], "radius": 2}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate"}));
+        let later = 6;
+        for i in 0..later {
+            run(&mut s, "solid.cylinder", json!({"base": [12 + 3 * i, 8, -1], "radius": 1, "height": 10, "operation": "cut"}));
+        }
+        run(&mut s, "timeline.roll_to", json!({"position": 1}));
+        run(&mut s, "sketch.edit", json!({"sketch": sk}));
+        // A cache too small to keep a state, as on a large design: only what is kept carries over.
+        *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
+        let profile = s.model.state().sketch(sk).unwrap().profiles.iter().position(|p| p.outer_curves.contains(&hole)).unwrap();
+        let items = json!([{"type": "profile", "sketch": sk, "index": profile}]);
+        let ahead = s.ahead();
+        let kept = ahead.kept();
+        let replies = ahead.replies(&[("selection.delete".to_string(), json!({"items": items, "dry_run": true}))]);
+        assert!(replies.iter().all(Result::is_ok), "{replies:?}");
+        let built = kept.len();
+        assert!(built < later, "only the sketch should be built: {built} results");
         s.model.keep(Some(kept.clone()));
         run(&mut s, "selection.delete", json!({"items": items}));
         s.model.keep(None);

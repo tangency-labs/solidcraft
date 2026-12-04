@@ -62,7 +62,8 @@ view.
   **Organize → Collapse All** to close every component, folder and group in the whole tree, at
   every level (the design row stays open, so its first level stays listed). On the design,
   **Organize → Expand All** opens everything; on a component, **Expand Below** and **Collapse
-  Below** open or close only the rows under it. Components start closed, so a large assembly opens as a
+  Below** open or close only the rows under it. **Expand All** and **Collapse All** for the whole
+  tree are also in the Browser panel's **⋯** menu. Components start closed, so a large assembly opens as a
   short list; open one with its fold arrow, or use **Find in Browser** on a body to open the rows
   down to it (**Preferences › Interface › Components start open** opens every component from the
   start, as before). **Preferences › Layout › Browser rows start closed** (off by default) starts

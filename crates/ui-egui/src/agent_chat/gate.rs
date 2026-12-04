@@ -510,7 +510,7 @@ fn without_limits(params: &Value) -> Value {
 }
 
 /// Keys of a request (not of a command's params) that limit the folders it may use.
-const REQUEST_LIMITS: &[&str] = &["allow_paths", "design_folders"];
+const REQUEST_LIMITS: &[&str] = &["allow_paths", "design_folders", "allow_open_design"];
 
 /// What "Always allow" remembers for a request: the command it runs (`batch` for a batch).
 pub fn tool_key(method: &str, params: &Value) -> String {

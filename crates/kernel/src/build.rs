@@ -9,11 +9,12 @@ pub use solidcore_ops::prism::{symmetric_offset_intervals, symmetric_offset_prob
 
 use crate::body::Body;
 use crate::draft_corners::DraftCorner;
+use crate::loft_shape::{self, LoftShape, LoftShown, Pins};
 use crate::numbered::{self, NumberedLoop, NumberedRegion};
 use crate::sweep_path::RailFit;
 use crate::{KernelError, Result};
 
-const MAX_SEGS: usize = 20_000;
+pub(crate) const MAX_SEGS: usize = 20_000;
 
 fn finite(x: f64, what: &str) -> Result<f64> {
     if x.is_finite() && x.abs() < 1e7 { Ok(x) } else { Err(KernelError::Invalid(format!("{what} = {x}"))) }
@@ -193,6 +194,16 @@ pub fn canonical_revolve_axis(plane: &Plane, region: &Region2, axis_origin: Vec2
 pub fn revolve(plane: &Plane, regions: &[Region2], axis_origin: Vec2, axis_dir: Vec2, angle: f64) -> Result<Vec<Body>> {
     let _span = solidcraft_profile::span("kernel", "revolve");
     revolve_regions(plane, regions, axis_origin, axis_dir, angle, RevolveProfile::AsDrawn)
+}
+
+/// The solid of revolution about the line through `at` along `dir` of the profile `pts`, each point
+/// as (distance from the axis, height above `at` against `dir`). Nothing when no solid can be made.
+pub fn revolve_about_axis(at: Vec3, dir: Vec3, pts: &[[f64; 2]]) -> Vec<Body> {
+    let up = -dir;
+    let Some(plane) = Plane::new(at, up.any_perp(), up) else { return Vec::new() };
+    let pts: Vec<Vec2> = pts.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+    revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap_or_default()
 }
 
 /// [`revolve`] for bodies that are final (new bodies, not a boolean's tools), with each planar
@@ -1197,10 +1208,10 @@ type LoftPieces = Vec<(Plane, Vec<crate::smlib_sweeps::Piece>)>;
 /// A loft's sections as the kernel lofts them: whether they run reversed, numbered, matched
 /// into loops, and the index of the section given first.
 #[allow(clippy::type_complexity)]
-fn loft_start(sections: &[(Plane, Loop2)], joins: LoftJoins) -> Result<(bool, Vec<(Plane, NumberedLoop)>, Matched, usize)> {
+fn loft_start(sections: &[(Plane, Loop2)], joins: LoftJoins, pins: Pins) -> Result<(bool, Vec<(Plane, NumberedLoop)>, Matched, usize)> {
     let reversed = loft_reversed(sections)?;
     let numbered = sections.iter().map(|(p, _)| *p).zip(numbered::number_loops(sections.iter().map(|(_, l)| l))).collect::<Vec<_>>();
-    let loops = loft_numbered_runs(&numbered, reversed, false, joins)?;
+    let loops = loft_numbered_runs(&numbered, reversed, false, joins, pins)?;
     let first = if reversed { loops.len().saturating_sub(1) } else { 0 };
     Ok((reversed, numbered, loops, first))
 }
@@ -1223,25 +1234,25 @@ fn joined_pieces(l: &NumberedLoop, joins: &[bool]) -> Vec<crate::smlib_sweeps::P
 /// [`loft`]'s sections as its skin takes them, and the index of the section given first: what
 /// another kernel lofts, and what names it after.
 pub(crate) fn loft_plan(sections: &[(Plane, Loop2)]) -> Result<(LoftPieces, usize)> {
-    loft_plan_by(sections, None)
+    loft_plan_by(sections, None, Pins::default())
 }
 
-/// [`loft_plan`] with the sections' `joins`.
-fn loft_plan_by(sections: &[(Plane, Loop2)], joins: LoftJoins) -> Result<(LoftPieces, usize)> {
-    let (reversed, numbered, loops, first) = loft_start(sections, joins)?;
+/// [`loft_plan`] with the sections' `joins`, matched with `pins`.
+fn loft_plan_by(sections: &[(Plane, Loop2)], joins: LoftJoins, pins: Pins) -> Result<(LoftPieces, usize)> {
+    let (reversed, numbered, loops, first) = loft_start(sections, joins, pins)?;
     let mut pieces = loft_pieces_of(&loops);
     // The smlib wrapper's `MAX_CURVES` bounds the curves in all its sections (and stations): matching
     // can give each section more segments than the largest has, so past that bound the sections
     // are re-split instead, to no more than the largest has.
     if pieces.iter().map(|(_, p)| p.len()).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
-        pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins)?);
+        pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
     }
     Ok((pieces, first))
 }
 
 /// sections between. Without rails, the plain loft.
 pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
-    loft_with_rails_by(sections, None, rails, fit)
+    loft_with_rails_by(sections, None, rails, fit, &LoftShape::default())
 }
 
 /// [`loft_with_rails`] where the pieces of one drawn curve are one curve for the loft (#17014):
@@ -1251,31 +1262,92 @@ pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: Ra
 /// guide rails, the stations are made from those runs too. Along three or more rails the pieces
 /// stay curves of their own, as [`loft_with_rails`] takes them.
 pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
-    loft_with_rails_by(sections, Some(joins), rails, fit)
+    loft_with_rails_by(sections, Some(joins), rails, fit, &LoftShape::default())
 }
 
-fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
-    let _span = solidcraft_profile::span("kernel", "loft_with_rails");
-    if rails.is_empty() {
-        let (pieces, first) = if joins.is_some() { loft_plan_by(sections, joins)? } else { loft_plan(sections)? };
-        return if joins.is_some() { crate::smlib_sweeps::loft_joined(&pieces, first) } else { crate::smlib_sweeps::loft(&pieces, first) };
+/// [`loft_with_rails_joined`] with its shape control (#16528): `shape`'s connectors pair across
+/// the sections, and its ends leave as it says (refused with rails). With one or two rails, each
+/// rail's point on a section pairs with its point on the next: the rails turn the pairing of
+/// smooth sections without cutting any.
+pub(crate) fn loft_with_rails_shaped(
+    sections: &[(Plane, Loop2)],
+    joins: &[bool],
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    shape: &LoftShape,
+) -> Result<Body> {
+    loft_with_rails_by(sections, Some(joins), rails, fit, shape)
+}
+
+/// The refusal of shape control on a loft whose sections' pieces each go as a curve of their own:
+/// the matching that takes connectors is the one of the runs of one curve.
+fn refuse_shape_unjoined(joins: LoftJoins, shape: &LoftShape) -> Result<()> {
+    if joins.is_none() && !shape.is_plain() {
+        return Err(KernelError::Invalid("a loft's connectors and end angles need its sections' runs of one curve".into()));
     }
+    Ok(())
+}
+
+fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "loft_with_rails");
+    refuse_shape_unjoined(joins, shape)?;
+    if rails.is_empty() {
+        let pins = Pins { connectors: &shape.connectors, guides: &[] };
+        let (pieces, first) = if joins.is_some() { loft_plan_by(sections, joins, pins)? } else { loft_plan(sections)? };
+        // The loft is built from the section given last when its first section is not the first
+        // given ([`loft_reversed`]): its ends turn round with it.
+        return if joins.is_some() {
+            crate::smlib_sweeps::loft_joined(&pieces, first, shape.leaves(first != 0)?, !shape.connectors.is_empty())
+        } else {
+            crate::smlib_sweeps::loft(&pieces, first)
+        };
+    }
+    shape.refuse_leave_with_rails(rails.len())?;
     if rails.len() > 2 {
+        if !shape.connectors.is_empty() {
+            return Err(loft_shape::refuse_many_rails());
+        }
         // Along three or more rails every piece stays a curve of its own, as before #17014:
         // solidcore's railed skin fails on a closed section given as one curve ("decompose_to_bez:
         // index out of range" for the fuselage of `a_fuselage_lofted_along_four_rails_can_be_shelled`).
-        let (_, _, loops, first) = loft_start(sections, None)?;
+        let (_, _, loops, first) = loft_start(sections, None, Pins::default())?;
         return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit);
     }
-    let (reversed, numbered, loops, first) = loft_start(sections, joins)?;
+    // Where each rail meets each section as given, for the matching: the rails turn the pairing of
+    // smooth sections (#16528). A rail that misses a section is refused where the stations are
+    // made, with the message it always had.
+    let guides = if joins.is_some() { rail_guides(sections, rails) } else { Vec::new() };
+    let pins = Pins { connectors: &shape.connectors, guides: &guides };
+    let (reversed, numbered, loops, first) = loft_start(sections, joins, pins)?;
     let runs = joins.is_some();
     let mut pieces = loft_pieces_of(&loops);
     let mut all = crate::smlib_sweeps::rail_curves(&pieces, rails, fit, runs)?;
     if all.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
-        pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins)?);
+        pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
         all = crate::smlib_sweeps::rail_curves(&pieces, rails, fit, runs)?;
     }
-    crate::smlib_sweeps::loft_curves(&pieces, first, &all)
+    crate::smlib_sweeps::loft_curves(&pieces, first, &all, !shape.connectors.is_empty())
+}
+
+/// The end frames of the loft [`loft_with_rails_shaped`] builds through `sections` without rails
+/// ([`crate::loft_end_frames`]): planned and skinned through the same curves, the frames turned
+/// back into the order the sections are given.
+pub(crate) fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &LoftShape) -> Result<[crate::LoftEndFrame; 2]> {
+    let pins = Pins { connectors: &shape.connectors, guides: &[] };
+    let (pieces, first) = loft_plan_by(sections, Some(joins), pins)?;
+    // The loft is built from the section given last when its first section is not the first given.
+    Ok(crate::LoftEndFrame::given(crate::smlib_sweeps::loft_joined_end_frames(&pieces)?, first != 0))
+}
+
+/// Where each of one or two `rails` meets each closed section as given
+/// ([`crate::loft_rails::rail_points`]), none for a rail that misses a section or for more rails:
+/// the railed loft refuses those with its own message.
+pub(crate) fn rail_guides(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>]) -> Vec<Vec<crate::LoftPoint>> {
+    if !(1..=2).contains(&rails.len()) {
+        return Vec::new();
+    }
+    let given: Vec<(Plane, &[Seg2])> = sections.iter().map(|(p, l)| (*p, l.segs.as_slice())).collect();
+    crate::loft_rails::rail_points(&given, rails).unwrap_or_default()
 }
 
 /// A loft through regions with matching hole counts. Hole walls are built alongside the
@@ -1283,17 +1355,24 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
 /// Holes are paired by their positions relative to the outline, independently of sketch
 /// curve order. A hole cannot appear or disappear partway through a loft.
 pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
-    loft_regions_by(sections, None)
+    loft_regions_by(sections, None, &LoftShape::default())
 }
 
 /// [`loft_regions`] where the pieces of one drawn curve are one curve for the loft (#17014):
 /// `joins` as [`LoftJoins`] says, for the outlines and the holes.
 pub fn loft_regions_joined(sections: &[(Plane, Region2)], joins: &[bool]) -> Result<Body> {
-    loft_regions_by(sections, Some(joins))
+    loft_regions_by(sections, Some(joins), &LoftShape::default())
 }
 
-fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins) -> Result<Body> {
+/// [`loft_regions_joined`] with its shape control (#16528), as [`loft_with_rails_shaped`] takes
+/// it: connectors on sections with holes are refused.
+pub(crate) fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
+    loft_regions_by(sections, Some(joins), shape)
+}
+
+fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &LoftShape) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft_regions");
+    refuse_shape_unjoined(joins, shape)?;
     if !(2..=50).contains(&sections.len()) {
         return Err(KernelError::Invalid("a loft needs 2…50 sections".into()));
     }
@@ -1313,8 +1392,14 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins) -> Result<Bo
         // The outlines alone are numbered without the holes' segments: none here.
         return match joins {
             None => loft(&outlines),
-            Some(_) => loft_with_rails_by(&outlines, joins, &[], RailFit::Scale),
+            Some(_) => loft_with_rails_by(&outlines, joins, &[], RailFit::Scale, shape),
         };
+    }
+    if !shape.connectors.is_empty() {
+        return Err(loft_shape::refuse_holes());
+    }
+    if shape.leave.iter().any(|l| l.angle != 0.0) {
+        return Err(loft_shape::refuse_angle_holes());
     }
     let regions: Vec<Region2> = sections.iter().map(|(_, r)| r.clone()).collect();
     let mut numbered = numbered::number_regions(&regions);
@@ -1373,7 +1458,7 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins) -> Result<Bo
     if counts.iter().sum::<usize>() > MAX_SEGS {
         return Err(KernelError::Invalid("matching loft sections would create too many segments".into()));
     }
-    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins)
+    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, shape.leaves(reversed)?)
 }
 
 /// [`loft_regions`] through SMLib's skin, which lofts a section's loops (its outline, then its
@@ -1383,7 +1468,8 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins) -> Result<Bo
 /// Every loop is re-split ([`resplit_numbered_loops`]) when `resplit`; `joins` as [`LoftJoins`]
 /// says. The matched loops can have more segments than [`MAX_SEGS`] a section, or than the smlib wrapper's
 /// `MAX_CURVES` in all, where the re-split ones (the largest section's count of each loop) do not: those are
-/// re-split.
+/// re-split. `leaves` are the ends as the loft is built ([`LoftShape`]).
+#[allow(clippy::too_many_arguments)]
 fn smlib_loft_regions_by(
     outlines: &[(Plane, NumberedLoop)],
     planes: &[Plane],
@@ -1391,8 +1477,10 @@ fn smlib_loft_regions_by(
     reversed: bool,
     resplit: bool,
     joins: LoftJoins,
+    leaves: [solidcore_ops::sweep::LoftLeave; 2],
 ) -> Result<Body> {
-    let mut sections: Vec<(Plane, Vec<crate::smlib_sweeps::Piece>)> = loft_pieces_of(&loft_numbered_runs(outlines, reversed, resplit, joins)?);
+    let mut sections: Vec<(Plane, Vec<crate::smlib_sweeps::Piece>)> =
+        loft_pieces_of(&loft_numbered_runs(outlines, reversed, resplit, joins, Pins::default())?);
     let holes = numbered.first().map_or(0, |r| r.holes.len());
     for i in 0..holes {
         let secs = planes
@@ -1400,7 +1488,7 @@ fn smlib_loft_regions_by(
             .zip(numbered)
             .map(|(p, r)| r.holes.get(i).cloned().map(|h| (*p, h)).ok_or_else(|| KernelError::Invalid("missing loft hole".into())))
             .collect::<Result<Vec<_>>>()?;
-        let hole = loft_numbered_runs(&secs, false, resplit, joins)?;
+        let hole = loft_numbered_runs(&secs, false, resplit, joins, Pins::default())?;
         if hole.len() != sections.len() {
             return Err(KernelError::Invalid("missing loft hole".into()));
         }
@@ -1419,10 +1507,10 @@ fn smlib_loft_regions_by(
         && (sections.iter().any(|(_, pieces)| pieces.len() > MAX_SEGS)
             || sections.iter().map(|(_, pieces)| pieces.len()).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES)
     {
-        return smlib_loft_regions_by(outlines, planes, numbered, reversed, true, joins);
+        return smlib_loft_regions_by(outlines, planes, numbered, reversed, true, joins, leaves);
     }
     let first = if reversed { sections.len().saturating_sub(1) } else { 0 };
-    if joins.is_some() { crate::smlib_sweeps::loft_joined(&sections, first) } else { crate::smlib_sweeps::loft(&sections, first) }
+    if joins.is_some() { crate::smlib_sweeps::loft_joined(&sections, first, leaves, false) } else { crate::smlib_sweeps::loft(&sections, first) }
 }
 
 pub(crate) fn loft_reversed(sections: &[(Plane, Loop2)]) -> Result<bool> {
@@ -1478,7 +1566,23 @@ pub(crate) type Matched = Vec<(Plane, NumberedLoop, Vec<bool>)>;
 /// come from the drawn curve of the segment before them: matched as runs of one curve
 /// (`solidcore_ops::sweep::match_loft_section_runs`), each loop with which of its segments go on
 /// the run of the one before. Without `joins`, or re-split, no segment does.
-pub(crate) fn loft_numbered_runs(sections: &[(Plane, NumberedLoop)], reversed: bool, resplit: bool, joins: LoftJoins) -> Result<Matched> {
+pub(crate) fn loft_numbered_runs(sections: &[(Plane, NumberedLoop)], reversed: bool, resplit: bool, joins: LoftJoins, pins: Pins) -> Result<Matched> {
+    loft_numbered_runs_shown(sections, reversed, resplit, joins, pins).map(|(m, _)| m)
+}
+
+/// [`loft_numbered_runs`] matched with `pins` (connectors and the rails' points, on the sections
+/// as given, in the order given; #16528), and the connectors the matching shows, their points in
+/// the order given (none where the sections are not matched: without `joins`, or re-split). A
+/// refusal of the connectors is an error with its reason; connectors where the sections are too
+/// large to match are refused, not dropped. Rails that cannot pair leave a loft with no connector
+/// matched as without them.
+pub(crate) fn loft_numbered_runs_shown(
+    sections: &[(Plane, NumberedLoop)],
+    reversed: bool,
+    resplit: bool,
+    joins: LoftJoins,
+    pins: Pins,
+) -> Result<(Matched, Vec<LoftShown>)> {
     let unjoined = |v: Vec<(Plane, NumberedLoop)>| -> Matched {
         v.into_iter()
             .map(|(p, l)| {
@@ -1488,7 +1592,10 @@ pub(crate) fn loft_numbered_runs(sections: &[(Plane, NumberedLoop)], reversed: b
             .collect()
     };
     let Some(flags) = joins else {
-        return loft_numbered_loops_by(sections, reversed, resplit).map(unjoined);
+        if !pins.connectors.is_empty() {
+            return Err(KernelError::Invalid("a loft's connectors need its sections' runs of one curve".into()));
+        }
+        return loft_numbered_loops_by(sections, reversed, resplit).map(|v| (unjoined(v), Vec::new()));
     };
     let most = sections.iter().map(|(_, l)| l.lp.segs.len()).max().unwrap_or(0);
     if most == 0 || most > MAX_SEGS {
@@ -1499,25 +1606,44 @@ pub(crate) fn loft_numbered_runs(sections: &[(Plane, NumberedLoop)], reversed: b
         ordered.reverse();
     }
     if resplit {
-        return resplit_numbered_loops(&ordered).map(unjoined);
+        if !pins.connectors.is_empty() {
+            return Err(loft_shape::refuse_resplit());
+        }
+        return resplit_numbered_loops(&ordered).map(|v| (unjoined(v), Vec::new()));
     }
     let given: Vec<_> = ordered.iter().map(|(p, l)| solidcore_ops::sweep::LoftSection { plane: *p, segs: l.lp.segs.clone() }).collect();
     let given_joins: Vec<Vec<bool>> = ordered
         .iter()
         .map(|(_, l)| (0..l.lp.segs.len()).map(|i| l.numbers(i).first().and_then(|k| flags.get(*k)).copied().unwrap_or(false)).collect())
         .collect();
-    let matched = solidcore_ops::sweep::match_loft_section_runs(&given, &given_joins, MAX_SEGS).map_err(|e| match e {
-        solidcore_ops::Error::Argument => {
-            KernelError::Invalid("these loft sections cannot be matched (no length, or plane axes that are not a frame)".into())
-        }
-        e => KernelError::Failed(format!("loft sections could not be paired: {e}")),
-    })?;
+    let run = |pins: Pins| {
+        let (connectors, guides) = pins.ops(reversed);
+        solidcore_ops::sweep::match_loft_section_runs(&given, &given_joins, &connectors, &guides, MAX_SEGS).map_err(|e| match e {
+            solidcore_ops::Error::Argument => {
+                KernelError::Invalid("these loft sections cannot be matched (no length, or plane axes that are not a frame)".into())
+            }
+            e => KernelError::Failed(format!("loft sections could not be paired: {e}")),
+        })
+    };
+    // Rails only turn the pairing: where the match they turn refuses or fails, a loft with no
+    // connector is matched as before rails turned the pairing, its stations still made along the
+    // rails. A rail never makes a loft fail that built without it.
+    let unguided = pins.connectors.is_empty() && !pins.guides.is_empty();
+    let matched = match run(pins) {
+        Ok(solidcore_ops::sweep::LoftMatched::Refused(_)) | Err(_) if unguided => run(Pins::default())?,
+        other => other?,
+    };
     match matched {
-        Some(matched) => Ok(ordered.iter().zip(matched).map(|((p, l), m)| (*p, l.matched(m.segs, &m.from), m.joins)).collect()),
+        solidcore_ops::sweep::LoftMatched::Matched(m) => {
+            let loops = ordered.iter().zip(m.sections).map(|((p, l), s)| (*p, l.matched(s.segs, &s.from), s.joins)).collect();
+            Ok((loops, loft_shape::shown(m.shown, reversed)))
+        }
+        solidcore_ops::sweep::LoftMatched::Refused(r) => Err(loft_shape::refusal(&r, ordered.len(), reversed)),
+        solidcore_ops::sweep::LoftMatched::TooLarge if !pins.connectors.is_empty() => Err(loft_shape::refuse_resplit()),
         // Sections too large to pair are re-split, every piece a curve of its own: such a loft
         // builds as designs saved before the section rules build it, creased where its sections'
         // spans divide their curves unlike.
-        None => resplit_numbered_loops(&ordered).map(unjoined),
+        solidcore_ops::sweep::LoftMatched::TooLarge => resplit_numbered_loops(&ordered).map(|v| (unjoined(v), Vec::new())),
     }
 }
 

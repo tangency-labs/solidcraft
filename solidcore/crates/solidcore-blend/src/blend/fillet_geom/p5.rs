@@ -861,7 +861,7 @@ impl FilletBrep {
     }
 
     /// `pEdgeuse->SetUVCurve(pCurve)` with its defaults.
-    fn set_uv(&mut self, eu: EdgeuseId, curve: Option<Curve>) -> Result<()> {
+    pub(crate) fn set_uv(&mut self, eu: EdgeuseId, curve: Option<Curve>) -> Result<()> {
         self.set_edgeuse_uv_curve(eu, curve, false, true)
     }
 
@@ -3279,6 +3279,18 @@ impl FilletBrep {
                     }
                 }
 
+                // (not upstream, solidcraft#25137) the corners at the rail's two ends cut it
+                // back past each other: the end lies before the start along the rail, where
+                // upstream's interval would be negative. Named, with how far they pass.
+                if v0_processed && v1_processed && param2 < param1 {
+                    let mut passed = Extent1d::default();
+                    passed.set_min_max(param2, param1)?;
+                    let overlap = rail_curve.length(k, &passed, EFF_ZERO)?;
+                    return Err(SolidError::blend(
+                        OP_TRIM,
+                        BlendFailure::RailEndsCross { overlap },
+                    ));
+                }
                 // clip the interval to drop points; fork 9b7cd48 passes this on (SER)
                 trim_ivl.set_min_max(param1, param2)?;
 
