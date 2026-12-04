@@ -250,7 +250,7 @@ fn keep_whole(
     positions: &[V3],
     triangles: &[Tri],
     held: &[usize],
-    repaired: Option<(Repaired, HashMap<Tri, bool>)>,
+    repaired: Option<(Repaired, Vec<Tri>)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Repaired, RepairError> {
     let same = same_points(positions)?;
@@ -272,7 +272,7 @@ fn keep_whole(
                     ..RepairReport::default()
                 },
             },
-            HashMap::new(),
+            Vec::new(),
         )
     });
     // The held pieces over corners of their own, after the repaired mesh's.
@@ -302,7 +302,7 @@ fn keep_whole(
     // as a cavity stays one, beside the repaired mesh or inside another held piece; a shell of
     // the repaired mesh that lies inside a held piece is a cavity of it; and an outer shell
     // given inside out is turned whatever its cavities.
-    given.extend(given_ways(&held_tris));
+    given.extend(held_tris.iter().copied());
     mesh.positions.extend(held_points);
     mesh.triangles.extend(held_tris);
     if edge_uses(&mesh.triangles).values().all(|n| *n == 2) {
@@ -357,8 +357,8 @@ fn same_points(positions: &[V3]) -> Result<Vec<u32>, RepairError> {
 
 /// What one round of the repair comes to.
 enum Attempt {
-    /// The mesh repaired, and the way each of its facets was given ([`given_ways`]).
-    Done(Repaired, HashMap<Tri, bool>),
+    /// The mesh repaired, and its facets as given, over the welded corners (for [`by_nesting`]).
+    Done(Repaired, Vec<Tri>),
     /// The triangles (by index into those given) of closed pieces the repair would erase.
     Lost(Vec<usize>),
 }
@@ -420,10 +420,9 @@ fn attempt(
         out.sort_unstable();
         return Ok(Attempt::Lost(out));
     }
-    // Which way each facet was given, over the welded corners, by the rule `drop_doubles` keeps
-    // its copies by (the way most copies run; a tie keeps none): step 7 keeps the way a nested
-    // shell was given.
-    let given_turn = given_ways(&tris);
+    // The facets as given, over the welded corners: step 7 keeps the way a nested shell was
+    // given, whatever the passes split, merge or drop.
+    let given_turn = tris.clone();
     // A facet two of whose corners the weld made one is gone.
     report.triangles_removed += triangles.len().saturating_sub(tris.len());
     // The work of all passes together, and how far each corner's triangles have been taken from
@@ -1127,23 +1126,7 @@ fn runs_forward(t: Tri) -> bool {
     sides(t).contains(&(s[0], s[1]))
 }
 
-/// Which way each facet of `tris` was given, by its sorted corners: the way most of its copies
-/// run (true: forward, see [`runs_forward`]). A facet given as many times each way has none, as
-/// [`drop_doubles`] keeps no copy of it.
-fn given_ways(tris: &[Tri]) -> HashMap<Tri, bool> {
-    let mut count: HashMap<Tri, i64> = HashMap::new();
-    for t in tris {
-        *count.entry(sorted_tri(*t)).or_default() += if runs_forward(*t) { 1 } else { -1 };
-    }
-    count
-        .into_iter()
-        .filter(|(_, n)| *n != 0)
-        .map(|(t, n)| (t, n > 0))
-        .collect()
-}
-
 fn drop_doubles(tris: &mut Vec<Tri>) -> usize {
-    // The same rules as `given_ways`, so the way it records is the way of the copy kept here.
     let (sorted, forward) = (sorted_tri, runs_forward);
     let mut count: BTreeMap<Tri, (usize, usize)> = BTreeMap::new();
     for t in tris.iter() {
@@ -2610,24 +2593,27 @@ fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> us
 }
 
 /// Each closed edge-connected shell of `tris` turned by where it lies and how it was given
-/// (`given`: the way each facet was given, by its sorted corners, as [`given_ways`] tells it): a
-/// shell inside no other looks out of its material; a shell inside others keeps the way the file
-/// gave it (most of its facets still as given decide), so a cavity stays a cavity and a solid
-/// given inside another (material over material) stays a solid. Only a nested shell none of
-/// whose facets survive as given is turned by parity: inside an odd number of shells it looks
-/// in. Whether one shell lies inside another is its [`winding`] number at a point of the first.
+/// (`given`: the facets as given, over the same corners): a shell inside no other looks out of
+/// its material; a shell inside others keeps the way the file gave it, so a cavity stays a
+/// cavity and a solid given inside another (material over material) stays a solid. The way a
+/// shell was given is the sign of the volume its given facets enclose: those whose corners are
+/// all its own, which a split, a merge elsewhere or a dropped copy leave in place (copies given
+/// both ways cancel, so the way most copies run counts). Only a nested shell with no such
+/// volume is turned by parity: inside an odd number of shells it looks in. Whether one shell
+/// lies inside another is its [`winding`] number at a point of the first.
 ///
 /// A shell can lie inside another only within its bounds, so the shells that could hold one are
 /// found in a grid of cells over the bounds of all, by the cell of the shell's lowest corner;
 /// only those are weighed. Every candidate weighed and every facet a winding number reads is
 /// charged to the work, polled for `cancelled`, and held to [`MOST_FILL_WORK`]: past it the
-/// repair refuses ([`RepairError::Limit`]) rather than return shells it did not turn.
+/// repair refuses ([`RepairError::Limit`]) rather than return shells it did not turn. Gives the
+/// work it charged.
 fn by_nesting(
     points: &[V3],
     tris: &mut [Tri],
-    given: &HashMap<Tri, bool>,
+    given: &[Tri],
     cancelled: &dyn Fn() -> bool,
-) -> Result<(), RepairError> {
+) -> Result<u64, RepairError> {
     difference::orient(points, tris).map_err(|_| RepairError::Invalid)?;
     let piece = pieces(tris);
     let mut shells: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -2635,7 +2621,7 @@ fn by_nesting(
         shells.entry(*of).or_default().push(i);
     }
     if shells.len() < 2 {
-        return Ok(());
+        return Ok(0);
     }
     let shell_tris: Vec<(usize, Vec<Tri>)> = shells
         .iter()
@@ -2662,8 +2648,39 @@ fn by_nesting(
     let within = |a: &(V3, V3), b: &(V3, V3)| {
         a.0.iter().zip(&b.0).all(|(x, lo)| lo <= x) && a.1.iter().zip(&b.1).all(|(x, hi)| x <= hi)
     };
-    let grid = ShellGrid::new(&bounds);
     let mut work = 0u64;
+    // Each shell's given volume: the given facets whose corners are all its own, about the
+    // centre of its bounds (a closed shell's volume is the same about any point).
+    let mut of_corner: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (me, (_, mine)) in shell_tris.iter().enumerate() {
+        for c in mine.iter().flatten() {
+            let list = of_corner.entry(*c).or_default();
+            if list.last() != Some(&me) && !list.contains(&me) {
+                list.push(me);
+            }
+        }
+    }
+    let mut given_volume = vec![0.0; shell_tris.len()];
+    for g in given {
+        charge(&mut work, 1, cancelled)?;
+        let [Some(a), Some(b), Some(c)] = g.map(|i| of_corner.get(&i)) else {
+            continue;
+        };
+        let mut own = a.iter().filter(|s| b.contains(s) && c.contains(s));
+        let (Some(me), None) = (own.next(), own.next()) else {
+            continue;
+        };
+        let (Some((lo, hi)), Some(slot)) = (bounds.get(*me), given_volume.get_mut(*me)) else {
+            continue;
+        };
+        let o = [0, 1, 2]
+            .map(|i| (lo.get(i).copied().unwrap_or(0.0) + hi.get(i).copied().unwrap_or(0.0)) * 0.5);
+        let [Some(p), Some(q), Some(r)] = g.map(|i| points.get(i as usize)) else {
+            continue;
+        };
+        *slot += dot(sub(*p, o), cross(sub(*q, o), sub(*r, o)));
+    }
+    let grid = ShellGrid::new(&bounds);
     let mut flip: BTreeSet<usize> = BTreeSet::new();
     for (me, ((k, mine), my_bounds)) in shell_tris.iter().zip(&bounds).enumerate() {
         let mut depth = 0;
@@ -2714,16 +2731,17 @@ fn by_nesting(
                 depth += 1;
             }
         }
-        // Facets still as given: + where the given one runs as this shell does now (outward).
-        let votes: i64 = mine
-            .iter()
-            .filter_map(|t| {
-                given
-                    .get(&sorted_tri(*t))
-                    .map(|g| if *g == runs_forward(*t) { 1 } else { -1 })
-            })
-            .sum();
-        let inward = match (depth, votes.signum()) {
+        // The way it was given: + where its given facets enclose a positive volume, as the
+        // shell does now (outward after `orient`).
+        let votes = given_volume.get(me).copied().unwrap_or(0.0);
+        let votes = if votes > 0.0 {
+            1
+        } else if votes < 0.0 {
+            -1
+        } else {
+            0
+        };
+        let inward = match (depth, votes) {
             // Inside no other shell, or given looking out: out.
             (0, _) | (_, 1) => false,
             (_, -1) => true,
@@ -2739,7 +2757,7 @@ fn by_nesting(
             *t = [a, c, b];
         }
     }
-    Ok(())
+    Ok(work)
 }
 
 /// `n` more units of work for [`by_nesting`]: past [`MOST_FILL_WORK`] the repair refuses, and
@@ -2760,10 +2778,13 @@ fn charge(work: &mut u64, n: u64, cancelled: &dyn Fn() -> bool) -> Result<(), Re
 /// in the cells its bounds cover, or, when they cover more than [`ShellGrid::MOST_CELLS`], among
 /// the large shells weighed for every point. A shell that holds another holds its lowest corner,
 /// so the shells listed in that corner's cell, and the large ones, are all that can hold it.
+/// A cell is, along each axis, as long as the shells typically are along it (their median
+/// extent), so parts in a row, a sheet or a block each cover a cell or a few; the cells are
+/// made longer alike when they would number more than [`ShellGrid::MOST_CELLS_A_SHELL`] a shell.
 struct ShellGrid {
     lo: V3,
     cell: V3,
-    side: usize,
+    sides: [usize; 3],
     cells: HashMap<[usize; 3], Vec<usize>>,
     large: Vec<usize>,
 }
@@ -2771,6 +2792,8 @@ struct ShellGrid {
 impl ShellGrid {
     /// How many cells a shell may be listed in before it counts as large.
     const MOST_CELLS: usize = 64;
+    /// How many cells there may be for each shell.
+    const MOST_CELLS_A_SHELL: f64 = 8.0;
 
     fn new(bounds: &[(V3, V3)]) -> Self {
         let mut lo = [f64::INFINITY; 3];
@@ -2785,20 +2808,45 @@ impl ShellGrid {
                 }
             }
         }
-        // About one cell per shell: the cube root of the count along each side, at least one.
-        let side = det::cbrt(bounds.len() as f64).ceil().clamp(1.0, 256.0) as usize;
-        let cell = [0, 1, 2].map(|i| {
+        let n = bounds.len().max(1) as f64;
+        let mut cell = [0, 1, 2].map(|i| {
             let span = hi.get(i).copied().unwrap_or(0.0) - lo.get(i).copied().unwrap_or(0.0);
-            if span > 0.0 {
-                span / side as f64
-            } else {
+            let mut extents: Vec<f64> = bounds
+                .iter()
+                .map(|(l, h)| h.get(i).copied().unwrap_or(0.0) - l.get(i).copied().unwrap_or(0.0))
+                .collect();
+            extents.sort_by(f64::total_cmp);
+            let typical = extents.get(extents.len() >> 1).copied().unwrap_or(0.0);
+            if !(span > 0.0 && span.is_finite()) {
                 1.0
+            } else if typical > 0.0 {
+                typical.min(span)
+            } else {
+                span / det::cbrt(n).ceil().max(1.0)
             }
         });
+        let count = |cell: &V3| {
+            [0, 1, 2].map(|i| {
+                let span = hi.get(i).copied().unwrap_or(0.0) - lo.get(i).copied().unwrap_or(0.0);
+                let c = cell.get(i).copied().unwrap_or(1.0);
+                if span > 0.0 && c > 0.0 {
+                    (span / c).ceil().max(1.0)
+                } else {
+                    1.0
+                }
+            })
+        };
+        let cells: f64 = count(&cell).iter().product();
+        let most = Self::MOST_CELLS_A_SHELL * n;
+        if cells > most {
+            let grow = det::cbrt(cells / most);
+            cell = cell.map(|c| c * grow);
+        }
+        let sides = count(&cell).map(|k| k.clamp(1.0, 1e9) as usize);
         let mut grid = Self {
             lo,
             cell,
-            side,
+            sides,
             cells: HashMap::new(),
             large: Vec::new(),
         };
@@ -2827,13 +2875,17 @@ impl ShellGrid {
     /// The cell a point lies in, held to the grid.
     fn at(&self, p: V3) -> [usize; 3] {
         [0, 1, 2].map(|i| {
-            let (Some(v), Some(lo), Some(cell)) = (p.get(i), self.lo.get(i), self.cell.get(i))
-            else {
+            let (Some(v), Some(lo), Some(cell), Some(side)) = (
+                p.get(i),
+                self.lo.get(i),
+                self.cell.get(i),
+                self.sides.get(i),
+            ) else {
                 return 0;
             };
             let k = ((v - lo) / cell).floor();
             if k.is_finite() && k > 0.0 {
-                (k as usize).min(self.side.saturating_sub(1))
+                (k as usize).min(side.saturating_sub(1))
             } else {
                 0
             }

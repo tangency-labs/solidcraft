@@ -1624,18 +1624,78 @@ fn a_thin_wide_cavity_close_to_its_box_stays_a_cavity() {
 }
 
 #[test]
-fn the_way_a_facet_was_given_is_the_way_most_copies_run() {
-    // Two copies one way and one the other: the way of the two, as `drop_doubles` keeps it,
-    // whatever order they come in. As many each way: none, as `drop_doubles` keeps none.
-    let (a, b) = ([0, 1, 2], [0, 2, 1]);
-    for order in [[a, a, b], [b, a, a], [a, b, a]] {
-        let ways = given_ways(&order);
-        assert_eq!(ways.get(&[0, 1, 2]), Some(&runs_forward(a)), "{order:?}");
-        let mut kept = order.to_vec();
-        drop_doubles(&mut kept);
-        assert_eq!(kept, [a]);
+fn a_cavity_given_with_doubled_facets_keeps_the_way_most_copies_run() {
+    // #26138's hollow box, each facet of its cavity given three times: twice looking in and once
+    // looking out. The copies looking in are most, so the cavity stays one (936 mm³).
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let (inner, inner_triangles) = cuboid([3.0; 3], [7.0; 3]);
+    let base = points.len() as u32;
+    points.extend(inner);
+    for &[a, b, c] in &inner_triangles {
+        let (a, b, c) = (a + base, b + base, c + base);
+        triangles.extend([[a, c, b], [a, b, c], [b, a, c]]);
     }
-    assert!(given_ways(&[a, b]).is_empty());
+    assert_solid(&repaired(&points, &triangles), 1000.0 - 64.0, 1e-9);
+}
+
+#[test]
+fn a_solid_split_at_a_t_junction_keeps_the_way_it_was_given() {
+    // A tetrahedron given looking out inside a box (material over material, kept as given): its
+    // facet A-B-C meets two facets that run to M, halfway along A-B, so the repair splits it. The
+    // halves are not facets as given, but their corners are the tetrahedron's: it stays a solid,
+    // its volume added, not taken away.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, d, m) = (base, base + 1, base + 2, base + 3, base + 4);
+    points.extend([
+        [4.0, 4.0, 4.0],
+        [6.0, 4.0, 4.0],
+        [4.0, 6.0, 4.0],
+        [4.0, 4.0, 6.0],
+        [5.0, 4.0, 4.0],
+    ]);
+    let mut tetra = vec![[a, c, b], [a, m, d], [m, b, d], [b, c, d], [c, a, d]];
+    if volume(&points, &tetra) < 0.0 {
+        for t in &mut tetra {
+            t.swap(1, 2);
+        }
+    }
+    triangles.extend(tetra);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0 + 8.0 / 6.0, 1e-9);
+}
+
+#[test]
+fn parts_in_a_long_row_are_told_apart_cheaply() {
+    // 25,000 separate tetrahedra in one row along x: each covers a cell or two of the grid, not
+    // the whole of it, so the repair keeps them all, looking out, within its work limit.
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    for i in 0..25_000u32 {
+        let o = [f64::from(i) * 3.0, 0.0, 0.0];
+        let base = points.len() as u32;
+        points.extend([
+            o,
+            [o[0] + 1.0, o[1], o[2]],
+            [o[0], o[1] + 1.0, o[2]],
+            [o[0], o[1], o[2] + 1.0],
+        ]);
+        let mut tetra: Vec<Tri> = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+            .map(|t: Tri| t.map(|c| c + base))
+            .to_vec();
+        if volume(&points, &tetra) < 0.0 {
+            for t in &mut tetra {
+                t.swap(1, 2);
+            }
+        }
+        triangles.extend(tetra);
+    }
+    let r = repaired(&points, &triangles);
+    assert!(
+        (r.mesh.volume_mm3() - 25_000.0 / 6.0).abs() < 1e-6,
+        "{:?}",
+        r.report
+    );
 }
 
 #[test]
@@ -1657,7 +1717,7 @@ fn many_separate_shells_are_told_apart_cheaply_and_can_be_cancelled() {
             .extend([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(|t: Tri| t.map(|c| c + base)));
     }
     let mut tris = triangles.clone();
-    let ways = given_ways(&tris);
+    let ways = tris.clone();
     by_nesting(&points, &mut tris, &ways, NEVER).unwrap();
     assert!((volume(&points, &tris) - 20_000.0 / 6.0).abs() < 1e-6);
     let mut tris = triangles;
@@ -1699,6 +1759,27 @@ fn thirteen_thousand_held_needles_given_inside_out_are_all_turned_out() {
         "{}",
         r.mesh.volume_mm3()
     );
+    // Each shell on its own: the box and every needle look out (a needle is 1.7e-7 mm³, too
+    // little to show in the total).
+    let piece = pieces(&r.mesh.triangles);
+    let mut shells: BTreeMap<usize, Vec<Tri>> = BTreeMap::new();
+    for (t, of) in r.mesh.triangles.iter().zip(&piece) {
+        shells.entry(*of).or_default().push(*t);
+    }
+    assert_eq!(shells.len(), 13_001);
+    for shell in shells.values() {
+        let v = volume(&r.mesh.positions, shell);
+        assert!(
+            v > 0.0 && ((v - one).abs() < one * 1e-3 || (v - 125.0).abs() < 1e-9),
+            "{v}"
+        );
+    }
+    // The nesting work, the same pass on the mesh as given: a unit for each candidate weighed
+    // and each facet read, far below the limit (600 million).
+    let mut tris = triangles.clone();
+    let work = by_nesting(&points, &mut tris, &triangles, NEVER).unwrap();
+    println!("nesting work for 13,000 needles and a box: {work}");
+    assert!(work < 1_000_000, "{work}");
 }
 
 #[test]
@@ -1715,7 +1796,8 @@ fn a_cancel_is_seen_while_one_large_shell_is_read() {
             .iter()
             .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
     );
-    let ways = given_ways(&triangles);
+    // No facet given: only the winding number reads facets, and the box is a cavity by parity.
+    let ways: Vec<Tri> = Vec::new();
     let asked = std::cell::Cell::new(0);
     let cancel_after_first = || {
         asked.set(asked.get() + 1);
@@ -1732,6 +1814,55 @@ fn a_cancel_is_seen_while_one_large_shell_is_read() {
     assert!(
         (volume(&points, &tris) - (whole - 8.0)).abs() < 1e-9,
         "the box is the cylinder's cavity"
+    );
+    // The same through `repair`, on held-piece restoration: a needle (held, its short edge
+    // within the weld) given as a cavity inside the cylinder. The final pass over the restored
+    // mesh reads the whole cylinder; a cancel asked for at the last poll of a whole run is
+    // seen there, not returned as repaired.
+    let (mut points, mut triangles) = cylinder(3000, 10.0, 10.0);
+    let (needle_points, needle_triangles) = needle(0.0005);
+    let base = points.len() as u32;
+    points.extend(
+        needle_points
+            .iter()
+            .map(|p| [p[0] - 0.25, p[1] - 0.25, p[2] + 4.0]),
+    );
+    triangles.extend(
+        needle_triangles
+            .iter()
+            .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
+    );
+    let given = volume(&points, &triangles);
+    let polls = std::cell::Cell::new(0u64);
+    let counting = || {
+        polls.set(polls.get() + 1);
+        false
+    };
+    let whole_run = repair(&points, &triangles, &counting).unwrap();
+    assert!(
+        (whole_run.mesh.volume_mm3() - given).abs() < 1e-9,
+        "the needle stays a cavity"
+    );
+    let last = polls.get();
+    // Putting the needle back weighs the given facets (two polls here) and reads the cylinder's
+    // 12,000 facets, polled on the way (every 4096: three more), not once before the read as
+    // before: six more polls than the cylinder alone, where the old charge gave four.
+    let (cylinder_points, cylinder_triangles) = cylinder(3000, 10.0, 10.0);
+    polls.set(0);
+    repair(&cylinder_points, &cylinder_triangles, &counting).unwrap();
+    assert!(
+        last >= polls.get() + 5,
+        "{last} polls with the needle, {} without",
+        polls.get()
+    );
+    let asked = std::cell::Cell::new(0u64);
+    let cancel_at_last = || {
+        asked.set(asked.get() + 1);
+        asked.get() >= last
+    };
+    assert_eq!(
+        repair(&points, &triangles, &cancel_at_last).map(|_| ()),
+        Err(RepairError::Cancelled)
     );
 }
 
