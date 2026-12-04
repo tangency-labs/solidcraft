@@ -19,7 +19,14 @@ const BODY: &str = "Box";
 const FEATURE: u64 = 7;
 
 fn corner(edges: &[&str]) -> ModelPoint {
-    ModelPoint { body: BODY.into(), origin_feature: FEATURE, edges: edges.iter().map(|e| e.to_string()).collect(), centre: false, path: Vec::new() }
+    ModelPoint {
+        body: BODY.into(),
+        origin_feature: FEATURE,
+        edges: edges.iter().map(|e| e.to_string()).collect(),
+        centre: false,
+        end_of_first: false,
+        path: Vec::new(),
+    }
 }
 
 fn edge(name: &str) -> ModelEdge {
