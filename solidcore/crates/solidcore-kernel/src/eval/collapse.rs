@@ -738,6 +738,53 @@ pub fn iso_within(
                     .copied()
                     .map(Hom::exact)
             };
+            let (Some(&lo), Some(&hi)) = (kd.get(pd), kd.get(nd)) else {
+                return Err(malformed("knots that do not fit"));
+            };
+            if !(lo <= a && b <= hi) {
+                return Err(refused("an iso-line piece off the knot range"));
+            }
+            let control_inside = |h: Hom| -> Result<bool, EvalError> {
+                if !(h.h[3] > h.ew) {
+                    return Ok(false);
+                }
+                let (p, e) = h.euclid()?;
+                Ok(inside(p, e))
+            };
+            // A whole clamped boundary is the original control row. No de Boor blends or
+            // knot insertions took place, so there is no rounding from a different weight.
+            let t = Some(&t0);
+            let boundary = if ko.first() == t
+                && ko.get(po) == t
+                && po
+                    .checked_add(1)
+                    .and_then(|i| ko.get(i))
+                    .is_some_and(|&k| k > t0)
+            {
+                Some(0)
+            } else if ko.last() == t
+                && ko.get(no) == t
+                && no
+                    .checked_sub(1)
+                    .and_then(|i| ko.get(i))
+                    .is_some_and(|&k| k < t0)
+            {
+                no.checked_sub(1)
+            } else {
+                None
+            };
+            if let Some(boundary) =
+                boundary.filter(|_| a == lo && b == hi && n.nl_surface().is_some())
+            {
+                for j in 0..nd {
+                    let h = net(j, boundary)
+                        .ok_or_else(|| malformed("a net that does not fit its knots"))?;
+                    if !control_inside(h)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
             // The iso-line's control points: each column's point at t0, de Boor along o.
             let plan = DeBoorPlan::new(po, ko, no, t0).map_err(|e| off_message(e, uv))?;
             let mut line = Vec::new();
@@ -748,12 +795,6 @@ pub fn iso_within(
                 let h = plan.eval(|i| net(j, i)).map_err(|e| off_message(e, uv))?;
                 (ex, ew) = (ex.max(h.ex), ew.max(h.ew));
                 line.push(h.h);
-            }
-            let (Some(&lo), Some(&hi)) = (kd.get(pd), kd.get(nd)) else {
-                return Err(malformed("knots that do not fit"));
-            };
-            if !(lo <= a && b <= hi) {
-                return Err(refused("an iso-line piece off the knot range"));
             }
             let piece = if a < b {
                 super::pcurve::segment(pd, kd, &line, a, b)
@@ -779,11 +820,7 @@ pub fn iso_within(
                     ex: ex + g * sx,
                     ew: ew + g * sw,
                 };
-                if !(h[3] > r.ew) {
-                    return Ok(false);
-                }
-                let (p, e) = r.euclid()?;
-                if !inside(p, e) {
+                if !control_inside(r)? {
                     return Ok(false);
                 }
             }
