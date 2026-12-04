@@ -1,0 +1,19 @@
+{
+  "classification": {
+    "edge_tangent_or_winding_unresolved": 134,
+    "empty": 64,
+    "glass_only": 4,
+    "glass_then_opaque_inside_glass": 71,
+    "opaque_after_glass_exit": 240,
+    "opaque_first_in_air": 1515
+  },
+  "controls": "pass",
+  "incident_straight_glass_length_mm": {
+    "max": 23.118850854675365,
+    "min": 2.57046118383999
+  },
+  "midpoints_verified_after": 12,
+  "midpoints_verified_before": 12,
+  "ray_families": 12,
+  "rays": 2028
+}
