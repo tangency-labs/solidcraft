@@ -18,7 +18,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::size_estimate_to_zone_tol_3d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
-use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
+use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
@@ -119,11 +119,7 @@ fn tightened_to_finer(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> 
 /// boxes, the squeeze, the tolerance update or the check. Any other failure of those leaves
 /// `into` as it came.
 fn squeezed_into_balls(k: &mut Kernel, into: &mut Brep, other: &Brep) -> Result<()> {
-    let mut balls = Vec::new();
-    for v in other.vertices().ids().collect::<Vec<_>>() {
-        let x = other.vertex(v)?;
-        balls.push((x.point, x.tolerance));
-    }
+    let balls = Balls::of(other)?;
     if edge_in_a_ball(k, into, &balls)?.is_none() {
         return Ok(());
     }
@@ -153,7 +149,7 @@ fn squeezed_into_balls(k: &mut Kernel, into: &mut Brep, other: &Brep) -> Result<
 ///
 /// # Errors
 /// Those of [`edge_in_a_ball`], the squeeze and the tolerance update.
-fn squeeze_edges_in_balls(k: &mut Kernel, b: &mut Brep, balls: &[(Point3, f64)]) -> Result<bool> {
+fn squeeze_edges_in_balls(k: &mut Kernel, b: &mut Brep, balls: &Balls) -> Result<bool> {
     // each squeeze deletes an edge, so there are at most as many as edges
     let most = b.edges().ids().count();
     let mut squeezed = 0usize;
@@ -174,19 +170,57 @@ fn squeeze_edges_in_balls(k: &mut Kernel, b: &mut Brep, balls: &[(Point3, f64)])
     Ok(true)
 }
 
+/// The vertex balls of an operand, each a vertex's point and tolerance, in the order of their
+/// points' x (ties in the vertices' order), with the widest tolerance: an edge's ends are
+/// looked for only among the balls whose x lies within that of an end.
+struct Balls {
+    by_x: Vec<(Point3, f64)>,
+    widest: f64,
+}
+
+impl Balls {
+    /// The balls of every vertex of `b`.
+    ///
+    /// # Errors
+    /// Those of the vertex walk.
+    fn of(b: &Brep) -> Result<Self> {
+        let mut by_x = Vec::new();
+        for v in b.vertices().ids().collect::<Vec<_>>() {
+            let x = b.vertex(v)?;
+            by_x.push((x.point, x.tolerance));
+        }
+        // (a stable sort, so equal x keep the vertices' order; NaN last)
+        by_x.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        let widest = by_x.iter().fold(0.0f64, |w, &(_, tol)| w.max(tol));
+        Ok(Self { by_x, widest })
+    }
+
+    /// The balls whose point's x lies within twice the widest tolerance of `x`: every ball
+    /// that can hold a point at `x`, the window's own rounding far inside the doubling.
+    fn near(&self, x: f64) -> &[(Point3, f64)] {
+        let reach = 2.0 * self.widest;
+        let lo = self.by_x.partition_point(|b| b.0.x < x - reach);
+        let hi = self.by_x.partition_point(|b| b.0.x <= x + reach);
+        self.by_x.get(lo..hi).unwrap_or_default()
+    }
+}
+
+/// Whether `p` lies within `tol` of `at`, the distance enclosed: its computed value plus the
+/// bound on its rounding (three differences, their squares, two sums and a square root).
+fn within(p: Point3, at: Point3, tol: f64) -> bool {
+    p.distance(at) + gamma(8) * (p.length() + at.length()) <= tol
+}
+
 /// The first edge of `b` (an open one, between two vertices) whose two vertices and whose curve
-/// over its interval (a bounding box of it) all lie within the tolerance of one of `balls`, each
-/// a vertex's point and tolerance; `None` when there is none.
+/// over its interval all lie within the tolerance of one of `balls`; `None` when there is
+/// none. The curve is held by its certified box (`Curve::certified_bounding_box`), whose
+/// farthest point from the ball's centre is one of its corners; an edge whose curve has no
+/// certified box (a curve on a surface, a tangent-field curve) is not proved to lie in a ball.
+/// Every distance is enclosed ([`within`]).
 ///
 /// # Errors
 /// Those of the entity walks; a cancellation or an unported step in a curve's box.
-fn edge_in_a_ball(k: &Kernel, b: &Brep, balls: &[(Point3, f64)]) -> Result<Option<EdgeId>> {
-    let request = BoundingBoxRequest {
-        normal: true,
-        pseudo: false,
-        polar: false,
-    };
-    let widest = balls.iter().fold(0.0f64, |w, &(_, tol)| w.max(tol));
+fn edge_in_a_ball(k: &Kernel, b: &Brep, balls: &Balls) -> Result<Option<EdgeId>> {
     for e in b.edges().ids().collect::<Vec<_>>() {
         let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
             continue;
@@ -196,27 +230,28 @@ fn edge_in_a_ball(k: &Kernel, b: &Brep, balls: &[(Point3, f64)]) -> Result<Optio
         }
         let (p, q) = (b.vertex(s)?.point, b.vertex(t)?.point);
         // (no ball holds two points farther apart than its diameter, nor a NaN distance)
-        let short = p.distance(q) <= 2.0 * widest;
+        let short = p.distance(q) <= 2.0 * balls.widest;
         if !short {
+            continue;
+        }
+        let ends_held = |at: Point3, tol: f64| within(p, at, tol) && within(q, at, tol);
+        if !balls.near(p.x).iter().any(|&(at, tol)| ends_held(at, tol)) {
             continue;
         }
         let Some(curve) = edge::curve(b, e)? else {
             continue;
         };
         let interval = edge::interval(b, e)?;
-        let curve_box = match curve.calculate_bounding_box(k, &interval, request, true) {
-            Ok(c) => c.normal,
+        let curve_box = match curve.certified_bounding_box(k, &interval) {
+            Ok(c) => c,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            // (an edge whose curve has no box is not proved to lie in a ball)
             Err(_) => None,
         };
         let Some(curve_box) = curve_box else {
             continue;
         };
-        let held = balls.iter().any(|&(at, tol)| {
-            p.distance(at) <= tol
-                && q.distance(at) <= tol
-                && curve_box.max_distance_to_point(at) <= tol
+        let held = balls.near(p.x).iter().any(|&(at, tol)| {
+            ends_held(at, tol) && curve_box.corners().into_iter().all(|c| within(c, at, tol))
         });
         if held {
             return Ok(Some(e));
@@ -322,4 +357,47 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
     // what the body's own gaps need, edge by edge and vertex by vertex
     update_tolerances_after_boolean(k, b)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The unit ball about the origin does not hold (1, 2^-27, 0) (2^27 = 134 217 728): the point lies
+    /// sqrt(1 + 2^-54) from the centre, but that rounds to 1, so a plain comparison of the
+    /// computed distance takes it in. The enclosed distance keeps it out, and a point a
+    /// rounding's width inside still counts.
+    #[test]
+    fn a_point_a_rounding_past_the_ball_is_not_in_it() {
+        let at = Point3::new(0.0, 0.0, 0.0);
+        let past = Point3::new(1.0, 1.0 / 134_217_728.0, 0.0);
+        assert!(
+            past.distance(at) <= 1.0,
+            "the plain distance rounds into the ball"
+        );
+        assert!(!within(past, at, 1.0));
+        assert!(within(Point3::new(1.0 - 1e-12, 0.0, 0.0), at, 1.0));
+    }
+
+    /// The window of balls near an x holds every ball whose point is within the widest
+    /// tolerance of it, in the order of x, and leaves out the balls farther than twice it.
+    #[test]
+    fn the_balls_near_an_x_hold_every_ball_that_can_reach_it() {
+        let ball = |x: f64, tol: f64| (Point3::new(x, 1.0, 2.0), tol);
+        let balls = Balls {
+            by_x: vec![
+                ball(-1.0, 1e-5),
+                ball(9.9998, 1e-5),
+                ball(10.0, 1e-4),
+                ball(10.0001, 1e-5),
+                ball(10.5, 1e-5),
+            ],
+            widest: 1e-4,
+        };
+        let near: Vec<f64> = balls.near(10.00005).iter().map(|b| b.0.x).collect();
+        assert_eq!(near, vec![10.0, 10.0001]);
+        let near: Vec<f64> = balls.near(9.9999).iter().map(|b| b.0.x).collect();
+        assert_eq!(near, vec![9.9998, 10.0, 10.0001]);
+        assert!(balls.near(5.0).is_empty());
+    }
 }
