@@ -59,8 +59,8 @@ use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::symbol::PlacedSymbol;
 use solidcraft_doc::drawing::thread_lines::{ThreadPiece, ThreadStroke};
 use solidcraft_doc::drawing::view::{
-    Beside, DetailBoundary, ResolvedView, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace, check_hidden_bodies, check_occurrence_paths, check_overlays,
-    check_pose, kept_turn, turn_sin_cos,
+    Beside, DetailBoundary, ResolvedView, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace, check_hidden_bodies, check_occurrence_paths,
+    check_overlays, check_pose, kept_turn, turn_sin_cos,
 };
 use solidcraft_doc::drawing::{Owner, SheetSketch};
 use solidcraft_doc::drawing_view::{
@@ -89,10 +89,11 @@ use crate::schema::drawing_view::{
     AccuracyResult, AlongParam, AngleFromParam, AuxiliaryParams, AxonometryParam, BaseParams, BoxResult, ChoicesResult, ConfigurationParam,
     ConfigurationResult, CopyParams, CreateResult, DPI_RANGE, DetailBoundaryParam, DetailParams, DrawnJointResult, DrawnRowResult, EditParams,
     EditResult, ExplodedParam, ExtentsResult, FlatParams, FromResult, HiddenBodyParam, InspectParams, InspectResult, LabelResult, LabelSet,
-    LineResult, LinesStatusResult, MeasureParam, MeasurementResult, MoveParams, OutsideResult, OverlaysResult, PathSegResult, PictureResult, PieceResult, PlaceParam,
-    PoseParam, PoseResult, ProjectedParams, ProjectionForParams, ProjectionForResult, ScaleResult, SceneResult, SectionParams, SettingResult,
-    SettingsResult, SnapshotParams, SnapshotResult, SourceResult, StandardParams, StandardResult, StudyPoseParam, StudyStepResult, ThreadPieceResult,
-    ThreadResult, ToSheetResult, ViewBodyResult, ViewLineParam, ViewMoveParams, ViewMoveResult, ViewResult, ViewSet,
+    LineResult, LinesStatusResult, MeasureParam, MeasurementResult, MoveParams, OutsideResult, OverlaysResult, PathSegResult, PictureResult,
+    PieceResult, PlaceParam, PoseParam, PoseResult, ProjectedParams, ProjectionForParams, ProjectionForResult, ScaleResult, SceneResult,
+    SectionParams, SettingResult, SettingsResult, SnapshotParams, SnapshotResult, SourceResult, StandardParams, StandardResult, StudyPoseParam,
+    StudyStepResult, ThreadPieceResult, ThreadResult, ToSheetResult, ViewBodyResult, ViewLineParam, ViewMoveParams, ViewMoveResult, ViewResult,
+    ViewSet,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};

@@ -53,8 +53,8 @@ use super::dimension::{ModelEdge, check_edge};
 use super::fold::{Axonometry, auxiliary_basis, pictorial_basis};
 use super::{Drawing, add_by_id, in_id_order, require};
 use crate::drawing_view::{
-    Exploded, HiddenBodies, HiddenBody, MAX_JOINT_VALUES, MAX_OVERLAYS, MAX_POSE_JOINTS, MAX_POSE_VALUE, MAX_REFERENCE_SHOWN_PERCENT, OccurrencePaths, Pose, Shows,
-    TangentEdges, ViewConfiguration, ViewDirection, ViewOverrides, ViewSettings,
+    Exploded, HiddenBodies, HiddenBody, MAX_JOINT_VALUES, MAX_OVERLAYS, MAX_POSE_JOINTS, MAX_POSE_VALUE, MAX_REFERENCE_SHOWN_PERCENT,
+    OccurrencePaths, Pose, Shows, TangentEdges, ViewConfiguration, ViewDirection, ViewOverrides, ViewSettings,
 };
 use crate::{DocError, MAX_PLACEMENT_DEPTH, Result, ids};
 
