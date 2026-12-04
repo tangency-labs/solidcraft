@@ -170,7 +170,9 @@ fn only(verdict: WallVerdict) -> Column {
 /// a tube or its wall tapers. The wall is the body's own: a ray that enters by the face is
 /// [`WallVerdict::Flat`] when its material ends on the face's nearest back face there (a planar
 /// face facing `z` within a 14% slope, behind the face and overlapping it in the plane, found by
-/// a grid of rays across the face), and [`WallVerdict::Behind`] when it goes on past it.
+/// a grid of rays across the face), and [`WallVerdict::Behind`] when it goes on past it. The
+/// reading is conservative: a wall thicker than the nearest back face's plane, extended to the
+/// point (a stepped wall, a pad behind), reads Behind.
 ///
 /// `None` for a query the kernel refuses: a number not finite, a face the body does not have,
 /// `x` and `y` along one line, a reach or front past [`MAX_REACH`], more than [`MAX_POINTS`]
@@ -299,13 +301,18 @@ fn column(p: &mut Probe<'_>, f: &Frame, at: [f64; 2]) -> Option<Column> {
         return Some(only(WallVerdict::Proud));
     }
     let depth = less(first.distance, f.front);
+    // in front of the plane only a root radius rises out of the face (anything else standing
+    // there, a round bar or a lug, is proud); behind it only a corner radius falls away
     if depth < minus(f.tol) {
-        return Some(only(bend(p, first, depth).unwrap_or(WallVerdict::Proud)));
+        return Some(only(match bend(p, first, depth) {
+            Some(WallVerdict::RootRadius) => WallVerdict::RootRadius,
+            _ => WallVerdict::Proud,
+        }));
     }
     if depth > f.tol {
         return match bend(p, first, depth) {
-            Some(v) => Some(only(v)),
-            None => open_or_off(p, f, on),
+            Some(WallVerdict::CornerRadius) => Some(only(WallVerdict::CornerRadius)),
+            _ => open_or_off(p, f, on),
         };
     }
     if first.face != f.face && !p.lies_on_face(f.face, on, f.tol) {

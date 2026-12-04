@@ -233,6 +233,28 @@ fn a_tapered_flange_is_flat_with_taper() {
 }
 
 #[test]
+fn a_round_bar_lying_on_the_face_is_proud() {
+    // a bar R 10 along y on the plate's face, its axis 8 in front of it: near its side the ray
+    // enters the bar's convex face within its radius of the plane, which is no corner radius
+    let plate = make_box([-100.0, -100.0, 0.0], [200.0, 200.0, 20.0]).unwrap();
+    let bar = make_cylinder([0.0; 3], 10.0, 200.0).unwrap();
+    bar.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [50.0, -100.0, -8.0, 1.0],
+    ])
+    .unwrap();
+    let b = union(plate, bar);
+    let face = face_hit(&b, [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
+    let mut q = query(face, [0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    q.front = 20.0;
+    q.points = vec![[59.9, 0.0], [50.0, 0.0], [0.0, 0.0]];
+    let (s, _) = scan(&b, &q);
+    assert_eq!(s.points, vec![Proud, Proud, Flat], "{s:?}");
+}
+
+#[test]
 fn an_existing_hole_reads_open() {
     let plate = make_box([-100.0, -100.0, 0.0], [200.0, 200.0, 20.0]).unwrap();
     let hole = make_cylinder([50.0, 0.0, -1.0], 11.0, 22.0).unwrap();
