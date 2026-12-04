@@ -905,7 +905,8 @@ fn carry_unneeded(moved: &mut [f64], given: &[f64], needed: &[bool]) {
             .unwrap_or((1.0, 1.0));
         let end = next.unwrap_or(given.len());
         for (x, u) in moved.iter_mut().zip(given).take(end).skip(i) {
-            *x = from.1 + (u - from.0) * (to.1 - from.1) / (to.0 - from.0);
+            // The ratio first (it lies in [0, 1]), so the product cannot underflow for tiny spans.
+            *x = from.1 + (u - from.0) / (to.0 - from.0) * (to.1 - from.1);
         }
         from = to;
         i = end + 1;
@@ -2053,6 +2054,10 @@ mod tests {
         for (m, w) in moved.iter().zip(want) {
             assert!((m - w).abs() < 1e-15, "{moved:?}");
         }
+        // Spans near 1e-200: the product of two differences would underflow to 0.
+        let mut tiny = [1e-200, 2e-200];
+        carry_unneeded(&mut tiny, &[1e-200, 2e-200], &[false, true]);
+        assert!(tiny[0] > 0.0 && tiny[0] < tiny[1], "{tiny:?}");
     }
 
     /// A sweep profile's Bézier pieces join on their own control points, each joint once, the
