@@ -135,6 +135,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_assembly::Asm::Trace(_) => Some("motion.trace"),
             crate::dialogs_assembly::Asm::Drive { .. } => Some("joint.drive"),
             crate::dialogs_assembly::Asm::Interference { .. } => Some("inspect.interference"),
+            crate::dialogs_assembly::Asm::SocketReach { .. } => Some("inspect.socket_reach"),
         },
         _ => kind.simple_metadata().map(|(command, _)| command),
     }
@@ -900,28 +901,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 [Field::accessory("edit_parameter", crate::tool_form::Accessory::InitialFocus { label: name, text: expr, expression: true })],
             );
         }
-        Kind::Extrude {
-            distance,
-            direction,
-            operation,
-            auto_op,
-            smart,
-            distance2,
-            taper,
-            taper_present,
-            taper2,
-            to_offset,
-            start,
-            offset_start,
-            symmetric_offset,
-            all,
-            all2,
-            to_offset2,
-            thin,
-            wall,
-            wall_side,
-            wall2,
-        } => {
+        Kind::Extrude { distance, direction, operation, auto_op, smart, distance2, to_offset, all, all2, to_offset2, .. } => {
             let mut name = d.extra.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
             let old_name = name.clone();
             let reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
@@ -1015,6 +995,29 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
+            target_bodies_row(host, d, &app.session);
+            // Reborrow the draft after the host has presented the pick role. The shared
+            // Field renderer keys Options and Advanced independently of conditional picks.
+            let Kind::Extrude {
+                direction,
+                auto_op,
+                smart,
+                taper,
+                taper_present,
+                taper2,
+                all2,
+                start,
+                offset_start,
+                symmetric_offset,
+                thin,
+                wall,
+                wall_side,
+                wall2,
+                ..
+            } = &mut d.kind
+            else {
+                return enter;
+            };
 
             let was_thin = *thin;
             let was_reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);

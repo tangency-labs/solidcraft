@@ -1610,11 +1610,8 @@ fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::KicadOptions> {
         options.color = Some(parse_kicad_color(v).ok_or_else(|| bad(cmd, "`color` must be \"#rrggbb\" or [r, g, b] with values 0-255"))?);
     }
     if let Some(v) = p.get("representation").or(p.get("mode")).filter(|v| !v.is_null()) {
-        let name = v.as_str().ok_or_else(|| bad(cmd, "`representation` must be \"mesh\""))?;
-        options.representation = solidcraft_io::KicadRepresentation::parse(name).ok_or_else(|| bad(cmd, "`representation` must be \"mesh\""))?;
-        if options.representation == solidcraft_io::KicadRepresentation::Brep {
-            return Err(EngineError::Other("not supported yet: B-rep KiCad imports (choose mesh)".into()));
-        }
+        let refused = || bad(cmd, "`representation` must be \"brep\" or \"mesh\"");
+        options.representation = solidcraft_io::KicadRepresentation::parse(v.as_str().ok_or_else(refused)?).ok_or_else(refused)?;
     }
     Ok(options)
 }

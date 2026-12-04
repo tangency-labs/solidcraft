@@ -47,6 +47,12 @@ pub enum StatusSetting {
     Curvature {
         radius_mm: f64,
     },
+    Thickness {
+        /// The thinnest wall wanted.
+        min_mm: f64,
+        /// The thickest wall wanted, if one is.
+        max_mm: Option<f64>,
+    },
     Continuity {
         /// Number of persistent seam records currently shaded.
         edge_count: usize,
@@ -204,6 +210,7 @@ impl Session {
                 SurfaceAnalysis::Environment => ("inspect.environment_map", StatusSetting::Environment, false),
                 SurfaceAnalysis::Access { dir } => ("inspect.accessibility", StatusSetting::Accessibility { direction: dir.into() }, true),
                 SurfaceAnalysis::Curvature { radius } => ("inspect.curvature_map", StatusSetting::Curvature { radius_mm: radius }, true),
+                SurfaceAnalysis::Thickness { min, max } => ("inspect.thickness", StatusSetting::Thickness { min_mm: min, max_mm: max }, true),
             })
             .or_else(|| {
                 (self.single_surface_analysis && !self.continuity.is_empty()).then_some((
