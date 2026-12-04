@@ -461,3 +461,123 @@ fn a_translation_past_the_coordinate_ceiling_is_refused() {
     let short = transform_matrix(&body, shift(10.0)).unwrap();
     assert!(short.record.pending(), "a 10 mm translation stays lazy");
 }
+
+/// The mirror in the plane y = 5.
+const MIRROR_Y5: [[f64; 4]; 4] = [[1., 0., 0., 0.], [0., -1., 0., 0.], [0., 0., 1., 0.], [0., 10., 0., 1.]];
+
+/// For each face of `source`, a point inside it and its normal there (out of the material, or to
+/// the side a sheet's face faces).
+fn face_points_and_normals(source: &Body) -> Vec<(Vec3, Vec3)> {
+    (0..source.face_count())
+        .map(|f| {
+            let face = &source.record().faces[f];
+            let solidcore_record::brep::Loop::Edges { edges } = &face.loops[0] else { panic!("face {f} has no edge loop") };
+            let corners: Vec<Vec3> = edges
+                .iter()
+                .map(|u| Vec3::from(source.record().vertices[source.record().edges[u.edge as usize].vertices[0] as usize].point))
+                .collect();
+            let middle = corners.iter().fold(Vec3::ZERO, |a, &p| a + p) * (1.0 / corners.len() as f64);
+            let at = crate::point_closest(middle, source, crate::Members::Faces(&[f])).unwrap().unwrap().to;
+            (at, source.face_normal_at(f, at).unwrap().unwrap())
+        })
+        .collect()
+}
+
+/// A sheet of spline patches and a box mirrored in a plane are their records reflected
+/// ([`crate::placement::reflected`]), not SMLib's mirror, which makes every face's trim curves
+/// again: a sheet of 3,000 patches took half an hour. The mirror image is the one SMLib makes:
+/// the same counts, area and box, every face where the source's mirrors to and facing the image
+/// of the side it faced; its edges numbered in canonical order and its history kept; valid read
+/// back from its record.
+#[test]
+fn a_mirrored_sheet_is_its_record_reflected() {
+    let sheet = crate::iges_in::tests::patch_grid_sheet(4);
+    let solid = crate::box_solid(Vec3::new(1., 2., 3.), Vec3::new(11., 22., 33.)).unwrap();
+    for (what, body) in [("sheet", sheet), ("box", solid)] {
+        let mirrored = transform_matrix(&body, MIRROR_Y5).unwrap();
+        let part = crate::placement::reflected(body.record(), &MIRROR_Y5).unwrap_or_else(|| panic!("{what}: not reflected"));
+        assert_eq!(mirrored.record(), &part.brep, "{what}: not the reflected record");
+        let by_smlib = transformed(&body, &MIRROR_Y5).unwrap();
+        let (want, got) = (crate::measure(&by_smlib).unwrap(), crate::measure(&mirrored).unwrap());
+        assert_eq!((got.faces, got.edges, got.vertices, got.shells), (want.faces, want.edges, want.vertices, want.shells), "{what}");
+        assert!((got.area - want.area).abs() < 1e-9 * want.area, "{what}: area {} vs {}", got.area, want.area);
+        assert!((got.volume - want.volume).abs() < 1e-9 * want.volume.abs().max(1.0), "{what}: volume {} vs {}", got.volume, want.volume);
+        assert!(got.bbox.min.dist(want.bbox.min) < 1e-9 && got.bbox.max.dist(want.bbox.max) < 1e-9, "{what}: box");
+        let reflect = |p: Vec3| moved(MIRROR_Y5, [p.x, p.y, p.z]);
+        let direction = |n: Vec3| Vec3::new(n.x, -n.y, n.z);
+        for (f, (at, normal)) in face_points_and_normals(&body).into_iter().enumerate() {
+            let image = reflect(at);
+            let fast = mirrored.face_normal_at(f, image).unwrap().unwrap_or_else(|| panic!("{what}: face {f} is not at the image of its point"));
+            assert!(fast.dist(direction(normal)) < 1e-9, "{what}: face {f} faces {fast:?}, not {:?}", direction(normal));
+            let near =
+                crate::point_closest(image, &by_smlib, crate::Members::Faces(&(0..by_smlib.face_count()).collect::<Vec<_>>())).unwrap().unwrap();
+            assert!(near.distance < 1e-9, "{what}: SMLib's mirror has no face at the image of face {f}");
+        }
+        // Every face and edge comes from the source's, kept.
+        let history = mirrored.history().unwrap();
+        assert_eq!(history.faces.len(), body.face_count());
+        for (f, prov) in history.faces.iter().enumerate() {
+            assert_eq!(prov.origins, [crate::history::FaceOrigin::Face { operand: 0, face: f }], "{what}");
+        }
+        assert_eq!(history.edges.len(), body.edge_count());
+        let read_back = Body::from_record(mirrored.record().clone()).unwrap();
+        assert!(matches!(crate::validity(&read_back).smlib, Some(crate::SmlibCheck::Valid)), "{what}: {:?}", crate::validity(&read_back).smlib);
+        // Mirrored back, it is the source again.
+        let back = transform_matrix(&mirrored, MIRROR_Y5).unwrap();
+        assert_eq!(back.face_count(), body.face_count());
+        for (a, b) in back.record().vertices.iter().zip(&body.record().vertices) {
+            assert!(Vec3::from(a.point).dist(Vec3::from(b.point)) < 1e-9, "{what}: mirrored twice, a vertex moved");
+        }
+    }
+}
+
+/// A reflection the record cannot carry with its parameters goes through SMLib still: a mirror
+/// that also scales, and a body with a cylinder.
+#[test]
+fn a_reflection_of_other_geometry_is_not_reflected_in_the_record() {
+    let block = crate::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+    assert!(crate::placement::reflected(block.record(), &[[-2., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).is_none());
+    assert!(crate::placement::reflected(periodic_cylinder().record(), &MIRROR_Y5).is_none());
+    assert!(crate::placement::reflected(block.record(), &[[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).is_none());
+}
+
+/// Times mirroring an open sheet of `n` × `n` spline patches by reflecting its record and, alternating,
+/// by SMLib's mirror, with a rotation for scale. Run by hand, without other builds running
+/// (`MIRROR_BENCH_N` lists the sizes):
+/// `cargo test -p solidcraft-kernel --profile profiling --lib benchmark_mirror_large_sheet -- --ignored --nocapture`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn benchmark_mirror_large_sheet() {
+    let sizes: Vec<usize> = std::env::var("MIRROR_BENCH_N").ok().map_or(vec![10, 20, 30], |s| s.split(',').filter_map(|x| x.parse().ok()).collect());
+    let rotate = [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [10., 20., 30., 1.]];
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    for n in sizes {
+        let sheet = crate::iges_in::tests::patch_grid_sheet(n);
+        for run in 0..3 {
+            // Placed first, as in a design, so the body keeps no SMLib form yet.
+            let placed = transform_matrix(&sheet, rotate).unwrap();
+            let t = std::time::Instant::now();
+            let _ = transform_matrix(&placed, rotate).unwrap().record().faces.len();
+            let move_ms = ms(t);
+            let order: [bool; 2] = if run % 2 == 0 { [true, false] } else { [false, true] };
+            for fast in order {
+                let placed = transform_matrix(&sheet, rotate).unwrap();
+                solidcraft_profile::reset();
+                solidcraft_profile::set_enabled(!fast && run == 0);
+                let t = std::time::Instant::now();
+                let mirrored = if fast { transform_matrix(&placed, MIRROR_Y5) } else { transformed(&placed, &MIRROR_Y5) }.unwrap();
+                let mirror_ms = ms(t);
+                solidcraft_profile::set_enabled(false);
+                println!(
+                    "MIRROR_BENCH n={n} faces={} run={run} reflected_record={fast} move_ms={move_ms:.2} mirror_ms={mirror_ms:.1} faces_out={}",
+                    sheet.face_count(),
+                    mirrored.face_count()
+                );
+                if !fast && run == 0 {
+                    println!("{}", solidcraft_profile::report().table(20));
+                }
+            }
+        }
+    }
+}

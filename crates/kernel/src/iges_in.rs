@@ -1916,4 +1916,4 @@ pub fn iges_import(text: &str) -> crate::Result<crate::StepImport> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
