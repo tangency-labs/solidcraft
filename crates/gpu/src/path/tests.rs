@@ -8468,11 +8468,11 @@ fn gpu_scene_preparation_cache_reuses_buffers_and_preserves_bit_identical_output
     let orbited_task = Task::new(executor.context.clone(), scene.clone(), orbited, options, CancelToken::default()).unwrap();
     assert!(orbited_task.scene_cache_hit);
 
-    // Moving camera.target changes the rebase origin -> miss and evict.
+    // The rebase origin is the scene centre, not camera.target: panning hits the cache too.
     let mut panned = image.clone();
     panned.camera.target += Vec3::new(0.25, 0.0, 0.0);
     let panned_task = Task::new(executor.context.clone(), scene.clone(), panned.clone(), options, CancelToken::default()).unwrap();
-    assert!(!panned_task.scene_cache_hit);
+    assert!(panned_task.scene_cache_hit);
 
     // Changing surface appearance invalidates the cache too.
     let mut repainted = scene;
@@ -8570,11 +8570,17 @@ fn gpu_camera_restart_reuses_prepared_scene_textures_and_environment() {
     let mut orbit = image.clone();
     orbit.camera.yaw += 0.5;
     orbit.camera.pitch -= 0.2;
+    let mut pan = image.clone();
+    pan.camera.target += Vec3::new(0.25, -0.1, 0.05);
     let mut zoom = image.clone();
     zoom.camera.distance *= 0.7;
+    let mut orbit_and_pan = orbit.clone();
+    orbit_and_pan.camera.target = pan.camera.target;
     let mut exposure = image.clone();
     exposure.environment = Some(Arc::new(EnvironmentSource::hdr(restart_hdr(512, 256), 1.1, 0.5, true).unwrap()));
-    for (name, moved) in [("orbit", &orbit), ("zoom", &zoom), ("environment rotation/intensity", &exposure)] {
+    for (name, moved) in
+        [("orbit", &orbit), ("pan", &pan), ("zoom", &zoom), ("orbit+pan", &orbit_and_pan), ("environment rotation/intensity", &exposure)]
+    {
         let (validate, new, task) = restart(moved);
         eprintln!("RESTART {name}: validate {validate:?}, Task::new {new:?}, uploaded {:?} (BVH {:.1} ms)", task.resident_uploads, task.metrics.0);
         assert!(task.scene_cache_hit, "{name}: the BVH must not be rebuilt");

@@ -1,4 +1,4 @@
-//! Sixteen-bin SAH BVH and immutable scene upload packing. World geometry is rebased around the the camera target for f32.
+//! Sixteen-bin SAH BVH and immutable scene upload packing. World geometry is rebased around the scene centre (the camera target only when the scene cannot be centred) for f32.
 #[path = "planar_patches.rs"]
 mod planar_patches;
 use rayon::prelude::*;
@@ -107,11 +107,57 @@ pub(super) fn flake_parameters(layers: &[solidcraft_viewport::flakes::FlakeLayer
 
 const HASH_CHUNK_ITEMS: usize = 8192;
 
+/// Largest distance (mm) between the camera target and the rebase origin for which the camera
+/// offset is passed to the shader as an f32 eye offset; beyond it geometry is rebased on the
+/// camera target again, as before the origin became camera independent.
+pub(super) const MAX_CAMERA_OFFSET_MM: f64 = 1e6;
+/// Largest half-extent (mm) of the vertex box around a scene-centred origin: the upload limit is
+/// 1e7 mm, kept with margin so a centred origin never rejects what the camera origin accepted.
+const MAX_CENTRED_HALF_EXTENT_MM: f64 = 9e6;
+
+/// The point all GPU geometry, punctual lights, aging, volume and texture frames are expressed
+/// relative to. It is the centre of the scene's vertex box, so an orbit, pan or zoom (a different
+/// `camera.target`) keeps the prepared scene valid and only the uniform eye offset changes.
+/// Falls back to `camera_target` when the scene has no finite vertices, is too large to centre,
+/// or the camera is farther than [`MAX_CAMERA_OFFSET_MM`] from the centre.
+pub(super) fn rebase_origin(scene: &ProductScene, camera_target: Vec3) -> Vec3 {
+    let extent = scene.meshes.iter().map(|body| vertex_extent(&body.mesh.positions)).fold(NO_VERTICES, merge_extent);
+    origin_from_extent(extent, camera_target)
+}
+
+/// Box of the vertices, `None` when any is non-finite. [`NO_VERTICES`] is the neutral element.
+type Extent = Option<(Vec3, Vec3)>;
+const NO_VERTICES: Extent =
+    Some((Vec3 { x: f64::INFINITY, y: f64::INFINITY, z: f64::INFINITY }, Vec3 { x: f64::NEG_INFINITY, y: f64::NEG_INFINITY, z: f64::NEG_INFINITY }));
+
+fn vertex_extent(positions: &[Vec3]) -> Extent {
+    let mut extent = NO_VERTICES;
+    for p in positions {
+        extent = merge_extent(extent, if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() { Some((*p, *p)) } else { None });
+    }
+    extent
+}
+
+fn merge_extent(a: Extent, b: Extent) -> Extent {
+    let ((alo, ahi), (blo, bhi)) = (a?, b?);
+    Some((Vec3::new(alo.x.min(blo.x), alo.y.min(blo.y), alo.z.min(blo.z)), Vec3::new(ahi.x.max(bhi.x), ahi.y.max(bhi.y), ahi.z.max(bhi.z))))
+}
+
+fn origin_from_extent(extent: Extent, camera_target: Vec3) -> Vec3 {
+    let Some((lo, hi)) = extent.filter(|(lo, hi)| lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) else { return camera_target };
+    let centre = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5);
+    let half = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z) * 0.5;
+    let offset = camera_target - centre;
+    let near = offset.x.abs().max(offset.y.abs()).max(offset.z.abs()) <= MAX_CAMERA_OFFSET_MM;
+    if half <= MAX_CENTRED_HALF_EXTENT_MM && near { centre } else { camera_target }
+}
+
 /// Exact immutable preparation identity for GPU geometry, BVH and optical certificates.
 ///
 /// Keyed on every captured mesh/appearance/optical field read by [`flatten_with_media`],
-/// the exact `f64` rebase origin (`camera.target`), and `nested_media`, so a cache hit
-/// is guaranteed bit-for-bit identical to a fresh build.
+/// the exact `f64` rebase origin (see [`rebase_origin`]: independent of the camera while the
+/// camera stays near the scene), and `nested_media`, so a cache hit is guaranteed bit-for-bit
+/// identical to a fresh build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PreparedKey {
     scene_hash: [u8; 32],
@@ -119,12 +165,13 @@ pub(super) struct PreparedKey {
     nested_media: bool,
 }
 
-/// Content digest of one immutable mesh, remembered by the identity of its `Arc`.
+/// Content digest and vertex box of one immutable mesh, remembered by the identity of its `Arc`.
 /// A `Weak` keeps the allocation (so its address cannot be reused by another mesh) without
 /// keeping the vertex data alive; the mesh cannot change while an `Arc` to it exists.
 struct MeshFacts {
     mesh: std::sync::Weak<solidcraft_geom::Mesh>,
     digest: [u8; 32],
+    extent: Extent,
 }
 
 /// Per-device memory of mesh digests, so that restarting a job over the same meshes (camera
@@ -137,12 +184,12 @@ pub(super) struct MeshMemo {
 const MESH_MEMO_LIMIT: usize = 1 << 16;
 
 impl MeshMemo {
-    fn digest(&self, mesh: &Arc<solidcraft_geom::Mesh>, cancel: &CancelToken) -> Result<[u8; 32]> {
+    fn facts(&self, mesh: &Arc<solidcraft_geom::Mesh>, cancel: &CancelToken) -> Result<([u8; 32], Extent)> {
         let id = Arc::as_ptr(mesh) as usize;
         if let Some(found) = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id)
             && found.mesh.strong_count() > 0
         {
-            return Ok(found.digest);
+            return Ok((found.digest, found.extent));
         }
         let mut hasher = Sha256::new();
         hash_slice_parallel(&mut hasher, &mesh.positions, cancel, hash_vec3_chunk)?;
@@ -150,13 +197,14 @@ impl MeshMemo {
         hash_slice_parallel(&mut hasher, &mesh.triangles, cancel, hash_tri_chunk)?;
         hash_slice_parallel(&mut hasher, &mesh.tri_face, cancel, hash_u32_chunk)?;
         let digest: [u8; 32] = hasher.finalize().into();
+        let extent = vertex_extent(&mesh.positions);
         let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if entries.len() >= MESH_MEMO_LIMIT {
             entries.clear();
         }
         entries.retain(|_, facts| facts.mesh.strong_count() > 0);
-        entries.insert(id, MeshFacts { mesh: Arc::downgrade(mesh), digest });
-        Ok(digest)
+        entries.insert(id, MeshFacts { mesh: Arc::downgrade(mesh), digest, extent });
+        Ok((digest, extent))
     }
 }
 
@@ -350,13 +398,13 @@ impl PreparedKey {
                 hash_option_surface(&mut hasher, face.surface);
                 hash_option_transmission(&mut hasher, face.transmission);
             }
-            hasher.update(memo.digest(&body.mesh, cancel)?);
+            hasher.update(memo.facts(&body.mesh, cancel)?.0);
         }
         Ok(Self { scene_hash: hasher.finalize().into(), origin_bits: [origin.x.to_bits(), origin.y.to_bits(), origin.z.to_bits()], nested_media })
     }
 
-    /// The rebase origin (the camera target) and the key of the scene prepared around it. Mesh
-    /// digests are memoized, so a repeat costs no hashing.
+    /// The rebase origin for `camera_target` (see [`rebase_origin`]) and the key of the scene
+    /// prepared around it. Mesh digests and boxes are memoized, so a repeat costs no hashing.
     pub(super) fn identify(
         scene: &ProductScene,
         camera_target: Vec3,
@@ -364,7 +412,13 @@ impl PreparedKey {
         cancel: &CancelToken,
         memo: &MeshMemo,
     ) -> Result<(Vec3, Self)> {
-        Ok((camera_target, Self::with_memo(scene, camera_target, nested_media, cancel, memo)?))
+        let mut extent = NO_VERTICES;
+        for body in &scene.meshes {
+            cancel.check()?;
+            extent = merge_extent(extent, memo.facts(&body.mesh, cancel)?.1);
+        }
+        let origin = origin_from_extent(extent, camera_target);
+        Ok((origin, Self::with_memo(scene, origin, nested_media, cancel, memo)?))
     }
 }
 

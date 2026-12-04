@@ -312,7 +312,7 @@ impl Context {
             self.clear_scene_cache();
         }
     }
-    /// The origin geometry is uploaded relative to (the camera target) and the key of the
+    /// The origin geometry is uploaded relative to (see `scene::rebase_origin`) and the key of the
     /// scene prepared around it.
     fn identify(&self, scene: &ProductScene, camera_target: Vec3, nested_media: bool, cancel: &CancelToken) -> Result<(Vec3, scene::PreparedKey)> {
         scene::PreparedKey::identify(scene, camera_target, nested_media, cancel, &self.mesh_memo)
@@ -859,11 +859,13 @@ fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, op
         return Err(JobError::new(ErrorCode::InvalidRequest, "studio weights require implicit studio lighting"));
     }
     options.aging.validate_scene(scene)?;
+    // The same origin the job rebases its geometry on (see scene::rebase_origin).
+    let origin = scene::rebase_origin(scene, request.camera.target);
     if options.finishing.photographic.active() && request.transparent_background {
         return Err(JobError::new(ErrorCode::InvalidRequest, "photographic effects require opaque output; choose it explicitly"));
     }
     if let Some(volume) = options.volume.filter(|v| v.active()) {
-        volume.relative_bounds([request.camera.target.x, request.camera.target.y, request.camera.target.z])?;
+        volume.relative_bounds([origin.x, origin.y, origin.z])?;
         if options.lighting.is_none() && request.environment.is_none() {
             return Err(JobError::new(ErrorCode::InvalidRequest, "volume transport requires explicit studio lighting or an HDR/sky environment"));
         }
@@ -893,7 +895,7 @@ fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, op
         ));
     }
     let camera = request.camera;
-    validate_punctual_origin(options, camera.target)?;
+    validate_punctual_origin(options, origin)?;
     if options.lens.is_some_and(|lens| lens.aperture_radius_mm > 0.0)
         && (camera.distance < 1e-6 || !(1e-6..=1e6).contains(&(camera.half_height() / camera.distance)) || camera.fov == 0.0)
     {
