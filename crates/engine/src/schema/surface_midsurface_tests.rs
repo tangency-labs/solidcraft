@@ -538,8 +538,9 @@ fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
     assert!((area - (14400.0 - slivers)).abs() < 1e-3, "{area} against {}", 14400.0 - slivers);
 }
 
-/// The R2 corners of this ribbed floor contain sphere patches whose blocking cannot yet be
-/// tested exactly. They must not downgrade the distant, opposite rib faces, 3 mm apart.
+/// The R2 corners of this ribbed floor contain ball patches that the exact ray can intersect.
+/// The four opposite rib-face pairs, 3 mm apart, must remain high confidence, and the default
+/// build must produce the floor and all four rib half-sheets despite those local patches.
 #[test]
 fn a_filleted_ribbed_floors_rib_pairs_build_despite_local_sphere_patches() {
     let mut s = Session::default();
@@ -562,9 +563,8 @@ fn a_filleted_ribbed_floors_rib_pairs_build_despite_local_sphere_patches() {
         assert_eq!(rib.get("confidence").and_then(Value::as_str), Some("high"), "{analysis}");
     }
     // No pairs remain review in this reproduction (the four floor pairs are high too).
-    // Sphere patches 30..33 remain uncovered, not paired: they are neither planes nor
-    // cylinders. Only blocking rays reaching their parameter-net neighbourhood can need
-    // review; these walls' rays do not. That local uncertainty must not stop the rib sheets.
+    // Ball patches 30..33 remain uncovered, not paired: they are neither planes nor
+    // cylinders. The exact ray can intersect them; their presence must not stop the rib sheets.
     let built = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
     eprintln!("ribbed-floor build: {built}");
     let bodies = built.get("created_bodies").and_then(Value::as_array).unwrap_or_else(|| panic!("{built}"));
@@ -588,12 +588,34 @@ fn a_filleted_ribbed_floors_rib_pairs_build_despite_local_sphere_patches() {
     assert!(floor_area >= 4.0 * 46.5 * 46.5 - 1e-3, "{listed}");
     for (axis, along) in [(0, 1), (1, 0)] {
         for sign in [-1.0, 1.0] {
-            let rib_area: f64 = faces
-                .iter()
-                .filter(|f| on_plane(f, axis, 0.0) && sign * component(f, "centroid", along) > 0.0)
-                .map(area)
-                .sum();
+            let rib_area: f64 = faces.iter().filter(|f| on_plane(f, axis, 0.0) && sign * component(f, "centroid", along) > 0.0).map(area).sum();
             assert!(rib_area >= 46.5 * 18.0 - 1e-3, "missing rib half on axis {axis}, sign {sign}: {listed}");
         }
     }
+}
+
+/// A 100 x 60 x 4 plate with its corners rounded 2 mm and then its top edge 1 mm (#24333). The
+/// rounds along the corners' arcs are blend faces, which the kernel's exact ray left untested
+/// wherever it went: the plate's one pair was left for review, the suggested limit was 23.3 mm
+/// and the default build refused. Bounded by their parameter nets, they are passed over where the
+/// ray runs clear of them: the pair is `high`, the suggested limit is the wall's 4 mm and half
+/// again, 6 mm, and the default build makes the mid-surface.
+#[test]
+fn a_plate_rounded_at_its_corners_and_then_along_its_top_edge_builds_by_default() {
+    let sides = json!([[0, 0, 1.5], [100, 0, 1.5], [0, 60, 1.5], [100, 60, 1.5]]);
+    let top = json!([[50, 0, 4], [50, 60, 4], [0, 30, 4], [100, 30, 4]]);
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 60, "height": 4, "body_name": "Plate"})),
+        ("solid.fillet", json!({"body": "Plate", "radius": 2, "edges": sides})),
+        ("solid.fillet", json!({"body": "Plate", "radius": 1, "edges": top})),
+    ]);
+    let a = s.execute("surface.midsurface_analyze", &json!({"body": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
+    let pairs = a.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
+    assert_eq!(pairs.len(), 1, "{a}");
+    assert_eq!(pairs[0].get("confidence").and_then(Value::as_str), Some("high"), "{a}");
+    assert!(pairs[0].get("notes").and_then(Value::as_array).is_some_and(Vec::is_empty), "{a}");
+    let limit = a.get("max_thickness").and_then(Value::as_f64).unwrap_or_else(|| panic!("{a}"));
+    assert!((limit - 6.0).abs() < 1e-9, "{a}");
+    let built = s.execute("surface.midsurface", &json!({"body": "Plate", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(s.model.state().body("Mid").is_some(), "{built}");
 }
