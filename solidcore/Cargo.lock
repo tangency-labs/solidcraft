@@ -198,7 +198,6 @@ dependencies = [
  "solidcore",
  "solidcore-record",
  "solidcore-ssi",
- "solidcore-ssi-core",
  "solidcore-step-export",
 ]
 
@@ -504,14 +503,6 @@ name = "solidcore-ssi"
 version = "0.1.0"
 dependencies = [
  "solidcore",
- "solidcore-ssi-core",
-]
-
-[[package]]
-name = "solidcore-ssi-core"
-version = "0.1.0"
-dependencies = [
- "solidcore",
 ]
 
 [[package]]
@@ -619,6 +610,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "zlib-rs"

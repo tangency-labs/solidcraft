@@ -400,6 +400,8 @@ fn text_overflow_scrolls_without_moving_the_form_or_losing_keyboard_focus() {
 
     for multiline in [false, true] {
         let ctx = context();
+        // On macOS egui reads Ctrl as Emacs keys, which ignore End; pin the OS so every host checks scrolling.
+        ctx.set_os(egui::os::OperatingSystem::Nix);
         let id = egui::Id::unique("text_overflow");
         let original = if multiline {
             (1..=20).map(|i| format!("Line {i:02}")).collect::<Vec<_>>().join("\n")

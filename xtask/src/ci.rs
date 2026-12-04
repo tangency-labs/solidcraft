@@ -211,7 +211,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     crate::lists::run(root, false)?;
     crate::skills::run(root)?;
     gate("scripts/test-format-pending.sh")?;
-    crate::cmd_layers()?;
+    // The same base again (#22688): the kernel-coupling ratchet judges what this branch adds to it.
+    crate::cmd_layers(o.base.as_deref())?;
     crate::package_includes::run(root)?;
     // Built on their own only when the change can affect them, and their tests only built: the
     // workspace's test run below runs them (CI's shared-crates job runs them on their own).

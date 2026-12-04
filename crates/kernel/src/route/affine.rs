@@ -2,10 +2,10 @@
 //! affine maps as row-vector matrices, points, axes and lines through them, reaches along a
 //! direction, parallelograms on a plane, and the planar angle and curve helpers placement reads.
 
-use solidcore_record::{Loop2, Seg2, Vec2};
-use solidcraft_kernel_api::{Affine, OpKind};
+use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_kernel_api::{Affine, OpKind, Probes};
 
-pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, Matrix, OffsetQuad};
+pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea};
 
 use super::{Which, which};
 use crate::backend::Solidcore;
@@ -71,6 +71,26 @@ pub fn then(first: &Matrix, second: &Matrix) -> Result<Matrix, AffineRefused> {
 pub fn inverse(matrix: &Matrix) -> Result<Matrix, AffineRefused> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.inverse(matrix),
+    }
+}
+
+/// The map that undoes `matrix` by the kernel's own inversion, without [`inverse`]'s check that
+/// the map is regular first.
+pub fn inverse_unchecked(matrix: &Matrix) -> Result<Matrix, AffineRefused> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.inverse_unchecked(matrix),
+    }
+}
+
+/// The solution of `A x = right` for a banded `size` by `size` matrix of half-width `band` (`rows`:
+/// `size` rows of `2 * band + 1` numbers, row `i` holding `A[i][j]` at `j - i + band`), by LU
+/// decomposition, the equations scaled so the kernel's least pivot stands for the share
+/// `least_pivot` of the largest diagonal number. `None` for no unknowns, a number not finite, sizes
+/// that disagree, or a matrix not positive definite to within that share.
+#[must_use]
+pub fn solve_banded(size: usize, band: usize, rows: &[f64], right: &[f64], least_pivot: f64) -> Option<Vec<f64>> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.solve_banded(size, band, rows, right, least_pivot),
     }
 }
 
@@ -178,6 +198,15 @@ pub fn placed_axis(
 pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64 {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.distance_along(origin, direction, point),
+    }
+}
+
+/// The kernel's zone tolerance, in mm, for a model of size `size`: the distance below which two
+/// points of such a model are one.
+#[must_use]
+pub fn zone_tolerance_for_size(size: f64) -> f64 {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Probes::zone_tolerance_for_size(&Solidcore, size),
     }
 }
 
@@ -316,12 +345,79 @@ pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
     }
 }
 
+/// Where the closed loop `a` lies against `b`, two loops within `tol` of each other counting as
+/// meeting: `None` where the kernel cannot decide.
+pub fn loop_placement(a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.loop_placement(a, b, tol),
+    }
+}
+
+/// How far `region` reaches along the unit `d`, each end within `eps`: `None` for a malformed
+/// region or direction.
+pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.region_extent_along(region, d, eps),
+    }
+}
+
+/// The signed area of the closed loop `lp` with the bound the kernel proves on its rounding. A
+/// malformed segment is refused, in the kernel's words.
+pub fn loop_signed_area(lp: &Loop2) -> Result<SignedArea, AffineRefused> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.loop_signed_area(lp),
+    }
+}
+
+/// The point a fraction `t` of the way along `seg`'s parameter (an arc's angle, a Bézier's own
+/// parameter), as the kernel evaluates the segment: a point that is no number for a malformed
+/// segment.
+pub fn segment_point(seg: &Seg2, t: f64) -> Vec2 {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.segment_point(seg, t),
+    }
+}
+
+/// Whether the closed loop `lp` of lines and arcs crosses or touches itself away from its
+/// joins, pieces within `tol` counting as meeting: `None` where the kernel cannot decide.
+pub fn loop_crosses_itself(lp: &Loop2, tol: f64) -> Option<bool> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.loop_crosses_itself(lp, tol),
+    }
+}
+
+/// The parameters along the segment from `a` to `b` of those of `points` that lie on it within
+/// `tol`, in order along it.
+pub fn points_along_segment(a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<f64> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.points_along_segment(a, b, points, tol),
+    }
+}
+
 /// How far `p` is from `seg`, exactly, for a line or a circular arc: the foot clamped to a
 /// line's ends; on an arc the radial distance where `p` is within its angles, else the
 /// distance to the nearer end. `None` for a free-form segment or a point that is no number.
 pub fn segment_distance(seg: &Seg2, p: Vec2) -> Option<f64> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.segment_distance(seg, p),
+    }
+}
+
+/// The points where the lines or circles carrying `a` and `b` cross: none for parallel
+/// lines or circles that miss, two for a line through a circle or two circles that meet in
+/// two places.
+pub fn segment_crossings(a: &Seg2, b: &Seg2) -> Vec<Vec2> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.segment_crossings(a, b),
+    }
+}
+
+/// The least distance between the closed loops `a` and `b` (in one frame): zero where they
+/// cross or touch within `tolerance`. `None` for a loop of other than lines and arcs, an
+/// empty or oversized loop, or a `tolerance` that is not positive and finite.
+pub fn loop_distance(a: &Loop2, b: &Loop2, tolerance: f64) -> Option<f64> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.loop_distance(a, b, tolerance),
     }
 }
 
@@ -386,6 +482,18 @@ mod tests {
         assert_eq!(rotation([0.0; 3], [0.0; 3], 1.0), Err(AffineRefused(words)));
         let words = ops::chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0).unwrap_err().to_string();
         assert_eq!(chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0), Err(AffineRefused(words)));
+        // a loop's exact area and a segment's point are solidcore's, its refusal in its words
+        let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 2.0), Vec2::new(0.0, 2.0)]);
+        let area = prism::loop_area(&square).unwrap();
+        assert_eq!(loop_signed_area(&square), Ok(SignedArea { value: area.value, bound: area.bound }));
+        assert_eq!(loop_signed_area(&square).unwrap().sign(), Some(true));
+        let bad = Loop2 { segs: vec![Seg2::Arc { center: c, radius: f64::NAN, start: 0.0, sweep: 1.0 }] };
+        let words = prism::loop_area(&bad).unwrap_err().to_string();
+        assert_eq!(loop_signed_area(&bad), Err(AffineRefused(words)));
+        let arc = Seg2::Arc { center: c, radius: 2.0, start: 0.0, sweep: std::f64::consts::PI };
+        assert_eq!(segment_point(&arc, 0.5), prism::segment_point(&arc, 0.5));
+        let cubic = Seg2::Cubic { p0: c, p1: s, p2: e, p3: Vec2::new(1.0, 1.0) };
+        assert_eq!(segment_point(&cubic, 0.25), prism::segment_point(&cubic, 0.25));
         // the axis queries' refusals keep their kinds
         let id = ops::translation([0.0; 3]).unwrap();
         let flat = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -398,5 +506,28 @@ mod tests {
             square_plane_offset(&id, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
             Ok(ops::square_plane_offset(&id, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]).unwrap())
         );
+    }
+
+    #[test]
+    fn routed_segment_crossings_and_loop_distance_are_solidcores() {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        assert_eq!(segment_crossings(&line((0.0, 0.0), (2.0, 2.0)), &line((0.0, 2.0), (2.0, 0.0))), vec![Vec2::new(1.0, 1.0)]);
+        assert!(segment_crossings(&line((0.0, 0.0), (1.0, 0.0)), &line((0.0, 1.0), (1.0, 1.0))).is_empty());
+        let square = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 1.0, 0.0), Vec2::new(x + 1.0, 1.0), Vec2::new(x, 1.0)]);
+        let gap = loop_distance(&square(0.0), &square(3.0), 1e-9).unwrap();
+        assert!((gap - 2.0).abs() < 1e-9, "{gap}");
+        assert_eq!(loop_distance(&square(0.0), &square(3.0), 1e-9), prism::loop_distance(&square(0.0), &square(3.0), 1e-9));
+        assert_eq!(loop_distance(&square(0.0), &square(3.0), 0.0), None);
+    }
+
+    #[test]
+    fn routed_unchecked_inverse_and_banded_solve_are_solidcores() {
+        let m = translation([1.0, 2.0, 3.0]).unwrap();
+        assert_eq!(inverse_unchecked(&m).unwrap(), solidcore_ops::affine::inverse_unchecked(&m).unwrap());
+        assert_eq!(inverse_unchecked(&m).unwrap(), inverse(&m).unwrap());
+        let rows = [0.0, 2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0, 0.0];
+        let x = solve_banded(3, 1, &rows, &[1.0, 0.0, 1.0], 1e-14).unwrap();
+        assert!(x.iter().all(|v| (v - 1.0).abs() < 1e-12), "{x:?}");
+        assert_eq!(solve_banded(2, 1, &[0.0, 1.0, 1.0, 1.0, 1.0, 0.0], &[1.0, 1.0], 1e-14), None);
     }
 }

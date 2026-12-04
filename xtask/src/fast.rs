@@ -136,7 +136,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     step("assets", crate::assets::run(root));
     step("lists", crate::lists::run(root, false));
     step("skills", crate::skills::run(root));
-    step("layers", crate::cmd_layers());
+    step("layers", crate::cmd_layers(o.base.as_deref()));
     step("ui-containers", crate::ui_containers::run(root));
     step("mesh-decisions", crate::mesh_decisions::run(root));
     let manifests = paths.iter().any(|p| p == "Cargo.lock" || p == "Cargo.toml" || (p.ends_with("/Cargo.toml") && !p.starts_with("solidcore/")));

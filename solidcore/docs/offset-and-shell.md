@@ -99,7 +99,14 @@ S1 of the construction (`offset/construction/sheets.rs`, `certified_offset`) app
 O = S + d n of a rational B-spline S by a bicubic B-spline G. G interpolates exact points of O at
 the Greville abscissae of its knots [11]: S's breakpoints, each interior one taken as many times
 as keeps G as smooth as n (a joint at multiplicity p is a crease unless `joint_meets` proves it
-tangent continuous), plus knots inserted where the bound is too large. With S = P / w and the
+tangent continuous), plus knots inserted where the bound is too large. A seam is a joint too:
+where S closes on itself (its last row of control points is its first, as a closed outline's
+sweep is) and `seam_meets` proves the joint between its last patches and its first tangent
+continuous, O is closed and tangent continuous across it, and G is made so (`close_seam`: its
+two ends take their mean point and their mean end derivative). Fitted independently, the two
+ends of G part by their interpolation errors; on a drafted closed outline (a seam kink of
+6.5e-7 rad) a shell's offset then left its seam open by about a micrometre, an open surface
+whose boundaries coincide, which a valid body may not hold. With S = P / w and the
 homogeneous tangents A_u = P_u w − P w_u, A_v, and D′ = G w − P, all exact Bernstein polynomials
 (`bernstein.rs`), the module bounds on every Bézier patch of the common refinement:
 - e = |G − S|² − d², from the coefficients of D′·D′ − d²w² over w²;
@@ -340,8 +347,8 @@ S3–S5 or change the existing refusal for exactly meeting planes.
 
 The executive also takes out a face whose offset is empty because its neighbours' offsets
 overtake it (a face eliminated by the offset, one of the changes of topology a shell meets
-[6]), for one shape so far
-(`offset_executive/empty_lens.rs`): a face of one loop of two edges (a lens, such as a notch's
+[6]), for two shapes so far.
+The first (`offset_executive/empty_lens.rs`) is a face of one loop of two edges (a lens, such as a notch's
 ceiling where it breaks out through a curved wall), each edge shared with one other face, its
 two vertices of those three faces only. Its offset is bounded by the two curves its neighbours'
 offsets cut on it, which meet at the offsets of its two vertices; where neither curve's trim
@@ -351,6 +358,28 @@ faces' extensions and the region between them is empty. The lens's offset faces 
 and its two edges' offsets on the neighbours mated across it, as a collapsed round's are: the
 neighbours' offsets meet directly where the lens was, the edges between them at its two
 vertices running on into each other along one curve.
+
+The second shape is a plane strip between two plane faces, a chamfer
+(`offset_executive/eliminated_strip.rs`): a plane face of one loop of four edges, two opposite
+edges of it (its rails) convex and on two plane faces N1 and N2 that both move and are not
+parallel, the three planes parallel to one direction. Its inset is the part of its plane between
+the lines its neighbours' insets cut on it, which move towards each other at a constant rate:
+the edge event of a straight skeleton's wavefront [14]. With unit outward normals
+n = a n1 + b n2, a and b both positive (n between n1 and n2: the ridge of N1 and N2 is outside
+the strip, as for a chamfer, not on the far side of the body, as for a base between two flanks
+leaning together), the ridge N1' ∩ N2' stands
+h(d) = a n1 · (o1 − o) + b n2 · (o2 − o) − d (a + b − 1) outside the strip's inset (o, o1, o2
+points of the three planes), and the strip is eliminated where h(d) is at most the body's
+tolerance, so that the cavity passes the strip's inset by no more than that: for a chamfer of c
+between faces at a right angle, from d = c / (2 − √2). It runs in an inset that extends its
+convex edges (a shell, an inward solid offset), not in a local operation or a rounded offset.
+This is decided from the three planes before any face is offset. The strip
+then joins the collapsed faces: it gets no offset face, its rails are mated across it as a
+collapsed round's tangent edges are, and its end edges are squeezed out, so N1' and N2' meet in
+the edge they would have had without the chamfer
+(`a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity`,
+`solidcore-ops/src/offset/tests.rs`). Between parallel faces (a rib's top) there is no such
+edge, and that event is the walls meeting across the rib.
 
 ### 5.2 Mitres and the reach, as they run today
 
@@ -396,8 +425,16 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   the curve passes through the neighbour's offset by more than the face's tolerance
   (`passes_through`): the curve's second-order model locates the deepest point, the depth is
   that point's height under the offset where it drops square onto it (the model's own value
-  where it falls past the offset's extension), and the contact rule reads it (`within_contact_tol`,
-  [booleans.md](booleans.md) §6). A boss overhanging its face's edge by the contact tolerance
+  where it falls past the offset's extension), and the contact rule reads it
+  (`within_contact_tol`, [booleans.md](booleans.md) §6). Where that point lies over the offset
+  by more than the tolerance, the curve is back through the offset before the model's deepest
+  point, as an offset edge crossing on a cubic is: the point is in no dip, and the model's depth
+  is of no use. The crossing then passes through only where a point of the curve between the
+  crossing and that point is measured under the offset by more than the tolerance
+  (`dips_past`: eight points in each of pieces that halve towards the crossing, until the
+  curve is within the tolerance of it). Without such a point it reads as a touch, as before;
+  that is no proof that no dip is there, a dip that falls between the points is not seen. A
+  boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
 - **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is
