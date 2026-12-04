@@ -274,4 +274,3 @@ fn main()->Result<(),Box<dyn Error>> {
     assert_eq!(s.doc.to_json(),frozen);
     Ok(())
 }
-

@@ -173,4 +173,3 @@ fn main()->Result<(),Box<dyn Error>> {
     fs::write(out.join("guards.json"),serde_json::to_vec(&guards)?)?;
     Ok(())
 }
-

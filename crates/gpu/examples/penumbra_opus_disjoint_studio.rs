@@ -88,4 +88,3 @@ fn main()->Result<(),Box<dyn Error>> {
     fs::write(out.join("study.json"),serde_json::to_vec_pretty(&json!({"source":source,"settings_source":"synthetic studio; original mesh and IOR/Beer; proxy off"}))?)?;
     Ok(())
 }
-

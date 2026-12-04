@@ -254,4 +254,3 @@ fn main()->Result<(),Box<dyn Error>> {
     fs::write(out.join("guards-and-sources.json"),serde_json::to_vec_pretty(&json!({"guards":guards,"source":source}))?)?;
     Ok(())
 }
-
