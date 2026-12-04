@@ -60,7 +60,7 @@ fn sync_inputs(d: &mut Dialog, has_cloud: bool) {
         form.mesh_draft = Some(d.inputs.remove(0));
         d.active = d.active.saturating_sub(1);
     } else if !has_cloud && d.inputs.len() == 3 {
-        d.inputs.insert(0, form.mesh_draft.take().unwrap_or_else(|| SelInput::new("Mesh occurrences", BODIES, true)));
+        d.inputs.insert(0, form.mesh_draft.take().unwrap_or_else(|| SelInput::new(MESH_OCCURRENCES, BODIES, true).follows_control()));
         d.active = 0;
     }
 }
@@ -99,7 +99,7 @@ fn build_dialog(target_cloud: Option<u64>) -> Dialog {
         ScanAlignForm { target_cloud, target_frame: "world".into(), flip_normal: false, flip_direction: false, mesh_draft: None, cached: None };
     let mut inputs = Vec::with_capacity(4);
     if target_cloud.is_none() {
-        inputs.push(SelInput::new("Mesh occurrences", BODIES, true));
+        inputs.push(SelInput::new(MESH_OCCURRENCES, BODIES, true).follows_control());
     }
     inputs.push(SelInput::new("Primary plane", PLANE_PICKS, true));
     inputs.push(SelInput::new("Direction", DIR_PICKS, true));
@@ -280,6 +280,9 @@ pub(crate) fn preview_cloud_transform(app: &SolveApp, cloud_id: u64) -> Option<M
 }
 
 /// Draw the `scan.align` dialog fields inside the standard dialog card.
+/// The meshes to align to, when the target is not a point cloud: under the Target row.
+const MESH_OCCURRENCES: &str = "Mesh occurrences";
+
 pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
     let Kind::ScanAlign(form_box) = &mut d.kind else { return };
 
@@ -301,7 +304,7 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
     let selected_idx = choices.iter().position(|(id, _)| *id == form_box.target_cloud).unwrap_or(choices.len().saturating_sub(1));
     let labels: Vec<&str> = choices.iter().map(|(_, s)| s.as_str()).collect();
     let mut picked = selected_idx;
-    host.show([Field::choice("scan_align_target", tr!("scan_align.target_label"), &mut picked, &labels)]);
+    host.show([Field::choice("scan_align_target", tr!("scan_align.target_label"), &mut picked, &labels).reveals(&[MESH_OCCURRENCES])]);
     if let Some((next_cloud, _)) = choices.get(picked)
         && *next_cloud != form_box.target_cloud
     {
