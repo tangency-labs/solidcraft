@@ -1369,7 +1369,12 @@ fn sample_path_lane(pixel: u32, lane: u32) -> vec4<f32> {
         // Closed-glass continuations set an excluded producing triangle; every
         // other launch (camera, opaque or thin-sheet surface) does not.
         let continued = ray_excluded != 0xffffffffu;
-        let hit = trace_precise(o,o_low,d,false,ray_excluded,ray_minimum,medium_count>0u);
+        // An opaque scene's path ray has no low origin, no exclusion and no medium: the ordered
+        // walk is then exactly trace_precise's (same origin, pad and candidate test), without the
+        // compensated candidate policies.
+        var hit: Hit;
+        if OPAQUE_SCENE { hit = trace_ordered_within(o,d,false,0xffffffffu,ray_minimum,false,FAR,-1.0); }
+        else { hit = trace_precise(o,o_low,d,false,ray_excluded,ray_minimum,medium_count>0u); }
         // The complete origin query exclusively owns primary classification.
         // Retain the established fallback for later opaque/thin surface launches.
         if !OPAQUE_SCENE && u.lighting.w>0.0 && bounce>0u && medium_count==0u && hit.triangle!=0xffffffffu {
