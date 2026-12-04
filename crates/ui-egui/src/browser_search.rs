@@ -293,10 +293,14 @@ pub(crate) fn refresh(app: &mut SolveApp) {
         app.tree.search.closed.clear();
         return;
     }
-    // Another text or other kinds is another search: the rows it closed open again, and what Hide
-    // others did belongs to the search before.
-    if search.hits.as_ref().is_none_or(|h| h.text != search.text || h.kinds != search.kinds) {
+    // Another text is another search: the rows it closed open again. Ticking other kinds only
+    // narrows or widens the list, so the rows the user closed stay closed (#26338). What Hide
+    // others did belongs to the search before either change.
+    let (retyped, refiltered) = search.hits.as_ref().map_or((true, true), |h| (h.text != search.text, h.kinds != search.kinds));
+    if retyped {
         app.tree.search.closed.clear();
+    }
+    if retyped || refiltered {
         app.tree.search.hid = None;
     }
     let (text, kinds) = (app.tree.search.text.clone(), app.tree.search.kinds.clone());

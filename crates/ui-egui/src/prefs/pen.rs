@@ -215,7 +215,7 @@ fn reports(app: &mut SolveApp, ui: &mut egui::Ui) {
         || none.clone(),
         |r| match r.phase {
             Phase::Leave | Phase::Cancel => tr!(app, "ui.pen_report_away").to_string(),
-            _ if r.buttons & (1 | 32) != 0 => tr!(app, "ui.pen_report_touching").to_string(),
+            _ if r.touching() => tr!(app, "ui.pen_report_touching").to_string(),
             _ => tr!(app, "ui.pen_report_hovering").to_string(),
         },
     );
@@ -280,7 +280,8 @@ mod tests {
         app.pointers.begin_frame(frame, &[]);
 
         let ctx = crate::fonts::test_context();
-        let output = ctx.run_ui(Default::default(), |ui| super::reports(&mut app, ui));
+        let mut output = ctx.run_ui(Default::default(), |ui| super::reports(&mut app, ui));
+        output.textures_delta.clear();
         let texts: Vec<_> = output
             .shapes
             .iter()
