@@ -2370,6 +2370,14 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 && let Some(r) = result.as_ref()
             {
                 interference_rows(app, host, r);
+                if let Some(text) = interference_csv(r) {
+                    let mut copy = false;
+                    host.show([Field::action("interference_copy", tr!("dialog.interference_copy_csv"), true, &mut copy)]);
+                    if copy {
+                        app.clipboard_text = Some(text);
+                        app.set_status(tr!("dialog.interference_csv_copied"), false);
+                    }
+                }
             }
         }
         Asm::SocketReach { diameter, length, flip, result, shown, of, asked, check } => {
@@ -2768,6 +2776,36 @@ fn overlap_meshes(st: &solidcraft_engine::doc::ModelState, r: &Value) -> Vec<Mes
     .into_iter()
     .filter_map(|m| m.ok().flatten())
     .collect()
+}
+
+/// The pairs an `inspect.clearance` reply lists, as CSV for a spreadsheet (#26225): the
+/// overlaps, then those closer than the clearance, then those not checked, in millimetres whatever
+/// the design shows. `None` when there are none.
+fn interference_csv(r: &Value) -> Option<String> {
+    use solidcraft_engine::doc::csv::quoted;
+    let number = |v: &Value| v.as_f64().map(|n| n.to_string()).unwrap_or_default();
+    let mut out = String::from("result,body_a,body_b,volume_mm3,distance_mm,x_mm,y_mm,z_mm,reason\n");
+    let mut rows = 0;
+    for (key, result, at) in [("overlaps", "interferes", "center"), ("near", "too close", "from"), ("unchecked", "not checked", "")] {
+        for hit in r[key].as_array().into_iter().flatten() {
+            let text = |k: &str| hit[k].as_str().unwrap_or_default().to_string();
+            let fields = [
+                result.to_string(),
+                text("a"),
+                text("b"),
+                number(&hit["volume_mm3"]),
+                number(&hit["distance_mm"]),
+                number(&hit[at][0]),
+                number(&hit[at][1]),
+                number(&hit[at][2]),
+                text("reason"),
+            ];
+            out.push_str(&fields.map(|f| quoted(&f)).join(","));
+            out.push('\n');
+            rows += 1;
+        }
+    }
+    (rows > 0).then_some(out)
 }
 
 fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {

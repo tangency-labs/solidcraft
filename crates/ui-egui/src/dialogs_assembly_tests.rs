@@ -5406,3 +5406,36 @@ fn joint_dialog_hover_shows_full_face_label_and_highlights_face() {
     h.frames(2);
     assert_eq!(h.app.dialog.as_ref().unwrap().list_hover, None);
 }
+
+/// #26225: the results copy as CSV, a name with a comma or a formula's start kept as text.
+#[test]
+fn interference_results_copy_as_csv() {
+    let r = json!({
+        "overlaps": [{"a": "Plate, top", "b": "=Pin", "volume_mm3": 8.5, "center": [1.0, 2.0, 3.0]}],
+        "near": [{"a": "A", "b": "B", "distance_mm": 0.25, "from": [4.0, 5.0, 6.0]}],
+        "unchecked": [{"a": "Scan", "b": null, "reason": "mesh body: not checked"}],
+    });
+    let text = interference_csv(&r).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{text}");
+    assert!(lines[1].starts_with(r#""interferes","Plate, top","'=Pin","8.5","","1","2","3""#), "{text}");
+    assert!(lines[2].starts_with(r#""too close","A","B","","0.25","4","5","6""#), "{text}");
+    assert!(lines[3].contains("mesh body: not checked"), "{text}");
+    assert!(interference_csv(&json!({"overlaps": [], "near": [], "unchecked": []})).is_none());
+}
+
+/// #26225: the window's own button, after a check that found an overlap.
+#[test]
+fn interference_window_copies_its_results() {
+    let mut h = crate::scenario::Harness::new();
+    for name in ["One", "Two"] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new","body_name":name})).unwrap();
+    }
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    h.step(&json!({"widget": "Copy as CSV"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Interference results copied as CSV"));
+}

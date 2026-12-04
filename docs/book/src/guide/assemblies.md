@@ -258,7 +258,7 @@ pairs whose meshes stay apart without intersecting them, intersects the rest in 
 returns after `budget_s` seconds (default 240) at most, listing the pairs it had no time for as
 not checked.
 
-Mesh bodies (STL, 3MF and OBJ imports) are not checked by either command: each is listed in
+In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and\nunchecked pairs on the clipboard, with volume, distance and location in millimetres.\n\nMesh bodies (STL, 3MF and OBJ imports) are not checked by either command: each is listed in
 `unchecked` as `{a: name, b: null, reason: "mesh body: not checked"}`, so `count: 0` or an empty
 `overlaps` is not mistaken for "no overlap" when a mesh body was in the design. A pair with an
 open body (a surface body or an open shell) that touches or lies inside the other body is listed
