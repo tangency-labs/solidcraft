@@ -144,6 +144,14 @@ pub(crate) fn explicit_open(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Popup>(popup_id())).is_some_and(|p| ctx.memory(|m| m.has_focus(p.editor)) && (p.explicit || p.every) && !p.dismissed)
 }
 
+/// Whether the focused editor currently has an open completion popup, and whether it is accepting
+/// the displayed selection on this frame (#24011).
+pub(crate) fn open_state(ctx: &egui::Context) -> (bool, bool) {
+    ctx.data(|d| d.get_temp::<Popup>(popup_id()))
+        .filter(|p| ctx.memory(|m| m.has_focus(p.editor)) && !p.dismissed)
+        .map_or((false, false), |p| (p.count > 0, p.accept))
+}
+
 /// Whether `editor`'s suggestions were drawn in the last frame.
 #[cfg(test)]
 pub(crate) fn showing(ctx: &egui::Context, editor: egui::Id) -> bool {
@@ -234,7 +242,9 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
     popup.count = list.len();
     popup.selected = popup.selected.min(list.len().saturating_sub(1));
     if list.is_empty() || popup.dismissed {
-        // Nothing drawn: a press where the rows were is not on one.
+        // Nothing drawn: a press where the rows were is not on one, and a stale accept must
+        // never carry over to a later repaint with a different list.
+        popup.accept = false;
         popup.rows.clear();
         ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
         return false;

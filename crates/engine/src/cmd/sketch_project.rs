@@ -272,6 +272,36 @@ fn axis_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
     }
 }
 
+/// Whether `component` has exactly one reachable placement path from the root (`0`).
+/// Walks ancestor occurrences instead of enumerating every placement in the design (#24011).
+fn is_singly_placed(doc: &Document, component: u64) -> bool {
+    fn count(doc: &Document, c: u64, depth: usize, seen: &mut Vec<u64>, steps: &mut usize) -> usize {
+        if c == 0 {
+            return 1;
+        }
+        if depth >= solidcraft_doc::MAX_PLACEMENT_DEPTH || seen.contains(&c) {
+            return 0;
+        }
+        if *steps >= 10_000 {
+            return 2;
+        }
+        *steps += 1;
+        seen.push(c);
+        let mut total = 0usize;
+        for o in &doc.occurrences {
+            if o.component == c {
+                total += count(doc, o.parent, depth + 1, seen, steps);
+                if total >= 2 {
+                    break;
+                }
+            }
+        }
+        seen.pop();
+        total
+    }
+    component != 0 && count(doc, component, 0, &mut Vec::new(), &mut 0) == 1
+}
+
 /// A body as the world shows it, by its world name ("Body1", "Body1 (A:2)"), or by its own name
 /// at the occurrence `path`: its own name, its component, its occurrence path and the transform
 /// from its frame to the world (with uncaptured moves, as the viewport shows it).
@@ -417,7 +447,7 @@ pub(super) fn pick(
             }
             // Preserve main's refresh of a singly placed part, including pending moves.
             // The root has no occurrence to move and retains its explicit root identity.
-            if found.component != 0 && doc.placements().iter().filter(|(component, ..)| *component == found.component).take(2).count() == 1 {
+            if is_singly_placed(doc, found.component) {
                 return Ok((src, None));
             }
             // The pick is in the sketch's frame (as `frames` put it there): into the body's own.
@@ -451,7 +481,7 @@ pub(super) fn pick(
                     Ok((legacy, None))
                 };
             }
-            if found.component != 0 && doc.placements().iter().filter(|(component, ..)| *component == found.component).take(2).count() == 1 {
+            if is_singly_placed(doc, found.component) {
                 return Ok((src, None));
             }
             Ok((src, Some(LinkPlacement { source: found.path, author, seen: None })))
@@ -775,7 +805,7 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     let bodies_only = !pierces
         && sk.wires.is_empty()
         && sk.wire_constraints.is_empty()
-        && sk.links.iter().all(|l| l.placement.is_some() || link_source_bodies_only(&l.source));
+        && sk.links.iter().all(|l| (l.placement.is_some() && l.sketch_placements.is_none()) || link_source_bodies_only(&l.source));
     let Ok(st) = state_for_sketch_scoped(s, &doc, id, &raw, &named, bodies_only) else {
         return vec!["lost face attachment; reattach explicitly".into()];
     };

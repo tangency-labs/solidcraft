@@ -25364,7 +25364,7 @@ fn eval_sketch(
     lost_names: crate::project::LostNames,
 ) -> Result<()> {
     let anchor = crate::face_anchor::plane_face_anchor(plane);
-    let named = sketch.linked_bodies();
+    let named: Vec<&str> = sketch.links.iter().filter(|l| !l.frozen).flat_map(|l| l.source.bodies()).collect();
     let link_bodies_known = |l: &solidcraft_sketch::Link| {
         link_reads_own_frames(l)
             || match &l.source {

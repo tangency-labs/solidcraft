@@ -1736,8 +1736,17 @@ fn cache_current(app: &SolveApp, ctx: &egui::Context) -> bool {
 /// so a cold cache still opens its popup on that very frame and never misses a next-frame `Tab`
 /// or `Enter` completion (#24011).
 pub(crate) fn publish_if_typing(app: &mut SolveApp, ctx: &egui::Context) {
+    let (popup_open, popup_accepting) = crate::expression_complete::open_state(ctx);
     if !cache_current(app, ctx) {
-        ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        if popup_accepting {
+            // Keep the displayed list through this frame so an accepted Tab/Enter applies the
+            // exact row the user saw; `publish_if_requested` refreshes it after the editor runs.
+            return;
+        } else if popup_open {
+            publish(app, ctx);
+        } else {
+            ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        }
     }
     if ctx.memory(|m| m.focused().is_none()) {
         return;
@@ -4493,14 +4502,18 @@ mod tests {
         h.settle();
         let _ = publish_count::take();
 
-        // Open Fillet (whose Radius box holds `2 mm`) and restore focus to it as a viewport pick does.
+        // Open Fillet (whose Radius box holds `2 mm`) and pick an edge via a real viewport click.
         h.step(&json!({"start": "solid.fillet"})).unwrap();
         h.settle();
-        if let Some(d) = h.app.dialog.as_mut() {
-            d.restore_value_focus = true;
-        }
+        h.step(&json!({"click": {"world": [20.0, 0.0, 20.0]}})).unwrap();
         h.frames(3);
-        assert_eq!(publish_count::take(), 0, "focusing a default numeric+unit Radius box (`2 mm`) must not rebuild parameter completions");
+        let picked = h.app.dialog.as_ref().map_or(0, |d| d.inputs.first().map_or(0, |i| i.items.len()));
+        assert_eq!(picked, 1, "viewport click must pick the top-front edge for Fillet");
+        assert_eq!(
+            publish_count::take(),
+            0,
+            "picking an edge for Fillet and focusing its default `2 mm` Radius box must not rebuild parameter completions"
+        );
 
         // Moving the caret inside an existing expression (`2 * i |` -> Left exposes `i`, which is
         // not a registered unit) on a cold cache must populate completions before dialogs run so
