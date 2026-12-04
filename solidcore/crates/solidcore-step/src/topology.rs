@@ -1850,6 +1850,38 @@ pub(crate) fn straight_spline(c: &BCurve, tol: f64) -> bool {
     })
 }
 
+/// An edge between two vertices that both lie past the same end of straight spline `curve`
+/// ([`straight_spline`]), read as a LINE through its points reads them: the whole spline, running
+/// the way the vertices go along its line. Both vertices project to that one end of the spline,
+/// so their parameters on it do not tell them apart; along the line they are apart, and the
+/// edge's gaps then read it as the segment between them, as a LINE's are. `None` when either
+/// vertex lies within the spline's span, or the two are one point along its line (a degenerate
+/// edge, refused as on a LINE).
+fn past_straight_spline(curve: &BCurve, ps: P3, pe: P3, same_sense: bool) -> R<Option<Mapped>> {
+    let Natural::Range(a, b) = curve.natural() else { return Ok(None) };
+    if !(a < b) {
+        return Ok(None);
+    }
+    let eval = CurveEval::new(curve).map_err(|e| e.to_string())?;
+    let (pa, pb) = (eval.point(a).ok_or("spline start")?, eval.point(b).ok_or("spline end")?);
+    let d = pb - pa;
+    let m2 = d.dot(d);
+    if !(m2 > 0.0) {
+        return Ok(None);
+    }
+    let m = m2.sqrt();
+    // Where along the spline's line a vertex lies: 0 at the spline's start, 1 at its end.
+    let param = |p: P3| (v3(p) - pa).dot(d) / m2;
+    let (ts, te) = (param(ps), param(pe));
+    let past = (ts <= 0.0 && te <= 0.0) || (ts >= 1.0 && te >= 1.0);
+    // Apart along the line by the measure an edge on a LINE is ([`map_edge`]).
+    if !past || !((te - ts).abs() * m > 1e-12 * (1.0 + ts.abs().max(te.abs()) * m)) {
+        return Ok(None);
+    }
+    let with_step = ts < te;
+    Ok(Some(Mapped { curve: curve.clone(), interval: [a, b], with_step, sense_mismatch: with_step != same_sense }))
+}
+
 /// A spline curve whose control polygon turns back on itself by no more than `tol`, with those
 /// steps taken out ([`unfold_line`]), and how many control points were moved; `None` when none
 /// was. Its ends stay where they are.
@@ -2136,7 +2168,16 @@ fn map_edge(curve: &Curve, ps: P3, pe: P3, same_sense: bool, closed: bool, full:
         // round face are in closed form.
         Curve::BSpline(b) => match circle_edge(b, ps, pe, same_sense, full) {
             Some(m) => Ok(m),
-            None => open_or_closed(map_bspline_curve(b)?, ps, pe, same_sense, closed, tol),
+            None => {
+                let curve = map_bspline_curve(b)?;
+                if !closed
+                    && straight_spline(&curve, tol)
+                    && let Some(m) = past_straight_spline(&curve, ps, pe, same_sense)?
+                {
+                    return Ok(m);
+                }
+                open_or_closed(curve, ps, pe, same_sense, closed, tol)
+            }
         },
         Curve::Polyline(points) => {
             if points.windows(2).any(|w| w.first() == w.get(1)) {

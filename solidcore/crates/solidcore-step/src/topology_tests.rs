@@ -137,9 +137,10 @@ struct BoxStyle {
     /// corner's own vertex, moved by the given distance along x (0 for the same point).
     dup_vertex: Option<f64>,
     /// The first edge (along y at x = lo, z = hi) written as a cubic B-spline whose poles run
-    /// `off` mm along -x from its vertices, its two inner poles a further `bow` mm along -x (a
-    /// straight line `off` from the edge when `bow` is 0).
-    spline_edge: Option<(f64, f64)>,
+    /// `off` mm along -x from the edge's line, its two inner poles a further `bow` mm along -x (a
+    /// straight line `off` from the edge when `bow` is 0), evenly from `from` to `to` along the
+    /// edge (0 at its start vertex, 1 at its end vertex: `[0, 1]` runs from vertex to vertex).
+    spline_edge: Option<(f64, f64, [f64; 2])>,
 }
 
 /// The box from `lo` to `hi`: its faces (outward normals) and its top and bottom faces'
@@ -188,12 +189,12 @@ fn box_faces(w: &mut W, lo: V, hi: V, style: BoxStyle, inner: &mut dyn FnMut(&mu
                             let v = w.add(format!("VECTOR('',#{d},1.)"));
                             let l = w.add(format!("LINE('',#{o},#{v})"));
                             w.add(format!("EDGE_CURVE('',#{va},#{vb},#{l},.F.)"))
-                        } else if let Some((off, bow)) = style.spline_edge.filter(|_| n == 0) {
+                        } else if let Some((off, bow, [from, to])) = style.spline_edge.filter(|_| n == 0) {
                             let (va, pa) = vs[key.0];
                             let (vb, pb) = vs[key.1];
                             let poles: Vec<u64> = (0..4)
                                 .map(|k| {
-                                    let t = f64::from(k) / 3.0;
+                                    let t = from + (to - from) * f64::from(k) / 3.0;
                                     let x = off + if k == 1 || k == 2 { bow } else { 0.0 };
                                     w.pt([pa[0] + t * (pb[0] - pa[0]) - x, pa[1] + t * (pb[1] - pa[1]), pa[2] + t * (pb[2] - pa[2])])
                                 })
@@ -3020,43 +3021,54 @@ fn edges_written_twice_on_one_curve_record_are_one_edge() {
 /// the edge was refused ("a vertex lies 0.75 mm off its curve"), both its faces were left out and
 /// the block came in open, while the same line written as a LINE is read as the segment between
 /// its vertices. The straight spline is read the same way: the block closes with its 6 faces and
-/// the volume 40 * 25 * 12 = 12000 mm^3. A spline that bows 0.5 mm further between the same ends
-/// is a curved edge, not a line, and a vertex that far off it is still refused.
+/// the volume 40 * 25 * 12 = 12000 mm^3, the box its six planes bound. So it does when the
+/// spline's span along its line is not the edge's: shorter, both vertices past its ends; past
+/// the same end, at either end, the spline written either way (both vertices then project to one
+/// end of the spline, which was refused as "a degenerate edge on a spline", while a LINE through
+/// the same points tells them apart). A spline that bows 0.5 mm further between the same ends is
+/// a curved edge, not a line: a vertex that far off it is still refused, and two vertices past
+/// one end of it are still a degenerate edge.
 #[test]
 fn a_straight_spline_edge_whose_vertices_lie_off_it_is_the_segment_between_them() {
-    let block = |bow: f64| {
+    let block = |bow: f64, span: [f64; 2]| {
         let mut w = W::default();
-        let style = BoxStyle { spline_edge: Some((0.75, bow)), ..BoxStyle::default() };
+        let style = BoxStyle { spline_edge: Some((0.75, bow, span)), ..BoxStyle::default() };
         let faces = box_faces(&mut w, [0.0; 3], [40.0, 25.0, 12.0], style, &mut |_, _| Vec::new());
         assert_eq!(w.s.matches("B_SPLINE_CURVE_WITH_KNOTS(").count(), 1);
         let shell = closed_shell(&mut w, &faces);
         let solid = w.add(format!("MANIFOLD_SOLID_BREP('block',#{shell})"));
         read_solids(&w.file_with_uncertainty(&[solid], 1e-5))
     };
-    let r = block(0.0);
-    assert!(r.failures.is_empty(), "{:?}", r.failures);
-    assert_eq!(r.solids.len(), 1);
-    let s = &r.solids[0];
-    assert!(!s.sheet, "{:?}", s.notes);
-    assert!(!s.notes.iter().any(|n| n.contains("left out") || n.contains("off its curve")), "{:?}", s.notes);
-    assert!(
-        s.notes.iter().any(|n| n == "1 straight B-spline edges whose vertices lie off their curve read as the segment between them"),
-        "{:?}",
-        s.notes
-    );
-    assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
-    solidcore_ops::record_check::validate(&s.brep).unwrap();
-    solidcore_ops::record_check::agreement(&s.brep).unwrap();
-    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
-    assert!(body.is_manifold_solid().unwrap());
-    let mass = body.mass_properties(1e-8).unwrap();
-    assert!((mass.volume - 12000.0).abs() < 1e-6 * 12000.0, "volume {} vs 12000", mass.volume);
+    // From vertex to vertex; shorter than the edge, a vertex past each end; past the end vertex's
+    // end of the spline, written from the start vertex's side and from the other; past its start.
+    for span in [[0.0, 1.0], [0.2, 0.8], [1.2, 1.6], [1.6, 1.2], [-0.6, -0.2]] {
+        let r = block(0.0, span);
+        assert!(r.failures.is_empty(), "{span:?}: {:?}", r.failures);
+        assert_eq!(r.solids.len(), 1, "{span:?}");
+        let s = &r.solids[0];
+        assert!(!s.sheet, "{span:?}: {:?}", s.notes);
+        assert!(!s.notes.iter().any(|n| n.contains("left out") || n.contains("off its curve")), "{span:?}: {:?}", s.notes);
+        assert!(
+            s.notes.iter().any(|n| n == "1 straight B-spline edges whose vertices lie off their curve read as the segment between them"),
+            "{span:?}: {:?}",
+            s.notes
+        );
+        assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8], "{span:?}");
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        solidcore_ops::record_check::agreement(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        assert!(body.is_manifold_solid().unwrap(), "{span:?}");
+        let mass = body.mass_properties(1e-8).unwrap();
+        assert!((mass.volume - 12000.0).abs() < 1e-6 * 12000.0, "{span:?}: volume {} vs 12000", mass.volume);
+    }
 
-    let r = block(0.5);
-    let said = |m: &str| r.failures.iter().any(|f| f.message.contains(m)) || r.solids.iter().any(|s| s.notes.iter().any(|n| n.contains(m)));
-    assert!(said("a vertex lies 0.75"), "{:?} {:?}", r.failures, r.solids.iter().map(|s| &s.notes).collect::<Vec<_>>());
-    assert!(!said("straight B-spline edges"));
-    assert!(r.solids.iter().all(|s| s.sheet || s.brep.faces.len() < 6));
+    for (span, refusal) in [([0.0, 1.0], "a vertex lies 0.75"), ([1.2, 1.6], "a degenerate edge on a spline")] {
+        let r = block(0.5, span);
+        let said = |m: &str| r.failures.iter().any(|f| f.message.contains(m)) || r.solids.iter().any(|s| s.notes.iter().any(|n| n.contains(m)));
+        assert!(said(refusal), "{span:?}: {:?} {:?}", r.failures, r.solids.iter().map(|s| &s.notes).collect::<Vec<_>>());
+        assert!(!said("straight B-spline edges"), "{span:?}");
+        assert!(r.solids.iter().all(|s| s.sheet || s.brep.faces.len() < 6), "{span:?}");
+    }
 }
 
 /// Two edges on the same vertices whose curves are different records are not merged, however
