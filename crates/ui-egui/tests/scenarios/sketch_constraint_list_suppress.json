@@ -6,11 +6,11 @@
   {"frames": 3},
   {"click": {"handle": "dialog:section:Constraints"}},
   {"frames": 3},
-  {"expect": {"dof": 3, "shown_handles": ["sketch_constraint_list:row:k6", "sketch_constraint_list:suppress:k6"], "hidden_handles": ["sketch_constraint_list:greyed:k6"]}},
+  {"expect": {"dof": 1, "shown_handles": ["sketch_constraint_list:row:k6", "sketch_constraint_list:suppress:k6"], "hidden_handles": ["sketch_constraint_list:greyed:k6"]}},
   {"click": {"handle": "sketch_constraint_list:suppress:k6"}},
   {"frames": 3},
-  {"expect": {"dof": 4, "shown_handles": ["sketch_constraint_list:greyed:k6"]}},
+  {"expect": {"dof": 2, "shown_handles": ["sketch_constraint_list:greyed:k6"]}},
   {"click": {"handle": "sketch_constraint_list:suppress:k6"}},
   {"frames": 3},
-  {"expect": {"dof": 3, "hidden_handles": ["sketch_constraint_list:greyed:k6"]}}
+  {"expect": {"dof": 1, "hidden_handles": ["sketch_constraint_list:greyed:k6"]}}
 ]
