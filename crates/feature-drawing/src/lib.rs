@@ -7,6 +7,7 @@ pub mod drawing_centre_mark;
 pub mod gdt_leader;
 pub mod ops;
 pub mod paper_gaps;
+pub mod polyline_thin;
 pub mod section_reach;
 pub mod stroke_runs;
 
