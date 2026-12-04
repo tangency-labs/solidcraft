@@ -1,5 +1,6 @@
 //! The offer to turn Pencil mode on, the first time a pen is used: people with a pen don't know the
-//! mode exists, and it is what lets the pen select while fingers move the view. It works like the
+//! mode exists. It enables finger navigation and palm rejection; pen selection works either way.
+//! It works like the
 //! 3D mouse's calibration offer (`space_mouse_offer`): one of the shared toasts, gone after
 //! `SHOW_SECONDS` unless pointed at, hidden for the run when a status or computing toast comes up.
 //! A pen has no identity to remember, so it is offered once, ever: its close (×) and its button
