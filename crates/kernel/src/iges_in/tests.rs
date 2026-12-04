@@ -200,7 +200,7 @@ fn an_arc_revolved_about_its_centre_is_a_cap_not_a_ball() {
 fn assembly_file(form: i64, scale: f64) -> String {
     let body = box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
     let text = iges_export_bodies(&[ExportBody { name: "Body1".into(), body: &body, color: None }], &StepHeader::default()).unwrap();
-    let f = parse(&text).unwrap();
+    let f = parse(text.as_bytes(), &utf8_field).unwrap();
     let mut ids: Vec<_> = f.des.keys().copied().collect();
     ids.sort_unstable();
     let solid = *ids.iter().find(|&&s| f.des[&s].typ == 186).unwrap();
@@ -248,6 +248,24 @@ fn assembly_file(form: i64, scale: f64) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn subfigure_name_split_inside_a_multibyte_character_keeps_its_member() {
+    // The placeholder's two bytes straddle columns 64 and 1 on successive parameter cards.
+    let prefix = "a".repeat(54);
+    let params = format!("0,59H{prefix}XX,;z,1,1");
+    let text = iges_file(&[(116, 0, "0.,0.,0.,0".into()), (308, 0, params)]);
+    let mut bytes = text.into_bytes();
+    let mut cards = bytes.split_mut(|b| *b == b'\n').filter(|line| line.get(64..73) == Some(b"       3P"));
+    let first = cards.next().unwrap();
+    assert_eq!(first[63], b'X');
+    first[63] = 0xc3;
+    let second = cards.next().unwrap();
+    assert_eq!(second[0], b'X');
+    second[0] = 0xa9;
+    let file = parse(&bytes, &utf8_field).unwrap();
+    assert_eq!(file.params[&3], ["308", "0", &format!("{prefix}é,;z"), "1", "1"]);
 }
 
 #[test]
@@ -549,6 +567,69 @@ fn bilinear_patch(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> (i64, i
     (128, 0, format!("1,1,1,1,0,0,1,0,0,0.,0.,1.,1.,0.,0.,1.,1.,1.,1.,1.,1.,{},{},{},{},0.,1.,0.,1.", fmt(a), fmt(b), fmt(d), fmt(c)))
 }
 
+/// Total surface area of every body of an import.
+fn imported_area(imp: &crate::StepImport) -> f64 {
+    imp.bodies.iter().map(|b| measure(&b.body).unwrap().area).sum()
+}
+
+/// A bare B-spline surface is a root unless another entity points at it. The patches here have
+/// degree and index 1, the DE number of the first patch: that integer is no pointer, and the first
+/// patch (at DE 1) is imported with the second, not dropped as "referenced".
+#[test]
+fn a_bare_surface_whose_de_number_is_another_surfaces_index_is_still_imported() {
+    let ents = vec![
+        bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
+        bilinear_patch([20.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, 10.0, 0.0], [20.0, 10.0, 0.0]),
+    ];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(rel(imported_area(&imp), 200.0) < 1e-6, "area {}", imported_area(&imp));
+}
+
+/// A curve (126) whose degree equals the DE number of a bare surface is no reference to it either.
+#[test]
+fn a_bare_surface_whose_de_number_is_a_curves_degree_is_still_imported() {
+    let ents = vec![
+        bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
+        (126, 0, "1,1,0,0,1,0,0.,0.,1.,1.,1.,1.,0.,0.,0.,10.,0.,0.,0.,1.,0.,0.,1".into()),
+    ];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(rel(imported_area(&imp), 100.0) < 1e-6, "area {}", imported_area(&imp));
+}
+
+/// A surface a trimmed surface (144) points at is part of that face, not a second one.
+#[test]
+fn a_surface_a_trimmed_surface_points_at_is_not_a_root() {
+    let mut ents: Vec<(i64, i64, String)> = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0])];
+    let outer = trim_loop(
+        &mut ents,
+        1,
+        &[[0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]],
+        &[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        &[],
+    );
+    ents.push((144, 0, format!("1,1,0,{outer}")));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(rel(imported_area(&imp), 100.0) < 1e-6, "area {}", imported_area(&imp));
+}
+
+/// A B-spline that is only the base of an offset surface (140, SURFACE in parameter 5) is not a
+/// root: it is not imported as an untrimmed face of its own.
+#[test]
+fn a_surface_an_offset_surface_points_at_is_not_a_root() {
+    let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (140, 0, "0,0,1,2,1".into())];
+    if let Ok(imp) = iges_import(&iges_file(&ents)) {
+        assert!(imported_area(&imp) < 1e-9, "the offset's base was imported: area {}", imported_area(&imp));
+    }
+}
+
+/// A root surface of a kind the reader cannot take on its own is named in a warning.
+#[test]
+fn a_root_surface_that_cannot_be_read_is_named_in_a_warning() {
+    let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (118, 1, "1,1,0,0,0".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{:?}", imp.warnings);
+}
+
 /// The box of `trimmed_surfaces_sew_into_a_solid` with some pieces of every trim curve written
 /// end to start (the first piece on half the faces): each face's loop still closes and the box
 /// is a solid.
@@ -683,4 +764,140 @@ fn iges_max_bytes_follows_set_max_bytes() {
     set_max_bytes(100);
     assert_eq!(max_bytes(), MAX_IGES_BYTES);
     set_max_bytes(initial);
+}
+
+/// An open sheet of `n` × `n` trimmed bilinear patches, 10 mm square in plan, lifted onto a
+/// shallow bowl so no patch is flat, sewn into one open body on import.
+pub(crate) fn patch_grid_sheet(n: usize) -> Body {
+    let corner = |i: usize, j: usize| -> [f64; 3] {
+        let (x, y) = (i as f64 * 10.0, j as f64 * 10.0);
+        [x, y, 0.002 * (x - 5.0 * n as f64).powi(2) + 0.001 * (y - 3.0 * n as f64).powi(2) + 0.0001 * x * y]
+    };
+    let mut ents: Vec<(i64, i64, String)> = Vec::new();
+    let mut faces = Vec::new();
+    let fmt = |p: [f64; 3]| format!("{:?},{:?},{:?}", p[0], p[1], p[2]);
+    for i in 0..n {
+        for j in 0..n {
+            let (a, b, c, d) = (corner(i, j), corner(i + 1, j), corner(i + 1, j + 1), corner(i, j + 1));
+            ents.push(bilinear_patch(a, b, c, d));
+            let s_de = 2 * ents.len() - 1;
+            let mut lines = Vec::new();
+            for (p0, p1) in [(a, b), (b, c), (c, d), (d, a)] {
+                ents.push((110, 0, format!("{},{}", fmt(p0), fmt(p1))));
+                lines.push(2 * ents.len() - 1);
+            }
+            ents.push((102, 0, format!("4,{}", lines.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))));
+            let comp = 2 * ents.len() - 1;
+            ents.push((142, 0, format!("0,{s_de},0,{comp},2")));
+            let cos = 2 * ents.len() - 1;
+            ents.push((144, 0, format!("{s_de},1,0,{cos}")));
+            faces.push(2 * ents.len() - 1);
+        }
+    }
+    let members = faces.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",");
+    ents.push((308, 0, format!("0,5HSheet,{},{members}", faces.len())));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    imp.bodies.into_iter().next().unwrap().body
+}
+
+/// A box exported as IGES with its Global section replaced by `global` (cut into 72-column cards).
+fn with_global(global: &str) -> String {
+    let box_text = iges_export_bodies(
+        &[ExportBody { name: "Box".into(), body: &box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap(), color: None }],
+        &StepHeader::default(),
+    )
+    .unwrap();
+    let cards: Vec<String> =
+        global.as_bytes().chunks(72).enumerate().map(|(k, c)| format!("{:<72}G{:>7}", String::from_utf8_lossy(c), k + 1)).collect();
+    let mut out = Vec::new();
+    let mut put = false;
+    for l in box_text.lines() {
+        if l.as_bytes().get(72) == Some(&b'G') {
+            if !std::mem::replace(&mut put, true) {
+                out.extend(cards.iter().cloned());
+            }
+        } else {
+            out.push(l.to_string());
+        }
+    }
+    out.join("\n") + "\n"
+}
+
+/// A Global section with `name` as its file name (field 4) and `units` as fields 13 to 15.
+fn global_with(name: &str, units: &str) -> String {
+    format!(",,8HSendProd,{name},5HSolid,3H1.0,32,38,6,308,15,6HRecvrr,{units},1,0.5,13H20260101.0000,1E-6,100.,4HAuth,3HOrg,11,0,;")
+}
+
+fn read_units(global: &str) -> (f64, Vec<String>) {
+    let f = parse(with_global(global).as_bytes(), &utf8_field).unwrap();
+    (f.unit, f.warnings)
+}
+
+/// A file name that claims more characters than it has used to swallow the fields after it,
+/// units flag and label included: a part in metres read 1000 times too small.
+#[test]
+fn a_short_hollerith_in_the_global_section_does_not_swallow_the_units() {
+    let text = with_global(&global_with("99Hshort_name.igs", "1.0,6,1HM"));
+    let f = parse(text.as_bytes(), &utf8_field).unwrap();
+    assert_eq!(f.unit, 1000.0, "{:?}", f.warnings);
+    let w = f.warnings.iter().find(|w| w.contains("field 4")).unwrap_or_else(|| panic!("{:?}", f.warnings));
+    assert!(w.contains("declares 99") && w.contains("has 14"), "{w}");
+    assert!(f.warnings.iter().any(|w| w.contains("1000 mm per unit")), "{:?}", f.warnings);
+    let imp = iges_import(&text).unwrap();
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 24.0e9) < 1e-6, "volume {}", m.volume);
+}
+
+/// A well-formed string may hold the delimiters, and the count is believed.
+#[test]
+fn a_well_formed_global_hollerith_with_a_comma_keeps_its_count() {
+    let g = global_with("11Ha,b;c,d.igs", "1.0,6,1HM");
+    let mut warnings = Vec::new();
+    let (_, _, fields) = global_fields(g.as_bytes(), &utf8_field, &mut warnings);
+    assert_eq!(fields[1], "a,b;c,d.igs");
+    assert_eq!(fields[2], "Solid");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (unit, w) = read_units(&g);
+    assert_eq!(unit, 1000.0);
+    assert!(!w.iter().any(|w| w.contains("field 4")), "{w:?}");
+}
+
+/// A hostile Global section of many short counted strings ahead of a long blank run is read
+/// only as far as the fields IGES defines: its scans and its warnings stay bounded.
+#[test]
+fn a_global_section_of_endless_short_strings_stops_after_its_fields() {
+    let g = format!(",,{}{}X;", "200000Ha,".repeat(20_000), " ".repeat(200_000));
+    let mut warnings = Vec::new();
+    let started = std::time::Instant::now();
+    let (_, _, fields) = global_fields(g.as_bytes(), &utf8_field, &mut warnings);
+    assert!(fields.len() <= 64, "{} fields", fields.len());
+    assert!(warnings.len() <= 64, "{} warnings", warnings.len());
+    assert!(started.elapsed().as_secs() < 5, "took {:?}", started.elapsed());
+}
+
+#[test]
+fn a_blank_unit_flag_takes_a_known_label_with_a_warning() {
+    for (label, mm) in [("2HMM", 1.0), ("1HM", 1000.0), ("2HIN", 25.4)] {
+        let (unit, w) = read_units(&global_with("4Hname", &format!("1.0,,{label}")));
+        assert_eq!(unit, mm, "{label}");
+        assert!(w.iter().any(|w| w.contains("flag is blank or invalid; using the label")), "{label}: {w:?}");
+    }
+    let (unit, w) = read_units(&global_with("4Hname", "1.0,,"));
+    assert_eq!(unit, 1.0);
+    assert!(w.iter().any(|w| w.contains("no usable unit")), "{w:?}");
+}
+
+/// The flag wins over a label that disagrees (as before); agreeing ones are not mentioned.
+#[test]
+fn a_unit_flag_and_label_that_disagree_keep_the_flag_and_warn() {
+    let (unit, w) = read_units(&global_with("4Hname", "1.0,2,1HM"));
+    assert_eq!(unit, 1.0);
+    assert!(w.iter().any(|w| w.contains("disagree")), "{w:?}");
+    let (unit, w) = read_units(&global_with("4Hname", "1.0,6,1HM"));
+    assert_eq!(unit, 1000.0);
+    assert!(!w.iter().any(|w| w.contains("disagree")), "{w:?}");
+    let (unit, w) = read_units(&global_with("4Hname", "2.0,2,2HMM"));
+    assert_eq!(unit, 1.0);
+    assert!(w.iter().any(|w| w.contains("model scale is 2")), "{w:?}");
 }

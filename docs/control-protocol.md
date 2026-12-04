@@ -404,6 +404,14 @@ the summary component, using explicit specimen newest metadata. The
 native menu and activate its footer. These specimens are not persistent engine
 results; actual production sources currently supply at most three Mode items.
 
+For tests of a lost graphics device, `ui.gpu_fixture {"action":"lose_device"}` reports the
+window's graphics device lost on the next frame, as a driver reset is reported. On SolidCraft's own
+window runner the app makes a new device and keeps the designs as they are; on eframe's runner it
+closes and starts again. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
+devices replaced this session), `software` (the session now draws on the software renderer),
+`preparing` (the 3D view's pipelines are still being built) and `drawing` (the view built its model
+scene and the pipelines took it).
+
 Toasts the user may close have a close (×) at their top right instead of a Close button, published
 as `toast:<name>:close`: `toast:status:close`, `toast:space_mouse_offer:close` and
 `toast:stand_up:close` (#7971). Those that go by themselves draw a thin ring around it that
@@ -541,6 +549,10 @@ answered within 60 seconds (3600 seconds for `engine.batch`) is replied to with
 `{"ok": false, "running": true, "error": "timeout: … is still running …"}`. The same 16 MiB line
 limit applies to the MCP server.
 
+A connection the app has no operating-system thread for (that process has reached its thread
+limit) is refused the same way, with `{"ok": false, "error": "no thread to serve this connection:
+try again"}`, its request unrun: send the call again later (#26214).
+
 A timed-out request has not failed: it is still running in the app, and a change still applies
 when it finishes (a long fillet, say), so don't simply send it again. The timeout's text says
 what it still does: a request that only reads (`ui.inspect`, `document.inspect`, an inspection
@@ -556,6 +568,13 @@ run, so nothing is queued to apply unseen behind it. `control.pending` belongs t
 connection: a new connection has nothing pending. The bridged MCP server does this itself
 ([mcp.md](mcp.md#long-running-requests)).
 
+When SolidCraft detects that a client has hung up, it releases the connection slot (#24359).
+Input that is still waiting to be read can delay detection. Closing only the sending side
+counts as hanging up. Keep both sides of the connection open until you read the reply.
+An ordinary request still runs after the client hangs up, and a change still applies, as after
+a timeout. `control.running` lists the request until the app answers it. Its reply is lost with
+the connection.
+
 `control.pending` answers only for its own connection, but both it and `control.running` add a
 `background` list while the app runs work no connection owns that holds others out: a plugin package
 job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archive or plugin),
@@ -563,8 +582,8 @@ job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archi
 install or removal then runs. `control.running` answers for the whole
 app, the same on every connection, at once (it never waits behind a running request, and a
 connection may ask it while it is `busy`): every request the app has been sent and has not
-answered yet, oldest first, from any connection, including a timed-out one whose connection has
-since closed:
+answered yet, oldest first, from any connection, including one whose connection has since
+closed:
 
 ```text
 {"id":1,"method":"control.running","token":"…"}
@@ -588,17 +607,27 @@ advertises the `plugin.tools` command. Clients query that command only when adve
 an absent or false flag means there are no plugin tools to list or call.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
+`assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
+`version` is the app's version, such as `"0.53.0"`, the one `solidcraft --version` prints; an app
+older than this field leaves it out.
 
 Any request's `params` may carry `allow_paths: ["/abs/folder", …]`: every file that request
 reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.recovery_*`'s
 `dir`, `ui.render`, `ui.screenshot`) must then lie inside one of those folders after `..` and
 symlinks are resolved, or the request fails with `… outside the folders this agent may use …`.
-The app adds its own recovery folder and, when it lies safely inside the home folder and not in
-a hidden folder, the open design's folder (whose hidden files stay out of reach). With
-`allow_paths`, `design_folders: ["/abs/folder", …]` (at most 16) names folders the agent opened
-or saved a design in; each counts on the open design folder's terms. The bridged
-MCP server sends its folders this way on every request ([mcp.md](mcp.md)). Without
-`allow_paths` file paths are not limited: a client holding the token can do what the user can.
+The app adds its own recovery folder. With `allow_paths`, `design_folders: ["/abs/folder", …]`
+(at most 16) names folders the agent opened or saved a design in; each counts on the open design
+folder's terms (hidden files stay out of reach). When `allow_open_design: true` is also sent (as a
+bridged MCP server started without any `--allow-path` does) or the request belongs to an in-app
+assistant turn, the app also adds the open design's folder when it lies safely inside the home or
+temporary folder and not in a hidden folder. Otherwise, while the active design's saved file lies
+outside the caller's folders, commands that read, edit, export, render, or replace the active
+design are refused (`… outside the folders this caller may use …`); `document.list`,
+`document.activate`, `mcp.options`, `engine.commands`, `doc.recovery_list`, and `doc.open` /
+`file.new` with `new_tab: true` remain available so the caller can switch to or open a design in
+its own folders. The bridged MCP server sends its folders this way on every request
+([mcp.md](mcp.md)). Without `allow_paths` file paths are not limited: a client holding the token
+can do what the user can.
 
 `engine.execute`, `engine.batch` and `engine.script` may carry `param_check: "off" | "warn" |
 "strict"` in their `params`: the commands of that request are checked against their typed
@@ -672,9 +701,9 @@ a menu (neither describes the open one).
 | `document.revision` | — | `{document_id, revision}`: the active design's id and a number that moves whenever the design changes, for programs that follow it ([Following the design](#following-the-design)) |
 | `document.selection` | — | `{selection}`: what the user has selected, as the block of text the chat's Attach selection sends (faces and edges with the names and indices the tools take, features and bodies by name, at most 64 items with the rest counted); `null` when nothing is selected. The MCP server adds it to every tool reply |
 | `control.subscribe` | — | `{document_id, revision}`, as `document.revision`; the connection is then sent a `design.changed` line whenever they change, and `design.opened`, `design.closed` and `design.saved` events when a design opens, closes or is saved ([Following the design](#following-the-design)) |
-| `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
+| `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), `timeline_folders` (including empty folders, each with `id`, `name`, `parent` as an ID or `null`, and direct `features` and `joints` as ID lists; omitted with `timeline: false`), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
 | `mcp.options` | — | `{"compact": bool}`: the output the MCP server bridged to this app should give its agents (Preferences › AI › Agents through MCP, `ui.prefs` `mcp_compact`, default false; [MCP](mcp.md#compact-output)) |
-| `document.export` | — | `{name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `revision` is the one `document.revision` answers for this state. Only reads |
+| `document.export` | — | `{document_id, name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `document_id` and `revision` are the ones `document.revision` answers for this state, so the reply says which design was read. Only reads |
 | `document.import` | `text`: a design's JSON; `name?`: the name it takes | `{name, features, errors, revision}`: replaces the active design with `text`, timeline and parameters as saved; it opens saved, with a new `document_id` and nothing to undo. It does not ask about unsaved changes in the design it replaces: that is the caller's to decide. A text that does not read changes nothing. Waits behind a file loading or a design change, and evaluates on the window thread in the frame it runs |
 | `document.saved` | `revision`: as `document.export` gave it | `{revision, dirty}`: the host saved the design at that revision, so it counts as saved from there. Refused when the design has changed since |
 
@@ -694,8 +723,8 @@ first, then sends the commands, then moves on:
 | --- | --- | --- |
 | `file.new` | `name?`, `new_tab?`: bool (default false) | `{name}`. With `new_tab: true` the design opens in a tab of its own, after the active one, and becomes active; the design that was open stays open as it was. The reply adds `document_id`, the new design's id. It always opens a tab, even where the active design is blank. Without `new_tab` the active design is replaced, as before |
 | `doc.open` | `path`, `new_tab?`: bool (default false), and its other parameters | The file opens in a tab of its own and becomes active, even where the active design is blank, which an ordinary open replaces. A file that is already open in a tab is shown instead, as for any open. Ask for the new design's id with `document.revision` once the reply has come. When the person at the window is in the middle of something (a dialog, a tool, a save prompt), the tab opens behind the active one and the active design does not change: `document.list` says which it is. A failed open opens no tab |
-| `document.list` | `{}` | `{documents: [{document_id, name, path, active, dirty}], active_document_id}`: the open designs in tab order, `path` null until the design is saved. Only reads |
-| `document.activate` | `document_id` (from `document.list`, `document.revision` or `file.new`) | `{document_id, name, path}`: shows that design's tab, so every later command acts on it. An id that no open design has is an error and changes nothing |
+| `document.list` | `{}` | `{documents: [{document_id, name, path, active, dirty}], active_document_id, start_page}`: the open designs in tab order, `path` null until the design is saved. `start_page` is true while the File / Start page covers the designs, so the active design is not on screen whatever the view commands do; `document.activate` with its id shows it. Only reads |
+| `document.activate` | `document_id` (from `document.list`, `document.revision` or `file.new`) | `{document_id, name, path}`: shows that design's tab, so every later command acts on it, and closes the File / Start page when it covers the designs (also for the design already active). An id that no open design has is an error and changes nothing |
 
 `document_id` is the id `document.revision` gives: it belongs to an open design, stays through saves
 and renames, and is new for every design started or opened. `file.new` without `new_tab` and
@@ -936,6 +965,37 @@ closes or is saved (#21184):
 - Nothing sends these events for autosave or recovery files, exports, `document.saved` (which
   writes no file), or quitting the app, which closes the connection instead.
 
+A client that keeps its own copy of the design can ask which features changed, so that it reads
+only those (#25222). It subscribes with `{"changes": true}`, and each of its `design.changed`
+lines then also carries `changes`:
+
+```text
+{"id":1,"method":"control.subscribe","params":{"changes":true},"token":"…"}
+→ {"id":1,"ok":true,"result":{"document_id":"18f3a0c2d4e5b6a7-1","revision":3}}
+{"event":"design.changed","params":{"document_id":"18f3a0c2d4e5b6a7-1","revision":4,"changes":{"since":3,"features":{"created":[{"id":12,"component":3}],"changed":[{"id":7,"component":0}],"deleted":[{"id":9,"component":3}]}}}}
+```
+
+- `since` is the revision the changes are counted from: the last one this connection was told
+  of.
+- `features` holds three lists: `created`, `changed` and `deleted`. Created and changed are in
+  timeline order, deleted in the order the features had. Read each named feature with
+  `timeline.inspect`.
+- Each entry is `{id, component}`. `component` is the id of the component the feature is in, 0
+  for the root. A deleted feature carries the component it was in.
+- A feature is changed when its definition changed, or a parameter value it reads. A feature
+  moved to another component is changed, and carries its new component. A feature that only
+  rebuilds, because a feature before it changed, is not listed. Neither is a feature that only
+  moved in the timeline, nor a move of the rollback marker.
+- A line may carry three empty lists: the design changed in a way no feature definition shows,
+  such as what is shown or hidden.
+- `features` is the only kind of change in `changes` for now. Later versions may add other kinds
+  beside it. A client must ignore a kind it does not know.
+- `changes` is null when the app does not know the changes: the line names another design (a
+  tab switched or a design opened), or the connection fell more than 64 revisions behind. The
+  client then reads the design again, for example with `document.export`.
+- An app older than this sends no `changes`, whatever the client asked. A connection that did
+  not ask gets the lines as before.
+
 ### Example: driving a hinge and reading its angle (#17909)
 
 A local tool can set a joint's value and read it back, including after someone moves the joint
@@ -1020,6 +1080,21 @@ drawing and answering while it runs:
   in the background. The agent can do the same for its own request with `control.cancel` (above).
 - `file.export` and `file.save_mesh` change nothing in the design. They run on a copy of the
   design as it was when they were asked for, and nothing waits behind them.
+- In the native desktop host, `engine.execute` (or `command`) of
+  `form.prototype.validate` runs the canonical read-only Form CAD checker on a prepared,
+  immutable source, independently of `agent_off_thread`. It copies no editing session,
+  preview mesh or history when the request arrives. A ready source is pinned immediately;
+  its answer may arrive after later edits, without changing them. If its source is still
+  preparing, the request waits and fails if that source or document changes before it can
+  be pinned. Preparation failures are reported, including when display fitting is disabled
+  or has failed. Explicit command tolerance remains independent of GUI fit settings.
+  At most four answer jobs run at once, with at most 256 Form checks awaiting preparation
+  or a free slot. Saturation and worker-start failure never run the check synchronously.
+  A cancelled chat receives one cancellation reply; its active check drains before its
+  slot is reused. Folder scope and parameter-check level/echo apply as for the command run
+  directly. Existing ingress file/design-switch barriers still apply.
+  In a native host, send this check as a separate `engine.execute` request.
+  Batches and scripts containing it are refused before their first step runs.
 - Batches with `timings` or `profile` still run on the window thread, so the times they report
   measure the real work.
 
@@ -1034,12 +1109,40 @@ for both a file and an SVG or DXF returned in the reply. Its operation can be ca
 the window or with `ui.operations`.
 
 Timeouts and `control.pending` work as described above. A slow command is still answered when it
-is done, from a later frame. With the preference off, commands run on the window thread, and the
-window waits for each one.
+is done, from a later frame. With the preference off, modelling commands run on the window
+thread; the native read-query exceptions above remain asynchronous. Headless hosts and browser
+programmatic calls keep direct command execution. The browser's interactive **Check Form CAD**
+action runs in a dedicated worker for bounded independent Forms. The desktop app supports
+checks that need the surrounding design or exceed the browser worker's limits.
 
 Product images use `render.preflight/start/status/cancel/export` through `engine.execute`.
 Keep the returned session-scoped job ID for subsequent calls; status does not block or
 render. See [render jobs](render-jobs.md) for capture, cancellation and export semantics.
+
+Form panel **Extrude Faces** and **Extrude Edges** actions interpret their distance
+as a displacement of the original evaluated cap or rim points, matching Shift-drag
+(`form.prototype.extrude_drag` with `surface: true`). They remain one-shot actions:
+native preparation runs on the existing Form command worker, then one qualified
+result creates one Undo checkpoint. No Apply/Cancel tool preview is opened. Failure
+or discarded work retains the source, selection and pivot; accepted work clears
+the selection as before. Programmatic `form.prototype.topology` extrusion and
+`form.prototype.extrude_drag` with omitted or false `surface` keep their raw-control
+semantics.
+
+`form.refined_weld` takes `features: [first, second]` and an optional
+`name`. Supply `edges: [[a,b],[c,d]]` to specify corresponding rim sides,
+or omit `edges` to match the only opening on each Form automatically.
+Both sources must be saved, independently editable
+refined Forms with one already coincident free rim each, in the same direct
+component frame. The command builds one qualified Stitch feature and keeps both
+upstream Form features. Each rim side must correspond to one complete native
+coedge. The joined body uses the first body's name and preserves both sources'
+qualified face names. Edit either source with `form.edit`. Finish refuses an
+edit that would break an active seam, including after the timeline marker.
+`form.refined_weld.remove` takes the seam `feature` ID, checks named downstream
+dependencies and restores the two source bodies. Each successful call is one
+document Undo action. Ordinary `surface.stitch` retains its existing behavior.
+
 
 While an interactive native file picker is open, `ui.inspect` reports `file_picker_busy: true`.
 Engine commands, `ui.file` and `ui.home` requests wait for its answer; window resizing,
@@ -1077,7 +1180,8 @@ It uses the design's units and length precision, independently of the view or sk
 Preferences → Graphics → **Show X/Y/Z distances** controls these extra lines and
 labels (default on, saved between runs). Set `ui.prefs {"measure_axis_distances": false}`
 to hide them while keeping the total distance and the dialog's ΔX/ΔY/ΔZ values. These
-overlays remain visible until Measure closes.
+overlays remain visible until Measure closes. While the pointer is on the ΔX, ΔY or ΔZ row
+of the dialog, only that axis's line and label are drawn beside the total distance.
 Overlay handles `measure:label:x`, `measure:label:y` and `measure:label:z` identify the extra
 labels; `prefs:measure_axis_distances` identifies the checkbox.
 A `ui.drag` from `measure:label` or one of the axis labels moves that label (screen offset, kept
@@ -1094,18 +1198,18 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 
 | Method | Params | Notes |
 |---|---|---|
-| `ui.inspect` | — | UI state, pending file picker (`file_picker_busy`; compatibility alias `file_dialog_open`, no path), what is hidden (`visibility`: bodies, origin and construction items, sketches, joints (`hidden_joints`, joint ids); set it with the `browser.visibility` command), viewport rect, camera, the active tool (its command id), the open dialog (`dialog`, below, or else the "Recover unsaved design?" prompt shown after an unclean exit as `{kind: "recover_unsaved", title, designs: [{id, name, path, features, saved_at, autosaved}], actions: ["recover", "discard", "later"]}`, answered with `ui.recover`), the windows open beside the model (`windows`, each named by what opens it: the `ui.start` command `parameters.change`, `document.metadata`, `sketch.inspect`, `assembly.bom` or `material.properties.validate`, or the `ui.help` item `about`, `updates`, `shortcuts`, `crashes`, `report`, or `messages`), what is under the pointer (`hover`, in the form of a selection item: `{"type": "edge", "body", "index", "mid", "point"}`, or null), the status line (`status`: text and whether it is an error), renderer, timings, what the GPU drew last frame (`draw`: `draw_calls`, `triangles`, `line_segments`, `supersampled`, and `gpu`: the GPU time of the view's own render passes in a recent frame, `{span_us, slowest, slowest_us, passes, each}` (the span from the first pass's start to the last one's end, the longest pass by its label and its time, how many passes had valid timestamps, and `each`: every pass asked to be timed in order as `{pass, us}`: `us` is the pass's share of the span, from the end of the passes before it (or its own start, if later) to its end, as a tiled GPU starts a pass before the one before it has finished; null where the device gave no valid timestamps for it, as when a driver merges the pass into the one before it), only while the frame-rate readout (`show_frame_rate`) is on and the device has timestamp queries, else null; `draw` is null without a GPU) and the graphics `adapter`, live preview (`active`, `busy`, `error`, `ms`, bodies it stands in for), and in the Drawing workspace the sheet page (`sheet_page`, null without a drawing open): `drawing`, `sheet`, `size_mm`, `zoom` (1 is 100 %, true size), `points_per_mm`, `true_size_points_per_mm`, `visible_mm` ([x0, y0, x1, y1] on paper), `sheet_colour`, `paper` and `ink` as shown, the scene's `generation`, each view's state (`views`: `view`, `status`, `out_of_date`, `words`), the views whose first lines are still being worked out and show Projecting… (`waiting_views`), `working`, what is under the pointer (`hover`: `object`, `kind`, `on_edge`, and `lit` when it is drawn in the accent colour, as a sketch shows what the pointer is over) and why the sheet is drawn coarser (`error`) |
+| `ui.inspect` | — | UI state, pending file picker (`file_picker_busy`; compatibility alias `file_dialog_open`, no path), what is hidden (`visibility`: bodies, origin and construction items, sketches, joints (`hidden_joints`, joint ids); set it with the `browser.visibility` command; and what is drawn below 100% opacity (`opacity`); set that with `browser.opacity`), viewport rect, camera, the active tool (its command id), the open dialog (`dialog`, below, or else the "Recover unsaved design?" prompt shown after an unclean exit as `{kind: "recover_unsaved", title, designs: [{id, name, path, features, saved_at, autosaved}], actions: ["recover", "discard", "later"]}`, answered with `ui.recover`), the windows open beside the model (`windows`, each named by what opens it: the `ui.start` command `parameters.change`, `document.metadata`, `sketch.inspect`, `assembly.bom` or `material.properties.validate`, or the `ui.help` item `about`, `updates`, `shortcuts`, `crashes`, `report`, or `messages`), what is under the pointer (`hover`, in the form of a selection item: `{"type": "edge", "body", "index", "mid", "point"}`, or null), the status line (`status`: text and whether it is an error), renderer, timings, what the GPU drew last frame (`draw`: `draw_calls`, `triangles`, `line_segments`, `supersampled`, and `gpu`: the GPU time of the view's own render passes in a recent frame, `{span_us, slowest, slowest_us, passes, each}` (the span from the first pass's start to the last one's end, the longest pass by its label and its time, how many passes had valid timestamps, and `each`: every pass asked to be timed in order as `{pass, us}`: `us` is the pass's share of the span, from the end of the passes before it (or its own start, if later) to its end, as a tiled GPU starts a pass before the one before it has finished; null where the device gave no valid timestamps for it, as when a driver merges the pass into the one before it), only while the frame-rate readout (`show_frame_rate`) is on and the device has timestamp queries, else null; `draw` is null without a GPU) and the graphics `adapter`, live preview (`active`, `busy`, `error`, `ms`, bodies it stands in for), and in the Drawing workspace the sheet page (`sheet_page`, null without a drawing open): `drawing`, `sheet`, `size_mm`, `zoom` (1 is 100 %, true size), `points_per_mm`, `true_size_points_per_mm`, `visible_mm` ([x0, y0, x1, y1] on paper), `sheet_colour`, `paper` and `ink` as shown, the scene's `generation`, each view's state (`views`: `view`, `status`, `out_of_date`, `words`), the views whose first lines are still being worked out and show Projecting… (`waiting_views`), `working`, what is under the pointer (`hover`: `object`, `kind`, `on_edge`, and `lit` when it is drawn in the accent colour, as a sketch shows what the pointer is over) and why the sheet is drawn coarser (`error`) |
 | `ui.set` | any `UiState` field (`tab`, `perspective`, `showGrid`, `dark`, `layout`, `pickMode` (the selection mode `select.mode` sets: `faces`, `bodies`, `features`, `parts`, `components` or `sketch`; the older flags are each about one mode: `pickComponents: true` sets `parts`, `pickBodies: true` sets `bodies` (components first), and `false` goes back to `faces` from its own mode; any other value is refused; a `pickMode` beside them wins), …), and the browser's view of the design, saved with it: `showOrigin` (the Origin folder's eye), `showSketches` (the design's Sketches folder, `c0/sketches` in `hiddenFolders`), `hiddenBodies`, `hiddenOrigin`, `hiddenSketches`, `shownSketches`, `hiddenJoints`, `hiddenFolders`, `hiddenProfiles`, `shownDims`, `lockedBodies` (whole lists; `browser.visibility` changes single items) | `dark: false` switches to the light theme; `layout: "floating"` (default) or `"compact"` (`"docked"` is also accepted) selects the transient shell layout without saving a preference. Scenarios use `{"call":"ui.set","params":{"layout":"docked"}}` |
 | `ui.view` | `view`: `front`, `back`, `top`, `bottom`, `left`, `right`, `iso`, `home`, `fit`; `animate` (bool, default false: snap) | `home` goes to the design's own Home view when it keeps one (`view.set_home`), else to the iso view framing the model. On the drawing sheet page: `fit` and `home` show the whole sheet, `actual_size` shows it at 100 % (true size); other views are refused |
 | `ui.camera` | `target?`: `[x, y, z]` (mm), `yaw?`, `pitch?`, `roll?` (radians), `distance?` (mm), `fov?`, `up?`; `fit?`: `true`, `false` or `[occurrence id or name…]` (`root`: the bodies outside every component) | the viewport's orbit camera: it looks at `target` from `distance` away; `yaw` 0 looks along +Y (from the front), `pitch` is the elevation (±π/2: straight down or up), `roll` turns the image. Fields given are set first (the others keep their values), then `fit` frames the listed occurrences (or everything), keeping the direction. The reply, passed back, sets the same view again, so a framing can be stored and replayed. `fov` is the angle the view is drawn with: 0 (parallel) with Perspective view off or while a sketch is open, else `perspective_fov`; in Render, the Render camera's own. `fov` and `up` follow the perspective setting (`ui.set`), its angle (`ui.prefs {perspective_fov}`) and the up axis preference (`ui.prefs`) and can't change here; a refused field changes nothing |
-| `ui.start` | `command`, `params?` | like a toolbar click: starts the sketch tool or dialog for the command. `params` sets what the dialog opens on, and nothing runs until OK: `joint.drive` takes `joint` (id or name; without it, the joint picked in the browser, else the first joint that moves; a rigid joint opens to say why it has nothing to drive, with an Edit Joint button, handle `drive:edit_joint`) and `values` (numbers in degrees or millimetres, or expressions); `motion.study` takes `study` (id or name), which opens that study to edit and chart; `plugin.edit` takes `plugin`, `entry` and stored `params`, opening the normal plugin form with those values and picks and returning `plugin_form: {plugin, entry}` (see `docs/plugins.md`). For ordinary dialog start parameters, a command that takes no params is refused before it starts; a start parameter the dialog doesn't take is refused and the dialog closes. For `plugin.edit`, malformed opening requests are refused, but invalid stored values inside `params`, including picks that no longer resolve, stay in the open form as field errors for correction and keep Apply disabled. Replies what it opened: `tool`, `dialog` and `windows` as `ui.inspect` gives them, `status` (where a command that starts nothing says why), and `pending: true` when the start waits for the history to compute and opens on a later frame |
+| `ui.start` | `command`, `params?` | like a toolbar click: starts the sketch tool or dialog for the command. `params` sets what the dialog opens on, and nothing runs until OK: `joint.drive` takes `joint` (id or name of a joint that can move; without it, the joint picked in the browser, else the first drivable joint — Drive Joints filters out rigid, suppressed, and fully constrained 0-DOF joints, and opening on one shows why it has nothing to drive, with an Edit Joint or Edit Constraint button on rigid or constrained joints, handle `drive:edit_joint`) and `values` (numbers in degrees or millimetres, or expressions); `motion.study` takes `study` (id or name), which opens that study to edit and chart; `plugin.edit` takes `plugin`, `entry` and stored `params`, opening the normal plugin form with those values and picks and returning `plugin_form: {plugin, entry}` (see `docs/plugins.md`). `solid.extrude` and `solid.revolve` take `sketch` (id or name): what Extrude and Revolve on the sketch's menu do, the sketch's regions picked and the sketch shown while the dialog is open, even when an earlier feature uses it. For ordinary dialog start parameters, a command that takes no params is refused before it starts; a start parameter the dialog doesn't take is refused and the dialog closes. For `plugin.edit`, malformed opening requests are refused, but invalid stored values inside `params`, including picks that no longer resolve, stay in the open form as field errors for correction and keep Apply disabled. Replies what it opened: `tool`, `dialog` and `windows` as `ui.inspect` gives them, `status` (where a command that starts nothing says why), and `pending: true` when the start waits for the history to compute and opens on a later frame |
 | `ui.click` | `x`, `y` (screen points), `button?`: left/right/middle, `shift?`, `ctrl?`, `double?` | real pointer input |
 | `ui.move` | `x`, `y`, `shift?`, `alt?`, `ctrl?`, `cmd?` | pointer movement without a button; modifiers apply until the next synthetic move/click; a move with omitted modifiers releases them. With `nav: "touchpad"`, Shift pans and Alt/Option orbits. |
 | `ui.drag` | `x0`, `y0`, `x1`, `y1`, `via?`, `button?`, `shift?`, `ctrl?`, `steps?`, `hold?`, `hold_end?` | press, move, release; `via` is a list of `[x, y]` points passed through on the way (`steps` moves to each); a left drag on the model is a box selection (left to right: window, right to left: crossing), or with `lassoSelect` on (`ui.set`, the SELECT panel's Lasso) a freehand lasso that takes what is wholly inside it; with OpenSCAD navigation, plain left-drag on empty space orbits, Shift+left-drag box-selects, and drags starting on sketch geometry edit it; `hold` keeps the button down that many frames first (a right press-and-hold opens the marking menu, releasing over a direction picks it), `hold_end` that many frames at the end (a sketch drag shows its snap) |
 | `ui.menu` | `x?`, `y?`, `target?`, `close?` | with a point: open a context menu there as a right-click would (the viewport's marking menu, a browser menu with `target: {"type": "body", "name"} \| {"type": "sketch", "id"} \| {"type": "component", "id"}`, or a History bar feature's with `{"type": "timeline", "feature": id}`; on a drawing's sheet, the sheet's menu on the view, dimension or note there: Edit, Delete, the tools, Undo and Redo); a target the design doesn't have is refused (`no body \`Name\``); without: the open menu (`radial` and `items`: id, label, shortcut, enabled, icon, placeholder, and `children` for a row that opens a flyout; blank icons on headings/separators have `placeholder: false`) |
 | `ui.icon_audit` | `reset?`, `stop?` | `reset: true` enables collection on the UI thread and clears previous requests; returns `{requested: [{name, master, placeholder}]}` sorted by requested id. Each read drains names collected since the previous read/reset. Collection stays enabled until `stop: true` (which returns pending names before disabling it). Includes aliases, variable/table ids and cached paints. |
 | `ui.menuPick` | `item`: id or label | runs an item of the open menu or of any of its flyouts, as clicking it does; a row that only opens a flyout is refused |
-| `ui.selectOther` | `x?`, `y?`, `pick?`, `add?`, `hover?`, `close?` | Select Other: with a point, list compatible hidden and visible geometry near the pointer by default (as holding the left button does; disable `select_other_hidden` for the original visible-only list); the popup fits the available window space and scrolls only for overflow; `pick`: select row `pick` (`add`: as Shift-click; with a dialog open, into its active input); `hover`: light a row up; without: the open list (`open`, `at`, `total`: everything under the cursor, `rows`: label, icon, sel, at most 20 per kind, nearest first) |
+| `ui.selectOther` | `x?`, `y?`, `pick?`, `add?`, `hover?`, `filter?`, `toggle_group?`, `close?` | Select Other: with a point, list compatible hidden and visible geometry near the pointer by default (as holding the left button does; disable `select_other_hidden` for the original visible-only list); the popup fits the available window space and scrolls only for overflow; `pick`: select row `pick` (`add`: as Shift-click; with a dialog open, into its active input); `hover`: light a row up; `filter`: category key (`"sketch"`, `"faces"`, `"edges"`, `"vertices"`, `"bodies"`, `"construction"`, or `"all"`/`null`); `toggle_group`: collapse/expand a tree group key; without: the open list (`open`, `at`, `total`, `filter`, `grouped`, `categories`, `visible_rows`, `groups`, `rows`) |
 | `ui.rename` | `text?`, `commit?` (default true) | finishes the rename box a Rename item opened; a refused name is the error and the box stays open |
 | `ui.selection` | | the selection, the open dialog's inputs, the hovered item, and the active sketch's drawn dimensions (`dimensions`: id and text centre, `dimension_selected`, `dimension_editing`), and finished sketches' dimensions shown in the model view (`shown_dimensions`: sketch, id and text centre; a double-click there edits the value) |
 | `ui.worldToScreen` | `points`: `[[x, y, z]…]` world points | their screen points |
@@ -1113,7 +1217,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.sketchToScreen` | `points`: `[[x, y]…]` in active-sketch coordinates | their screen points (null when behind the camera) |
 | `ui.dialogInput` | `index` | what clicking an input's Select chip does: picks go to that input |
 | `ui.at` | `world: [x,y,z]` \| `sketch: [x,y]` \| `plane: "XY"` \| `axis: "Z"` \| `dimension: "d1"` (its value text) \| `handle: "arrow"` (a manipulator handle, see `scenario::publish_handle`) | the screen point (a scenario step's target; see `crates/ui-egui/src/scenario.rs`) |
-| `ui.pick` | `pixels?: [[x,y]…]`, `rays?: [{origin, dir}…]`, `frame?: "window"\|"model"`, `width?`, `height?`, `edges?` (default true), `edge_px?` (default 6), `all?`, `include_ghosted?` | read-only geometry under each pixel or ray (#6304): one entry per input, `null` where nothing is hit — body, face index, exact world `point` and outward `normal`, `depth`, `occurrence`/`component` for placed parts, `edge`/`vertex` within `edge_px` of a pixel, `section_cap: true` and the `section_plane` (its id in `inspect.section`) on a cut face. `window` pixels are physical pixels of a window screenshot; `model` pixels are pixels of a `ui.render` of `width`×`height` (default 960×600), without needing a window screenshot. Both pixel frames require the app's control channel; they are unavailable through `solidcraft-cli mcp --headless`. As `view.pick` through `engine.execute`/`engine.batch` when connected to the app. Without the app (`solidcraft-cli exec`, `run`, `mcp --headless`) the engine's `view.pick` answers `rays` (and `all`) with the same fields, decided on the bodies' exact faces, edges and vertices (`edge`/`vertex` name the one a ray passes through), and refuses `pixels`. See `crates/ui-egui/src/view_pick.rs` and `crates/engine/src/cmd/view_pick.rs` |
+| `ui.pick` | `pixels?: [[x,y]…]`, `rays?: [{origin, dir}…]`, `frame?: "window"\|"model"`, `width?`, `height?`, `edges?` (default true), `edge_px?` (default 6), `all?`, `include_ghosted?`, `bodies?: [names]` | read-only geometry under each pixel or ray (#6304): one entry per input, `null` where nothing is hit — body, face index, exact world `point` and outward `normal`, `depth`, `occurrence`/`component` for placed parts, `edge`/`vertex` within `edge_px` of a pixel, `section_cap: true` and the `section_plane` (its id in `inspect.section`) on a cut face. `window` pixels are physical pixels of a window screenshot; `model` pixels are pixels of a `ui.render` of `width`×`height` (default 960×600), without needing a window screenshot. Both pixel frames require the app's control channel; they are unavailable through `solidcraft-cli mcp --headless`. As `view.pick` through `engine.execute`/`engine.batch` when connected to the app. Without the app (`solidcraft-cli exec`, `run`, `mcp --headless`) the engine's `view.pick` answers `rays` (and `all`) with the same fields, decided on the bodies' exact faces, edges and vertices (`edge`/`vertex` name the one a ray passes through), and refuses `pixels`. `bodies` picks among those bodies only, in the app and headless alike (a name that is no body is refused, `[]` meets none). See `crates/ui-egui/src/view_pick.rs` and `crates/engine/src/cmd/view_pick.rs` |
 | `ui.handles` | `prefix?` | the handles drawn last frame, `[{name, x, y}]`: toolbar buttons and drop-down items `toolbar:<command id>` (the button alone: `button:<command id>`; a drop-down row: `dropdown:<command id>`, highlighted `dropdown_hot:<command id>`, its ⋯ menu button `dropdown_more:<command id>`, a grid icon's pin `dropdown_pin:<command id>`; Customize Toolbar's check boxes `customize:<command id>`), ribbon tabs `tab:<name>` (MODEL, SURFACE, ASSEMBLE, INSERT, INSPECT, MANAGE, VIEW, SHEET METAL, WELDMENTS; contextual SKETCH; workspace RENDER), the toolbar menu button `ribbon:add_tab`, the hint when every tab is hidden `ribbon:tabs_hidden`, Preferences tab check boxes `prefs:toolbar_tab:<NAME>`, panel labels `panel:<tab>:<panel>` (also `ribbon:section:<TAB>:<SECTION>`), document overflow list `tab:overflow`, workspace column `ribbon:workspace`, command-search launcher `ribbon:search`, browser rows `row:<label>`, where each row's depth puts it `indent:<label>`, and fold arrows `fold:<label>` (a Section Analysis plane's row is `row:Section <id>` and its eye `eye:Section <id>`, by its `inspect.section` id, in every language), manipulator handles; signed-axis tips `axis_view:z`, `axis_view:-y`; the custom navigator's controls `navigator:control:home` (and other actions); Preferences navigator picker `prefs:navigator`, options `prefs:navigator:Signed axes` and `prefs:navigator:Custom`; in the Motion Study dialog, where the chart puts its first and last step `motion:chart_start` and `motion:chart_end`, the Check collisions button `motion:check` and each collision found `motion:collision:<n>`; with Placement handles on, the move marker of an open placement dialog `<tool>:position` and its ring `<tool>:rotate` (`rest`, `boss`, `snap_fit`, `emboss`; `primitive:position` for Box, Cylinder, Cone, Sphere, Torus and Coil, which have no ring); with `hole_moves` on, a Single hole's markers `hole:<n>` |
 | `ui.editFolder` | `folder` (id or name) | Edit Holes on a History folder that holds holes only: one Hole dialog, filled in from its first hole, whose OK gives every hole in the folder the fields changed there. Replies as `ui.start` does |
 | `ui.editFeature` | `feature` (id or name) | what double-clicking a timeline item does: rolls back to it and opens its dialog filled in (sketches open in sketch mode). Items without an edit dialog show a status message naming their kind and saying there is nothing to edit; no command palette opens. Replies as `ui.start` does, with `dialog: null` for these items and the restored history `marker` |
@@ -1121,7 +1225,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.key` | `key` (egui key name, `Enter`, `Escape`…), `cmd?`, `ctrl?`, `shift?`, `alt?`, `pressed?` | By default, press and release, then release modifiers. With `pressed: true` or `false`, send only that edge; modifiers remain as given. `cmd` retains the legacy primary-modifier alias unless `ctrl` is explicit: `cmd:true, ctrl:false` sends physical Command, and both true sends Control+Command. `ui.move` can change modifiers between edges. |
 | `ui.text` | `text` | typed text |
 | `ui.screenshot` | `path?` | PNG of the window (needs a presented frame: a minimised or fully covered window answers at once with `hidden: true` and an error; use `ui.render`) |
-| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render |
+| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render |
 | `ui.confirm` | `accept?`: bool | answers the Delete confirmation (shown when a delete takes other features with it or makes some fail); without `accept`, what it lists |
 | `ui.messages` | `clear?`: `true` (empty the list), `open?`: bool (show or hide the Messages window) | every status message of this run, oldest first (the last 200; a message repeated in a row is one entry with a `count`): `messages` `[{text, error, at, count}]` (`at` in ms since the Unix epoch), and whether the window is `open` (#2763) |
 | `ui.documents` | `action?`: `new`, `switch`, `close`, `close_all`, `close_others`, `duplicate` (opens a copy of tab `index`, or the shown one, right after it: "<name> copy", unsaved, same view; the tab menu's Duplicate, handle `tab_menu:ui.duplicateTab`), `move`, `quit`; `index?`; `from?`, `to?` (move); `save_indices?`: array of tab indices to tick in the grouped save prompt; `save_row?`, `discard_row?`: tab index to save or discard and close in that prompt; `force?` (close without asking); `ask?` (default true; `false` refuses a dirty `close` without opening a prompt); `answer?`: `save`, `dont_save`, `cancel` (answers "save changes?"); `open_elsewhere?`: `read_only`, `anyway`, `cancel` (answers "open elsewhere" for the first Open waiting); `changed_on_disk?`: `save_copy`, `overwrite`, `cancel` (answers "changed on disk" before a Save) | the open designs (tabs): names, unsaved flags, the drawing each has open (`drawing`: `{id, name}` or null), the active one, a pending "save changes?" prompt, `save_prompt` (null or rows with `index`, `name`, `path` (null if never saved), `selected`), whether a quit is asking, whether the active design is `read_only`, the Opens waiting for "open elsewhere" (`open_elsewhere`) and a waiting "changed on disk" (`changed_on_disk`) |
@@ -1145,6 +1249,35 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.resize` | `width`, `height` | |
 | `ui.library` | `open?` (bool), `size?`: `small`, `medium`, `large` or `list`, `folder?` (a folder or share path), `subfolder?` (one inside it), `insert?` (a listed part's name), `at?`: `[x, y, z]` mm | the parts library panel (also `view.parts_library` and the app bar's documents button, `|||`): shows or hides it, sets the card size (three, two or one across; `list` is names only), sets its folder, browses into a subfolder (folder, subfolder and size are kept in the preferences), inserts a part (a design as a linked component placed at `at`, a STEP or mesh file imported); returns `open`, `size`, `folder`, `shown` and the shown folder's `entries` (`name`, `kind`: folder / design / step / mesh, `path`) |
 | `app.quit` | `force?` (quit without asking about unsaved designs); `ask?` (default true; `false` refuses unsaved designs by name without opening a prompt). `ask: false, force: true` explicitly discards unsaved designs and their recovery copies; legacy `force: true` alone keeps recovery copies | `quitting` (the window closes), `asking` (a "save changes?" prompt is open) |
+
+For an active Form, `ui.inspect.forms_prototype.vertices` contains each visible editing
+handle's logical `index`, evaluated `world: [x, y, z]` in millimetres, and `screen: [x, y]`.
+The world and screen positions are captured together during the last viewport paint.
+Commands can complete before that paint; poll until the released extrusion is inactive
+and the CAD display and context are settled before measuring a finished gesture. These
+positions describe the evaluated editing handles; CAD fitting has its own tolerance checks.
+
+On desktop, `ui.inspect.forms_prototype.display.queued` means that the current
+preview is waiting for the native CAD-preview worker. `display.busy` includes
+both queued and running work. That worker remains bounded across editor resets:
+closing an editor discards its result without freeing the slot before its fit
+actually exits. A waiting editor schedules its latest source and tolerance when
+the slot becomes available.
+
+`ui.inspect.forms_prototype.transform_feedback` is `null` when no current drag
+readout is available. Otherwise it contains `semantics: "submitted-request"`,
+`request`, the frozen world-axis `basis`, `soft`, `phase`, and localized `text`.
+The request is `{kind: "move", delta_mm: [x,y,z]}` in world coordinates,
+`{kind: "rotate", axis: 0|1|2, angle_rad: number}` about that basis axis, or
+`{kind: "scale", factors: [x,y,z]}` along those basis axes. Phases are
+`requested` (queued extrusion), `fitting` (request accepted; CAD preview pending),
+and `accepted` (request accepted and its CAD preview ready). Values describe the
+submitted transform, not measured displacement: symmetry, pinned points and
+soft influence can alter the resulting point motion. Inspection reads the
+current qualified state without advancing work or changing the design; the
+published `forms_transform_feedback` viewport target and a screenshot establish
+that the readout was painted. Release, cancellation, refusal, stale source and
+the disabled preference suppress feedback when no active request remains.
 
 `dialog` (in `ui.inspect`, `ui.start` and `ui.editFeature`) is `null`, the recovery prompt
 described above, or the open feature dialog as an object that doesn't change with the form's internals:
@@ -1180,6 +1313,28 @@ API endpoint, to an agent with a model option, and to a legacy agent that listed
 leaves its previous model and adds a notice. `modelsNote` says why an endpoint's models could not be
 listed, or is `null`.
 
+### The Assistant bridge
+
+Six desktop-only methods let an external client (the MCP tools `assistant_list`, `assistant_read`,
+`assistant_send`, `assistant_stop`, `assistant_reset` and `assistant_wait`, a script) delegate small
+local work to the built-in Assistant of a design tab and read back what it did. They are the app's
+own methods: no engine command, so no plugin reaches them, and none is in the Assistant's gate, so
+it can never call them. There is no method to answer a question the Assistant asks: approvals stay
+in the window, under the permission mode and the organization's policy. Nothing here goes to a
+`design.changed` subscriber. With the Assistant off (Preferences → AI features) all six are refused.
+
+| Method | Params | Reply |
+| --- | --- | --- |
+| `assistant.list` | none | `tabs`: each with `document` (and `document_id`), `tab_id`, `title`, `path`, `active`, `connected`, `running`, `state`, `queued`, `waiting_approvals_count`, `revision`, `shared_session`; and `shared_session`. A tab whose design lies outside the request's `allow_paths` is left out. |
+| `assistant.read` | `document?` (a document id, tab id, path or title; the active tab when left out), `since?` (the first transcript item to return, by monotonic `index`), `limit?` (1 to 500, 100 by default), `summary_only?` (default false), `include_model_summary?` (default false) | the tab as `assistant.list` gives it, and `total`, `since`, `next`, `has_more`, `truncated` (true when items ahead of `since` were evicted from the transcript buffer), `items` (the transcript: user, agent, tool, plan, permission, approval, changes and notice items, long texts cut; with `summary_only: true`, only the latest assistant reply, error notices and pending approvals in the slice), `changes` (each turn's `summary` lines, `steps`, `features`, `undone`), `waiting_approvals`, `failures` (failed tool calls and error notices: `command`, `params`, `error`, `document_id`, `revision` now), `feature_errors` (`feature`, `name`, `error`, `error_code`), and when `include_model_summary: true`, `model` (`document_revision`, `bodies_count`, `features_count`, `failed_features`: `[{id, name, error}]`). Without `since`, the newest `limit` items. |
+| `assistant.send` | `prompt` (not empty, at most 100000 characters), `document?` | the tab as above and `status`: `started`, `queued` (behind a running turn), `waiting_for_agent` or `connecting` (the agent was started). The message box, its picks and the files on the next message are left alone. Refused while the person has messages waiting in that Assistant, while it needs a sign-in or its queue is full, when the agent cannot start (nothing is sent), and for a tab other than the active one when Preferences › Keep one chat across design tabs is on. A client must not send it twice for one prompt: the MCP server never retries it. |
+| `assistant.stop` | `document?` | the tab as above, `stopped` (a running turn was asked to stop, as Stop does) and `dropped_queued` (a prompt still waiting for the agent to start was taken back). The MCP server never retries it on a lost reply so a stale stop cannot cancel a later turn. |
+| `assistant.reset` | `document?`, `agent?` (configured agent id or display name) | stops any running turn, declines pending approvals and clears the tab's conversation, evicted cursor and queues to a fresh zero-context session (leaving the person's unsent composer draft, picks, attachments and the design geometry/undo history untouched); if `agent` is given, switches the tab's selected agent profile to it (refusing unknown names with the available list before mutating anything). Returns the tab info plus `reset: true` and `agent`. The MCP server never retries it on a lost reply. |
+| `assistant.wait` | `document?` (single tab; active tab when neither `document` nor `documents` is given), `documents?` (1 to 64 tabs, mutually exclusive with `document` and `since`), `since?` (single-tab transcript cursor), `timeout_ms?` (0 to 120000, default 30000), `limit?` (1 to 500, single-tab only), `summary_only?` (single-tab only, default false), `include_model_summary?` (default false) | waits without blocking the UI thread until a watched tab settles (idle, failed, exited, sign-in required, or paused awaiting approval), emits items past `since`, closes, or `timeout_ms` elapses. Single-tab returns the `assistant.read` snapshot (with `model` included automatically when settled or when `include_model_summary: true`) plus `timed_out`, `closed` and `awaiting_approval` (or `{timed_out: false, closed: true, document, document_id}` if the tab closed). Multi-tab returns `{timed_out, shared_session, tabs}` (each open row includes `model` when `include_model_summary: true`) as soon as any watched tab settles, asks for approval or closes. |
+
+A `document` that names no tab, or a tab outside the request's folders, is refused as `no Assistant
+tab matches …`, without naming the tab.
+
 ### `ui.prefs` settings
 
 - `library_open` (default false): show the parts library at the window's left; also available in Preferences → Layout → Panels and through the app bar's documents button (`|||`, Show/Hide parts library). It replaced the document browser (#8206): that browser's `show_document_browser`, `library_thumbnail_size` and saved `document_library` state are read past and no longer written.
@@ -1189,7 +1344,7 @@ listed, or is `null`.
 
 One setting per line, sorted by name. A change that adds a setting adds its own line in order, so two such changes only meet when their settings are neighbours.
 
-- `accent` (default `""`: the theme's own; `#rrggbb`: that accent over a theme that sets `accepts_accent`, for the accent, its soft tint, the selected row, chips, the primary action, the selection in the view and the File view's primary action; the tabs' own accents stay the theme's; any other theme ignores it and keeps the value; anything else is an error)
+- `accent` (retired: a `#rrggbb` is folded into the accent option of the theme in use as a Custom hue and vividness inside that theme's limits, `""` resets it; a theme that opted out or offers no Custom keeps its own colours; anything else is an error. Set the accent with `theme_options` instead: `{"theme_options": {"onyx": {"accent": 1}}}` picks a swatch by position, `{"accent": {"hue": 212, "vividness": 55}}` a Custom colour, and the reply's `theme_accent` is the resolved `#rrggbb`)
 - `angle_decimals`
 - `assembly_move_handles` (default true): explicit Assembly Move uses the permitted joint-motion handles; false keeps the previous Move panel.
 - `auto_operation` (default true: feature windows choose Join, New Body or Cut from what their material touches until one is picked; false: each keeps the operation it opens with, Extrude its own Join or Cut)
@@ -1229,6 +1384,9 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `extrude_start` (`fixed` (default: a new Extrude opens at 10 in the design's unit, as before), `last_used` (the distance of the last new extrude applied, not through-all or to-object extents; 10 until there is one), `custom` (`extrude_custom_distance`); editing an extrude keeps its own distance)
 - `fillet_legacy_radius` (default false: a new Solid Fillet opens at the radius the tool ships with, 2 mm, shown in the design's units ("0.07874 in" in an inch design); true: it opens at the number 2 read in the design's units ("2 in"), as before, #12418)
 - `forget_stand_up: true` (action: forget all remembered stand-up answers; also available beside the memory checkbox in Preferences › Design)
+- `forms_compact_editor` (Design, default false) puts sculpting tools first, keeps primitive setup and detailed CAD checks in collapsible sections, and shows only the active insertion tool's controls.
+- `forms_drag_feedback` (Design, default true): show the submitted snapped move, rotation angle or scale factors in the frozen gesture axes. Every phase labels these as request values; acceptance and CAD fitting status are separate. Symmetry, pinned constraints and soft weights can change individual point motion, so accepted requests are not measured cap or CAD displacement. False restores the previous viewport display.
+- `forms_preserve_selection` (Design, default false): enable to keep the selected entities and custom pivot when changing a Form selection filter. With the preference off, clicking a filter button clears the selection and pivot. The Form summary counts selected points, edges, faces and whole surfaces independently of the active filter.
 - `frame_rate_details` (default false: with the frame rate, a frame-time graph of the frames drawn with the triangles over it, a frame-time histogram and what the GPU drew; clicking the readout switches it)
 - `free_orbit_key` (`none` (default), `alt`, `ctrl`: holding this key when a mouse orbit drag starts makes that drag the other orbit style, free where the orbit is turntable and turntable where `free_orbit` is on, for the whole drag while `nav_drag_keeps_mode` is on (off: the keys held at each moment decide); a key the mouse mapping already needs for the orbit, such as Alt in the Maya mapping, does nothing; #20917)
 - `roll_key` (`none` (default), `alt`, `ctrl`: holding this key when a mouse orbit drag starts makes that drag roll the view about the line of sight through the orbit point, as far as the pointer goes around that point, like a dial, for the whole drag while `nav_drag_keeps_mode` is on; a key the mouse mapping already needs for the orbit does nothing; while it is the same key as `free_orbit_key`, the free-orbit key wins and this does nothing; #22691)
@@ -1241,7 +1399,9 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `history_in_browser` (default false): list each component’s features in the Browser and hide the separate History panel.
 - `history_sketches` (`in_order` (default), `under_feature`: vertical History lists a sketch under the first feature built from it, #6489. The bottom strip keeps creation order.)
 - `hole_group` (default false: the holes one Hole command makes, two or more, go into a feature folder in History, closed at first)
+- `hole_last` (default null: the settings of the last new Hole applied with `hole_remember` on, in a Hole preset's form, without geometry references; set by the app, kept when defaults are restored; a row this version can't read is dropped)
 - `hole_moves` (default false: a placed Single hole has a drag handle (`hole:<n>`), and a pick on a face that has a hole moves it there)
+- `hole_remember` (default false; a mode of the Hole tool, set in the Options of a new Hole's dialog, not on a Preferences page: a new Hole opens with `hole_last`, the type, sizes, extent and thread or clearance of the last new hole applied, never its picks; kept across restarts; settings that don't evaluate in the open design are left out)
 - `hole_several` (default false: a face takes several Single holes; a pick elsewhere on a face that has a hole adds another, and a pick on a hole takes it out)
 - `hole_snaps` (default false: a Single hole snaps to its face's middle and round edges' centres)
 - `home_fit_size` (0.1…1, default 1: how much of the view the model fills when Home, Fit, an opened design or a navigator view change frames it, with `navigator_fit` on or off; 1 fills the room between the panels, the compass and the navigation bar, as before; #10091)
@@ -1308,6 +1468,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `right_drag_orbits` (default true; false: a right drag the mouse preset would orbit leaves the camera alone, #6492)
 - `nav_button_map` (default `{}`: every button follows the mouse mapping): what dragging a button does, by `left`, `middle`, `right`, `extra1` (side back), `extra2` (side forward) or `button6` to `button16` (the further buttons of a mouse with many), as `orbit`, `pan`, `zoom` or `none`, after any keys held (`shift+`, `ctrl+`, `alt+`), e.g. `{"extra1": "orbit", "extra2": "shift+pan"}`. A mapped button replaces the preset's bindings for it; a plain click on a side button still goes Back
 - `save_prompt_one_at_a_time` (default false: closing several tabs or quitting with more than one unsaved design asks once, in one "Save changes to N designs?" list; true restores one "Save changes?" prompt per design, #11680)
+- `saved_model_compression` (`balanced` (default), `fastest` or `smallest`: how hard a save from the window compresses the saved model, Deflate level 6, 1 or 9; a save that gives `cache_level` keeps its own; nothing is shown on a save, #19988)
 - `scale_bar` (default false: a bar in the view's bottom left corner and the length it stands for, a round number in the design's units that changes with the zoom; in a perspective view the label says the length holds at the view's centre; the rect `view:scale_bar`; #375). Not in Preferences: the navigation bar's View menu turns it on and off (its row's handle `view:scale_bar_toggle`), and `view.scale_bar {enabled: bool}` sets the same preference.
 - `select_hidden_edges` (default false: v0.30.1 visible-only edge picking; true allows ordinary edge picks through faces in any visual style, including Fillet and Chamfer inputs; hidden bodies and section-clipped edges stay excluded)
 - `select_other_hidden` (default true: Select Other includes hidden geometry near the pointer; false restores the original visible-only list under the pointer)
@@ -1327,7 +1488,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `sketch_open_look_at` (default true: creating or editing a sketch turns the view to face it; false leaves the view as it is, and Look At faces the sketch when asked)
 - `sketch_recent_snap` (default false: while drawing, the cursor snaps where the horizontal guide of one recent circle or arc centre or straight-edge midpoint meets the vertical guide of another; a free coordinate, with no constraint and no construction geometry. Off: those guides stay visual and the cursor does not move. The references come from `sketch_tracking_guides`, #8694)
 - `sketch_snap_to_visible_grid` (default true: a point in a sketch snaps to the crossings of the lines the grid draws when the pointer means one, and to the finer lattice between them otherwise; false: the point snaps to the finer lattice only, as before, #7114)
-- `sketch_square_rectangles` (default false: Shift held while drawing a Two-Point or Center Rectangle prefers a line midpoint, as it always has. True: it makes the rectangle a square instead, the second corner going to the larger of the two distances from the first, and adds an Equal constraint between two sides so one dimension defines it, unless both a width and a height are typed, which then win; #18114)
+- `sketch_square_rectangles` (default false: Shift keeps its usual midpoint behavior. True: Shift makes Two-Point, Center, Rounded and 3-Point Rectangles square and adds an Equal constraint between adjacent straight sides. Two-Point and Rounded Rectangles use the larger cursor extent. Center Rectangles use twice the larger center-to-corner offset for their side length. 3-Point Rectangles keep the first edge and use an equal perpendicular side. For Two-Point, Center and Rounded Rectangles, a single width or height entered while Shift is held keeps the square after Shift is released. Two explicit sizes override the square action.)
 - `sketch_state_icons` (default true: a sketch's icon in History and the browser takes the colour of its solve state, `sketch` under constrained, `sketch_fixed` fully constrained, `error` while its constraints conflict, and its tooltip names the state; false: every sketch row's icon and tooltip as before, #7245)
 - `sketch_tab_always` (default false: the SKETCH tab stays in the ribbon right after MODEL while no sketch is open; a tool in its CREATE or REFERENCE section then opens Create Sketch, on the selected plane or planar face or else on the plane picked next, and starts in the new sketch, #7904)
 - `slicer_file_name` (string, default empty: Send to Slicer names its file after the design, followed by a code, as before; otherwise the name of the file Send to Slicer writes, with the placeholders of `export_name` replaced, #16440; [export file names](book/src/guide/files.md#export-file-names))
@@ -1529,7 +1690,9 @@ The axes navigator exposes this action beside Home. Preferences › Navigation c
 Turn Around button (`navigator_turn_around`, enabled by default).
 `fit: true` with a `direction` or a
 turn asks for the whole model to be framed from the new direction as well, as `home` does. The
-result contains `camera` and `fit`; UI callers apply the camera with their animation
+result contains `camera` and `fit`. A `direction` turns the view the shortest way, so a
+rolled view keeps how the screen is turned (squared to a quarter turn along an axis); an
+upright view, looking neither straight up nor down, stays upright. UI callers apply the camera with their animation
 preference, without editing the design. The Navigation preference `navigator_fit` (off by
 default) makes every view chosen on a view navigator frame the model this way:
 looking at its middle from the one distance that fits its bounding sphere, which Home then shares.

@@ -11,6 +11,31 @@ const MAX_COLUMNS: usize = 1024;
 /// Plain cell labels yield clicks to the opt-in selection layer. Explicit controls keep them.
 pub(super) const CELL_SELECTION: &str = "sc_table_cell_selection";
 
+/// Tag placed on compact table cells so inline cell controls match the tighter row height and inset.
+pub(super) const COMPACT_TABLE: &str = "sc_table_compact";
+
+pub(super) fn is_compact_cell(ui: &Ui) -> bool {
+    ui.stack().iter().any(|node| node.tags().contains(COMPACT_TABLE))
+}
+
+/// Control height inside a compact table row: `control_height - space_4`, leaving `space_2` above
+/// and below so editors and dropdowns stay unclipped and clear of adjacent row rules.
+pub(super) fn compact_cell_control_height() -> f32 {
+    let t = Tokens::get();
+    (t.control_height - t.space_4).max(t.font_label + t.space_8).min(t.control_height)
+}
+
+/// Control height inside a table cell: `row_height` in regular tables, [`compact_cell_control_height`] in compact ones.
+pub(super) fn cell_control_height(ui: &Ui) -> f32 {
+    if is_compact_cell(ui) { compact_cell_control_height() } else { row_height() }
+}
+
+/// Horizontal text inset inside a table cell: `form_inset` in regular tables, `space_6` in compact ones.
+pub(super) fn cell_inset(ui: &Ui) -> f32 {
+    let t = Tokens::get();
+    if is_compact_cell(ui) { t.space_6.min(t.form_inset) } else { t.form_inset }
+}
+
 /// Caller-owned cell coordinates. Row indices count data rows, excluding section bands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CellSelection {
@@ -164,13 +189,14 @@ pub struct Table<'a> {
     view_width: f32,
     selection: Option<SelectionPaint>,
     previous_row: Option<(egui::Rect, bool)>,
-    groups: usize,
+    has_groups: bool,
     group_has_rows: bool,
     cell_selection: Option<CellSelectionState<'a>>,
     cells: Vec<CellRecord>,
     cell_paint: Option<CellPaint>,
-    cell_rules: Vec<(egui::Painter, egui::layers::ShapeIdx, egui::Rect, egui::Stroke)>,
+    cell_rules: Vec<(egui::Painter, egui::layers::ShapeIdx, egui::Rect)>,
     cell_background: CellBackground,
+    density: TableDensity,
 }
 
 /// One reserved background slot for an entire contiguous selection, below all its cells.
@@ -207,11 +233,9 @@ fn table_sized<'a, R>(
     let t = Tokens::get();
     let columns = columns.get(..columns.len().min(MAX_COLUMNS)).unwrap_or_default();
     let mut reveal = None;
-    let output = egui::Frame::NONE
+    let output = super::CardSurface(t)
+        .frame()
         .outer_margin(egui::Margin::same(t.space_12 as i8))
-        .corner_radius(t.radius_lg)
-        .fill(t.table_fill())
-        .stroke(t.container_border(t.border))
         .show(ui, |ui| {
             egui::ScrollArea::new([!fitted, false])
                 .id_salt((if fitted { "table_fitted" } else { "table" }, id))
@@ -235,7 +259,7 @@ fn table_sized<'a, R>(
                         view_width: viewport.width(),
                         selection: None,
                         previous_row: None,
-                        groups: 0,
+                        has_groups: false,
                         group_has_rows: false,
                         cell_selection: None,
                         cells: Vec::new(),
@@ -246,6 +270,7 @@ fn table_sized<'a, R>(
                             slot: ui.painter().add(egui::Shape::Noop),
                             shapes: Vec::new(),
                         },
+                        density: TableDensity::Regular,
                     };
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if fitted {
@@ -274,6 +299,20 @@ fn table_sized<'a, R>(
 
 /// The narrowest a user can drag a column.
 const MANUAL_MIN_WIDTH: f32 = 24.0;
+
+/// Minimum card width, before flexible columns share extra space. Callers can omit
+/// low-priority columns until this fits, using the same sizing as the rendered table.
+pub fn table_min_width(ui: &Ui, columns: &[Column<'_>]) -> f32 {
+    let columns = columns.get(..columns.len().min(MAX_COLUMNS)).unwrap_or_default();
+    let t = Tokens::get();
+    let frame = egui::Frame::NONE.outer_margin(egui::Margin::same(t.space_12 as i8)).stroke(t.container_border(t.border));
+    content_width(&column_widths(ui, columns, 0.0, false)) + frame.total_margin().sum().x
+}
+
+fn content_width(widths: &[f32]) -> f32 {
+    let t = Tokens::get();
+    widths.iter().sum::<f32>() + t.space_8 * (widths.len().saturating_sub(1) + 2) as f32 + t.space_4 * 2.0
+}
 
 /// Each column's width in points for a table `available` points wide: dragged columns keep their
 /// width, fixed columns measure their heading and controls, and flexible columns share the rest by
@@ -365,6 +404,27 @@ impl<'a> Table<'a> {
         }
     }
 
+    /// Enable before adding rows for denser long lists: drops the extra `space_8` from row height
+    /// and matches cell padding. Regular tables keep [`TableDensity::Regular`] unless opted in.
+    pub fn compact(&mut self) {
+        self.density = TableDensity::Compact;
+    }
+
+    /// Set the table's row density (`Regular` or `Compact`). Call before adding rows.
+    pub fn density(&mut self, density: TableDensity) {
+        self.density = density;
+    }
+
+    /// Height of one data row in this table ([`table_row_height`] or [`compact_table_row_height`]).
+    pub fn row_height(&self) -> f32 {
+        self.density.row_height()
+    }
+
+    /// Whether this table uses compact rows.
+    pub fn is_compact(&self) -> bool {
+        self.density == TableDensity::Compact
+    }
+
     /// Enable before adding rows. Background cell targets are registered before their content,
     /// so buttons, editors and dropdowns win clicks. Opt in to editable tables only where this
     /// interaction is appropriate; selecting a cell does not start its editor. Plain cell text
@@ -391,12 +451,6 @@ impl<'a> Table<'a> {
             if response.clicked() || response.drag_started() {
                 selection.select((cell.row, cell.column), state.mode == SelectionMode::Range && modifiers.shift);
                 response.request_focus();
-                ui.memory_mut(|memory| {
-                    memory.set_focus_lock_filter(
-                        response.id,
-                        egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default() },
-                    )
-                });
             }
         }
         if state.mode == SelectionMode::Range
@@ -414,34 +468,21 @@ impl<'a> Table<'a> {
                 if input.consume_key(modifiers, egui::Key::Escape) {
                     selection.clear();
                 } else if self.rows > 0 && !self.columns.is_empty() {
-                    let (mut row, mut column) = selection.focus.unwrap_or((0, 0));
+                    let (row, column) = selection.focus.unwrap_or((0, 0));
                     if state.mode == SelectionMode::Range && (modifiers.ctrl || modifiers.command) && input.consume_key(modifiers, egui::Key::A) {
                         selection.anchor = Some((0, 0));
                         selection.focus = Some((self.rows - 1, self.columns.len() - 1));
                     } else {
-                        let moved = if input.consume_key(modifiers, egui::Key::ArrowLeft) {
-                            column = column.saturating_sub(1);
-                            true
-                        } else if input.consume_key(modifiers, egui::Key::ArrowRight) {
-                            column = column.saturating_add(1).min(self.columns.len() - 1);
-                            true
-                        } else if input.consume_key(modifiers, egui::Key::ArrowUp) {
-                            row = row.saturating_sub(1);
-                            true
-                        } else if input.consume_key(modifiers, egui::Key::ArrowDown) {
-                            row = row.saturating_add(1).min(self.rows - 1);
-                            true
-                        } else if input.consume_key(modifiers, egui::Key::Home) {
-                            column = 0;
-                            true
-                        } else if input.consume_key(modifiers, egui::Key::End) {
-                            column = self.columns.len() - 1;
-                            true
-                        } else {
-                            false
-                        };
-                        if moved {
-                            selection.select((row, column), state.mode == SelectionMode::Range && modifiers.shift);
+                        let moves = [
+                            (egui::Key::ArrowLeft, (row, column.saturating_sub(1))),
+                            (egui::Key::ArrowRight, (row, column.saturating_add(1).min(self.columns.len() - 1))),
+                            (egui::Key::ArrowUp, (row.saturating_sub(1), column)),
+                            (egui::Key::ArrowDown, (row.saturating_add(1).min(self.rows - 1), column)),
+                            (egui::Key::Home, (row, 0)),
+                            (egui::Key::End, (row, self.columns.len() - 1)),
+                        ];
+                        if let Some((_, cell)) = moves.into_iter().find(|(key, _)| input.consume_key(modifiers, *key)) {
+                            selection.select(cell, state.mode == SelectionMode::Range && modifiers.shift);
                         }
                     }
                 }
@@ -464,40 +505,24 @@ impl<'a> Table<'a> {
         solidcraft_ui_registry::publish_count(&format!("dialog:table:{}:selection:cells", self.id), count as f64);
         let t = Tokens::get();
         if block.is_positive() {
-            // The visual cell box includes four points around the content. The stroke stays
+            // The visual cell box includes padding around the content. The stroke stays
             // inside that box, leaving the text in place and clear of the focus ring.
-            block = block.expand(t.space_4);
+            let pad = if self.is_compact() { vec2(t.space_4, t.space_2) } else { vec2(t.space_4, t.space_4) };
+            block = block.expand2(pad);
             let ppp = ui.ctx().pixels_per_point().max(0.5);
             block.min = (block.min.to_vec2() * ppp).round().to_pos2() / ppp;
             block.max = (block.max.to_vec2() * ppp).round().to_pos2() / ppp;
             solidcraft_ui_registry::publish_rect(&format!("dialog:table:{}:selection", self.id), block);
             if let Some(paint) = &self.cell_paint {
-                let fill = if selection.single().is_some() { t.input_fill() } else { t.form_primary.gamma_multiply(0.15) };
-                paint.painter.set(paint.fill, egui::Shape::rect_filled(block, t.control_radius, fill));
-                paint.painter.set(
-                    paint.outline,
-                    egui::Shape::rect_stroke(block, t.control_radius, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside),
-                );
+                let card = super::CardSurface(t);
+                paint.painter.set(paint.fill, card.cell_selection(block));
+                paint.painter.set(paint.outline, card.focus(block, t.control_radius));
             }
         }
         // Split the ordinary row rules outside the selected columns. The single fill covers
         // every internal boundary; neither a hairline nor cell clipping can cut it in two.
-        for (painter, slot, row, stroke) in &self.cell_rules {
-            let y = row.top();
-            let line = |left, right| egui::Shape::line_segment([egui::pos2(left, y), egui::pos2(right, y)], *stroke);
-            let shapes = if block.is_positive() && y > block.top() && y < block.bottom() {
-                let mut shapes = Vec::new();
-                if row.left() < block.left() {
-                    shapes.push(line(row.left(), block.left().min(row.right())));
-                }
-                if row.right() > block.right() {
-                    shapes.push(line(block.right().max(row.left()), row.right()));
-                }
-                shapes
-            } else {
-                vec![line(row.left(), row.right())]
-            };
-            painter.set(*slot, egui::Shape::Vec(shapes));
+        for (painter, slot, row) in &self.cell_rules {
+            painter.set(*slot, super::CardSurface(t).rule(*row, block));
         }
     }
 
@@ -548,8 +573,7 @@ impl<'a> Table<'a> {
         let t = Tokens::get();
         let width = self.width();
         let (rect, _) = ui.allocate_exact_size(vec2(width, row_height() + t.space_6), egui::Sense::hover());
-        let radius = egui::CornerRadius { nw: t.radius_lg, ne: t.radius_lg, sw: 0, se: 0 };
-        ui.painter().rect_filled(rect, radius, t.text.gamma_multiply(0.08));
+        ui.painter().add(super::CardSurface(t).band(rect, true));
         let mut left = rect.left() + t.space_12;
         let first_left = left;
         let mut dividers = Vec::new();
@@ -575,7 +599,7 @@ impl<'a> Table<'a> {
             }
             left = at.right() + t.space_8;
         }
-        ui.painter().hline(rect.x_range(), rect.bottom(), t.tertiary_border(t.dialog_rule));
+        ui.painter().hline(rect.x_range(), rect.bottom(), super::CardSurface(t).rule_stroke());
         if let Some(key) = resize {
             for (index, x) in dividers {
                 self.column_divider(ui, key, index, x, rect);
@@ -621,8 +645,7 @@ impl<'a> Table<'a> {
     }
 
     fn width(&self) -> f32 {
-        let t = Tokens::get();
-        (self.widths.iter().sum::<f32>() + t.space_8 * (self.widths.len().saturating_sub(1) + 2) as f32 + t.space_4 * 2.0).max(self.min_width)
+        content_width(&self.widths).max(self.min_width)
     }
 
     fn is_empty(&self) -> bool {
@@ -636,31 +659,19 @@ impl<'a> Table<'a> {
         self.previous_row = None;
         self.group_has_rows |= count > 0;
         let t = Tokens::get();
-        let (rect, _) = ui.allocate_exact_size(vec2(self.width(), row_height() - t.space_2), egui::Sense::hover());
+        let group_height = if self.is_compact() { (row_height() - t.space_6).max(t.space_16 + t.space_4) } else { row_height() - t.space_2 };
+        let (rect, _) = ui.allocate_exact_size(vec2(self.width(), group_height), egui::Sense::hover());
         let mut response = ui.interact(rect, ui.scope_id().with((&self.id, "group", key)), egui::Sense::click());
         if response.clicked() {
             *open = !*open;
             response.mark_changed();
         }
-        if self.cell_selection.is_some() {
-            self.cell_background.shapes.push(egui::Shape::rect_filled(rect, 0, t.text.gamma_multiply(0.05)));
-        } else {
-            ui.painter().rect_filled(rect, 0, t.text.gamma_multiply(0.05));
+        self.background(ui.painter(), super::CardSurface(t).band(rect, false));
+        if self.has_groups {
+            self.rule(ui, rect);
         }
-        let rule = t.tertiary_border(t.dialog_rule);
-        if self.groups > 0 {
-            if self.cell_selection.is_some() {
-                self.cell_rules.push((ui.painter().clone(), ui.painter().add(egui::Shape::Noop), rect, rule));
-            } else {
-                ui.painter().hline(rect.x_range(), rect.top(), rule);
-            }
-        }
-        if self.cell_selection.is_some() {
-            self.cell_rules.push((ui.painter().clone(), ui.painter().add(egui::Shape::Noop), rect.translate(vec2(0.0, rect.height())), rule));
-        } else {
-            ui.painter().hline(rect.x_range(), rect.bottom(), rule);
-        }
-        self.groups = self.groups.saturating_add(1);
+        self.rule(ui, rect.translate(vec2(0.0, rect.height())));
+        self.has_groups = true;
 
         let icon = egui::Rect::from_center_size(rect.left_center() + vec2(t.space_12, 0.0), vec2(t.space_12, t.space_12));
         super::disclosure(ui.painter(), icon.center(), *open, t.form_dim);
@@ -679,15 +690,10 @@ impl<'a> Table<'a> {
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
         painter.galley(egui::pos2(left, rect.center().y - galley.size().y * 0.5), galley, t.form_dim);
         let pill = egui::Rect::from_min_size(egui::pos2(left + label_width + t.space_8, rect.center().y - t.space_8), vec2(count_width, t.space_16));
-        painter.rect_filled(pill, (t.space_16 * 0.5).round() as u8, t.text.gamma_multiply(0.13));
+        painter.rect_filled(pill, (t.space_16 * 0.5).round() as u8, t.selected_bg);
         painter.galley(crate::text::centred_in(&painter, &count_galley, pill.center()), count_galley, t.form_dim);
         if response.has_focus() {
-            painter.rect_stroke(
-                rect.shrink2(vec2(t.space_4, t.space_2 * 0.5)),
-                t.radius_md,
-                egui::Stroke::new(1.5, t.form_primary),
-                egui::StrokeKind::Inside,
-            );
+            painter.add(super::CardSurface(t).focus(rect.shrink2(vec2(t.space_4, t.space_2 * 0.5)), t.radius_md));
         }
         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), *open, label));
         ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(*open));
@@ -697,12 +703,27 @@ impl<'a> Table<'a> {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
+    fn background(&mut self, painter: &egui::Painter, shape: egui::Shape) {
+        if self.cell_selection.is_some() {
+            self.cell_background.shapes.push(shape);
+        } else {
+            painter.add(shape);
+        }
+    }
+
+    fn rule(&mut self, ui: &Ui, row: egui::Rect) {
+        if self.cell_selection.is_some() {
+            self.cell_rules.push((ui.painter().clone(), ui.painter().add(egui::Shape::Noop), row));
+        } else {
+            ui.painter().add(super::CardSurface(Tokens::get()).rule(row, egui::Rect::NOTHING));
+        }
+    }
+
     fn finish_selection(&mut self) {
         if let Some(selection) = self.selection.take() {
             let t = Tokens::get();
             let rect = selection.rect;
-            let fill = if selection.hovered { t.selected_bg.lerp_to_gamma(t.form_primary, 0.08) } else { t.selected_bg };
-            let shape = egui::Shape::rect_filled(rect, t.radius_md, fill);
+            let shape = super::CardSurface(t).selection(rect, selection.hovered);
             if self.cell_selection.is_some() {
                 self.cell_background.shapes.push(shape);
             } else {
@@ -732,7 +753,7 @@ impl<'a> Table<'a> {
         if count > 0 {
             self.finish_selection();
             self.previous_row = None;
-            ui.allocate_space(vec2(0.0, super::table_row_height() * count as f32));
+            ui.allocate_space(vec2(0.0, self.row_height() * count as f32));
             self.rows = self.rows.saturating_add(count);
         }
     }
@@ -747,7 +768,8 @@ impl<'a> Table<'a> {
             super::text(ui, &self.empty, super::Text::Note(&self.id));
             self.empty_shown = true;
         }
-        let size = vec2(self.width(), row_height() - t.space_4);
+        let prompt_height = if self.is_compact() { (row_height() - t.space_6).max(t.font_label + t.space_8) } else { row_height() - t.space_4 };
+        let size = vec2(self.width(), prompt_height);
         let (rect, response) = if self.frozen_count() == 0 {
             ui.allocate_exact_size(size, egui::Sense::click())
         } else {
@@ -766,7 +788,7 @@ impl<'a> Table<'a> {
 
     fn row_content(&mut self, ui: &mut Ui, key: &str, selected: bool, force: bool, add: impl FnOnce(&mut TableRow<'_>)) -> Response {
         let t = Tokens::get();
-        let (allocation, _) = ui.allocate_exact_size(vec2(self.width(), super::table_row_height()), egui::Sense::hover());
+        let (allocation, _) = ui.allocate_exact_size(vec2(self.width(), self.row_height()), egui::Sense::hover());
         let rect = allocation.shrink2(vec2(t.space_4, 0.0));
         let response = ui.interact(rect, ui.scope_id().with((&self.id, key)), egui::Sense::click());
         let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
@@ -774,20 +796,11 @@ impl<'a> Table<'a> {
         if !selected || !adjacent {
             self.finish_selection();
         }
-        if let Some((previous, was_selected)) = self.previous_row
+        if let Some((_, was_selected)) = self.previous_row
             && adjacent
             && !(selected && was_selected)
         {
-            if self.cell_selection.is_some() {
-                self.cell_rules.push((
-                    ui.painter().clone(),
-                    ui.painter().add(egui::Shape::Noop),
-                    rect,
-                    t.tertiary_border(t.dialog_rule.gamma_multiply(0.5)),
-                ));
-            } else {
-                ui.painter().hline(rect.x_range(), previous.bottom(), t.tertiary_border(t.dialog_rule.gamma_multiply(0.5)));
-            }
+            self.rule(ui, rect);
         }
         self.previous_row = Some((rect, selected));
         if selected {
@@ -849,15 +862,11 @@ impl<'a> Table<'a> {
             return response;
         }
         if !selected && hovered {
-            let shape = egui::Shape::rect_filled(rect, t.radius_md, t.text.gamma_multiply(0.06));
-            if self.cell_selection.is_some() {
-                self.cell_background.shapes.push(shape);
-            } else {
-                ui.painter().add(shape);
-            }
+            self.background(ui.painter(), egui::Shape::rect_filled(rect, t.radius_md, t.hover));
         }
         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, key));
         solidcraft_ui_registry::publish_rect(&format!("dialog:table:{}:{key}", self.id), rect);
+        let compact = self.is_compact();
         ui.push_id((&self.id, key), |ui| {
             add(&mut TableRow {
                 ui,
@@ -869,11 +878,12 @@ impl<'a> Table<'a> {
                 left,
                 id: format!("dialog:table:{}:{key}", self.id),
                 selectable: self.cell_selection.is_some(),
+                compact,
             });
         });
         ui.advance_cursor_after_rect(allocation);
         if response.has_focus() {
-            ui.painter().rect_stroke(rect, t.radius_md, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
+            ui.painter().add(super::CardSurface(t).focus(rect, t.radius_md));
         }
         response
     }
@@ -889,6 +899,7 @@ pub struct TableRow<'a> {
     left: f32,
     id: String,
     selectable: bool,
+    compact: bool,
 }
 
 impl TableRow<'_> {
@@ -905,6 +916,10 @@ impl TableRow<'_> {
         if self.selectable {
             stack = stack.with_tag(CELL_SELECTION);
         }
+        if self.compact {
+            stack = stack.with_tag(COMPACT_TABLE);
+        }
+        let compact = self.compact;
         self.ui
             .scope_builder(
                 egui::UiBuilder::new()
@@ -932,6 +947,10 @@ impl TableRow<'_> {
                         state.expansion = 0.0;
                     }
                     ui.spacing_mut().text_edit_width = width;
+                    if compact {
+                        ui.spacing_mut().interact_size.y = compact_cell_control_height();
+                        ui.spacing_mut().button_padding = vec2(t.space_6, t.space_2);
+                    }
                     add(ui)
                 },
             )
@@ -942,7 +961,7 @@ impl TableRow<'_> {
 /// Clipped row name beside compact actions. Tokens: control_height and scope font/spacing.
 pub fn label_actions(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui)) {
     let width = dimension(ui.available_width());
-    ui.allocate_ui_with_layout(vec2(width * LABEL_ACTIONS_SHARE, row_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(width * LABEL_ACTIONS_SHARE, cell_control_height(ui)), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         super::text(ui, text, super::Text::Cell);
     });
     add(ui);
@@ -1077,7 +1096,8 @@ pub fn removable_header(ui: &mut Ui, label: &str) -> bool {
 /// Icon-only row delete. The old Actions handles remain aliases for the bin target.
 pub fn bin_button(ui: &mut Ui, tooltip: &str) -> Response {
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), egui::Sense::hover());
+    let size = cell_control_height(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
     let response = super::actions::icon_button_colored(ui, rect, "delete", tooltip, Some(t.form_error));
     for (row, label) in
         [("Actions", "Delete"), ("Actions", "×"), (super::layout::label(ui), solidcraft_ui_text::tr_label("Delete")), (super::layout::label(ui), "×")]

@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     CanvasCalibrateParams, CanvasCalibrated, CanvasDecalParams, CanvasDeleteParams, CanvasDeleted, CanvasEditParams, CanvasEdited,
@@ -36,7 +37,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CanvasCalibrateParams>(), &["a", "b", "canvas", "distance"]);
     assert_keys(input_schema_for::<CanvasStraightenParams>(), &["a", "angle", "b", "canvas"]);
     assert_keys(input_schema_for::<CanvasDeleteParams>(), &["canvas"]);
-    assert_keys(input_schema_for::<CanvasToSketchParams>(), &["at", "canvas", "name", "tolerance"]);
+    assert_keys(input_schema_for::<CanvasToSketchParams>(), &["at", "canvas", "name", "regions", "tolerance"]);
 }
 
 /// Strict gives the handlers' messages for the calls they refuse for a key (a missing `canvas`,
@@ -352,4 +353,22 @@ fn a_canvas_traced_into_a_sketch_replies_as_its_schema_says() {
     assert!(error.contains("`widht`"), "{error}");
     let error = s.execute("canvas.to_sketch", &json!({"name": 5})).err().map(|e| e.to_string()).unwrap_or_default();
     assert_eq!(error, "invalid parameters for `canvas.to_sketch`: `name` must be text");
+}
+
+#[test]
+fn independent_trace_regions_schema_accepts_only_complete_unmixed_inputs() {
+    let schema = input_schema_for::<CanvasToSketchParams>();
+    let schema = schema.as_value();
+    for (p, valid) in [
+        (json!({"regions": [{"at": [1, 2], "tolerance": 0}, {"at": {"x": 3, "y": 4}, "tolerance": 100}]}), true),
+        (json!({"regions": null, "at": [1, 2], "tolerance": 20}), true),
+        (json!({"regions": [{"at": [1, 2], "tolerance": 20}], "at": null, "tolerance": null}), true),
+        (json!({"regions": []}), false),
+        (json!({"regions": [{"at": [1, 2]}]}), false),
+        (json!({"regions": [{"at": [1, 2], "tolerance": 101}]}), false),
+        (json!({"regions": [{"at": [1, 2], "tolerance": 20}], "at": [1, 2]}), false),
+        (json!({"regions": [{"at": [1, 2], "tolerance": 20}], "tolerance": 20}), false),
+    ] {
+        assert_eq!(conforms(schema, schema, &p), valid, "{p}");
+    }
 }

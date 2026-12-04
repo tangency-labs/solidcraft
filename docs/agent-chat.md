@@ -111,7 +111,7 @@ lists attachments by name and skips the draft, thoughts, plans and approval card
 - **The agent switcher** under the title picks the agent for this conversation; switching stops
   the one running. When an ACP agent reports **configuration options** (including OpenCode V2),
   a compact inline strip below it shows the agent's model, reasoning effort, mode, and any other
-  supported select options, wrapping when space is tight. Hover a selector for its full label and
+  supported select options, each shown as **name · value**, wrapping when space is tight. Hover a selector for its full label and
   description. Their names and choices come from the agent: not every model offers adjustable
   reasoning effort. Changing the model can change or remove the effort choices. A selection is
   shown as applied only after the agent reports it; a rejected change leaves the confirmed
@@ -227,25 +227,28 @@ file and folder by its path, up to 200 on one message, whatever their type:
 - Each path is a line in the message's text, which stops at 100,000 characters. A file or folder
   whose line falls past that isn't named to the agent and doesn't count as sent: shorten the
   message, or send the rest in another message.
-- Claude Code reads what you sent by path without asking (*Auto-allowed* in the chat), and the
-  chat declines any other read of its own (see [What it can't do](#what-it-cant-do)). Another
+- Claude Code reads what you sent by path without asking (and without a line in the chat), and
+  the chat declines any other read of its own (see [What it can't do](#what-it-cant-do)). Another
   coding agent reads with its own tools and asks as its own mode says.
 
 ## Typing while the agent works
 
 Each design tab has its own conversation, agent session, draft, attachments and queued messages.
 A new tab starts with an empty chat and a session of its own; a sign-in the chat confirmed in one
-tab still counts in the others, so a new tab doesn't mark the agent as signed out. Switching away stops the current turn and keeps its
-completed changes in that design's undo history. Returning restores the conversation; queued
-messages wait for **Send**. Closing a design closes its conversation. Conversations are kept
-only while the tabs remain open.
+tab still counts in the others, so a new tab doesn't mark the agent as signed out. Switching to
+another tab keeps a running chat going in the background on its own design, and several tabs can
+run independent chats at the same time; each tab's edits and undo history stay isolated to its own
+design, and returning shows its progress or completed reply. Only **Stop**, **New chat**, closing
+the design tab, or replacing the design stops a running turn. Closing a design closes its
+conversation. Conversations are kept only while the tabs remain open.
 
 When the agent itself creates a new design or opens a file, its conversation follows the new
 design and the same turn continues. Its completed changes stay in each design's own undo
 history. The original tab starts a fresh conversation if you return to it. Opening a file that
 is already in another tab returns an error instead of displacing that tab's conversation;
-select that tab yourself to continue there. Your own New, Open and tab switches still stop
-the current turn. Stop also cancels a file the agent is still opening.
+select that tab yourself to continue there. Your own New or Open in a new tab leaves the
+previous tab's running turn going in the background; replacing the active design stops its
+current turn. Stop also cancels a file the agent is still opening.
 
 The input stays enabled during a turn. **Enter** queues the message: it shows in the conversation
 as a **Queued** bubble that you can **Edit** or remove (×) until it is sent. Several queued
@@ -399,13 +402,14 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
 - **Custom command:** any other program that speaks ACP on stdin and stdout, such as
   `my-agent --acp`. SolidCraft starts it directly, not through a shell.
 - **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1`, LM Studio
-  `http://localhost:1234/v1`, OpenClaw `http://localhost:18789/v1`, OpenAI, Mistral AI
+  `http://localhost:1234/v1`, Rapid-MLX `http://localhost:8000/v1`, OpenClaw
+  `http://localhost:18789/v1`, OpenAI, Mistral AI
   `https://api.mistral.ai/v1`, Google Gemini `https://generativelanguage.googleapis.com/v1beta/openai`,
   Mammouth AI `https://api.mammouth.ai/v1`,
   OpenCode Go `https://opencode.ai/zen/go/v1`, DeepSeek `https://api.deepseek.com`,
   Qwen `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Cheaper Inference
   `https://api.cheaperinference.com/v1`, AI/ML API `https://api.aimlapi.com/v1`, LLMTR
-  `https://llmtr.com/v1`, OpenRouter
+  `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, OpenRouter
   `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
   For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
   in the agent's settings. This routes requests to `/responses` and lets the model continue
@@ -534,6 +538,13 @@ load servers you configured for them:
 - **One undo per message:** everything the agent changes while answering one message becomes
   a single undo step, named after your message. The conversation shows *N changes, one undo
   step* with **Undo these changes** while nothing else has happened since.
+- **Review a hole before cutting:** ask the Assistant to propose a simple hole on an existing
+  body and show it before applying. The review card lets you adjust the position, diameter and
+  depth in millimetres. Leave depth empty for a through hole. The viewport shows the proposed
+  cut without changing the design. **Apply** uses the values shown in the preview, and **Cancel**
+  dismisses the proposal. Changes to the design or a switch to another tab invalidate the review.
+  The Assistant requests this with a standalone `execute` call for `assistant.review_hole`, with
+  `{target, position: [x,y,z], diameter, depth?}`. It returns the ordinary Hole result after Apply.
 - **Show in model:** when a message adds or edits features, its changes card counts them.
   In a Model view, choose **Show in model** to highlight the features whose edits still match
   the Assistant's changes. **Hide highlight** clears the highlight. Closing Assistant,
@@ -614,17 +625,31 @@ agents](plugins.md#plugins-as-tools-for-agents)). A call to one always waits for
 time. So does opening a file with an importer plugin (`file.import`, or `doc.open` of a file an
 installed importer opens), alone or in a batch. The plugin opens none of its own dialogs.
 
+Two of the agent's own modes change what SolidCraft's tools may do:
+
+- **Plan mode.** While the agent plans (Claude Code's or OpenCode's **Plan**, in the panel's
+  header), nothing in the design changes. A modelling command, a file action or a Hole review is
+  refused, whatever the setting above and even after **Always allow**, and the chat says why; so
+  is a change that was waiting for **Allow** when the agent started planning. The agent can still
+  read the design, measure it and take pictures of it. Only an answer to the plan's question
+  while its message is in progress approves it.
+- **Yes, manually approve edits.** When you approve a plan with this answer, every change to the
+  design waits for **Allow** or **Deny**, as with **Ask every time**; a command you allowed with
+  **Always allow** still runs. That lasts until the agent's mode changes again (you pick another
+  mode, or it plans again) or **New chat**. Approved with another yes (auto-accept edits, auto
+  mode), changes follow the setting above.
+
 These settings cover SolidCraft's tools. A coding agent's own tools (its shell, its file edits)
 follow the agent's own mode, which you pick in the panel's header. When an agent asks before
 using one of the chat's own SolidCraft tools and names it exactly as the Claude adapter does
-(`mcp__solidcraft-app__batch`), SolidCraft answers for you, since its own gate checks the call,
-and notes it in the chat as *Auto-allowed*. So it does when Claude Code reads something you sent
+(`mcp__solidcraft-app__batch`), SolidCraft answers for you, since its own gate checks the call;
+nothing shows in the chat for it. So it does when Claude Code reads something you sent
 by path in this conversation, or writes its plan or reads it back, and it declines any other
 read or write of Claude Code's whatever the mode (see below). Any other question appears in the
 panel, including a SolidCraft tool an agent words differently and a SolidCraft MCP server you
 added to an agent other than Claude Code yourself. With **Allow everything**, or after
 **Always allow**, those questions are answered the
-same way and noted too.
+same way, also without a line in the chat.
 
 What counts as "a command given a file name": a parameter that holds a file or folder (`file`,
 `dir`, `output`, …), or `path` and `source` when the value reads like a file name (a separator, `~`,

@@ -3,7 +3,8 @@
 
 use std::f64::consts::TAU;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -114,7 +115,7 @@ fn ball_joint_reports_preserve_negative_pitch_and_whole_turn_branches() {
 #[test]
 fn ball_reporting_refuses_degrees_that_would_overflow() {
     let (s, joint) = joint_at("ball", &[0.0; 3]);
-    let (model, mut map) = super::model_of(&s, solidcore_record::Vec3::ZERO).unwrap();
+    let (model, mut map) = super::model_of(&s, solidcraft_kernel::api::record::Vec3::ZERO).unwrap();
     let trajectory = solidcraft_dynamics::simulate(&model, &solidcraft_dynamics::Settings::rk4(0.001, 0.001, 0.001)).unwrap();
     let first = &trajectory.samples[0];
     // The reusable inverse can return finite radians whose degree representation overflows.
@@ -305,6 +306,47 @@ fn geared_bars_keep_their_ratio() {
 }
 
 #[test]
+fn a_geared_follower_rides_its_stop_and_the_link_gives_way() {
+    // The gear asks the right bar past a narrow limit, and the design clamps it there. The
+    // run starts with the follower at its limit (`at_stop`, and a warning names the link);
+    // the left bar falls and the follower follows the gear back inside its range until the
+    // gear asks past the other end, where the link gives way and the left bar swings on.
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Left", 0.0);
+    bar(&mut s, "Right", 60.0);
+    run(&mut s, "joint.gear", json!({"a": "Left hinge", "b": "Right hinge", "ra": 10, "rb": 20}));
+    run(&mut s, "joint.limits", json!({"joint": "Right hinge", "min": -17, "max": 17}));
+    run(&mut s, "joint.drive", json!({"joint": "Left hinge", "value": 90}));
+    let r = run(&mut s, "motion.simulate", json!({"duration": 0.5, "output_interval": 0.05}));
+    assert_eq!(r["links"], json!([0]));
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("sits at a stop"))), "{warnings:?}");
+    let samples = r["samples"].as_array().unwrap();
+    let first = samples.first().unwrap();
+    assert!((joint_value(first, 1) + 17.0).abs() < 1e-6, "{}", first["joints"]);
+    assert!(first["joints"][1]["at_stop"][0] == json!(true), "{}", first["joints"]);
+    let mut gave_way = false;
+    let mut driver_at_contact = 0.0;
+    for smp in samples {
+        let (a, b) = (joint_value(smp, 0), joint_value(smp, 1));
+        assert!((-17.0 - 1e-6..=17.0 + 1e-6).contains(&b), "t={}: {b}", smp["time"]);
+        if b >= 17.0 - 1e-6 {
+            if !gave_way {
+                driver_at_contact = a;
+            }
+            gave_way = true;
+        } else if !gave_way {
+            // The gear holds: b = −0.5·a + 28°, until the follower reaches its other limit.
+            assert!((b + 0.5 * a - 28.0).abs() < 1e-4, "t={}: {a} and {b}", smp["time"]);
+        }
+    }
+    assert!(gave_way, "the gear never asked past the other end");
+    // The left bar swings on past the contact; nothing locks.
+    let last = samples.last().unwrap();
+    assert!((joint_value(last, 0) - driver_at_contact).abs() > 1.0, "the driver froze at the contact: {}", last["joints"]);
+}
+#[test]
 fn unsupported_joints_are_named() {
     let mut s = Session::default();
     frame(&mut s);
@@ -321,16 +363,28 @@ fn unsupported_joints_are_named() {
 }
 
 #[test]
-fn active_joint_limits_are_refused_instead_of_simulating_through_the_stop() {
+fn saved_limits_stop_a_joint_in_the_run() {
     let mut s = Session::default();
     frame(&mut s);
     bar(&mut s, "Bar", 0.0);
     run(&mut s, "joint.limits", json!({"joint":"Bar hinge","min":0,"max":90}));
+    // The joint solver clamps the drive to the limit, so the run starts there.
     run(&mut s, "joint.drive", json!({"joint":"Bar hinge","value":2}));
     let before = s.doc.occurrences.clone();
-    let e = s.execute("motion.simulate", &json!({"duration":0.5})).unwrap_err().to_string();
-    assert!(e.contains("not supported yet") && e.contains("Bar hinge") && e.contains("limits"), "{e}");
-    assert_eq!(s.doc.occurrences, before, "refusing unsupported stops leaves the design in place");
+    let r = run(&mut s, "motion.simulate", json!({"duration":0.5, "output_interval":0.01}));
+    let samples = r["samples"].as_array().unwrap();
+    assert!(samples.len() > 10);
+    let mut at_stop = 0;
+    for smp in samples {
+        let v = joint_value(smp, 0);
+        assert!((-1e-6..=90.0 + 1e-6).contains(&v), "value {v} outside the limits: {smp}");
+        at_stop += usize::from(smp["joints"][0]["at_stop"].as_array().is_some_and(|f| f.first() == Some(&json!(true))));
+    }
+    assert!(at_stop > 0, "the bar never sat at a limit: {r}");
+    // The bar falls from the horizontal limit onto the lower one and rests there.
+    let last = samples.last().unwrap();
+    assert!(joint_value(last, 0).abs() < 1e-6, "{}", last["joints"]);
+    assert_eq!(s.doc.occurrences, before, "the run leaves the design in place");
 
     // A suppressed joint does not constrain the moving body, so its stored limits do not apply.
     run(&mut s, "joint.edit", json!({"joint":"Bar hinge","suppressed":true}));
@@ -344,6 +398,42 @@ fn active_joint_limits_are_refused_instead_of_simulating_through_the_stop() {
     let r = run(&mut s, "motion.simulate", json!({"duration":0.001}));
     assert_eq!(r["joints"], json!([]));
     assert_eq!(r["groups"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn a_drive_asking_past_a_saved_limit_follows_it_to_the_limit() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let m = arm_mass(&mut s);
+    let l = 0.05;
+    run(&mut s, "joint.limits", json!({"joint": "Arm hinge", "min": 0, "max": 45}));
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 1.5, "step": 0.001, "output_interval": 0.05,
+        "drives": [{"joint": "Arm hinge", "profile": {"type": "ramp", "from": 0, "to": 60, "duration": 1.0}}]}),
+    );
+    let samples = r["samples"].as_array().unwrap();
+    assert!(samples.len() > 10);
+    let mut held = 0;
+    for smp in samples {
+        let t = num(&smp["time"]);
+        let (angle, _, _) = ramp60(t);
+        // The drive follows the ramp inside the limits and holds at 45° past them.
+        let want = angle.to_degrees().min(45.0);
+        let got = joint_value(smp, 0);
+        assert!((got - want).abs() < 1e-6, "t={t}: {got} vs {want}: {smp}");
+        if angle.to_degrees() > 45.0 {
+            held += 1;
+            assert!(smp["joints"][0]["at_stop"][0] == json!(true), "t={t}: {smp}");
+            // Holding the arm at 45° takes gravity's torque about the hinge, in N·m.
+            let hold = -m * G_SI * l * (45.0_f64).to_radians().cos();
+            let effort = num(&smp["drives"][0]["effort"]);
+            assert!((effort - hold).abs() < 1e-4, "t={t}: {effort} vs {hold}");
+        }
+    }
+    assert!(held > 5, "the drive never asked past the limit: {r}");
+    assert_eq!(r["samples"].as_array().map(Vec::len), Some(31));
 }
 
 #[test]
@@ -374,4 +464,498 @@ fn hostile_parameters_are_refused() {
     // An output interval shorter than the step is taken as the step.
     let r = run(&mut s, "motion.simulate", json!({"duration": 0.1, "step": 0.05, "output_interval": 0.01}));
     assert_eq!(r["samples"].as_array().map(Vec::len), Some(3));
+}
+
+// ---- Drives, forces, reactions and the summary (#24141) ----
+
+/// Standard gravity, m/s².
+const G_SI: f64 = 9.80665;
+
+/// A horizontal arm 100 × 10 × 10 mm along +X, hinged about Y at the origin (`Arm hinge`): angle 0
+/// is horizontal and a positive angle turns the tip down.
+fn arm(s: &mut Session) {
+    frame(s);
+    part(s, "Arm", false, [100.0, 10.0, 10.0], [0.0, -5.0, -5.0]);
+    run(
+        s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Arm hinge", "flip": true,
+               "a": {"occurrence": "Frame", "point": [0, 0, 0], "z": [0, 1, 0]},
+               "b": {"occurrence": "Arm", "point": [0, 0, 0], "z": [0, 1, 0]}}),
+    );
+}
+
+fn mass_of(r: &Value) -> f64 {
+    num(&r["groups"][0]["mass_kg"])
+}
+
+/// The arm's inertia about its hinge, kg·m²: a box 0.1 × 0.01 about its axis, 0.05 m off it.
+fn arm_inertia(m: f64) -> f64 {
+    m * ((0.1_f64 * 0.1 + 0.01 * 0.01) / 12.0 + 0.05 * 0.05)
+}
+
+fn arm_mass(s: &mut Session) -> f64 {
+    mass_of(&run(s, "motion.simulate", json!({"duration": 0.01})))
+}
+
+/// The cycloidal ramp of 60° over one second at time `t`: angle, rate and acceleration (rad).
+fn ramp60(t: f64) -> (f64, f64, f64) {
+    let span = 60.0_f64.to_radians();
+    if t >= 1.0 {
+        return (span, 0.0, 0.0);
+    }
+    let w = TAU * t;
+    (span * (t - w.sin() / TAU), span * (1.0 - w.cos()), span * TAU * w.sin())
+}
+
+fn keys(v: &Value) -> std::collections::BTreeSet<String> {
+    v.as_object().unwrap().keys().cloned().collect()
+}
+
+/// `base` with the keys of `extra` set.
+fn with(base: Value, extra: Value) -> Value {
+    let mut p = base;
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    p
+}
+
+fn ramp_run(s: &mut Session, extra: Value) -> Value {
+    let p = json!({"duration": 1.0, "step": 0.001, "output_interval": 0.05,
+        "drives": [{"joint": "Arm hinge", "profile": {"type": "ramp", "from": 0, "to": 60, "duration": 1.0}}]});
+    run(s, "motion.simulate", with(p, extra))
+}
+
+#[test]
+fn a_ramp_drive_is_followed_and_reports_the_torque_and_reactions_it_takes() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let m = arm_mass(&mut s);
+    let (l, inertia) = (0.05, arm_inertia(m));
+    let minimal = run(&mut s, "motion.simulate", json!({"duration": 0.01}));
+    let r = ramp_run(&mut s, json!({"include_reactions": true}));
+    // Drives add warnings of their own only when something is wrong.
+    assert_eq!(r.get("warnings"), minimal.get("warnings"));
+    let samples = r["samples"].as_array().unwrap();
+    assert!(samples.len() > 10);
+    let energy_at = |smp: &Value| num(&smp["energy"]["kinetic"]) + num(&smp["energy"]["potential"]);
+    for smp in samples {
+        let t = num(&smp["time"]);
+        let (angle, rate, accel) = ramp60(t);
+        assert!((joint_value(smp, 0) - angle.to_degrees()).abs() < 1e-6, "t={t}: {}", smp["joints"]);
+        // What the drive takes: I·α against gravity's torque m·g·L·cos θ, in N·m.
+        let drive = &smp["drives"][0];
+        assert_eq!(drive["joint"], r["joints"][0]);
+        assert_eq!(drive["index"], 0);
+        let want = inertia * accel - m * G_SI * l * angle.cos();
+        assert!((num(&drive["effort"]) - want).abs() < 1e-4, "t={t}: {} vs {want}", drive["effort"]);
+        assert!((num(&drive["velocity"]) - rate.to_degrees()).abs() < 1e-4, "t={t}: {drive}");
+        assert!((num(&drive["power_w"]) - num(&drive["effort"]) * num(&drive["velocity"]).to_radians()).abs() < 1e-9, "t={t}: {drive}");
+        // The hinge carries what keeps the centre of mass (L from it) on its path, against gravity.
+        let (c, sn) = (angle.cos(), angle.sin());
+        let ax = -l * c * rate * rate - l * sn * accel;
+        let az = l * sn * rate * rate - l * c * accel;
+        let reaction = &smp["reactions"][0];
+        assert_eq!(reaction["joint"], r["joints"][0]);
+        assert!((num(&reaction["force"][0]) - m * ax).abs() < 1e-3, "t={t}: {reaction}");
+        assert!(num(&reaction["force"][1]).abs() < 1e-3, "t={t}: {reaction}");
+        assert!((num(&reaction["force"][2]) - m * (az + G_SI)).abs() < 1e-3, "t={t}: {reaction}");
+        assert!(num(&reaction["torque"][0]).abs() < 1e-4 && num(&reaction["torque"][2]).abs() < 1e-4, "t={t}: {reaction}");
+        // The work put in is the energy gained.
+        let gained = energy_at(smp) - energy_at(&samples[0]);
+        assert!((num(&smp["energy"]["input"]) - gained).abs() < 1e-4, "t={t}: {}", smp["energy"]);
+    }
+    assert!(num(&samples[0]["energy"]["input"]).abs() < 1e-9);
+    assert_eq!(r["summary"]["drives"].as_array().map(Vec::len), Some(1), "{}", r["summary"]);
+    // The reply fits its output schema.
+    let schema = crate::schema::output_schema_for::<super::SimulateResult>();
+    assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &r), "{r}");
+    // Falling free, the arm turns the way the drive's positive angle goes.
+    let free = run(&mut s, "motion.simulate", json!({"duration": 0.2, "output_interval": 0.1}));
+    assert!(joint_value(&free["samples"][2], 0) > 1.0, "{}", free["samples"][2]);
+}
+
+#[test]
+fn a_linear_drive_takes_only_gravitys_torque() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let m = arm_mass(&mut s);
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 1.0, "output_interval": 0.1,
+               "drives": [{"joint": "Arm hinge", "profile": {"type": "linear", "rate": 30}}]}),
+    );
+    for smp in r["samples"].as_array().unwrap() {
+        let t = num(&smp["time"]);
+        assert!((joint_value(smp, 0) - 30.0 * t).abs() < 1e-6, "t={t}");
+        let want = -m * G_SI * 0.05 * (30.0 * t).to_radians().cos();
+        assert!((num(&smp["drives"][0]["effort"]) - want).abs() < 1e-4, "t={t}: {}", smp["drives"]);
+    }
+}
+
+#[test]
+fn a_drive_may_start_away_from_the_joint_and_says_so() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 0.5, "output_interval": 0.1,
+               "drives": [{"joint": "Arm hinge", "profile": {"type": "ramp", "from": 10, "to": 20, "duration": 0.5}}]}),
+    );
+    assert!((joint_value(&r["samples"][0], 0) - 10.0).abs() < 1e-6, "{}", r["samples"][0]);
+    assert!(r["warnings"].to_string().contains("starts at"), "{}", r["warnings"]);
+}
+
+#[test]
+fn a_table_drive_holds_its_points() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 1.0, "output_interval": 0.1,
+               "drives": [{"joint": "Arm hinge", "profile": {"type": "table", "points": [[0, 0], [0.5, 20], [1.0, 20]]}}]}),
+    );
+    for smp in r["samples"].as_array().unwrap() {
+        let t = num(&smp["time"]);
+        assert!((joint_value(smp, 0) - 40.0 * t.min(0.5)).abs() < 1e-6, "t={t}: {}", smp["joints"]);
+    }
+}
+
+#[test]
+fn a_motion_study_drives_the_joint() {
+    let mut s = Session::default();
+    arm(&mut s);
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Arm hinge", "points": [[0, 0], [10, 45]]}]}));
+    let base = json!({"duration": 1.0, "output_interval": 0.1});
+    let r = run(&mut s, "motion.simulate", with(base.clone(), json!({"drives": [{"study": "Swing"}]})));
+    for smp in r["samples"].as_array().unwrap() {
+        let t = num(&smp["time"]);
+        assert!((joint_value(smp, 0) - 45.0 * t).abs() < 1e-6, "t={t}: {}", smp["joints"]);
+    }
+    assert!(!r["warnings"].to_string().contains("starts at"), "the study starts where the joint is: {}", r["warnings"]);
+    // The top-level `study` is the same drive.
+    let same = run(&mut s, "motion.simulate", with(base.clone(), json!({"study": "Swing"})));
+    assert_eq!(same, r);
+    // A study stretched over two seconds is half done after one.
+    let slow = run(&mut s, "motion.simulate", with(base, json!({"drives": [{"study": "Swing", "duration": 2.0}]})));
+    let last = slow["samples"].as_array().unwrap().last().unwrap().clone();
+    assert!((joint_value(&last, 0) - 22.5).abs() < 1e-6, "{last}");
+}
+
+#[test]
+fn a_constant_motor_accelerates_the_arm_by_torque_over_inertia() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let m = arm_mass(&mut s);
+    let inertia = arm_inertia(m);
+    let torque = 0.05;
+    // The light arm turns several times, past 100 rad/s: a finer step keeps the integration
+    // error well below the tolerance, which grows with the angle turned.
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 0.2, "step": 1e-4, "output_interval": 0.02, "gravity": [0, 0, 0],
+               "forces": [{"type": "motor", "joint": "Arm hinge", "effort": {"type": "constant", "value": torque}}]}),
+    );
+    for smp in r["samples"].as_array().unwrap() {
+        let t = num(&smp["time"]);
+        let angle = 0.5 * torque / inertia * t * t;
+        let tol = 1e-5_f64.max(1e-6 * angle.to_degrees());
+        assert!((joint_value(smp, 0) - angle.to_degrees()).abs() < tol, "t={t}: {}", smp["joints"]);
+        // The work the motor put in is its torque times the angle turned, in J.
+        let work = torque * angle;
+        assert!((num(&smp["energy"]["input"]) - work).abs() < 1e-6_f64.max(1e-6 * work), "t={t}: {}", smp["energy"]);
+        assert!(smp.get("drives").is_none() && smp.get("reactions").is_none(), "{smp}");
+    }
+    assert!(r["summary"]["joints"].as_array().map(Vec::len) == Some(1) && r["summary"].get("drives").is_none(), "{}", r["summary"]);
+}
+
+#[test]
+fn a_joint_spring_oscillates_at_its_natural_period_and_rests_at_its_rest_angle() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let m = arm_mass(&mut s);
+    run(&mut s, "joint.drive", json!({"joint": "Arm hinge", "value": 10}));
+    // 1 N·m/rad: I·θ'' = −k·θ, period 2π√(I/k).
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 2.0, "step": 0.001, "output_interval": 0.002, "gravity": [0, 0, 0],
+               "forces": [{"type": "joint_spring", "joint": "Arm hinge", "stiffness": 1.0}]}),
+    );
+    let expected = TAU * arm_inertia(m).sqrt();
+    let measured = mean_period(&r, 0);
+    assert!((measured - expected).abs() < 1e-3 * expected, "period {measured} vs {expected}");
+    // Started at its rest angle, it stays there.
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 0.5, "output_interval": 0.1, "gravity": [0, 0, 0],
+               "forces": [{"type": "joint_spring", "joint": "Arm hinge", "stiffness": 1.0, "damping": 0.1, "rest": 10}]}),
+    );
+    for smp in r["samples"].as_array().unwrap() {
+        assert!((joint_value(smp, 0) - 10.0).abs() < 1e-6, "{}", smp["joints"]);
+    }
+}
+
+#[test]
+fn a_spring_to_the_ground_oscillates_a_free_block_at_its_natural_period() {
+    let mut s = Session::default();
+    part(&mut s, "Block", false, [10.0, 20.0, 30.0], [0.0, 0.0, 0.0]);
+    let m = mass_of(&run(&mut s, "motion.simulate", json!({"duration": 0.01})));
+    // The block's centre is at (5, 10, 15). The spring runs from the ground at (−95, 10, 15) to
+    // it: 100 mm long, 90 mm free, 0.01 N/mm = 10 N/m, so the block rests 10 mm nearer the
+    // ground and swings about it with ω = √(k/m).
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 1.0, "step": 0.001, "output_interval": 0.02, "gravity": [0, 0, 0],
+               "forces": [{"type": "spring", "a": {"occurrence": 0, "point": [-95, 10, 15]},
+                           "b": {"occurrence": "Block", "point": [5, 10, 15]},
+                           "stiffness": 0.01, "free_length": 90}]}),
+    );
+    let omega = (10.0 / m).sqrt();
+    // A spring does no work on the run: its stored energy is reported (10 mm at 10 N/m: 0.5 mJ), its input is not.
+    let e0 = &r["samples"][0]["energy"];
+    assert!((num(&e0["spring"]) - 0.5 * 10.0 * 0.01_f64.powi(2)).abs() < 1e-9 && num(&e0["dissipated"]) == 0.0 && e0.get("input").is_none(), "{e0}");
+    for smp in r["samples"].as_array().unwrap() {
+        let t = num(&smp["time"]);
+        let pose = &smp["groups"][0];
+        assert!((num(&pose["origin"][0]) - (-10.0 + 10.0 * (omega * t).cos())).abs() < 1e-3, "t={t}: {pose}");
+        assert!(num(&pose["origin"][1]).abs() < 1e-6 && num(&pose["origin"][2]).abs() < 1e-6, "t={t}: {pose}");
+        assert!(num(&pose["z"][2]) > 1.0 - 1e-9, "t={t}: {pose}");
+    }
+}
+
+#[test]
+fn a_load_balances_gravity_or_turns_the_arm() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let m = arm_mass(&mut s);
+    // Gravity's torque m·g·0.05·cos θ is cancelled, at every angle, by m·g/2 up at the tip (0.1·cos θ).
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 1.0, "output_interval": 0.1,
+               "forces": [{"type": "load", "occurrence": "Arm", "point": [100, 0, 0], "force": [0, 0, m * G_SI / 2.0]}]}),
+    );
+    for smp in r["samples"].as_array().unwrap() {
+        assert!(joint_value(smp, 0).abs() < 1e-6, "{}", smp["joints"]);
+    }
+    // A torque load about +Y with no gravity is a motor's constant torque.
+    let torque = 0.05;
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 0.2, "step": 1e-4, "output_interval": 0.05, "gravity": [0, 0, 0],
+               "forces": [{"type": "load", "occurrence": "Arm", "torque": [0, torque, 0]}]}),
+    );
+    for smp in r["samples"].as_array().unwrap() {
+        let t = num(&smp["time"]);
+        let angle = 0.5 * torque / arm_inertia(m) * t * t;
+        let tol = 1e-5_f64.max(1e-6 * angle.to_degrees());
+        assert!((joint_value(smp, 0) - angle.to_degrees()).abs() < tol, "t={t}: {}", smp["joints"]);
+    }
+}
+
+#[test]
+fn the_adaptive_integrator_keeps_the_pendulum_period() {
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Bar", 0.0);
+    run(&mut s, "joint.drive", json!({"joint": "Bar hinge", "value": 2}));
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 3.0, "output_interval": 0.001, "integrator": {"type": "adaptive", "rel_tol": 1e-9, "abs_tol": 1e-9}}),
+    );
+    let expected = bar_period(2f64.to_radians());
+    let measured = mean_period(&r, 0);
+    assert!((measured - expected).abs() < 2e-4 * expected, "period {measured} vs {expected}");
+    let peak = r["samples"].as_array().unwrap().iter().map(|x| joint_value(x, 0).abs()).fold(0.0, f64::max);
+    assert!((peak - 2.0).abs() < 1e-3, "{peak}");
+    assert!(num(&r["max_constraint_error"]) < 1e-8);
+}
+
+#[test]
+fn joint_dynamics_damp_the_joint_only_when_asked_and_limits_warn_drives() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let m = arm_mass(&mut s);
+    let inertia = arm_inertia(m);
+    let motor = json!({"duration": 0.5, "output_interval": 0.05, "gravity": [0, 0, 0],
+        "forces": [{"type": "motor", "joint": "Arm hinge", "effort": {"type": "constant", "value": 0.05}}]});
+    let before = run(&mut s, "motion.simulate", motor.clone());
+    // An effort limit of half gravity's torque on the level arm, which the ramp below needs at its start.
+    let effort_limit = m * G_SI * 0.05 / 2.0;
+    run(&mut s, "joint.dynamics", json!({"joint": "Arm hinge", "damping": 0.05, "effort": effort_limit, "velocity": 0.5}));
+    // Without the flag the joint dynamics change nothing, and a run without drives has no limit warnings.
+    assert_eq!(run(&mut s, "motion.simulate", motor.clone()), before);
+    let r = run(&mut s, "motion.simulate", with(motor, json!({"use_joint_dynamics": true})));
+    // I·ω' = τ − c·ω: θ = (τ/c)·(t − (I/c)(1 − e^(−c·t/I))).
+    let (tau, c) = (0.05, 0.05);
+    for smp in r["samples"].as_array().unwrap() {
+        let t = num(&smp["time"]);
+        let angle = tau / c * (t - inertia / c * (1.0 - (-c * t / inertia).exp()));
+        assert!((joint_value(smp, 0) - angle.to_degrees()).abs() < 1e-4, "t={t}: {}", smp["joints"]);
+    }
+    // A ramp that needs more than that effort and 0.5 rad/s is allowed, with a warning for each.
+    let r = ramp_run(&mut s, json!({}));
+    let warnings = r["warnings"].to_string();
+    assert!(warnings.contains("effort limit") && warnings.contains("velocity limit"), "{warnings}");
+}
+
+#[test]
+fn the_summary_holds_the_peaks_and_rms_values_and_summary_only_drops_the_samples() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let full = ramp_run(&mut s, json!({"include_reactions": true}));
+    let only = ramp_run(&mut s, json!({"summary_only": true}));
+    assert_eq!(only["samples"], json!([]));
+    assert_eq!(only["summary"], full["summary"]);
+    assert_eq!(only["steps"], full["steps"]);
+    let samples = full["samples"].as_array().unwrap();
+    let n = samples.len() as f64;
+    let series = |pick: &dyn Fn(&Value) -> f64| -> (f64, f64) {
+        let v: Vec<f64> = samples.iter().map(pick).collect();
+        (v.iter().fold(0.0_f64, |a, x| a.max(x.abs())), (v.iter().map(|x| x * x).sum::<f64>() / n).sqrt())
+    };
+    let size = |v: &Value| (0..3).map(|i| num(&v[i]).powi(2)).sum::<f64>().sqrt();
+    let joint = &full["summary"]["joints"][0];
+    let (max, rms) = series(&|smp| size(&smp["reactions"][0]["force"]));
+    assert!((num(&joint["max_force_n"]) - max).abs() < 1e-9 && (num(&joint["rms_force_n"]) - rms).abs() < 1e-9, "{joint}");
+    let (max, rms) = series(&|smp| size(&smp["reactions"][0]["torque"]));
+    assert!((num(&joint["max_torque_nm"]) - max).abs() < 1e-9 && (num(&joint["rms_torque_nm"]) - rms).abs() < 1e-9, "{joint}");
+    let drive = &full["summary"]["drives"][0];
+    assert_eq!(drive["joint"], full["joints"][0]);
+    let (max, rms) = series(&|smp| num(&smp["drives"][0]["effort"]));
+    assert!((num(&drive["max_effort"]) - max).abs() < 1e-9 && (num(&drive["rms_effort"]) - rms).abs() < 1e-9, "{drive}");
+    let (max, rms) = series(&|smp| num(&smp["drives"][0]["power_w"]));
+    assert!((num(&drive["max_power_w"]) - max).abs() < 1e-9 && (num(&drive["rms_power_w"]) - rms).abs() < 1e-9, "{drive}");
+}
+
+#[test]
+fn the_whole_result_can_be_written_to_a_file() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-simulate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("run.json");
+    let r = ramp_run(&mut s, json!({"summary_only": true, "output_path": path.to_string_lossy()}));
+    assert_eq!(r["samples"], json!([]));
+    assert_eq!(r["output_path"], json!(path.to_string_lossy()));
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(written["samples"].as_array().map(Vec::len).unwrap_or(0) > 10, "{written}");
+    assert_eq!(written["summary"], r["summary"]);
+    // For an agent the file lands only inside its folders.
+    let root = dir.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([root.clone()])), || {
+        let outside = dir.join("outside.json");
+        let e = s.execute("motion.simulate", &json!({"duration": 0.1, "output_path": outside.to_string_lossy()})).unwrap_err();
+        assert!(e.to_string().contains("outside the folders this agent may use"), "{e}");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_call_without_the_new_parameters_replies_as_before() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let minimal = run(&mut s, "motion.simulate", json!({"duration": 0.2, "output_interval": 0.05}));
+    let want: std::collections::BTreeSet<String> =
+        ["groups", "joints", "links", "max_constraint_error", "redundant_equations", "samples", "steps"].iter().map(|k| k.to_string()).collect();
+    let mut got = keys(&minimal);
+    got.remove("warnings");
+    assert_eq!(got, want);
+    for smp in minimal["samples"].as_array().unwrap() {
+        let sample_keys: Vec<String> = keys(smp).into_iter().collect();
+        assert_eq!(sample_keys, ["energy", "groups", "joints", "time"]);
+        let energy_keys: Vec<String> = keys(&smp["energy"]).into_iter().collect();
+        assert_eq!(energy_keys, ["kinetic", "potential"]);
+    }
+    // Every new parameter at its default is no change at all.
+    let explicit = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 0.2, "output_interval": 0.05, "integrator": "rk4", "drives": [], "forces": [],
+               "include_reactions": false, "summary_only": false, "use_joint_dynamics": false}),
+    );
+    assert_eq!(explicit, minimal);
+}
+
+#[test]
+fn drives_and_forces_that_cannot_be_made_are_refused() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let constant = json!({"type": "constant", "value": 1});
+    for extra in [
+        json!({"drives": [{"joint": "Nope", "profile": constant}]}),
+        json!({"drives": [{"joint": "Arm hinge", "index": 1, "profile": constant}]}),
+        json!({"drives": [{"joint": "Arm hinge", "profile": {"type": "ramp", "from": 0, "to": 1, "duration": 0}}]}),
+        json!({"drives": [{"joint": "Arm hinge", "profile": constant}, {"joint": "Arm hinge", "profile": constant}]}),
+        json!({"drives": [{"joint": "Arm hinge"}]}),
+        json!({"drives": [{"joint": "Arm hinge", "profile": {"type": "table", "points": [[1, 0], [0, 1]]}}]}),
+        json!({"drives": [{"study": "Nope"}]}),
+        json!({"study": "Nope"}),
+        json!({"forces": [{"type": "joint_spring", "joint": "Arm hinge", "stiffness": -1}]}),
+        json!({"forces": [{"type": "load", "occurrence": "Frame", "force": [0, 0, 1]}]}),
+        json!({"forces": [{"type": "load", "occurrence": "Nope", "force": [0, 0, 1]}]}),
+        json!({"forces": [{"type": "spring", "a": {"occurrence": "Nope"}, "b": {"occurrence": "Arm"}, "stiffness": 1, "free_length": 1}]}),
+        json!({"forces": [{"type": "motor", "joint": "Arm hinge", "index": 2, "effort": constant}]}),
+        json!({"integrator": "euler"}),
+        json!({"integrator": {"type": "adaptive", "min_step": 1, "max_step": 0.1}}),
+        json!({"output_path": ""}),
+    ] {
+        let p = with(json!({"duration": 0.1}), extra);
+        assert!(s.execute("motion.simulate", &p).is_err(), "{p} should be refused");
+    }
+}
+
+#[test]
+fn a_study_with_two_keys_at_one_step_cannot_be_driven() {
+    let mut s = Session::default();
+    arm(&mut s);
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Arm hinge", "points": [[0, 0], [10, 30]]}]}));
+    s.doc_mut().assembly.studies[0].keys[0].points = vec![(0.0, 0.0), (5.0, 0.1), (5.0, 0.2), (10.0, 0.5)];
+    let e = s.execute("motion.simulate", &json!({"duration": 1.0, "drives": [{"study": "Swing"}]})).unwrap_err().to_string();
+    assert!(e.contains("Swing") && e.contains("Arm hinge") && e.contains("two keys at step 5"), "{e}");
+}
+
+#[test]
+fn a_linear_drive_without_a_value_starts_at_the_joint() {
+    let mut s = Session::default();
+    arm(&mut s);
+    run(&mut s, "joint.drive", json!({"joint": "Arm hinge", "value": 20}));
+    let r = run(
+        &mut s,
+        "motion.simulate",
+        json!({"duration": 0.5, "output_interval": 0.1, "drives": [{"joint": "Arm hinge", "profile": {"type": "linear", "rate": 10}}]}),
+    );
+    for smp in r["samples"].as_array().unwrap() {
+        let t = num(&smp["time"]);
+        assert!((joint_value(smp, 0) - (20.0 + 10.0 * t)).abs() < 1e-6, "t={t}: {}", smp["joints"]);
+    }
+    assert!(!r["warnings"].to_string().contains("starts at"), "{}", r["warnings"]);
+}
+
+#[test]
+fn joint_dynamics_alone_report_spring_and_dissipated_energy_but_no_input() {
+    let mut s = Session::default();
+    arm(&mut s);
+    run(&mut s, "joint.dynamics", json!({"joint": "Arm hinge", "damping": 0.05}));
+    let r = run(&mut s, "motion.simulate", json!({"duration": 0.5, "output_interval": 0.1, "use_joint_dynamics": true}));
+    let samples = r["samples"].as_array().unwrap();
+    for smp in samples {
+        assert!(
+            smp["energy"].get("spring").is_some() && smp["energy"].get("dissipated").is_some() && smp["energy"].get("input").is_none(),
+            "{}",
+            smp["energy"]
+        );
+    }
+    assert!(num(&samples.last().unwrap()["energy"]["dissipated"]) > 0.0, "{}", samples.last().unwrap()["energy"]);
 }

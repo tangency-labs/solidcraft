@@ -400,3 +400,15 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
     }
     assert_eq!(plate_faces.len(), 7);
 }
+
+/// The points of chosen faces are those [`super::trim::face_points`] gives them, in the order
+/// asked; a face outside the body is an argument error.
+#[test]
+fn face_points_of_chosen_faces_match_every_face_s() {
+    let p = plate();
+    let all = super::trim::face_points(&p).unwrap();
+    let (six, zero) = (all[6], all[0]);
+    assert_eq!(super::trim::face_points_of(&p, &[6, 0]).unwrap(), vec![six, zero]);
+    assert!(super::trim::face_points_of(&p, &[]).unwrap().is_empty());
+    assert!(matches!(super::trim::face_points_of(&p, &[7]), Err(crate::Error::Argument)));
+}

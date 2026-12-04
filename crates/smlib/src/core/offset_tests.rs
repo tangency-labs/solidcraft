@@ -16,7 +16,7 @@ use solidcore::geom::vector3d::Vec3;
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::sweep::api_brep::create_linear_sweep;
 
-use super::offset::{draft, mark_moved, moved_faces, offset_faces, offset_sheet, offset_solid, refused, shell, thicken};
+use super::offset::{draft, offset_faces, offset_sheet, offset_solid, refused, shell, thicken};
 use super::{Body, area, bounds, counts, make_box, make_cylinder, make_sphere, run, to_arrays, volume};
 use crate::export::native;
 use crate::{BooleanOp, Error};
@@ -114,10 +114,25 @@ fn typed_offset_refusals_keep_their_nested_kernel_cause() {
     assert_eq!(error, Error::RefusedWithDiagnostic { refusal, diagnostic });
 }
 
+/// #26460: a typed refusal the kernel gave no detail for (a draft's side that misses the wall
+/// beside it) reads as the refusal alone, not followed by a colon and nothing; with a detail,
+/// the detail follows it after one.
+#[test]
+fn a_typed_offset_refusal_without_a_kernel_detail_ends_with_the_refusal() {
+    use solidcore_ops::{Error as Ops, OffsetRefusal};
+
+    let refusal = Ops::OffsetRefused { face: Some(0), why: OffsetRefusal::ExactCurveUncut };
+    let bare = refused(refusal.clone(), String::new());
+    assert_eq!(bare, Error::RefusedWithDiagnostic { refusal: refusal.clone(), diagnostic: String::new() });
+    assert_eq!(bare.to_string(), refusal.to_string());
+    let detailed = refused(refusal.clone(), "offset::trim: exact_curve_uncut".to_owned());
+    assert_eq!(detailed.to_string(), format!("{refusal}: offset::trim: exact_curve_uncut"));
+}
+
 #[test]
 fn offset_folds_keep_the_largest_wall() {
-    let refusal = solidcore_ops::Error::WallFolds { largest: Some(1.0) };
-    assert_eq!(refused(refusal, "offset::face: a folded wall".into()), Error::WallFolds { largest: Some(1.0) });
+    let refusal = solidcore_ops::Error::WallFolds { largest: Some(1.0), at: Some([1.0, 2.0, 3.0]) };
+    assert_eq!(refused(refusal, "offset::face: a folded wall".into()), Error::WallFolds { largest: Some(1.0), at: Some([1.0, 2.0, 3.0]) });
 }
 
 /// #22792: what the kernel cannot handle keeps its words, as a draft's refusal does. A shell of a
@@ -647,19 +662,20 @@ fn faces_are_picked_on_the_box_and_on_its_working_copy() {
     use solidcore::query::brep::{BrepIdentity, BrepQuery};
     let p = Vec3::new(15.0, 10.0, 20.0);
     let on_top = [[15.0, 10.0, 10.0]];
+    // the pick every operation here makes (solidcore-ops' `pick::faces`), on a body and its copy
+    let body = make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
+    let copy = body.copy().unwrap();
+    let faces: Vec<_> = [&body, &copy].map(|x| solidcore_ops::pick::faces(x, &on_top, TOL).unwrap().ok()).into();
+    assert!(faces[0].as_ref().is_some_and(|f| f.len() == 1), "the body: {faces:?}");
+    assert_eq!(faces[0], faces[1], "the body and its copy pick the same face");
     run("pick", |k| {
         let mut b = solidcore::primitive::api_primitives::create_box(k, Vec3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0)?;
         let mut w = solidcore::topology::brep::p3::brep_copy(k, &b)?;
-        let mut faces = Vec::new();
         for (what, x) in [("the body", &mut b), ("its copy", &mut w)] {
             let query = BrepQuery::of_brep(x);
             let identity = query.effective_identity();
             box_face_distances_are_exact(what, &face_distances(k, x, &identity, p)?);
-            let picked = super::offset::pick_faces(k, x, &on_top, TOL)?;
-            faces.push(picked.ok());
         }
-        assert!(faces[0].as_ref().is_some_and(|f| f.len() == 1), "the body: {faces:?}");
-        assert_eq!(faces[0], faces[1], "the body and its copy pick the same face");
         // `BrepIdentity::of_brep` honours a copy's owner keys since solidcore#1445: the body
         // and its copy both resolve.
         for (what, x) in [("of_brep on the body", &mut b), ("of_brep on its copy", &mut w)] {
@@ -669,56 +685,6 @@ fn faces_are_picked_on_the_box_and_on_its_working_copy() {
         Ok(())
     })
     .unwrap();
-}
-
-/// A pick skips an entity whose query returns an SMLib status, as the capi skips any status
-/// other than `SM_SUCCESS`; any other solidcore error fails the pick.
-#[test]
-fn a_solidcore_error_in_a_pick_is_an_error() {
-    use super::answer;
-    use super::blend::pick;
-    use solidcore::SolidError;
-    let all = [0usize, 1];
-    let points = [[0.0; 3]];
-    let status = pick(&all, &points, 1.0, 1e-6, |i, _| answer(if i == 0 { Err(SolidError::sm_err("q")) } else { Ok(0.5) }));
-    assert_eq!(status.unwrap().unwrap().0, vec![1], "a status skips the entity");
-    let other = pick(&all, &points, 1.0, 1e-6, |i, _| answer(if i == 0 { Err(SolidError::invalid_input("q", "owner")) } else { Ok(0.5) }));
-    assert!(matches!(other, Err(SolidError::InvalidInput { .. })), "{other:?}");
-    let unported = pick(&all, &points, 1.0, 1e-6, |i, _| answer(if i == 0 { Err(SolidError::unported("Sm::X", "u")) } else { Ok(0.5) }));
-    assert!(matches!(unported, Err(SolidError::Unported { .. })), "{unported:?}");
-}
-
-/// The capi's `moved_faces` reading: no mark, no move (SMLIB_ERR_NO_EFFECT); a mark is read once,
-/// and gone.
-#[test]
-fn a_draft_with_no_marked_face_left_has_no_effect() {
-    let body = make_box([0.0; 3], [10.0; 3]).unwrap();
-    super::with_body("marks", &body, |_, w| {
-        assert!(!moved_faces(w)?, "no face marked");
-        let f = w.face_list()[0];
-        mark_moved(w, &[f])?;
-        assert!(moved_faces(w)?, "a face marked");
-        assert!(!moved_faces(w)?, "the mark removed");
-        Ok(())
-    })
-    .unwrap();
-}
-
-/// A draft leaves no mark of its own on what it returns, on a plane or on a cylinder turned cone.
-#[test]
-fn a_draft_leaves_no_mark() {
-    let z = [0.0, 0.0, 1.0];
-    let bx = make_box([0.0; 3], [20.0, 30.0, 10.0]).unwrap();
-    let plane = draft(&bx, &[[10.0, 0.0, 5.0]], TOL, [0.0; 3], z, z, 0.1).unwrap();
-    let cyl = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
-    let cone = draft(&cyl, &[[5.0, 0.0, 5.0]], TOL, [0.0; 3], z, z, 0.1).unwrap();
-    for b in [plane, cone] {
-        super::with_body("marks", &b, |_, w| {
-            assert!(!moved_faces(w)?);
-            Ok(())
-        })
-        .unwrap();
-    }
 }
 
 /// A stepped block, 40 x 30 x 10 with its half x < 20 raised to 20 (rig case
@@ -926,6 +892,39 @@ fn a_cones_side_drafted_through_blind_holes_near_its_top_breaks_them_out() {
     assert!(rel(got, DRAFTED) < 1e-8, "{got}");
 }
 
+/// Two points on the 30 x 20 x 10 block's top pick it once, by the first (solidcore-ops' pick
+/// gives a face once per point; the operation takes each face once): the top moved up 2 is the
+/// 30 x 20 x 12 block, as for one point, and a draft of the front through two of its points is
+/// the draft of the front alone: a wedge of 30 h^2 tan(0.1) / 2 off, h = 10.
+#[test]
+fn two_points_on_one_face_pick_it_once() {
+    let block = || make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
+    let raised = offset_faces(&block(), &[[10.0, 10.0, 10.0], [20.0, 10.0, 10.0]], TOL, 2.0).unwrap();
+    assert_eq!(counts(&raised).unwrap(), [6, 12, 8]);
+    assert!(rel(volume(&raised, 1e-8).unwrap(), 7200.0) < 1e-9);
+    let z = [0.0, 0.0, 1.0];
+    let drafted = draft(&block(), &[[10.0, 0.0, 5.0], [20.0, 0.0, 5.0]], TOL, [0.0; 3], z, z, 0.1).unwrap();
+    assert_eq!(counts(&drafted).unwrap(), [6, 12, 8]);
+    let wedge = 30.0 * 100.0 * 0.1f64.tan() / 2.0;
+    assert!(rel(volume(&drafted, 1e-8).unwrap(), 6000.0 - wedge) < 1e-9);
+}
+
+/// A neutral plane oblique to the pull, normal N = (0, 0.6, 0.8) through the origin, the pull z:
+/// the 30 x 20 x 10 block's side x = 30 turns about its trace on the neutral plane (x = 30,
+/// 0.6 y + 0.8 z = 0), which runs at sin(alpha) = 0.8 to the pull in the face, by phi with
+/// sin(phi) = sin(5 degrees) / 0.8, so that it ends at 5 degrees to the pull: the plane
+/// x = 30 - tan(phi) (0.6 y + 0.8 z). What comes off is tan(phi) times the integral of
+/// 0.6 y + 0.8 z over the 20 x 10 side, 0.6 * 10 * 200 + 0.8 * 20 * 50 = 2000.
+#[test]
+fn a_draft_about_an_oblique_neutral_plane_hinges_on_its_trace() {
+    let block = make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
+    let phi = (5f64.to_radians().sin() / 0.8).asin();
+    let drafted = draft(&block, &[[30.0, 10.0, 5.0]], TOL, [0.0; 3], [0.0, 0.6, 0.8], [0.0, 0.0, 1.0], 5f64.to_radians()).unwrap();
+    assert_eq!(counts(&drafted).unwrap(), [6, 12, 8]);
+    let v = 6000.0 - 2000.0 * phi.tan();
+    assert!(rel(volume(&drafted, 1e-8).unwrap(), v) < 1e-9, "{} vs {v}", volume(&drafted, 1e-8).unwrap());
+}
+
 /// A flat L of two faces thickened by 2 with mitred walls: 2 x 10 x (20 + 22).
 #[test]
 fn an_l_sheet_thickens() {
@@ -957,6 +956,37 @@ fn a_wall_thicker_than_its_face_curves_is_refused_naming_the_largest() {
     let largest: f64 = largest.parse().unwrap();
     assert!((largest - 10.0).abs() < 1e-9, "{largest}");
     assert!(thicken(&sheet, 2.0, false).is_ok() && thicken(&sheet, -2.0, false).is_ok());
+}
+
+/// A sheet whose bend tightens to a corner between the fold check's samples: the quadratic
+/// profile (0, 0), (400, 0), (800 - c, 0), (800, c), (800, 400), (800, 800), (760, 840),
+/// (700, 840) lofted from c = 300 at z = 0 to c = 0 at z = 100, where two control points
+/// coincide (a hull's chine whose rows of control points meet at its end). A 5 wall into the
+/// bend folds near the corner. The refusal once named the least radius its samples saw, about
+/// 10 and far from the bend, as the largest wall: thicker than the 5 refused. It now names a
+/// wall thinner than the one refused, and a point on the bend where the fold is proved.
+#[test]
+fn a_fold_between_the_samples_names_a_thinner_wall_and_where_it_folds() {
+    use crate::sweeps::Curve;
+    let profile = |c: f64, z: f64| Curve::Nurbs {
+        degree: 2,
+        points: [(0.0, 0.0), (400.0, 0.0), (800.0 - c, 0.0), (800.0, c), (800.0, 400.0), (800.0, 800.0), (760.0, 840.0), (700.0, 840.0)]
+            .iter()
+            .map(|&(x, y)| [x, y, z, 1.0])
+            .collect(),
+        knots: vec![0.0, 0.0, 0.0, 1.0 / 6.0, 2.0 / 6.0, 0.5, 4.0 / 6.0, 5.0 / 6.0, 1.0, 1.0, 1.0],
+    };
+    let sheet = super::sweep::loft(&[vec![profile(300.0, 0.0)], vec![profile(0.0, 100.0)]], 1, false).unwrap();
+    let mut folds = 0;
+    for t in [5.0, -5.0] {
+        let Err(Error::WallFolds { largest, at }) = thicken(&sheet, t, false) else { continue };
+        folds += 1;
+        let largest = largest.unwrap_or_else(|| panic!("{t}: no largest wall named"));
+        assert!(largest < 5.0, "{t}: the largest wall named, {largest}, is not thinner than the wall refused");
+        let Some([x, y, z]) = at else { panic!("{t}: no point named") };
+        assert!(x > 600.0 && x <= 800.0 + 1e-6 && y > -1e-6 && y < 200.0 && (-1e-6..=100.0 + 1e-6).contains(&z), "{t}: {x} {y} {z}");
+    }
+    assert!(folds >= 1, "a 5 wall into the bend folds");
 }
 
 /// A thread's flank moved along its normal (#15661, #15715, #16866): an M12 x 1.75 groove, its

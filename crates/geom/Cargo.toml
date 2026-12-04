@@ -9,6 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-math = { workspace = true }
+solidcraft-kernel-services = { workspace = true }
 serde = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-tess = { workspace = true }
