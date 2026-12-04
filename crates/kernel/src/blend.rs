@@ -1186,6 +1186,18 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     crate::blend_smlib::chamfer(body, edges, distance)
 }
 
+/// A tangent conic fillet with a setback on each adjacent face.
+pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
+    body.require_brep("fillet")?;
+    if !distances.into_iter().all(|d| d.is_finite() && d > 1e-6 && d < 1e6) {
+        return Err(KernelError::Invalid("fillet distances must be positive".into()));
+    }
+    if edges.is_empty() || edges.len() > 1000 {
+        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    }
+    crate::blend_smlib::fillet_two_distances(body, edges, distances, flip)
+}
+
 pub use solidcraft_kernel_api::ChamferSide;
 
 /// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
@@ -2864,7 +2876,7 @@ mod tests {
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
             E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None },
             E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
-            E::WallFolds { largest: Some(0.25) },
+            E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
             E::DraftCutsThrough { at, depth: 0.5 },
             E::BlendsNotFollowed { exact: true, why: "a surface that cannot be continued".into() },

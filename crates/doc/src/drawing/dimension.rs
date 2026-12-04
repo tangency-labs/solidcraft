@@ -381,6 +381,32 @@ pub struct ModelFace {
     pub path: Vec<u64>,
 }
 
+/// One end of an edge, as it runs along its curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeEnd {
+    /// Where the edge starts.
+    Start,
+    /// Where the edge ends.
+    End,
+}
+
+/// A corner's `end_of_first` as saved: `start` or `end`, or `true` or `false` as the first
+/// version of it wrote, where `true` was the end the first edge runs to.
+fn end_of_first<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<EdgeEnd>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        End(EdgeEnd),
+        Runs(bool),
+    }
+    Ok(match Option::<Saved>::deserialize(d)? {
+        Some(Saved::End(end)) => Some(end),
+        Some(Saved::Runs(true)) => Some(EdgeEnd::End),
+        Some(Saved::Runs(false)) | None => None,
+    })
+}
+
 /// A point of a body: a corner, the end its named edges share, or with `centre` the centre of the
 /// circle or arc its one named edge is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -394,6 +420,11 @@ pub struct ModelPoint {
     /// The centre of the circle or arc `edges` names, not a corner.
     #[serde(default, skip_serializing_if = "is_false")]
     pub centre: bool,
+    /// Of a corner whose named edges share more than one end (the two halves of a hole's rim,
+    /// whose vertices have no other edge): which end of the first named edge it is. Without it
+    /// such a corner reads ambiguous, as it did before it was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_of_first")]
+    pub end_of_first: Option<EdgeEnd>,
     /// As [`ModelEdge::path`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<u64>,
@@ -575,6 +606,9 @@ pub(super) fn check_point(point: &ModelPoint) -> Result<()> {
     } else {
         require((2..=MAX_VERTEX_EDGES).contains(&point.edges.len()), || format!("a corner is where 2 to {MAX_VERTEX_EDGES} named edges meet"))?;
     }
+    require(point.end_of_first.is_none() || (!point.centre && point.edges.len() == 2), || {
+        "the end of the first edge is of a corner of two edges".into()
+    })?;
     point.edges.iter().try_for_each(|name| check_edge_name(name))
 }
 
@@ -971,7 +1005,26 @@ impl Document {
         };
         let centre = matches!(pick, CornerPick::Centre(_));
         let (body, origin_feature, edges) = picker.names(body, &edges)?;
-        Ok(ModelPoint { body, origin_feature, edges, centre, path: path.to_vec() })
+        let point = ModelPoint { body, origin_feature, edges, centre, end_of_first: None, path: path.to_vec() };
+        Ok(match pick {
+            CornerPick::Point(at) => self.which_end(model, point, *at),
+            _ => point,
+        })
+    }
+
+    /// `point` as it names the corner at `at` (in the design's frame) when its two edges meet at
+    /// more than one end: with the end of its first edge that is `at`. Unchanged when it finds one
+    /// corner already, or when neither end of its first edge is `at`.
+    fn which_end(&self, model: &Model, point: ModelPoint, at: Vec3) -> ModelPoint {
+        let mut lookup = Lookup::new(self, model);
+        if point.edges.len() != 2 || !matches!(lookup.corner(&point), Err(Status::Ambiguous(_))) {
+            return point;
+        }
+        [EdgeEnd::Start, EdgeEnd::End]
+            .into_iter()
+            .map(|end| ModelPoint { end_of_first: Some(end), ..point.clone() })
+            .find(|p| lookup.corner(p).is_ok_and(|(q, _)| q.dist(at) <= point_tolerance(at)))
+            .unwrap_or(point)
     }
 
     /// Keeps what each dimension last read, by drawing and dimension id, in its record, as a
@@ -1545,6 +1598,8 @@ impl<'a> Lookup<'a> {
         let names = self.names(i)?;
         let mut exact = true;
         let mut ends: Vec<Vec<Vec3>> = Vec::with_capacity(point.edges.len());
+        // The end of the first named edge the corner is, when it is one whole edge.
+        let mut first_end = None;
         for name in &point.edges {
             let (indices, whole) = match names.matching(name) {
                 Some(EdgeMatch::Edge(e)) => (vec![e], true),
@@ -1552,12 +1607,27 @@ impl<'a> Lookup<'a> {
                 None => return Err(self.lost_edge(i, name)),
             };
             exact &= whole && indices.iter().all(|e| names.verified(*e));
+            if ends.is_empty()
+                && let [e] = indices.as_slice()
+            {
+                first_end = point.end_of_first.and_then(|end| {
+                    let line = names.mesh.edges.get(*e)?;
+                    match end {
+                        EdgeEnd::Start => line.first(),
+                        EdgeEnd::End => line.last(),
+                    }
+                    .copied()
+                });
+            }
             let lines = indices.iter().filter_map(|e| names.mesh.edges.get(*e));
             ends.push(lines.flat_map(|line| [line.first(), line.last()]).flatten().copied().collect());
         }
-        match shared_ends(&ends).as_slice() {
+        let shared = shared_ends(&ends);
+        let chosen = |p: &&Vec3| first_end.is_some_and(|q: Vec3| q.dist(**p) <= point_tolerance(**p));
+        match shared.as_slice() {
             [] => Err(Status::lost(format!("edges `{}` no longer meet", point.edges.join("`, `")))),
             [p] => Ok((apply_point(&frame, *p), exact)),
+            several if let Some(p) = several.iter().find(chosen) => Ok((apply_point(&frame, *p), exact)),
             several => Err(Status::Ambiguous(several.iter().take(MAX_CANDIDATES).map(|p| Candidate::Corner(apply_point(&frame, *p))).collect())),
         }
     }
@@ -1985,6 +2055,42 @@ fn straddles(angles: [f64; 3], slack: f64) -> bool {
     low <= slack && high >= -slack && high - low < PI
 }
 
+/// The edges of `body` that meet at the vertex at `p` (in the body's own frame), read from the
+/// exact geometry: a vertex is there when its point, or the exact end of an edge it bounds, lies
+/// within `tol` of `p` or within the vertex's own tolerance. An imported vertex can sit off the
+/// ends of its edges' curves by up to that tolerance, so `p` can be any of them; every edge that
+/// uses the vertex is then at the corner, whichever end was given. Also says whether one of those
+/// points lies within `tol` itself, not only within a vertex's tolerance.
+fn edges_at_vertex(body: &solidcraft_kernel::Body, p: Vec3, tol: f64) -> (Vec<usize>, bool) {
+    let topology = body.topology();
+    let edges = body.edge_count();
+    let ends = |e: usize| -> Option<[(u32, Vec3); 2]> {
+        let [a, b] = topology.edge_vertices(e)?;
+        let curve = body.edge_curve(e)?;
+        let [t0, t1] = curve.interval();
+        let (s, t) = (curve.point(t0)?, curve.point(t1)?);
+        // Which curve end is which vertex: the nearer, so a reversed edge is read right too.
+        let (pa, pb) = (body.vertex_point(a as usize)?, body.vertex_point(b as usize)?);
+        Some(if s.dist(pa) + t.dist(pb) <= s.dist(pb) + t.dist(pa) { [(a, s), (b, t)] } else { [(a, t), (b, s)] })
+    };
+    let near = |v: u32, q: Vec3| q.dist(p) <= tol.max(body.vertex_tolerance(v as usize).unwrap_or(0.0));
+    let mut exact = false;
+    let mut here: Vec<u32> = Vec::new();
+    let points = (0..body.vertex_count())
+        .filter_map(|v| Some((u32::try_from(v).ok()?, body.vertex_point(v)?)))
+        .chain((0..edges).flat_map(|e| ends(e).into_iter().flatten()));
+    for (v, q) in points {
+        if near(v, q) {
+            exact |= q.dist(p) <= tol;
+            if !here.contains(&v) {
+                here.push(v);
+            }
+        }
+    }
+    let at = (0..edges).filter(|e| topology.edge_vertices(*e).is_some_and(|[a, b]| here.contains(&a) || here.contains(&b))).collect();
+    (at, exact)
+}
+
 /// One command's picks on the bodies placed through one occurrence path. Each body's edges are
 /// placed in the design's frame once, and only the body picked has its edge names worked out.
 struct Picker<'a> {
@@ -2090,15 +2196,24 @@ impl<'a> Picker<'a> {
 
     /// The corner at `p`: the body whose edges end there, and those edges.
     fn corner_at(&mut self, p: Vec3) -> Result<(usize, Vec<usize>)> {
-        let mut found: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut found: Vec<(usize, Vec<usize>, bool)> = Vec::new();
         for i in 0..self.state.bodies.len() {
-            let Some(lines) = self.placed(i) else { continue };
-            let ends_here = |line: &Vec<Vec3>| [line.first(), line.last()].into_iter().flatten().any(|q| q.dist(p) <= point_tolerance(p));
-            let edges: Vec<usize> = lines.iter().enumerate().filter(|(_, line)| ends_here(line)).map(|(e, _)| e).collect();
+            if self.placed(i).is_none() {
+                continue;
+            }
+            let Some(b) = self.state.bodies.get(i) else { continue };
+            let Some(back) = self.doc.body_frame_at(b, self.path).ok().and_then(|frame| mat_inverse(&frame)) else { continue };
+            let (edges, exact) = edges_at_vertex(&b.body, apply_point(&back, p), point_tolerance(p));
             if !edges.is_empty() {
-                found.push((i, edges));
+                found.push((i, edges, exact));
             }
         }
+        // A body whose corner is at `p` itself wins over one that reaches it only through an
+        // imported vertex's tolerance: a separate body can sit that close to it.
+        if found.iter().any(|(_, _, exact)| *exact) {
+            found.retain(|(_, _, exact)| *exact);
+        }
+        let mut found: Vec<(usize, Vec<usize>)> = found.into_iter().map(|(i, edges, _)| (i, edges)).collect();
         let corner = at(&EdgePick::Point(p));
         match found.pop() {
             Some(_) if !found.is_empty() => Err(DocError::Invalid(format!("{corner} is a corner of more than one body: give its edges"))),

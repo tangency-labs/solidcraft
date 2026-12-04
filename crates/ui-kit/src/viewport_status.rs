@@ -60,6 +60,8 @@ pub struct StatusPresentation {
     pub summary_popup: Option<Id>,
     pub summary_members: Vec<String>,
     pub summary_suspended: bool,
+    /// Whether a command dialog was open last frame: only its start dismisses a popup (#25927).
+    pub dialog_open: bool,
 }
 
 impl StatusPresentation {
