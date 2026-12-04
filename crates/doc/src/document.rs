@@ -12,7 +12,7 @@ use crate::points::{Dir, FacePick, Position};
 use crate::{DocError, Result};
 
 pub const MAX_FEATURES: usize = 10_000;
-pub const MAX_PARAMS: usize = 10_000;
+pub const MAX_PARAMS: usize = 100_000;
 /// Limit the quadratic number of pair checks in a finger-joint feature.
 pub const MAX_FINGER_JOINT_BODIES: usize = 32;
 /// Largest feature id a replayed feature may keep (`Document::insert_feature`): exact in JSON
@@ -368,6 +368,25 @@ impl Touching {
 
     fn is_separate(&self) -> bool {
         *self == Touching::Separate
+    }
+}
+
+/// How Convert Mesh finds a mesh's faces (`mesh.convert`'s `method`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshConvertMethod {
+    /// Certified planes and cylinders where the kernel can prove them, else the mesh's facets.
+    #[default]
+    Standard,
+    /// The mesh painted into face groups, each fitted a plane, cylinder, cone, sphere or torus,
+    /// and the solid rebuilt on those surfaces (crates/feature-mesh-fit/src/untessellator). Faces no primitive holds
+    /// stay planar facets.
+    Reconstruct,
+}
+
+impl MeshConvertMethod {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Standard
     }
 }
 
@@ -2065,6 +2084,11 @@ pub enum FeatureKind {
         /// open, the faces left a surface body.
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
         heal: bool,
+        /// Where the healer refuses the pick, also delete the faces a larger selection that heals
+        /// needs (`kernel::delete_faces_grown`). Off in a feature saved without it, so a Delete
+        /// Face in error in an old design does not start removing faces after an update.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        grow: bool,
     },
     /// A box around bodies, grown by a margin.
     BoundingSolid {
@@ -3810,6 +3834,10 @@ pub enum FeatureKind {
         body: BodyName,
         #[walk(length = "Tolerance")]
         tolerance: Expr,
+        /// How the faces are found; designs from before `format/pending/mesh-convert-method.rs`
+        /// have none, the standard conversion.
+        #[serde(default, skip_serializing_if = "MeshConvertMethod::is_default")]
+        method: MeshConvertMethod,
         /// Repair the mesh first, without moving it: holes filled over their own corners, doubled,
         /// flipped and stray facets put right, edges of more than two facets left with two
         /// (`format/pending/mesh-convert-repair.rs`). Off in designs from before it, which convert
@@ -4032,6 +4060,14 @@ pub enum FilletStyle {
     Constant,
     /// `radius` is the chord: the width across the blend.
     Chord,
+    /// The feature's `radius` stores Distance 1. Both distances are measured along
+    /// their faces from the edge. Flipping swaps which face receives each distance.
+    TwoDistance {
+        #[walk(length = "Distance 2")]
+        distance2: Expr,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip: bool,
+    },
     /// G2 quintic blend of planar faces along a straight edge. `radius` sets the
     /// equivalent circular setback, not a constant curvature radius.
     Curvature,
@@ -4095,6 +4131,7 @@ impl FilletStyle {
             FilletStyle::Constant => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
+            FilletStyle::TwoDistance { .. } => "Distance 1",
             FilletStyle::Variable { .. } | FilletStyle::Spline { .. } => "Start radius",
         }
     }

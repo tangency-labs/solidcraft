@@ -3007,7 +3007,7 @@ fn boundary_walks(record: &solidcore_record::brep::Brep, uses: &BTreeMap<usize, 
 /// Features that worked in `before` and fail in `after`: (name, error). When `include_left_out`
 /// is true, body patterns that newly leave out a source body they copied before are reported too
 /// (so a timeline reorder cannot silently drop pattern copies with a warning and zero errors).
-fn newly_broken(before: &solidcraft_doc::Model, after: &solidcraft_doc::Model, include_left_out: bool) -> Vec<(String, String)> {
+pub(super) fn newly_broken(before: &solidcraft_doc::Model, after: &solidcraft_doc::Model, include_left_out: bool) -> Vec<(String, String)> {
     after
         .results
         .iter()
@@ -3395,6 +3395,11 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
             solidcraft_doc::FilletStyle::Spline { .. } => {
                 for (i, (key, _)) in keys.iter_mut().enumerate().skip(1) {
                     *key = format!("fillet.control.{i}");
+                }
+            }
+            solidcraft_doc::FilletStyle::TwoDistance { .. } => {
+                if let Some((key, _)) = keys.get_mut(1) {
+                    *key = "fillet.distance2".into();
                 }
             }
             solidcraft_doc::FilletStyle::Constant | solidcraft_doc::FilletStyle::Chord | solidcraft_doc::FilletStyle::Curvature => {}
@@ -3873,6 +3878,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("stays_surface").or_insert_with(|| json!(stays));
+    }
+    // An edit keeps the stored `grow`.
+    if let FeatureKind::DeleteFace { grow, .. } = &old.kind
+        && cid == "face.delete"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("grow").or_insert_with(|| json!(grow));
     }
     if let FeatureKind::Thread { continuous_flanks, .. } = &old.kind
         && cid == "solid.thread"

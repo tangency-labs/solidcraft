@@ -709,14 +709,27 @@ pub(crate) fn part_role(origins: &[FaceOrigin], part: &str) -> Option<String> {
 /// count, xyz f64 bit patterns, u64 triangle count, then each triangle's u32 indices.
 /// The producer versions face ordering; bump this domain when the input encoding changes.
 pub(crate) fn reconstructed_tool(body: Body, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, kind: ReconstructionKind) -> Traced {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(b"solidcraft-mesh-reconstruction-v6");
-    hash.update([match kind {
+    let kind = match kind {
         ReconstructionKind::Analytic => 0,
         ReconstructionKind::Faceted => 1,
-    }]);
-    hash.update(FACE_ORDER_VERSION.to_le_bytes());
+    };
+    mesh_faces_named(body, b"solidcraft-mesh-reconstruction-v6", FACE_ORDER_VERSION, kind, positions, triangles, tolerance)
+}
+
+/// A mesh rebuilt by Convert Mesh's Reconstruct method (crates/feature-mesh-fit/src/untessellator), its faces named
+/// like [`reconstructed_tool`]'s, under a prefix of their own: the face order is untessellator's.
+pub(crate) fn reconstructed_primitives_tool(body: Body, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Traced {
+    mesh_faces_named(body, b"solidcraft-mesh-untessellate-v1", 1, 0, positions, triangles, tolerance)
+}
+
+/// Each face of a body rebuilt from a mesh named `mesh:<digest>:face:<k>`, the digest of the
+/// method (`prefix`, `order` and `kind`), the tolerance and the mesh.
+fn mesh_faces_named(body: Body, prefix: &[u8], order: u32, kind: u8, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Traced {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(prefix);
+    hash.update([kind]);
+    hash.update(order.to_le_bytes());
     hash.update(tolerance.to_le_bytes());
     hash.update((positions.len() as u64).to_le_bytes());
     for p in positions {
@@ -760,7 +773,11 @@ pub(crate) fn linked_tool_from(body: Body, fid: u64, carried: &[String], source:
             Some(k) => {
                 let numbered = format!("face:{k}");
                 match carried.get(k).filter(|n| !n.is_empty()) {
-                    Some(name) => vec![link_role(fid, name, 0), numbered],
+                    Some(name) => {
+                        let primary = link_role(fid, name, 0);
+                        let legacy = legacy_link_role(fid, name, 0);
+                        if legacy == primary { vec![primary, numbered] } else { vec![primary, legacy, numbered] }
+                    }
                     None => vec![numbered],
                 }
             }
@@ -775,16 +792,34 @@ const MAX_LINK_DEPTH: usize = 32;
 /// The role of a face a linked design named `name`: `link:<digest>`, a digest of the name (which
 /// may hold anything: `@`, `|` and feature numbers of that design mean something else here). A
 /// piece keeps its qualifier, with the faces around it named the same way (`F<fid>:link:…`), so
-/// its pieces are told apart and found as they are in that design.
+/// its pieces are told apart and found as they are in that design; a Split Face or Fold piece role
+/// keeps its prefix (`F<fid>:split:link:…` / `F<fid>:fold:link:…`) so each split piece still
+/// stands for itself across links.
 pub(crate) fn link_role(fid: u64, name: &str, depth: usize) -> String {
+    link_role_inner(fid, name, depth, true)
+}
+
+/// Pre-piece-role form of [`link_role`] (`F<fid>:link:…` for every qualifier), kept as a synonym
+/// on linked faces so assemblies saved before split/fold piece roles kept their prefix still match.
+fn legacy_link_role(fid: u64, name: &str, depth: usize) -> String {
+    link_role_inner(fid, name, depth, false)
+}
+
+fn link_role_inner(fid: u64, name: &str, depth: usize, preserve_piece_role: bool) -> String {
     let Some((stem, around)) = crate::piece_names::piece_parts(name).filter(|_| depth < MAX_LINK_DEPTH) else {
         // FNV-1a: the same digest on every build and platform.
         let digest = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         return format!("link:{digest:016x}");
     };
-    let mut role = link_role(fid, stem, depth + 1);
+    let mut role = link_role_inner(fid, stem, depth + 1, preserve_piece_role);
     if name.get(stem.len()..).is_some_and(|rest| rest.starts_with("#[")) {
-        let around: Vec<String> = around.iter().map(|a| format!("F{fid}:{}", link_role(fid, a, depth + 1))).collect();
+        let around: Vec<String> = around
+            .iter()
+            .map(|a| {
+                let prefix = if preserve_piece_role { crate::history_names::piece_role_prefix(a).unwrap_or("") } else { "" };
+                format!("F{fid}:{prefix}{}", link_role_inner(fid, a, depth + 1, preserve_piece_role))
+            })
+            .collect();
         role.push_str(&format!("#[{}]", around.join(",")));
     }
     if let Some((_, k)) = name.rsplit_once('#').filter(|(_, k)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {

@@ -12,6 +12,8 @@ pub const TABLE: Page = Page {
     items: &[
         "table_custom",
         "table_fitted",
+        "TableDensity",
+        "compact_table_row_height",
         "settings_mouse_mapping",
         "Column",
         "Table",
@@ -141,6 +143,84 @@ ui_kit::table_custom(ui, "params", &columns, "No parameters yet", |ui, table| {
                 ui.data_mut(|data| data.insert_temp(state_id, selection));
             });
         }
+        state(ui, "Compact (opt-in dense rows)", |ui| {
+            let columns = [
+                ui_kit::Column::new("Pin", 0.6),
+                ui_kit::Column::new("Name", 1.2).flex(),
+                ui_kit::Column::new("Type", 0.9),
+                ui_kit::Column::new("Delete", 0.3).icon_only(),
+            ];
+            let open_id = ui.make_persistent_id("gallery_compact_group");
+            let mut open = ui.data(|data| data.get_temp::<bool>(open_id)).unwrap_or(true);
+            let pins_id = ui.make_persistent_id("gallery_compact_pins");
+            let mut pins = ui
+                .data(|data| data.get_temp::<Vec<(usize, String, usize)>>(pins_id))
+                .unwrap_or_else(|| vec![(1, "PA0".into(), 0), (2, "PA1".into(), 1), (3, "VDD".into(), 2), (4, "GND".into(), 2)]);
+            let selected_id = ui.make_persistent_id("gallery_compact_selected");
+            let mut selected = ui.data(|data| data.get_temp::<usize>(selected_id)).unwrap_or(0);
+            if !pins.is_empty() {
+                selected = selected.min(pins.len() - 1);
+            }
+            let mut remove = None;
+            let mut add = false;
+            ui_kit::table_custom(ui, "gallery_compact", &columns, "No pins yet", |ui, table| {
+                table.compact();
+                table.headers(ui, |_, _| false);
+                table.group(ui, "bank_a", "Bank A", pins.len(), &mut open);
+                if open {
+                    for (i, (pin, name, kind)) in pins.iter_mut().enumerate() {
+                        let invalid = name.trim().is_empty();
+                        let response = table.row(ui, &format!("pin{pin}"), i == selected, |row| {
+                            row.cell(|ui| ui_kit::text(ui, &pin.to_string(), ui_kit::Text::MonoCell));
+                            row.cell(|ui| {
+                                if ui_kit::cell_editor(ui, ui.scope_id().with(("compact", *pin)), name, "Pin name", invalid).gained_focus() {
+                                    selected = i;
+                                }
+                            });
+                            row.cell(|ui| {
+                                if ui_kit::dropdown(ui, &format!("compact_type_{pin}"), kind, &["Input", "Output", "Power"]).clicked() {
+                                    selected = i;
+                                }
+                            });
+                            row.cell(|ui| {
+                                if ui_kit::bin_button(ui, "Delete").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        });
+                        if response.clicked() {
+                            selected = i;
+                        }
+                    }
+                }
+                add = table.add_prompt(ui, "Add pin", "Add a pin").clicked();
+            });
+            if let Some(i) = remove
+                && i < pins.len()
+            {
+                let (pin, name, _) = pins.remove(i);
+                d.said(format!("deleted pin {pin} ({name})"));
+                if i < selected {
+                    selected = selected.saturating_sub(1);
+                }
+                if !pins.is_empty() {
+                    selected = selected.min(pins.len() - 1);
+                }
+            }
+            if add {
+                let next_pin = pins.iter().map(|(pin, _, _)| *pin).max().unwrap_or(0).saturating_add(1);
+                let name = format!("PA{}", next_pin.saturating_sub(1));
+                d.said(format!("added pin {next_pin} ({name})"));
+                pins.push((next_pin, name, 0));
+                selected = pins.len() - 1;
+                open = true;
+            }
+            ui.data_mut(|data| {
+                data.insert_temp(open_id, open);
+                data.insert_temp(pins_id, pins);
+                data.insert_temp(selected_id, selected);
+            });
+        });
         state(ui, "Empty", |ui| {
             ui_kit::table_custom(ui, "gallery_empty", &[ui_kit::Column::new("Name", 1.0).flex()], "No configurations yet", |ui, table| {
                 table.headers(ui, |_, _| false);
