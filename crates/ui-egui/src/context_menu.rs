@@ -2258,6 +2258,22 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         .filter(|id| ss.sketch.constraints.iter().any(|c| &c.id == id && c.kind.value().is_some()))
         .collect();
     let mut v = Vec::new();
+    // Suppress or Unsuppress the selected constraints: all suppressed offers Unsuppress.
+    let picked_constraints: Vec<&solidcraft_engine::sketch::Constraint> = app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::SketchConstraint { id } => ss.sketch.constraints.iter().find(|c| &c.id == id),
+            _ => None,
+        })
+        .collect();
+    if !picked_constraints.is_empty() {
+        let off = picked_constraints.iter().all(|c| c.suppressed);
+        let label = if off { tr!(app, "ui.sketch_unsuppress_item") } else { tr!(app, "ui.sketch_suppress_item") };
+        let ids: Vec<&str> = picked_constraints.iter().map(|c| c.id.as_str()).collect();
+        v.push(cmd(app, "sketch.suppress", label).with(json!({ "constraints": ids, "suppressed": !off })));
+    }
     if curves.is_empty() && points.is_empty() {
         if dims.len() == 1 {
             v.push(cmd(app, "sketch.toggle_driven", "Toggle Driven Dimension").with(json!({ "constraint": dims[0] })));

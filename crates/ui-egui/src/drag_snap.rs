@@ -138,16 +138,17 @@ fn already_coincident(sk: &Sketch, mi: usize, ti: usize) -> bool {
         || sk
             .constraints
             .iter()
-            .any(|c| !c.driven && matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == mi && q == ti) || (p == ti && q == mi)))
+            .any(|c| !c.driven && c.drives() && matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == mi && q == ti) || (p == ti && q == mi)))
 }
 
 fn already_midpoint(sk: &Sketch, mi: usize, ci: usize) -> bool {
-    sk.constraints.iter().any(|c| !c.driven && matches!(c.kind, ConstraintKind::Midpoint { p, l } if p == mi && l == ci))
+    sk.constraints.iter().any(|c| !c.driven && c.drives() && matches!(c.kind, ConstraintKind::Midpoint { p, l } if p == mi && l == ci))
 }
 
 fn already_on_curve(sk: &Sketch, mi: usize, ci: usize) -> bool {
     sk.constraints.iter().any(|c| {
         !c.driven
+            && c.drives()
             && matches!(
                 c.kind,
                 ConstraintKind::PointOnCurve { p, c: curve }
@@ -165,7 +166,7 @@ fn point_axis_constrained(sk: &Sketch, mi: usize, moving: &[(usize, Vec2)], excl
     let mut x_locked = false;
     let mut y_locked = false;
     for c in &sk.constraints {
-        if c.driven {
+        if c.driven || !c.drives() {
             continue;
         }
         match c.kind {
@@ -214,7 +215,7 @@ fn point_axis_constrained(sk: &Sketch, mi: usize, moving: &[(usize, Vec2)], excl
 
 fn already_aligned_with(sk: &Sketch, mi: usize, ti: usize, horizontal: bool) -> bool {
     sk.constraints.iter().any(|c| {
-        if c.driven {
+        if c.driven || !c.drives() {
             return false;
         }
         match c.kind {
@@ -374,6 +375,7 @@ fn find_inner(
     }
     for c in &sk.constraints {
         if !c.driven
+            && c.drives()
             && let ConstraintKind::Midpoint { p, l } = c.kind
             && !sk.point_locked(p)
             && let Some(CurveKind::Line { a, b }) = sk.curves.get(l).map(|cu| &cu.kind)
@@ -485,7 +487,7 @@ pub fn moving_points<'a>(sk: &Sketch, entities: impl IntoIterator<Item = &'a str
     let middles: Vec<(usize, usize, usize)> = sk
         .constraints
         .iter()
-        .filter(|c| !c.driven)
+        .filter(|c| !c.driven && c.drives())
         .filter_map(|c| match c.kind {
             ConstraintKind::Midpoint { p, l } => match sk.curves.get(l).map(|c| &c.kind) {
                 Some(CurveKind::Line { a, b }) => Some((p, *a, *b)),
@@ -830,7 +832,8 @@ mod tests {
         }
         let snap = snap_of(&s).expect("a suppressed dimension no longer holds the point");
         assert_eq!(snap.target, Target::Align, "{snap:?}");
-        assert_eq!(snap.at.y, 0.3);
+        // Level with the nearest point, the line's own start (y 0), 0.1 from the cursor.
+        assert_eq!(snap.at.y, 0.0);
         clear();
     }
 
