@@ -122,7 +122,7 @@
 {"case":"cone_base_apex_pole_dm0_25","input_hash":"2454ca547b03e075","values":{"out":{"m":[30821.607,33039.093,3686.0379,1557.3943,-1000.0,15400.0],"n":149}}}
 {"case":"curve_bounded_base","input_hash":"08e69c36e276d62c","values":{"out":{"m":[32467.673,32486.558,7990.526,1277.7321,-5.2469766,15400.0],"n":84}}}
 {"case":"cylinder_offset_to_axis_minus","input_hash":"88d6e6b24600e1c3","values":{"out":{"m":[9.0,11.0,3.9215686,168.43949,-1.0,2.0],"n":51}}}
-{"case":"drop_curve_surface_sms_offset_p2","input_hash":"5e1f860b18495ff1","values":{"out":{"m":[753658.08,800557.62,338155.35,1386.715,-7144.7889,56458.458],"n":110}}}
+{"case":"drop_curve_surface_sms_offset_p2","input_hash":"c7f30b24a0dacbad","values":{"out":{"m":[753658.08,800557.62,338155.35,1386.715,-7144.7889,56458.458],"n":110}}}
 {"case":"equality","input_hash":"50291efcf422bcfb","values":{"out":{"m":[10.0,10.0,5.3636364,207.94415,0.0,1.0],"n":22}}}
 {"case":"extension_of_curve_bounded_base","input_hash":"dd0f2710bd5f23a9","values":{"out":{"m":[31482.535,31483.881,14447.509,1088.8875,-0.24336799,15400.0],"n":73}}}
 {"case":"extension_periodic_wrap","input_hash":"5e5e58f6decc6c55","values":{"out":{"m":[121333.07,121502.08,57707.972,2621.3014,-8.560254,15400.0],"n":185}}}
@@ -3042,8 +3042,8 @@
 {"case":"hyperboloid_base_offset_edits","input_hash":"f1b6bf9a0cff5137","values":{"out":{"m":[91284.017,91329.619,36977.528,1627.0986,-1.7077245,15400.0],"n":159}}}
 {"case":"hyperboloid_base_offset_script","input_hash":"41dd7d7fa66474ae","values":{"out":{"m":[77648.388,77767.735,38751.71,1883.3946,-16.568542,15400.0],"n":186}}}
 {"case":"hyperboloid_base_read_db","input_hash":"ced720856f5484f5","values":{"out":{"m":[30429.015,30444.467,8753.3452,556.17886,-1.7077245,15400.0],"n":54}}}
-{"case":"merge_offset_nurb_r5","input_hash":"02d58a169d291e6d","values":{"out":{"m":[30780.109,32873.988,4597.6471,1523.1246,-1000.0,15400.0],"n":114}}}
-{"case":"merge_offset_nurb_rm5","input_hash":"01ec3703499fe898","values":{"out":{"m":[30639.973,32757.775,4535.911,1513.3049,-1000.0,15400.0],"n":114}}}
+{"case":"merge_offset_nurb_r5","input_hash":"6fba1d51806d0e41","values":{"out":{"m":[30780.109,32873.988,4597.6471,1523.1246,-1000.0,15400.0],"n":114}}}
+{"case":"merge_offset_nurb_rm5","input_hash":"00aa9ee0e9b42dfc","values":{"out":{"m":[30639.973,32757.775,4535.911,1513.3049,-1000.0,15400.0],"n":114}}}
 {"case":"nested_offsets_add","input_hash":"c0d94c341314f0af","values":{"out":{"m":[30840.825,30846.926,6296.7506,1204.6054,-1.0,15400.0],"n":81}}}
 {"case":"nested_step_inversion_extends_inner","input_hash":"67c87070af1acdb1","values":{"out":{"m":[79177.969,79246.289,28119.56,1751.4391,-4.8888184,15400.0],"n":115}}}
 {"case":"nested_twice_fails","input_hash":"e83af460a3a16606","values":{"out":{"m":[41818.181,41818.227,28481.797,394.98982,-0.022744985,15400.0],"n":34}}}
@@ -3068,7 +3068,7 @@
 {"case":"step_allpt_unknown_sing","input_hash":"896011b22a922078","values":{"out":{"m":[43829.0,43829.0,23520.556,400.22053,0.0,15410.0],"n":36}}}
 {"case":"step_base","input_hash":"3337901d08a8b847","values":{"out":{"m":[30853.34,30855.023,6151.9119,1216.4452,-0.24414263,15410.0],"n":83}}}
 {"case":"step_inversion","input_hash":"a1c2231d048df463","values":{"out":[0.0,0.0,0.4,0.6,4.0,1001.0,0.0,0.4,0.6,4.0]}}
-{"case":"surface_sms_offset_m1","input_hash":"f1affd0df21ae9bb","values":{"out":{"m":[30919.851,31306.034,4103.2132,1893.5153,-57.36933,15400.0],"n":130}}}
+{"case":"surface_sms_offset_m1","input_hash":"fe7452120c0c6167","values":{"out":{"m":[30919.851,31306.034,4103.2132,1893.5153,-57.36933,15400.0],"n":130}}}
 {"case":"third_derivative_outputs","input_hash":"4359027cdff08f33","values":{"out":{"m":[72.712898,128.56255,38.947436,2908.4211,-3.2712678,8.6655595],"n":146}}}
 {"case":"too_many_derivatives","input_hash":"2aee999a162a0fa2","values":{"out":[0.0,1001.0,1001.0,1001.0,1001.0]}}
 {"case":"topo_nested_zero_offsets","input_hash":"001332ce9388f54c","values":{"out":{"m":[30843.6,31253.6,3160.7228,1371.2152,-100.0,15400.0],"n":162}}}

@@ -1843,11 +1843,11 @@
 {"case":"gen1498","input_hash":"90185c759ee1d9b9","values":{"rec":{"m":[1183.3467,1183.3467,1134.0345,467.02165,0.0,1001.0],"n":38}}}
 {"case":"gen1499","input_hash":"23aa599ce255fa58","values":{"rec":[0.0,0.0,0.0,2.5420515,0.0]}}
 {"case":"line_span_leaves_domain","input_hash":"a280f74cf3dcc963","values":{"rec":[0.0,0.0,0.0,0.2,2.220446e-16]}}
-{"case":"prog_drop_trim_ps10_1_sub_piece_natural_boundary","input_hash":"a9687f07f1a9be71","values":{"rec":{"m":[8.0,"inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":22}}}
-{"case":"prog_drop_trim_ps10_2_non_iso_large_aspect","input_hash":"367bddae7195bc21","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":254}}}
-{"case":"prog_drop_trim_ps10_3_small_cylinder_end_on_boundary","input_hash":"7ce849821ca138e5","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":128}}}
-{"case":"prog_drop_trim_ps10_4_short_curve_not_over_surface","input_hash":"7f0af3a505e0d51d","values":{"rec":[0.0,0.0,0.0,0.0]}}
-{"case":"prog_drop_trim_ps10_5_long_natural_boundary_large_aspect","input_hash":"20e011864e72eed9","values":{"rec":{"m":[18.0,"inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":22}}}
+{"case":"prog_drop_trim_ps10_1_sub_piece_natural_boundary","input_hash":"2f24b1b8d47da829","values":{"rec":{"m":[8.0,"inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":22}}}
+{"case":"prog_drop_trim_ps10_2_non_iso_large_aspect","input_hash":"e5b57208bdd5a039","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":254}}}
+{"case":"prog_drop_trim_ps10_3_small_cylinder_end_on_boundary","input_hash":"cb6920b9e1621885","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":128}}}
+{"case":"prog_drop_trim_ps10_4_short_curve_not_over_surface","input_hash":"84a97ef3b1d620bd","values":{"rec":[0.0,0.0,0.0,0.0]}}
+{"case":"prog_drop_trim_ps10_5_long_natural_boundary_large_aspect","input_hash":"80c1e8324ebaf6d1","values":{"rec":{"m":[18.0,"inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":22}}}
 {"case":"rectangle_bottom_edge_iso","input_hash":"9d0ecb4df392e550","values":{"rec":{"m":[8.0,"inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":22}}}
 {"case":"rectangle_diagonal_not_iso","input_hash":"bd93d0c3718e3333","values":{"rec":[0.0,0.0,0.0,0.0,0.0]}}
 {"case":"rectangle_edge_lifted_iso","input_hash":"eebf1012105a2a9c","values":{"rec":{"m":[8.0,"inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":22}}}
