@@ -1841,7 +1841,10 @@ fn projected_edges_owned(body: &crate::ModelBody, mesh: &Mesh, plane: &Plane, ed
 /// the two ends, not taken for one point, left the loop open, so an offset of one curve found
 /// no chain to follow. The vertex is the point both edges share.
 fn at_vertices(body: &crate::ModelBody, plane: &Plane, e: usize, g: &mut [LinkGeom]) {
-    let Some(ends) = body.body.topology().edge_vertices(e) else { return };
+    let Some(mut ends) = body.body.topology().edge_vertices(e).map(|v| v.to_vec()) else { return };
+    // A closed edge starts and ends at one vertex: it moves one end, as any vertex does, and
+    // the other stays where the curve has it (a fillet rim saved as one spline keeps its shape).
+    ends.dedup();
     let vertices: Option<Vec<_>> = ends.iter().map(|v| body.body.vertex_point(*v as usize)).collect();
     let Some(vertices) = vertices else { return };
     let Some(edge_tolerance) = body.body.edge_tolerance(e) else { return };
