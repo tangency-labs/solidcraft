@@ -1,11 +1,14 @@
-//! Unit tests for `cargo xtask drawing-remeasure`: paper-number precision parsing, exact kernel
+//! Unit tests for `cargo xtask drawing-standards --remeasure`: paper-number precision parsing, exact kernel
 //! re-measurement across all dimension kinds, unit conversion, and drift/error detection.
 
 use std::f64::consts::PI;
 
 use serde_json::{Value, json};
 
-use super::format_readable;
+use super::super::{
+    format_readable, report,
+    scene::{SheetBundle, Standard},
+};
 use super::measure::{ParsedPaper, RemeasureBundle, check_bundle, mm_to_display_units, parse_paper_measurement};
 
 fn parse_bundle(v: Value) -> RemeasureBundle {
@@ -281,8 +284,10 @@ fn detects_wrong_internal_value_lost_status_and_undrawn_dimensions() {
     let report = check_bundle(&bundle);
     assert!(!report.passed);
     assert_eq!(report.failure_count, 3);
-    let readable = format_readable(&report);
-    assert!(readable.contains("FAIL (3 checked, 3 failed)"));
+    let mut combined = self::report(&SheetBundle::default(), Standard::Asme, Vec::new());
+    combined.add_remeasure(report);
+    let readable = format_readable(&combined);
+    assert!(readable.contains("FAIL (3 findings)"));
     assert!(readable.contains("d_wrong_snap"));
     assert!(readable.contains("d_lost"));
     assert!(readable.contains("d_undrawn"));

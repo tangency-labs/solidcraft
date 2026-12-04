@@ -9,7 +9,6 @@ mod assets;
 mod book;
 mod ci;
 mod drawing_corpus;
-mod drawing_remeasure;
 mod drawing_standards;
 mod external_corpus;
 mod fast;
@@ -135,16 +134,12 @@ commands:
   drawing-corpus (--manifest FILE | --count N [--seed S]) [--out DIR] [--json-out FILE] [--md-out FILE] [--standards asme,iso] [--timeout SECS] [--jobs N] [--only NAME] [--limit N] [--cli PATH] [--sufficiency-cmd CMD] [--keep-exports] [--no-fail]
                   run the headless drawing pipeline (ASME B 3rd-angle and ISO A3 1st-angle,
                   front/top/right + iso, auto dimensions, PDF/SVG export) and checkers
-                  (drawing-standards, drawing-remeasure, drawing-sufficiency hook) over a public
+                  (drawing-standards, its re-measure pass, drawing-sufficiency hook) over a public
                   synthetic STEP manifest; defaults to tools/synthetic-step/drawing-l0.toml
-  drawing-remeasure (--bundle FILE | --design FILE) [--sheet NAME] [--cli PATH] [--json] [--json-out FILE] [--no-fail]
-                  independently re-measure every dimension on a drawing sheet against SolidCraft's exact
-                  kernel geometry (model.faces and model.edges) and fail if the paper value differs
-                  beyond its displayed precision
-  drawing-standards (--scene FILE | --design FILE | --step FILE) [--standard asme|asme_inch|iso] [--sheet NAME] [--cli PATH] [--pdf FILE] [--svg FILE] [--dxf FILE] [--export-dir DIR] [--json] [--json-out FILE] [--no-fail]
+  drawing-standards (--scene FILE | --design FILE | --step FILE) [--standard asme|asme_inch|iso] [--drawing ID_OR_NAME] [--sheet NAME] [--cli PATH] [--pdf FILE] [--svg FILE] [--dxf FILE] [--export-dir DIR] [--sufficiency] [--remeasure] [--json] [--json-out FILE] [--no-fail]
                   check a drawing's paper scene (drawing.scene) and optional exports against ASME Y14 /
                   ISO 128 / 129 / 5455 / 5457 / AWS A2.4 drafting standards rules; separate from
-                  drawing.check
+                  drawing.check. Optional passes check missing and redundant dimensions or re-measure paper values.
   external-corpus [--bless WHY] [--only NAME] [--cli PATH]
                   import the real-world STEP files listed in tests/external-corpus.toml and
                   check body counts, total volumes and areas within tolerances and time and
@@ -265,7 +260,6 @@ fn main() -> ExitCode {
         }
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
         Some("drawing-corpus") => drawing_corpus::run(&root(), &rest),
-        Some("drawing-remeasure") => drawing_remeasure::run(&root(), &rest),
         Some("drawing-standards") => drawing_standards::run(&root(), &rest),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
         Some("licences") => licences::run(&root(), rest.contains(&"--check")),

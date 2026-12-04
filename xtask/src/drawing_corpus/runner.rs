@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::drawing_remeasure::measure::{
+use crate::drawing_standards::check_bundle as check_standards;
+use crate::drawing_standards::remeasure::measure::{
     InspectedDimension, KernelBody, KernelEdge, KernelFace, RemeasureBundle, ViewBasis, check_bundle as check_remeasure,
 };
-use crate::drawing_standards::check_bundle as check_standards;
 use crate::drawing_standards::rules::ExportFiles;
 use crate::drawing_standards::scene::{DrawingInfo, SheetBundle, Standard, ViewInfo, encode_crockford};
 
