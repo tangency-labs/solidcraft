@@ -808,6 +808,32 @@ mod tests {
         clear();
     }
 
+    /// A suppressed dimension holds nothing: its value is no target for a drag. A vertical distance
+    /// held by a driving dimension stops the point lining up; once it is suppressed the point lines
+    /// up again.
+    #[test]
+    fn a_suppressed_dimension_value_is_not_a_snap_target() {
+        let mut s = Sketch::new();
+        let _ = s.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, Some("l1")).unwrap();
+        let _ = s.add_point(Vec2::new(30.0, 0.3), Some("p_other"));
+        let p_start = s.resolve_point("l1.start").unwrap();
+        let p_end = s.resolve_point("l1.end").unwrap();
+        let p_end_id = s.points[p_end].id.clone();
+        let k = s.add_constraint(ConstraintKind::DistanceY { p: p_start, q: p_end, value: 0.0 }, None).unwrap();
+        let snap_of = |s: &Sketch| {
+            let (own, ex) = moving_points(s, [p_end_id.as_str()]);
+            find_for_drag(s, &p_end_id, Vec2::new(12.0, 0.1), Vec2::ZERO, &[(own[0], Vec2::new(12.0, 0.1))], &ex, 0.1)
+        };
+        assert!(snap_of(&s).is_none(), "a driving dimension keeps the point level: no Align");
+        for c in s.constraints.iter_mut().filter(|c| c.id == k) {
+            c.suppressed = true;
+        }
+        let snap = snap_of(&s).expect("a suppressed dimension no longer holds the point");
+        assert_eq!(snap.target, Target::Align, "{snap:?}");
+        assert_eq!(snap.at.y, 0.3);
+        clear();
+    }
+
     /// #23697: dragging an endpoint of an almost-horizontal slot/line moves its Midpoint point,
     /// so horizontal/vertical Align must not chase that midpoint, while constraint-creating snaps
     /// (Point/Mid/On/Tangent) remain active.
