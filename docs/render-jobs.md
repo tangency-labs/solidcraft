@@ -119,7 +119,9 @@ render dependency. No external render engine or third-party art is introduced.
 With no `job` it takes the selected retained result, and while the newest render ended without an
 image (failed or cancelled) that is refused naming the job and carrying its own reason: writing a
 picture from further back is something a script can mistake for the render it asked for, and the
-only other sign is the job serial inside `frame` (#23754). Naming the job still exports it, and a
+only other sign is the job serial inside `frame` (#23754). Newest means submitted last, whichever
+of the jobs ended first: a job cancelled while queued stays the newest even when a job that was
+already running completes after it. Naming the job still exports it, and a
 job that ended without an image answers with its own failure rather than an unknown job.
 The destination is checked against the caller's existing file-access scope before
 reading the retained frame or calling either native writer. Disallowed folders and

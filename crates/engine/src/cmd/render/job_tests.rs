@@ -948,7 +948,8 @@ fn export_with_no_job_names_the_newest_render_that_ended_without_an_image_and_re
     let older = start(&mut s);
     finish(&host);
     s.execute("render.status", &json!({"job": older})).unwrap();
-    let path = std::env::temp_dir().join(format!("solidcraft-unnamed-export-{}-{}.png", std::process::id(), older.session));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("unnamed-export-{}.png", older.session));
     s.execute("render.export", &json!({"job": older, "path": &path})).unwrap();
     let first = std::fs::read(&path).unwrap();
     // The newest job completed: this is the case the command has always answered, untouched.
@@ -977,7 +978,36 @@ fn export_with_no_job_names_the_newest_render_that_ended_without_an_image_and_re
     finish(&host);
     s.execute("render.status", &json!({"job": completed})).unwrap();
     s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap();
-    std::fs::remove_file(path).unwrap();
+}
+
+/// The history is filled in the order live jobs turn terminal, not the order they were submitted:
+/// a job cancelled while still queued enters it ahead of a job that was already running and
+/// completes after it. The newest render is still the cancelled one, so an unnamed export is
+/// refused naming it even though the older job has a fresh image by then (#23754).
+#[test]
+fn a_queued_job_cancelled_while_an_older_one_still_runs_refuses_an_unnamed_export_too() {
+    let (mut s, host) = session();
+    let running = start(&mut s);
+    let queued = start(&mut s);
+    assert!(queued.serial > running.serial, "queued behind it by submission");
+    s.execute("render.cancel", &json!({"job": queued})).unwrap();
+    s.execute("render.status", &json!({"job": queued})).unwrap();
+    // The running job finishes after the cancelled one was retained.
+    finish(&host);
+    assert_eq!(s.execute("render.status", &json!({"job": running})).unwrap()["progress"]["phase"], "completed");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("after-queued-cancel-{}.png", running.session));
+    let error = s.execute("render.export", &json!({"path": &path})).unwrap_err().to_string();
+    assert!(
+        error.contains("was cancelled") && error.contains(&format!("serial {}", queued.serial)),
+        "{error} names the newest render, not the one that ended last"
+    );
+    assert!(!path.exists(), "nothing is written while the newest render has no image");
+
+    // The image the older job did make is available to a caller that names it.
+    s.execute("render.export", &json!({"job": running, "path": &path})).unwrap();
+    assert!(path.exists());
 }
 
 #[test]
