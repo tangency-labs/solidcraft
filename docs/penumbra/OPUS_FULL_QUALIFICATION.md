@@ -521,6 +521,31 @@ cargo run -p solidcraft-gpu --example penumbra_bonded_support -- --gpu GLASS.wor
 cargo run -p solidcraft-gpu --example penumbra_bonded_support -- --gpu --synthetic
 ```
 
+### On-device strict shared-support event arbitration
+
+The Wavefront diagnostic now emits a packed glass-side primitive identity
+for the strict shared support directly on the device. It no longer relies
+on host repair of the ordinary closest-hit tie. An unfiltered closest hit
+and two occurrence-filtered queries must see the same exact support plane
+in their packed triangles. Both different triangle predicates can round
+the scalar travel distance differently even for mathematically coincident
+hits, so the exact normal-incidence support is used instead of an epsilon
+or equal Float32 distances. The point must be strictly inside both the
+retained convex footprint and the eligible glass triangle; projected edge
+rounding envelopes are not accepted.
+
+On each of the RX 9070 XT and software Vulkan, all 100 exact retained Opus
+patch rays gave the same glass-side identity for both capture orders.
+Each order also rejected 32 nonpatch, 16 oblique and 16 closer opaque
+blocker witnesses. Missing-carrier controls did not emit bonded events
+and the synthetic witness matched. All 104 baseline crossing- and
+finite-light PNG/EXR files were unchanged. The shared-support recognition
+is a normal-incidence diagnostic, not shaded or production admission:
+arbitrary directions, in-glass transport at the rough conductor and
+full-scene rendering remain open. No original file or material changed.
+
+[On-device geometric arbitration evidence](../../tools/penumbra/evidence/opus-real-bond-gpu-arbitration.json).
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

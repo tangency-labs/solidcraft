@@ -20,6 +20,10 @@ pub struct BondProbe {
     pub combined_carrier_first: usize,
     pub reversed_input_first_kind_matches: bool,
     pub both_orders_reconcile_to_same_certified_event: bool,
+    pub both_orders_gpu_arbitrated_bond_hits: usize,
+    pub gpu_nonbond_controls_per_order: usize,
+    pub oblique_refusals_per_order: usize,
+    pub nearer_blocker_refusals_per_order: usize,
 }
 fn f64point(p: V3) -> [f64; 3] {
     p.map(f64::from)
@@ -28,11 +32,17 @@ fn numeric(p: V3) -> Vec3 {
     let [x, y, z] = f64point(p);
     Vec3::new(x, y, z)
 }
-fn fill(raw: &[[V3; 3]], occurrence: u32, ids: Option<&[f32]>) -> Vec<Triangle> {
+fn fill(
+    raw: &[[V3; 3]],
+    occurrence: u32,
+    ids: Option<&[f32]>,
+    bond: Option<&super::bonded_support::BondedSupport>,
+) -> Vec<Triangle> {
     raw.iter()
         .enumerate()
         .map(|(i, &t)| {
             let mut normals = [[0.; 3]; 3];
+            normals[1][0] = f32::from(u8::from(bond.is_some_and(|b| b.contains_glass_ordinal(i))));
             normals[0][0] = (i + 1) as f32; // trace-only receipt, ignored by the transport for this diagnostic
             Triangle {
                 capture_index: 0,
@@ -61,9 +71,27 @@ pub fn probe_bonded_native_hits(
     carrier: &[[V3; 3]],
     cancel: &CancelToken,
 ) -> Result<BondProbe> {
+    if glass.len() > (1 << 24) || carrier.len() > (1 << 24) {
+        return Err(scene_error(
+            "Bonded probe primitive ordinals exceed exact Float32 storage",
+        ));
+    }
     let promote = |p: &[[V3; 3]]| p.iter().map(|p| p.map(f64point)).collect::<Vec<_>>();
     let certificate = certify_bonded_support(&promote(glass), &promote(carrier), cancel)?;
     let (axis, plane, high) = certificate.support_for_probe();
+    let mut support = [0.; 12];
+    support[..3].copy_from_slice(&[axis as f32, plane as f32, if high { 1. } else { -1. }]);
+    for (out, v) in support[4..]
+        .iter_mut()
+        .zip(certificate.footprint_for_probe().into_iter().flatten())
+    {
+        *out = v as f32;
+        if f64::from(*out) != v {
+            return Err(scene_error(
+                "Bonded support corner not exactly retained in Float32",
+            ));
+        }
+    }
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     for p in glass.iter().flatten() {
@@ -200,13 +228,14 @@ pub fn probe_bonded_native_hits(
         &[optical],
     )?;
     let gpu = Device::open_normal().map_err(device_error)?;
-    let mut geometry = fill(glass, 1, Some(&planes));
+    let mut geometry = fill(glass, 1, Some(&planes), Some(&certificate));
     let native = gpu
-        .capture_bond_diagnostic(&params, geometry.clone(), &rays)
+        .capture_bond_diagnostic(&params, geometry.clone(), &rays, support)
         .map_err(device_error)?;
     for (hit, &(ordinal, kind)) in native.iter().zip(&expected) {
         if hit.occurrence != 1
             || hit.ordinal != ordinal
+            || hit.bond_ordinal.is_some()
             || certificate.classify_hit(ordinal, f64point(hit.point)) != kind
         {
             return Err(scene_error(
@@ -214,18 +243,76 @@ pub fn probe_bonded_native_hits(
             ));
         }
     }
-    geometry.extend(fill(carrier, 2, None));
+    geometry.extend(fill(carrier, 2, None, None));
     let joint = gpu
-        .capture_bond_diagnostic(&params, geometry.clone(), &rays)
+        .capture_bond_diagnostic(&params, geometry.clone(), &rays, support)
         .map_err(device_error)?;
     geometry.reverse();
     let rev = gpu
-        .capture_bond_diagnostic(&params, geometry, &rays)
+        .capture_bond_diagnostic(&params, geometry.clone(), &rays, support)
         .map_err(device_error)?;
+    let u = (axis + 1) % 3;
+    let v = (axis + 2) % 3;
+    let strict: Vec<_> = rays
+        .iter()
+        .zip(&expected)
+        .filter_map(|(&ray, &(_, kind))| (kind == BondHit::Interior).then_some(ray))
+        .take(16)
+        .collect();
+    let oblique: Vec<_> = strict
+        .iter()
+        .map(|&(o, mut d)| {
+            d[u] = 0.001;
+            let length = (1.0_f32 + d[u] * d[u]).sqrt();
+            (o, d.map(|x| x / length))
+        })
+        .collect();
+    let blockers: Vec<_> = strict
+        .iter()
+        .map(|&(mut o, d)| {
+            o[axis] += d[axis] * 0.01;
+            let mut a = o;
+            let mut b = o;
+            let mut c = o;
+            a[u] -= 0.003;
+            a[v] -= 0.003;
+            b[u] += 0.003;
+            b[v] -= 0.003;
+            c[v] += 0.003;
+            [a, b, c]
+        })
+        .collect();
+    let reject = |g: Vec<Triangle>, rays: &[(V3, V3)], need_blocker: bool| -> Result<()> {
+        for hit in gpu
+            .capture_bond_diagnostic(&params, g, rays, support)
+            .map_err(device_error)?
+        {
+            if hit.bond_ordinal.is_some() || (hit.occurrence == 3) != need_blocker {
+                return Err(scene_error(
+                    "Unexpected bonded event in oblique or nearer-opaque witness",
+                ));
+            }
+        }
+        Ok(())
+    };
+    reject(geometry.clone(), &oblique, false)?;
+    geometry.reverse();
+    reject(geometry.clone(), &oblique, false)?;
+    geometry.extend(fill(&blockers, 3, None, None));
+    reject(geometry.clone(), &strict, true)?;
+    geometry.reverse();
+    reject(geometry, &strict, true)?;
     let reconcile = |hits: &[super::core::BondDiagnosticHit]| -> Result<(usize, usize)> {
         let mut first_glass = 0;
         let mut first_carrier = 0;
         for ((hit, baseline), &(ordinal, kind)) in hits.iter().zip(&native).zip(&expected) {
+            let expected_event = (kind == BondHit::Interior).then_some(ordinal);
+            if hit.bond_ordinal != expected_event {
+                return Err(scene_error(format!(
+                    "Shader bond event disagrees with exact retained support (expected {:?}, got {:?})",
+                    expected_event, hit.bond_ordinal
+                )));
+            }
             if hit.point != baseline.point {
                 return Err(scene_error(
                     "Native joint hit differs from the packed glass-only event",
@@ -255,6 +342,10 @@ pub fn probe_bonded_native_hits(
         combined_glass_first: first_glass,
         combined_carrier_first: first_carrier,
         both_orders_reconcile_to_same_certified_event: true,
+        both_orders_gpu_arbitrated_bond_hits: 2 * inside,
+        gpu_nonbond_controls_per_order: outside,
+        oblique_refusals_per_order: strict.len(),
+        nearer_blocker_refusals_per_order: strict.len(),
         reversed_input_first_kind_matches: joint
             .iter()
             .zip(rev)

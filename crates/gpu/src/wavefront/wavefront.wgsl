@@ -389,9 +389,12 @@ fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool
     return end;
 }
 fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>) -> Hit {
+    return trace_filtered(o,d,end,any,medium,excluded,origin_low,0.0);
+}
+fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>, only:f32) -> Hit {
     var result=Hit(end,MISS,0u);
     for (var slot=0u; slot<camera.optical_meta.x; slot++) {
-        if camera.optical[slot].hi.w<0.0 {continue;}
+        if camera.optical[slot].hi.w<0.0 || (only!=0.0 && camera.optical[slot].lo.w!=only) {continue;}
         // With disjoint supports, an interior ray must first exit its own volume.
         if medium>0.0 && camera.optical[slot].lo.w!=medium {continue;}
         let hit=glass_boundary(o,d,result.distance,medium>0.0,slot);
@@ -425,6 +428,7 @@ fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, 
             for(var i=0u;i<node.count;i++) {
                 let index=node.start+i;
                 let t=triangles[index];
+                if only!=0.0 && t.a.w!=only {continue;}
                 let shell=camera.optical_meta.x>0u && t.glass.w>0.0;
                 var dist=result.distance;
                 var take=false;

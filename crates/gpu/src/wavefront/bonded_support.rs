@@ -34,6 +34,14 @@ impl BondedSupport {
         (self.axis,self.plane,self.high)
     }
 
+    pub(super) fn footprint_for_probe(&self) -> [[f64; 2]; 4] {
+        self.footprint
+    }
+
+    pub(super) fn contains_glass_ordinal(&self, ordinal: usize) -> bool {
+        self.glass_faces.binary_search_by_key(&ordinal, |&(i, _)| i).is_ok()
+    }
+
     pub fn bonded_glass_primitive_count(&self) -> usize {
         self.glass_faces.len()
     }

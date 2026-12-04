@@ -386,6 +386,7 @@ pub(super) struct BondDiagnosticHit {
     pub(super) occurrence:u32,
     pub(super) ordinal:usize,
     pub(super) point:V3,
+    pub(super) bond_ordinal:Option<usize>,
 }
 
 pub(super) struct Device {
@@ -460,7 +461,7 @@ impl Device {
     }
     // Diagnostic-only dispatch through the same packed geometry, BVH and trace
     // function as the image executor. Does not dispatch shade or make a film.
-    pub(super) fn capture_bond_diagnostic(&self,camera:&[u8],geometry:Vec<Triangle>,rays:&[(V3,V3)]) -> Result<Vec<BondDiagnosticHit>> {
+    pub(super) fn capture_bond_diagnostic(&self,camera:&[u8],geometry:Vec<Triangle>,rays:&[(V3,V3)],support:[f32;12]) -> Result<Vec<BondDiagnosticHit>> {
         self.ensure_available()?;
         use wgpu::BufferUsages as B;
         if rays.is_empty() || rays.len()>8192 {return Err("invalid bonded diagnostic ray count".into());}
@@ -486,10 +487,13 @@ impl Device {
         let g=init("geometry",&geometry,B::STORAGE);
         let n=init("nodes",&nodes,B::STORAGE);
         let query=init("rays",&input,B::STORAGE);
+        let mut support_bytes=Vec::with_capacity(48);
+        words(&mut support_bytes,support);
+        let witness=init("bond footprint",&support_bytes,B::UNIFORM);
         let out=empty("receipt",B::STORAGE|B::COPY_SRC);
         let read=empty("readback",B::MAP_READ|B::COPY_DST);
         let bind=device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),
-            entries:&[(0,&c),(1,&g),(2,&n),(8,&query),(9,&out)].map(|(binding,b)|wgpu::BindGroupEntry{binding,resource:b.as_entire_binding()})});
+            entries:&[(0,&c),(1,&g),(2,&n),(8,&query),(9,&out),(10,&witness)].map(|(binding,b)|wgpu::BindGroupEntry{binding,resource:b.as_entire_binding()})});
         let mut enc=device.create_command_encoder(&Default::default());
         {
             let mut compute=enc.begin_compute_pass(&Default::default());
@@ -515,7 +519,8 @@ impl Device {
             if word(6)!=0 || ordinal==0 || point.into_iter().any(|v|!v.is_finite()) {
                 return Err("unqualified native traversal in bonded hit receipt".into());
             }
-            result.push(BondDiagnosticHit{occurrence:word(4),ordinal:(ordinal-1) as usize,point});
+            result.push(BondDiagnosticHit{occurrence:word(4),ordinal:(ordinal-1) as usize,point,
+                bond_ordinal:word(7).checked_sub(1).map(|i|i as usize)});
         }
         Ok(result)
     }
