@@ -34,13 +34,20 @@ pub struct Tile {
     pub icon: Option<&'static str>,
 }
 
-/// The page for `device`'s jobs on a short press of keys 1–12.
-pub fn page(app: &solidcraft_ui_egui::SolveApp, device: &str) -> Page {
+/// The page for `device`'s jobs on a short press of keys 1–12, `paused` while the keys do nothing.
+pub fn page(app: &solidcraft_ui_egui::SolveApp, device: &str, paused: bool) -> Page {
     page_of(
         &solidcraft_ui_egui::space_mouse::button_jobs(app, device),
         |job| solidcraft_ui_egui::prefs::button_job_label(app, false, Some(job)),
-        solidcraft_ui_text::tr("ui.3d_mouse_buttons").to_string(),
+        name(app, paused),
     )
+}
+
+/// The environment's name: the Buttons section's, with "paused" while the keys do nothing, so the
+/// display tells why a key does not run what its tile shows.
+fn name(app: &solidcraft_ui_egui::SolveApp, paused: bool) -> String {
+    let buttons = solidcraft_ui_egui::tr!(app, "ui.3d_mouse_buttons");
+    if paused { solidcraft_ui_egui::tr!(app, "ui.3d_mouse_display_paused", name = buttons) } else { buttons.to_string() }
 }
 
 /// The page for `jobs` (by button number), each named by `label`.
@@ -61,7 +68,6 @@ pub fn messages(page: &Page) -> Vec<ClientMessage> {
     let mut messages = vec![ClientMessage::SetIcon { id: APP_ICON.into(), svg: Some(APP_SVG.into()), png: None }];
     let mut sent: Vec<&str> = Vec::new();
     let mut commands: Vec<Command> = Vec::new();
-    let mut environment = Environment::new(ENVIRONMENT, page.name.clone());
     for tile in &page.tiles {
         let mut command = Command::new(tile.command.clone(), tile.label.clone());
         if let Some(name) = tile.icon
@@ -76,12 +82,22 @@ pub fn messages(page: &Page) -> Vec<ClientMessage> {
         if !commands.iter().any(|known| known.id == command.id) {
             commands.push(command);
         }
-        environment = environment.with_key(tile.key.to_string(), tile.command.clone());
     }
     messages.push(ClientMessage::SetCommands { app: App::new("SolidCraft").with_icon(APP_ICON), commands });
-    messages.push(ClientMessage::SetEnvironments { environments: vec![environment] });
+    messages.push(environments(page));
     messages.push(ClientMessage::SetEnvironment { id: ENVIRONMENT.into() });
     messages
+}
+
+/// The page's one environment: its name and which command each key runs. Alone, it is what a page
+/// that only changed its name sends: smed keeps the icons, the catalogue and the choice, and draws
+/// the new header once.
+pub fn environments(page: &Page) -> ClientMessage {
+    let environment = page
+        .tiles
+        .iter()
+        .fold(Environment::new(ENVIRONMENT, page.name.clone()), |environment, tile| environment.with_key(tile.key.to_string(), tile.command.clone()));
+    ClientMessage::SetEnvironments { environments: vec![environment] }
 }
 
 /// A job's command id for smed: one id per distinct job.
@@ -195,6 +211,26 @@ mod tests {
             r#"{"type":"set_environments","environments":[{"id":"buttons","name":"Buttons","keys":{"1":"settings","2":"settings","3":"view.front"}}]}"#
         );
         assert_eq!(lines[4].trim_end(), r#"{"type":"set_environment","id":"buttons"}"#);
+    }
+
+    fn app() -> solidcraft_ui_egui::SolveApp {
+        solidcraft_ui_egui::SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default())
+    }
+
+    #[test]
+    fn a_paused_page_says_so_after_the_sections_name() {
+        let app = app();
+        assert_eq!(name(&app, false), "Buttons");
+        assert_eq!(name(&app, true), "Buttons · paused");
+    }
+
+    #[test]
+    fn the_environment_alone_carries_the_name_and_the_keys() {
+        let page = page_of(&jobs(&[("1", ButtonJob::Settings), ("3", ButtonJob::View("front".into()))]), label, name(&app(), true));
+        assert_eq!(
+            smed_client::to_line(&environments(&page)).trim_end(),
+            r#"{"type":"set_environments","environments":[{"id":"buttons","name":"Buttons · paused","keys":{"1":"settings","3":"view.front"}}]}"#
+        );
     }
 
     #[test]
