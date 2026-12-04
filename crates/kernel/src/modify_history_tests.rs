@@ -906,9 +906,17 @@ mod smlib {
         let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
         let hinted = offset_backend::shell(&b, &[], 3.0).unwrap_err();
         let hinted_code = crate::failure::code_for(&hinted);
+        // A wall of planes and a cylinder samples nothing, so the fast wall is the certified one:
+        // the evaluation shows its refusal, and the walls are tried as the certified run tries
+        // them. Only when some work (here or on another thread) sampled is the hint left out.
+        let sampling = crate::rigor::Sampling::start();
         let bare = with_rigor(Rigor::Fast, || with_certified_retry(|| offset_backend::shell(&b, &[], 3.0))).unwrap_err();
         let e = bare.to_string();
-        assert!(!e.contains("builds") && !e.contains("does not fit"), "{e}");
+        if sampling.sampled() {
+            assert!(!e.contains("builds") && !e.contains("does not fit"), "{e}");
+        } else {
+            assert_eq!(e, hinted.to_string(), "nothing sampled: the certified refusal");
+        }
         assert!(hinted_code.is_some(), "{hinted}");
         assert_eq!(crate::failure::code_for(&bare), hinted_code, "{e}");
         for e in [

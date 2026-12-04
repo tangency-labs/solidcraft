@@ -1949,12 +1949,51 @@ impl Kernel {
     }
 }
 
+/// The marks handed out by [`sampling_mark`], the newest last.
+static SAMPLING_MARK: AtomicU64 = AtomicU64::new(0);
+/// The newest mark a sampled decision was taken after (or at).
+static SAMPLED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// A sampled decision ([`Kernel::uncertified`] answered `true`) is taken now: every mark handed
+/// out so far is passed. Two loads when it is noted already, so it costs nothing in the loops.
+#[inline]
+fn note_sampled() {
+    let now = SAMPLING_MARK.load(Ordering::Acquire);
+    if SAMPLED_AT.load(Ordering::Acquire) < now {
+        SAMPLED_AT.fetch_max(now, Ordering::AcqRel);
+    }
+}
+
+/// A new mark of the kernel's work, process-wide, for [`sampled_since`].
+#[must_use]
+pub fn sampling_mark() -> u64 {
+    SAMPLING_MARK
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1)
+}
+
+/// Whether any kernel, on any thread, took a decision by sampling instead of proving it
+/// ("Certify geometry" off, [`Kernel::uncertified`]) since `mark` ([`sampling_mark`]) was made.
+/// `false` means the work done since then decided everything as a certifying kernel would, so
+/// it would give the same answer certified. Work on other threads counts too, so the answer may
+/// be `true` for work that sampled nothing, never `false` for work that did.
+#[must_use]
+pub fn sampled_since(mark: u64) -> bool {
+    SAMPLED_AT.load(Ordering::Acquire) >= mark
+}
+
 impl Kernel {
     /// Whether this kernel skips the build-time proofs ("Certify geometry" off): the negation of
-    /// [`Kernel::certify_geometry`].
+    /// [`Kernel::certify_geometry`]. Every decision that differs with the setting asks it, so an
+    /// answer of `true` is noted as a sampled decision ([`sampled_since`]).
     #[must_use]
-    pub const fn uncertified(&self) -> bool {
-        !self.certify_geometry
+    #[inline]
+    pub fn uncertified(&self) -> bool {
+        if self.certify_geometry {
+            return false;
+        }
+        note_sampled();
+        true
     }
 
     /// Creates a kernel from options.

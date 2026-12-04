@@ -50,6 +50,19 @@ pub trait Runtime: Backend {
     fn set_thread_rigor(&self, _rigor: crate::Rigor) -> crate::Rigor {
         crate::Rigor::Certified
     }
+    /// A mark of this kernel's work now, for [`Runtime::sampled_since`]; None when the kernel
+    /// does not tell whether it sampled (then every [`crate::Rigor::Fast`] answer is taken as
+    /// possibly sampled).
+    fn sampling_mark(&self) -> Option<crate::SamplingMark> {
+        None
+    }
+    /// Whether this kernel decided anything by sampling instead of proving it
+    /// ([`crate::Rigor::Fast`]) since `mark`, on any thread. `false` promises that the work since
+    /// the mark, run again [`crate::Rigor::Certified`], gives the same answer; when unsure, a
+    /// kernel says `true`.
+    fn sampled_since(&self, _mark: crate::SamplingMark) -> bool {
+        true
+    }
 }
 
 /// A failed kernel call's stable code: the call, the kernel's number for the kind of failure,

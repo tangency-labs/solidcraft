@@ -123,6 +123,29 @@ pub(crate) fn certified_retry_follows() -> bool {
     rigor() == Rigor::Fast && RETRY_FOLLOWS.with(std::cell::Cell::get)
 }
 
+/// Whether the kernel's work since a point decided anything by sampling instead of proving it
+/// ([`Rigor::Fast`]), as the kernel tells through the kernel layer
+/// ([`Runtime::sampling_mark`], [`Runtime::sampled_since`]). Work that sampled nothing gives the
+/// same answer run again certified, a refusal included, so a failure of fast work that sampled
+/// nothing need not be run again. A kernel that does not tell counts as having sampled.
+#[derive(Clone, Copy, Debug)]
+pub struct Sampling(Option<solidcraft_kernel_api::SamplingMark>);
+
+impl Sampling {
+    /// A mark of the kernel's work from now on.
+    #[must_use]
+    pub fn start() -> Self {
+        Self(crate::backend::Solidcore.sampling_mark())
+    }
+
+    /// Whether the kernel took a sampled decision since [`Sampling::start`], on this thread or
+    /// any other (so `true` may be another thread's): `false` only when none was taken.
+    #[must_use]
+    pub fn sampled(&self) -> bool {
+        self.0.is_none_or(|m| crate::backend::Solidcore.sampled_since(m))
+    }
+}
+
 /// Sets this thread's rigor, and tells the kernels the router reaches, giving the one before.
 fn set(rigor: Rigor) -> Rigor {
     crate::backend::Solidcore.set_thread_rigor(rigor);
@@ -302,6 +325,22 @@ mod tests {
         let volume = |b: &crate::Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
         let (a, b) = (volume(&proved), volume(&fast));
         assert!((a - b).abs() < 1e-6 * a, "the same round: {a} vs {b}");
+    }
+
+    /// A round built fast with a definition to approximate (two cylinders' quartic tee edge)
+    /// samples, and the kernel says so through the kernel layer.
+    #[test]
+    fn a_round_built_fast_tells_it_sampled() {
+        use crate::{BoolOp, boolean, cylinder, fillet};
+        use solidcore_record::Vec3;
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+        let arm = cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::X, 3.0, 15.0).unwrap();
+        let tee = boolean(&post, &arm, BoolOp::Union).unwrap().unwrap();
+        let foot = Vec3::new((25.0f64 - 9.0).sqrt(), 0.0, 13.0);
+        let sampling = Sampling::start();
+        let fast = with_rigor(Rigor::Fast, || fillet(&tee, &[foot], 1.0)).unwrap();
+        assert!(!fast.unchecked_faces().is_empty());
+        assert!(sampling.sampled(), "a fast round samples");
     }
 
     /// A shell of a square-to-circle loft (its twisted sides B-splines, so each wall is a net

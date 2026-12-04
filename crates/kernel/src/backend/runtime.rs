@@ -3,8 +3,8 @@
 
 use solidcore_ops::cancel::CancelToken;
 use solidcore_ops::{ErrorClass as OpsClass, FailureCode as OpsCode, session};
-use solidcraft_kernel_api::Rigor;
 use solidcraft_kernel_api::runtime::{ErrorClass, FailureCode, Runtime};
+use solidcraft_kernel_api::{Rigor, SamplingMark};
 
 use super::Solidcore;
 
@@ -61,6 +61,16 @@ impl Runtime for Solidcore {
     /// solidcore's "Certify geometry" for this thread's calls (`session::set_thread_certify`).
     fn set_thread_rigor(&self, rigor: Rigor) -> Rigor {
         if session::set_thread_certify(rigor == Rigor::Certified) { Rigor::Certified } else { Rigor::Fast }
+    }
+
+    /// solidcore's own mark (`session::sampling_mark`): every decision that differs with
+    /// "Certify geometry" asks the kernel's setting, and an uncertified answer is noted.
+    fn sampling_mark(&self) -> Option<SamplingMark> {
+        Some(SamplingMark(session::sampling_mark()))
+    }
+
+    fn sampled_since(&self, mark: SamplingMark) -> bool {
+        session::sampled_since(mark.0)
     }
 }
 

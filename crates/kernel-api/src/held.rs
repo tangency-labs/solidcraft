@@ -292,6 +292,14 @@ pub enum Rigor {
     Certified,
 }
 
+/// A point in a kernel's work ([`crate::runtime::Runtime::sampling_mark`]) from which the kernel
+/// tells whether it decided anything with [`Rigor::Fast`] by sampling instead of proving it
+/// ([`crate::runtime::Runtime::sampled_since`]). Work that sampled nothing since its mark
+/// decided everything as [`Rigor::Certified`] work would: run again certified, it gives the same
+/// answer, its refusal included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SamplingMark(pub u64);
+
 /// How sure a kernel is of one face's geometry: whether the bound of its approximation of the
 /// face's exact definition is proved ([`HeldBody::prove`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

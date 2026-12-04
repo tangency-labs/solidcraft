@@ -205,6 +205,22 @@ pub fn certifies() -> bool {
     CERTIFY.with(Cell::get)
 }
 
+/// A new mark of the kernel's work, process-wide, for [`sampled_since`].
+#[must_use]
+pub fn sampling_mark() -> u64 {
+    solidcore::kernel::sampling_mark()
+}
+
+/// Whether any call, on any thread, decided something by sampling instead of proving it
+/// ([`certifying`] off) since `mark` ([`sampling_mark`]). `false`: everything the calls since
+/// then decided, they decided as certifying calls would, so the same calls certified give the
+/// same answers. Calls on other threads count too: it may say `true` for work that sampled
+/// nothing, never `false` for work that sampled.
+#[must_use]
+pub fn sampled_since(mark: u64) -> bool {
+    solidcore::kernel::sampled_since(mark)
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
