@@ -99,7 +99,8 @@ pub struct MatingKind {
 /// outer face `outer` (plate coordinates: `fr.plane`'s x and y), or up to `max_gap` beyond it
 /// along the plate's outward normal, facing the plate and overlapping its `outline`. The nearest
 /// wins, then the largest overlap. Candidates are the bodies of the feature's component but the
-/// end's member; the end's own plate never qualifies, its faces there facing away.
+/// end's member; the end's own plate never qualifies, its faces there facing away. An error when
+/// the kernel won't read a candidate face's regions or their overlap with the plate.
 pub fn mating_face(
     doc: &Document,
     st: &ModelState,
@@ -108,7 +109,7 @@ pub fn mating_face(
     outer: Plane,
     outline: &[[f64; 2]],
     max_gap: f64,
-) -> Option<MatingFace> {
+) -> kernel::Result<Option<MatingFace>> {
     let n = fr.plane.normal() * f64::from(fr.hand);
     let corners: Vec<Vec2> = outline.iter().map(|q| Vec2::new(q[0], q[1])).collect();
     let plate = [Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }];
@@ -126,28 +127,29 @@ pub fn mating_face(
             if !(parallel && gap > -tol && gap <= max_gap + tol) || best.as_ref().is_some_and(|(g, ..)| gap > g + tol) {
                 continue;
             }
-            let Some(regions) = face_regions(b, i, &outer, n, gap, tol) else { continue };
-            let overlap = kernel::planar_regions_boolean(&regions, &plate, BoolOp::Intersect, tol).map_or(0.0, |r| r.iter().map(area).sum());
+            let regions = face_regions(b, i, &outer, n, gap, tol)?;
+            if regions.is_empty() {
+                continue;
+            }
+            let overlap: f64 = kernel::planar_regions_boolean(&regions, &plate, BoolOp::Intersect, tol)?.iter().map(area).sum();
             if overlap > tol && best.as_ref().is_none_or(|(g, a, _)| gap < g - tol || overlap > *a) {
                 let plate_body = doc.feature(b.feature).is_some_and(|s| matches!(s.kind, FeatureKind::FrameEndPlate { .. }));
                 best = Some((gap, overlap, MatingFace { body: b.name.clone(), face: i, gap, plate_body }));
             }
         }
     }
-    best.map(|(.., m)| m)
+    Ok(best.map(|(.., m)| m))
 }
 
 /// Face `face` of `b` as regions in plate coordinates, when it lies `gap` beyond `outer` along `n`
-/// and faces against `n`.
-fn face_regions(b: &ModelBody, face: usize, outer: &Plane, n: Vec3, gap: f64, tol: f64) -> Option<Vec<Region2>> {
-    let at = Plane::new(outer.origin + n * gap, outer.x, outer.y)?;
-    let regions: Vec<Region2> = kernel::planar_faces_on(&b.body, &at, tol)
-        .ok()?
+/// and faces against `n`; none when it doesn't.
+fn face_regions(b: &ModelBody, face: usize, outer: &Plane, n: Vec3, gap: f64, tol: f64) -> kernel::Result<Vec<Region2>> {
+    let Some(at) = Plane::new(outer.origin + n * gap, outer.x, outer.y) else { return Ok(Vec::new()) };
+    Ok(kernel::planar_faces_on(&b.body, &at, tol)?
         .into_iter()
         .filter(|g| g.face == face && along(Vec3::ZERO, n, g.outward) < -FACING)
         .flat_map(|g| g.regions)
-        .collect();
-    (!regions.is_empty()).then_some(regions)
+        .collect())
 }
 
 /// The kernel's zone tolerance for a body of `b`'s size.
@@ -273,7 +275,7 @@ impl MatingReport {
         let mut lines: Vec<([f64; 2], [f64; 2])> = Vec::new();
         for (k, l) in [(1, 0), (0, 1)] {
             let span = hi[k] - lo[k];
-            let count = ((span / SPACING).floor() as usize + 1).clamp(2, LINES);
+            let count = ((span / SPACING).floor().min(LINES as f64) as usize + 1).clamp(2, LINES);
             for i in 0..count {
                 let s = lo[k] + span * i as f64 / (count - 1) as f64;
                 let (mut a, mut b) = ([0.0; 2], [0.0; 2]);
@@ -400,8 +402,8 @@ pub(crate) fn report(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature
 }
 
 /// One end's mating face and its scan: [`Outcome::Nothing`] when no face lies behind its plate,
-/// [`Outcome::Refused`] when one does but the kernel won't read or scan it (or the points asked
-/// pass its cap).
+/// [`Outcome::Refused`] when the kernel won't read the faces it searches, or one lies there but
+/// the kernel won't scan it (or the points asked pass its cap).
 #[allow(clippy::too_many_arguments)]
 fn read_end(
     doc: &Document,
@@ -417,9 +419,16 @@ fn read_end(
     let h = f64::from(fr.hand);
     let n = fr.plane.normal() * h;
     let Some(outer) = Plane::new(fr.plane.origin + n * outer_z, fr.plane.x, fr.plane.y) else { return Outcome::Refused };
-    let Some(face) = mating_face(doc, st, f, fr, outer, &ask.outline, max_gap) else { return Outcome::Nothing };
+    let face = match mating_face(doc, st, f, fr, outer, &ask.outline, max_gap) {
+        Ok(Some(face)) => face,
+        Ok(None) => return Outcome::Nothing,
+        Err(_) => return Outcome::Refused,
+    };
     let Some(b) = st.body(&face.body) else { return Outcome::Refused };
-    let Some(regions) = face_regions(b, face.face, &outer, n, face.gap, tolerance(b)) else { return Outcome::Refused };
+    let regions = match face_regions(b, face.face, &outer, n, face.gap, tolerance(b)) {
+        Ok(r) if !r.is_empty() => r,
+        _ => return Outcome::Refused,
+    };
     if ask.points.len() > MAX_POINTS {
         return Outcome::Refused;
     }
