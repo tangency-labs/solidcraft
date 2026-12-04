@@ -1,0 +1,65 @@
+# Boundary event precision contract
+
+The native renderer must not infer the order of close surfaces from rounded
+travel alone or infer the ray's medium just from a rounded continuation origin.
+A detected medium mismatch is a refusal, not permission to flip a face, widen
+a global epsilon, or continue an inconsistent path.
+
+## One contract for mesh boundaries
+
+1. **Capture.** Preserve body, face, triangle and surface provenance. Keep the
+   locally expressed geometry and transform revisions in the certificate. Invalid
+   overlap is not numerical uncertainty. A bonded contact requires a separate
+   geometric certificate; two nearly equal hit distances do not make a bond.
+2. **Intersect.** Compute in local differences, retaining an explicit two-word
+   ray origin. Use a fast answer only when the sign and travel bounds certify it.
+   Edges, grazing hits, parallel/coplanar lines and ambiguous closest-hit
+   intervals take a precision path or are reported as unresolved.
+3. **Order.** Choose the first candidate only when its upper travel bound is
+   below the competitor's lower bound, or a more precise comparison proves it.
+   Do not choose by normal orientation, BVH order, fixed slop, or primitive ID.
+   Classify exact coincident candidates using certified topology. A closer
+   independent blocker must remain visible to the arbitration.
+4. **Continue.** Record the single oriented surface event, point and medium
+   transition. A reflected ray retains its incident medium. Continue from the
+   same mathematical point and consume the same event at exactly zero travel;
+   this is not a minimum distance that can erase nearby distinct interfaces.
+   An unowned coincident continuation requires classification, not suppression.
+
+## Executable CPU reference
+
+The [reference and tests](../../tools/penumbra/boundary-reference) are isolated
+from the renderer. The rational oracle evaluates retained binary values without
+rounding intersection parameters. A separate Rust model encloses results with
+outward-rounded f64 intervals and explicitly defers undecidable cases. Its
+arithmetic is a correctness model for a future WGSL fast/precision path, not a
+claim that the GPU has a native f64 implementation or that these paths ship.
+
+```sh
+cd tools/penumbra/boundary-reference
+python3 -m unittest -v
+rustc --edition=2024 --test filtered.rs -o /tmp/penumbra-boundary-tests
+/tmp/penumbra-boundary-tests
+python3 crosscheck.py
+```
+
+Ten oracle tests include 500 constructed near-parallel cases, exact medium
+ownership, a legitimate close exit, and duplicate/contact-edge refusal. Four
+interval tests cover float-rounded distance ties, split origins, conservative
+boundary decisions, and independently prescribed grazing travel. In 5,875
+deterministic cross-checks the filter certified 324 hits and 4,542 misses, and
+deferred 1,009 cases; there were no contradictory definitive decisions. This
+sample is intentionally edge-heavy and is not a performance estimate.
+
+## Native integration gates
+
+- Feed identical retained inputs to the CPU oracle and candidate shader. Compare
+  traversal order, orientation and consumed interface identity in both
+  Radeon and software Vulkan, including forward/reversed primitive order.
+- Preserve the exact topology of certified contacts and reject stale contact
+  descriptors after geometry, transform, or material changes. Evaluate noncoplanar
+  shared edges separately instead of assuming they are duplicate hits.
+- Verify the original regression rays and a separate set of close but real
+  interfaces. Then test image consistency and inspect the cost of the selective
+  precision path. Native full-frame acceptance still requires zero unexplained
+  boundary rejects and independent validation of PNG/EXR artifacts.
