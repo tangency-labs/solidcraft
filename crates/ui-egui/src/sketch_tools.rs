@@ -61,6 +61,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "inspect.minimum_radius", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "inspect.center_of_mass", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "inspect.isocurve", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "inspect.control_net", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "canvas.insert", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "canvas.decal", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.trim", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -396,6 +397,13 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
     }
     if id == "inspect.isocurve" && !app.session.isocurves.is_empty() {
         // With curves shown, the button turns the analysis off; otherwise the tool picks faces.
+        if app.run(id, json!({"clear": true})).is_ok() {
+            app.set_status("Analysis off", false);
+        }
+        return false;
+    }
+    if id == "inspect.control_net" && !app.session.control_nets.is_empty() {
+        // With nets shown, the button turns them off; otherwise the tool picks faces.
         if app.run(id, json!({"clear": true})).is_ok() {
             app.set_status("Analysis off", false);
         }
@@ -1476,7 +1484,7 @@ fn mode(id: &str) -> Option<Mode> {
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.fit_curves_to_section" | "sketch.isoparametric_curve" => Mode::ModelRef,
         "sketch.repair_link" => Mode::ModelRef,
         "inspect.curvature_comb" | "canvas.insert" | "canvas.decal" => Mode::ModelRef,
-        "inspect.minimum_radius" | "inspect.center_of_mass" | "inspect.isocurve" | "inspect.continuity" => Mode::ModelRef,
+        "inspect.minimum_radius" | "inspect.center_of_mass" | "inspect.isocurve" | "inspect.control_net" | "inspect.continuity" => Mode::ModelRef,
         "sketch.trim" | "sketch.extend" | "sketch.break" => Mode::CurveAt,
         "sketch.line.midpoint" => Mode::Points(2),
         "sketch.arc.tangent" => Mode::Points(2),
@@ -1552,6 +1560,7 @@ pub fn hint(id: &str) -> Option<String> {
             "inspect.minimum_radius" => "Minimum radius: click sketch curves, edges or faces",
             "inspect.center_of_mass" => "Center of mass of all bodies; click a body for its own",
             "inspect.isocurve" => "Isocurves: click faces",
+            "inspect.control_net" => tr!("inspect.hint.control_net"),
             "inspect.continuity" => "Continuity: click an edge for its numbers (the button again turns the colours off)",
             "canvas.insert" => tr!("canvas.place_hint"),
             "canvas.decal" => tr!("canvas.decal_place_hint"),
@@ -1891,6 +1900,14 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
             let face = hits.iter().find_map(|h| if let Hit::Face { point, .. } = h { Some(*point) } else { None });
             // The face's curves join those shown (the viewport draws them, `Session::isocurves`); a
             // failure says why on the status line.
+            if let Some(at) = face {
+                let _ = app.run(cmd, json!({"faces": [[at.x, at.y, at.z]], "add": true}));
+            }
+        }
+        Mode::ModelRef if cmd == "inspect.control_net" => {
+            let face = hits.iter().find_map(|h| if let Hit::Face { point, .. } = h { Some(*point) } else { None });
+            // The face's net joins those shown (the viewport draws them, `Session::control_nets`);
+            // a face with no control net says why on the status line.
             if let Some(at) = face {
                 let _ = app.run(cmd, json!({"faces": [[at.x, at.y, at.z]], "add": true}));
             }

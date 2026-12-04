@@ -1151,7 +1151,7 @@ pub fn invalidate_scene(app: &mut SolveApp) {
 /// Inspect tools that only pick what an analysis shows. They edit nothing, so ending one loses
 /// no work, and a running one does not hold the Render workspace closed (#14993).
 const LOOK_ONLY_TOOLS: &[&str] =
-    &["inspect.center_of_mass", "inspect.continuity", "inspect.curvature_comb", "inspect.isocurve", "inspect.minimum_radius"];
+    &["inspect.center_of_mass", "inspect.continuity", "inspect.control_net", "inspect.curvature_comb", "inspect.isocurve", "inspect.minimum_radius"];
 
 /// Whether the Render workspace can be entered now: no sketch, dialog or file load is open and
 /// no tool is running, except a look-only Inspect tool, which [`enter`] ends as Esc does.

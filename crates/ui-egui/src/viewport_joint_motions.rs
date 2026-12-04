@@ -319,6 +319,7 @@ fn drawable(app: &SolveApp, l: &DragMotions) -> bool {
         && app.session.analysis.is_none()
         && app.session.continuity.is_empty()
         && app.session.isocurves.is_empty()
+        && app.session.control_nets.is_empty()
         && !app.preview.active
         && app.preview.effective_replaced().is_empty()
         && !crate::open_meshing::active(app)

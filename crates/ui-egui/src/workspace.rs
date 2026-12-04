@@ -900,6 +900,7 @@ pub const SECTIONS: &[Section] = &[
             "inspect.curvature_map",
             "inspect.curvature_comb",
             "inspect.isocurve",
+            "inspect.control_net",
             "inspect.minimum_radius",
             "inspect.environment_map",
             "inspect.continuity",

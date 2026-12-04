@@ -101,6 +101,7 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.colored_components",
     "inspect.compare",
     "inspect.continuity",
+    "inspect.control_net",
     "inspect.curvature_comb",
     "inspect.curvature_map",
     "inspect.draft",

@@ -1279,6 +1279,12 @@ fn base_scene_key(app: &SolveApp) -> u64 {
         [pick.at.x, pick.at.y, pick.at.z].map(f64::to_bits).hash(&mut h);
         pick.count.hash(&mut h);
     }
+    // And the faces Control Net Analysis shows (their nets follow the bodies, hashed above).
+    for pick in &app.session.control_nets {
+        pick.body.hash(&mut h);
+        [pick.at.x, pick.at.y, pick.at.z].map(f64::to_bits).hash(&mut h);
+        (pick.points, pick.polygon).hash(&mut h);
+    }
     h.finish()
 }
 
@@ -3255,6 +3261,7 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     section_outlines(&mut sc, app, &st);
     continuity_seams(&mut sc, app);
     isocurves(&mut sc, app);
+    control_nets(&mut sc, app);
     crate::edit_in_place::draw_context(app, &mut sc);
     let mut block_of = std::collections::HashMap::with_capacity(sc.blocks.len() * 8);
     for (i, block) in draws.iter().enumerate() {
@@ -3336,6 +3343,29 @@ fn isocurves(sc: &mut GpuScene, app: &SolveApp) {
                     sc.line(a.to_f32(), b.to_f32(), col, 1.4, false);
                 }
             }
+        }
+    }
+}
+
+/// How wide Control Net Analysis draws a net's polygon, and how large its point markers, in px.
+const NET_LINE_PX: f32 = 1.2;
+const NET_POINT_PX: f32 = 6.0;
+
+/// Control Net Analysis: each net it shows, its polygon and a marker at each control point, over
+/// the model (a net lies off its surface, and inside a solid as often as not).
+fn control_nets(sc: &mut GpuScene, app: &SolveApp) {
+    let nets = app.session.control_net_overlay();
+    if nets.is_empty() {
+        return;
+    }
+    let col = sc.color(c4(Tokens::get().surface_accent));
+    for net in &nets {
+        for [a, b] in &net.segments {
+            sc.line(a.to_f32(), b.to_f32(), col, NET_LINE_PX, true);
+        }
+        // A marker is a line from the point to itself, its ends capped square.
+        for p in &net.points {
+            sc.line(p.to_f32(), p.to_f32(), col, NET_POINT_PX, true);
         }
     }
 }
@@ -14911,6 +14941,42 @@ mod tests {
         assert!(h.app.session.isocurves.is_empty() && h.app.tool.is_none());
         let after = build_scene(&h.app);
         assert_eq!(accent(&after.lines, &after), 0, "the curves go with the analysis");
+    }
+
+    /// Control Net Analysis draws a face's control polygon and a marker at each control point over
+    /// the model, in the surface accent: a cubic extruded as a sheet is a 4 by 2 net, so
+    /// 4 × 1 + 2 × 3 = 10 polygon lines and 8 markers. The button again turns it off.
+    #[test]
+    fn a_control_net_is_drawn_over_the_model_and_the_button_turns_it_off() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        let r = h.app.run("sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [20, -10], [30, 0]]})).unwrap();
+        let spline = r["curves"][0].clone();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.extrude", json!({"distance": 20, "curves": [spline], "body_name": "Sheet"})).unwrap();
+        h.settle();
+        let tinted = |bytes: &[u8], sc: &GpuScene| {
+            bytes
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .filter_map(|r| sc.palette.get(crate::gpu::PaletteIndex(u32::from_le_bytes(r.get(24..28)?.try_into().ok()?))))
+                .filter(|c| *c == c4(Tokens::get().surface_accent))
+                .count()
+        };
+        let before = build_scene(&h.app);
+        let shown = tinted(&before.overlay, &before);
+        h.step(&json!({"start": "inspect.control_net"})).unwrap();
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("inspect.control_net"));
+        // The cubic's middle, B(0.5) = (15, 0), halfway up the sheet.
+        h.step(&json!({"click": {"world": [15, 0, 10]}})).unwrap();
+        assert_eq!(h.app.session.control_nets.len(), 1, "{:?}", h.app.status);
+        let sc = build_scene(&h.app);
+        assert_eq!(tinted(&sc.overlay, &sc) - shown, 10 + 8, "the polygon's lines and the markers, over the model");
+        h.step(&json!({"start": "inspect.control_net"})).unwrap();
+        assert!(h.app.session.control_nets.is_empty() && h.app.tool.is_none());
+        let after = build_scene(&h.app);
+        assert_eq!(tinted(&after.overlay, &after), shown, "the net goes with the analysis");
     }
 
     /// Isocurve Analysis on a face a boss splits in two: both pieces lie on one plane, so their

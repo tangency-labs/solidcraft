@@ -16,6 +16,9 @@ pub enum StatusId {
     Section,
     /// An Isolate is in effect (#8120): what Unisolate brings back is hidden.
     Isolate,
+    /// Control Net Analysis shows faces' control nets: a slot of its own, beside the analyses
+    /// that are on one at a time.
+    ControlNet,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -61,6 +64,10 @@ pub enum StatusSetting {
         /// Bodies and placements hidden now.
         hidden: usize,
     },
+    ControlNet {
+        /// Faces whose control nets are shown.
+        face_count: usize,
+    },
 }
 
 /// An executable request that ends this effect, through the same command as other clients.
@@ -100,7 +107,7 @@ impl StatusItem {
     /// Capability independent of a window's presentation preferences. `has_key` retains
     /// the existing read-only legend contract; live details also include settings/findings.
     pub fn has_details(&self) -> bool {
-        !matches!(self.setting, StatusSetting::Environment)
+        !matches!(self.setting, StatusSetting::Environment | StatusSetting::ControlNet { .. })
     }
 }
 
@@ -131,11 +138,13 @@ impl Session {
         let continuity = !self.continuity.is_empty();
         let section = !self.section.is_empty();
         let isolate = self.visibility.before_isolate.is_some();
+        let control_net = !self.control_nets.is_empty();
         self.status_activation.retain(|source| match source {
             StatusId::SurfaceAnalysis => shading,
             StatusId::Continuity => continuity,
             StatusId::Section => section,
             StatusId::Isolate => isolate,
+            StatusId::ControlNet => control_net,
         });
         self.status_order.clear();
         for item in &before {
@@ -149,6 +158,7 @@ impl Session {
                 StatusId::Continuity => !self.continuity.is_empty(),
                 StatusId::Section => !self.section.is_empty(),
                 StatusId::Isolate => self.visibility.before_isolate.is_some(),
+                StatusId::ControlNet => !self.control_nets.is_empty(),
             };
             self.status_slot(id, active);
         }
@@ -166,7 +176,7 @@ impl Session {
             match source {
                 StatusId::SurfaceAnalysis => self.continuity.clear(),
                 StatusId::Continuity => self.analysis = None,
-                StatusId::Section | StatusId::Isolate => {}
+                StatusId::Section | StatusId::Isolate | StatusId::ControlNet => {}
             }
         }
         // A successful Continuity measurement may find only open boundaries and no seams.
@@ -176,7 +186,7 @@ impl Session {
         let active = |source: &StatusId| match source {
             StatusId::SurfaceAnalysis => shading,
             StatusId::Continuity => continuity,
-            StatusId::Section | StatusId::Isolate => false,
+            StatusId::Section | StatusId::Isolate | StatusId::ControlNet => false,
         };
         let remaining = if shading {
             Some(StatusId::SurfaceAnalysis)
@@ -185,7 +195,7 @@ impl Session {
         } else {
             None
         };
-        self.status_activation.retain(|id| matches!(id, StatusId::Section | StatusId::Isolate) || active(id));
+        self.status_activation.retain(|id| matches!(id, StatusId::Section | StatusId::Isolate | StatusId::ControlNet) || active(id));
         if let Some(id) = activated.filter(active) {
             self.status_activated(id);
         }
@@ -228,15 +238,20 @@ impl Session {
             let hidden = self.visibility.hidden_bodies.len() + self.visibility.hidden_occurrences.len();
             item(StatusId::Isolate, "browser.isolate", StatusSetting::Isolate { hidden }, false)
         });
+        // Ended by inspect.control_net {clear: true}.
+        let control_net = (!self.control_nets.is_empty())
+            .then(|| item(StatusId::ControlNet, "inspect.control_net", StatusSetting::ControlNet { face_count: self.control_nets.len() }, false));
         // Public effect fields can also be populated by embedders without command chronology.
         // Include those effects after recorded slots, without inventing or storing timestamps.
         let mut items = Vec::new();
-        for id in self.status_order.iter().chain([StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::Section, StatusId::Isolate].iter()) {
+        let declared = [StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::Section, StatusId::Isolate, StatusId::ControlNet];
+        for id in self.status_order.iter().chain(declared.iter()) {
             let effect = match id {
                 StatusId::SurfaceAnalysis => &analysis,
                 StatusId::Continuity => &continuity,
                 StatusId::Section => &section,
                 StatusId::Isolate => &isolate,
+                StatusId::ControlNet => &control_net,
             };
             if let Some(effect) = effect
                 && !items.iter().any(|item: &StatusItem| item.id == *id)
@@ -263,6 +278,7 @@ impl Session {
                             StatusId::Continuity => item.command == "inspect.continuity",
                             StatusId::Section => item.id == StatusId::Section,
                             StatusId::Isolate => item.id == StatusId::Isolate,
+                            StatusId::ControlNet => item.id == StatusId::ControlNet,
                         }
                 })
                 .cloned()
@@ -278,7 +294,7 @@ impl Session {
     pub(crate) fn status_slot(&mut self, id: StatusId, active: bool) {
         if !active {
             self.status_order.retain(|slot| *slot != id);
-            if id == StatusId::Section {
+            if matches!(id, StatusId::Section | StatusId::ControlNet) {
                 self.status_activation.retain(|source| *source != id);
             }
         } else if !self.status_order.contains(&id) {
