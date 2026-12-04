@@ -397,6 +397,13 @@ impl Jobs {
         self.history.iter().find(|s| s.job == id).cloned().ok_or_else(|| JobError::new(ErrorCode::UnknownJob, "render job is no longer retained"))
     }
 
+    /// The most recent job that ended, whether it has an image or not. `render.export` asks this
+    /// before taking a selected result without a named job: while the newest render ended without
+    /// one, the selected result is an older picture (#23754).
+    pub(crate) fn newest_terminal(&self) -> Option<JobStatus> {
+        self.history.iter().rev().find(|status| status.progress.phase.terminal()).cloned()
+    }
+
     pub(crate) fn pin(&mut self, id: Option<JobId>) -> Result<Option<solidcraft_render::job::FrameInfo>, JobError> {
         self.collect()?;
         let Some(id) = id else {

@@ -938,6 +938,48 @@ fn replacement_reports_cancelled_jobs_and_export_explains_cancellation() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// #23754: a `render.export` that names no job takes the selected result, which after a render
+/// that ended without an image is a picture from further back. The reported case wrote the image
+/// of the render two before it, with only the serial inside `frame` to say so, on a script that
+/// makes fabrication pictures. Refused naming the newest job; naming the job meant still exports.
+#[test]
+fn export_with_no_job_names_the_newest_render_that_ended_without_an_image_and_refuses() {
+    let (mut s, host) = session();
+    let older = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job": older})).unwrap();
+    let path = std::env::temp_dir().join(format!("solidcraft-unnamed-export-{}-{}.png", std::process::id(), older.session));
+    s.execute("render.export", &json!({"job": older, "path": &path})).unwrap();
+    let first = std::fs::read(&path).unwrap();
+    // The newest job completed: this is the case the command has always answered, untouched.
+    s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap();
+
+    let ended = start(&mut s);
+    s.execute("render.cancel", &json!({"job": ended})).unwrap();
+    s.execute("render.status", &json!({"job": ended})).unwrap();
+    let error = s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap_err().to_string();
+    assert!(error.contains("was cancelled") && error.contains(&format!("serial {}", ended.serial)), "{error}");
+    assert!(error.contains("Cancelled"), "{error} the job's own reason is carried, not a new one");
+    assert_eq!(std::fs::read(&path).unwrap(), first, "the older picture is left as it was");
+
+    // Naming the job the caller means is the way out, and writes the bytes it always wrote.
+    s.execute("render.export", &json!({"job": older, "path": &path, "overwrite": true})).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+    // And a job that ended without an image answers with its own ending, not an unknown job:
+    // what #23754 saw as `UnknownJob: render job is no longer retained` while `render.status`
+    // returned the same job (fixed for both endings by e563e7f4be; pinned here as reported).
+    let ended_export = s.execute("render.export", &json!({"job": ended, "path": &path, "overwrite": true})).unwrap_err().to_string();
+    assert!(ended_export.contains("Cancelled") && !ended_export.contains("no longer retained"), "{ended_export}");
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+
+    // A render that completes ends the refusal: the newest job now has an image of its own.
+    let completed = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job": completed})).unwrap();
+    s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn unsupported_intent_is_rejected_and_export_preserves_existing_files() {
     let (mut s, host) = session();
