@@ -371,6 +371,8 @@ pub enum OffsetFailure {
         distance: f64,
         /// The largest wall that works.
         largest: f64,
+        /// A point of the face where the offset is proved to fold, where the proof gives one.
+        at: Option<[f64; 3]>,
     },
     /// A followed blend handed to a step of the face move has no blend face or no rail though
     /// it is not marked taken off: the caller's list is not one the move's first step made.
@@ -1565,6 +1567,7 @@ impl core::fmt::Display for OffsetFailure {
                 face,
                 distance,
                 largest,
+                ..
             } => write!(
                 f,
                 "the offset of face {} by {distance} folds: the wall is thicker than a \
@@ -2252,6 +2255,7 @@ mod tests {
                 face: FaceId::from_index(1),
                 distance: 2.0,
                 largest: 1.0,
+                at: None,
             },
         );
         assert_eq!(folds.upstream_status(), None);
@@ -2561,6 +2565,7 @@ mod tests {
                     face,
                     distance: 2.0,
                     largest: 1.0,
+                    at: None,
                 },
                 ErrorKind::OffsetFolds,
                 false,
@@ -3349,6 +3354,7 @@ mod tests {
                     face,
                     distance: 2.0,
                     largest: 1.0,
+                    at: None,
                 },
             ));
             assert!(refusal.is_refusal() && !refusal.is_defect(), "{cause:?}");
