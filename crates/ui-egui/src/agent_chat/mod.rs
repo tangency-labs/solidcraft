@@ -361,8 +361,6 @@ pub enum Item {
     Notice {
         text: String,
         error: bool,
-        /// Routine per-tool auto-approval note folded into adjacent tool runs.
-        auto_allowed: bool,
     },
 }
 
@@ -1117,7 +1115,7 @@ impl AgentChat {
         self.notice(text.chars().take(MODELS_NOTE_CAP).collect::<String>(), true);
     }
     fn notice(&mut self, text: impl Into<String>, error: bool) {
-        self.push(Item::Notice { text: text.into(), error, auto_allowed: false });
+        self.push(Item::Notice { text: text.into(), error });
     }
     /// Keep one notice per refusal in a turn, even with other calls between repeats.
     fn gate_refused(&mut self, reason: &str) {
@@ -3240,7 +3238,8 @@ pub fn answer_permission(app: &mut SolveApp, index: usize, option: Option<&str>)
 /// remembered answer. A question is Claude Code's when its adapter names one of those tools
 /// (`claude_tool`, [`acp::ClaudeCalls`]), whatever command started it, or when the agent is that
 /// adapter. A question that brings a plan to approve always goes to the user. Otherwise the mode
-/// or an earlier "always allow" may answer, and the chat says so; otherwise the user is asked.
+/// or an earlier "always allow" may answer; otherwise the user is asked. An automatic answer
+/// leaves nothing in the chat (only a debug log line).
 fn on_permission(app: &mut SolveApp, question: Question) {
     let claude = runs_claude_code(app);
     on_permission_on(&mut app.agent_chat, question, &app.preferences, &app.policy, claude);
@@ -3262,7 +3261,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, reject.map(|o| o.id.as_str()));
         }
-        chat.push(Item::Notice { text: tr!("ui.ai_declined_read", title = &title), error: false, auto_allowed: false });
+        chat.push(Item::Notice { text: tr!("ui.ai_declined_read", title = &title), error: false });
         return;
     }
     if !plan_file && (named(acp::CLAUDE_PLAN_TOOLS) || (writes.is_some() && claude)) {
@@ -3270,7 +3269,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, decline.as_deref());
         }
-        chat.push(Item::Notice { text: tr!("ui.ai_declined_write", title = &title), error: false, auto_allowed: false });
+        chat.push(Item::Notice { text: tr!("ui.ai_declined_write", title = &title), error: false });
         return;
     }
     let locked = policy.locks("ai_permissions");
@@ -3280,17 +3279,17 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         // A plan to approve is always the user's to read and answer.
         None
     } else if acp::is_bridge_tool(&title, kind.as_deref()) {
-        Some("ui.ai_auto_ours")
+        Some("SolidCraft's own tool")
     } else if attached {
-        Some("ui.ai_auto_attached")
+        Some("attached by path")
     } else if plan_read {
-        Some("ui.ai_auto_plan_read")
+        Some("plan read back")
     } else if plan_file {
-        Some("ui.ai_auto_plan_file")
+        Some("plan file")
     } else if remembered {
-        Some("ui.ai_auto_remembered")
+        Some("remembered answer")
     } else if mode == agents::Mode::All {
-        Some("ui.ai_auto_mode")
+        Some("mode Allow everything")
     } else {
         None
     };
@@ -3302,11 +3301,8 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
             if let Some(b) = chat.backend.as_mut() {
                 b.answer_permission(key, Some(&option));
             }
-            chat.push(Item::Notice {
-                text: tr!("ui.ai_auto_allowed", title = &title, why = solidcraft_ui_text::tr_by_id(why)),
-                error: false,
-                auto_allowed: true,
-            });
+            // Nothing for the user to do, so nothing in the chat; the log keeps it.
+            log::debug!("agent chat: auto-allowed {title} ({why})");
         }
         _ => chat.push(Item::Permission { key, title, options, answer: None, plan }),
     }
@@ -4003,7 +3999,7 @@ fn poll_background_events(
             }
             Some(Outcome::Unasked { tool }) => {
                 let key = if acp::CLAUDE_PLAN_TOOLS.contains(&tool.as_str()) { "ui.ai_unasked_write" } else { "ui.ai_unasked_read" };
-                chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true, auto_allowed: false });
+                chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true });
                 if chat.turn.is_some() {
                     cancel_on(chat);
                 }
@@ -4198,7 +4194,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
                 // Claude Code's reads and writes must ask (its session's ask rule) so that the chat
                 // can check each one; one that didn't means its adapter no longer honours the rule.
                 let key = if acp::CLAUDE_PLAN_TOOLS.contains(&tool.as_str()) { "ui.ai_unasked_write" } else { "ui.ai_unasked_read" };
-                app.agent_chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true, auto_allowed: false });
+                app.agent_chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true });
                 if app.agent_chat.turn.is_some() {
                     cancel(app);
                 }

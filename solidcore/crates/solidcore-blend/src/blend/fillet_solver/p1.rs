@@ -1472,9 +1472,22 @@ impl FilletSolver {
             size.y *= linear_extension_factor;
         }
 
+        // For a rolled edge support (`OffsetSurface(-r, pipe)`), the inner offset collapses
+        // the pipe onto the edge spine so the offset itself reports a singularity along the
+        // fan parameter across the whole domain; check the underlying pipe's singularity so
+        // extension along the spine is not suppressed.
+        let sing_surface = if self.rolled_edges.iter().any(Option::is_some) {
+            match surface.kind() {
+                SurfaceKind::OffsetSurface(o) => o.base_surface(),
+                _ => surface,
+            }
+        } else {
+            surface
+        };
+
         // process the min domain boundaries
         let min = domain.min;
-        let sing = singularity_status(surface.is_singularity(k, min, EFF_ZERO, false))?;
+        let sing = singularity_status(sing_surface.is_singularity(k, min, EFF_ZERO, false))?;
         if !sing.singular {
             // when surface is not singular - extend the min domain boundary
             domain.add_point(Point2::new(min.x - size.x, min.y - size.y));
@@ -1492,7 +1505,7 @@ impl FilletSolver {
 
         // process the max domain boundaries
         let max = domain.max;
-        let sing = singularity_status(surface.is_singularity(k, max, EFF_ZERO, false))?;
+        let sing = singularity_status(sing_surface.is_singularity(k, max, EFF_ZERO, false))?;
         if !sing.singular {
             domain.add_point(Point2::new(max.x + size.x, max.y + size.y));
         } else if sing.direction == SurfParamType::U {

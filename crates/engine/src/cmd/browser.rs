@@ -1184,6 +1184,9 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
         let Some((scope, id)) = group else {
             return Err(bad(cmd, format!("`contents` takes the keys of existing groups, such as `c0/g7`; `{key}` is not one")));
         };
+        // A group lists its component's own body names; a placement (`o:<ids>`) shows each under
+        // its placed name (`KB (K:2)`), and that is the body whose eye the group's row stands for.
+        let path: Vec<u64> = scope.strip_prefix("o:").map(|ids| ids.split('/').filter_map(|id| id.parse().ok()).collect()).unwrap_or_default();
         for g in s.doc.browser_groups.iter().filter(|g| s.doc.group_within(g.id, id)) {
             let k = format!("{scope}/g{}", g.id);
             if !seen.insert(k.clone()) {
@@ -1192,7 +1195,10 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
             groups.push(k);
             for item in g.item_keys() {
                 let shown = match g.folder.as_str() {
-                    "bodies" => body(item).then(|| Shown::Body(item.to_string())),
+                    "bodies" => {
+                        let name = if path.is_empty() { item.to_string() } else { s.doc.world_body_name(&state, item, g.component, &path) };
+                        body(&name).then_some(Shown::Body(name))
+                    }
                     "sketches" => item
                         .parse::<u64>()
                         .ok()
@@ -2279,7 +2285,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
         }
     } else {
         // An Import keeps its names by the file's body index, its skipped bodies' too (#2175).
-        let slots = f.body_name_slots(siblings.len().max(k + 1));
+        let slots = f.body_name_slots_left_out(siblings.len().max(k + 1), &own_left_out);
         if let Some(slot) = slots.get(k) {
             f.set_requested_body_name(*slot, name);
         }
@@ -2327,9 +2333,14 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
             let bodies = std::collections::BTreeMap::from([(old.clone(), name.to_string())]);
             anchor.remap_target(&ids, &bodies)?;
         }
-        if let FeatureKind::FrameEndCap { ends, .. } = &mut f.kind {
-            for end in ends {
-                if let Some(anchor) = super::sketch::face::anchor_mut(&mut end.plane)
+        {
+            let end_planes: Vec<&mut solidcraft_doc::PlaneRef> = match &mut f.kind {
+                FeatureKind::FrameEndCap { ends, .. } => ends.iter_mut().map(|e| &mut e.plane).collect(),
+                FeatureKind::FrameEndPlate { ends, .. } => ends.iter_mut().map(|e| &mut e.plane).collect(),
+                _ => Vec::new(),
+            };
+            for plane in end_planes {
+                if let Some(anchor) = super::sketch::face::anchor_mut(plane)
                     && anchor.target.body == old
                 {
                     let ids = std::collections::BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
@@ -4927,6 +4938,32 @@ mod tests {
             assert!(s.execute("browser.visibility", &p).is_err(), "{p}");
         }
         assert_eq!(s.visibility, before);
+    }
+
+    /// In a placed copy of a component (`o:<ids>`), a group's contents are that copy's bodies
+    /// (`KB (K:2)`), not the first placement's (`KB`): each placement keeps its own state.
+    #[test]
+    fn a_groups_contents_in_a_placed_copy_are_that_copys_bodies() {
+        let mut s = Session::default();
+        let made = run(&mut s, "component.create", json!({"name": "K"}));
+        let (k, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+        run(&mut s, "solid.box", json!({"body_name": "KB", "length": 10, "width": 10, "height": 10}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first}))["occurrence"].as_u64().unwrap();
+        let group = run(&mut s, "browser.group", json!({"component": k, "folder": "bodies", "items": ["KB"]}))["group"].as_u64().unwrap();
+        let copy = s.doc.world_body_name(&s.model.state(), "KB", k, &[second]);
+        assert_ne!(copy, "KB", "the copy shows the body under a name of its own");
+        let (first_key, copy_key) = (format!("o:{first}/g{group}"), format!("o:{second}/g{group}"));
+
+        // Hiding the copy's group contents hides the copy's body, not the first placement's.
+        run(&mut s, "browser.visibility", json!({"tree_folders": [copy_key.clone()], "contents": true, "visible": false}));
+        assert!(s.body_visible("KB") && !s.body_visible(&copy), "{:?}", s.visibility.hidden_bodies);
+        // Showing them shows the copy's body and leaves the first placement's own hide alone.
+        run(&mut s, "browser.visibility", json!({"items": ["KB"], "visible": false}));
+        run(&mut s, "browser.visibility", json!({"tree_folders": [copy_key], "contents": true, "visible": true}));
+        assert!(!s.body_visible("KB") && s.body_visible(&copy), "{:?}", s.visibility.hidden_bodies);
+        // The first placement's group still shows the first placement's body.
+        run(&mut s, "browser.visibility", json!({"tree_folders": [first_key], "contents": true, "visible": true}));
+        assert!(s.body_visible("KB") && s.body_visible(&copy), "{:?}", s.visibility.hidden_bodies);
     }
 
     fn strs(v: &Value, k: &str) -> Vec<String> {

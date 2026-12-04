@@ -76,6 +76,7 @@ pub mod dialogs_constrain;
 pub mod dialogs_coupling;
 pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
+pub mod dialogs_end_plate;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
 pub mod dialogs_generator;
@@ -115,6 +116,8 @@ pub mod drag_snap;
 pub mod easyprint_ui;
 pub mod edit_clipboard;
 pub mod edit_in_place;
+pub mod end_plate_canvas;
+mod end_plate_geom;
 mod feature_edit;
 mod finish_field;
 #[cfg(test)]
@@ -365,6 +368,7 @@ mod revolve_manipulator_tests;
 pub use solidcraft_ui_kit::ribbon;
 #[cfg(test)]
 mod round_pick_tests;
+mod row_rename;
 mod rule_editor;
 #[cfg(test)]
 mod rule_editor_tests;
@@ -467,6 +471,7 @@ pub mod tool_modifiers;
 pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
+mod touch_keyboard;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
 mod ui_kit_guard_tests;
@@ -5439,6 +5444,8 @@ impl SolveApp {
             if !self.preferences.workspace_follows_view || workspace::focused_sketch(self).is_some() {
                 sketch_construction::claim_typed_length(self, ctx);
             }
+            // The Endplate Connector sketch's keys, while the pointer is over it.
+            end_plate_canvas::claim_keys(self, ctx);
             if !self.embedded {
                 toolbar::shortcuts(self, ctx);
             }
@@ -5766,6 +5773,7 @@ impl SolveApp {
         documents::sync_views(self);
         documents::sync_window_title(self, ui.ctx());
         plugin_events::tick(self, ui.ctx());
+        touch_keyboard::hold(self, ui.ctx());
         self.view_windows.opening_host(opening_host);
     }
 

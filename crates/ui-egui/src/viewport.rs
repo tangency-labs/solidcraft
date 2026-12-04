@@ -466,6 +466,8 @@ pub struct ViewportState {
     pub mouse: Option<Pos2>,
     /// Box selection being dragged.
     pub boxsel: Option<BoxSel>,
+    /// Where that box's drag was pressed: egui forgets it in the release frame (#26394).
+    pub(crate) boxsel_origin: Option<Pos2>,
     /// Timeline item or browser feature row under the cursor: its bodies or resulting faces
     /// are highlighted.
     pub hover_feature: Option<u64>,
@@ -1669,14 +1671,18 @@ pub(crate) fn frame_ghosting(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, crate::dialogs::Kind::Frame(m) if m.ghost))
 }
 
-/// A frame member or End Cap body while [`frame_ghosting`]: drawn see-through in the body
-/// colour, and picked only by its vertices and centreline ends, so a click on its faces reaches
-/// what is behind. Its own state, not [`body_faded`] (outside the active component), which also
+/// A frame member, End Cap or Endplate Connector body while [`frame_ghosting`]: drawn
+/// see-through in the body colour, and picked only by its vertices and centreline ends, so a
+/// click on its faces reaches what is behind. Its own state, not [`body_faded`] (outside the active component), which also
 /// decides component fading, marquee scoping and `view.pick`'s `include_ghosted`.
 pub(crate) fn frame_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
     use solidcraft_engine::doc::FeatureKind;
     frame_ghosting(app)
-        && app.session.doc.feature(body.feature).is_some_and(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameEndCap { .. }))
+        && app
+            .session
+            .doc
+            .feature(body.feature)
+            .is_some_and(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameEndCap { .. } | FeatureKind::FrameEndPlate { .. }))
 }
 
 /// How the view can show what an Isolate hid, with each choice's id and label (#8120).
@@ -8417,6 +8423,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.preview.rolled_back.hash(&mut h);
     app.preview.corner_hover().map(|_| (app.preview.key, app.preview.hovered_corner)).hash(&mut h);
     app.viewport.refused_ring.hash(&mut h);
+    crate::dialogs_end_plate::lit_ends(app).iter().map(|(body, face, _)| (body, face)).for_each(|end| end.hash(&mut h));
     // Where a Move dialog has moved its bodies; while its triad is dragged, only that it is.
     if crate::dialogs_move::dragging(app) {
         "dragging".hash(&mut h);
@@ -9197,17 +9204,45 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     // A face the modelling kernel refuses, while the window points at it: a ring round its edges
     // in the error colour, over the shading (and dimmed where the model hides it), like the
     // selection's outline.
+    // The face itself tinted (a face whose edges are two small circles still reads as one),
+    // `fill` the mesh the body is shaded with, `m` the one its edges are drawn from.
+    let ring = |sc: &mut GpuScene,
+                fill: &solidcraft_engine::geom::Mesh,
+                m: &solidcraft_engine::geom::Mesh,
+                face: usize,
+                ink: Color32,
+                k: f32,
+                width: f32| {
+        face_tris(sc, fill, face, c4(ink.gamma_multiply(0.35 * k)), false);
+        let hidden = sc.color(c4(ink.gamma_multiply(0.45 * k)));
+        let colours = EdgeColours { halo: sc.color(c4(ink.gamma_multiply(0.5 * k))), core: sc.color(c4(ink.gamma_multiply(k))), hidden };
+        for (ei, e) in m.edges.iter().enumerate() {
+            if m.edge_faces.get(ei).is_some_and(|f| f.iter().any(|x| *x as usize == face)) && m.edge_pickable(ei) {
+                edge_lines(sc, e, colours, width, &edge_normals(m, e));
+            }
+        }
+    };
     for (body, face) in &app.viewport.refused_ring {
         let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) else { continue };
-        // The face itself tinted (a face whose edges are two small circles still reads as one).
-        face_tris(&mut sc, &shown(b), *face, c4(t.error.gamma_multiply(0.35)), false);
-        let m = drawn_mesh(app, b);
-        let hidden = sc.color(c4(t.error.gamma_multiply(0.45)));
-        let colours = EdgeColours { halo: sc.color(c4(t.error.gamma_multiply(0.5))), core: sc.color(c4(t.error)), hidden };
-        for (ei, e) in m.edges.iter().enumerate() {
-            if m.edge_faces.get(ei).is_some_and(|f| f.iter().any(|x| *x as usize == *face)) && m.edge_pickable(ei) {
-                edge_lines(&mut sc, e, colours, 3.0, &edge_normals(&m, e));
-            }
+        ring(&mut sc, &shown(b), &drawn_mesh(app, b), *face, t.error, 1.0, 3.0);
+    }
+    // The member ends an open Endplate Connector editor would fit: the same ring in the
+    // selection's colour, fainter than a pick. Their faces are numbered as the preview built the
+    // design: on a body the preview stands in for (its member's other end has a plate now) the
+    // face is found again by its point, on the body as the model has it.
+    for (body, face, at) in crate::dialogs_end_plate::lit_ends(app) {
+        let Some(b) = st.body(&body).filter(|_| crate::viewport::body_shown(app, &body)) else { continue };
+        let face = if app.preview.effective_replaced().contains(&body) {
+            (0..b.body.face_count()).find(|i| {
+                b.body
+                    .planar_face(*i)
+                    .is_some_and(|pl| solidcraft_kernel::affine::distance_along(pl.origin.into(), pl.normal().into(), at).abs() < 1e-6)
+            })
+        } else {
+            Some(face)
+        };
+        if let Some(face) = face {
+            ring(&mut sc, &shown(b), &drawn_mesh(app, b), face, t.sel_edge, 0.7, 2.0);
         }
     }
     // The hovered row or profile face stays visible through the covering body.
@@ -10898,6 +10933,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             if crate::browser_canvas::click(app, &proj, p, add) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
+            } else if crate::pencil::tap_ends_chain(app, &proj, p) {
+                crate::tools::finish(app);
             } else if app.tool.is_some() {
                 crate::tools::on_click(app, &proj, p, mods.shift);
             } else if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {
@@ -11466,10 +11503,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if crate::occurrence_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::occurrence_drag::end(app);
     }
-    // Pulling a face or profile extrudes it; the release applies.
-    if resp.dragged_by(egui::PointerButton::Primary)
-        && let Some(p) = drag_at
-    {
+    // Pulling a face or profile extrudes it; the release applies. A move that arrives with the
+    // release (#26394) is followed first, by the same rule as any move (`drag_at`), when the pull
+    // is already running: the release never starts one.
+    let pulling =
+        resp.dragged_by(egui::PointerButton::Primary) || (resp.drag_stopped_by(egui::PointerButton::Primary) && crate::drag_extrude::started(app));
+    if pulling && let Some(p) = drag_at {
         crate::drag_extrude::to(app, &proj, p);
     }
     if resp.drag_stopped() || !primary_down {
@@ -11505,8 +11544,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::sketch_text_handles::dragging(app)
         && !crate::plane_resize::dragging()
     {
-        let origin = ui.input(|i| i.pointer.press_origin());
-        if resp.dragged_by(egui::PointerButton::Primary)
+        // The release frame (#26394) moves a running box to where the button went up, from the
+        // press kept beside it; it never starts one, so a box dropped earlier stays dropped.
+        let releasing_box = resp.drag_stopped_by(egui::PointerButton::Primary) && app.viewport.boxsel.is_some();
+        let origin = ui.input(|i| i.pointer.press_origin()).or(app.viewport.boxsel_origin.filter(|_| releasing_box));
+        app.viewport.boxsel_origin = origin;
+        if (resp.dragged_by(egui::PointerButton::Primary) || releasing_box)
             && let (Some(a), Some(b)) = (origin, drag_at)
             && rect.contains(a)
             && !crate::shell::covered(app, a)
@@ -11540,6 +11583,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else {
         app.viewport.boxsel = None;
+        app.viewport.boxsel_origin = None;
     }
     crate::preview::paint_sketches(app, &painter, &proj);
     crate::ref_images::show(app, ui, &painter, &proj);
@@ -14365,6 +14409,39 @@ mod tests {
         );
         h.frame_with(vec![button(true), touch(egui::TouchPhase::Start)]);
         h.frame_with(vec![button(false), egui::Event::PointerGone, touch(egui::TouchPhase::End)]);
+    }
+
+    /// In Pencil mode, a pen tap where nothing snaps ends the Line tool's open chain and keeps
+    /// what is drawn; a pen tap on a sketch point still draws to it, so an outline can close.
+    #[test]
+    fn a_pen_tap_where_nothing_snaps_ends_the_line_chain() {
+        let curves = |h: &crate::scenario::Harness| {
+            let id = h.app.session.active_sketch.unwrap();
+            h.app.session.world_state().unwrap().sketches.iter().find(|s| s.feature == id).map_or(0, |s| s.sketch.curves.len())
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pencil_mode = true;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.frames(3);
+        h.app.tool = crate::tools::Tool::for_command("sketch.line");
+        h.frames(2);
+        let [a, b, c, d, e] =
+            [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [-17.3, 23.9, 0.0], [0.0, -15.0, 0.0], [-20.0, -15.0, 0.0]].map(|w| screen(&mut h, w));
+        pen_tap(&mut h, a);
+        pen_tap(&mut h, b);
+        assert_eq!(curves(&h), 1);
+        pen_tap(&mut h, c);
+        h.frames(2);
+        assert_eq!(curves(&h), 1, "a tap where nothing snaps draws nothing");
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 0)), "it ends the chain, the tool stays");
+        // A new chain: its first segment still goes to an empty spot, then a tap on a point draws to it.
+        pen_tap(&mut h, d);
+        pen_tap(&mut h, e);
+        assert_eq!(curves(&h), 2, "nothing drawn yet: the tap draws the first segment");
+        pen_tap(&mut h, a);
+        assert_eq!(curves(&h), 3, "a tap on a sketch point draws to it");
     }
 
     /// Pencil mode: a finger tap in the view selects nothing (fingers move the view); with the
@@ -24398,6 +24475,50 @@ mod tests {
         h.call("ui.set", json!({"lassoSelect": false}));
         h.step(&json!({"drag": loop_at(&[[15.0, 15.0], [85.0, 85.0]])})).unwrap();
         assert_eq!(curves(&h).len(), 4, "the window box takes all four lines inside it: {:?}", curves(&h));
+    }
+
+    /// #26394: the last move and the release in one frame (a quick flick, or input queued while
+    /// the app is busy) end a box or a lasso where the button went up, as a release alone does.
+    #[test]
+    fn a_move_that_arrives_with_the_release_still_moves_the_box() {
+        let select = |lasso: bool, one_frame: bool| {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"Near"})).unwrap();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[15,0,0],"body_name":"Far","operation":"new"})).unwrap();
+            h.call("ui.view", json!({"view": "top"}));
+            h.call("ui.view", json!({"view": "fit"}));
+            h.call("ui.set", json!({"lassoSelect": lasso}));
+            h.settle();
+            h.app.session.selection.clear();
+            let path: &[[f64; 2]] = if lasso {
+                &[[-2.0, 12.0], [-2.0, -2.0], [12.0, -2.0], [27.0, -2.0], [27.0, 12.0]]
+            } else {
+                &[[-2.0, 12.0], [12.0, -2.0], [12.0, -2.0], [27.0, -2.0]]
+            };
+            let at: Vec<Pos2> =
+                path.iter().map(|p| h.at(&json!({"world": [p[0], p[1], 0.0]})).unwrap()).map(|[x, y]| pos2(x as f32, y as f32)).collect();
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let (last, moves) = at.split_last().unwrap();
+            h.frame_with(vec![egui::Event::PointerMoved(at[0])]);
+            h.frame_with(vec![button(at[0], true)]);
+            for p in &moves[1..] {
+                h.frame_with(vec![egui::Event::PointerMoved(*p)]);
+            }
+            if one_frame {
+                h.frame_with(vec![egui::Event::PointerMoved(*last), button(*last, false)]);
+            } else {
+                h.frame_with(vec![egui::Event::PointerMoved(*last)]);
+                h.frame_with(vec![button(*last, false)]);
+            }
+            h.frames(3);
+            assert!(h.app.viewport.boxsel.is_none(), "the release ends it");
+            h.app.session.selection.len()
+        };
+        for lasso in [false, true] {
+            assert_eq!(select(lasso, false), 2, "lasso {lasso}: the release alone takes both boxes");
+            assert_eq!(select(lasso, true), 2, "lasso {lasso}: the move with the release");
+        }
     }
 }
 

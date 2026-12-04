@@ -1103,6 +1103,57 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     }
 }
 
+/// What an export stamp records of a design, and what a check of a stamped export compares it with
+/// ([`design_stamp_facts`]). Digests are SHA-256 in lowercase hex.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesignStampFacts {
+    /// The design's content fingerprint ([`design_content_sha256`]).
+    pub content: String,
+    /// The verified provenance, for a container that carries a provenance entry.
+    pub provenance: Option<ProvenanceReport>,
+    /// The SHA-256 of the newest provenance record's exact bytes: the head of the chain, which
+    /// names the whole signed history. None without a readable chain.
+    pub head: Option<String>,
+    /// The content fingerprint each verified record signed, oldest first.
+    pub signed_contents: Vec<String>,
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        // Writing to a `String` cannot fail.
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// A design's stamp facts from its file's bytes: its content fingerprint and, for a container with
+/// a provenance entry, what that entry says. A plain JSON design has no provenance.
+pub fn design_stamp_facts(bytes: &[u8]) -> Result<DesignStampFacts> {
+    let content = design_content_sha256(bytes)?;
+    let verified = if is_design_container(bytes) {
+        let mut reader = PackageReader::new(Cursor::new(bytes))?;
+        provenance::verify_with_contents(&mut reader)
+    } else {
+        None
+    };
+    let (provenance, contents) = match verified {
+        Some((report, contents)) => (Some(report), contents),
+        None => (None, Vec::new()),
+    };
+    let head = provenance.as_ref().and_then(|report| report.chain.records.last()).map(|record| hex_digest(&provenance::sha256(record)));
+    Ok(DesignStampFacts { content, provenance, head, signed_contents: contents.iter().map(|digest| hex_digest(digest)).collect() })
+}
+
+/// [`design_stamp_facts`] for a design file on disk (or the browser's storage).
+pub fn design_stamp_facts_file(path: &str) -> Result<DesignStampFacts> {
+    let source = open_regular_file(path)?;
+    let mut bytes = Vec::new();
+    source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
+    design_stamp_facts(&bytes)
+}
+
 /// Fingerprint the authored design. A container contributes its document and every other
 /// authoritative part, by name and uncompressed content. Model/display caches, signatures,
 /// container packaging metadata, compression and entry order do not contribute.
@@ -3615,6 +3666,7 @@ mod tests {
         let tree = vec![solidcraft_kernel::StepNode {
             name: "block".into(),
             transform: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
+            metadata: Default::default(),
             bodies: vec![0],
             items: Vec::new(),
             left_out: Vec::new(),

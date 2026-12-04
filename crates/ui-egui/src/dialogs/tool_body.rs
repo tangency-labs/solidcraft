@@ -48,6 +48,26 @@ pub trait ToolBody {
         None
     }
 
+    /// Hold the pick boxes controls show while the tool's fields are presented, to present each
+    /// one right under the field that reveals it. A host that can't gives them back.
+    fn hold_picks(&mut self, picks: super::PickSlots) -> Option<super::PickSlots> {
+        Some(picks)
+    }
+
+    /// The pick boxes [`ToolBody::hold_picks`] held.
+    fn release_picks(&mut self) -> Option<super::PickSlots> {
+        None
+    }
+
+    /// The control keeps these pick boxes out of sight for now: a closed group, or a mode that
+    /// doesn't take them.
+    fn hide_picks(&mut self, _labels: &[&'static str]) {}
+
+    /// A text field holds the keyboard, so no pick box looks active (#10066).
+    fn keyboard_elsewhere(&self) -> bool {
+        false
+    }
+
     fn advance_focus(&mut self, _dialog: &Dialog) {}
     fn clear_focus(&mut self) {}
     fn value_has_focus(&self) -> bool {
@@ -80,6 +100,22 @@ pub trait ToolBody {
         _look: &crate::tool_form::shaft_figure::Look<'_>,
     ) {
     }
+
+    /// The Endplate Connector's Apply to N | Remove from N pair: which was clicked.
+    fn end_plate_ends(&mut self, labels: [&str; 2], enabled: [bool; 2]) -> [bool; 2] {
+        let (mut apply, mut remove) = (false, false);
+        let buttons = vec![("end_plate_apply", labels[0], enabled[0], &mut apply), ("end_plate_remove", labels[1], enabled[1], &mut remove)];
+        self.show([Field::control("end_plate_ends", solidcraft_panel_layout::form::Control::Actions { buttons })]);
+        [apply, remove]
+    }
+
+    /// The Endplate Connector's Plates line, folded to `first … last (n)` unless `open`.
+    fn end_plate_plates(&mut self, label: &str, names: &[String], _open: &mut bool) {
+        self.show([Field::value("end_plate_plates", label, &names.join(", "))]);
+    }
+
+    /// The Endplate Connector's Edit Plate… button and plate preview.
+    fn end_plate_preview(&mut self, _app: &mut SolveApp, _k: &mut crate::dialogs_end_plate::EndPlate) {}
 
     fn popup_visible(&mut self, _id: &'static str) {}
     fn start_drag<T: Send + Sync + 'static>(&mut self, _value: T) {}
@@ -159,23 +195,9 @@ impl Picks<'_> {
 }
 
 pub(crate) fn picks_range(host: &mut impl ToolBody, dialog: &mut Dialog, session: &Session, range: Range<usize>, layout: PickLayout) {
-    // Target Bodies stays last, and a window with an Operation draws it under that row
-    // ([`target_bodies_row`]), never among its own picks.
-    let own = if super::targets::row_apart(&dialog.kind) { super::targets::own_inputs_end(&dialog.inputs) } else { dialog.inputs.len() };
-    let end = range.end.min(own);
+    let end = range.end.min(dialog.inputs.len());
     let start = range.start.min(end);
     host.picks(Picks { dialog, session, range: start..end, layout });
-}
-
-/// The Target Bodies row of a window, drawn under its Operation: after the window's own rows,
-/// or among them where rows follow Operation (Extrude, Loft, Sweep).
-pub(crate) fn target_bodies_row(host: &mut impl ToolBody, dialog: &mut Dialog, session: &Session) {
-    if !super::targets::row_apart(&dialog.kind) {
-        return;
-    }
-    if let Some(at) = dialog.inputs.iter().position(|i| i.label == super::targets::TARGETS) {
-        host.picks(Picks { dialog, session, range: at..at + 1, layout: PickLayout::Inline });
-    }
 }
 
 /// Present an active command's complete body. A producer may emit dependent groups in sequence
@@ -186,7 +208,7 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
     crate::sheet_rule_library::rows(host, d, &app.session.doc, can_export);
     crate::personal_sheet_rules::rows(host, d, &mut app.preferences.personal_sheet_rules, &app.session.doc);
     if matches!(d.kind, Kind::Weld(_)) {
-        crate::dialogs_weld::rows(app, d, host);
+        with_picks(app, d, host, |app, d, host| crate::dialogs_weld::rows(app, d, host));
         return false;
     }
     if !matches!(d.kind, Kind::CapturePosition(_) | Kind::Part(_) | Kind::Sheet(Sm::Flange { .. })) {
@@ -195,7 +217,7 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
     let range = 0..d.inputs.len();
     picks_range(host, d, &app.session, range, PickLayout::Group);
     host.advance_focus(d);
-    match &mut d.kind {
+    with_picks(app, d, host, |app, d, host| match &mut d.kind {
         Kind::CapturePosition(capture) => crate::dialogs_capture::fields(capture, host),
         Kind::Part(part) => crate::dialogs_parts::fields(app, part, &d.inputs, host),
         Kind::Sheet(Sm::Flange { .. }) => {
@@ -208,6 +230,18 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
             }
         }
         _ => {}
-    }
+    });
     super::dense::edit_name_row(d, host)
+}
+
+/// Present a dialog's own rows with the host holding the pick boxes its controls show, each
+/// right under the field that reveals it, then finish them ([`super::PickSlots::finish`]).
+fn with_picks<H: ToolBody, R>(app: &mut SolveApp, d: &mut Dialog, host: &mut H, rows: impl FnOnce(&mut SolveApp, &mut Dialog, &mut H) -> R) -> R {
+    let picks = super::PickSlots::new(d, &app.session, app.preferences.origin_plane_names, host.keyboard_elsewhere());
+    let mut picks = host.hold_picks(picks);
+    let result = rows(app, d, host);
+    if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
+        picks.finish(d, host, &app.session);
+    }
+    result
 }
