@@ -2360,6 +2360,9 @@ fn weld_corner(sk: &mut Sketch, p: &Value) {
         for c in sk.curves.iter_mut() {
             c.kind.map_points(&|x| if x == o { q } else { x });
         }
+        // A suppressed constraint naming both points would name the corner twice and could not
+        // be restored: it goes, as a deleted one would.
+        super::sketch::drop_suppressed_between(sk, o, q);
         for k in sk.constraints.iter_mut() {
             k.kind.remap(&|x| Some(if x == o { q } else { x }), &Some);
         }
@@ -5277,7 +5280,9 @@ fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Ve
 /// angle and are removed; when the removed ones held both horizontal and vertical lines, parallel
 /// and perpendicular relations between those lines take their place so a rectangle stays one at
 /// the new angle (returned as `{id, kind}`). Every other constraint keeps its meaning under a
-/// rigid move.
+/// rigid move. A suppressed constraint is turned like a driving one where the turn keeps its
+/// meaning (odd quarter turns swap horizontal and vertical) and is kept unchanged where a driving
+/// one would be removed.
 fn rotate_axis_constraints(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, moved: &[usize], angle: f64) -> Result<Vec<Value>> {
     let quarters = angle.rem_euclid(TAU) / FRAC_PI_2;
     let turns = quarters.round();

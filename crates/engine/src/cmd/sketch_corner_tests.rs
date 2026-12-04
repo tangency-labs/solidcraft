@@ -1464,3 +1464,30 @@ fn a_weld_is_not_stopped_by_a_suppressed_constraint_naming_both_points() {
     super::weld_corner(&mut k, &json!({"a": l, "b": c}));
     assert_eq!(k.resolve_point(&format!("{l}.end")), k.resolve_point(&format!("{c}.start")), "welded");
 }
+
+/// A suppressed constraint naming both welded points goes with the weld, as a deleted one would
+/// (#26053): it would otherwise name the corner twice and could never be restored.
+#[test]
+fn a_weld_drops_a_suppressed_constraint_naming_both_points() {
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
+    let c =
+        curves(&run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 5], "end": [20, 10], "rho": 0.5, "connect": false})))[0].clone();
+    let mut k = sk(&s);
+    let end = k.resolve_point(&format!("{l}.end")).unwrap();
+    let partner = k.resolve_point(&format!("{c}.start")).unwrap();
+    k.add_constraint(solidcraft_sketch::ConstraintKind::Coincident { p: end, q: partner }, None).unwrap();
+    k.add_constraint(solidcraft_sketch::ConstraintKind::HorizontalPoints { p: end, q: partner }, None).unwrap();
+    let last = k.constraints.len() - 1;
+    k.constraints[last].suppressed = true;
+    super::weld_corner(&mut k, &json!({"a": l, "b": c}));
+    assert_eq!(k.resolve_point(&format!("{l}.end")), k.resolve_point(&format!("{c}.start")), "welded");
+    assert!(!k.constraints.iter().any(|x| x.suppressed), "the suppressed one is gone: {:?}", k.constraints);
+    for x in &k.constraints {
+        let points = x.kind.indices().0;
+        let mut seen = points.clone();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), points.len(), "{x:?} names a point twice");
+    }
+}

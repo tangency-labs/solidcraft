@@ -637,10 +637,18 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
     let mut cons = Vec::new();
     // Each clipboard constraint's id in the sketch, once pasted.
     let mut pasted: Vec<Option<String>> = Vec::with_capacity(clip.constraints.len());
+    // The constraints this paste really made (not a kept one a pasted one said the same as).
+    let mut fresh: Vec<String> = Vec::new();
     for c in &clip.constraints {
         let mut kind = c.kind.clone();
         if !kind.remap(&|q| pts.get(q).copied(), &|k| made.get(k).copied()) {
             pasted.push(None);
+            continue;
+        }
+        // A second twin of one already made by this paste (an old or hand-edited file) leaves
+        // the first's state alone: saying it again must not bring a suppressed one back.
+        if let Some(twin) = sk.same_constraint(&kind).filter(|t| fresh.iter().any(|f| f == t)).map(str::to_string) {
+            pasted.push(Some(twin));
             continue;
         }
         // Each pasted dimension gets its own parameter, with the same expression.
@@ -655,6 +663,7 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             nc.driven = c.driven;
             nc.suppressed = c.suppressed;
             nc.text = c.text;
+            fresh.push(id.clone());
         }
         pasted.push(Some(id.clone()));
         if !cons.contains(&id) {
@@ -666,11 +675,22 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             let Some(&copied_idx) = made.get(eq.copied) else { continue };
             let Some(ext_idx) = sk.curve_index(&eq.external_id) else { continue };
             let (a, b) = if eq.external_first { (ext_idx, copied_idx) } else { (copied_idx, ext_idx) };
-            let id = sk.add_constraint(ConstraintKind::Equal { a, b }, None)?;
-            if let Some(nc) = sk.constraints.iter_mut().find(|c| c.id == id) {
-                nc.suppressed = eq.suppressed;
+            let kind = ConstraintKind::Equal { a, b };
+            // A twin of one this paste already made leaves that one as it is.
+            if sk.same_constraint(&kind).is_some_and(|t| fresh.iter().any(|f| f == t)) {
+                continue;
             }
-            cons.push(id);
+            let before = sk.constraints.len();
+            let id = sk.add_constraint(kind, None)?;
+            if sk.constraints.len() > before
+                && let Some(nc) = sk.constraints.iter_mut().find(|c| c.id == id)
+            {
+                nc.suppressed = eq.suppressed;
+                fresh.push(id.clone());
+            }
+            if !cons.contains(&id) {
+                cons.push(id);
+            }
         }
     }
     for b in &clip.groups {

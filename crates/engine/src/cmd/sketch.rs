@@ -975,6 +975,16 @@ fn can_merge_points(sk: &Sketch, survive: usize, remove: usize) -> bool {
     })
 }
 
+/// A suppressed constraint (other than a coincidence) naming both of two points that are about to
+/// become one would name one point twice, and could not be brought back: it goes, as a deleted
+/// one would (#26053).
+pub(super) fn drop_suppressed_between(sk: &mut Sketch, a: usize, b: usize) {
+    sk.constraints.retain(|k| {
+        let points = k.kind.indices().0;
+        !(k.suppressed && !matches!(k.kind, ConstraintKind::Coincident { .. }) && points.contains(&a) && points.contains(&b))
+    });
+}
+
 fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize> {
     if !can_merge_points(sk, survive, remove) {
         return None;
@@ -982,12 +992,7 @@ fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize>
     for c in sk.curves.iter_mut() {
         c.kind.map_points(&|x| if x == remove { survive } else { x });
     }
-    // A suppressed constraint between the two points would name one point twice once they are
-    // one, and could not be brought back: it goes, as a deleted one would (#26053).
-    sk.constraints.retain(|k| {
-        let points = k.kind.indices().0;
-        !(k.suppressed && !matches!(k.kind, ConstraintKind::Coincident { .. }) && points.contains(&survive) && points.contains(&remove))
-    });
+    drop_suppressed_between(sk, survive, remove);
     for k in sk.constraints.iter_mut() {
         k.kind.remap(&|x| Some(if x == remove { survive } else { x }), &Some);
     }
