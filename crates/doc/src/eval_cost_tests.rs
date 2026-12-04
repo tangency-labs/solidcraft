@@ -490,7 +490,7 @@ fn deleting_an_imported_component_reuses_only_matching_pinned_slots() {
     model.evaluate(&doc);
     let before = model.state();
     let large_name = before.bodies[0].name.clone();
-    doc.features[0].pin_body_names(&[large_name.clone(), "small".into()], &[]);
+    doc.features[0].pin_body_names(&[large_name.clone(), "small".into()], &[], None);
     let old_fingerprint = model.results[0].fingerprint;
     model.refingerprint(&doc);
     assert_ne!(model.results[0].fingerprint, old_fingerprint, "pinning the first slot must change the import fingerprint");
@@ -1834,7 +1834,10 @@ fn shared_evaluation_refreshes_live_sketches_and_keeps_unknown_features_conserva
     assert!(model.evaluate_shared(&doc));
     assert!(!model.is_stale());
     assert_eq!(model.state().sketch(feature).unwrap().sketch.points, solved.sketch.points);
-    Arc::make_mut(&mut doc).add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Origin { name: "XY".into() } }, None).unwrap();
+    // A construction point is not classified for placement-only reuse (its definition may name
+    // any part's geometry), even when, as here, it is given by numbers.
+    let at = crate::construct::GeoRef::Point { p: Vec3::new(1.0, 2.0, 3.0) };
+    Arc::make_mut(&mut doc).add_feature(FeatureKind::ConstructionPoint { def: crate::construct::PointDef::At { point: at } }, None).unwrap();
     assert!(model.evaluate_shared(&doc));
     assert!(model.results.iter().all(|r| r.error.is_none()));
     assert!(model.evaluate_shared(&doc), "an unclassified feature must keep the ordinary evaluation path");
@@ -2003,6 +2006,25 @@ fn saved_named_face_points_refuse_missing_malformed_and_excessive_records() {
         r["named_faces"][0][1] = json!(vec![Vec3::ZERO; 1000]);
         r["states"][last]["named_faces"] = json!(vec![[0, 1]; 50_000]);
     });
+}
+
+#[test]
+fn saved_pattern_slots_count_toward_the_state_budget() {
+    use serde_json::json;
+    let mut doc = Document::new("Pattern layout");
+    doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Origin { name: "XY".into() } }, None).unwrap();
+    let feature = doc.features[0].id;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut saved = model.saved(&doc).unwrap();
+    let state = &mut saved.records["states"][0];
+    state["pattern_body_layouts"] = json!({(feature.to_string()): {"copies_per_source": 2, "made_slots": [0, 1]}});
+    assert_eq!(saved.final_state().unwrap().pattern_body_layout(feature).unwrap().sources().collect::<Vec<_>>(), [0, 0]);
+
+    // A compressed body run leaves room for two entries. The pattern map adds one entry
+    // and two slots, so preflight must refuse the state before expanding the body run.
+    saved.records["states"][0]["bodies"] = json!([[0, 49_999_998]]);
+    assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
 }
 
 /// The dirty check and autosave compare the whole document after every edit; a scanned
@@ -2747,6 +2769,10 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
                     dir2: None,
                     count2: None,
                     spacing2: None,
+                    reference1: None,
+                    reference2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
                     alignment: solidcraft_sketch::PatternAlignment::Right,
                     alignment2: Default::default(),
                     reversed: false,
@@ -2808,6 +2834,10 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
                     dir2: None,
                     count2: None,
                     spacing2: None,
+                    reference1: None,
+                    reference2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
                     alignment: solidcraft_sketch::PatternAlignment::Right,
                     alignment2: Default::default(),
                     reversed: false,
@@ -2882,6 +2912,8 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         mirror_outward: false,
         measure_from: Default::default(),
         hardware: None,
+        from_position: false,
+        position_in_component: false,
         far: None,
     }
 }
@@ -2893,6 +2925,10 @@ fn pattern_along_x(feature: u64) -> FeatureKind {
         body_name_start: None,
         features: vec![FeatureId(feature)],
         pattern: PatternKind::Rectangular {
+            reference1: None,
+            reference2: None,
+            skip: Vec::new(),
+            skip_members: Vec::new(),
             dir1: Dir(Vec3::X),
             count1: "4".into(),
             spacing1: "20".into(),
@@ -3438,6 +3474,8 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         hardware: None,
+        from_position: false,
+        position_in_component: false,
         far: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -3589,6 +3627,8 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         hardware: None,
+        from_position: false,
+        position_in_component: false,
         far: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -3778,6 +3818,46 @@ fn the_copies_that_remove_no_material_are_tested_in_one_boolean() {
     assert!(again.error.is_none(), "{again:?}");
     assert!(again.warning.as_deref().is_some_and(|w| w.starts_with("28 of 28 cut copies remove no material")), "{again:?}");
     assert_eq!(work.miss_intersects, 1, "{work:?}");
+}
+
+#[test]
+fn skipped_pattern_copies_do_not_count_as_cuts_that_remove_no_material() {
+    for omitted in [vec![2, 4], vec![1, 2, 3, 4, 5], Vec::new()] {
+        let mut doc = Document::new("skipped repeated holes");
+        disc_with_hole_pattern(&mut doc, 20.0, 6);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let before = disc_volume(&model);
+        let hole = doc.features.iter().find(|f| f.name == "Hole").unwrap().id;
+        let again = hole_pattern(&mut doc, hole, 6);
+        let FeatureKind::Pattern { pattern: PatternKind::Circular { skip_members, .. }, .. } = &mut doc.feature_mut(again).unwrap().kind else {
+            panic!("a circular pattern");
+        };
+        *skip_members = omitted
+            .iter()
+            .map(|&copy| {
+                PatternMember(
+                    PatternAddress::Steps(vec![PatternStep(FeatureId::DANGLING, copy, 0)]),
+                    FeatureId(hole),
+                    PatternMemberKey::Stable(PatternMemberIdentity::Single),
+                )
+            })
+            .collect();
+
+        let work = counted(|| model.evaluate(&doc));
+        let result = model.result(again).unwrap();
+        assert!(result.error.is_none(), "{omitted:?}: {result:?}");
+        let retained = 5 - omitted.len();
+        if retained == 0 {
+            assert!(result.warning.is_none(), "{result:?}");
+        } else {
+            let want = format!("{retained} of {retained} cut copies remove no material");
+            assert!(result.warning.as_deref().is_some_and(|w| w.starts_with(&want)), "{omitted:?}: {result:?}");
+        }
+        // The spaced copies' cut history certifies the misses without a separate intersection.
+        assert_eq!(work.miss_intersects, 0, "{omitted:?}: {work:?}");
+        assert!((disc_volume(&model) - before).abs() < 1e-6, "repeated cuts leave the plate unchanged");
+    }
 }
 
 #[test]
@@ -4633,7 +4713,7 @@ fn a_shortened_run_on_checks_its_first_piece() {
     }
     let vals = Default::default();
     let depth = Some("2".into());
-    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[]).unwrap();
+    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false).unwrap();
     assert!((reach.top - 0.125).abs() < 1e-6);
     assert_eq!(reach.above.len(), 1);
     let work = counted(|| {
@@ -6257,12 +6337,16 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
                 body_name_start: None,
                 features: vec![FeatureId(thread_b)],
                 pattern: PatternKind::Rectangular {
+                    reference1: None,
+                    reference2: None,
                     dir1: Dir(Vec3::X),
                     count1: "2".into(),
                     spacing1: "14".into(),
                     dir2: None,
                     count2: None,
                     spacing2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
                     alignment: solidcraft_sketch::PatternAlignment::Right,
                     alignment2: Default::default(),
                     reversed: false,
@@ -6498,12 +6582,16 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 body_name_start: None,
                 features: vec![FeatureId(cut_c)],
                 pattern: PatternKind::Rectangular {
+                    reference1: None,
+                    reference2: None,
                     dir1: Dir(Vec3::X),
                     count1: "2".into(),
                     spacing1: "16".into(),
                     dir2: None,
                     count2: None,
                     spacing2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
                     alignment: solidcraft_sketch::PatternAlignment::Right,
                     alignment2: Default::default(),
                     reversed: false,
@@ -6623,12 +6711,16 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
         body_name_start: None,
         features: vec![FeatureId(src)],
         pattern: PatternKind::Rectangular {
+            reference1: None,
+            reference2: None,
             dir1: Dir(Vec3::Y),
             count1: "2".into(),
             spacing1: "12".into(),
             dir2: None,
             count2: None,
             spacing2: None,
+            skip: Vec::new(),
+            skip_members: Vec::new(),
             alignment: solidcraft_sketch::PatternAlignment::Right,
             alignment2: Default::default(),
             reversed: false,
@@ -9428,6 +9520,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 mirror_outward: false,
                 measure_from: Default::default(),
                 hardware: None,
+                from_position: false,
+                position_in_component: false,
                 face_as_drawn: false,
                 far: None,
             },
@@ -11295,6 +11389,8 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     mirror_outward: false,
                     measure_from: Default::default(),
                     hardware: None,
+                    from_position: false,
+                    position_in_component: false,
                     face_as_drawn: false,
                     far: None,
                 },
@@ -11318,6 +11414,10 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                         dir2: None,
                         count2: None,
                         spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                         alignment: Default::default(),
                         alignment2: Default::default(),
                         reversed: false,
@@ -11348,6 +11448,165 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
         place(Arc::make_mut(&mut doc), rotor, rigid(Vec3::new(0.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.5));
         assert!(model.evaluate_shared(&doc), "pattern across BodyTransfer into another component must fall back");
         assert_world_bit_exact(&doc, &model, "pattern across transfer");
+    }
+}
+
+/// A grounded part and a part turned by a revolute joint about Z at (0, -100, 50), for the
+/// placement-only reuse tests: returns the document and the two components.
+fn grounded_and_turned_parts(name: &str) -> (Document, u64, u64) {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new(name);
+    let fixed = doc.add_component(Some("Static"), 0).unwrap();
+    let turned = doc.add_component(Some("Rotor"), 0).unwrap();
+    let fixed_occ = doc.occurrences.iter().find(|o| o.component == fixed).unwrap().id;
+    let turned_occ = doc.occurrences.iter().find(|o| o.component == turned).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == fixed_occ).unwrap().grounded = true;
+    let arm = add_named(
+        &mut doc,
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(0.0, -105.0, 45.0)),
+            length: "200".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+    );
+    doc.feature_mut(arm).unwrap().component = turned;
+    let at = Snap::Frame { origin: Vec3::new(0.0, -100.0, 50.0), z: Vec3::Z, x: Some(Vec3::X) };
+    doc.assembly.joints.push(Joint {
+        id: 1,
+        name: "J".into(),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(fixed_occ, at.clone()),
+        b: JointOrigin::new(turned_occ, at),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        offset_xy: [0.0; 2],
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: None,
+        dynamics: Vec::new(),
+    });
+    (doc, fixed, turned)
+}
+
+/// Turns the joint of [`grounded_and_turned_parts`] to `deg` and refreshes the model as a motion
+/// study step does; returns whether the timeline was evaluated.
+fn turn_joint(doc: &mut Arc<Document>, model: &mut Model, deg: f64) -> bool {
+    let d = Arc::make_mut(doc);
+    d.assembly.joints[0].values[0] = deg.to_radians();
+    let solution = joints::solve(d, &model.state());
+    assert!(solution.errors.is_empty() && solution.conflicts.is_empty(), "deg={deg}: {solution:?}");
+    d.apply_joint_solution(&solution);
+    model.evaluate_shared(doc)
+}
+
+/// A sketch on XY with one line `path` from the origin to `to`, in component `comp`.
+fn path_sketch_in(doc: &mut Document, comp: u64, to: Vec2) -> u64 {
+    let mut sk = Sketch::new();
+    let a = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let b = sk.add_point(to, None).unwrap();
+    sk.add_line_pts(a, b, Some("path")).unwrap();
+    let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    doc.feature_mut(id).unwrap().component = comp;
+    id
+}
+
+fn pipe_along(sketch: u64) -> FeatureKind {
+    serde_json::from_value(serde_json::json!({"type": "pipe", "path_sketch": sketch, "path": ["path"], "diameter": "4"})).unwrap()
+}
+
+/// Pipes, coils and construction planes whose inputs are all in their own component keep a motion
+/// study on placement-only reuse: one of them in a design no longer makes every step evaluate the
+/// whole timeline. A pipe along another component's sketch, or a coil about a construction axis,
+/// still evaluates again.
+#[test]
+fn shared_evaluation_reuses_local_pipes_coils_and_construction_planes() {
+    // 1. All local: a pipe along its own sketch, a coil of its own section, a construction plane
+    //    offset from XY, all in the grounded part; turning the other part evaluates nothing.
+    {
+        let (mut doc, fixed, turned) = grounded_and_turned_parts("local pipe, coil and plane");
+        let path = path_sketch_in(&mut doc, fixed, Vec2::new(40.0, 0.0));
+        let pipe = add_named(&mut doc, pipe_along(path));
+        doc.feature_mut(pipe).unwrap().component = fixed;
+        // A pipe in the turned part along that part's own sketch: its path is read in the part's
+        // own frame exactly, so it is the same at every placement, bit for bit.
+        let turned_path = path_sketch_in(&mut doc, turned, Vec2::new(0.0, -60.0));
+        let turned_pipe = add_named(&mut doc, pipe_along(turned_path));
+        doc.feature_mut(turned_pipe).unwrap().component = turned;
+        let coil = add_named(
+            &mut doc,
+            serde_json::from_value(serde_json::json!({
+                "type": "coil", "base": ["0", "30", "0"], "diameter": "20", "pitch": "8", "turns": "2", "section_size": "1"
+            }))
+            .unwrap(),
+        );
+        doc.feature_mut(coil).unwrap().component = fixed;
+        let plane = doc
+            .add_feature(
+                FeatureKind::ConstructionPlane {
+                    plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "5".into() },
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(plane).unwrap().component = fixed;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let proven = model.state();
+        for deg in [30.0_f64, 90.0, 180.0, -45.0] {
+            assert!(!turn_joint(&mut doc, &mut model, deg), "turning to {deg} deg must hit placement-only reuse");
+            assert_eq!(model.last_recomputed, 0);
+            assert!(Arc::ptr_eq(&proven, &model.state()));
+            assert_world_bit_exact(&doc, &model, &format!("local pipe, coil and plane at {deg} deg"));
+        }
+    }
+
+    // 2. A pipe in the turned part along a sketch of the grounded part reads the sketch through
+    //    the parts' placements: turning evaluates again.
+    {
+        let (mut doc, fixed, turned) = grounded_and_turned_parts("pipe along another part's sketch");
+        let path = path_sketch_in(&mut doc, fixed, Vec2::new(40.0, 0.0));
+        let pipe = add_named(&mut doc, pipe_along(path));
+        doc.feature_mut(pipe).unwrap().component = turned;
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        assert!(turn_joint(&mut doc, &mut model, 60.0), "a pipe along another part's sketch must evaluate again");
+        assert_world_bit_exact(&doc, &model, "pipe along another part's sketch");
+    }
+
+    // 3. A coil about a construction axis (which may be on any part) or a world axis (taken into the
+    //    coil's frame through its part's placement) is not local.
+    for axis in [AxisRef::Construction { name: "Spine".into() }, AxisRef::World { axis: "Z".into() }] {
+        let (mut doc, fixed, _) = grounded_and_turned_parts("coil about an outside axis");
+        let coil = add_named(
+            &mut doc,
+            serde_json::from_value(serde_json::json!({
+                "type": "coil", "base": ["0", "30", "0"], "diameter": "20", "pitch": "8", "turns": "2", "section_size": "1"
+            }))
+            .unwrap(),
+        );
+        let feature = doc.feature_mut(coil).unwrap();
+        feature.component = fixed;
+        let FeatureKind::Coil { axis_ref, .. } = &mut feature.kind else { panic!("expected a Coil") };
+        *axis_ref = Some(axis.clone());
+        let feature = doc.feature(coil).unwrap().clone();
+        let before = ModelState::default();
+        let components: std::collections::HashMap<u64, u64> = doc.features.iter().map(|g| (g.id, g.component)).collect();
+        assert!(!super::placement_reuse::placement_local_feature(&doc, &feature, &before, &before, &components), "{axis:?}");
     }
 }
 
@@ -11428,6 +11687,10 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
                         dir2: None,
                         count2: None,
                         spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                         alignment: Default::default(),
                         alignment2: Default::default(),
                         reversed: false,

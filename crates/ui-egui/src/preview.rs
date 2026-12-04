@@ -153,6 +153,9 @@ pub struct Built {
     pub applied: Option<(f64, f64)>,
     /// The radius spline of each edge a fillet tapered (`fit: taper`), with a point on the edge.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// The faces a previewed Delete Face deletes beyond its pick: `scene` marks them on the body
+    /// as it was, and the dialog says so.
+    pub grown: Option<solidcraft_engine::doc::GrownFaces>,
     /// The reply of a previewed drive that stopped short of the asked values (the dialog says
     /// where and why, in the UI's language).
     pub stopped: Option<serde_json::Value>,
@@ -313,6 +316,8 @@ pub struct PreviewState {
     pub report: Option<serde_json::Value>,
     /// The radius splines the previewed fillet tapered its edges with.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// The faces the previewed Delete Face deletes beyond its pick (see [`Built::grown`]).
+    pub grown: Option<solidcraft_engine::doc::GrownFaces>,
     /// Whether the previewed Mirror's copy meets its body (see [`Built::mirror_meets`]).
     pub mirror_meets: Option<(u64, bool)>,
     /// The construction points the preview shows (see [`Built::points`]).
@@ -478,6 +483,7 @@ impl PreviewState {
         self.placed = None;
         self.report = None;
         self.tapered.clear();
+        self.grown = None;
         self.mirror_meets = None;
         self.mirror_decided = None;
         self.points.clear();
@@ -573,6 +579,7 @@ impl PreviewState {
                 self.placed = b.placed;
                 self.report = b.report;
                 self.tapered = b.tapered;
+                self.grown = b.grown;
                 self.mirror_meets = b.mirror_meets;
                 self.points = b.points;
                 self.set_pose(b.joints);
@@ -619,6 +626,7 @@ impl PreviewState {
                 self.placed = None;
                 self.report = None;
                 self.tapered.clear();
+                self.grown = None;
                 self.mirror_meets = None;
                 self.mirror_decided = None;
                 self.points.clear();
@@ -659,6 +667,7 @@ impl PreviewState {
             self.sketches.clear();
             self.error = None;
             self.warning = None;
+            self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
             self.placed = None;
@@ -1197,7 +1206,11 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             Ok(b)
         }
         None => {
-            let p = s.preview(cmds).map_err(|e| e.to_string())?;
+            let p = match crate::dialogs::pattern_edit_all_copies(cmds) {
+                Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)),
+                None => s.preview(cmds),
+            }
+            .map_err(|e| e.to_string())?;
             let guard =
                 |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
             let mut combine = combine_of(cmds);
@@ -1209,7 +1222,14 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             // A plugin run's new bodies in the colours Run gives them (#19707).
             let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
             let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
-            let mut b = guard(&|| build_as(&p.before, &p.after, colors, combine.as_ref(), &looks))?;
+            let kept = kept_template(cmds);
+            let mut b = guard(&|| {
+                let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
+                if let Some(name) = &kept {
+                    ghost_kept(&mut b, &p.before, &p.after, name, colors);
+                }
+                b
+            })?;
             b.bounds = state_bounds(&p.after);
             // The radius a previewed fillet used when it reduced the one asked for (a new
             // fillet or an edited one: the feature the replies name).
@@ -1219,6 +1239,10 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
             b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
             b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
+            if let Some((id, grown)) = features().find_map(|id| Some((id, p.after.grown_faces(id)?))) {
+                mark_grown(&mut b.scene, &p.model.state_before(id), grown, colors);
+                b.grown = Some(grown.clone());
+            }
             b.centrelines = crate::dialogs_frame::centrelines(&p);
             b.placed = combine_freedom(cmds, &p);
             if let Some((command, params)) = cmds.first() {
@@ -1389,26 +1413,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
     let kept: Vec<SurfaceIndex> = sources.iter().filter_map(|n| before.body(n)).filter_map(|b| SurfaceIndex::new(&b.mesh())).collect();
     for a in after.bodies.iter().filter(|a| before.body(&a.name).is_none()) {
         let m = a.mesh();
-        for t in &m.triangles {
-            let Some(corners) = m.tri(t) else { continue };
-            if kept.iter().any(|k| on_surface(k, corners)) {
-                continue;
-            }
-            for k in t {
-                let i = *k as usize;
-                if let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) {
-                    sc.ghost_tri(p.to_f32(), n.to_f32(), fill);
-                }
-            }
-        }
-        // Depth-tested, as a body's own edges: the renderer draws no on-top line of a preview.
-        for (ei, e) in m.edges.iter().enumerate() {
-            if m.shaded_edge_visible(ei) {
-                for w in e.windows(2) {
-                    sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
-                }
-            }
-        }
+        ghost_mesh(&mut sc, &m, fill, edge, |corners| !kept.iter().any(|k| on_surface(k, corners)));
     }
     Built {
         interaction: None,
@@ -1421,6 +1426,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        grown: None,
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
@@ -1432,6 +1438,31 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
+    }
+}
+
+/// Draws `m` as a see-through ghost in `fill`, its triangles `keep` passes, with its edges in
+/// `edge`: depth-tested, as a body's own edges, since the renderer draws no on-top line of a
+/// preview.
+fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge: crate::gpu::PaletteIndex, keep: impl Fn([Vec3; 3]) -> bool) {
+    for t in &m.triangles {
+        let Some(corners) = m.tri(t) else { continue };
+        if !keep(corners) {
+            continue;
+        }
+        for k in t {
+            let i = *k as usize;
+            if let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) {
+                sc.ghost_tri(p.to_f32(), n.to_f32(), fill);
+            }
+        }
+    }
+    for (ei, e) in m.edges.iter().enumerate() {
+        if m.shaded_edge_visible(ei) {
+            for w in e.windows(2) {
+                sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+            }
+        }
     }
 }
 
@@ -1481,6 +1512,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        grown: None,
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
@@ -1513,6 +1545,11 @@ fn as_new_body(cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, String
         {
             *op = Value::from("new");
             changed = Some(o);
+            // Whether the body a Join runs to joins too means nothing to a new body, and is
+            // refused there.
+            if let Some(map) = p.as_object_mut() {
+                map.remove("to_body_apart");
+            }
         }
     }
     changed.map(|op| (out, op))
@@ -1579,6 +1616,39 @@ fn combine_of(cmds: &[(String, Value)]) -> Option<Combine> {
             placed: None,
         })
     })
+}
+
+/// The body a sheet metal conversion the commands make or redefine keeps (Keep Original Body), if
+/// one does.
+fn kept_template(cmds: &[(String, Value)]) -> Option<String> {
+    cmds.iter().find_map(|(command, p)| {
+        let p = match command.as_str() {
+            "sheet.convert" => p,
+            "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("sheet.convert") => p.get("params")?,
+            _ => return None,
+        };
+        if p.get("keep_body").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        p.get("body").and_then(Value::as_str).map(str::to_string)
+    })
+}
+
+/// Draws the body a conversion keeps as a see-through ghost in the body colour, with its edges,
+/// standing in for it while the dialog is open: the sheet made from it lies inside it, so drawn
+/// as itself the body hid the preview.
+fn ghost_kept(b: &mut Built, before: &ModelState, after: &ModelState, name: &str, c: Colors) {
+    let (Some(_), Some(kept)) = (before.body(name), after.body(name)) else { return };
+    if b.replaced.iter().any(|r| r == name) {
+        return;
+    }
+    let m = kept.mesh();
+    let fill = b.scene.color([c.body[0], c.body[1], c.body[2], c.removed[3]]);
+    let edge = b.scene.color(c.edge);
+    ghost_mesh(&mut b.scene, &m, fill, edge, |_| true);
+    // Hovered, the ghost is outlined by its own shape.
+    b.outlines.push((name.to_string(), m.clone()));
+    b.replaced.push(name.to_string());
 }
 
 fn same(a: &Mesh, b: &Mesh) -> bool {
@@ -1849,6 +1919,7 @@ fn build_scene(
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        grown: None,
         stopped: None,
         mirror_meets: None,
         points,
@@ -1861,6 +1932,14 @@ fn build_scene(
         plugin_view: None,
         centrelines: Vec::new(),
     }
+}
+
+/// The faces a Delete Face deletes beyond its pick, on the body as it was: drawn through the
+/// model in the colour of material a preview drops, apart from the picked faces' selection blue.
+fn mark_grown(sc: &mut GpuScene, before: &ModelState, grown: &solidcraft_engine::doc::GrownFaces, c: Colors) {
+    let Some(body) = before.body(&grown.body) else { return };
+    let colour = sc.color(c.lost);
+    crate::viewport::mesh_faces(&body.mesh(), |f| grown.faces.contains(&(f as usize)), |p, n| sc.xray_tri(p, n, colour));
 }
 
 /// Does the triangle lie on the surface `index` holds: its corners, the middles of its sides
@@ -2365,6 +2444,7 @@ mod tests {
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
+            grown: None,
             stopped: None,
             mirror_meets: None,
             points: Vec::new(),
@@ -2925,6 +3005,40 @@ mod tests {
         assert!(lines(&intersect, c.lost) > 0, "the yellow tool's outline");
         assert_eq!(lines(&join, c.removed) + lines(&join, c.lost), 0);
         assert!(cut.scene.overlay.is_empty() && intersect.scene.overlay.is_empty(), "nothing the renderer leaves out");
+    }
+
+    /// Convert to Sheet Metal with Keep Original Body draws the kept body as a see-through ghost
+    /// in the body colour, standing in for it, so the sheet made inside it shows; before, the
+    /// body was drawn as itself and hid the preview. Without the option the sheet replaces the
+    /// body, and nothing is ghosted in the body colour. Edit Feature's redefinition does the same.
+    #[test]
+    fn a_kept_conversion_body_is_ghosted_so_its_sheet_shows() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "Block"})).unwrap();
+        let c = colors();
+        let ghost = [c.body[0], c.body[1], c.body[2], c.removed[3]];
+        let params = |keep: bool| {
+            let mut p = json!({"body": "Block", "skip": [[50, 30, 30]], "bends": [[50, 0, 0], [100, 30, 0], [50, 60, 0], [0, 30, 0]]});
+            if keep {
+                p["keep_body"] = json!(true);
+            }
+            p
+        };
+        let preview = |s: &Session, cmd: (String, Value)| compute(s, &[cmd], c).unwrap_or_else(|e| panic!("{e}"));
+        let kept = preview(&s, ("sheet.convert".to_string(), params(true)));
+        assert!(kept.error.is_none(), "{:?}", kept.error);
+        assert!(count(&kept.scene, &kept.scene.ghost, crate::gpu::TRI_SIZE, ghost) > 0, "the kept body, see-through");
+        assert!(count(&kept.scene, &kept.scene.tris, crate::gpu::TRI_SIZE, c.new_body) > 0, "the sheet, a new body");
+        assert!(kept.replaced.contains(&"Block".to_string()), "the ghost stands in for the kept body");
+        assert!(kept.outlines.iter().any(|(n, _)| n == "Block"), "hovered, the ghost outlines itself");
+        assert!(count(&kept.scene, &kept.scene.lines, crate::gpu::LINE_SIZE, c.edge) > 0, "with its edges");
+        let replaced = preview(&s, ("sheet.convert".to_string(), params(false)));
+        assert_eq!(count(&replaced.scene, &replaced.scene.ghost, crate::gpu::TRI_SIZE, ghost), 0, "nothing kept, nothing ghosted as kept");
+        let made = s.execute("sheet.convert", &params(true)).unwrap();
+        let redefine = json!({"feature": made["feature"], "command": "sheet.convert", "params": params(true)});
+        let edit = preview(&s, ("timeline.redefine".to_string(), redefine));
+        assert!(edit.error.is_none(), "{:?}", edit.error);
+        assert!(count(&edit.scene, &edit.scene.ghost, crate::gpu::TRI_SIZE, ghost) > 0, "Edit Feature ghosts the kept body too");
     }
 
     /// A plate in its own component, stood up by its placement (an imported part set upright)
