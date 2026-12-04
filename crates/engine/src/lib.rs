@@ -615,6 +615,12 @@ pub struct Snapshot {
     pub part: Option<u64>,
     /// The Section Analysis before a step that changed it (none: the step left it alone).
     pub section: Option<SectionState>,
+    /// The model's evaluation at this step, for the newest steps only
+    /// ([`Session::trim_step_evaluations`]): taking the step offers it to the evaluation, so
+    /// undoing an edit in the middle of a long timeline takes the results the features had
+    /// instead of evaluating them again. Never anything but a shortcut: a feature whose inputs
+    /// differ from the ones it had there is evaluated as usual.
+    pub evaluated: Option<solidcraft_doc::KeptEvaluation>,
 }
 
 impl Snapshot {
@@ -636,6 +642,7 @@ impl Snapshot {
             visibility: s.visibility.clone(),
             part: None,
             section: None,
+            evaluated: None,
         }
     }
 
@@ -656,6 +663,7 @@ impl Snapshot {
             visibility: Default::default(),
             part: None,
             section: None,
+            evaluated: None,
         }
     }
 }
@@ -1656,6 +1664,10 @@ pub fn thickness_far(min: f64, max: Option<f64>) -> f64 {
 pub const PROVISIONAL_REFUSAL: &str = "this design is still being rebuilt by this version of SolidCraft: it shows the model saved in its file, view only (no edits, picks, measurements or exports), until the rebuild is done";
 
 const MAX_UNDO: usize = 200;
+
+/// Undo steps that keep the model's evaluation, and as many redo steps
+/// ([`Session::trim_step_evaluations`]).
+const STEP_EVALUATIONS: usize = 2;
 /// Checkpoints kept (the oldest go first).
 const MAX_CHECKPOINTS: usize = 16;
 const MAX_LOG: usize = 2000;
@@ -4127,6 +4139,12 @@ impl Session {
         // Picks in the world go into their component's frame (once: commands run by commands
         // already have them there).
         let (_nested, outermost) = frames::Nested::enter(spec.id);
+        // The model's evaluation goes with the step an undoable edit saves (not a drag's frames):
+        // undoing the edit takes it back. Taken back below once undo or redo offered a step's own.
+        if outermost && spec.undoable && live.is_none() && before.part.is_none() {
+            before.evaluated = self.model.kept_evaluation();
+        }
+        let offered_before = self.model.primed_count();
         // The person's or an agent's action, for usage statistics: timed, and counted below.
         #[cfg(feature = "usage-stats")]
         let usage_clock = (outermost && live.is_none() && self.count_usage).then(web_time::Instant::now);
@@ -4329,6 +4347,7 @@ impl Session {
                             self.undo.remove(0);
                         }
                         self.redo.retain(|step| step.part != part);
+                        self.trim_step_evaluations();
                     }
                     let pin = outermost && live_edit.is_none() && !render_only;
                     match live_edit {
@@ -4466,6 +4485,10 @@ impl Session {
                 Err(e)
             }
         };
+        // What undo or redo offered from its step was for the evaluation just made.
+        if matches!(spec.id, "edit.undo" | "edit.redo") {
+            self.model.unprime_after(offered_before);
+        }
         // Refresh/pinning preserve the authored state just committed. A failure
         // restored its immutable snapshot and pre-call token; saves keep their token.
         self.refreshed_doc = None;
@@ -5266,6 +5289,19 @@ impl Session {
     /// Stop offering what [`Session::prime`] offered.
     pub fn unprime(&mut self) {
         self.model.unprime();
+    }
+
+    /// Keeps the model's evaluation only with the newest [`STEP_EVALUATIONS`] undo steps and
+    /// the newest as many redo steps. An evaluation holds the states its features left, which
+    /// it shares with the model and the other steps except where an edit changed them: a step
+    /// that keeps one costs at most one more evaluated model. Older steps are undone as before,
+    /// through the evaluation cache.
+    pub fn trim_step_evaluations(&mut self) {
+        for steps in [&mut self.undo, &mut self.redo] {
+            for step in steps.iter_mut().rev().filter(|step| step.evaluated.is_some()).skip(STEP_EVALUATIONS) {
+                step.evaluated = None;
+            }
+        }
     }
 
     /// Retain scratch provenance for relevant owners even after MAX_UNDO eviction.

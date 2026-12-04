@@ -222,6 +222,7 @@ pub use eval::ExtrudeEnds;
 pub use eval::FeatureChecksProgress;
 pub use eval::FeatureResult;
 pub use eval::GrownFaces;
+pub use eval::KeptEvaluation;
 pub use eval::KeptResults;
 pub use eval::KeptSeparate;
 pub use eval::MAX_PATTERN_INSTANCES;
