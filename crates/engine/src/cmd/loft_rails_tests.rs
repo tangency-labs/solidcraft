@@ -514,11 +514,13 @@ fn a_hull_through_one_spline_a_section_is_one_face() {
 }
 
 /// Three ellipses along a straight rail and a spline rail, the third on a plane tilted 25° about
-/// the straight rail's end (the shape of T-3530's surface loft): from the second section to the
-/// third the straight rail runs only 4 mm, and through runs of one curve (#17014) its stations
-/// there "turned back". Such a loft is built piece by piece, as it was before, as a sheet and as
-/// a solid. Both pass through every section: from x = 0 (the straight rail, the ellipses' near
-/// ends) out to the tilted ellipse's far end, and from z = 0 up to that end.
+/// the straight rail's end (the shape of T-3530's surface loft, #25934): from the second section
+/// to the third the straight rail runs only 4 mm. Each ellipse is one run of one curve (#17014),
+/// and with the sections' spacing along the loft measured at that run's start alone, the plain
+/// loft between the stations rose past the third section at the straight rail, whose stations
+/// there "turned back". Measured at the matched pieces, the loft builds through its runs, as a
+/// sheet and as a solid. Both pass through every section: from x = 0 (the straight rail, the
+/// ellipses' near ends) out to the tilted ellipse's far end, and from z = 0 up to that end.
 #[test]
 fn a_loft_to_a_tilted_ellipse_along_two_rails_builds() {
     let mut s = Session::default();
