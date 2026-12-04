@@ -1496,6 +1496,47 @@ fn a_dome_inset_by_its_radius_or_more_stays_solid() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
+/// The dome of [`a_dome_inset_by_its_radius_or_more_stays_solid`] (a ball r 4 centred on the
+/// top of a 60 x 40 x 25 block) shelled closed from half its radius up to it (#22788, ruled B):
+/// the dome's inset ball, r 4 - w about (0, 0, 25), misses the top's inset, the plane w below
+/// it, and stays as a void of its own; the dome is solid over the block's void. V = block +
+/// dome - (60 - 2w)(40 - 2w)(25 - 2w) - (4/3) pi (4 - w)^3: 20867.476001874 at 2.4 (the
+/// issue's 20867.476003 rounded the ball first), 25245.852496348 at 3, 31223.589097763 at 3.9.
+/// At exactly half the radius the ball's bottom, z = 23, touches the void's ceiling at one
+/// point, where the two voids would meet: refused by name, the part left as it was.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_dome_inset_by_half_its_radius_or_more_keeps_its_ball_as_a_void_of_its_own() {
+    all_fixes();
+    let dome = 2.0 / 3.0 * PI * 64.0;
+    let part = || {
+        let blk = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let ball = make_sphere([0.0, 0.0, 25.0], 4.0).unwrap();
+        crate::boolean::boolean(blk, ball, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    for w in [2.4, 3.0, 3.9] {
+        let b = part();
+        shell(&b, &order(&b), &[], -w).unwrap();
+        let void = (60.0 - 2.0 * w) * (40.0 - 2.0 * w) * (25.0 - 2.0 * w);
+        let want = 60000.0 + dome - void - 4.0 / 3.0 * PI * det::powi(4.0 - w, 3);
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{w}: {got} {want}");
+        assert!(b.is_manifold_solid().unwrap(), "{w}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{w}");
+    }
+    let b = part();
+    let before = volume(&b);
+    let e = shell(&b, &order(&b), &[], -2.0).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("would touch the main cavity at one point"),
+        "{e}"
+    );
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
 /// The capsule with its dome split in two at z = 12, a band and a cap, shelled 1 inward and
 /// open at both (#13704). The side's offset run on meets the dome's sphere at z = 13,
 /// sqrt 10 from the edge, on the cap: past the band the side borders, whose other edge, the
