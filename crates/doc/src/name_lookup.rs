@@ -1142,8 +1142,8 @@ fn renamed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: Vec3
 /// - the face is still split into multiple pieces on the body (whether qualified, bare stem, or
 ///   numbered tie),
 /// - the face still carries a qualifier or uniquely matches by neighbour overlap,
-/// - the name's qualifier lists only faces named by their index and the face borders such an
-///   unverified face (#19455), or
+/// - the qualifier lists only indices and the face still borders an unverified index-named
+///   face or a sphere side that used to have such a name (#19455), or
 /// - the face became whole again without un-splitting this edge: no missing entry is a Split Face
 ///   role or index-only qualifier, and either the edge's other face itself was listed in the
 ///   qualifier (with at least one surviving neighbour) or the edge's other face was created after
@@ -1283,13 +1283,18 @@ fn told_apart_by_index_only(x: &str) -> bool {
         .is_some_and(|(_, around)| !around.is_empty() && around.iter().all(|a| crate::history_names::named_by_index(strip_piece(a))))
 }
 
-/// For each face of body `b` (named by `faces`), whether it borders a face named only by its index
-/// and not verified (a sphere's, or a sweep's past a bend): such a neighbour tells no piece apart
-/// (#18481), so a piece it bounds may be named without the qualifier a design saved before held.
+/// Whether each face borders a neighbour whose index once qualified its pieces (#18481).
+/// A sphere's side has a role now, but old picks beside it need the same recovery.
 /// Read from the B-rep's edges and the faces each edge's uses lie on.
 fn beside_index_named(b: &ModelBody, faces: &Names) -> Vec<bool> {
     let mut beside = vec![false; faces.faces.len()];
-    let by_index = |g: usize| !faces.verified(g) && faces.faces.get(g).is_some_and(|n| crate::history_names::named_by_index(strip_piece(n)));
+    let by_index = |g: usize| {
+        faces
+            .faces
+            .get(g)
+            .zip(faces.info.get(g))
+            .is_some_and(|(n, info)| !crate::history_names::qualifies_neighbours(strip_piece(n), info.verified, &info.synonyms))
+    };
     let topology = b.body.topology();
     for e in 0..topology.edge_count() {
         let uses: Vec<u32> = topology.edge_uses(e).into_iter().flatten().map(|u| u.face).collect();
@@ -1308,9 +1313,9 @@ fn beside_index_named(b: &ModelBody, faces: &Names) -> Vec<bool> {
 /// that is the piece the name told apart, when that piece lost its qualifier: a design saved before
 /// faces named by their index stopped telling pieces apart (#18481) named the piece after neighbours
 /// that still bound it, and the piece is now named by its bare stem because the faces that told it
-/// apart from its siblings are named by their index. Such a sibling still answers to the name too
+/// apart from its siblings had only an index. Such a sibling still answers to the name too
 /// (it is a piece of the same stem bounded by the same faces). The piece is the face named by the
-/// name's bare stem that borders an unverified face named by its index and that the reference's
+/// name's bare stem that still borders such a neighbour and that the reference's
 /// point `p` lies on (exactly, within the pick reach); none or several, and the name finds nothing
 /// (#20027).
 fn unqualified_piece(b: &ModelBody, names: &Names, faces: &[usize], name: &str, p: Vec3) -> Option<(usize, Vec3)> {
