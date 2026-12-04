@@ -2511,9 +2511,9 @@ fn socket_reach_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
     if blocked.is_empty() {
         // Clear only as the check says so; with bodies left unchecked it says so instead.
         if r["clear"].as_bool() == Some(true) {
-            host.show([Field::hint("socket_reach_clear", &tr!("dialog.socket_reach_clear"))]);
+            host.show([Field::hint("socket_reach_clear", tr!("dialog.socket_reach_clear"))]);
         } else if !unchecked.is_empty() {
-            host.show([Field::warning("socket_reach_incomplete", &tr!("dialog.socket_reach_incomplete"))]);
+            host.show([Field::warning("socket_reach_incomplete", tr!("dialog.socket_reach_incomplete"))]);
         }
     }
     for (i, b) in blocked.iter().enumerate() {
