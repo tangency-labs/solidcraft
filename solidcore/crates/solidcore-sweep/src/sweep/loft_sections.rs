@@ -1992,7 +1992,7 @@ fn soft_paired(a: &[usize], b: &[usize], i0: usize, j0: usize) -> Option<Vec<(Pl
     let mut lone: Vec<usize> = Vec::new();
     let flush = |out: &mut Vec<(Place, Place)>, lone: &mut Vec<usize>, seg: usize| {
         let count = lone.len() as f64 + 1.0;
-        for (r, k) in lone.drain(..).enumerate() {
+        for (r, k) in std::mem::take(lone).into_iter().enumerate() {
             let on = Place::On(seg, (r as f64 + 1.0) / count);
             out.push(if a_long {
                 (Place::Vertex(k), on)
