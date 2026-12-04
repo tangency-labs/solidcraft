@@ -3,7 +3,6 @@
 //! own rule ([`Table::validate`]) checks whenever it changes; Apply and OK send what differs in one
 //! edit, so each is one undo step.
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::{
     doc::{
         drawing::{
@@ -17,6 +16,7 @@ use solidcraft_engine::{
         table::{BALLOONED, Heading, Table},
     },
 };
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_kernel::points::point_distance;
 use solidcraft_theme::Tokens;
 
