@@ -68,7 +68,7 @@
 //!   island in its middle: the chamfers round the groove's ends have boxes spanning the
 //!   island's ends, 0.9 clear of them. The refusal names the curved face
 //!   ([`KeepStop::BossOnCurvedFace`]), not walls that are not upright.
-//! - **The trace.**The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
+//! - **The trace.** The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
 //!   port's kernel has no message channel for a step that goes on.
 //! - **Merging on a face.** The fork's `MergeCurvesOnSurface` takes the face's surface; the
 //!   port's takes the face, whose surface no other face of these bodies shares.
@@ -98,6 +98,7 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+use crate::query::face::p1::point_on_face;
 use crate::query::face::p2::{curve_on_classify_cached, CurveOnClassifyCache};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::p4::NoObject;
@@ -368,11 +369,18 @@ struct Footprint<'a> {
 
 impl Footprint<'_> {
     /// Whether `sheet_face` reaches the footprint: a point of its rim lies within `tol` of the
-    /// face's surface, or the face's rail on the support (an edge of it lying on the support's
-    /// surface) meets the rim within `tol`. Run once the face's box meets the rim's.
-    fn reached_by(&self, k: &Kernel, sheet: &Brep, sheet_face: FaceId, tol: f64) -> Result<bool> {
+    /// face itself (its trimmed area, not its surface continued past its edges), or the face's
+    /// rail on the support (an edge of it lying on the support's surface) meets the rim within
+    /// `tol`. Run once the face's box meets the rim's.
+    fn reached_by(
+        &self,
+        k: &Kernel,
+        sheet: &mut Brep,
+        sheet_face: FaceId,
+        tol: f64,
+    ) -> Result<bool> {
         for &p in self.rim_points {
-            if distance_to_surface(k, sheet, sheet_face, p)? <= tol {
+            if point_on_face(k, sheet, sheet_face, p, tol)?.is_some() {
                 return Ok(true);
             }
         }
@@ -1007,12 +1015,10 @@ impl FilletSession<'_> {
                         rim_points.push(p);
                     }
                 }
-                let mut near = false;
                 for (b, &f) in sheet_boxes.iter().zip(&sheet_faces) {
                     if !reaches(reach, f, feature.support) || b.are_disjoint(&rim_box, on_tol) {
                         continue;
                     }
-                    near = true;
                     let footprint = Footprint {
                         target: &*self.objects.target,
                         support: feature.support,
@@ -1023,9 +1029,8 @@ impl FilletSession<'_> {
                         return Err(self.boss_on_curved_face());
                     }
                 }
-                if !near {
-                    continue;
-                }
+                // on to its own walls, whatever the rim's box: a round can cross a wall above
+                // the rim with its box clear of the rim's (each wall's box is tested there)
             }
             for wall in feature.walls.clone() {
                 let (copy, body, wall_cache) = if feature.boss {
