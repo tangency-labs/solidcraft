@@ -9263,6 +9263,18 @@ impl Model {
         self.refingerprint_from(doc, 0);
     }
 
+    /// Each feature of `doc` with its own fingerprint, in timeline order: its definition and the
+    /// parameter values it reads, as the rebuild hashes them, but not the features before it,
+    /// where it stands in the timeline or the rollback marker. Two designs give a feature the same
+    /// fingerprint when a person left that feature as it was, even where it rebuilds because a
+    /// feature before it changed: a program that follows the design compares them to learn which
+    /// features were created, changed or deleted (#25222).
+    pub fn own_fingerprints(&self, doc: &Document) -> Vec<(u64, u64)> {
+        let vals = evaluation_values(doc).0;
+        let steps = ImportDigests::of(doc, &self.import_digests, self.heals());
+        doc.features.iter().map(|f| (f.id, fingerprint(doc, 0, f, &vals, false, &steps))).collect()
+    }
+
     /// Whether `self.results` currently holds `doc`'s fingerprints (same `Arc` address and digest).
     pub fn fingerprinted_for(&self, doc: &Arc<Document>) -> bool {
         self.fingerprinted.is_some_and(|(of, digest)| of == Arc::as_ptr(doc) as usize && digest == fingerprints_digest(&self.results))
@@ -15437,6 +15449,34 @@ pub(crate) fn thin_regions(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, th
     solidcraft_sketch::thin_wall_regions(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
 }
 
+/// The body one side of an extrude To Object from `sketch`, authored in `component`, runs to:
+/// the body of the face that side's end is found on, as the extrude finds it
+/// ([`object_face_at_level`]). The first side's pick is `extent.to`, the second side's (Two
+/// Sides) `extent.to2` when `second`. `face_names` are a made feature's (empty for a new pick),
+/// so a point two bodies' faces share finds the face the extrude ends on. A command offers it as
+/// one of a Join's targets. The picks are in `component`'s frame. None without that side's pick,
+/// for a construction plane or point (no face, #8527), or where it lies on no body's face.
+pub fn to_object_body(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    sketch: u64,
+    extent: &crate::Extent,
+    face_names: &[String],
+    second: bool,
+) -> Option<String> {
+    // The face names follow the picks as the extrude reads them: To, From, then the second side's To.
+    let (p, at) = if second {
+        (extent.to2?, usize::from(extent.to.is_some()) + usize::from(extent.from.is_some()))
+    } else {
+        (extent.to.filter(|_| extent.to_ref.is_none())?, 0)
+    };
+    let ss = sketch_in_feature_frame(doc, st.sketch(sketch)?, component).ok()?;
+    let tst = state_in_frame_pinned_to(doc, st, component, &extent.picked_placements).ok()?;
+    let (body, _) = object_face_at_level(&tst, face_names.get(at).map(String::as_str), p.0, &ss.plane)?;
+    tst.bodies.get(body).map(|b| b.name.clone())
+}
+
 /// How far apart (mm) profiles must stay for their extruded tools to be cut as one.
 const APART_GAP: f64 = 1e-3;
 
@@ -15746,7 +15786,8 @@ fn feature_tools_with_constructor(
                 edge_end = true;
             }
             // The body the extent runs to: a Join to it joins that body too (#6424), unless the
-            // design was built before it did (#8151).
+            // extent keeps it apart: a design built before it did (#8151), or a Join To Object
+            // made since that body became one of its targets, joined only from there.
             to_body.extend(to_face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone()));
             let centre = {
                 let pts: Vec<Vec2> = regions.iter().flat_map(|r| r.outer.polyline(1e-2)).collect();
