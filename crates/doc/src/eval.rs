@@ -2127,6 +2127,12 @@ impl KeptResults {
     }
 }
 
+/// A model's evaluation kept with an undo or redo step ([`Model::kept_evaluation`]), offered
+/// back when the step is taken ([`Model::offer`]): undoing an edit in the middle of a long
+/// timeline takes the results the features had before it instead of evaluating them again.
+#[derive(Clone, Debug)]
+pub struct KeptEvaluation(Arc<Primed>);
+
 /// The results of another copy of a model offered to its evaluation ([`Model::prime_also`]).
 #[derive(Clone, Debug)]
 struct Primed {
@@ -7692,6 +7698,44 @@ impl Model {
             poses: Arc::new(ahead.poses.clone()),
             component_keys: Arc::new(ahead.component_keys.clone()),
         });
+    }
+
+    /// This model's evaluation, kept with an undo or redo step ([`Model::offer`]): its results
+    /// share the states the model holds, so keeping one costs only the states a later change
+    /// replaces. `None` while the model is not one settled evaluation: never evaluated, stale,
+    /// shown only, or with a feature's or an import's check still running (what that check finds
+    /// is part of the result).
+    pub fn kept_evaluation(&self) -> Option<KeptEvaluation> {
+        if self.results.is_empty() || self.shown_only || self.is_stale() || self.checking_features() || self.checking_imports() {
+            return None;
+        }
+        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept && !r.internal).map(|r| (r.id, r.clone())).collect();
+        Some(KeptEvaluation(Arc::new(Primed {
+            context: self.context,
+            results: Arc::new(results),
+            poses: Arc::new(self.poses.clone()),
+            component_keys: Arc::new(self.component_keys.clone()),
+        })))
+    }
+
+    /// Offer `kept` to the evaluations from now on, as [`Model::prime_also`] offers a model's
+    /// results: a feature whose inputs are the ones it had there takes its result instead of being
+    /// evaluated again, and every other feature is evaluated as usual. Nothing is offered when
+    /// this model already holds every result `kept` has (a step that only moved a part): an
+    /// offer would only stop the evaluation from keeping the model as it is. Returns
+    /// [`Model::primed_count`] before it, for [`Model::unprime_after`].
+    pub fn offer(&mut self, kept: &KeptEvaluation) -> usize {
+        let count = self.primed.len();
+        let held: std::collections::HashMap<u64, &FeatureResult> = self.results.iter().map(|r| (r.id, r)).collect();
+        let lacks = kept
+            .0
+            .results
+            .values()
+            .any(|k| held.get(&k.id).is_none_or(|r| r.fingerprint != k.fingerprint || r.error != k.error || !Arc::ptr_eq(&r.state, &k.state)));
+        if lacks {
+            self.primed.push((*kept.0).clone());
+        }
+        count
     }
 
     /// How many models' results are offered ([`Model::prime_also`]).
