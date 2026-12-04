@@ -670,10 +670,17 @@ impl Document {
             }
             *target = normalized.into();
         }
-        let (_, errors) = next.param_values();
+        let (vals, errors) = next.param_values();
         for (name, error) in errors {
             if changed.contains(&name) || !before_errors.contains_key(&name) {
                 return Err(DocError::Expr(format!("parameter `{name}`: {error}")));
+            }
+        }
+        // A text built from parameters must come to a text, read with this batch's numbers: an unknown
+        // name or a circle is refused here as it is for one change (#26038).
+        for p in next.text_params.iter().filter(|p| p.built && changed.contains(&p.name)) {
+            if let Err(e) = next.text_value(&p.name, &vals) {
+                return Err(DocError::Expr(format!("parameter `{}`: {}", p.name, e.to_string().trim_start_matches("expression: "))));
             }
         }
         next.check_driven_timeline()?;

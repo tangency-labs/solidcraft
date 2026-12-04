@@ -550,6 +550,31 @@ mod tests {
         assert!(show_number(Value::num(f64::NAN), "mm", Show::Named).is_err());
     }
 
+    /// #26038: `parameters.change` with several names reads each changed built text with that batch's
+    /// numbers: a text naming nothing, or two built from each other, is refused and changes nothing,
+    /// and a count changed together with a text built from it is seen.
+    #[test]
+    fn a_batch_change_refuses_a_text_that_cannot_be_read_and_sees_its_own_numbers() {
+        let mut doc = Document::new("Batch texts");
+        doc.add_user_param("k", "4", None, None).unwrap();
+        doc.set_text_param("code", "'STRIP-' + number(k, 0)", None).unwrap();
+        doc.set_text_param("other", "B", None).unwrap();
+        let change = |doc: &mut Document, list: &[(&str, &str)]| {
+            doc.change_params_atomic(&list.iter().map(|(n, e)| (n.to_string(), e.to_string())).collect::<Vec<_>>())
+        };
+        let before = doc.clone();
+        let unknown = change(&mut doc, &[("code", "'STRIP-' + nosuch")]).unwrap_err().to_string();
+        assert!(unknown.contains("`code`") && unknown.contains("nosuch"), "{unknown}");
+        let circle = change(&mut doc, &[("code", "other + '-A'"), ("other", "code + '-B'")]).unwrap_err().to_string();
+        assert!(circle.contains("circle"), "{circle}");
+        assert_eq!(doc.text_param("code").unwrap().text, before.text_param("code").unwrap().text);
+        assert_eq!(doc.text_param("other").unwrap().text, "B");
+        assert!(!doc.text_param("other").unwrap().built);
+        change(&mut doc, &[("k", "12"), ("code", "'S-' + number(k, 0)")]).unwrap();
+        let (vals, _) = doc.param_values();
+        assert_eq!(doc.text_value("code", &vals).unwrap(), "S-12");
+    }
+
     /// #26038: a text parameter typed as a words expression that reads a parameter is built from
     /// it and follows it, `number()` with `if()` and the comparisons included; any other input
     /// stays a text as typed. A name it can't read and a circle are errors, not a crash or a hang.
