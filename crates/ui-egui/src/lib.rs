@@ -265,6 +265,7 @@ pub(crate) mod frame_watch;
 #[cfg(test)]
 mod history_off_thread_tests;
 mod move_preview;
+pub use file_load::running_summary as file_load_running_summary;
 pub use file_picker::{FilePickerFuture, FilesPickerFuture};
 #[cfg(test)]
 mod blend_arrow_tests;
@@ -1978,6 +1979,11 @@ impl SolveApp {
             })
             .unwrap_or_default();
         self.home.forgotten = keys("recent_forgotten");
+        // The Mac App Store build starts access to the recent files through their bookmarks
+        // before anything reads them (thumbnails, Open Recent, reopening). A no-op elsewhere.
+        for path in &self.home.recent {
+            solidcraft_bookmarks::restore(std::path::Path::new(path));
+        }
         if let Some(s) = v.get("shortcut_box") {
             self.sbox.load(s);
         }
@@ -2346,6 +2352,11 @@ impl SolveApp {
         if let Ok(v) = &r {
             sheet_views::command_opened(self, id, v);
             brush_3d::forget_picks(self);
+            if matches!(id, "face.delete" | "timeline.redefine")
+                && let Some(note) = delete::grown_note(self, v)
+            {
+                self.set_status(note, false);
+            }
             // A sketch id can be reused after undo or deletion. Its predecessor's view
             // must never become the starting camera of the newly created sketch.
             if id == "sketch.create"
@@ -5291,6 +5302,7 @@ impl SolveApp {
 
     /// Per-frame logic before layout.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         pattern_skip::update(self, ctx);
         params_dialog::install_expressions(ctx);
@@ -5307,9 +5319,11 @@ impl SolveApp {
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         panel_runtime::tick_app(self, ctx);
         // A plugin screen with the keys takes them before any shortcut sees them.
-        plugin_screens::tick(self, ctx);
-        render_ui::focus_shortcut(self, ctx);
-        sketch_modify_ui::tab_between_picks(self, ctx);
+        plugin_screens::tick(self, ctx, fresh_input);
+        if fresh_input {
+            render_ui::focus_shortcut(self, ctx);
+            sketch_modify_ui::tab_between_picks(self, ctx);
+        }
         // Sleep/wake often skips frames without a device-lost signal; refresh egui GPU textures
         // when the frame clock jumps so the chrome is not stuck blank (#8749).
         let frame_time = ctx.input(|i| i.time);
@@ -5333,10 +5347,12 @@ impl SolveApp {
         timeline::tick_import_checks(self, ctx);
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
-        browser_links::refresh(self, ctx);
-        let typing = ctx.egui_wants_keyboard_input();
-        if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1) || (i.key_pressed(egui::Key::BrowserBack) && !typing)) {
-            edit_in_place::back(self);
+        browser_links::refresh(self, ctx, fresh_input);
+        if fresh_input {
+            let typing = ctx.egui_wants_keyboard_input();
+            if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1) || (i.key_pressed(egui::Key::BrowserBack) && !typing)) {
+                edit_in_place::back(self);
+            }
         }
         if self.saving.is_some() || self.verifying.is_some() || self.edit_in_place.refreshing() || self.insert_read.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -5346,15 +5362,17 @@ impl SolveApp {
         open_meshing::refresh(self, ctx.input(|i| i.time));
         // Routing survives a layout re-pass, but never the next input frame. The legacy
         // policy retains its original per-pass cancellation flag behavior.
-        let first_pass = ctx.current_pass_index() == 0;
-        if first_pass {
-            self.escape_owner = None;
-        }
-        if first_pass || !crate::viewport_status::enabled(self) {
-            self.esc_handled = false;
-        }
-        if parts_library::takes_esc(ctx) {
-            self.esc_handled = true;
+        if fresh_input {
+            let first_pass = ctx.current_pass_index() == 0;
+            if first_pass {
+                self.escape_owner = None;
+            }
+            if first_pass || !crate::viewport_status::enabled(self) {
+                self.esc_handled = false;
+            }
+            if parts_library::takes_esc(ctx) {
+                self.esc_handled = true;
+            }
         }
         prefs::apply(self, ctx);
         control_switch::tick(self, ctx.input(|i| i.time), Some(ctx));
@@ -5378,7 +5396,11 @@ impl SolveApp {
         self.return_from_extrude_view();
         self.return_from_feature_edit();
         agent_cursor::step(self, ctx);
-        browser::eye_drag_frame(self, ctx);
+        if fresh_input {
+            browser::eye_drag_frame(self, ctx);
+        } else {
+            semantic_content::ensure_session(self, ctx);
+        }
         if !self.synthetic.is_empty() || !self.held_click.is_empty() {
             ctx.request_repaint();
         }
@@ -5386,7 +5408,7 @@ impl SolveApp {
         tickets::tick(self, ctx);
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);
-        if self.issue_report.draft.is_none() && self.file_picker.is_none() && !self.toolbar_custom.app_bar_customizing {
+        if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() && !self.toolbar_custom.app_bar_customizing {
             // Completion owns its keys before either CAD shortcuts or text editors see them.
             panel_runtime::reserve_host_input(self, ctx);
             if !keymap::capturing(self) {
@@ -5400,6 +5422,10 @@ impl SolveApp {
             if !self.embedded {
                 toolbar::shortcuts(self, ctx);
             }
+        } else if !fresh_input {
+            // A logic-only pass reads no UI input, yet clipboard text left by a menu or control
+            // command still reaches the system clipboard.
+            edit_clipboard::flush(self, ctx);
         }
         if let Some(delay) = recovery_ui::tick(self, ctx) {
             ctx.request_repaint_after(delay);
@@ -5410,7 +5436,7 @@ impl SolveApp {
         usage_stats::tick(self, ctx);
         plugin_updates::tick(self, ctx);
         workshop::tick(self, ctx);
-        if self.issue_report.draft.is_none() && self.file_picker.is_none() {
+        if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() {
             // Files dropped on the theme Import tile are themes (#8226).
             prefs::take_theme_drops(self, ctx);
             // Files dropped on the agent chat attach to its next message instead.
@@ -5418,7 +5444,7 @@ impl SolveApp {
             // Files dropped on the tab bar open in tabs of their own there.
             #[cfg(not(target_arch = "wasm32"))]
             documents::take_file_drops(self, ctx);
-            for f in ctx.input(|i| i.raw.dropped_files.clone()) {
+            for f in ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)) {
                 let p = f.path().to_string_lossy().to_string();
                 if !p.is_empty() {
                     self.drop_path(&p);
@@ -5431,13 +5457,16 @@ impl SolveApp {
 
     /// Input for another viewport of the same app. Shared jobs are serviced by the root window.
     pub(crate) fn view_window_logic(&mut self, ctx: &egui::Context) {
+        let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);
-        self.escape_owner = None;
-        self.esc_handled = false;
+        if fresh_input {
+            self.escape_owner = None;
+            self.esc_handled = false;
+        }
         self.step_view_animation(ctx);
         ui_kit::install_keyboard_focus(ctx);
-        if self.issue_report.draft.is_none() && self.file_picker.is_none() {
+        if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() {
             panel_runtime::reserve_host_input(self, ctx);
             if !keymap::capturing(self) {
                 expression_complete::begin_frame(ctx);
@@ -5917,6 +5946,75 @@ impl SolveApp {
         view_window_drag::paint_hover_outline(self, ui);
     }
 
+    fn control_waits(&self) -> bool {
+        // A file loading (also when the person can go on working: an agent's open and the edit
+        // after it go in that order), a ready file result waiting to land on the active tab, a
+        // save being written, an agent's design change computing, or the agent cursor acting one
+        // out: commands that change the design wait their turn (the window, inspection and
+        // screenshots still answer, #1989). `engine.script` runs directly, past `SolveApp::run`'s
+        // guard, so without the save here it changed the design the save was taken up for (#6003).
+        self.file_load.holds_tab(self.docs.current_tab(), self.session.path.as_deref())
+            || self.file_picker.is_some()
+            || self.saving.is_some()
+            || self.control_job.is_some()
+            || self.chat_jobs.job.is_some()
+            || self.agent.busy()
+    }
+
+    fn control_shot_waits(&self) -> bool {
+        open_meshing::active(self)
+            && (self.control_held.front().is_some_and(|r| r.method == "ui.screenshot")
+                || self.chat_jobs.held.front().is_some_and(|r| r.method == "ui.screenshot"))
+    }
+
+    fn request_must_hold(&self, req: &ControlRequest, waits: bool, shot_waits: bool) -> bool {
+        shot_waits
+            || (!control_job::is_read_only_request(req) && waits && control_job::changes_the_design(&req.method))
+            || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
+            || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
+            // A screenshot shows the whole design: it waits until an opened one is meshed.
+            || (open_meshing::active(self) && req.method == "ui.screenshot")
+    }
+
+    fn dispatch_control_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
+        if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
+            return;
+        }
+        // A Plugins-menu run is for the design its dialog was opened on (`plugin_menu`).
+        if target == control_job::JobTarget::App
+            && let Err(error) = plugin_menu::check_dispatch(self, &req)
+        {
+            let _ = req.reply.send(json!({"ok":false,"error":error}));
+            return;
+        }
+        if let Err(error) = plugins::normalize_request(&self.session, &req.method, &mut req.params) {
+            let _ = req.reply.send(json!({"ok":false,"error":error}));
+            return;
+        }
+        // Its client cancelled it while it waited (`control.cancel`): it does not run.
+        if !req.ticket.take() {
+            let _ = req.reply.send(control_job::cancelled_reply(&req.method));
+            return;
+        }
+        req.started.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Opening or importing a file: answered when the file is in, without freezing the window.
+        let Some(req) = file_load::control(self, req) else {
+            ctx.request_repaint();
+            return;
+        };
+        if agent_cursor::intercept(self, &req) {
+            ctx.request_repaint();
+            return;
+        }
+        // A slow design change or export: computed off the window thread (#1989).
+        let Some(req) = self.offload_control_into(ctx, req, target) else {
+            ctx.request_repaint();
+            return;
+        };
+        self.run_control(ctx, req);
+        control::post_request_open_close(self);
+    }
+
     fn drain_control(&mut self, ctx: &egui::Context) {
         /// Requests run on this thread, so a flood would starve rendering. The rest stay
         /// queued for the next frame.
@@ -5935,36 +6033,16 @@ impl SolveApp {
         }
         let rx = self.control_rx.take();
         for _ in 0..PER_FRAME {
-            // A file loading (also when the person can go on working: an agent's open and the
-            // edit after it go in that order), a save being written, an agent's design change
-            // computing, or the agent cursor acting one out: commands that change the design wait their turn (the
-            // window, inspection and screenshots still answer, #1989). `engine.script` runs
-            // directly, past `SolveApp::run`'s guard, so without the save here it changed the
-            // design the save was taken up for (#6003).
-            let waits = self.file_load.busy()
-                || self.file_picker.is_some()
-                || self.saving.is_some()
-                || self.control_job.is_some()
-                || self.chat_jobs.job.is_some()
-                || self.agent.busy();
-            // A screenshot waiting for an opened design to be meshed holds what came after it.
-            let shot_waits = open_meshing::active(self) && self.control_held.front().is_some_and(|r| r.method == "ui.screenshot");
-            // Held requests go first, in order, once nothing makes them wait.
-            let held = if waits || shot_waits { None } else { self.control_held.pop_front() };
-            let Some(mut req) = held.or_else(|| rx.as_ref().and_then(|rx| rx.try_recv().ok())) else { break };
+            let Some(req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
             if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
             }
-            // A Plugins-menu run is for the design its dialog was opened on (`plugin_menu`).
-            if let Err(error) = plugin_menu::check_dispatch(self, &req) {
-                let _ = req.reply.send(json!({"ok":false,"error":error}));
-                continue;
-            }
-            if let Err(error) = plugins::normalize_request(&self.session, &req.method, &mut req.params) {
-                let _ = req.reply.send(json!({"ok":false,"error":error}));
-                continue;
-            }
-            if shot_waits {
+            let waits = self.control_waits();
+            let shot_waits = self.control_shot_waits();
+            let older_held_waits = (!self.control_held.is_empty() || !self.chat_jobs.held.is_empty())
+                && control_job::changes_the_design(&req.method)
+                && !control_job::is_read_only_request(&req);
+            if older_held_waits || self.request_must_hold(&req, waits, shot_waits) {
                 if self.control_held.len() < MAX_HELD {
                     self.control_held.push_back(req);
                 } else {
@@ -5972,95 +6050,45 @@ impl SolveApp {
                 }
                 continue;
             }
-            if (waits && control_job::changes_the_design(&req.method) && !control_job::lists_designs(&req))
-                || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
-                || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
-                // A screenshot shows the whole design: it waits until an opened one is meshed.
-                || (open_meshing::active(self) && req.method == "ui.screenshot")
-            {
-                if self.control_held.len() < MAX_HELD {
-                    self.control_held.push_back(req);
-                } else {
-                    let _ = req.reply.send(json!({"ok": false, "error": "a file operation is in progress"}));
-                }
-                continue;
-            }
-            // Its client cancelled it while it waited (`control.cancel`): it does not run.
-            if !req.ticket.take() {
-                let _ = req.reply.send(control_job::cancelled_reply(&req.method));
-                continue;
-            }
-            req.started.store(true, std::sync::atomic::Ordering::Relaxed);
-            // Opening or importing a file: answered when the file is in, without freezing the window.
-            let Some(req) = file_load::control(self, req) else {
-                ctx.request_repaint();
-                continue;
-            };
-            if agent_cursor::intercept(self, &req) {
-                ctx.request_repaint();
-                continue;
-            }
-            // A slow design change or export: computed off the window thread (#1989).
-            let Some(req) = self.offload_control(ctx, req) else {
-                ctx.request_repaint();
-                continue;
-            };
-            self.run_control(ctx, req);
-            control::post_request_open_close(self);
+            self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
         }
         self.control_rx = rx;
-        // Foreground per-tab Assistant requests: run through the full foreground path while
-        // storing their off-thread jobs in `self.chat_jobs` so switching tabs moves them with
-        // their own design tab.
+        // Drain held external MCP requests (`control_held`) and foreground per-tab Assistant
+        // requests (`chat_jobs.held`) fairly in FIFO `serial` order while nothing holds them.
         for _ in 0..PER_FRAME {
+            while self.control_held.front().is_some_and(|r| control::chat_turn_cancelled(r.chat_turn.as_deref())) {
+                if let Some(req) = self.control_held.pop_front() {
+                    req.refuse_cancelled_chat();
+                }
+            }
             while self.chat_jobs.held.front().is_some_and(|r| control::chat_turn_cancelled(r.chat_turn.as_deref())) {
                 if let Some(req) = self.chat_jobs.held.pop_front() {
                     req.refuse_cancelled_chat();
                 }
             }
-            let waits = self.file_load.busy()
-                || self.file_picker.is_some()
-                || self.saving.is_some()
-                || self.control_job.is_some()
-                || self.chat_jobs.job.is_some()
-                || self.agent.busy();
-            let shot_waits = open_meshing::active(self) && self.chat_jobs.held.front().is_some_and(|r| r.method == "ui.screenshot");
-            if waits || shot_waits {
-                break;
-            }
-            let Some(mut req) = self.chat_jobs.held.pop_front() else { break };
-            if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
-                continue;
-            }
-            if let Err(error) = plugins::normalize_request(&self.session, &req.method, &mut req.params) {
-                let _ = req.reply.send(json!({"ok":false,"error":error}));
-                continue;
-            }
-            if (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
-                || (open_meshing::active(self) && req.method == "ui.screenshot")
-            {
-                self.chat_jobs.held.push_front(req);
-                break;
-            }
-            if !req.ticket.take() {
-                let _ = req.reply.send(control_job::cancelled_reply(&req.method));
-                continue;
-            }
-            req.started.store(true, std::sync::atomic::Ordering::Relaxed);
-            let Some(req) = file_load::control(self, req) else {
-                ctx.request_repaint();
-                continue;
+            let waits = self.control_waits();
+            let shot_waits = self.control_shot_waits();
+            let control_ready = self.control_held.front().filter(|req| !self.request_must_hold(req, waits, shot_waits)).map(|r| r.serial);
+            let chat_ready = self.chat_jobs.held.front().filter(|req| !self.request_must_hold(req, waits, shot_waits)).map(|r| r.serial);
+            let next = match (control_ready, chat_ready) {
+                (Some(a), Some(b)) => Some(if a <= b { control_job::JobTarget::App } else { control_job::JobTarget::Chat }),
+                (Some(_), None) => Some(control_job::JobTarget::App),
+                (None, Some(_)) => Some(control_job::JobTarget::Chat),
+                (None, None) => None,
             };
-            if agent_cursor::intercept(self, &req) {
-                ctx.request_repaint();
-                continue;
+            match next {
+                Some(control_job::JobTarget::App) => {
+                    if let Some(req) = self.control_held.pop_front() {
+                        self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
+                    }
+                }
+                Some(control_job::JobTarget::Chat) => {
+                    if let Some(req) = self.chat_jobs.held.pop_front() {
+                        self.dispatch_control_request(ctx, req, control_job::JobTarget::Chat);
+                    }
+                }
+                None => break,
             }
-            let Some(req) = self.offload_control_into(ctx, req, control_job::JobTarget::Chat) else {
-                ctx.request_repaint();
-                continue;
-            };
-            self.run_control(ctx, req);
-            control::post_request_open_close(self);
         }
         self.drain_background_chat_jobs(ctx);
     }
@@ -6265,6 +6293,60 @@ pub fn now_ms() -> f64 {
     #[cfg(test)]
     let ms = ms + test_support::wall_clock_skipped_ms();
     ms
+}
+
+/// Tracks which viewports have freshly begun UI passes whose input `logic` has not read yet (#26078).
+///
+/// `egui::Context::run_logic` runs between painted frames without calling `begin_pass`, leaving
+/// the last painted pass's `InputState` (keyboard events, clicks, dropped files) in place. This
+/// plugin marks a viewport fresh on `begin_pass`, clears it and drops stale events/dropped files
+/// once the pass ends, and lets `SolveApp::logic` read each pass's input at most once.
+#[derive(Default)]
+struct LogicPassInput {
+    stack: Vec<egui::ViewportId>,
+    fresh: std::collections::HashSet<egui::ViewportId>,
+}
+
+impl egui::Plugin for LogicPassInput {
+    fn debug_name(&self) -> &'static str {
+        "solidcraft_logic_pass_input"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.stack.push(input.viewport_id);
+        self.fresh.insert(input.viewport_id);
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        self.fresh.remove(&ui.ctx().viewport_id());
+    }
+
+    fn output_hook(&mut self, ctx: &egui::Context, _output: &mut egui::FullOutput) {
+        let id = self.stack.pop().unwrap_or_else(|| ctx.viewport_id());
+        self.fresh.remove(&id);
+        // Clear processed events and dropped files once the pass finishes, but leave `i.raw.events`
+        // intact so post-pass callers inspecting the raw frame input (e.g. pen/touch filters) see
+        // what the pass received; `fresh_input` already gates every logic-only pass consumer.
+        ctx.input_mut_for(id, |i| {
+            i.events.clear();
+            i.raw.dropped_files.clear();
+        });
+    }
+}
+
+/// Install the pass-input guard on `ctx` before its first pass so logic-only passes between
+/// painted frames never replay stale keyboard shortcuts, clicks or file drops (#26078).
+pub fn install_logic_input_guard(ctx: &egui::Context) {
+    ctx.add_plugin(LogicPassInput::default());
+}
+
+fn take_fresh_pass_input(ctx: &egui::Context) -> bool {
+    let id = ctx.viewport_id();
+    if let Some(fresh) = ctx.with_plugin::<LogicPassInput, _>(|p| p.fresh.remove(&id)) {
+        return fresh;
+    }
+    ctx.add_plugin(LogicPassInput::default());
+    true
 }
 
 #[cfg(test)]
