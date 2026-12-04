@@ -1133,8 +1133,7 @@ fn draw(
         chord_mm: None,
     };
     let styles = Styles::from(&view.view);
-    let not_drawable = crate::drawing_view::not_cut_yet(view).or_else(|| crate::drawing_view::not_detailed_yet(view));
-    if let Some(why) = not_drawable.or_else(|| crate::drawing_view::not_drawable_apart(view)) {
+    if let Some(why) = crate::drawing_view::not_cut_yet(view).or_else(|| crate::drawing_view::not_drawable_apart(view)) {
         return none(Status::Failed(why.into()));
     }
     // Its reference parts draw too, around what the extents measure.
@@ -1178,9 +1177,10 @@ fn draw(
             drew.extend(std::iter::repeat_n(None, outlines.len()));
             group.items.extend(outlines);
             // A detail view's lines are cut to its window, each line on its own, so each part keeps
-            // the line's owner.
-            let (mut group, drew) = match view.detail {
-                Some(region) => match cut_to_window(&group, &drew, &crate::drawing_view::detail_window(&region, &frame)) {
+            // the line's owner. Its pictures carry the window, and each writer cuts their pixels.
+            let window = view.detail.map(|region| crate::drawing_view::detail_window(&region, &frame));
+            let (mut group, drew) = match &window {
+                Some(window) => match cut_to_window(&group, &drew, window) {
                     Ok(cut) => cut,
                     Err(e) => return none(Status::Failed(e)),
                 },
@@ -1188,7 +1188,7 @@ fn draw(
             };
             // The pictures, then the hatching, go under the strokes, so the owners start with one empty
             // entry for each.
-            let mut under = picture_items(id, &view_parts(&set, styles), rect);
+            let mut under = picture_items(id, &view_parts(&set, styles), rect, window.map(Clip::from));
             under.extend(hatch_items(&hatched.bodies, view.line_group.value));
             let owner = |at: usize| lines.lines.get(at).map(|line| (line.shown, line.source));
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
@@ -2369,7 +2369,11 @@ pub(crate) fn moved(group: &Group, by: Vec2) -> Group {
             }
             Item::Fill { region } => Item::Fill { region: Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(ring).collect() } },
             Item::Text(run) => Item::Text(TextRun { origin: run.origin + by, ..run.clone() }),
-            Item::Picture(picture) => Item::Picture(Picture { rect: Aabb2 { min: picture.rect.min + by, max: picture.rect.max + by }, ..*picture }),
+            Item::Picture(picture) => Item::Picture(Picture {
+                rect: Aabb2 { min: picture.rect.min + by, max: picture.rect.max + by },
+                clip: picture.clip.map(|clip| clip.moved(by)),
+                ..*picture
+            }),
         })
     });
     Group { object: group.object, kind: group.kind, items: items.collect() }

@@ -28,7 +28,7 @@
 
 mod view_tools;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -831,16 +831,21 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if owns_tools {
         crate::dim_view::show_sheet_editor(app, ui.ctx());
     }
+    let (states, state_words) = view_states(&painter, &at, &view.views, &view.stale, &view.objects);
     // What is hovered or selected is drawn again in the accent colour, as a sketch draws its
-    // hovered and selected dimensions and curves: no box round it.
+    // hovered and selected dimensions and curves: no box round it. Between the views' state boxes
+    // and their words, so a view that can't be drawn shows its accent box over its red one, and
+    // its words stay readable over a lit label.
     let mut lit = view_tools::selected(app, drawing.id);
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object)).map(|hit| hit.object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
-        marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &lit, t.accent);
+        marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
     }
-    let states = view_states(&painter, &at, &view.views, &view.stale, &view.objects);
+    for (r, text, colour, view) in state_words {
+        say(&painter, r, text, colour, view);
+    }
     let first_lines = waiting_views(&painter, &at, &drawing, &view);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
@@ -955,10 +960,18 @@ fn message(ui: &egui::Ui, canvas: Rect, text: &str, colour: Color32) {
 
 /// The words for each view whose state isn't simply drawn and current, drawn beside its boundary
 /// with the boundary's shape: dashed when it needs an update, dotted when there's nothing to draw,
-/// crossed when it can't be drawn. Returns each view's state for `ui.inspect`.
-fn view_states(painter: &egui::Painter, at: &OnScreen, views: &[drawing_scene::ViewState], stale: &[u64], objects: &[SheetObject]) -> Vec<Value> {
+/// crossed when it can't be drawn. Returns each view's state for `ui.inspect`, and the words with
+/// where and how [`say`] writes them, for the caller to write over what it draws after the boxes.
+fn view_states(
+    painter: &egui::Painter,
+    at: &OnScreen,
+    views: &[drawing_scene::ViewState],
+    stale: &[u64],
+    objects: &[SheetObject],
+) -> (Vec<Value>, Vec<(Rect, String, Color32, u64)>) {
     let t = Tokens::get();
     let mut out = Vec::new();
+    let mut said = Vec::new();
     for state in views {
         let out_of_date = stale.contains(&state.view);
         let words = words(&state.status, out_of_date);
@@ -995,9 +1008,9 @@ fn view_states(painter: &egui::Painter, at: &OnScreen, views: &[drawing_scene::V
         }
         // D26's shape for Needs update, ahead of the words.
         let mark = if out_of_date { "⟳ " } else { "" };
-        say(painter, r, format!("{mark}{}", words.join(" · ")), colour, state.view);
+        said.push((r, format!("{mark}{}", words.join(" · ")), colour, state.view));
     }
-    out
+    (out, said)
 }
 
 /// A view's state in words on a chip above its box `r`, for every state alike.
@@ -1141,6 +1154,9 @@ pub(crate) struct Marks {
     /// Whether each mark, by index, is a detail view's callout: its outline and letter, drawn on the
     /// parent view. It belongs to the parent's place on the sheet, so dragging the detail leaves it.
     on_parent: Vec<bool>,
+    /// Each object and kind with marks of its own: one without, such as a view that can't be drawn,
+    /// shows its box when it is lit or moving.
+    drawn: HashSet<(u64, ObjectKind)>,
     /// Why the sheet is drawn coarser than asked, or not at all.
     error: Option<String>,
 }
@@ -1183,13 +1199,14 @@ impl Marks {
         let mut tol = tolerance;
         for _ in 0..8 {
             match if detail { marks(scene, tol) } else { marks_owned_detail(scene, tol, false) } {
-                Ok((marks, owners, on_parent)) => {
+                Ok((marks, owners, on_parent, drawn)) => {
                     let error = (tol != tolerance).then(|| tr!("ui.sheet_page.coarse").to_owned());
-                    return Marks { generation, tolerance, detail, marks, owners, on_parent, error };
+                    return Marks { generation, tolerance, detail, marks, owners, on_parent, drawn, error };
                 }
                 Err(Fault::TooMany) => tol *= 8.0,
                 Err(Fault::Invalid(why)) => {
-                    return Marks { generation, tolerance, detail, marks: Vec::new(), owners: Vec::new(), on_parent: Vec::new(), error: Some(why) };
+                    let (marks, owners, on_parent, drawn) = Default::default();
+                    return Marks { generation, tolerance, detail, marks, owners, on_parent, drawn, error: Some(why) };
                 }
             }
         }
@@ -1200,16 +1217,18 @@ impl Marks {
             marks: Vec::new(),
             owners: Vec::new(),
             on_parent: Vec::new(),
+            drawn: HashSet::new(),
             error: Some(tr!("ui.sheet_page.coarse").to_owned()),
         }
     }
 
     fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, ink: Color32, ppp: f32, pictures: &PictureTextures) {
-        self.paint_some(painter, at, visible, ink, ppp, pictures, None, false);
+        self.paint_some(painter, at, visible, ink, ppp, pictures, &[], None, false);
     }
 
     /// The marks of the objects in `lit` again, over the sheet, in `accent`: a hovered or selected
-    /// object, as a sketch shows its hovered and selected dimensions and curves, with no box round it.
+    /// object, as a sketch shows its hovered and selected dimensions and curves, with no box round it
+    /// unless it has no marks of its own (one of `objects`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_lit(
         &self,
@@ -1218,10 +1237,11 @@ impl Marks {
         visible: Aabb2,
         ppp: f32,
         pictures: &PictureTextures,
+        objects: &[SheetObject],
         lit: &[u64],
         accent: Color32,
     ) {
-        self.paint_some(painter, at, visible, accent, ppp, pictures, Some(lit), false);
+        self.paint_some(painter, at, visible, accent, ppp, pictures, objects, Some(lit), false);
     }
 
     /// The marks of the objects in `moving` in `accent`, as a drag shows them where they go: a detail
@@ -1234,10 +1254,11 @@ impl Marks {
         visible: Aabb2,
         ppp: f32,
         pictures: &PictureTextures,
+        objects: &[SheetObject],
         moving: &[u64],
         accent: Color32,
     ) {
-        self.paint_some(painter, at, visible, accent, ppp, pictures, Some(moving), true);
+        self.paint_some(painter, at, visible, accent, ppp, pictures, objects, Some(moving), true);
     }
 
     /// Every mark, or with `only` the marks of those objects, in `ink`.
@@ -1250,6 +1271,7 @@ impl Marks {
         ink: Color32,
         ppp: f32,
         pictures: &PictureTextures,
+        objects: &[SheetObject],
         only: Option<&[u64]>,
         skip_callouts: bool,
     ) {
@@ -1330,6 +1352,15 @@ impl Marks {
             }
         }
         flush(painter, &mut mesh);
+        // A view with no lines of its own (not drawn yet, nothing to draw, or can't be drawn) shows its
+        // box instead, so a click, a hover or a drag on it still shows. Only a view is on the sheet
+        // with nothing drawn: anything else that draws nothing isn't an object.
+        let Some(only) = only else { return };
+        let stroke = Stroke::new(Tokens::get().space_2 * 0.75, ink);
+        let bare = |o: &&SheetObject| o.kind == ObjectKind::View && only.contains(&o.object) && !self.drawn.contains(&(o.object, o.kind));
+        for object in objects.iter().filter(bare) {
+            painter.rect_stroke(at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm)), 0.0, stroke, egui::StrokeKind::Middle);
+        }
     }
 }
 
@@ -1561,21 +1592,26 @@ enum Fault {
 }
 
 /// Every mark of `scene`'s groups, in paint order, cut to their clips as every writer reads them.
-fn marks(scene: &Scene, tol: f64) -> Result<(Vec<Mark>, Vec<u64>, Vec<bool>), Fault> {
+fn marks(scene: &Scene, tol: f64) -> Result<Owned, Fault> {
     marks_owned_detail(scene, tol, true)
 }
 
 #[cfg(test)]
 fn marks_detail(scene: &Scene, tol: f64, detail: bool) -> Result<Vec<Mark>, Fault> {
-    marks_owned_detail(scene, tol, detail).map(|(marks, _, _)| marks)
+    marks_owned_detail(scene, tol, detail).map(|(marks, ..)| marks)
 }
 
-fn marks_owned_detail(scene: &Scene, tol: f64, detail: bool) -> Result<(Vec<Mark>, Vec<u64>, Vec<bool>), Fault> {
+/// A sheet's marks, the object each draws, whether each is a detail's callout on its parent, and
+/// each object and kind that drew a mark.
+type Owned = (Vec<Mark>, Vec<u64>, Vec<bool>, HashSet<(u64, ObjectKind)>);
+
+fn marks_owned_detail(scene: &Scene, tol: f64, detail: bool) -> Result<Owned, Fault> {
     let prepared = scene.prepare().map_err(|e| Fault::Invalid(e.to_string()))?;
     let mut budget = MAX_POINTS;
     let mut out = Vec::new();
     let mut owners = Vec::new();
     let mut on_parent = Vec::new();
+    let mut drawn = HashSet::new();
     let sheet = Aabb2 { min: Vec2::ZERO, max: scene.size_mm };
     // `prepare` checked there is one clip an object.
     let clips: HashMap<u64, Clip> = scene.clips.iter().copied().collect();
@@ -1583,8 +1619,7 @@ fn marks_owned_detail(scene: &Scene, tol: f64, detail: bool) -> Result<(Vec<Mark
         if !detail && group.kind == ObjectKind::Fill {
             continue;
         }
-        // Pixels aren't geometry: `prepare` leaves a picture whole and each writer cuts it to the clip.
-        let clip = clips.get(&group.object).copied();
+        let before = out.len();
         // A detail view's callout on its parent is the one label group that strokes an outline.
         let callout = group.kind == ObjectKind::ViewLabel && group.items.iter().any(|item| matches!(item, Item::Stroke { .. }));
         for item in &group.items {
@@ -1625,6 +1660,9 @@ fn marks_owned_detail(scene: &Scene, tol: f64, detail: bool) -> Result<(Vec<Mark
                     }
                 }
                 Item::Picture(picture) => {
+                    // Pixels aren't geometry: `prepare` leaves a picture whole, and it is cut to its own
+                    // clip or its object's as each writer cuts it.
+                    let Some(clip) = picture.cut(clips.get(&group.object)) else { continue };
                     let within = clip.map_or(sheet, |clip| sheet.intersection(&clip.bounds()));
                     out.push(Mark::Picture { source: picture.source, rect: picture.rect, opacity: picture.opacity, clip, within });
                 }
@@ -1632,8 +1670,11 @@ fn marks_owned_detail(scene: &Scene, tol: f64, detail: bool) -> Result<(Vec<Mark
             owners.resize(out.len(), group.object);
             on_parent.resize(out.len(), callout);
         }
+        if out.len() > before {
+            drawn.insert((group.object, group.kind));
+        }
     }
-    Ok((out, owners, on_parent))
+    Ok((out, owners, on_parent, drawn))
 }
 
 fn bounds_of(points: &[Vec2]) -> Aabb2 {
