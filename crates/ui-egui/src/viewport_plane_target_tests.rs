@@ -1,8 +1,8 @@
 use crate::scenario::Harness;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::{FeatureKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 /// `ui.at {"plane": …}` gives a point that a click picks that plane at, even where another
 /// origin plane hides the middle of its square (seen from the front right and a little lower

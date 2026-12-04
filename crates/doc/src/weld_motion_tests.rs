@@ -11,6 +11,7 @@ use solidcore_record::Vec3;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, Contour, FillOptions, affine, box_solid, transform};
 
+use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
 use crate::weld_fusion::{FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{GroovePick, groove_weld};
 use crate::weld_plug::{PlugFace, PlugStyle, plug_weld};
@@ -243,4 +244,56 @@ fn a_slot_weld_follows_its_plates() {
     let hole = block([-10.0, -3.0, -1.0], [10.0, 3.0, 9.0]);
     let build = |there: bool| plug(&hole, [0.0, 0.0, 4.0], [0.0, 1.0, 0.0], &PlugStyle::default(), there);
     same_moved(&build(false), &build(true), "slot");
+}
+
+/// T289: a fillet weld between two separate parts, both turned and moved, then read back from
+/// their records as a saved document holds them, is the weld here moved.
+#[test]
+fn a_fillet_weld_between_two_parts_follows_them_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let [web, base] = [block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])];
+        let [web, base] = if there { [&web, &base].map(|b| Body::from_record(moved_body(b).record().clone()).unwrap()) } else { [web, base] };
+        let weld = FilletWeld {
+            part: &web,
+            others: vec![&base],
+            picks: vec![
+                FilletPick::Faces([at([-4.0, 0.0, 20.0], there), at([-15.0, 0.0, 8.0], there)]),
+                FilletPick::Faces([at([4.0, 0.0, 20.0], there), at([15.0, 0.0, 8.0], there)]),
+            ],
+            size: FilletSize::Legs([5.0, 5.0]),
+            face: FilletFace::Convex { height: 1.0 },
+            other_side: false,
+            spans: Vec::new(),
+            ends: [crate::weld_fillet::End::Square; 2],
+            family: crate::weld_tolerance::Family::Iso,
+            level: crate::weld_tolerance::Level::C,
+        };
+        vec![fillet_weld(&weld).unwrap().body]
+    };
+    same_moved(&build(false), &build(true), "fillet between parts");
+}
+
+#[test]
+fn a_fillet_weld_follows_its_part() {
+    let build = |there: bool| -> Vec<Body> {
+        let tee =
+            solidcraft_kernel::boolean(&block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]), &block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), BoolOp::Union)
+                .unwrap()
+                .unwrap();
+        let tee = if there { moved_body(&tee) } else { tee };
+        let weld = FilletWeld {
+            part: &tee,
+            others: Vec::new(),
+            picks: vec![FilletPick::Edge(at([-4.0, 0.0, 8.0], there)), FilletPick::Faces([at([4.0, 0.0, 20.0], there), at([15.0, 0.0, 8.0], there)])],
+            size: FilletSize::Throat(4.0),
+            face: FilletFace::Convex { height: 1.0 },
+            other_side: false,
+            spans: Vec::new(),
+            ends: [crate::weld_fillet::End::Square; 2],
+            family: crate::weld_tolerance::Family::Iso,
+            level: crate::weld_tolerance::Level::C,
+        };
+        vec![fillet_weld(&weld).unwrap().body]
+    };
+    same_moved(&build(false), &build(true), "fillet");
 }

@@ -106,6 +106,8 @@ pub(crate) struct Hits {
     /// holds one): only those fold during a search.
     holds: HashSet<Vec<u64>>,
     joints: HashSet<u64>,
+    canvases: HashSet<u64>,
+    features: HashMap<Vec<u64>, HashSet<u64>>,
 }
 
 fn folder_index(folder: &str) -> usize {
@@ -131,6 +133,8 @@ impl Hits {
             matched: HashSet::new(),
             holds: HashSet::new(),
             joints: HashSet::new(),
+            canvases: HashSet::new(),
+            features: HashMap::new(),
         };
         for f in &search.found {
             for depth in 1..=f.path.len() {
@@ -148,6 +152,17 @@ impl Hits {
                 }
                 Kind::Joint => {
                     hits.joints.extend(f.key.parse::<u64>().ok());
+                    continue;
+                }
+                Kind::Canvas => {
+                    hits.canvases.extend(f.key.parse::<u64>().ok());
+                    continue;
+                }
+                Kind::Feature => {
+                    hits.holds.insert(f.path.clone());
+                    if let Ok(id) = f.key.parse::<u64>() {
+                        hits.features.entry(f.path.clone()).or_default().insert(id);
+                    }
                     continue;
                 }
                 Kind::Body => 0,
@@ -211,8 +226,16 @@ impl Hits {
         self.search.found.iter().any(|f| matches!(&f.item, Some(Sel::Body { name }) if name == world))
     }
 
+    pub(crate) fn feature_ids(&self, path: &[u64]) -> Option<&HashSet<u64>> {
+        self.features.get(path)
+    }
+
     pub(crate) fn joint(&self, id: u64) -> bool {
         self.joints.contains(&id)
+    }
+
+    pub(crate) fn canvas(&self, id: u64) -> bool {
+        self.canvases.contains(&id)
     }
 
     /// Something Hide others can keep shown: a body, or a placement (with its bodies).
@@ -234,10 +257,14 @@ pub(crate) fn refresh(app: &mut SolveApp) {
         app.tree.search.closed.clear();
         return;
     }
-    // Another text or other kinds is another search: the rows it closed open again, and what Hide
-    // others did belongs to the search before.
-    if search.hits.as_ref().is_none_or(|h| h.text != search.text || h.kinds != search.kinds) {
+    // Another text is another search: the rows it closed open again. Ticking other kinds only
+    // narrows or widens the list, so the rows the user closed stay closed (#26338). What Hide
+    // others did belongs to the search before either change.
+    let (retyped, refiltered) = search.hits.as_ref().map_or((true, true), |h| (h.text != search.text, h.kinds != search.kinds));
+    if retyped {
         app.tree.search.closed.clear();
+    }
+    if retyped || refiltered {
         app.tree.search.hid = None;
     }
     let (text, kinds) = (app.tree.search.text.clone(), app.tree.search.kinds.clone());
@@ -254,6 +281,8 @@ fn kinds_present(app: &SolveApp) -> Vec<Kind> {
         Kind::Sketch => doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Sketch { .. })),
         Kind::Construction => doc.features.iter().any(|f| f.kind.is_construction()),
         Kind::Joint => !doc.assembly.joints.is_empty(),
+        Kind::Canvas => !doc.canvases.is_empty(),
+        Kind::Feature => doc.features.iter().any(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction()),
     };
     Kind::ALL.into_iter().filter(|k| has(*k) || app.tree.search.kinds.contains(k)).collect()
 }
@@ -265,6 +294,8 @@ fn kind_label(kind: Kind) -> &'static str {
         Kind::Sketch => tr!("ui.sketches"),
         Kind::Construction => tr!("ui.browser_search_construction"),
         Kind::Joint => tr!("ui.joints"),
+        Kind::Canvas => tr!("ui.canvases"),
+        Kind::Feature => tr!("ui.features"),
     }
 }
 
@@ -309,6 +340,11 @@ pub(crate) fn header_field(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(crate) fn bar_shown(app: &SolveApp) -> bool {
     let search = &app.tree.search;
     !crate::render_workspace::active(app) && (search.shown || search.on())
+}
+
+/// Only this view filter gives the design history priority over text undo.
+pub(crate) fn field_focused(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.has_focus(egui::Id::unique("browser_search_field")))
 }
 
 /// The search box in `rect`, in @Nathan-Dane's design: the magnifier, the field, the filter of kinds
@@ -472,24 +508,25 @@ fn nothing_found(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Select all: everything the search found (joints are picked in the tree).
+/// Select all: everything the search found (joints and canvases are picked in the tree).
 pub(crate) fn select_found(app: &mut SolveApp) {
     let Some(hits) = app.tree.search.hits() else { return };
     let mut items: Vec<Sel> = Vec::new();
     // A sketch or plane of a component is listed in every placement of it, as one item.
     let (mut features, mut planes) = (HashSet::new(), HashSet::new());
-    let mut joints = Vec::new();
+    let (mut joints, mut canvases) = (Vec::new(), Vec::new());
     for f in &hits.search.found {
         match &f.item {
             Some(Sel::Feature { id }) if !features.insert(*id) => {}
             Some(Sel::Plane { name }) if !planes.insert(name.clone()) => {}
             Some(item) => items.push(item.clone()),
+            None if f.kind == Kind::Canvas => canvases.extend(f.key.parse::<u64>().ok()),
             None => joints.extend(f.key.parse::<u64>().ok()),
         }
     }
     app.tree.picked_components.clear();
-    app.tree.picked_canvases.clear();
     let _ = if items.is_empty() { app.run("select.clear", json!({})) } else { app.run("select.set", json!({ "items": items })) };
+    app.tree.picked_canvases = canvases;
     app.tree.picked_joints = joints;
 }
 

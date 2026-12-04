@@ -137,6 +137,10 @@ impl Modelling for Solidcore {
         }
     }
 
+    fn swept_volume(&self, body: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+        crate::swept_volume::swept_volume(body, motion)
+    }
+
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
         crate::build::loft_with_rails(sections, rails, fit)
     }
@@ -147,5 +151,9 @@ impl Modelling for Solidcore {
 
     fn loft_to_point(&self, plane: &Plane, section: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
         crate::helix::loft_to_point_with_rails(plane, section, apex, rails, fit)
+    }
+
+    fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Body> {
+        crate::helix::loft_to_point_tangent(plane, section, apex)
     }
 }

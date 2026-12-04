@@ -55,7 +55,9 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
          groups: [{group, occurrences, fixed, frame_occurrence, frame, mass}] (occurrences an unsuppressed rigid joint ties \
          together, and a nested occurrence no joint places with its parent; fixed: holds the design or a grounded occurrence), \
          warnings. mass: {mass_kg, center_of_mass_mm (world), center_of_mass_local_mm, inertia_world_kg_mm2, \
-         inertia_local_kg_mm2 (about the centre of mass, in world and frame axes)} or null when massless. Read-only; pending \
+         inertia_local_kg_mm2 (about the centre of mass, in world and frame axes; null when a closed body's mesh does not close, \
+         then partial_inertia_world_kg_mm2 and partial_inertia_local_kg_mm2 hold the tensor of the other bodies about the same \
+         centre, and the occurrence or group lists inertia_omitted_bodies)} or null when massless. Read-only; pending \
          moves count; each body at its material's density (the default material's when none is assigned)",
     )];
 
@@ -126,17 +128,37 @@ fn frame_of(m: &Mat) -> MassFrame {
     MassFrame { origin: [m[3][0], m[3][1], m[3][2]], x: axis(0), y: axis(1), z: axis(2) }
 }
 
-/// A world [`MassBody`] as the frame `m` sees it.
-fn rigid_mass(b: &MassBody, m: &Mat) -> RigidMass {
+/// A world [`MassBody`] as the frame `m` sees it. `partial` is, when `b.inertia` is unknown, the
+/// tensor of the parts whose inertia is known, about `b.center` (see [`known_inertia_about`]).
+fn rigid_mass(b: &MassBody, m: &Mat, partial: Option<Tensor3>) -> RigidMass {
     let local = mat_inverse(m).map(|inv| apply_point(&inv, b.center)).unwrap_or(b.center);
+    // Rᵀ I R: a world tensor in the frame's axes.
+    let in_frame = |i: Tensor3| rotation(m).map(|r| inertia::transformed(&i, &transpose(&r)));
     RigidMass {
         mass_kg: b.mass,
         center_of_mass_mm: xyz(b.center),
         center_of_mass_local_mm: xyz(local),
         inertia_world_kg_mm2: b.inertia,
-        // Rᵀ I R: the world tensor in the frame's axes.
-        inertia_local_kg_mm2: b.inertia.zip(rotation(m)).map(|(i, r)| inertia::transformed(&i, &transpose(&r))),
+        inertia_local_kg_mm2: b.inertia.and_then(in_frame),
+        partial_inertia_world_kg_mm2: partial,
+        partial_inertia_local_kg_mm2: partial.and_then(in_frame),
     }
+}
+
+/// The tensor, about `point`, of the parts whose own inertia is known (each moved there by the
+/// parallel-axis theorem), skipping the others. `None` when no part's is known or a value is not
+/// finite. About `point` = the centre of all the parts, this is what the full tensor would be
+/// without the unknown parts' terms.
+fn known_inertia_about(parts: &[MassBody], point: Vec3) -> Option<Tensor3> {
+    let mut sum = [[0.0f64; 3]; 3];
+    let mut any = false;
+    for p in parts {
+        let Some(own) = p.inertia else { continue };
+        let moved = inertia::shifted(&own, p.mass, p.center - point);
+        sum = [0, 1, 2].map(|r| [0, 1, 2].map(|k| sum[r][k] + moved[r][k]));
+        any = true;
+    }
+    (any && sum.iter().flatten().all(|x| x.is_finite())).then_some(sum)
 }
 
 /// Union-find over occurrence indices; the lower index roots a group, so the design (index 0)
@@ -470,6 +492,9 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
 
     let mut occurrences = Vec::with_capacity(ids.len());
     let mut totals: Vec<Option<MassBody>> = Vec::with_capacity(ids.len());
+    // Per occurrence, its bodies whose inertia is known taken as one (all of them when none is
+    // unknown): what a rigid group's partial inertia is made of.
+    let mut known_totals: Vec<Option<MassBody>> = Vec::with_capacity(ids.len());
     for (i, &id) in ids.iter().enumerate() {
         let (world, path) = (worlds.get(i).copied().unwrap_or(IDENTITY), paths.get(i).cloned().unwrap_or_default());
         let (component, name, fixed) = if id == 0 {
@@ -483,6 +508,8 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
             return Err(out_of_range());
         }
         let (mut bodies, mut parts, mut skipped) = (Vec::new(), Vec::new(), 0);
+        // Closed bodies whose inertia is unknown (they still count in the mass and the centre).
+        let mut omitted: Vec<String> = Vec::new();
         for k in bodies_by_comp.get(&component).into_iter().flatten().copied() {
             let Some(body) = state.bodies.get(k) else { continue };
             let Some(s) = shape.get(&k) else { continue };
@@ -506,6 +533,7 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
                     return Err(out_of_range());
                 }
                 if inertia.is_none() {
+                    omitted.push(entry.name.clone());
                     if let Some(err) = &s.inertia_error {
                         warnings.push(format!("body `{}`: could not compute inertia ({err})", entry.name));
                     } else {
@@ -532,6 +560,11 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
         if total.is_some() && rotation(&world).is_none() {
             warnings.push(format!("`{name}` is scaled: its inertia in its own axes is left out"));
         }
+        // The bodies whose inertia is known, as one body (its tensor about its own centre), and
+        // their tensor about the whole occurrence's centre of mass: the `partial_inertia`.
+        let known: Vec<MassBody> = if omitted.is_empty() { Vec::new() } else { parts.iter().filter(|p| p.inertia.is_some()).copied().collect() };
+        let partial = total.filter(|_| !omitted.is_empty()).and_then(|t| known_inertia_about(&known, t.center));
+        known_totals.push(if omitted.is_empty() { total } else { MassBody::combine(&known) });
         totals.push(total);
         occurrences.push(OccurrenceMass {
             occurrence: id,
@@ -543,7 +576,8 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
             frame: frame_of(&world),
             bodies,
             open_bodies_skipped: skipped,
-            mass: total.map(|t| rigid_mass(&t, &world)),
+            inertia_omitted_bodies: omitted,
+            mass: total.map(|t| rigid_mass(&t, &world, partial)),
         });
     }
 
@@ -567,13 +601,22 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
                 o.group = g;
             }
         }
+        // Bodies of its occurrences whose inertia is unknown; the tensor of the others, about the
+        // group's centre of mass, is the partial inertia.
+        let omitted: Vec<String> =
+            members.iter().filter_map(|&m| occurrences.get(m)).flat_map(|o| o.inertia_omitted_bodies.iter().cloned()).collect();
+        let partial = total.filter(|_| !omitted.is_empty()).and_then(|t| {
+            let known: Vec<MassBody> = members.iter().filter_map(|&m| known_totals.get(m).copied().flatten()).collect();
+            known_inertia_about(&known, t.center)
+        });
         out_groups.push(RigidGroupMass {
             group: g,
             occurrences: members.iter().filter_map(|&m| ids.get(m).copied()).collect::<std::collections::BTreeSet<u64>>().into_iter().collect(),
             fixed,
             frame_occurrence,
             frame: frame_of(&world),
-            mass: total.map(|t| rigid_mass(&t, &world)),
+            mass: total.map(|t| rigid_mass(&t, &world, partial)),
+            inertia_omitted_bodies: omitted,
         });
     }
     Ok(AssemblyMassResult { occurrences, groups: out_groups, warnings, param_warnings: Vec::new() })

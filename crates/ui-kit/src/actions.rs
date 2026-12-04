@@ -410,7 +410,7 @@ pub(super) fn draw_footer(
             if stacked {
                 ui.spacing_mut().item_spacing.y = t.space_6;
             }
-            for (label, kind) in footer_labels(ok_label, cancel_label, apply_label.filter(|_| !confirm)) {
+            for (label, kind) in footer_labels(ok_label, cancel_label, apply_label.filter(|_| !confirm && !secondary_left)) {
                 let (mut padding, mut min_width) = action_button_space(look.primary(kind), &t);
                 if stacked {
                     padding = padding.min(inner.width() / 8.0).floor();
@@ -426,7 +426,7 @@ pub(super) fn draw_footer(
     });
     let left_rect = egui::Rect::from_min_max(inner.min, egui::pos2((actions_left - t.space_8).max(inner.left()), inner.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        if let Some(label) = apply_label.filter(|_| confirm) {
+        if let Some(label) = apply_label.filter(|_| confirm || secondary_left) {
             let marked = selected == Some(Action::Apply);
             let tone = if !secondary_left {
                 ButtonTone::Ghost
@@ -530,7 +530,9 @@ fn action_button(ui: &mut Ui, label: &str, kind: Action, look: &ActionLook, padd
         _ => "dialog:cancel",
     };
     solidcraft_ui_registry::publish_target(key, response.rect);
-    solidcraft_ui_registry::publish_handle(&format!("dialog:{label}"), response.rect.center());
+    // OK keeps its script handle when a window with Apply calls it Done.
+    let handle = if kind == Action::Ok && label == solidcraft_ui_text::tr("ui.dialog_done") { "OK" } else { label };
+    solidcraft_ui_registry::publish_handle(&format!("dialog:{handle}"), response.rect.center());
     response
 }
 
@@ -841,9 +843,22 @@ pub fn wide_primary_button(ui: &mut Ui, label: &str) -> Response {
     response
 }
 
+/// A secondary action that keeps its half of a paired footer when the primary action is gone.
+/// The empty half keeps a second tap on the old primary action from hitting Cancel.
+pub fn wide_secondary_with_empty_primary(ui: &mut Ui, secondary: &str) -> Response {
+    wide_action_row(ui, secondary, |ui, size| {
+        let _ = ui.allocate_space(size);
+    })
+    .0
+}
+
 /// A full-width row of a secondary action and the primary one, side by side in the order every
 /// dialog footer uses (Cancel left of OK), each half the row: `(secondary, primary)`.
 pub fn wide_secondary_and_primary(ui: &mut Ui, secondary: &str, primary: &str) -> (Response, Response) {
+    wide_action_row(ui, secondary, |ui, size| wide_pair_button(ui, size, primary, ButtonTone::Primary))
+}
+
+fn wide_action_row<R>(ui: &mut Ui, secondary: &str, primary: impl FnOnce(&mut Ui, egui::Vec2) -> R) -> (Response, R) {
     let t = Tokens::get();
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_6 as i8))
@@ -851,23 +866,24 @@ pub fn wide_secondary_and_primary(ui: &mut Ui, secondary: &str, primary: &str) -
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = t.space_6;
                 let size = vec2(dimension((ui.available_width() - t.space_6) / 2.0), t.form_button_height);
-                let add = |ui: &mut Ui, label: &str, tone: ButtonTone| {
-                    let mut text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
-                    if matches!(tone, ButtonTone::Primary) {
-                        text = text.bold_face();
-                    }
-                    let response = ui.add_sized(size, styled_button(ui, text.into(), tone).corner_radius(t.control_radius));
-                    t.button_bevel(ui, &response, false);
-                    pointer_on_hover(ui, &response);
-                    response
-                };
-                let secondary = add(ui, secondary, ButtonTone::Normal);
-                let primary = add(ui, primary, ButtonTone::Primary);
-                (secondary, primary)
+                let secondary = wide_pair_button(ui, size, secondary, ButtonTone::Normal);
+                (secondary, primary(ui, size))
             })
             .inner
         })
         .inner
+}
+
+fn wide_pair_button(ui: &mut Ui, size: egui::Vec2, label: &str, tone: ButtonTone) -> Response {
+    let t = Tokens::get();
+    let mut text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
+    if matches!(tone, ButtonTone::Primary) {
+        text = text.bold_face();
+    }
+    let response = ui.add_sized(size, styled_button(ui, text.into(), tone).corner_radius(t.control_radius));
+    t.button_bevel(ui, &response, false);
+    pointer_on_hover(ui, &response);
+    response
 }
 
 #[cfg(test)]

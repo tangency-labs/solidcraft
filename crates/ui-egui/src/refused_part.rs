@@ -4,8 +4,8 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::kernel::SurfaceKind;
-use solidcraft_engine::doc::{FeatureKind, ModelState, PlaneRef};
+use solidcraft_engine::doc::kernel::{IssueKind, SurfaceKind};
+use solidcraft_engine::doc::{FeatureKind, Model, ModelBody, ModelState, PlaneRef, import_defects};
 
 use crate::SolveApp;
 
@@ -19,6 +19,24 @@ pub(crate) struct RefusedPart {
     /// The face the kernel refuses (in the body's face order), when it found one.
     pub face: Option<usize>,
     pub surface: Option<SurfaceKind>,
+}
+
+/// Whether `body` is flagged as needing repair: either the modelling kernel refused it when sent
+/// there, or its import report recorded [`IssueKind::NeedsRepair`].
+pub(crate) fn needs_repair(model: &Model, body: &ModelBody) -> bool {
+    body.body.smlib_refused().is_some()
+        || (!body.body.is_mesh() && import_defects::body_import_issues(model, body).iter().any(|i| i.kind == IssueKind::NeedsRepair))
+}
+
+/// The first of `bodies` (names) flagged as needing repair in `st`, falling back to
+/// `model.state()` for any name absent from `st` (e.g. when placement fails and
+/// `session_world` is empty).
+pub(crate) fn needs_repair_among<'a>(model: &Model, st: &ModelState, bodies: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut fallback = None;
+    bodies.into_iter().find_map(|name| {
+        let b = st.body(name).or_else(|| fallback.get_or_insert_with(|| model.state()).body(name))?;
+        needs_repair(model, b).then(|| name.to_string())
+    })
 }
 
 /// The first of `bodies` (names) the kernel refused when it was last sent there, in `st`.

@@ -4,9 +4,10 @@
 //! unlocked; a mesh file one component. Undo takes the whole import away, and designs whose
 //! imports sit loose in a component open and rebuild as they did.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::Aabb3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
 
 use super::run;
@@ -1347,6 +1348,164 @@ fn split_to_files_writes_leaves_once_and_nested_assemblies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A one-part STEP file named `bracket.step`, with the header `header`.
+fn bracket_step(dir: &std::path::Path, header: StepHeader) -> String {
+    let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let products = vec![ExportProduct {
+        name: "Bracket".into(),
+        bodies: vec![ExportBody { name: "Bracket".into(), body: &body, color: None }],
+        children: Vec::new(),
+    }];
+    let text = step_export_products(&products, 0, &header).unwrap();
+    let path = dir.join("bracket.step");
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().to_string()
+}
+
+/// Rewrite the exported product's definition fields and append `properties` (with `{pds}` and
+/// `{ctx}` standing for the product definition shape and the representation context).
+fn patch_product(path: &str, product: &str, definition: &str, formation: &str, properties: &str) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let text = text
+        .replace("PRODUCT('Bracket','Bracket','',", &format!("PRODUCT('{product}','{product}','',"))
+        .replace("PRODUCT_DEFINITION_FORMATION('','',", &format!("PRODUCT_DEFINITION_FORMATION('{formation}','',"))
+        .replace("PRODUCT_DEFINITION('design','',", &format!("PRODUCT_DEFINITION('{definition}','Wspornik',"));
+    let pds = text
+        .lines()
+        .find_map(|l| {
+            let (id, rest) = l.strip_prefix('#')?.split_once('=')?;
+            rest.starts_with("PRODUCT_DEFINITION_SHAPE(").then(|| id.to_string())
+        })
+        .expect("a product definition shape");
+    let ctx = text
+        .lines()
+        .find_map(|l| {
+            let (_, rest) = l.strip_prefix('#')?.split_once('=')?;
+            if !rest.starts_with("SHAPE_REPRESENTATION(") {
+                return None;
+            }
+            let (_, c) = rest.rsplit_once('#')?;
+            Some(c.trim_end_matches([';', ')']).trim().to_string())
+        })
+        .expect("a representation context");
+    let properties = properties.replace("{pds}", &pds).replace("{ctx}", &ctx);
+    let text = text.replace("ENDSEC;\nEND-ISO-10303-21;", &format!("{properties}ENDSEC;\nEND-ISO-10303-21;"));
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn split_to_files_writes_metadata_from_step() {
+    let dir = temp_dir("split-metadata");
+    let path = bracket_step(
+        &dir,
+        StepHeader {
+            file_name: "bracket.step".into(),
+            time_stamp: "2026-12-03T10:00:00".into(),
+            author: "Jane Doe".into(),
+            organization: "ACME".into(),
+            description: "A bracket".into(),
+        },
+    );
+    patch_product(
+        &path,
+        "Bracket",
+        "BR-1042",
+        "B",
+        "#9001=PROPERTY_DEFINITION('drawing_number','numer rysunku',#{pds});\n\
+         #9002=REPRESENTATION('',(#9003),#{ctx});\n\
+         #9003=DESCRIPTIVE_REPRESENTATION_ITEM('drawing_number','R-77');\n\
+         #9004=PROPERTY_DEFINITION_REPRESENTATION(#9001,#9002);\n\
+         #9005=PROPERTY_DEFINITION('material','material',#{pds});\n\
+         #9006=REPRESENTATION('',(#9007),#{ctx});\n\
+         #9007=DESCRIPTIVE_REPRESENTATION_ITEM('material','1.4301');\n\
+         #9008=PROPERTY_DEFINITION_REPRESENTATION(#9005,#9006);\n",
+    );
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}));
+    assert!(r["split_files"].is_array(), "{r}");
+    let file = out.join("bracket.sc");
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": file.to_string_lossy()}));
+    assert_eq!(part.doc.metadata.text("part_number"), Some("BR-1042"));
+    assert_eq!(part.doc.metadata.text("description"), Some("Wspornik"));
+    assert_eq!(part.doc.metadata.text("revision"), Some("B"));
+    assert_eq!(part.doc.metadata.text("material"), Some("1.4301"));
+    assert_eq!(part.doc.metadata.text("author"), Some("Jane Doe"));
+    assert_eq!(part.doc.metadata.text("organization"), Some("ACME"));
+    let import = part.doc.metadata.get("step.import").expect("step.import");
+    assert_eq!(import["file_name"], "bracket.step");
+    assert_eq!(import["content_sha256"].as_str().map(str::len), Some(64));
+    let root = part.doc.components.iter().find(|c| c.parent == 0).expect("the root component");
+    assert_eq!(root.metadata.text("part_number"), Some("BR-1042"));
+    assert_eq!(root.properties.get("drawing_number").map(String::as_str), Some("R-77"));
+    let bom = run(&mut part, "assembly.bom", json!({}));
+    assert_eq!(bom["rows"][0]["properties"]["drawing_number"], "R-77", "{bom}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_to_files_metadata_placeholders_are_ignored() {
+    let dir = temp_dir("split-metadata-placeholders");
+    let path = bracket_step(&dir, StepHeader { description: "A bracket".into(), ..Default::default() });
+    patch_product(&path, "NONE", "NONE", "Open CASCADE STEP translator 7.5", "");
+    let text = std::fs::read_to_string(&path).unwrap().replace("'Wspornik'", "'Body1'");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}));
+    assert!(r["split_files"].is_array(), "{r}");
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": out.join("bracket.sc").to_string_lossy()}));
+    for key in ["part_number", "revision", "material", "finish"] {
+        assert_eq!(part.doc.metadata.text(key), None, "{key}: {:?}", part.doc.metadata);
+    }
+    assert_eq!(part.doc.metadata.text("description"), Some("A bracket"), "the header's description, not the placeholder");
+    assert!(part.doc.metadata.get("step.properties").is_none(), "{:?}", part.doc.metadata);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_to_files_metadata_limits_and_bad_properties_warn() {
+    let dir = temp_dir("split-metadata-limits");
+    let path = bracket_step(&dir, StepHeader::default());
+    let long = "x".repeat(5000);
+    let bad_name = "n".repeat(200);
+    patch_product(
+        &path,
+        "Bracket",
+        "BR-1042",
+        "B",
+        &format!(
+            "#9001=PROPERTY_DEFINITION('too_long','',#{{pds}});\n\
+             #9002=REPRESENTATION('',(#9003),#{{ctx}});\n\
+             #9003=DESCRIPTIVE_REPRESENTATION_ITEM('too_long','{long}');\n\
+             #9004=PROPERTY_DEFINITION_REPRESENTATION(#9001,#9002);\n\
+             #9005=PROPERTY_DEFINITION('{bad_name}','',#{{pds}});\n\
+             #9006=REPRESENTATION('',(#9007),#{{ctx}});\n\
+             #9007=DESCRIPTIVE_REPRESENTATION_ITEM('{bad_name}','value');\n\
+             #9008=PROPERTY_DEFINITION_REPRESENTATION(#9005,#9006);\n\
+             #9009=PROPERTY_DEFINITION('numeric','',#{{pds}});\n\
+             #9010=REPRESENTATION('',(#9011),#{{ctx}});\n\
+             #9011=MEASURE_REPRESENTATION_ITEM('numeric',LENGTH_MEASURE(1.),#{{ctx}});\n\
+             #9012=PROPERTY_DEFINITION_REPRESENTATION(#9009,#9010);\n"
+        ),
+    );
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}));
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    let text = warnings.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("too_long"), "{text}");
+    assert!(text.contains("not usable"), "{text}");
+    assert!(text.contains("no text value"), "{text}");
+    assert!(out.join("bracket.sc").exists(), "the file is written anyway");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn split_to_files_refuses_flatten_and_existing_files_without_overwrite() {
     let dir = temp_dir("split-refuse");
@@ -1610,7 +1769,9 @@ fn split_to_files_refuses_case_clash_on_disk_without_overwrite() {
         .to_string();
     assert!(err.contains("letter case") || err.contains("collides") || err.contains("already exists"), "{err}");
     assert_eq!(std::fs::read(out.join("PIN.sc")).unwrap(), b"stale");
-    assert!(!out.join("Pin.sc").exists());
+    // By listed name: on a case-insensitive disk (Windows, macOS) `Pin.sc` also opens `PIN.sc`.
+    let names: Vec<_> = std::fs::read_dir(&out).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(names, [std::ffi::OsString::from("PIN.sc")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

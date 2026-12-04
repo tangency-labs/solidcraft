@@ -98,6 +98,10 @@ pub struct RepairDone {
     /// in a line; face indices in the rest of the report are the healed part's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healed: Option<String>,
+    /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
+    /// repaired within `gap`, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_repaired: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,
@@ -229,6 +233,31 @@ pub struct DocumentUnitsResult {
     /// The unit-less parameters now written with the old unit, so the lengths that read them
     /// stay where they were. Empty when nothing needed it, or the units didn't change.
     pub kept: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Turn "Certify geometry" on or off for the design (Document Settings). On, the design's
+/// blends, corner patches and offset sheets are built with their bounds proved; off (the default
+/// for new designs) they are built by sampling their exact definitions, several times faster,
+/// and the blend faces so built are written to exports as built and proved only when a check
+/// asks for the proof (`diagnostics.validation` with `prove`); with the setting on, an exact
+/// export (STEP) also proves any unchecked face first. The design is evaluated again under the
+/// new setting. One undo step; the same setting again
+/// changes nothing.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DocumentCertifyGeometryParams {
+    /// Whether the design proves its geometry's bounds.
+    pub on: bool,
+}
+
+/// What `document.certify_geometry` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DocumentCertifyGeometryResult {
+    /// The design's setting now.
+    pub on: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1071,6 +1100,10 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
+    /// With `tree_folders` of groups only: also the groups inside them and every item in them,
+    /// in one step. Default: false.
+    #[serde(default)]
+    pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlacementPaths")]
@@ -2146,7 +2179,7 @@ impl JsonSchema for FindKinds {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let ids: Vec<&str> = Kind::ALL.iter().map(|k| k.id()).collect();
         json_schema!({
-            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint. An empty list means every kind.",
+            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, a canvas, or a feature. An empty list means every kind.",
             "type": "array",
             "items": {"enum": ids},
             "maxItems": Kind::ALL.len()

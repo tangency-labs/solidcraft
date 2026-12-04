@@ -263,6 +263,15 @@ impl Brep {
         r
     }
 
+    /// A loft from the planar `section` (one closed loop of curves, in order) to the point `apex`
+    /// off its plane with a tangent tip: a dome, its base the section and one curved wall on each
+    /// curve, reaching the apex tangent to the plane through it parallel to the section's.
+    pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Brep> {
+        let r = core::sweep::loft_to_point_tangent(section, apex).map(Brep::made_core);
+        trace::made("loft_to_point_tangent", &[], &r, || json!({"section": trace::curves(section), "apex": apex}));
+        r
+    }
+
     /// A loft from the planar first of `sections` through the rest (stations, each a NURBS curve
     /// per curve of the first, a column's curves of one degree and knots) to the point `apex` off
     /// the first's plane: the base the first section, and on each of its curves one wall skinned

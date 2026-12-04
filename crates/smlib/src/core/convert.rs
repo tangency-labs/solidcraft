@@ -329,34 +329,33 @@ fn nurb_of(part: &BSplineCurve) -> Result<&NurbCurve> {
     part.gw_nurb().ok_or_else(|| bad("a B-spline curve without its NURB"))
 }
 
-/// `smu_AddSmBSplineCurve2d`: an edgeuse's UV trim, reversed when the edgeuse runs against its
-/// edge; `None` appends the empty curve. `remap` maps the knots from the edge's interval
-/// `[remap[0], remap[1]]` onto `[remap[2], remap[3]]`, `affine` the face's NURBS (u, v) onto the
-/// arrays' plane (u, v).
+/// `smu_AddSmBSplineCurve2d`: an edgeuse's UV trim; `None` appends the empty curve. `remap` maps
+/// the knots from the edge's interval `[remap[0], remap[1]]` onto `[remap[2], remap[3]]`,
+/// `affine` the face's NURBS (u, v) onto the arrays' plane (u, v). Where the edgeuse runs
+/// against its edge the trim is then reversed by t ↦ −t (points and knots in reverse order), as
+/// the import writes it: negation is exact, so the export's reversal back gives the knots
+/// unchanged. Reversing about the domain (a + b − t, `N_CrvReverse`) moved interior knots by an
+/// ulp each way, and a body that came back through its record never had the same trims twice.
 fn add_bspline_curve_2d(o: &mut Out, trim: Option<&NurbCurve>, same: bool, remap: Option<[f64; 4]>, affine: Option<[f64; 6]>) -> Result<()> {
     let Some(nurb) = trim else {
         o.i(EDGEUSE_NURBS_VERTEX_COUNT).push(0);
         o.i(EDGEUSE_NURBS_ORDER).push(0);
         return Ok(());
     };
-    let reversed;
-    let nurb = if same {
-        nurb
-    } else {
-        reversed = nurb.reversed().map_err(sc("N_CrvReverse"))?;
-        &reversed
-    };
     o.i(EDGEUSE_NURBS_VERTEX_COUNT).push(count(nurb.cpts().len())?);
     o.i(EDGEUSE_NURBS_ORDER).push(count(nurb.degree())?.saturating_add(1));
-    for &k in nurb.knots() {
-        let k = match remap {
-            Some(r) if k == r[1] => r[3],
-            Some(r) => r[2] + (k - r[0]) / (r[1] - r[0]) * (r[3] - r[2]),
-            None => k,
-        };
-        o.r(EDGEUSE_NURBS_KNOTS).push(k);
+    let knot = |k: f64| match remap {
+        Some(r) if k == r[1] => r[3],
+        Some(r) => r[2] + (k - r[0]) / (r[1] - r[0]) * (r[3] - r[2]),
+        None => k,
+    };
+    if same {
+        o.r(EDGEUSE_NURBS_KNOTS).extend(nurb.knots().iter().map(|k| knot(*k)));
+    } else {
+        o.r(EDGEUSE_NURBS_KNOTS).extend(nurb.knots().iter().rev().map(|k| -knot(*k)));
     }
-    for p in nurb.cpts() {
+    let points: Vec<_> = if same { nurb.cpts().iter().collect() } else { nurb.cpts().iter().rev().collect() };
+    for p in points {
         let (mut x, mut y, mut w) = (p.x, p.y, 1.0);
         if p.w != NOW {
             x /= p.w;
@@ -1973,8 +1972,10 @@ fn bspline_curve_3d(e: &EdgeIn<'_>, c: &mut Cursor) -> Result<BSplineCurve> {
 }
 
 /// `smu_CreateSmBSplineCurve2d_ForEdgeuseIndex`: edgeuse `k`'s UV trim, reversed onto its edge's
-/// direction and its knots mapped affinely onto the edge's range (in SMLib units); `None` when it
-/// has none, or its face no NURBS block (an analytic face's trims are rebuilt from the edges).
+/// direction by t ↦ −t (exact, the inverse of how the arrays reverse it) and its knots mapped
+/// affinely onto the edge's range (in SMLib units), unless they already span it exactly, so a
+/// trim that went out through the record comes back with the same knots; `None` when it has
+/// none, or its face no NURBS block (an analytic face's trims are rebuilt from the edges).
 fn bspline_curve_2d(f: &In<'_>, c: &mut Cursor, k: usize, face_has_nurbs: bool, same: bool) -> Result<Option<BSplineCurve>> {
     let (order, n) = (get(f.i(EDGEUSE_NURBS_ORDER), k)?, get(f.i(EDGEUSE_NURBS_VERTEX_COUNT), k)?);
     if order == 0 || n == 0 {
@@ -2000,12 +2001,13 @@ fn bspline_curve_2d(f: &In<'_>, c: &mut Cursor, k: usize, face_has_nurbs: bool, 
         hi = radians_to_smlib_degrees(hi);
     }
     let src = f.r(EDGEUSE_NURBS_KNOTS).get(knot..knot + n_knots).ok_or_else(|| bad("trim knots"))?;
-    let (s_lo, s_hi) = (get(src, degree)?, get(src, n)?);
-    let scale = (hi - lo) / (s_hi - s_lo);
-    let mut knots = Vec::with_capacity(n_knots);
-    for j in 0..n_knots {
-        let s = if same { get(src, j)? } else { s_lo + s_hi - get(src, n_knots - 1 - j)? };
-        knots.push(lo + (s - s_lo) * scale);
+    let mut knots: Vec<f64> = if same { src.to_vec() } else { src.iter().rev().map(|s| -s).collect() };
+    let (s_lo, s_hi) = (get(&knots, degree)?, get(&knots, n)?);
+    if (s_lo, s_hi) != (lo, hi) {
+        let scale = (hi - lo) / (s_hi - s_lo);
+        for s in &mut knots {
+            *s = lo + (*s - s_lo) * scale;
+        }
     }
     bspline_curve_from_arrays(&points, &weights, &knots, degree, 2).map(Some)
 }
@@ -2066,6 +2068,46 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
     let Some(found) = found else { return Ok(None) };
     let (Some(want), Some(part)) = (nurbs.gw_nurb(), bspline_surface_part(k, &found)?) else { return Ok(None) };
     Ok(part.gw_nurb().is_some_and(|got| same_nurbs(want, got, tol)).then_some(found))
+}
+
+/// The cone SMLib's test found in a face's NURBS form ([`analytic_of_nurbs`]), carried on that
+/// form as written (#22596). The test works the cone back out of the form's points and makes it
+/// anew, so its own NURBS is the written one only to rounding; written again and read again, a
+/// cone far from the origin came back with other numbers every time (a frustum at x = 3600: 35 to
+/// 50 of its net's numbers changed on each of six round trips), so the kernel met a cone it had
+/// never seen after every feature, and proved its trims again on every move a boolean far from the
+/// origin makes. Built on the written form (`solidcore_ops::face_surface::analytic_on_written_form`:
+/// the kernel's `AnalyticSupport::build`, which proves that the form lies on the cone and evaluates
+/// as it at its own parameters, and takes the form as its NURB),
+/// the cone keeps the found placement, radius and semi-angle and the written net to the last bit,
+/// and the next round trip writes the same numbers. Where the form does not prove the cone found,
+/// or the cone built on it is not the found one to the last bit ([`same_cone`]), the cone stays as
+/// found: the build reads the generator's heights again off the form's ends, and a ring's cone
+/// whose found heights ran from 0 came back from -1e-32, which a round on its edge then refused
+/// ("the fillet is larger than the faces beside its edges allow", #20931's ring at four ribs).
+fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Result<Surface> {
+    match solidcore_ops::face_surface::analytic_on_written_form(k, nurbs.copy(), &found) {
+        Ok(Some(on_form)) if same_cone(&found, &on_form) => Ok(on_form),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
+        Ok(Some(_) | None) | Err(_) => Ok(found),
+    }
+}
+
+/// Whether two cones are one analytic cone to the last bit: placement, radius, semi-angle and
+/// conventions, sweep angles and the generator's height range ([`cone_on_its_form`]).
+fn same_cone(a: &Surface, b: &Surface) -> bool {
+    match (a.kind(), b.kind()) {
+        (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) => {
+            let (ra, rb) = (a.rev(), b.rev());
+            a.canonical() == b.canonical()
+                && ra.position() == rb.position()
+                && ra.step_uv_domain() == rb.step_uv_domain()
+                && ra.start_angle_deg().to_bits() == rb.start_angle_deg().to_bits()
+                && ra.end_angle_deg().to_bits() == rb.end_angle_deg().to_bits()
+                && ra.swap_uv() == rb.swap_uv()
+        }
+        _ => false,
+    }
 }
 
 /// `TorusOfArrays`: the torus of the arrays' own numbers (torus `j`'s frame and radii) on the face's
@@ -2379,6 +2421,8 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     Some(own) => Some(own),
                     None => found,
                 }
+            } else if ty == SURFACE_CONE_I {
+                found.map(|cone| cone_on_its_form(k, &nurbs, cone)).transpose()?
             } else {
                 found
             };
@@ -2687,6 +2731,13 @@ fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: boo
 /// is refused instead of ray casting without end.
 const MAX_CONTAINMENT_TESTS: usize = 1 << 16;
 
+#[cfg(test)]
+thread_local! {
+    /// The containment tests ([`shell::is_inner_shell_of`]) made on this thread, for the tests
+    /// that a conversion keeping a given shell order makes none.
+    pub(crate) static CONTAINMENT_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `PutEnclosingShellsFirst` (capi `smlib_flat.cpp`): SMLib takes the first shell of every region
 /// but the infinite one as the shell that encloses the region, the others lying inside it
 /// (`SmBrep::AssertValid` test 12). The arrays may list a region's shells in any order, so the one
@@ -2736,6 +2787,8 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
                     continue;
                 }
                 tests += 1;
+                #[cfg(test)]
+                CONTAINMENT_TESTS.with(|c| c.set(c.get() + 1));
                 if tests > MAX_CONTAINMENT_TESTS {
                     return Err(bad("too many shells to order (SmShell::IsInnerShellOf)"));
                 }

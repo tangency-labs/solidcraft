@@ -30,6 +30,10 @@ mod linked;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
+mod pen_detection;
+#[cfg(any(target_arch = "wasm32", test))]
+mod pointer_stream;
+#[cfg(any(target_arch = "wasm32", test))]
 mod space_mouse;
 #[cfg(target_arch = "wasm32")]
 mod tickets;
@@ -546,6 +550,8 @@ mod web {
         wheel_samples: Rc<std::cell::RefCell<Vec<solidcraft_ui_egui::wheel_hint::WheelSample>>>,
         /// The mouse buttons the browser holds, which egui's are kept to (`mouse_buttons`).
         mouse_buttons: Rc<std::cell::RefCell<crate::mouse_buttons::Tracker>>,
+        /// The canvas's pointer events since the last frame, source and all (`pointer_stream`).
+        pointer_stream: Rc<std::cell::RefCell<solidcraft_ui_egui::input_sources::PointerFrame>>,
         /// The settings this tab wrote or loaded last, and those another tab wrote since (#8644).
         prefs_writer: crate::PrefsWriter,
         prefs_warning: Option<String>,
@@ -1519,7 +1525,7 @@ mod web {
         }
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
             // First, so everything after sees the buttons the browser holds.
-            let taps = crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
+            crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
             // The browser's buttons are already right: a focus move inside the page lets go of none.
             solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(ctx, raw);
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
@@ -1536,7 +1542,9 @@ mod web {
             }
             // Before the app's own hook, which adds the control channel's events.
             self.space_mouse.raw_input_hook(ctx, self.app.preferences.space_mouse_enabled, raw);
-            self.app.raw_input_hook_with_taps(ctx, raw, taps);
+            // The raw pointer stream: Pencil mode and pen clicks read the source from it.
+            let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
+            self.app.raw_input_hook_with_input(ctx, raw, input);
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             self.linked.tick(&mut self.app, ui.ctx());
@@ -1686,6 +1694,7 @@ mod web {
                     canvas,
                     options,
                     Box::new(move |cc| {
+                        solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
@@ -1788,6 +1797,8 @@ mod web {
                             }
                         }
                         let mouse_buttons = crate::mouse_buttons::install(&window, &mouse_canvas, &cc.egui_ctx);
+                        let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
+                        crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
                         let wheel_samples = crate::wheel_samples::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
@@ -1824,6 +1835,7 @@ mod web {
                             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::default(),
                             wheel_samples,
                             mouse_buttons,
+                            pointer_stream,
                             prefs_writer: crate::PrefsWriter::default(),
                             prefs_warning: None,
                             other_tab_prefs,
@@ -1857,6 +1869,9 @@ mod web {
 fn main() {
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    // Each design's work runs with its own "Certify geometry" (tests and the rig, which never
+    // ask, always certify).
+    solidcraft_engine::kernel::rigor::follow_designs();
     // The same wasm runs the Forms compute worker (`compute-worker.js` starts it in a worker): there
     // it answers the page's checks, previews and transforms, with no window, UI or GPU.
     if compute_worker::start() {

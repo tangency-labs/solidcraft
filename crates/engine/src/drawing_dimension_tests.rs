@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::appearance::face_index_at;
 use solidcraft_doc::drawing::dimension::{
@@ -68,6 +69,7 @@ fn boxed() -> Fixture {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         }),
         Arc::new(View {
             id: right,
@@ -78,6 +80,7 @@ fn boxed() -> Fixture {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         }),
     ]);
     d.validate().unwrap();
@@ -130,7 +133,7 @@ impl Fixture {
     /// The box's corner at `p`, by the names of the edges that meet there.
     fn corner(&self, p: [f64; 3]) -> ModelPoint {
         let edges = self.edges_at(p).into_iter().map(|(name, ..)| name).collect();
-        ModelPoint { body: "Box".into(), origin_feature: self.feature, edges, centre: false, path: Vec::new() }
+        ModelPoint { body: "Box".into(), origin_feature: self.feature, edges, centre: false, end_of_first: None, path: Vec::new() }
     }
 
     /// Adds a dimension on `view` (2 decimals, its text centred) and gives its id.
@@ -362,7 +365,8 @@ fn one_piece_of_a_name_is_that_edge() {
     let rim = piece(f.round([40.0, 0.0, 15.0], 6.0));
     let length = f.add(f.front, DimensionKind::Length { edge: top, direction: LinearDirection::Aligned, reading: Reading::True }, None);
     let across = f.add(f.front, radial(&rim, true), None);
-    let centre = ModelPoint { body: rim.body, origin_feature: rim.origin_feature, edges: vec![rim.name], centre: true, path: Vec::new() };
+    let centre =
+        ModelPoint { body: rim.body, origin_feature: rim.origin_feature, edges: vec![rim.name], centre: true, end_of_first: None, path: Vec::new() };
     let up = DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre, direction: LinearDirection::Vertical, reading: Reading::Projected };
     let up = f.add(f.front, up, None);
     for (id, value) in [(length, 80.0), (across, 12.0), (up, 15.0)] {
@@ -493,7 +497,8 @@ fn a_holes_centre_is_found_through_its_rim() {
     run(&mut f.s, "solid.cylinder", json!({"radius": 6, "height": 42, "base": [40, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
     let hole = f.s.doc.features.last().unwrap().name.clone();
     let rim = f.round([40.0, 0.0, 15.0], 6.0);
-    let centre = ModelPoint { body: rim.body, origin_feature: rim.origin_feature, edges: vec![rim.name], centre: true, path: Vec::new() };
+    let centre =
+        ModelPoint { body: rim.body, origin_feature: rim.origin_feature, edges: vec![rim.name], centre: true, end_of_first: None, path: Vec::new() };
     let to_centre = |f: &mut Fixture, direction| {
         let kind = DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre.clone(), direction, reading: Reading::Projected };
         f.add(f.front, kind, None)
@@ -522,8 +527,14 @@ fn a_suppressed_or_failed_feature_is_not_lost() {
     let hole = f.s.doc.features.last().unwrap().name.clone();
     let rim = f.round([40.0, 0.0, 15.0], 6.0);
     let across = f.add(f.front, radial(&rim, true), None);
-    let centre =
-        ModelPoint { body: rim.body.clone(), origin_feature: rim.origin_feature, edges: vec![rim.name.clone()], centre: true, path: Vec::new() };
+    let centre = ModelPoint {
+        body: rim.body.clone(),
+        origin_feature: rim.origin_feature,
+        edges: vec![rim.name.clone()],
+        centre: true,
+        end_of_first: None,
+        path: Vec::new(),
+    };
     let to_centre =
         DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre, direction: LinearDirection::Vertical, reading: Reading::Projected };
     let up = f.add(f.front, to_centre, None);
@@ -702,7 +713,17 @@ fn a_spheres_size_reads_on_its_contour_where_its_faces_are() {
     let kind = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Top) };
     let place = ViewPlace::At([300.0, 230.0]);
     let settings = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
-    f.d.add_views([Arc::new(View { id: top, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None })]);
+    f.d.add_views([Arc::new(View {
+        id: top,
+        sheet,
+        kind,
+        place,
+        settings,
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
+    })]);
     let from_above = f.add(top, sphere(&cap), None);
     let r = f.resolve(from_above);
     assert!(matches!(&r.status, Status::Unmeasurable(why) if why.contains("contour in this view isn't on it")), "{r:?}");
@@ -890,6 +911,7 @@ fn base_view(f: &mut Fixture, direction: ViewDirection, at: [f64; 2]) -> u64 {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     id
 }

@@ -10,10 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::{JointKind, RigidGroup};
-use solidcraft_doc::kernel::{StepImport, StepNode};
-use solidcraft_doc::{FeatureKind, IDENTITY, Mat};
+use solidcraft_doc::kernel::{StepImport, StepMetadata, StepNode};
+use solidcraft_doc::{Document, FeatureKind, IDENTITY, Mat};
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::{EngineError, Result, Session};
 
@@ -25,6 +25,8 @@ const MAX_DEPTH: usize = 32;
 /// A component the import makes below its own.
 struct Slot {
     name: String,
+    /// The product metadata the file gives this slot's product.
+    metadata: StepMetadata,
 }
 
 /// A placement of a slot in another.
@@ -112,7 +114,14 @@ pub(crate) enum Tree<'a> {
 /// bodies are meshes (a KiCad board's substrate next to its copper).
 pub(crate) fn add_step_in_component(s: &mut Session, component: u64, file: &str, step: String, feature_name: &str) -> Result<u64> {
     let imp = solidcraft_kernel::step_import_shared(&step).map_err(|e| EngineError::Other(format!("import: {e}")))?;
-    let kind = FeatureKind::Import { file: file.to_string(), step: step.into(), components: imp.tree.clone(), skip: Vec::new(), records: None };
+    let kind = FeatureKind::Import {
+        file: file.to_string(),
+        step: step.into(),
+        components: imp.tree.clone(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
     let id = s.doc_mut().add_feature(kind, Some(feature_name))?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.component = component;
@@ -154,18 +163,20 @@ impl Plan {
         if plan.bodies.iter().flatten().any(|s| *s >= made) {
             return None;
         }
-        let slots = plan.slots.iter().take(made).map(|n| Slot { name: n.clone() }).collect();
+        let slots = plan.slots.iter().take(made).map(|n| Slot { name: n.clone(), metadata: Default::default() }).collect();
         let bodies = plan.bodies.iter().enumerate().filter_map(|(b, slot)| slot.map(|s| (b, s, IDENTITY))).collect();
         Some(Plan { slots, places, bodies, skip: Vec::new() })
     }
 
-    fn of(imp: &StepImport) -> Plan {
+    /// `selected`: the import reads one body occurrence of the file (`body_index`), so a root it
+    /// keeps is the import's own component only when the file had no other root.
+    fn of(imp: &StepImport, selected: bool) -> Plan {
         let mut plan = Plan::default();
         // One root product is the import's own component; several are components under it.
         // (A root whose solids all failed holds no component.)
         let roots: Vec<&StepNode> = imp.tree.iter().filter(|n| has_bodies(n, 0)).collect();
         let nodes: Vec<&StepNode> = match roots.as_slice() {
-            [root] => root.children.iter().collect(),
+            [root] if !selected || imp.report.single_root => root.children.iter().collect(),
             roots => roots.to_vec(),
         };
         let mut seen: HashMap<u64, usize> = HashMap::new();
@@ -198,7 +209,7 @@ impl Plan {
             return;
         }
         let slot = self.slots.len();
-        self.slots.push(Slot { name: node.name.trim().to_string() });
+        self.slots.push(Slot { name: node.name.trim().to_string(), metadata: node.metadata.clone() });
         seen.insert(key, slot);
         self.places.push(Place { slot, parent, transform: node.transform, name: None });
         for b in &node.bodies {
@@ -400,7 +411,8 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         return false;
     }
     let old_skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
-    let mut new_skip: std::collections::HashSet<u64> = Plan::of(imp).skip.into_iter().collect();
+    let mut new_skip: std::collections::HashSet<u64> =
+        Plan::of(imp, matches!(f.kind, FeatureKind::Import { body_index: Some(_), .. })).skip.into_iter().collect();
     // A flat import (`flatten`) built the later instances a nested one skips: a body only `imp`
     // has is then built too.
     let flat = new_skip.iter().any(|k| matched.by_new.get(*k as usize).copied().flatten().is_some_and(|old| !old_skip.contains(&(old as u64))));
@@ -470,7 +482,8 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
         .iter()
         .enumerate()
         .filter_map(|(i, f)| match &f.kind {
-            FeatureKind::Import { step, components, records, .. }
+            // A selected import keeps the tree and slots of its own read: it is not realigned with a whole one.
+            FeatureKind::Import { step, components, records, body_index: None, .. }
                 if !f.suppressed && !components.is_empty() && (!step.is_empty() || records.is_some()) =>
             {
                 Some(i)
@@ -627,9 +640,17 @@ pub(crate) fn add_in_component(
     layers: &[Option<String>],
     name: &str,
     tree: Tree<'_>,
+    seed_metadata: bool,
 ) -> Result<(u64, Placed)> {
     let (top, top_occ) = new_component(s, name)?;
-    add_into_component(s, top, top_occ, kind, feature_name, body_names, hidden, layers, tree)
+    // A single root product is the import's own component; seed it with the root's metadata.
+    if seed_metadata
+        && let Tree::Step(imp) = &tree
+        && let [root] = imp.tree.as_slice()
+    {
+        seed_component_metadata(s.doc_mut(), top, &root.metadata);
+    }
+    add_into_component(s, top, top_occ, kind, feature_name, body_names, hidden, layers, tree, seed_metadata)
 }
 
 /// [`add_in_component`] into the component `top` that already exists (placed by `top_occ`), empty
@@ -645,10 +666,11 @@ pub(crate) fn add_into_component(
     hidden: &[bool],
     layers: &[Option<String>],
     tree: Tree<'_>,
+    seed_metadata: bool,
 ) -> Result<(u64, Placed)> {
     let (plan, imp, prepared) = match tree {
         Tree::Flat(prepared) => (Plan::default(), None, prepared),
-        Tree::Step(imp) => (Plan::of(imp), Some(imp), None),
+        Tree::Step(imp) => (Plan::of(imp, matches!(kind, FeatureKind::Import { body_index: Some(_), .. })), Some(imp), None),
         // The Import feature builds every body where the file places it, in the import's frame:
         // with nothing to move and nothing skipped, that is the flat import.
         Tree::StepFlat(imp) => (Plan::default(), Some(imp), None),
@@ -667,6 +689,9 @@ pub(crate) fn add_into_component(
             let slot = plan.slots.get(place.slot).ok_or_else(|| EngineError::Other("import: component plan".into()))?;
             let label = if slot.name.is_empty() { None } else { Some(slot.name.as_str()) };
             let comp = s.doc_mut().add_component(label, parent_comp)?;
+            if seed_metadata {
+                seed_component_metadata(s.doc_mut(), comp, &slot.metadata);
+            }
             comps.push(comp);
             let occ = s.doc.occurrence_of(comp).map(|o| o.id).ok_or_else(|| EngineError::Other("import: occurrence".into()))?;
             if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == occ) {
@@ -753,6 +778,34 @@ pub(crate) fn add_into_component(
     put_in_folders(s, id, &layered)?;
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
     Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), rigid_group }))
+}
+
+/// Seed a component with the product metadata the STEP file gave it: SolidCraft's known keys in
+/// `metadata`, and the free properties in `properties` and under `metadata["step.properties"]`.
+fn seed_component_metadata(doc: &mut Document, component: u64, meta: &StepMetadata) {
+    let Some(c) = doc.components.iter_mut().find(|c| c.id == component) else { return };
+    let mut map = serde_json::Map::new();
+    for (key, value) in [
+        ("part_number", &meta.part_number),
+        ("description", &meta.description),
+        ("revision", &meta.revision),
+        ("material", &meta.material),
+        ("finish", &meta.finish),
+    ] {
+        if !value.is_empty() {
+            map.insert(key.to_string(), serde_json::Value::String(value.clone()));
+        }
+    }
+    let mut metadata = solidcraft_doc::Metadata(map);
+    if !meta.properties.is_empty() {
+        let props: serde_json::Map<String, serde_json::Value> =
+            meta.properties.iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect();
+        // The mirror is a namespaced object, so it is limited to 64 KiB; a larger one is left out
+        // and the free properties stay on the component.
+        let _ = metadata.set(solidcraft_doc::metadata::Owner::Component, "step.properties", serde_json::Value::Object(props));
+        c.properties = meta.properties.clone();
+    }
+    c.metadata = metadata;
 }
 
 /// Put each of the feature's bodies named in `layered` into the group its layer names in its
@@ -1044,5 +1097,5 @@ impl Session {
 
 /// Repeated STEP assembly placements omitted by the Import feature.
 pub(crate) fn step_skip(import: &StepImport) -> Vec<u64> {
-    Plan::of(import).skip
+    Plan::of(import, false).skip
 }

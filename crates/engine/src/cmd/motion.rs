@@ -20,7 +20,7 @@ use crate::schema::motion::{
     ContactSetCreated, ContactSetEdited, ContactSetInfo, ContactSets, ContactSwitch, ExplodeCreateParams, ExplodeCreated, ExplodeDeleteParams,
     ExplodeDeleted, ExplodeListParams, ExplodeMoveInfo, ExplodeShowParams, ExplodeShown, ExplodeViews, ExplodedViewInfo, FindLimitsParams,
     FindLimitsResult, MotionListParams, MotionStudies, MotionStudyDeleteParams, MotionStudyDeleted, MotionStudyInfo, MotionStudyKeyInfo,
-    MotionStudyParams, MotionStudySaved,
+    MotionStudyParams, MotionStudySaved, StudyConfigKeyInfo, StudyParamKeyInfo, parse_study_configs, parse_study_params, parse_study_segments,
 };
 use crate::schema::motion_animation::{AnimationExported, ExportAnimationParams};
 use crate::schema::motion_play::{
@@ -36,7 +36,7 @@ const KEEP_TRACE_CONTRACT: TypedContract<KeepTraceParams> = TypedContract::new()
 const EDIT_TRACE_CONTRACT: TypedContract<EditTraceParams> = TypedContract::new();
 
 #[path = "motion_analysis.rs"]
-mod analysis;
+pub(in crate::cmd) mod analysis;
 pub(crate) use analysis::part_place;
 #[path = "motion_animation.rs"]
 mod animation;
@@ -44,6 +44,8 @@ mod animation;
 pub(crate) mod associative;
 #[path = "contact_sweep.rs"]
 pub(crate) mod contact_sweep;
+#[path = "route_check.rs"]
+mod route_check;
 #[path = "motion_sweep.rs"]
 mod sweep;
 
@@ -122,8 +124,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&STUDY_CONTRACT)
         .output(output_schema_for::<MotionStudySaved>)
         .params(
-            "name?; study? (edit an existing one); steps? (timeline length, default 100); keys: [{joint, index?, points: [[step, value], …], expressions?}] \
-         (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change)",
+            "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
+         (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
+         configs?: [{step, config}] (step-keyed configuration switches); params?: [{step, name, value}] (step-keyed parameter overrides) \
+         → study, name, steps, keys, warnings?: [string] (one for each key that asks a joint value for more than its limits allow: motion.play holds the value at the limit)",
         ),
     CommandSpec::new("motion.play", "Play Motion Study", crate::checked!("motion.play", play))
         .icon("play")
@@ -210,6 +214,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FIND_LIMITS_CONTRACT)
         .output(output_schema_for::<FindLimitsResult>)
         .params(sweep::FIND_LIMITS_DOC),
+    CommandSpec::new("route.check", "Route Check", crate::checked!("route.check", route_check::check))
+        .icon("trace")
+        .noundo()
+        .contract(&TypedContract::<crate::schema::route_check::RouteCheckParams>::new())
+        .output(output_schema_for::<crate::schema::route_check::RouteChecked>)
+        .params(route_check::DOC),
     CommandSpec::new("motion.list", "List Motion Studies", crate::checked!("motion.list", list_studies))
         .icon("list")
         .noundo()
@@ -228,7 +238,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EXPLODE_CREATE_CONTRACT)
         .output(output_schema_for::<ExplodeCreated>)
         .params(
-            "name?; scale? (automatic: each occurrence pushed away from the assembly's centre by scale × its offset, default 1); \
+            "name?; scale? (automatic: occupied sibling groups pushed away from their mean centre by scale × their offset, default 1); \
              moves?: [{occurrence, translate: [x,y,z]}] (instead of automatic)",
         ),
     CommandSpec::new("explode.show", "Show Exploded View", crate::checked!("explode.show", explode_show))
@@ -1015,6 +1025,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 let src = if v.is_string() { v } else { expr_v.unwrap_or(v) };
                 raw_points.push((st, value(s, src, kind.is_angle(index), cmd)?, super::joints::typed(Some(src))));
             }
+            let (easings, curves) = parse_study_segments(k, raw_points.len().saturating_sub(1)).map_err(|e| bad(cmd, e))?;
             raw_points.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut points = Vec::with_capacity(raw_points.len());
             let mut exprs = Vec::with_capacity(raw_points.len());
@@ -1022,10 +1033,74 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 points.push((st, val));
                 exprs.push(expr);
             }
-            let mut key = StudyKey { joint, index, points, exprs };
+            let mut key = StudyKey { joint, index, points, exprs, easings, curves };
             key.normalize_exprs();
             keys.push(key);
         }
+    }
+    // Keys that ask for a value beyond its joint's limits: motion.play holds the value at the limit (#24243).
+    let warnings = study_limit_warnings(s, &keys);
+    let configs = match p.get("configs") {
+        Some(v) => {
+            let items = v.as_array().ok_or_else(|| bad(cmd, "`configs` must be a list"))?;
+            let parsed = parse_study_configs(items).map_err(|e| bad(cmd, e))?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    let param_keys = match p.get("params") {
+        Some(v) => {
+            let items = v.as_array().ok_or_else(|| bad(cmd, "`params` must be a list"))?;
+            let parsed = parse_study_params(items).map_err(|e| bad(cmd, e))?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    let total_steps = steps.or_else(|| existing.and_then(|i| s.doc.assembly.studies.get(i).map(|m| m.steps))).unwrap_or(100);
+    if let Some(cs) = &configs {
+        for c in cs {
+            if c.step > total_steps {
+                return Err(bad(cmd, format!("configuration key step {} exceeds study steps ({total_steps})", c.step)));
+            }
+            if s.doc.configs.row(solidcraft_doc::config::RowKey::Name(&c.config)).is_none() {
+                return Err(bad(cmd, format!("no configuration `{}`", c.config)));
+            }
+        }
+    }
+    if let Some(ps) = &param_keys {
+        for pk in ps {
+            if pk.step > total_steps {
+                return Err(bad(cmd, format!("parameter key step {} exceeds study steps ({total_steps})", pk.step)));
+            }
+        }
+    }
+    let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
+    let eff_configs = configs.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.configs.as_slice())).to_vec();
+    let eff_params = param_keys.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.params.as_slice())).to_vec();
+    let eff_keys = if p.get("keys").is_some() { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
+    let preview_study = MotionStudy {
+        id: 0,
+        name: str_(p, "name").map(str::to_string).or_else(|| cur_study.map(|m| m.name.clone())).unwrap_or_else(|| "study".into()),
+        steps: total_steps,
+        keys: eff_keys,
+        configs: eff_configs,
+        params: eff_params,
+    };
+    if configs.is_some() || param_keys.is_some() {
+        let check_steps: BTreeSet<u32> = preview_study.configs.iter().map(|c| c.step).chain(preview_study.params.iter().map(|p| p.step)).collect();
+        for st in check_steps {
+            let mut trial = s.doc.as_ref().clone();
+            if let Some(cfg) = preview_study.active_config_at(f64::from(st)) {
+                trial.apply_configuration(solidcraft_doc::config::RowKey::Name(cfg)).map_err(|e| bad(cmd, e.to_string()))?;
+            }
+            let active = preview_study.active_params_at(f64::from(st));
+            if !active.is_empty() {
+                trial.change_params_atomic(&active).map_err(|e| bad(cmd, e.to_string()))?;
+            }
+        }
+    }
+    if let Some(err) = solidcraft_doc::motion::study_curve_errors_keyed(&s.doc, &preview_study).into_iter().next() {
+        return Err(bad(cmd, err));
     }
     let doc = s.doc_mut();
     let id = match existing {
@@ -1042,6 +1117,12 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if p.get("keys").is_some() {
                 m.keys = keys;
             }
+            if let Some(cs) = configs {
+                m.configs = cs;
+            }
+            if let Some(ps) = param_keys {
+                m.params = ps;
+            }
             if let Some(n) = str_(p, "name").filter(|n| !n.trim().is_empty()) {
                 m.name = n.to_string();
             }
@@ -1056,28 +1137,85 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 name: str_(p, "name").map(str::to_string).unwrap_or_else(|| free_name("Motion Study", a.studies.iter().map(|m| m.name.as_str()))),
                 steps: steps.unwrap_or(100),
                 keys,
+                configs: configs.unwrap_or_default(),
+                params: param_keys.unwrap_or_default(),
             };
             a.studies.push(m.clone());
             m
         }
     };
-    typed_reply(cmd, MotionStudySaved { study: out.id, name: out.name, steps: out.steps, keys: out.keys.len(), param_warnings: Vec::new() })
+    typed_reply(cmd, MotionStudySaved { study: out.id, name: out.name, steps: out.steps, keys: out.keys.len(), warnings, param_warnings: Vec::new() })
 }
 
-/// Resolves any parametric expressions in `m` against `s`'s current parameters.
+/// One warning for each key of a study that asks a joint value for more than its limits allow:
+/// how many of its points do, and the worst. (The values a key holds are radians and mm.)
+fn study_limit_warnings(s: &Session, keys: &[StudyKey]) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in keys {
+        let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == key.joint) else { continue };
+        let mut worst: Option<(f64, f64, super::limit_warnings::Beyond)> = None;
+        let mut count = 0;
+        for (step, value) in &key.points {
+            let Some(past) = super::limit_warnings::beyond(joint, key.index, *value) else { continue };
+            count += 1;
+            let excess = (past.requested - past.limit).abs();
+            if worst.as_ref().is_none_or(|(_, e, _)| excess > *e) {
+                worst = Some((*step, excess, past));
+            }
+        }
+        if let Some((step, _, past)) = worst {
+            out.push(format!(
+                "key on joint `{}` ({}): {count} of its {} points ask for a value beyond the joint's limits, the furthest at step {step}: {}; motion.play holds the value at the limit",
+                joint.name,
+                past.name,
+                key.points.len(),
+                past.phrase()
+            ));
+        }
+    }
+    out
+}
+
+/// Resolves any parametric expressions in `m` against `s`'s current parameters and validates
+/// any segment curve formulas when `m` has no model keyframes (model-keyed studies validate each
+/// curve segment in its keyed state on save and at runtime).
 pub(crate) fn resolve_study(s: &Session, m: &MotionStudy, cmd: &str) -> Result<MotionStudy> {
-    if !m.keys.iter().any(StudyKey::has_exprs) {
+    let has_exprs = m.keys.iter().any(StudyKey::has_exprs);
+    let has_curves = m.keys.iter().any(StudyKey::has_curves);
+    if !has_exprs && (!has_curves || m.has_model_keys()) {
         return Ok(m.clone());
     }
     let params = joints::Params::new(&s.doc);
-    solidcraft_doc::motion::expressed_study(&params, &s.doc, m).map_err(|e| bad(cmd, e.to_string()))
+    let resolved =
+        if has_exprs { solidcraft_doc::motion::expressed_study(&params, &s.doc, m).map_err(|e| bad(cmd, e.to_string()))? } else { m.clone() };
+    if has_curves
+        && !m.has_model_keys()
+        && let Some(err) = solidcraft_doc::motion::study_curve_errors(&params, &s.doc, &resolved).into_iter().next()
+    {
+        return Err(bad(cmd, err));
+    }
+    Ok(resolved)
 }
 
 /// Joint values of a study at a step: (joint, full value vector).
-pub(crate) fn values_at(s: &Session, m: &MotionStudy, step: f64) -> Vec<(u64, Vec<f64>)> {
+pub(crate) fn values_at(s: &Session, m: &MotionStudy, step: f64, cmd: &str) -> Result<Vec<(u64, Vec<f64>)>> {
+    let params = m.keys.iter().any(StudyKey::has_curves).then(|| joints::Params::new(&s.doc));
     let mut out: Vec<(u64, Vec<f64>)> = Vec::new();
     for k in &m.keys {
-        let Some(v) = k.value_at(step) else { continue };
+        let v = match params.as_ref() {
+            Some(params) if k.has_curves() => {
+                let joint = s.doc.assembly.joints.iter().find(|j| j.id == k.joint);
+                let kind = if joint.is_some_and(|j| j.kind.is_angle(k.index)) {
+                    solidcraft_doc::expr::Kind::Angle
+                } else {
+                    solidcraft_doc::expr::Kind::Length
+                };
+                let jname = joint.map_or("?", |j| j.name.as_str());
+                k.value_at_with(step, params, kind, &m.name, jname).map_err(|e| bad(cmd, e.to_string()))?.or_else(|| k.value_at(step))
+            }
+            _ => k.value_at(step),
+        };
+        let Some(v) = v else { continue };
         let pos = match out.iter().position(|(j, _)| *j == k.joint) {
             Some(i) => i,
             None => {
@@ -1095,7 +1233,7 @@ pub(crate) fn values_at(s: &Session, m: &MotionStudy, step: f64) -> Vec<(u64, Ve
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The values a study keys: (joint, index).
@@ -1161,14 +1299,111 @@ fn drive_report(cmd: &str, out: Value) -> Result<DriveReport> {
     serde_json::from_value(out).map_err(|e| bad(cmd, e.to_string()))
 }
 
+pub(crate) fn apply_study_model_step(t: &mut Session, study: &MotionStudy, step: f64, cmd: &str) -> Result<()> {
+    let failing_before: BTreeMap<u64, String> = t.model.results.iter().filter_map(|r| Some((r.id, r.error.clone()?))).collect();
+    if let Some(cfg) = study.active_config_at(step) {
+        crate::cmd::config::put_row(t, solidcraft_doc::config::RowKey::Name(cfg), cmd)?;
+    }
+    let active_params = study.active_params_at(step);
+    if !active_params.is_empty() {
+        let solved_before = t.solved_sketches();
+        t.doc_mut().change_params_atomic(&active_params).map_err(|e| bad(cmd, e.to_string()))?;
+        t.settle_value_edit_with_joints(&solved_before)?;
+    }
+    let new_errors: Vec<String> = t
+        .model
+        .results
+        .iter()
+        .filter_map(|r| r.error.as_ref().filter(|err| failing_before.get(&r.id) != Some(*err)).map(|err| format!("{}: {err}", r.name)))
+        .collect();
+    if !new_errors.is_empty() {
+        return Err(bad(cmd, format!("motion study `{}` failed to rebuild: {}", study.name, new_errors.join("; "))));
+    }
+    Ok(())
+}
+
+/// Applies step-keyed configuration switches and parameter overrides incrementally on a scratch session,
+/// avoiding unnecessary model rebuilds between keyframes.
+pub(crate) struct StudyModelApplier {
+    base_doc: std::sync::Arc<solidcraft_doc::Document>,
+    base_model: solidcraft_doc::Model,
+    last: (Option<String>, Vec<(String, String)>),
+    sample_seen: bool,
+}
+
+impl StudyModelApplier {
+    pub(crate) fn new(s: &Session) -> Self {
+        Self { base_doc: s.doc.clone(), base_model: s.model.clone(), last: (None, Vec::new()), sample_seen: false }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last = (None, Vec::new());
+        self.sample_seen = false;
+    }
+
+    pub(crate) fn apply(&mut self, t: &mut Session, study: &MotionStudy, step: f64, cmd: &str) -> Result<bool> {
+        let had_prior = self.sample_seen;
+        self.sample_seen = true;
+        if !study.has_model_keys() {
+            return Ok(false);
+        }
+        let desired = (study.active_config_at(step).map(str::to_string), study.active_params_at(step));
+        if desired == self.last {
+            return Ok(false);
+        }
+        let prev_joints: Vec<(u64, Vec<f64>)> = if had_prior {
+            t.doc.assembly.joints.iter().filter(|j| j.kind != JointKind::Rigid).map(|j| (j.id, j.values.clone())).collect()
+        } else {
+            Vec::new()
+        };
+        t.doc = self.base_doc.clone();
+        t.model = self.base_model.clone();
+        t.clear_pending_moves();
+        apply_study_model_step(t, study, step, cmd)?;
+        if !prev_joints.is_empty() {
+            let restore_want: Vec<(u64, Vec<f64>)> = prev_joints
+                .into_iter()
+                .filter(|(id, vals)| !vals.is_empty() && t.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind != JointKind::Rigid))
+                .collect();
+            if !restore_want.is_empty() {
+                let restore_given: BTreeSet<(u64, usize)> =
+                    restore_want.iter().flat_map(|(id, vals)| (0..vals.len()).map(move |idx| (*id, idx))).collect();
+                let contact_before = t.doc.assembly.contact_enabled;
+                if contact_before {
+                    t.doc_mut().assembly.contact_enabled = false;
+                }
+                let res = drive_with_contact(t, &restore_want, &restore_given);
+                if contact_before {
+                    t.doc_mut().assembly.contact_enabled = true;
+                }
+                res?;
+            }
+        }
+        self.last = desired;
+        Ok(true)
+    }
+}
+
 fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.play";
     let i = study_index(s, p, cmd)?;
-    let m = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
-    let m = resolve_study(s, &m, cmd)?;
+    let raw = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
     let step = p.get("step").and_then(Value::as_f64).filter(|x| x.is_finite()).ok_or_else(|| bad(cmd, "`step` must be a number"))?;
-    let want = values_at(s, &m, step.clamp(0.0, f64::from(m.steps)));
-    let given = keyed(&m);
+    let clamped = step.clamp(0.0, f64::from(raw.steps));
+    let before = positions(s);
+    let model_keyed = raw.has_model_keys();
+    let prev_state = if model_keyed {
+        let prev = (s.doc.clone(), s.model.clone());
+        let (base_doc, base_model) = match &s.study_model_baseline {
+            Some(b) if b.study_id == raw.id && std::sync::Arc::ptr_eq(&s.doc, &b.after_doc) => (b.base_doc.clone(), b.base_model.clone()),
+            _ => (s.doc.clone(), s.model.clone()),
+        };
+        s.doc = base_doc.clone();
+        s.model = base_model.clone();
+        Some((prev.0, prev.1, base_doc, base_model))
+    } else {
+        None
+    };
     let before_vals: Vec<(u64, Vec<f64>, Vec<Option<String>>)> = s
         .doc
         .assembly
@@ -1177,19 +1412,38 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|j| j.kind != JointKind::Rigid && (j.captured.is_none() || j.base_values.is_none()))
         .map(|j| (j.id, j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len())))
         .collect();
-    let before = positions(s);
-    let driven_exprs: Vec<(u64, usize)> = given.iter().copied().filter(|(id, idx)| want.iter().any(|(w, q)| *w == *id && *idx < q.len())).collect();
-    if !driven_exprs.is_empty()
-        && s.doc.assembly.joints.iter().any(|j| driven_exprs.iter().any(|&(id, idx)| id == j.id && j.exprs.value(idx).is_some()))
-    {
-        let doc = s.doc_mut();
-        for (id, idx) in driven_exprs {
-            if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
-                j.exprs.set_value(idx, None);
+    let run_play = (|| -> Result<(MotionStudy, Value, joints::Solution)> {
+        if model_keyed {
+            apply_study_model_step(s, &raw, clamped, cmd)?;
+        }
+        let m = resolve_study(s, &raw, cmd)?;
+        let want = values_at(s, &m, clamped, cmd)?;
+        let given = keyed(&m);
+        let driven_exprs: Vec<(u64, usize)> =
+            given.iter().copied().filter(|(id, idx)| want.iter().any(|(w, q)| *w == *id && *idx < q.len())).collect();
+        if !driven_exprs.is_empty()
+            && s.doc.assembly.joints.iter().any(|j| driven_exprs.iter().any(|&(id, idx)| id == j.id && j.exprs.value(idx).is_some()))
+        {
+            let doc = s.doc_mut();
+            for (id, idx) in driven_exprs {
+                if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+                    j.exprs.set_value(idx, None);
+                }
             }
         }
-    }
-    let (out, sol) = drive_with_contact(s, &want, &given)?;
+        let (out, sol) = drive_with_contact(s, &want, &given)?;
+        Ok((m, out, sol))
+    })();
+    let (m, out, sol) = match run_play {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some((prev_doc, prev_model, ..)) = prev_state {
+                s.doc = prev_doc;
+                s.model = prev_model;
+            }
+            return Err(e);
+        }
+    };
     let mut pending = std::mem::take(&mut s.pending_joint_bases);
     for (jid, old_vals, old_exprs) in before_vals {
         if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == jid) {
@@ -1201,6 +1455,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.pending_joint_bases = pending;
+    if let Some((_, _, base_doc, base_model)) = prev_state {
+        s.study_model_baseline = Some(crate::StudyModelBaseline { study_id: raw.id, base_doc, base_model, after_doc: s.doc.clone() });
+    }
     let drive = drive_report(cmd, out)?;
     let after = positions(s);
     let moved: Vec<&(String, Mat)> = moved(&before, &after).collect();
@@ -1222,18 +1479,23 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.export";
     let i = study_index(s, p, cmd)?;
-    let m = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
-    let m = resolve_study(s, &m, cmd)?;
+    let raw = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let mut m = if raw.has_model_keys() { raw.clone() } else { resolve_study(s, &raw, cmd)? };
     let samples = match p.get("samples") {
         Some(v) => v.as_f64().filter(|n| n.is_finite() && *n >= 2.0 && *n <= 10_000.0).ok_or_else(|| bad(cmd, "`samples` must be 2…10000"))? as usize,
-        None => (m.steps as usize + 1).min(10_000),
+        None => (raw.steps as usize + 1).min(10_000),
     };
     // On a copy: the design stays as it is.
     let mut t = s.scratch();
+    let mut applier = StudyModelApplier::new(&t);
     let mut rows = Vec::new();
     for k in 0..samples {
-        let step = f64::from(m.steps) * k as f64 / (samples - 1) as f64;
-        let want = values_at(&t, &m, step);
+        let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
+        let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
+        if raw.has_model_keys() && (k == 0 || rebuilt) {
+            m = resolve_study(&t, &raw, cmd)?;
+        }
+        let want = values_at(&t, &m, step, cmd)?;
         let (r, _) = drive_with_contact(&mut t, &want, &keyed(&m))?;
         let r = drive_report(cmd, r)?;
         rows.push(StudySample {
@@ -1290,8 +1552,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// point of its spline.
 const MAX_TRACE: usize = solidcraft_sketch::MAX_FIT_POINTS;
 
-/// The joint values a trace drives to at sample `k` of `n`.
-type Plan = Box<dyn Fn(&Session, usize, usize) -> Vec<(u64, Vec<f64>)>>;
+/// The joint values a trace drives to at sample `k` of `n`, applying any study config or
+/// parameter keyframes along the scratch session.
+type Plan = Box<dyn FnMut(&mut Session, usize, usize) -> Result<Vec<(u64, Vec<f64>)>>>;
 
 /// The point `p` names (`occurrence` and `point`): the occurrence path placing it and the point
 /// in that placement's frame. The occurrence is an occurrence path through nested sub-assemblies
@@ -1336,12 +1599,12 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
     // captured yet) are not where the joints are solved.
     t.clear_pending_moves();
     let world = |t: &Session| path_world(t, &path, cmd);
-    let (default, given, plan) = motion_plan(s, p, cmd)?;
+    let (default, given, mut plan) = motion_plan(s, p, cmd)?;
     let n = sample_count(p, default.min(MAX_TRACE), MAX_TRACE, cmd)?;
     let mut points = Vec::new();
     let mut stop = (None, Value::Null, Value::Null);
     for k in 0..n {
-        let want = plan(&t, k, n);
+        let want = plan(&mut t, k, n)?;
         let (r, _) = drive_with_contact(&mut t, &want, &given)?;
         points.push(solidcraft_doc::apply_point(&world(&t)?, local));
         if r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() {
@@ -1375,10 +1638,27 @@ fn motion_plan(s: &Session, p: &Value, cmd: &str) -> Result<(usize, BTreeSet<(u6
     Ok(match (p.get("study"), p.get("joint")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `study` or `joint`, not both")),
         (Some(_), None) => {
-            let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
-            let m = resolve_study(s, &m, cmd)?;
-            let n = (m.steps as usize).saturating_add(1);
-            (n, keyed(&m), Box::new(move |t, k, n| values_at(t, &m, f64::from(m.steps) * k as f64 / (n - 1) as f64)))
+            let raw = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+            let mut m = if raw.has_model_keys() { raw.clone() } else { resolve_study(s, &raw, cmd)? };
+            let n = (raw.steps as usize).saturating_add(1);
+            let given = keyed(&m);
+            let mut applier = StudyModelApplier::new(s);
+            let cmd_name = cmd.to_string();
+            (
+                n,
+                given,
+                Box::new(move |t, k, n| {
+                    let step = f64::from(raw.steps) * k as f64 / (n - 1) as f64;
+                    if k == 0 {
+                        applier.reset();
+                    }
+                    let rebuilt = applier.apply(t, &raw, step, &cmd_name)?;
+                    if raw.has_model_keys() && (k == 0 || rebuilt) {
+                        m = resolve_study(t, &raw, &cmd_name)?;
+                    }
+                    values_at(t, &m, step, &cmd_name)
+                }),
+            )
         }
         (None, Some(j)) => {
             let id = joint_id(s, Some(j), cmd)?;
@@ -1406,7 +1686,7 @@ fn motion_plan(s: &Session, p: &Value, cmd: &str) -> Result<(usize, BTreeSet<(u6
                 if let Some(x) = q.get_mut(index) {
                     *x = from + (to - from) * k as f64 / (n - 1) as f64;
                 }
-                vec![(id, q)]
+                Ok(vec![(id, q)])
             });
             (100, BTreeSet::from([(id, index)]), plan)
         }
@@ -1500,7 +1780,7 @@ fn list_studies(s: &mut Session, _p: &Value) -> Result<Value> {
 /// so a listed study can be fed back to `motion.study` unchanged.
 fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
     let params = joints::Params::new(&s.doc);
-    let mut errors = Vec::new();
+    let mut errors = solidcraft_doc::motion::study_curve_errors_keyed(&s.doc, m);
     let keys = m
         .keys
         .iter()
@@ -1510,6 +1790,9 @@ fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
             let (pts, key_errors) = solidcraft_doc::motion::expressed_key_points_lenient(&params, &m.name, k, joint);
             errors.extend(key_errors);
             let expressions = if k.has_exprs() { (0..pts.len()).map(|i| k.expr(i).map(str::to_string)).collect() } else { Vec::new() };
+            let segs = pts.len().saturating_sub(1);
+            let easings = if k.has_non_linear_easings() { (0..segs).map(|i| k.easing(i)).collect() } else { Vec::new() };
+            let curves = if k.has_curves() { (0..segs).map(|i| k.curve(i).map(str::to_string)).collect() } else { Vec::new() };
             MotionStudyKeyInfo {
                 joint: k.joint,
                 joint_name: joint.map(|j| j.name.clone()).unwrap_or_else(|| k.joint.to_string()),
@@ -1517,10 +1800,36 @@ fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
                 unit: if angle { "deg" } else { "mm" }.into(),
                 points: pts.into_iter().map(|(step, v)| [step, if angle { v.to_degrees() } else { v }]).collect(),
                 expressions,
+                easings,
+                curves,
             }
         })
         .collect();
-    MotionStudyInfo { id: m.id, name: m.name.clone(), steps: m.steps, keys, errors }
+    for c in &m.configs {
+        if s.doc.configs.row(solidcraft_doc::config::RowKey::Name(&c.config)).is_none() {
+            errors.push(format!("motion study {}: missing configuration `{}`", m.name, c.config));
+        }
+    }
+    let check_steps: BTreeSet<u32> = m.configs.iter().map(|c| c.step).chain(m.params.iter().map(|p| p.step)).collect();
+    for st in check_steps {
+        let mut trial = s.doc.as_ref().clone();
+        if let Some(cfg) = m.active_config_at(f64::from(st))
+            && trial.configs.row(solidcraft_doc::config::RowKey::Name(cfg)).is_some()
+            && let Err(err) = trial.apply_configuration(solidcraft_doc::config::RowKey::Name(cfg))
+        {
+            errors.push(format!("motion study {}: step {st}: {err}", m.name));
+            continue;
+        }
+        let active = m.active_params_at(f64::from(st));
+        if !active.is_empty()
+            && let Err(err) = trial.change_params_atomic(&active)
+        {
+            errors.push(format!("motion study {}: step {st}: {err}", m.name));
+        }
+    }
+    let configs = m.configs.iter().map(|c| StudyConfigKeyInfo { step: c.step, config: c.config.clone() }).collect();
+    let params = m.params.iter().map(|p| StudyParamKeyInfo { step: p.step, name: p.name.clone(), value: p.value.clone() }).collect();
+    MotionStudyInfo { id: m.id, name: m.name.clone(), steps: m.steps, keys, configs, params, errors }
 }
 
 fn delete_study(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1559,22 +1868,26 @@ fn view_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
     .ok_or_else(|| bad(cmd, format!("no exploded view `{key}`")))
 }
 
-/// World centre of each top-level occurrence's bodies.
+/// World centres of the first occupied sibling groups, looking inside a single enclosing
+/// occurrence if all the bodies are in that occurrence.
 fn centres(s: &Session) -> Vec<(u64, Vec3)> {
-    let bodies = placed(s);
-    let mut out = Vec::new();
-    for o in s.doc.occurrences.iter().filter(|o| o.parent == 0) {
-        let mut bounds = Aabb3::EMPTY;
-        for (_, b) in bodies.iter().filter(|(path, _)| path.first() == Some(&o.id)) {
-            if let Ok(bb) = b.exact_bounds() {
-                bounds = bounds.union(&bb);
-            }
-        }
-        if !bounds.is_empty() {
-            out.push((o.id, bounds.center()));
+    let bodies: Vec<_> = placed(s)
+        .into_iter()
+        .filter_map(|(path, body)| {
+            let bounds = body.exact_bounds().ok()?;
+            (!path.is_empty() && !bounds.is_empty()).then_some((path, bounds))
+        })
+        .collect();
+    let Some((first, _)) = bodies.first() else { return Vec::new() };
+    let depth = first.iter().enumerate().take_while(|(i, id)| bodies.iter().all(|(path, _)| path.get(*i) == Some(*id))).count();
+    let mut groups = BTreeMap::<u64, Aabb3>::new();
+    for (path, bounds) in bodies {
+        if let Some(id) = path.get(depth) {
+            let group = groups.entry(*id).or_insert(Aabb3::EMPTY);
+            *group = group.union(&bounds);
         }
     }
-    out
+    s.doc.occurrences.iter().filter_map(|o| groups.get(&o.id).map(|bounds| (o.id, bounds.center()))).collect()
 }
 
 /// The unit moves for an automatic exploded view, prepared once for an interactive preview.
@@ -1591,8 +1904,7 @@ impl Session {
         let created = scratch.execute("explode.create", &json!({}))?;
         let index = view_index(&scratch, &created, "explode.show")?;
         let view = scratch.doc.assembly.exploded.get(index).ok_or_else(|| bad("explode.show", "view"))?;
-        let placed: BTreeMap<u64, Mat> = scratch.doc.occurrences.iter().filter(|o| o.parent == 0).map(|o| (o.id, o.transform)).collect();
-        let moves = view.moves.iter().filter_map(|(o, t)| Some((*o, *placed.get(o)?, *t))).collect();
+        let moves = explode_moves_with_limit(&scratch, view, f64::INFINITY);
         Ok(AutomaticExplode { moves })
     }
 }
@@ -1642,7 +1954,7 @@ fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let c = centres(s);
             if c.len() < 2 {
-                return Err(bad(cmd, "an exploded view needs two or more occurrences"));
+                return Err(bad(cmd, "an automatic exploded view needs at least two occupied sibling groups to separate"));
             }
             let mid = c.iter().fold(Vec3::ZERO, |a, (_, p)| a + *p) * (1.0 / c.len() as f64);
             c.iter().map(|(o, p)| (*o, (*p - mid) * scale)).collect()
@@ -1698,10 +2010,14 @@ pub(crate) fn shows_exploded_view(s: &Session) -> bool {
 /// placed more than once shares its parts' placements, so there a part moves the way given in
 /// the component's first placement ([`solidcraft_doc::joints::occurrence_world`]).
 pub(crate) fn explode_moves(s: &Session, v: &ExplodedView) -> Vec<(u64, Mat, Vec3)> {
+    explode_moves_with_limit(s, v, MAX_EXPLODE_TRANSLATION)
+}
+
+fn explode_moves_with_limit(s: &Session, v: &ExplodedView, limit: f64) -> Vec<(u64, Mat, Vec3)> {
     let placed: std::collections::BTreeMap<u64, (Mat, u64)> = s.doc.occurrences.iter().map(|o| (o.id, (o.transform, o.parent))).collect();
     v.moves
         .iter()
-        .filter(|(_, t)| t.len() < MAX_EXPLODE_TRANSLATION)
+        .filter(|(_, t)| t.len() < limit)
         .filter_map(|(o, t)| {
             let (transform, parent) = *placed.get(o)?;
             let Some(frame) = (parent != 0).then(|| s.doc.occurrence_of(parent)).flatten() else {

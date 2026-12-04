@@ -1,12 +1,12 @@
 //! The flat of a sheet made from surfaces (#6748). The sheet, its panels on their surfaces where
 //! they lie folded and the joints between them, is the master; its flat is derived from it by
-//! `solidcraft_develop::develop`. Here are the pieces the development lays out (each placed panel
+//! `solidcraft_feature_sheet_metal::develop`. Here are the pieces the development lays out (each placed panel
 //! less its trims, the bend zones, and the tabs cuts leave), and the planar booleans they are cut
 //! and joined by. The flat pattern is made of these pieces, and the folded solid of the same
 //! pieces carried back onto the panels' surfaces, edge for edge.
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_develop::{Development, Zone, crossings, overlap_across, shared_edge_ways, zone_middle, zones_cross};
+use solidcraft_feature_sheet_metal::{Development, Zone, crossings, overlap_across, shared_edge_ways, zone_middle, zones_cross};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 use solidcraft_kernel::BoolOp;
@@ -72,7 +72,7 @@ impl RegionOrigins {
     }
 
     /// Follow a development's own recorded parent segment or the source of a generated rip.
-    fn developed(flat: &solidcraft_develop::FlatPanel, own: Option<&Self>, rips: &[Option<ConvertedEdge>], work: &mut FlatWork) -> Self {
+    fn developed(flat: &solidcraft_feature_sheet_metal::FlatPanel, own: Option<&Self>, rips: &[Option<ConvertedEdge>], work: &mut FlatWork) -> Self {
         let cost = (|| {
             let mut count = 0usize;
             for lp in std::iter::once(&flat.region.outer).chain(&flat.region.holes) {
@@ -89,10 +89,10 @@ impl RegionOrigins {
                 .iter()
                 .enumerate()
                 .map(|(si, _)| match flat.origins.get(li).and_then(|l| l.get(si)) {
-                    Some(solidcraft_develop::EdgeFrom::Own(k)) => {
+                    Some(solidcraft_feature_sheet_metal::EdgeFrom::Own(k)) => {
                         split_sources(own.and_then(|o| o.loop_at(li)).and_then(|l| l.get(*k)).unwrap_or(&None))
                     }
-                    Some(solidcraft_develop::EdgeFrom::Rip(j)) => rips.get(*j).copied().flatten().map(|e| vec![e]),
+                    Some(solidcraft_feature_sheet_metal::EdgeFrom::Rip(j)) => rips.get(*j).copied().flatten().map(|e| vec![e]),
                     None => None,
                 })
                 .collect::<Vec<_>>()
@@ -327,7 +327,8 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
             None => late.push(c),
         }
     }
-    Ok(halved(sort_zones(dev, cut_from(out, &late, work)?)?, work))
+    let cut = cut_from(out, &late, work)?;
+    Ok(halved(sort_zones(dev, cut, work)?, work))
 }
 
 /// The pieces with each arc of more than three quarters of a turn (a hole's whole circle) halved
@@ -482,25 +483,100 @@ fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// its panels' tangent lines bends with the zone; one that runs along only one is a tab of that
 /// panel. A piece that runs along neither is refused. A zone left with nothing that bends (cuts
 /// part the sheet there) leaves its panels as pieces of their own, each where the bend held it.
-fn sort_zones(dev: &Development, pieces: Pieces) -> Result<Pieces> {
-    let mut out = Vec::with_capacity(pieces.geometry.len());
-    for (piece, region) in pieces.geometry {
-        let Piece::Zone(z) = piece else {
-            out.push((piece, region));
+///
+/// A tab that runs along its panel's line only beside that panel's material, sharing no edge
+/// with it, holds no more than what the rest of the flat leaves it. Such a tab is where the
+/// zone's reach runs on past a cut: a fold of a tab between slanted slits takes a zone as wide as
+/// the tab where the tab is widest, so its corners lie past the slits, on the plate, or on the
+/// zone of the next tab where that is folded too (a collar's corner). What the panels and the
+/// other bends' zones hold there is theirs; what they leave (where the other panel's trim stops
+/// it short of the zone) stays flat with the zone's other panel. Before, these corners rode up
+/// with the folded tab, loose beside it (#24259).
+fn sort_zones(dev: &Development, pieces: Pieces, work: &mut FlatWork) -> Result<Pieces> {
+    /// What a piece of the flat is, once sorted: anything but a tab as it is, or a tab of zone
+    /// `z` riding with panel `rides`, `other` the zone's other panel.
+    enum Kind {
+        Is(Piece),
+        Tab { z: usize, rides: usize, other: usize },
+    }
+    let Regions { geometry, origins } = pieces;
+    let mut kinds = Vec::with_capacity(geometry.len());
+    for (piece, region) in &geometry {
+        let Piece::Zone(z) = *piece else {
+            kinds.push(Kind::Is(*piece));
             continue;
         };
         let zone = dev.zones.get(z).ok_or_else(|| DocError::Invalid(format!("the flat has no bend {}", z + 1)))?;
-        let sorted = match (along(&region, zone.near), along(&region, zone.far)) {
-            (true, true) => Piece::Zone(z),
-            (true, false) => Piece::Tab(z, zone.panels[0]),
-            (false, true) => Piece::Tab(z, zone.panels[1]),
+        kinds.push(match (along(region, zone.near), along(region, zone.far)) {
+            (true, true) => Kind::Is(Piece::Zone(z)),
+            (true, false) => Kind::Tab { z, rides: zone.panels[0], other: zone.panels[1] },
+            (false, true) => Kind::Tab { z, rides: zone.panels[1], other: zone.panels[0] },
             (false, false) => {
                 return Err(DocError::Invalid(format!("a cut leaves a piece of bend {} joined to neither of its panels: not supported yet", z + 1)));
             }
-        };
-        out.push((sorted, region));
+        });
     }
-    Ok(Regions { geometry: out, origins: pieces.origins })
+    // For each tab that shares no edge with its panel: what the rest of the flat leaves of it.
+    let mut left: Vec<Option<Pieces>> = Vec::with_capacity(geometry.len());
+    for (k, ((_, region), kind)) in geometry.iter().zip(&kinds).enumerate() {
+        let &Kind::Tab { z, rides, other } = kind else {
+            left.push(None);
+            continue;
+        };
+        let Some(zone) = dev.zones.get(z) else {
+            left.push(None);
+            continue;
+        };
+        // Joined to its panel: an edge along the bend the two share, for more than a rounding.
+        let joined = |r: &Region2| shared_edge_ways(region, r, zone).is_some_and(|(along, _)| along > SHARED);
+        if geometry.iter().any(|(x, r)| *x == Piece::Panel(rides) && joined(r)) {
+            left.push(None);
+            continue;
+        }
+        let reach = loop_box(&region.outer);
+        let holds = |kind: &Kind| matches!(*kind, Kind::Is(Piece::Panel(_))) || matches!(*kind, Kind::Is(Piece::Zone(w)) if w != z);
+        let held: Vec<(&Region2, &RegionOrigins)> = geometry
+            .iter()
+            .zip(&origins)
+            .zip(&kinds)
+            .filter(|(((_, r), _), kind)| holds(kind) && !boxes_clear(&reach, &[loop_box(&r.outer)]))
+            .map(|(((_, r), o), _)| (r, o))
+            .collect();
+        if held.is_empty() {
+            left.push(None);
+            continue;
+        }
+        // One at a time: the planar booleans don't take several tools that share an edge, as the
+        // panels and zones round a corner do.
+        let source = origins.get(k).cloned().unwrap_or_else(|| RegionOrigins::unknown(region));
+        let mut cut = Regions { geometry: vec![region.clone()], origins: vec![source] };
+        for (h, o) in held {
+            if cut.geometry.is_empty() {
+                break;
+            }
+            let by = boolean_past_holes(&cut.geometry, std::slice::from_ref(h), BoolOp::Cut, &cut.origins, std::slice::from_ref(o), work);
+            cut = stage("sorting a bend's pieces", by)?;
+        }
+        let geometry = cut.geometry.into_iter().map(|r| (Piece::Tab(z, other), r)).collect();
+        left.push(Some(Regions { geometry, origins: cut.origins }));
+    }
+    let mut out = Regions { geometry: Vec::with_capacity(geometry.len()), origins: Vec::with_capacity(geometry.len()) };
+    let mut origins = origins.into_iter();
+    for (((_, region), kind), left) in geometry.into_iter().zip(kinds).zip(left) {
+        let source = origins.next().unwrap_or_else(|| RegionOrigins::unknown(&region));
+        if let Some(left) = left {
+            out.geometry.extend(left.geometry);
+            out.origins.extend(left.origins);
+            continue;
+        }
+        let piece = match kind {
+            Kind::Is(piece) => piece,
+            Kind::Tab { z, rides, .. } => Piece::Tab(z, rides),
+        };
+        out.geometry.push((piece, region));
+        out.origins.push(source);
+    }
+    Ok(out)
 }
 
 /// Whether an edge of `region`'s outline runs along the line from `a` to `b` for more than a
@@ -569,11 +645,11 @@ enum Meets {
 }
 
 /// Refuses a sheet whose flange on a hole's edge (an internal flange, or tongue) does not lie
-/// clear in the hole when laid flat. Such a flange's bend zone lies in a hole of its panel's
-/// piece, and the flange, with all that bends from it, is laid out in the hole, held to the rest
-/// of the sheet by that bend alone. Where any of it runs past the hole's edge into the sheet, ends
-/// on that edge, or lies along the hole's sides with no relief between, the flat would join it to
-/// the sheet where it bends away: that is refused, saying which. Two such flanges that run into
+/// clear in the hole when laid flat. Such a flange's bend zone, or the flange, lies in a hole of
+/// its panel's piece, and the flange, with all that bends from it, is laid out in the hole, held
+/// to the rest of the sheet by that bend alone. Where any of it runs past the hole's edge into
+/// the sheet, ends on that edge, or lies along the hole's sides with no relief between, the flat
+/// would join it to the sheet where it bends away: that is refused, saying which. Two such flanges that run into
 /// each other in one hole (at its corner, or from opposite edges) are refused alike. Only these
 /// flanges are looked at: elsewhere a sheet's pieces overlap where its bends meet (zones at an
 /// outline's corner, flanges at a concave corner), and a flange in a notch of the outline with no
@@ -582,29 +658,52 @@ enum Meets {
 /// stretches (`junctions`) stand side by side in the hole, joined at the junction, and the pieces
 /// of each may share an edge with the other's but no area either. A bend's tabs
 /// (what a cut leaves of its zone, lying flat with one of its panels) are compared with nothing:
-/// they lie in the zone's reach, beside the panels, which show any overlap there; and where a
-/// fold's zone crosses a slanted slit (a tab of a collar, #11903's Fold route), its tab at the
-/// corner is the sheet's own material past the slit, which the sheet's piece holds as well.
+/// they lie in the zone's reach, beside the panels, which show any overlap there (and where a
+/// fold's zone runs past a slanted slit onto the sheet, a collar's tab, #11903's Fold route, what
+/// is left of it there stays with the sheet: see [`sort_zones`]).
 pub(crate) fn refuse_overlaps(
-    sheet: &solidcraft_develop::Sheet,
+    sheet: &solidcraft_feature_sheet_metal::Sheet,
     junctions: &[[usize; 2]],
     dev: &Development,
     pieces: &[(Piece, Region2)],
     work: &mut FlatWork,
 ) -> Result<()> {
-    use solidcraft_develop::JointKind;
+    use solidcraft_feature_sheet_metal::JointKind;
     use std::collections::{BTreeMap, BTreeSet};
 
-    // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole): the
-    // zone, that panel and the flange's.
+    // A point of panel `q` as laid out before its trims and the flat's cuts: its outline's
+    // corners' mean, where the panel holds it.
+    let inner = |q: usize| {
+        let region = &dev.panels.get(q).and_then(Option::as_ref)?.region;
+        let corners = &region.outer.segs;
+        let mean = corners.iter().fold(Vec2::new(0.0, 0.0), |sum, s| sum + s.start()) * (1.0 / corners.len().max(1) as f64);
+        region_holds(region, mean).then_some(mean)
+    };
+    // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole, or
+    // the flange's panel): the zone, that panel and the flange's.
     let mut tongues = Vec::new();
     for (z, zone) in dev.zones.iter().enumerate() {
         let m = zone_middle(zone);
-        let in_hole_of = |p: usize| pieces.iter().any(|(x, r)| *x == Piece::Panel(p) && holds(&r.outer, m) && r.holes.iter().any(|h| holds(h, m)));
+        // In a hole of the panel's pieces, or of the panel as laid out before its trims and the
+        // flat's cuts: where a ring of flanges round a hole is ripped open at its corners (a
+        // collar converted from a solid), the corners' reliefs part the panel's pieces round the
+        // hole, which then hold no hole at all.
+        let in_hole = |r: &Region2, m: Vec2| holds(&r.outer, m) && r.holes.iter().any(|h| holds(h, m));
+        let in_hole_at = |p: usize, m: Vec2| {
+            pieces.iter().any(|(x, r)| *x == Piece::Panel(p) && in_hole(r, m))
+                || dev.panels.get(p).and_then(Option::as_ref).is_some_and(|f| in_hole(&f.region, m))
+        };
+        // The zone's middle in a hole of panel `p`, or the other panel in it. A collar recognized
+        // from its outside face (#11903) has its hole where that face has it, at the bends'
+        // sharps, and each zone runs from the outside setback short of its sharp for the bend's
+        // allowance: across the hole's edge, its middle on the panel's side, where the allowance
+        // is the longer (R 0.5, T 0.8, a right angle), and wholly on that side where the setback
+        // is (R 1, T 2). Its flange is laid out in the hole all the same.
         let [a, b] = zone.panels;
-        if in_hole_of(a) {
+        let in_hole_of = |p: usize, other: usize| in_hole_at(p, m) || inner(other).is_some_and(|q| in_hole_at(p, q));
+        if in_hole_of(a, b) {
             tongues.push((z, a, b));
-        } else if in_hole_of(b) {
+        } else if in_hole_of(b, a) {
             tongues.push((z, b, a));
         }
     }
@@ -672,7 +771,8 @@ pub(crate) fn refuse_overlaps(
     for &(z, parent, child) in &tongues {
         let Some(j) = dev.zones.get(z).map(|zone| zone.joint) else { continue };
         let hang = beyond(j, child, z);
-        // A ring of bends back to the panel: the layout refuses it (`Development::loops`).
+        // A ring of bends back to the panel (strips side by side, laid out only where the ring
+        // closes, `Development::loops`): no flange hanging in the hole.
         if !hang.contains_key(&parent) {
             laid.push((z, j, parent, riding(&hang, z)));
         }
@@ -717,8 +817,18 @@ pub(crate) fn refuse_overlaps(
                 }
                 return Err(DocError::Invalid(match laid.iter().find(|(w, _, _, r)| w != z && r.contains_key(&kb) && !r.contains_key(&ka)) {
                     // Another flange laid out in the hole, whose pieces hold `kb` and not `ka`.
-                    Some((w, ..)) if dev.zones.get(*w).is_some_and(|other| zones_cross(other, bend)) => {
-                        "two flanges at a corner of a hole run into each other when laid flat: end one short of the corner".to_string()
+                    Some((w, _, w_parent, _)) if dev.zones.get(*w).is_some_and(|other| zones_cross(other, bend)) => {
+                        // Closed at the corner: a rip between the two flanges, as Convert opens a
+                        // ring of walls round a hole (a collar).
+                        let flange = |zone: usize, parent: usize| dev.zones.get(zone).and_then(|zn| zn.panels.iter().copied().find(|p| *p != parent));
+                        let ripped = |a: usize, b: usize| {
+                            sheet.joints.iter().any(|j| matches!(j.kind, JointKind::Rip(_)) && ((j.a.panel, j.b.panel) == (a, b) || (j.a.panel, j.b.panel) == (b, a)))
+                        };
+                        if matches!((flange(*z, *parent), flange(*w, *w_parent)), (Some(a), Some(b)) if ripped(a, b)) {
+                            "two flanges that meet at a corner of a hole run into each other when laid flat in it: not supported yet (their ends would have to be cut on the diagonal there). Draw the flat with a slit from each corner of the hole and Fold the flanges up, or end one short of the corner".to_string()
+                        } else {
+                            "two flanges at a corner of a hole run into each other when laid flat: end one short of the corner".to_string()
+                        }
                     }
                     Some(_) => match meets {
                         Meets::Into { overlap, .. } => format!(

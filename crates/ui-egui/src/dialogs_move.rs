@@ -10,8 +10,9 @@
 //! Where no sum of angles can make a turn, the turns so far go into the move made so far and the
 //! angle starts over (`bake_turn`).
 
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
-use crate::ui_kit::{choice_row, expr_row};
+use crate::tool_form::Field;
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
@@ -23,7 +24,7 @@ use solidcraft_engine::geom::prelude::*;
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::gizmo::{self, Change, Drag};
-use crate::selection::{AXIS_PICKS, BODIES, EDGES, FACES, ORIGIN, SNAP_POINTS, SelInput, VERTICES};
+use crate::selection::{AXIS_PICKS, BODIES, CONSTRUCTION_POINTS, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, SNAP_POINTS, SelInput, VERTICES};
 
 pub const TYPES: [&str; 5] = ["Free Move", "Translate", "Rotate", "Point to Point", "Point to Position"];
 pub const FREE: usize = 0;
@@ -32,6 +33,8 @@ pub const ROTATE: usize = 2;
 pub const POINT_TO_POINT: usize = 3;
 pub const POINT_TO_POSITION: usize = 4;
 const POINTS: crate::selection::Accept = VERTICES | FACES | EDGES | ORIGIN | SNAP_POINTS;
+/// The From, To and Point inputs also take sketch points (2D and 3D) and construction points (#14473).
+pub(crate) const PLACEMENT_POINTS: crate::selection::Accept = POINTS | crate::selection::POINTS | EXTERNAL_POINTS | CONSTRUCTION_POINTS;
 
 /// What Move/Copy moves, one kind at a time (the Object row). More kinds can follow these.
 pub const OBJECTS: [&str; 2] = ["Components", "Bodies"];
@@ -52,11 +55,11 @@ pub fn inputs(mode: usize) -> Vec<SelInput> {
         FREE => v.push(SelInput::new("Pivot", POINTS, false)),
         ROTATE => v.push(SelInput::new("Axis", AXIS_PICKS, false)),
         POINT_TO_POINT => {
-            v.push(SelInput::new("From", POINTS, false));
+            v.push(SelInput::new("From", PLACEMENT_POINTS, false));
             // Several To points make a copy at each (#22900), several on one face too.
-            v.push(SelInput::new("To", POINTS, true).places());
+            v.push(SelInput::new("To", PLACEMENT_POINTS, true).places());
         }
-        POINT_TO_POSITION => v.push(SelInput::new("Point", POINTS, false)),
+        POINT_TO_POSITION => v.push(SelInput::new("Point", PLACEMENT_POINTS, false)),
         _ => {}
     }
     v
@@ -64,14 +67,14 @@ pub fn inputs(mode: usize) -> Vec<SelInput> {
 
 /// The Object row (above Selection). Object follows what is picked, and choosing it turns the
 /// picks into that kind ([`switch_object`]). An edited Move feature moves bodies alone.
-pub fn object_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+pub fn object_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     if !matches!(d.kind, Kind::Move { .. }) || d.editing.is_some() {
         return;
     }
     one_kind(app, d);
     let current = object(d);
     let mut o = current;
-    choice_row(ui, "Object", "move_object", &mut o, &OBJECTS);
+    render(host, [Field::choice("move_object", "Object", &mut o, &OBJECTS)]);
     if o != current {
         switch_object(app, d, o);
     }
@@ -79,10 +82,10 @@ pub fn object_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
 
 /// The Move Type row (below Selection, above the type's own picks). Switching keeps the picks and
 /// the move made so far (`chain`), and starts the new type's values at zero.
-pub fn type_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     let Kind::Move { mode, .. } = d.kind else { return };
     let mut m = mode;
-    choice_row(ui, "Move Type", "move_type", &mut m, &TYPES);
+    render(host, [Field::choice("move_type", "Move Type", &mut m, &TYPES)]);
     if m != mode {
         switch_type(app, d, m);
     }
@@ -686,25 +689,25 @@ fn carried(d: &Dialog, moved: bool, p: Vec3) -> Vec3 {
 }
 
 /// The value rows after the inputs; true when Enter was pressed in one.
-pub fn rows(ui: &mut egui::Ui, k: &mut Kind) -> bool {
+pub fn rows(host: &mut impl ToolBody, k: &mut Kind) -> bool {
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = k else { return false };
     let mut enter = false;
     match *mode {
         FREE | TRANSLATE => {
-            enter |= expr_row(ui, "X Distance", x);
-            enter |= expr_row(ui, "Y Distance", y);
-            enter |= expr_row(ui, "Z Distance", z);
+            enter |= render(host, [Field::expr("x_distance", "X Distance", x, "")]);
+            enter |= render(host, [Field::expr("y_distance", "Y Distance", y, "")]);
+            enter |= render(host, [Field::expr("z_distance", "Z Distance", z, "")]);
             if *mode == FREE {
-                enter |= expr_row(ui, "X Angle", rx);
-                enter |= expr_row(ui, "Y Angle", ry);
-                enter |= expr_row(ui, "Z Angle", rz);
+                enter |= render(host, [Field::expr("x_angle", "X Angle", rx, "")]);
+                enter |= render(host, [Field::expr("y_angle", "Y Angle", ry, "")]);
+                enter |= render(host, [Field::expr("z_angle", "Z Angle", rz, "")]);
             }
         }
-        ROTATE => enter |= expr_row(ui, "Angle", angle),
+        ROTATE => enter |= render(host, [Field::expr("angle", "Angle", angle, "")]),
         POINT_TO_POSITION => {
-            enter |= expr_row(ui, "X", x);
-            enter |= expr_row(ui, "Y", y);
-            enter |= expr_row(ui, "Z", z);
+            enter |= render(host, [Field::expr("x", "X", x, "")]);
+            enter |= render(host, [Field::expr("y", "Y", y, "")]);
+            enter |= render(host, [Field::expr("z", "Z", z, "")]);
         }
         _ => {}
     }
@@ -729,6 +732,21 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
             Some(crate::dialogs::edge_circle_in(&st, body, *index).map_or(*point, |(c, ..)| carried(d, on_moved(&bodies_of(app, d), s), c)))
         }
         Sel::Vertex { point, .. } | Sel::Face { point, .. } => Some(*point),
+        Sel::SketchPoint { .. } | Sel::ExternalSketchPoint { .. } => {
+            let (sketch, point) = match s {
+                Sel::ExternalSketchPoint { sketch, id } => (*sketch, id.as_str()),
+                Sel::SketchPoint { id } => {
+                    let (sketch, point) = id.split_once(':')?;
+                    (sketch.parse().ok()?, point)
+                }
+                _ => return None,
+            };
+            let state = crate::open_meshing::session_world(&app.session);
+            solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, point)
+        }
+        Sel::ConstructionPoint { name } => solidcraft_engine::view::construction_points(&app.session)
+            .into_iter()
+            .find_map(|(_, candidate, point)| (candidate == *name).then_some(point)),
         _ => None,
     }
 }
@@ -864,7 +882,9 @@ fn bake_turn(app: &SolveApp, d: &mut Dialog) {
     }
 }
 
-fn deg(v: f64) -> String {
+/// An angle in radians as the text a dialog field shows: degrees to four decimals, trailing
+/// zeros dropped, so a snapped ring turn reads "30 deg" rather than "29.999999999999996 deg".
+pub(crate) fn deg(v: f64) -> String {
     let s = format!("{:.4}", v.to_degrees());
     let s = s.trim_end_matches('0').trim_end_matches('.');
     format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s })
@@ -1016,6 +1036,9 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     }
     let need_point = |i: usize, what: &str| sel_point(app, d, items(d, i).first()).ok_or(format!("select {what} first"));
     let num = |t: Vec3| json!([mm(t.x), mm(t.y), mm(t.z)]);
+    // Picked points already use millimetres. Keep their precision and tell the dialog's
+    // parameter conversion which unit these distances use.
+    let point_delta = |t: Vec3| json!(<[f64; 3]>::from(t).map(|distance| format!("{distance} mm")));
     let mut p = targets_json(app, d);
     match *mode {
         TRANSLATE => p["translate"] = json!([x, y, z]),
@@ -1091,7 +1114,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 (Ok(from), Ok(to)) => (from, to),
                 (Err(e), _) | (_, Err(e)) => return Ok(Step::Needs(e)),
             };
-            p["translate"] = num(to - from);
+            p["translate"] = point_delta(to - from);
         }
         _ => {
             let from = match need_point(1, "the point to move") {
@@ -1099,7 +1122,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 Err(e) => return Ok(Step::Needs(e)),
             };
             let at = Vec3::new(len(app, x)?, len(app, y)?, len(app, z)?);
-            p["translate"] = num(at - from);
+            p["translate"] = point_delta(at - from);
         }
     }
     Ok(Step::Made(p))
@@ -1157,11 +1180,11 @@ fn kept_axis_line(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
 }
 
 /// Under Rotate's Angle row, while an edited turn keeps its own axis: says so (#17560).
-pub fn kept_axis_note(ui: &mut egui::Ui, inputs: &[SelInput], extra: &serde_json::Map<String, Value>) {
+pub fn kept_axis_note(host: &mut impl ToolBody, inputs: &[SelInput], extra: &serde_json::Map<String, Value>) {
     if kept_axis(inputs, extra).is_some() {
         let key = if extra.contains_key("about") { "dialog.move_kept_edge" } else { "dialog.move_kept_axis" };
         let text = solidcraft_ui_text::tr_by_id(key);
-        ui.add(egui::Label::new(egui::RichText::new(text).color(solidcraft_theme::Tokens::get().text_dim)).wrap());
+        render(host, [crate::tool_form::Field::hint("kept_axis", text)]);
     }
 }
 

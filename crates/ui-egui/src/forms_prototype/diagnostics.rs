@@ -552,17 +552,17 @@ fn details(app: &SolveApp, ui: &mut egui::Ui, report: &ValidationReply) {
 fn seam_rows(app: &SolveApp, ui: &mut egui::Ui, seams: &SeamContinuity) {
     use crate::ui_kit::StatusTone;
     if let Some(message) = &seams.message {
-        let not_run = app.tr("forms.diagnostics.not_run");
-        ui.label(solidcraft_ui_text::format("forms.diagnostics.check_line", &[("check", app.tr("forms.diagnostics.seams")), ("status", not_run)]));
+        let not_run = tr!(app, "forms.diagnostics.not_run");
+        ui.label(solidcraft_ui_text::format("forms.diagnostics.check_line", &[("check", tr!(app, "forms.diagnostics.seams")), ("status", not_run)]));
         crate::ui_kit::status_line(ui, message, StatusTone::Dim);
         return;
     }
     for row in &seams.kinds {
         let kind = app.tr(match row.kind {
-            SeamKind::Regular => "forms.diagnostics.seams_regular",
-            SeamKind::BesideStarPoint => "forms.diagnostics.seams_beside_star",
-            SeamKind::EndingAtStarPoint => "forms.diagnostics.seams_ending_at_star",
-            SeamKind::Crease => "forms.diagnostics.seams_crease",
+            SeamKind::Regular => msg!("forms.diagnostics.seams_regular"),
+            SeamKind::BesideStarPoint => msg!("forms.diagnostics.seams_beside_star"),
+            SeamKind::EndingAtStarPoint => msg!("forms.diagnostics.seams_ending_at_star"),
+            SeamKind::Crease => msg!("forms.diagnostics.seams_crease"),
         });
         let (count, angle) = (row.seams.to_string(), number(row.max_normal_angle_deg));
         let line = if row.kind == SeamKind::Crease {

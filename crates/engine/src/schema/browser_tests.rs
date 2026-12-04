@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
@@ -94,7 +95,7 @@ fn find_strict_keeps_todays_errors() {
         ("browser.find", json!({"kinds": ["bodies"]})),
         ("browser.find", json!({"kinds": [1]})),
         ("browser.find", json!({"kinds": [null]})),
-        ("browser.find", json!({"kinds": ["body", "body", "body", "body", "body", "body"]})),
+        ("browser.find", json!({"kinds": ["body", "body", "body", "body", "body", "body", "body", "body"]})),
     ]);
 }
 
@@ -140,6 +141,30 @@ fn find_replies_match_the_output_schema() {
 }
 
 #[test]
+fn find_canvas_replies_match_the_output_schema() {
+    let schema = output_schema_for::<FindResult>();
+    let schema = schema.as_value();
+    let mut s = Session::default();
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(40u32.to_be_bytes());
+    png.extend(20u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let data = crate::tests::image_file(&png);
+    s.execute("canvas.insert", &json!({"path": data, "plane": "XY", "width": 80, "name": "Blueprint"})).unwrap_or_else(|e| panic!("{e}"));
+    s.param_check = ParamCheck::Warn;
+    for p in [
+        json!({"kinds": ["canvas"]}),
+        json!({"text": "blue", "kinds": ["sketch", "body", "component", "construction", "joint", "canvas", "feature"]}),
+    ] {
+        let r = s.execute("browser.find", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert_eq!(r["total"], 1);
+        assert_eq!(r["found"][0]["kind"], "canvas");
+    }
+}
+
+#[test]
 fn browser_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BodyRenameParams>(), &["bodies", "body", "name"]);
     assert_keys(input_schema_for::<BrowserGroupParams>(), &["component", "folder", "items", "name", "parent"]);
@@ -149,7 +174,7 @@ fn browser_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BrowserOrderParams>(), &["component", "folder", "order"]);
     assert_keys(
         input_schema_for::<BrowserVisibilityParams>(),
-        &["features", "folder", "isolate", "items", "joints", "path", "paths", "tree_folders", "unisolate", "visible"],
+        &["contents", "features", "folder", "isolate", "items", "joints", "path", "paths", "tree_folders", "unisolate", "visible"],
     );
     assert_keys(input_schema_for::<BrowserFoldParams>(), &["component", "path"]);
 }

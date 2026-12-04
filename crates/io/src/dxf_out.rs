@@ -18,7 +18,7 @@ use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
-use solidcore_record::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2};
+use solidcraft_kernel::api::record::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2};
 
 use crate::{IoError, Result};
 
@@ -461,6 +461,50 @@ fn legacy_vertices(verts: &[(Vec2, f64)]) -> Result<Vec<DxfVertex>> {
     Ok(out)
 }
 
+/// Are the first `degree + 1` knots all the domain's start and the last `degree + 1` all its end?
+pub(crate) fn spline_is_clamped(degree: usize, knots: &[f64], controls: usize) -> bool {
+    match (knots.get(degree), knots.get(controls)) {
+        (Some(start), Some(end)) => knots.iter().take(degree + 1).all(|k| k == start) && knots.iter().skip(controls).all(|k| k == end),
+        _ => false,
+    }
+}
+
+/// The clamped knots, control points and (when given) weights of a B-spline on its domain
+/// `[knot[degree], knot[controls]]`: the same curve, exact up to rounding
+/// (`solidcraft_geom::bspline::segment`, Boehm insertion).
+pub(crate) fn clamped_spline(
+    degree: usize,
+    knots: &[f64],
+    ctrl: &[Vec2],
+    weights: Option<&[f64]>,
+) -> Result<(Vec<f64>, Vec<Vec2>, Option<Vec<f64>>)> {
+    use solidcraft_geom::bspline::{self, HPoint};
+    let (Some(&lo), Some(&hi)) = (knots.get(degree), knots.get(ctrl.len())) else {
+        return Err(IoError::Invalid("invalid DXF spline knot count".into()));
+    };
+    if weights.is_some_and(|w| w.len() != ctrl.len()) {
+        return Err(IoError::Invalid("invalid DXF spline weight count".into()));
+    }
+    let homogeneous: Vec<HPoint> =
+        ctrl.iter().enumerate().map(|(i, q)| HPoint::weighted(q.extend(0.0), weights.and_then(|w| w.get(i)).copied().unwrap_or(1.0))).collect();
+    let (knots, points) =
+        bspline::segment(degree, knots, &homogeneous, lo, hi).map_err(|e| IoError::Invalid(format!("unclamped DXF spline: {e}")))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(points.len()).map_err(|_| IoError::Invalid("DXF spline control allocation failed".into()))?;
+    for h in &points {
+        let q = h
+            .project()
+            .filter(|q| q.x.is_finite() && q.y.is_finite())
+            .ok_or_else(|| IoError::Invalid("unclamped DXF spline has a control point at infinity".into()))?;
+        out.push(Vec2::new(q.x, q.y));
+    }
+    let weights = weights.map(|_| points.iter().map(|h| h.w).collect::<Vec<_>>());
+    if weights.as_ref().is_some_and(|w| w.iter().any(|w| !(w.is_finite() && *w > 0.0))) {
+        return Err(IoError::Invalid("DXF spline weights must be positive".into()));
+    }
+    Ok((knots, out, weights))
+}
+
 // Shared admission for the new owned/copy route. Geometry bounds have a
 // separate stricter interval domain and MUST NOT serve as total admission here.
 pub(super) fn admit_bulged(vertices: &[DxfVertex], closed: bool) -> Result<()> {
@@ -876,6 +920,7 @@ struct EntityView<'a> {
 /// Write owned geometry as AutoCAD 2000 using one group-code backend. Files from
 /// DxfFile::new() keep strict finite/encoded-geometry admission,1,024 layers,
 /// 1,000,000 entities/geometry values and 64 MiB output. Nothing relaxes those caps.
+/// (A paper scene's file goes through `write_scene_dxf_file`, its geometry values sized to the scene.)
 /// Explicit flat-pattern/current-view constructors instead retain their immutable
 /// checked producer contracts and legacy accepted geometry and text. Every file
 /// writes numbers by one rule, and none writes a non-finite number.
@@ -914,6 +959,20 @@ where
     write_dxf_file_limited_with_text_bounds(file, crate::MAX_DRAWING_BYTES, MAX_DXF_FILE_VALUES, text_bounds)
 }
 
+/// Write the file a paper scene made ([`crate::paper::paper_dxf`]) from its `pieces`: the path pieces
+/// it drew, a glyph's outline counted at each place it stands. The scene's own limits
+/// (`solidcraft_geom::paper::MAX_RECORDS`, a glyph's pieces) bound those pieces, and one piece is
+/// written as at most [`MAX_PIECE_VALUES`] units, so a valid scene is never refused for its
+/// geometry payload: the budget is `pieces` at that cost, and never less than [`write_dxf_file`]'s.
+/// The 64 MiB output limit and every other check stay as [`write_dxf_file`] has them.
+pub(crate) fn write_scene_dxf_file(file: &DxfFile<DxfShape>, pieces: usize) -> Result<String> {
+    if let Some(budget) = file.compatibility {
+        return export_compatibility::write(file, budget, None);
+    }
+    let values = pieces.saturating_mul(MAX_PIECE_VALUES).max(MAX_DXF_FILE_VALUES);
+    write_dxf_file_limited(file, crate::MAX_DRAWING_BYTES, values)
+}
+
 // Private tightening seam lets the resource boundary be checked with tiny original cases.
 fn write_dxf_file_limited(file: &DxfFile<DxfShape>, bytes: usize, values: usize) -> Result<String> {
     write_dxf_file_limited_with_text_bounds(file, bytes, values, |_| Err(IoError::Invalid("aligned DXF TEXT requires explicit layout bounds".into())))
@@ -927,7 +986,6 @@ where
         return Err(IoError::Invalid("not supported yet: writing SketchImport source records requires explicit owned conversion".into()));
     }
     let bytes = bytes.min(crate::MAX_DRAWING_BYTES);
-    let values = values.min(MAX_DXF_FILE_VALUES);
     if file.layers().len() > 1_024 || file.entities().len() > 1_000_000 {
         return Err(IoError::Invalid("DXF file metadata count exceeds the supported limit".into()));
     }
@@ -1018,14 +1076,14 @@ fn shape_preflight(shape: &DxfShape) -> Result<()> {
             {
                 return Err(invalid());
             }
-            let first = knots.first().copied().ok_or_else(invalid)?;
-            let last = knots.last().copied().ok_or_else(invalid)?;
+            // An unclamped knot vector is written clamped (`clamped_spline`); its domain
+            // [knot[degree], knot[controls]] must be nonempty.
+            let start = knots.get(degree).copied().ok_or_else(invalid)?;
+            let end = knots.get(ctrl.len()).copied().ok_or_else(invalid)?;
             ctrl.iter().all(|p| p.is_finite())
                 && knots.iter().all(|k| k.is_finite())
                 && knots.windows(2).all(|pair| matches!(pair, [a, b] if a <= b))
-                && first < last
-                && knots.iter().take(degree + 1).all(|k| *k == first)
-                && knots.iter().rev().take(degree + 1).all(|k| *k == last)
+                && start < end
                 && weights.as_ref().is_none_or(|w| w.iter().all(|v| v.is_finite() && *v > 0.0))
         }
         DxfShape::Text { at, height, angle_deg, text } | DxfShape::AlignedText { at, height, angle_deg, text, .. } => {
@@ -1040,6 +1098,11 @@ fn shape_preflight(shape: &DxfShape) -> Result<()> {
 }
 
 const ARC_EXTENT_SAMPLES: usize = 65;
+const ELLIPSE_EXTENT_SAMPLES: usize = 129;
+/// The most units one path piece is written as ([`path_shapes`]): an ellipse's extent samples. A
+/// piece in a bulged polyline costs at most 15 (an arc over half a turn is two edges), a spline
+/// piece at most 30 (degree 9), a recognized whole loop one entity for all its pieces.
+pub(crate) const MAX_PIECE_VALUES: usize = ELLIPSE_EXTENT_SAMPLES;
 
 fn shape_work(shape: &DxfShape) -> Result<usize> {
     match shape {
@@ -1066,7 +1129,7 @@ fn shape_work(shape: &DxfShape) -> Result<usize> {
         DxfShape::Line(..) | DxfShape::Circle { .. } => Ok(2),
         DxfShape::Polyline { points } => Ok(points.len()),
         DxfShape::Arc { .. } => Ok(ARC_EXTENT_SAMPLES),
-        DxfShape::Ellipse { .. } => Ok(129),
+        DxfShape::Ellipse { .. } => Ok(ELLIPSE_EXTENT_SAMPLES),
         DxfShape::Text { .. } => Ok(4),
         DxfShape::AlignedText { .. } => Ok(2),
         DxfShape::Spline { knots, ctrl, weights, .. } => ctrl
@@ -1581,6 +1644,15 @@ where
                 o.num(42, *t1);
             }
             DxfShape::Spline { degree, knots, ctrl, weights } => {
+                // Unclamped splines are clamped first (the same curve); clamped ones are written
+                // exactly as before.
+                let clamped;
+                let (knots, ctrl, weights) = if spline_is_clamped(usize::from(*degree), knots, ctrl.len()) {
+                    (knots, ctrl, weights)
+                } else {
+                    clamped = clamped_spline(usize::from(*degree), knots, ctrl, weights.as_deref())?;
+                    (&clamped.0, &clamped.1, &clamped.2)
+                };
                 o.code(100, "AcDbSpline");
                 o.num(210, 0.0);
                 o.num(220, 0.0);
@@ -1731,7 +1803,7 @@ mod tests {
 
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
-    use solidcore_record::{Loop2, Seg2};
+    use solidcraft_kernel::api::record::{Loop2, Seg2};
 
     use super::*;
     use crate::dxf::{test_wire_entities as entities, test_wire_pairs as pairs, test_wire_table_records as table_records};
@@ -2244,7 +2316,7 @@ mod tests {
         assert!(degree_2(&conic(2.0), Some(vec![1.0, 2.0, 1.0])));
         assert!(degree_2(&conic(1.0 - 1e-9), Some(vec![1.0, 1.0 - 1e-9, 1.0])));
         // A quintic piece: six control points and twelve knots.
-        let mut q = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i * i) as f64);
         }
@@ -2255,13 +2327,13 @@ mod tests {
 
     #[test]
     fn a_bezier_is_a_spline_of_its_own_degree_over_all_its_control_points() {
-        let mut q = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i * i) as f64);
         }
         // Every degree a Bézier piece can have, up to a G4 blend's 9: n + 1 control points, all of
         // them, and 2(n + 1) clamped knots.
-        for n in 4..=solidcore_record::MAX_BEZIER_DEGREE as u8 {
+        for n in 4..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8 {
             let k = usize::from(n) + 1;
             let DxfShape::Spline { degree, knots, ctrl, weights } = seg_shape(&Seg2::Bezier { n, p: q }) else { panic!("degree {n}") };
             assert_eq!((degree, knots.len(), weights), (n, 2 * k, None), "degree {n}");
@@ -2413,7 +2485,7 @@ mod tests {
         let Geom2::Spline { pts, control: true, degree: 3 } = &back[5] else { panic!("{:?}", back[5]) };
         assert!(pts.iter().zip(&cubic).all(|(a, b)| a.dist(*b) < 1e-9) && pts.len() == 4);
         // A degree-9 Bézier (a G4 blend) comes back at its own degree over all ten points.
-        let mut q = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i % 3) as f64);
         }
@@ -2462,6 +2534,39 @@ mod tests {
         let at = |code: i32| e.1.iter().position(|(c, _)| *c == code).unwrap();
         let last = |code: i32| e.1.iter().rposition(|(c, _)| *c == code).unwrap();
         assert!(last(40) < at(41) && last(41) < at(10), "{:?}", e.1);
+    }
+
+    #[test]
+    fn an_unclamped_spline_is_written_clamped_as_the_same_curve() {
+        // The uniform quadratic over (0,0), (2,2), (4,0), knots 0..5: on its domain [2, 3] the
+        // Bezier arc over (1,1), (2,2), (3,1) (see the reader's test of the same curve).
+        let shape = DxfShape::Spline {
+            degree: 2,
+            knots: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            ctrl: vec![Vec2::ZERO, Vec2::new(2.0, 2.0), Vec2::new(4.0, 0.0)],
+            weights: None,
+        };
+        let dxf = write_dxf_drawing_units(&[], &[DxfEntity { layer: "0".into(), shape }], 4).unwrap();
+        // The file holds the clamped knots (the reader would clamp unclamped ones as well).
+        assert!(near(&values(&entities(&dxf)[0], 40), &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0]), "{dxf}");
+        let file = crate::read_dxf_file(&dxf).unwrap();
+        let DxfShape::Spline { knots, ctrl, weights: None, .. } = file.entities()[0].geometry() else { panic!("{file:?}") };
+        assert!(near(knots, &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0]), "{knots:?}");
+        let want = [Vec2::new(1.0, 1.0), Vec2::new(2.0, 2.0), Vec2::new(3.0, 1.0)];
+        assert!(ctrl.iter().zip(want).all(|(a, b)| a.dist(b) < 1e-9), "{ctrl:?}");
+        // A clamped spline is written as it is.
+        assert!(spline_is_clamped(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 3) && !spline_is_clamped(2, &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 3));
+        // The owned file writer took only clamped splines before; it writes this one clamped too.
+        let mut file = DxfFile::new().unwrap();
+        let shape = DxfShape::Spline {
+            degree: 2,
+            knots: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            ctrl: vec![Vec2::ZERO, Vec2::new(2.0, 2.0), Vec2::new(4.0, 0.0)],
+            weights: None,
+        };
+        file.push(file.default_layer(), shape, None).unwrap();
+        let output = write_dxf_file(&file).unwrap();
+        assert!(near(&values(&entities(&output)[0], 40), &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0]), "{output}");
     }
 
     fn field(record: &[(i32, String)], code: i32) -> &str {
@@ -2983,6 +3088,36 @@ mod tests {
         file.push(file.default_layer(), DxfShape::Ellipse { c: Vec2::ZERO, major: Vec2::X, ratio: 0.5, t0: 0.0, t1: TAU }, None).unwrap();
         assert!(write_dxf_file_limited(&file, crate::MAX_DRAWING_BYTES, 194).is_ok());
         assert!(write_dxf_file_limited(&file, crate::MAX_DRAWING_BYTES, 193).is_err());
+    }
+
+    /// A paper scene's budget is its pieces at `MAX_PIECE_VALUES` each: no single piece, of any kind,
+    /// costs more as the polyline style writes it, alone or followed by itself reversed.
+    #[test]
+    fn no_path_piece_costs_more_than_the_scene_budget_allows() {
+        let arc = |sweep: f64| Seg2::Arc { center: Vec2::new(3.0, 4.0), radius: 2.5, start: 0.3, sweep };
+        let mut p = [Vec2::ZERO; MAX_BEZIER_DEGREE + 1];
+        for (i, q) in p.iter_mut().enumerate() {
+            *q = Vec2::new(i as f64, if i % 2 == 0 { 0.0 } else { 1.0 });
+        }
+        let pieces = [
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(1.0, 2.0) },
+            arc(0.4),
+            arc(-3.0),
+            arc(5.5),
+            arc(TAU),
+            Seg2::Conic { a: Vec2::new(2.0, 0.0), apex: Vec2::new(2.0, 1.0), b: Vec2::new(0.0, 1.0), w: std::f64::consts::FRAC_1_SQRT_2 },
+            Seg2::Conic { a: Vec2::ZERO, apex: Vec2::new(1.0, 2.0), b: Vec2::new(2.0, 0.0), w: 1.0 },
+            Seg2::Conic { a: Vec2::ZERO, apex: Vec2::new(1.0, 2.0), b: Vec2::new(2.0, 0.0), w: 3.0 },
+            Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1.0, 2.0), p2: Vec2::new(2.0, -1.0), p3: Vec2::new(3.0, 0.0) },
+            Seg2::Bezier { n: MAX_BEZIER_DEGREE as u8, p },
+        ];
+        for seg in pieces {
+            for (path, count) in [(vec![seg], 1), (vec![seg, seg.reversed()], 2)] {
+                let shapes = path_shapes(DxfPath::Open(&path), DxfPathStyle::Polyline).unwrap();
+                let work = shapes.iter().map(|s| shape_work(s).unwrap()).sum::<usize>();
+                assert!(work <= count * MAX_PIECE_VALUES, "{seg:?}: {work} units for {count} pieces");
+            }
+        }
     }
 
     #[test]
