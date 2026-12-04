@@ -129,9 +129,6 @@ mod smlib {
             (r, None)
         };
         let (body, or) = body_from_smlib_ordered(&r)?;
-        if let Some((sa, sb)) = check_operands {
-            checked_decoded(body.record(), &[&sa, &sb])?;
-        }
         let history = match (oa, ob, or) {
             (Some(oa), Some(ob), Some(or)) => r.history().map_err(|e| failed("history", e))?.history(&[oa, ob], &or).map(Some).unwrap_or_else(|e| {
                 log::debug!(target: "smlib", "boolean history: {e}");
@@ -139,7 +136,11 @@ mod smlib {
             }),
             _ => None,
         };
-        Ok(Some(left(with_history(body, history, a, b), step, &[a, b])))
+        let body = with_history(body, history, a, b);
+        if let Some((sa, sb)) = check_operands {
+            checked_decoded(&body, &[&sa, &sb])?;
+        }
+        Ok(Some(left(body, step, &[a, b])))
     }
 
     /// The union of `bodies` in one SMLib call, each tagged as its own operand, checked once:
@@ -187,9 +188,6 @@ mod smlib {
         let r = solidcraft_smlib::Brep::union_all_tagged(&operand_refs).map_err(|e| failed("operation", e))?;
         let step = crate::validation::step();
         let (body, or) = body_from_smlib_ordered(&r)?;
-        if step == Step::Check {
-            checked_decoded(body.record(), &operand_refs)?;
-        }
         let history = match (orders, or) {
             (Some(orders), Some(or)) => r.history().map_err(|e| failed("history", e))?.history(&orders, &or).map(Some).unwrap_or_else(|e| {
                 log::debug!(target: "smlib", "union history: {e}");
@@ -197,7 +195,11 @@ mod smlib {
             }),
             _ => None,
         };
-        Ok(left(body.with_checked_history(history, &record::counts(bodies)), step, bodies))
+        let body = body.with_checked_history(history, &record::counts(bodies));
+        if step == Step::Check {
+            checked_decoded(&body, &operand_refs)?;
+        }
+        Ok(left(body, step, bodies))
     }
 
     /// `body`, the result of combining `operands`, marking its check for the end of its feature
@@ -206,16 +208,18 @@ mod smlib {
         if step == Step::Defer { body.left_unchecked("SMLib boolean", operands) } else { body }
     }
 
-    /// An error when SMLib's check refuses `record` as [`Body::smlib`] imports it (for a
+    /// An error when SMLib's check refuses `body` as [`Body::smlib`] imports it (for a
     /// non-manifold result, already the separate solids export split it into; #22138).
-    fn checked_decoded(record: &solidcore_record::brep::Brep, operands: &[&solidcraft_smlib::Brep]) -> Result<()> {
-        let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded("SMLib boolean", record)? else {
+    fn checked_decoded(body: &Body, operands: &[&solidcraft_smlib::Brep]) -> Result<()> {
+        let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded("SMLib boolean", body.record())? else {
             return Ok(());
         };
         // Each operand is checked as a copy: a check edits the body it is given, and an operand may
         // be its body's own form, shared (`crate::native::smlib_operand_ordered`).
         let checks: Vec<_> = operands.iter().map(|s| s.try_clone().and_then(|c| c.check_owned(CheckLevel::All))).collect();
-        if crate::validation::inherited(&detail, &checks) {
+        if crate::validation::inherited(&detail, &checks)
+            || crate::validation::inherited_untouched_curve_cusps(body, &detail, &checks)
+        {
             return Ok(());
         }
         Err(failed(&crate::validation::refuses(checks.into_iter()), detail))
