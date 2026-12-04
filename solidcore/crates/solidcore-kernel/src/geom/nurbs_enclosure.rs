@@ -153,12 +153,14 @@ pub(crate) fn middle_derivatives_into(
 
     let (nu, nv, tmp): (&mut [Ivl], &mut [Ivl], &mut [[Ivl; 4]]) =
         if la <= MAX_STACK_DEG && lb <= MAX_STACK_DEG {
-            #[allow(clippy::indexing_slicing)]
-            (
-                &mut nu_stack[..nu_cols * nu_cols],
-                &mut nv_stack[..nv_cols * nv_cols],
-                &mut tmp_stack[..total],
-            )
+            let (Some(nu), Some(nv), Some(tmp)) = (
+                nu_stack.get_mut(..nu_cols * nu_cols),
+                nv_stack.get_mut(..nv_cols * nv_cols),
+                tmp_stack.get_mut(..total),
+            ) else {
+                return false;
+            };
+            (nu, nv, tmp)
         } else {
             nu_heap.resize(nu_cols * nu_cols, IZ);
             nv_heap.resize(nv_cols * nv_cols, IZ);
@@ -168,8 +170,12 @@ pub(crate) fn middle_derivatives_into(
 
     ders_basis_into(&cn.u, ku, la, Ivl::from(um), la, nu);
     ders_basis_into(&cn.v, kv, lb, Ivl::from(vm), lb, nv);
-    let basis_ok = nu.get(..nu_cols).is_some_and(|r| r.iter().all(|x| x.is_finite()))
-        && nv.get(..nv_cols).is_some_and(|r| r.iter().all(|x| x.is_finite()));
+    let basis_ok = nu
+        .get(..nu_cols)
+        .is_some_and(|r| r.iter().all(|x| x.is_finite()))
+        && nv
+            .get(..nv_cols)
+            .is_some_and(|r| r.iter().all(|x| x.is_finite()));
 
     // Pass 1: sum over j for each (i, b): tmp[i][b] = sum_j nv[b, j] * pw[ku + i - p, kv + j - q]
     for i in 0..=la {

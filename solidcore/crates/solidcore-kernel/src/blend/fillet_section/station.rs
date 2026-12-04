@@ -438,60 +438,65 @@ const MAX_STACK_DIM: usize = MAX_STACK_DEG + 1;
 
 /// Small-degree (`p <= 3`) stack specialization of [`ders_basis_into`]: avoids zeroing
 /// 81-element stack arrays on cubic and lower-degree NURBS curves and surfaces.
-fn ders_basis_into_deg3<T: GnScalar>(
+/// Shared B-spline basis-derivative recurrence operating on caller-provided scratch slices
+/// (`ndu` of length `(p + 1)^2`, `left`/`right` of length `p + 1`, `a` of length `2 * (p + 1)`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ders_basis_with_scratch<T: GnScalar>(
     u: &[f64],
     k: usize,
     p: usize,
     x: T,
     d: usize,
+    ndu: &mut [T],
+    left: &mut [T],
+    right: &mut [T],
+    a: &mut [T],
     out: &mut [T],
 ) {
-    const DIM: usize = 4;
     let stride = p + 1;
     let zero = T::of(0.0);
     let ki = k as isize;
-    let mut ndu = [zero; DIM * DIM];
-    let mut left = [zero; DIM];
-    let mut right = [zero; DIM];
-    let mut a = [zero; 2 * DIM];
     let at = |s: &[T], idx: usize| s.get(idx).copied().unwrap_or(zero);
     let set = |s: &mut [T], idx: usize, v: T| {
         if let Some(slot) = s.get_mut(idx) {
             *slot = v;
         }
     };
-    set(&mut ndu, 0, T::of(1.0));
+    set(ndu, 0, T::of(1.0));
     for j in 1..=p {
         let ji = j as isize;
-        set(&mut left, j, x - T::of(knot(u, ki + 1 - ji)));
-        set(&mut right, j, T::of(knot(u, ki + ji)) - x);
+        set(left, j, x - T::of(knot(u, ki + 1 - ji)));
+        set(right, j, T::of(knot(u, ki + ji)) - x);
         let mut saved = zero;
         for r in 0..j {
             let ri = r as isize;
+            // the knots are exact: their difference is rounded in T (outward for an
+            // interval), never as a double first (#2559)
             let denom = T::of(knot(u, ki + ri + 1)) - T::of(knot(u, ki + 1 - ji + ri));
-            set(&mut ndu, j * stride + r, denom);
-            let temp = at(&ndu, r * stride + (j - 1)) / denom;
-            set(&mut ndu, r * stride + j, saved + at(&right, r + 1) * temp);
-            saved = at(&left, j - r) * temp;
+            set(ndu, j * stride + r, denom);
+            let temp = at(ndu, r * stride + (j - 1)) / denom;
+            set(ndu, r * stride + j, saved + at(right, r + 1) * temp);
+            saved = at(left, j - r) * temp;
         }
-        set(&mut ndu, j * stride + j, saved);
+        set(ndu, j * stride + j, saved);
     }
     for j in 0..=p {
-        set(out, j, at(&ndu, j * stride + p));
+        set(out, j, at(ndu, j * stride + p));
     }
     let du = d.min(p);
     for r in 0..=p {
         let (mut s1, mut s2) = (0usize, 1usize);
-        set(&mut a, 0, T::of(1.0));
+        set(a, 0, T::of(1.0));
         for kk in 1..=du {
             let mut dd = zero;
             let rk = r as isize - kk as isize;
             let pk = p - kk;
             if r >= kk {
                 let rku = rk as usize;
-                let v = at(&a, s1 * stride) / at(&ndu, (pk + 1) * stride + rku);
-                set(&mut a, s2 * stride, v);
-                dd = v * at(&ndu, rku * stride + pk);
+                let v = at(a, s1 * stride) / at(ndu, (pk + 1) * stride + rku);
+                set(a, s2 * stride, v);
+                dd = v * at(ndu, rku * stride + pk);
             }
             let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
             let j2 = if (r as isize) - 1 <= pk as isize {
@@ -501,15 +506,15 @@ fn ders_basis_into_deg3<T: GnScalar>(
             };
             for j in j1..=j2 {
                 let rkj = (rk + j as isize) as usize;
-                let v = (at(&a, s1 * stride + j) - at(&a, s1 * stride + (j - 1)))
-                    / at(&ndu, (pk + 1) * stride + rkj);
-                set(&mut a, s2 * stride + j, v);
-                dd = dd + v * at(&ndu, rkj * stride + pk);
+                let v = (at(a, s1 * stride + j) - at(a, s1 * stride + (j - 1)))
+                    / at(ndu, (pk + 1) * stride + rkj);
+                set(a, s2 * stride + j, v);
+                dd = dd + v * at(ndu, rkj * stride + pk);
             }
             if r <= pk {
-                let v = (zero - at(&a, s1 * stride + (kk - 1))) / at(&ndu, (pk + 1) * stride + r);
-                set(&mut a, s2 * stride + kk, v);
-                dd = dd + v * at(&ndu, r * stride + pk);
+                let v = (zero - at(a, s1 * stride + (kk - 1))) / at(ndu, (pk + 1) * stride + r);
+                set(a, s2 * stride + kk, v);
+                dd = dd + v * at(ndu, r * stride + pk);
             }
             set(out, kk * stride + r, dd);
             core::mem::swap(&mut s1, &mut s2);
@@ -525,6 +530,17 @@ fn ders_basis_into_deg3<T: GnScalar>(
         }
         f *= (p - kk) as f64;
     }
+}
+
+/// Fast path of [`ders_basis_into`] for `p <= 3` (compact 4-element scratch buffers).
+fn ders_basis_into_deg3<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usize, out: &mut [T]) {
+    const DIM: usize = 4;
+    let zero = T::of(0.0);
+    let mut ndu = [zero; DIM * DIM];
+    let mut left = [zero; DIM];
+    let mut right = [zero; DIM];
+    let mut a = [zero; 2 * DIM];
+    ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
 }
 
 /// Computes `ders[r * (p + 1) + j]` for `0 <= r <= d`, `0 <= j <= p` into `out` (which must
@@ -556,84 +572,11 @@ pub(crate) fn ders_basis_into<T: GnScalar>(
         }
         return;
     }
-    let ki = k as isize;
     let mut ndu = [zero; MAX_STACK_DIM * MAX_STACK_DIM];
     let mut left = [zero; MAX_STACK_DIM];
     let mut right = [zero; MAX_STACK_DIM];
     let mut a = [zero; 2 * MAX_STACK_DIM];
-    let at = |s: &[T], idx: usize| s.get(idx).copied().unwrap_or(zero);
-    let set = |s: &mut [T], idx: usize, v: T| {
-        if let Some(slot) = s.get_mut(idx) {
-            *slot = v;
-        }
-    };
-    set(&mut ndu, 0, T::of(1.0));
-    for j in 1..=p {
-        let ji = j as isize;
-        set(&mut left, j, x - T::of(knot(u, ki + 1 - ji)));
-        set(&mut right, j, T::of(knot(u, ki + ji)) - x);
-        let mut saved = zero;
-        for r in 0..j {
-            let ri = r as isize;
-            // the knots are exact: their difference is rounded in T (outward for an
-            // interval), never as a double first (#2559)
-            let denom = T::of(knot(u, ki + ri + 1)) - T::of(knot(u, ki + 1 - ji + ri));
-            set(&mut ndu, j * stride + r, denom);
-            let temp = at(&ndu, r * stride + (j - 1)) / denom;
-            set(&mut ndu, r * stride + j, saved + at(&right, r + 1) * temp);
-            saved = at(&left, j - r) * temp;
-        }
-        set(&mut ndu, j * stride + j, saved);
-    }
-    for j in 0..=p {
-        set(out, j, at(&ndu, j * stride + p));
-    }
-    let du = d.min(p);
-    for r in 0..=p {
-        let (mut s1, mut s2) = (0usize, 1usize);
-        set(&mut a, 0, T::of(1.0));
-        for kk in 1..=du {
-            let mut dd = zero;
-            let rk = r as isize - kk as isize;
-            let pk = p - kk;
-            if r >= kk {
-                let rku = rk as usize;
-                let v = at(&a, s1 * stride) / at(&ndu, (pk + 1) * stride + rku);
-                set(&mut a, s2 * stride, v);
-                dd = v * at(&ndu, rku * stride + pk);
-            }
-            let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
-            let j2 = if (r as isize) - 1 <= pk as isize {
-                kk - 1
-            } else {
-                p - r
-            };
-            for j in j1..=j2 {
-                let rkj = (rk + j as isize) as usize;
-                let v = (at(&a, s1 * stride + j) - at(&a, s1 * stride + (j - 1)))
-                    / at(&ndu, (pk + 1) * stride + rkj);
-                set(&mut a, s2 * stride + j, v);
-                dd = dd + v * at(&ndu, rkj * stride + pk);
-            }
-            if r <= pk {
-                let v = (zero - at(&a, s1 * stride + (kk - 1))) / at(&ndu, (pk + 1) * stride + r);
-                set(&mut a, s2 * stride + kk, v);
-                dd = dd + v * at(&ndu, r * stride + pk);
-            }
-            set(out, kk * stride + r, dd);
-            core::mem::swap(&mut s1, &mut s2);
-        }
-    }
-    let mut f = p as f64;
-    for kk in 1..=du {
-        let tf = T::of(f);
-        let row = kk * stride;
-        for j in 0..=p {
-            let v = at(out, row + j) * tf;
-            set(out, row + j, v);
-        }
-        f *= (p - kk) as f64;
-    }
+    ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
 }
 
 /// Flat matrix version of [`ders_basis`], returning `ders.at(r, j)` for `0 <= r <= d`,

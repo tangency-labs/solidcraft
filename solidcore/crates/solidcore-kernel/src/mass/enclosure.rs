@@ -69,7 +69,6 @@
 
 // Bounded fixed-size stack-array polynomial evaluators in the hot volume_sign path.
 #![allow(
-    clippy::indexing_slicing,
     clippy::needless_range_loop,
     clippy::manual_memcpy,
     clippy::type_complexity,
@@ -87,7 +86,7 @@ use crate::blend::fillet_section::certificate::{
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_hull, V3, VZ};
 use crate::blend::fillet_section::station::{
-    as_b_spline, ders_basis_into, knot, span, Nurbs, Partials, MAX_STACK_DEG,
+    as_b_spline, ders_basis_into, knot, sided_span, span, Nurbs, Partials, MAX_STACK_DEG,
 };
 use crate::error::mass::MassFailure;
 use crate::error::{Failure, SM_ERR_NULL_POINTER};
@@ -700,6 +699,7 @@ const fn terms(n: usize) -> usize {
 }
 
 /// Falling factorials `FALLING[i][a] = i! / (i - a)!` for `0 <= a <= i <= MAX_STACK_DEG`.
+#[allow(clippy::indexing_slicing)]
 const FALLING: [[f64; MAX_STACK_DEG + 1]; MAX_STACK_DEG + 1] = {
     let mut t = [[0.0; MAX_STACK_DEG + 1]; MAX_STACK_DEG + 1];
     let mut i = 0;
@@ -810,6 +810,7 @@ fn add_origin_shift(v: Ivl, delta_o: f64, o_span: f64) -> Ivl {
 
 /// Enclosed `1 / k!` for `0 <= k < 16`, rounded outward with the same `2.3e-16 |q| + 1e-300`
 /// margin as [`Ivl::checked`] (exact for `k <= 2` where `1 / k!` is dyadic).
+#[allow(clippy::indexing_slicing)]
 const INV_FACTORIAL: [Ivl; 16] = {
     let mut out = [IZ; 16];
     let mut f = 1.0_f64;
@@ -989,7 +990,10 @@ struct SmallPartials {
 
 impl SmallPartials {
     fn zero(order: usize) -> Self {
-        Self { order, p: [VZ; LEN] }
+        Self {
+            order,
+            p: [VZ; LEN],
+        }
     }
 
     fn from_partials(src: &Partials<Ivl>, order: usize) -> Self {
@@ -1175,8 +1179,12 @@ impl SpanPoly {
         let nv_slice = nv.get_mut(..nv_cols * nv_cols)?;
         ders_basis_into(&cn.u, ku, p, Ivl::from(u_mid), p, nu_slice);
         ders_basis_into(&cn.v, kv, q, Ivl::from(v_mid), q, nv_slice);
-        let basis_ok = nu.get(..nu_cols).is_some_and(|r| r.iter().all(|x| x.is_finite()))
-            && nv.get(..nv_cols).is_some_and(|r| r.iter().all(|x| x.is_finite()));
+        let basis_ok = nu
+            .get(..nu_cols)
+            .is_some_and(|r| r.iter().all(|x| x.is_finite()))
+            && nv
+                .get(..nv_cols)
+                .is_some_and(|r| r.iter().all(|x| x.is_finite()));
         if !basis_ok {
             return None;
         }
@@ -1284,6 +1292,7 @@ impl SpanPoly {
     /// Fast first-order (`[S, S_u, S_v]`) box evaluation and optional 0th-order (`S`) midpoint
     /// evaluation for `p <= 3, q <= 3`: uses 16-entry stack tables and returns 192 bytes instead
     /// of zeroing 16 KB of 81-entry tables and returning 2.6 KB [`SmallPartials`].
+    #[allow(clippy::indexing_slicing)]
     fn eval_lk1(
         &self,
         u_box: Ivl,
@@ -1347,12 +1356,22 @@ impl SpanPoly {
                     let eval_pt = |du: Ivl, dv: Ivl| -> V3<Ivl> {
                         let duv = du * dv;
                         V3 {
-                            x: add_nz(add_nz(add_nz(d00[0], d10[0] * du), d01[0] * dv), c11[0] * duv),
-                            y: add_nz(add_nz(add_nz(d00[1], d10[1] * du), d01[1] * dv), c11[1] * duv),
-                            z: add_nz(add_nz(add_nz(d00[2], d10[2] * du), d01[2] * dv), c11[2] * duv),
+                            x: add_nz(
+                                add_nz(add_nz(d00[0], d10[0] * du), d01[0] * dv),
+                                c11[0] * duv,
+                            ),
+                            y: add_nz(
+                                add_nz(add_nz(d00[1], d10[1] * du), d01[1] * dv),
+                                c11[1] * duv,
+                            ),
+                            z: add_nz(
+                                add_nz(add_nz(d00[2], d10[2] * du), d01[2] * dv),
+                                c11[2] * duv,
+                            ),
                         }
                     };
-                    let sm = mid.map(|(u_m, v_m)| eval_pt(u_m - Ivl::from(um), v_m - Ivl::from(vm)));
+                    let sm =
+                        mid.map(|(u_m, v_m)| eval_pt(u_m - Ivl::from(um), v_m - Ivl::from(vm)));
                     let du = u_box - Ivl::from(um);
                     let dv = v_box - Ivl::from(vm);
                     let s = eval_pt(du, dv);
@@ -1370,12 +1389,8 @@ impl SpanPoly {
                 }
 
                 if p > 3 || q > 3 {
-                    let (pr, pm) = self.eval_pair(
-                        u_box,
-                        v_box,
-                        1,
-                        mid.map(|(u_m, v_m)| (u_m, v_m, 0)),
-                    )?;
+                    let (pr, pm) =
+                        self.eval_pair(u_box, v_box, 1, mid.map(|(u_m, v_m)| (u_m, v_m, 0)))?;
                     return Some((
                         [pr.at(0, 0), pr.at(1, 0), pr.at(0, 1)],
                         pm.map(|m| m.at(0, 0)),
@@ -1429,33 +1444,33 @@ impl SpanPoly {
 
                 // Optional 0th-order midpoint evaluation via separable Horner (no `SmallPartials`).
                 let s_mid = mid.map(|(u_m, v_m)| {
-                    let hm =
-                        if u_m.lo == u_m.hi && v_m.lo == v_m.hi && u_m.lo == um && v_m.lo == vm {
-                            d[0]
-                        } else {
-                            let dum = u_m - Ivl::from(um);
-                            let dvm = v_m - Ivl::from(vm);
-                            let mut tmp = [[IZ; 3]; 4];
-                            for i in 0..=p {
-                                let row = i * cols;
-                                let mut h = d[row + q];
-                                for j in (0..q).rev() {
-                                    let dj = d[row + j];
-                                    for e in 0..3 {
-                                        h[e] = add_nz(dj[e], dvm * h[e]);
-                                    }
-                                }
-                                tmp[i] = h;
-                            }
-                            let mut h = tmp[p];
-                            for i in (0..p).rev() {
-                                let ti = tmp[i];
+                    let hm = if u_m.lo == u_m.hi && v_m.lo == v_m.hi && u_m.lo == um && v_m.lo == vm
+                    {
+                        d[0]
+                    } else {
+                        let dum = u_m - Ivl::from(um);
+                        let dvm = v_m - Ivl::from(vm);
+                        let mut tmp = [[IZ; 3]; 4];
+                        for i in 0..=p {
+                            let row = i * cols;
+                            let mut h = d[row + q];
+                            for j in (0..q).rev() {
+                                let dj = d[row + j];
                                 for e in 0..3 {
-                                    h[e] = add_nz(ti[e], dum * h[e]);
+                                    h[e] = add_nz(dj[e], dvm * h[e]);
                                 }
                             }
-                            h
-                        };
+                            tmp[i] = h;
+                        }
+                        let mut h = tmp[p];
+                        for i in (0..p).rev() {
+                            let ti = tmp[i];
+                            for e in 0..3 {
+                                h[e] = add_nz(ti[e], dum * h[e]);
+                            }
+                        }
+                        h
+                    };
                     V3 {
                         x: hm[0],
                         y: hm[1],
@@ -1577,12 +1592,8 @@ impl SpanPoly {
                 coord_scale,
             } => {
                 if p > 3 || q > 3 {
-                    let (pr, pm) = self.eval_pair(
-                        u_box,
-                        v_box,
-                        1,
-                        mid.map(|(u_m, v_m)| (u_m, v_m, 0)),
-                    )?;
+                    let (pr, pm) =
+                        self.eval_pair(u_box, v_box, 1, mid.map(|(u_m, v_m)| (u_m, v_m, 0)))?;
                     return Some((
                         [pr.at(0, 0), pr.at(1, 0), pr.at(0, 1)],
                         pm.map(|m| m.at(0, 0)),
@@ -1596,16 +1607,7 @@ impl SpanPoly {
                     let (um_m, vm_m) = (u_m.mid(), v_m.mid());
                     let share = (um_m - um_b).abs() <= 0.1 * (u_box.hi - u_box.lo)
                         && (vm_m - vm_b).abs() <= 0.1 * (v_box.hi - v_box.lo);
-                    shift_rational_coeffs(
-                        coeffs,
-                        p,
-                        q,
-                        self.u_mid,
-                        self.v_mid,
-                        um_m,
-                        vm_m,
-                        &mut d,
-                    );
+                    shift_rational_coeffs(coeffs, p, q, self.u_mid, self.v_mid, um_m, vm_m, &mut d);
                     let delta_o_m = centre_and_check_shifted_rational(
                         &mut d,
                         p,
@@ -1641,14 +1643,7 @@ impl SpanPoly {
                         )?
                     } else {
                         shift_rational_coeffs(
-                            coeffs,
-                            p,
-                            q,
-                            self.u_mid,
-                            self.v_mid,
-                            um_b,
-                            vm_b,
-                            &mut d,
+                            coeffs, p, q, self.u_mid, self.v_mid, um_b, vm_b, &mut d,
                         );
                         let delta_o_b = centre_and_check_shifted_rational(
                             &mut d,
@@ -1673,16 +1668,7 @@ impl SpanPoly {
                     };
                     Some((box_v, Some(s_mid)))
                 } else {
-                    shift_rational_coeffs(
-                        coeffs,
-                        p,
-                        q,
-                        self.u_mid,
-                        self.v_mid,
-                        um_b,
-                        vm_b,
-                        &mut d,
-                    );
+                    shift_rational_coeffs(coeffs, p, q, self.u_mid, self.v_mid, um_b, vm_b, &mut d);
                     let delta_o_b = centre_and_check_shifted_rational(
                         &mut d,
                         p,
@@ -1774,9 +1760,8 @@ impl SpanPoly {
                     }
                 }
 
-                let pm = mid.map(|(u_m, v_m, lk_m)| {
-                    eval_shifted_taylor(&d, p, q, um, vm, u_m, v_m, lk_m)
-                });
+                let pm = mid
+                    .map(|(u_m, v_m, lk_m)| eval_shifted_taylor(&d, p, q, um, vm, u_m, v_m, lk_m));
                 let pr = eval_shifted_taylor(&d, p, q, um, vm, u_box, v_box, lk_box);
                 Some((pr, pm))
             }
@@ -1794,16 +1779,7 @@ impl SpanPoly {
                     let (um_m, vm_m) = (u_m.mid(), v_m.mid());
                     let share = (um_m - um_b).abs() <= 0.1 * (u_box.hi - u_box.lo)
                         && (vm_m - vm_b).abs() <= 0.1 * (v_box.hi - v_box.lo);
-                    shift_rational_coeffs(
-                        coeffs,
-                        p,
-                        q,
-                        self.u_mid,
-                        self.v_mid,
-                        um_m,
-                        vm_m,
-                        &mut d,
-                    );
+                    shift_rational_coeffs(coeffs, p, q, self.u_mid, self.v_mid, um_m, vm_m, &mut d);
                     let delta_o_m = centre_and_check_shifted_rational(
                         &mut d,
                         p,
@@ -1841,14 +1817,7 @@ impl SpanPoly {
                         )?
                     } else {
                         shift_rational_coeffs(
-                            coeffs,
-                            p,
-                            q,
-                            self.u_mid,
-                            self.v_mid,
-                            um_b,
-                            vm_b,
-                            &mut d,
+                            coeffs, p, q, self.u_mid, self.v_mid, um_b, vm_b, &mut d,
                         );
                         let delta_o_b = centre_and_check_shifted_rational(
                             &mut d,
@@ -1874,16 +1843,7 @@ impl SpanPoly {
                     };
                     Some((pr, Some(pm)))
                 } else {
-                    shift_rational_coeffs(
-                        coeffs,
-                        p,
-                        q,
-                        self.u_mid,
-                        self.v_mid,
-                        um_b,
-                        vm_b,
-                        &mut d,
-                    );
+                    shift_rational_coeffs(coeffs, p, q, self.u_mid, self.v_mid, um_b, vm_b, &mut d);
                     let delta_o_b = centre_and_check_shifted_rational(
                         &mut d,
                         p,
@@ -2099,10 +2059,7 @@ fn eval_rational_lk0_mid(
     if w_raw.lo.is_nan() || w_raw.hi.is_nan() {
         return None;
     }
-    let w00 = Ivl::new(
-        w_raw.lo.max(weight_hull.lo),
-        w_raw.hi.min(weight_hull.hi),
-    );
+    let w00 = Ivl::new(w_raw.lo.max(weight_hull.lo), w_raw.hi.min(weight_hull.hi));
     if !(w00.lo > 0.0 && w00.lo <= w00.hi && w00.hi.is_finite()) {
         return None;
     }
@@ -2243,10 +2200,7 @@ fn eval_rational_lk1_box(
     if w_raw.lo.is_nan() || w_raw.hi.is_nan() {
         return None;
     }
-    let w00 = Ivl::new(
-        w_raw.lo.max(weight_hull.lo),
-        w_raw.hi.min(weight_hull.hi),
-    );
+    let w00 = Ivl::new(w_raw.lo.max(weight_hull.lo), w_raw.hi.min(weight_hull.hi));
     if !(w00.lo > 0.0 && w00.lo <= w00.hi && w00.hi.is_finite()) {
         return None;
     }
@@ -2440,10 +2394,7 @@ fn eval_shifted_rational(
     if w_raw.lo.is_nan() || w_raw.hi.is_nan() {
         return None;
     }
-    let w00 = Ivl::new(
-        w_raw.lo.max(weight_hull.lo),
-        w_raw.hi.min(weight_hull.hi),
-    );
+    let w00 = Ivl::new(w_raw.lo.max(weight_hull.lo), w_raw.hi.min(weight_hull.hi));
     if !(w00.lo > 0.0 && w00.lo <= w00.hi && w00.hi.is_finite()) {
         return None;
     }
@@ -2461,11 +2412,7 @@ fn eval_shifted_rational(
                 VZ
             };
             for i in 0..=i_max {
-                let ca = BINOM
-                    .get(a)
-                    .and_then(|r| r.get(i))
-                    .copied()
-                    .unwrap_or(0.0);
+                let ca = BINOM.get(a).and_then(|r| r.get(i)).copied().unwrap_or(0.0);
                 for j in 0..=j_max {
                     if i == 0 && j == 0 {
                         continue;
@@ -2474,11 +2421,7 @@ fn eval_shifted_rational(
                     if is_zero(wij) {
                         continue;
                     }
-                    let cb = BINOM
-                        .get(b)
-                        .and_then(|r| r.get(j))
-                        .copied()
-                        .unwrap_or(0.0);
+                    let cb = BINOM.get(b).and_then(|r| r.get(j)).copied().unwrap_or(0.0);
                     let c = scale_exact_f64(wij, ca * cb);
                     let pij = out.at(a - i, b - j);
                     if !is_zero(pij.x) || !c.is_finite() {
@@ -2514,7 +2457,7 @@ fn eval_shifted_rational(
 
 /// Evaluates partial derivatives up to `lk` over `u_ivl x v_ivl` from shifted non-rational
 /// Taylor coefficients `d[i][j]` at `(um, vm)`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::indexing_slicing)]
 fn eval_shifted_taylor(
     d: &[[Ivl; 3]],
     p: usize,
@@ -2667,6 +2610,7 @@ fn curve_eval_f64(cn: &NurbsCurve, sp: usize, t: f64) -> Option<(f64, f64)> {
 /// Fast small-buffer (`p <= 3`) first-order curve derivative enclosure over `[t0, t1]`
 /// (`[C(box), C'(box)]`) and optional midpoint value `C(tc)`: avoids zeroing 81-entry basis
 /// tables and 10-entry `V3` arrays on cubic and lower-degree pcurves.
+#[allow(clippy::indexing_slicing)]
 fn curve_derivs_span_lk1(
     cn: &NurbsCurve,
     sp: usize,
@@ -2787,8 +2731,16 @@ fn curve_derivs_span_lk1(
     }
     Ok((
         [
-            V3 { x: x0, y: y0, z: IZ },
-            V3 { x: x1, y: y1, z: IZ },
+            V3 {
+                x: x0,
+                y: y0,
+                z: IZ,
+            },
+            V3 {
+                x: x1,
+                y: y1,
+                z: IZ,
+            },
         ],
         m0,
     ))
@@ -2797,6 +2749,7 @@ fn curve_derivs_span_lk1(
 /// Fast stack-allocated curve derivative enclosure on one polynomial piece `sp` over `[t0, t1]`
 /// (up to `ld_box`) and optionally at its midpoint `tc = 0.5 * (t0 + t1)` (up to `ld_mid`),
 /// sharing the basis and homogeneous derivatives at `tc`.
+#[allow(clippy::indexing_slicing)]
 fn curve_derivs_span_pair(
     cn: &NurbsCurve,
     sp: usize,
@@ -2809,7 +2762,8 @@ fn curve_derivs_span_pair(
     let mut out_box = [VZ; XORD + 1];
     let mut out_mid = [VZ; XORD + 1];
     let (k0, k1) = (knot(&cn.u, sp as isize), knot(&cn.u, sp as isize + 1));
-    if p > MAX_STACK_DEG || ld_box > XORD || k0.partial_cmp(&k1) != Some(core::cmp::Ordering::Less) {
+    if p > MAX_STACK_DEG || ld_box > XORD || k0.partial_cmp(&k1) != Some(core::cmp::Ordering::Less)
+    {
         let b = curve_derivs_over(cn, Ivl::new(t0, t1), ld_box, Some(sp))?;
         for (dst, &src) in out_box.iter_mut().zip(&b) {
             *dst = src;
@@ -3051,6 +3005,7 @@ fn compose_component(
 }
 
 /// Precomputes `dv^0 ..= dv^n` on the stack for [`compose_component`].
+#[allow(clippy::indexing_slicing)]
 fn precompute_dv_pow(dv: &Bs, n: usize) -> [Bs; ORDER + 1] {
     let mut dv_pow = [Bs::zero(); ORDER + 1];
     dv_pow[0] = Bs::constant(Ivl::from(1.0));
@@ -3061,6 +3016,7 @@ fn precompute_dv_pow(dv: &Bs, n: usize) -> [Bs; ORDER + 1] {
 }
 
 /// 1D polynomial product truncated at degree `n`.
+#[allow(clippy::indexing_slicing)]
 fn mul_1d(a: &[Ivl; XORD + 1], b: &[Ivl; XORD + 1], n: usize) -> [Ivl; XORD + 1] {
     let mut r = [IZ; XORD + 1];
     for i in 0..=n {
@@ -3080,6 +3036,7 @@ fn mul_1d(a: &[Ivl; XORD + 1], b: &[Ivl; XORD + 1], n: usize) -> [Ivl; XORD + 1]
 
 /// 1D composition `X(x) = sum P_ab / (a! b!) du(x)^a dv(x)^b` for `a + b <= n`, used by
 /// [`Work::strip_cell_eval`] (where curves depend only on `x`, not `y`).
+#[allow(clippy::indexing_slicing)]
 fn compose_1d(
     p: &SmallPartials,
     du: &[Ivl; XORD + 1],
@@ -3267,7 +3224,9 @@ fn sqrt_series(f: &Bs, n: usize) -> Option<Bs> {
     if f0.lo.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) || !f0.is_finite() {
         return None;
     }
-    let mut h = f.sub_n(&Bs::constant(f0), n).scale_n(Ivl::from(1.0) / f0, n);
+    let mut h = f
+        .sub_n(&Bs::constant(f0), n)
+        .scale_n(Ivl::from(1.0) / f0, n);
     h.set(0, 0, IZ);
     let mut sum = Bs::constant(Ivl::from(1.0));
     let mut hk = Bs::constant(Ivl::from(1.0));
@@ -3960,12 +3919,12 @@ impl<'a> Work<'a> {
         zcap: &mut [f64; 3],
     ) -> Result<()> {
         let ([s, su, sv], base) = {
-            let [s, su, sv] = self
-                .partials_over_lk1(face, end.x, end.y)?
-                .ok_or(SolidError::Unsupported {
-                    operation: OP,
-                    reason: "a surface whose weights are not proved positive at a point",
-                })?;
+            let [s, su, sv] =
+                self.partials_over_lk1(face, end.x, end.y)?
+                    .ok_or(SolidError::Unsupported {
+                        operation: OP,
+                        reason: "a surface whose weights are not proved positive at a point",
+                    })?;
             let fg = self.faces.get(face).ok_or_else(|| defect(NO_ENTRY))?;
             let base = fg.levels.first().copied().unwrap_or(end.y.lo);
             ([s, su, sv], base)
@@ -4069,15 +4028,7 @@ impl<'a> Work<'a> {
             {
                 let cn = self.curves.get(curve).ok_or_else(|| defect(NO_ENTRY))?;
                 add_knot_crossings_with_hull(
-                    cn,
-                    s,
-                    a,
-                    z,
-                    hull_u,
-                    hull_v,
-                    &lines_u,
-                    lines_v,
-                    &mut cuts,
+                    cn, s, a, z, hull_u, hull_v, &lines_u, lines_v, &mut cuts,
                 )?;
             }
             if cuts.len() > 2 {
@@ -4097,8 +4048,12 @@ impl<'a> Work<'a> {
             let single_level = if levels.len() <= 1 {
                 Some(0usize)
             } else {
-                let lo_j = levels.partition_point(|&l| l <= hull_v.lo).saturating_sub(1);
-                let hi_j = levels.partition_point(|&l| l <= hull_v.hi).saturating_sub(1);
+                let lo_j = levels
+                    .partition_point(|&l| l <= hull_v.lo)
+                    .saturating_sub(1);
+                let hi_j = levels
+                    .partition_point(|&l| l <= hull_v.hi)
+                    .saturating_sub(1);
                 (lo_j == hi_j).then_some(lo_j)
             };
             for idx in 0..cuts.len().saturating_sub(1) {
@@ -4189,10 +4144,10 @@ impl<'a> Work<'a> {
             (a, top)
         };
         let mut ends = [0.0; 2];
-        for (slot, t) in ends.iter_mut().zip([ts, te]) {
+        for (slot, (t, side)) in ends.iter_mut().zip([(ts, 1), (te, -1)]) {
             let u = {
                 let cn = self.curves.get(curve).ok_or_else(|| defect(NO_ENTRY))?;
-                let sp = span(&cn.u, cn.p, cn.n, t);
+                let sp = sided_span(&cn.u, cn.p, cn.n, t, side);
                 let ([d0, _], _) = curve_derivs_span_lk1(cn, sp, t, t, false)?;
                 d0.x
             };
@@ -4333,8 +4288,14 @@ impl<'a> Work<'a> {
             if let &[x0, x1] = pair {
                 let tm = 0.5 * (x0 + x1);
                 let spans = {
-                    let c0 = self.curves.get(sides[0].1).ok_or_else(|| defect(NO_ENTRY))?;
-                    let c1 = self.curves.get(sides[1].1).ok_or_else(|| defect(NO_ENTRY))?;
+                    let c0 = self
+                        .curves
+                        .get(sides[0].1)
+                        .ok_or_else(|| defect(NO_ENTRY))?;
+                    let c1 = self
+                        .curves
+                        .get(sides[1].1)
+                        .ok_or_else(|| defect(NO_ENTRY))?;
                     [span(&c0.u, c0.p, c0.n, tm), span(&c1.u, c1.p, c1.n, tm)]
                 };
                 self.push(Item {
@@ -4427,12 +4388,7 @@ impl<'a> Work<'a> {
     }
 
     /// Cached first-order (`[S, S_u, S_v]`) partials hulled over all spans intersecting `u x v`.
-    fn partials_over_lk1(
-        &self,
-        face_idx: usize,
-        u: Ivl,
-        v: Ivl,
-    ) -> Result<Option<[V3<Ivl>; 3]>> {
+    fn partials_over_lk1(&self, face_idx: usize, u: Ivl, v: Ivl) -> Result<Option<[V3<Ivl>; 3]>> {
         let bad = || SolidError::Unsupported {
             operation: OP,
             reason: "a parameter box that is not finite",
@@ -4452,6 +4408,7 @@ impl<'a> Work<'a> {
         );
         let mut out: Option<[V3<Ivl>; 3]> = None;
         for ku in ku0..=ku1 {
+            self.k.check_cancelled(OP)?;
             let (ua, ub) = span_range(&cn.u, cn.p, cn.nu, ku);
             let (a0, a1) = (u.lo.max(ua), u.hi.min(ub));
             if a0
@@ -4503,6 +4460,7 @@ impl<'a> Work<'a> {
         let mut sum = Ivl::from(0.0);
         let mut stack = vec![(a, b, 0u32)];
         while let Some((s0, s1, depth)) = stack.pop() {
+            self.k.check_cancelled(OP)?;
             if let Some([s, su, sv]) = self.partials_over_lk1(face_idx, u, Ivl::new(s0, s1))? {
                 let g = self.weight.density_v3(s, su, sv);
                 sum = sum + Ivl::from(g.mag()) * (Ivl::from(s1) - Ivl::from(s0));
@@ -4677,6 +4635,7 @@ impl<'a> Work<'a> {
 
     /// A sweep cell's enclosure, signed, whether it is to be cut along `t`, and whether it
     /// used its Taylor model (or can be promoted from order 0).
+    #[allow(clippy::indexing_slicing)]
     fn sweep_cell(
         &mut self,
         piece: usize,
@@ -4912,14 +4871,9 @@ impl<'a> Work<'a> {
         let v_m = Ivl::new(vb_m.lo.max(true_v.lo), vb_m.hi.min(true_v.hi));
 
         // Shared surface partial evaluation for box (order `ord + 1`) and midpoint (order `ord`).
-        let Some((pr, Some(pm))) = self.piece_partials_pair(
-            face_idx,
-            (ku, kv),
-            u_c,
-            v_c,
-            ord + 1,
-            Some((u_m, v_m, ord)),
-        ) else {
+        let Some((pr, Some(pm))) =
+            self.piece_partials_pair(face_idx, (ku, kv), u_c, v_c, ord + 1, Some((u_m, v_m, ord)))
+        else {
             self.counts.taylor += 1;
             return Ok((Ivl::whole(), true, false));
         };
@@ -5177,6 +5131,7 @@ impl<'a> Work<'a> {
         Ok((enc, settled, least))
     }
 
+    #[allow(clippy::indexing_slicing)]
     fn strip_cell_eval(
         &self,
         strip: usize,
@@ -5277,15 +5232,8 @@ impl<'a> Work<'a> {
                 let vm = Ivl::new(d_mid[0].y.lo.max(hv.lo), d_mid[0].y.hi.min(hv.hi));
                 let mut kk = piece_of(&fg.cn, u, v);
                 if kk.is_none() {
-                    (u, v) = tighten_monotone(
-                        cn,
-                        sp,
-                        Ivl::new(t.0, t.1),
-                        d_box[1].x,
-                        d_box[1].y,
-                        u,
-                        v,
-                    )?;
+                    (u, v) =
+                        tighten_monotone(cn, sp, Ivl::new(t.0, t.1), d_box[1].x, d_box[1].y, u, v)?;
                     kk = piece_of(&fg.cn, u, v);
                 }
                 side_box_uv[side] = (u, v);
@@ -5728,6 +5676,10 @@ impl<'a> Work<'a> {
             } else {
                 continue; // a cell of single parameters: kept as it is
             };
+            // both children need an evaluation; with one left, stop at the budget
+            if self.counts.cells.saturating_add(2) > self.cap {
+                return out(self, best, EnclosureStop::Budget);
+            }
             if let Some(a) = self.alive.get_mut(i) {
                 *a = false;
             }
@@ -6989,9 +6941,10 @@ mod tests {
                 }
             }
             if check_origin_ratio {
-                let old =
-                    nurbs_partials_within_span(cn, ku, kv, u_box.lo, u_box.hi, v_box.lo, v_box.hi, 2)
-                        .unwrap();
+                let old = nurbs_partials_within_span(
+                    cn, ku, kv, u_box.lo, u_box.hi, v_box.lo, v_box.hi, 2,
+                )
+                .unwrap();
                 let (a, c) = if along_u { (1, 0) } else { (0, 1) };
                 for (n, o) in comps(pr2.at(a, c)).into_iter().zip(comps(old.at(a, c))) {
                     assert!(
@@ -7107,5 +7060,96 @@ mod tests {
         let mut bad = ext;
         bad.pw[3] = -1.0;
         assert!(SpanPoly::build(&bad, 3, 3).is_none());
+    }
+
+    /// Closed-form containment oracle for cached rational `SpanPoly` derivatives, including
+    /// orders strictly above the polynomial degree (`p = q = 1`, verified through `lk = 4`).
+    #[test]
+    fn rational_span_poly_closed_form_derivative_containment() {
+        // Bilinear rational patch on [0, 1]^2 with W(u, v) = (1 + u)(1 + v):
+        //   x(u, v) = 100 + 1 / (1 + u)
+        //   y(u, v) = -50 + 1 / (1 + v)
+        //   z(u, v) = 200 + 1 / ((1 + u)(1 + v))
+        // Homogeneous control points P_h[i, j] = (x*w, y*w, z*w, w):
+        //   (0,0): w=1, (101, -49, 201, 1)
+        //   (0,1): w=2, (202, -99, 401, 2)
+        //   (1,0): w=2, (201, -98, 401, 2)
+        //   (1,1): w=4, (402, -198, 801, 4)
+        let net = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 2,
+            nv: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![
+                101.0, -49.0, 201.0, 1.0, 202.0, -99.0, 401.0, 2.0, 201.0, -98.0, 401.0, 2.0,
+                402.0, -198.0, 801.0, 4.0,
+            ],
+        };
+        let sp = SpanPoly::build(&net, 1, 1).unwrap();
+        assert!(matches!(sp.data, SpanCoeffs::Rational { .. }));
+
+        let fact = |k: usize| (1..=k).fold(1.0_f64, |acc, m| acc * m as f64);
+        let exact_deriv = |u: f64, v: f64, a: usize, c: usize| -> [f64; 3] {
+            let sign_a = if a % 2 == 0 { 1.0 } else { -1.0 };
+            let sign_c = if c % 2 == 0 { 1.0 } else { -1.0 };
+            let du = (1.0 + u).powi((a + 1) as i32);
+            let dv = (1.0 + v).powi((c + 1) as i32);
+            let x = if c > 0 {
+                0.0
+            } else if a == 0 {
+                100.0 + 1.0 / (1.0 + u)
+            } else {
+                sign_a * fact(a) / du
+            };
+            let y = if a > 0 {
+                0.0
+            } else if c == 0 {
+                -50.0 + 1.0 / (1.0 + v)
+            } else {
+                sign_c * fact(c) / dv
+            };
+            let z = if a == 0 && c == 0 {
+                200.0 + 1.0 / ((1.0 + u) * (1.0 + v))
+            } else {
+                sign_a * sign_c * fact(a) * fact(c) / (du * dv)
+            };
+            [x, y, z]
+        };
+
+        let u_box = Ivl::new(0.25, 0.375);
+        let v_box = Ivl::new(0.5, 0.625);
+        let lk = 4; // strictly exceeds polynomial degree p = q = 1
+        let ([s1, su1, sv1], _) = sp.eval_lk1(u_box, v_box, None).unwrap();
+        let (pr, _) = sp.eval_pair(u_box, v_box, lk, None).unwrap();
+
+        let comps = |p: V3<Ivl>| [p.x, p.y, p.z];
+        for i in 0..=4 {
+            let u = u_box.lo + (u_box.hi - u_box.lo) * f64::from(i) / 4.0;
+            for j in 0..=4 {
+                let v = v_box.lo + (v_box.hi - v_box.lo) * f64::from(j) / 4.0;
+                for (pa, pb, v_lk1) in [(0, 0, s1), (1, 0, su1), (0, 1, sv1)] {
+                    let ex = exact_deriv(u, v, pa, pb);
+                    for (val, ivl) in ex.into_iter().zip(comps(v_lk1)) {
+                        assert!(
+                            ivl.lo <= val && val <= ivl.hi,
+                            "lk1 P[{pa}][{pb}] at ({u},{v}): {val} not in {ivl:?}"
+                        );
+                    }
+                }
+                for a in 0..=lk {
+                    for c in 0..=(lk - a) {
+                        let ex = exact_deriv(u, v, a, c);
+                        for (val, ivl) in ex.into_iter().zip(comps(pr.at(a, c))) {
+                            assert!(
+                                ivl.lo <= val && val <= ivl.hi,
+                                "pair P[{a}][{c}] at ({u},{v}): {val} not in {ivl:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

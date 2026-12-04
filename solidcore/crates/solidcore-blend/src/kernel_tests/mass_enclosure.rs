@@ -127,7 +127,8 @@ fn a_far_rational_cells_partials_are_taken_about_the_cell() {
 }
 
 /// End-to-end volume, sign, and surface-area enclosures on `rounded_box` (which has a far
-/// rational fillet face) stay sound and reach tight width through the cached rational path.
+/// rational fillet face) stay sound and reach tight width; rational `SpanPoly` dispatch and
+/// derivative accuracy are covered directly in `solidcore_kernel::mass::enclosure::tests`.
 #[test]
 fn rational_rounded_box_volume_and_area_enclosures() {
     let mut k = Kernel::default();
