@@ -1,10 +1,10 @@
 //! An Endplate Connector's Mating Surface: per end, the member face its end plate bolts to
 //! ([`mating_face`]), what the kernel's wall scan finds across that face (one query per end: its
-//! holes and a coarse grid over the plate), and the ends grouped into kinds of mating face with
-//! their check lines ([`MatingReport`]). The connector finds them as it places its plates, before
-//! it cuts anything, and keeps them in its result ([`crate::ModelState::mating_report`]); nothing
-//! is saved in the document. The editor asks for one kind's scan lines on demand
-//! ([`MatingReport::scanned`]).
+//! holes, a coarse grid over the plate and a few lines across it), and the ends grouped into
+//! kinds of mating face with their check lines ([`MatingReport`]). The connector finds them as it
+//! places its plates, before it cuts anything, and keeps them in its result
+//! ([`crate::ModelState::mating_report`]); nothing is saved in the document. The editor asks for
+//! one kind's scan lines on demand ([`MatingReport::scanned`]).
 use crate::end_plate::{EndFrame, HoleAt, PlateNums, along, holes_at, nums, seg_dist, slot_ends};
 use crate::expr::{Kind, Value};
 use crate::{Document, Feature, FeatureKind, ModelBody, ModelState, frame};
@@ -27,6 +27,8 @@ const RIM: usize = 16;
 const GRID_SPACING: f64 = 20.0;
 /// The most grid intervals along each side of the plate (16 x 16 points at most).
 const GRID: usize = 15;
+/// The plate's own scan lines each way, evenly through it.
+const PLATE_LINES: usize = 4;
 /// The most points the kernel's wall scan judges in one query.
 const MAX_POINTS: usize = 4096;
 /// The deepest the scan looks past the face, mm (the kernel's cap).
@@ -90,6 +92,9 @@ pub struct MatingKind {
     pub holes: Vec<HoleVerdict>,
     /// The verdicts at a grid of points over the plate.
     pub plate_on: Vec<WallVerdict>,
+    /// The verdicts of the runs along each of the plate's own scan lines (across it, then up it),
+    /// which see a radius narrower than the grid.
+    pub plate_lines: Vec<Vec<WallVerdict>>,
     pub gap: f64,
     /// The Endplate Connector plate the ends bolt to, by body name.
     pub plate_to_plate: Option<String>,
@@ -164,7 +169,7 @@ fn area(r: &Region2) -> f64 {
 }
 
 /// The points every end is asked about, in plate coordinates: per hole its centre and rim, then
-/// a grid over the plate.
+/// a grid over the plate; and the plate's own scan lines.
 struct Asked {
     points: Vec<[f64; 2]>,
     /// Each hole's points, by range in `points`.
@@ -173,6 +178,8 @@ struct Asked {
     plate: std::ops::Range<usize>,
     /// The plate's outline (corner chamfers cut).
     outline: Vec<[f64; 2]>,
+    /// Lines across and up the plate, inside its outline.
+    lines: Vec<([f64; 2], [f64; 2])>,
     /// Each hole's slot ends and radius, for clearances.
     capsules: Vec<(Vec2, Vec2, f64)>,
 }
@@ -217,6 +224,18 @@ fn asked(p: &PlateNums, holes: &[HoleAt], hole: f64, slot: f64) -> Asked {
         }
     }
     let plate = start..points.len();
+    // Lines evenly through the plate each way, short of the chamfered corners.
+    let mut lines = Vec::with_capacity(2 * PLATE_LINES);
+    for (k, l) in [(1, 0), (0, 1)] {
+        let (lo, hi) = ([p.x0, p.y0], [p.x1, p.y1]);
+        for i in 0..PLATE_LINES {
+            let s = lo[k] + (hi[k] - lo[k]) * (2 * i + 1) as f64 / (2 * PLATE_LINES) as f64;
+            let cut = (c - (s - lo[k]).min(hi[k] - s)).max(0.0);
+            let (mut a, mut b) = ([0.0; 2], [0.0; 2]);
+            (a[k], b[k], a[l], b[l]) = (s, s, lo[l] + cut, hi[l] - cut);
+            lines.push((a, b));
+        }
+    }
     let outline = if c > 0.0 {
         vec![
             [p.x0 + c, p.y0],
@@ -231,7 +250,7 @@ fn asked(p: &PlateNums, holes: &[HoleAt], hole: f64, slot: f64) -> Asked {
     } else {
         vec![[p.x0, p.y0], [p.x1, p.y0], [p.x1, p.y1], [p.x0, p.y1]]
     };
-    Asked { points, holes: ranges, plate, outline, capsules }
+    Asked { points, holes: ranges, plate, outline, lines, capsules }
 }
 
 /// What a kind's scan lines need again: the mating body as it was before the connector cut it,
@@ -453,7 +472,7 @@ fn read_end(
         reach: if size.is_finite() { size.clamp(1.0, MAX_REACH) } else { MAX_REACH },
         front: (ep.x1 - ep.x0).max(ep.y1 - ep.y0).clamp(1.0, MAX_REACH),
         points: ask.points.iter().map(|&p| flip(p)).collect(),
-        lines: Vec::new(),
+        lines: ask.lines.iter().map(|&(a, b)| (flip(a), flip(b))).collect(),
     };
     let Ok((tol, Some(scan))) = kernel::probe::probe(&b.body, "wall scan", |p| (p.zone_tolerance(), p.wall_scan(&q))) else {
         return Outcome::Refused;
@@ -465,7 +484,7 @@ fn read_end(
         .collect();
     let source = Source {
         body: b.body.clone(),
-        query: WallQuery { points: Vec::new(), ..q },
+        query: WallQuery { points: Vec::new(), lines: Vec::new(), ..q },
         hand: h,
         bounds: [ep.x0, ep.y0, ep.x1, ep.y1],
         capsules: ask.capsules.clone(),
@@ -495,7 +514,8 @@ fn label(doc: &Document, vals: &BTreeMap<String, Value>, b: &ModelBody, thicknes
 }
 
 /// Whether two ends' scans match relative to the plate: wall, tube, taper, gap and the plate
-/// bolted to within the zone tolerance, and every hole and grid point's verdict.
+/// bolted to within the zone tolerance, every hole and grid point's verdict, and the verdicts
+/// along the plate's lines.
 fn same(a: &Read, b: &Read) -> bool {
     let tol = 2.0 * a.tol.max(b.tol);
     let (s, t) = (&a.scan, &b.scan);
@@ -506,6 +526,12 @@ fn same(a: &Read, b: &Read) -> bool {
         && a.face.plate_body == b.face.plate_body
         && (!a.face.plate_body || a.face.body == b.face.body)
         && s.points == t.points
+        && run_verdicts(s) == run_verdicts(t)
+}
+
+/// The verdicts of each scan line's runs.
+fn run_verdicts(s: &WallScan) -> Vec<Vec<WallVerdict>> {
+    s.lines.iter().map(|runs| runs.iter().map(|r| r.verdict).collect()).collect()
 }
 
 /// The kind `r` stands for, for `ends`.
@@ -541,6 +567,7 @@ fn kind_of(r: &Read, ends: Vec<u32>, ask: &Asked) -> MatingKind {
         lines: Vec::new(),
         holes,
         plate_on: r.scan.points.get(ask.plate.clone()).unwrap_or_default().to_vec(),
+        plate_lines: run_verdicts(&r.scan),
         gap: r.face.gap.max(0.0),
         plate_to_plate: r.face.plate_body.then(|| r.face.body.clone()),
     }
@@ -561,13 +588,11 @@ fn non_flat(lines: &[(([f64; 2], [f64; 2]), Vec<WallRun>)]) -> Vec<(WallVerdict,
 }
 
 /// What the plate of `kind` runs onto that stops it sitting flat ("root radius", "corner
-/// radius", "flange"), each once, at any point of the grid over it.
-// ponytail: the grid is at most 20 mm apart, so a radius narrower than that between its points
-// is missed; the editor's scan lines see it.
+/// radius", "flange"), each once, at any point of the grid over it or along its lines.
 fn plate_conflicts(kind: &MatingKind) -> Vec<&'static str> {
     [(WallVerdict::RootRadius, "root radius"), (WallVerdict::CornerRadius, "corner radius"), (WallVerdict::Proud, "flange")]
         .into_iter()
-        .filter(|(v, _)| kind.plate_on.contains(v))
+        .filter(|(v, _)| kind.plate_on.contains(v) || kind.plate_lines.iter().flatten().any(|w| w == v))
         .map(|(_, s)| s)
         .collect()
 }

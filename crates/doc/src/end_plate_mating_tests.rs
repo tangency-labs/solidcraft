@@ -214,3 +214,23 @@ fn a_tapered_flange_is_clear_with_taper_washers() {
     assert_eq!(k.holes[0].state, HoleState::Clear);
     assert!(lines.contains(&"EP-1.1: taper washers needed".to_string()), "{lines:?}");
 }
+
+#[test]
+fn a_root_radius_narrower_than_the_grid_is_still_a_plate_conflict() {
+    // A channel 200 deep, flanges 12, root radius 10: flat for 78 each side of the middle, the
+    // radius to 88, then the flange. A plate 190 tall puts grid rows 19 apart at 76 (flat) and 95
+    // (on the flange): the radius between them is seen only by the plate's own lines.
+    let channel = json!({"kind": "channel", "height": "200", "width": "75", "web": "8", "flange": "12", "root_radius": "10"});
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], channel, "C", json!({}));
+    let st = evaluated(&doc);
+    let web = bounds(&st, "C").max.x - 8.0;
+    add_member(&mut doc, [[0.0, 0.0], [web, 0.0]], tube(), "B", turned());
+    let st = evaluated(&doc);
+    let end = end_at(&doc, &st, "B", Vec3::X, web, 1);
+    let fid = add_connector(&mut doc, &st, vec![end], rect(-95.0, 95.0, -30.0, 30.0, 10.0), vec![hole(0.0, 0.0)]);
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert_eq!(kinds.len(), 1, "{lines:?}");
+    assert!(!kinds[0].plate_on.contains(&WallVerdict::RootRadius), "the grid misses it: {:?}", kinds[0].plate_on);
+    assert!(lines.contains(&"EP-1.1: the plate runs onto the root radius, so it can't sit flat".to_string()), "{lines:?}");
+}
