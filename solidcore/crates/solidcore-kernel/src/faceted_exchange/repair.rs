@@ -2729,16 +2729,18 @@ fn by_nesting(
             let h = dot(sub(*x, p), n);
             h * h <= 4.0 * SAME_CORNER * SAME_CORNER * size
         };
-        // Where a corner of a piece lies round the given facet's edge: at its own corners 0, 1
-        // and 2, or a part of the way along one of its sides (a split puts a corner within the
-        // weld of a side). A corner elsewhere has none.
+        // Where a corner of a piece may lie round the given facet's edge: at its own corners 0, 1
+        // and 2, or a part of the way along any side within twice the weld of it (a split puts
+        // a corner on one side; on a narrow facet it may lie within the weld of two).
         let sides_of_g = [(p, q), (q, r), (r, p)];
-        let round = |i: u32| -> Option<f64> {
+        let round = |i: u32| -> Vec<f64> {
             if let Some(k) = g.iter().position(|c| *c == i) {
-                return Some(k as f64);
+                return vec![k as f64];
             }
-            let x = points.get(i as usize)?;
-            let mut best: Option<(f64, f64)> = None;
+            let Some(x) = points.get(i as usize) else {
+                return Vec::new();
+            };
+            let mut at = Vec::new();
             for (k, (u, v)) in sides_of_g.iter().enumerate() {
                 let side = sub(*v, *u);
                 let long = dot(side, side);
@@ -2753,13 +2755,14 @@ fn by_nesting(
                     *x,
                     [u[0] + t * side[0], u[1] + t * side[1], u[2] + t * side[2]],
                 );
-                let d = dot(off, off);
-                if d <= 4.0 * SAME_CORNER * SAME_CORNER && best.is_none_or(|(e, _)| d < e) {
-                    best = Some((d, k as f64 + t));
+                if dot(off, off) <= 4.0 * SAME_CORNER * SAME_CORNER {
+                    at.push(k as f64 + t);
                 }
             }
-            best.map(|(_, at)| at)
+            at
         };
+        // Whether a place round the edge lies on side `k` (its two ends included).
+        let on_side = |at: f64, k: f64| (at - k).rem_euclid(3.0) <= 1.0 + 1e-12;
         let mut found = None;
         for (me, t) in g.iter().filter_map(|k| by_corner.get(k)).flatten() {
             charge(&mut work, 1, cancelled)?;
@@ -2773,15 +2776,37 @@ fn by_nesting(
             }
             // A piece whose corners all lie round the edge runs the given facet's way when they
             // go round it forward, one turn in all (three), and against it when backward (two
-            // turns, six): however much a narrow piece leans off the plane. Only a piece with a
-            // corner inside is judged by its normal.
-            let [Some(a), Some(b), Some(c)] = t.map(round) else {
-                found = Some((*me, dot(n, normal(t))));
-                break;
-            };
+            // turns, six): however much a narrow piece leans off the plane. Every reading of
+            // where its corners lie is weighed, but one that puts all three on one side is no
+            // piece of the facet (it would have no area in it) and is left out. When the
+            // readings left agree, they decide; a piece with a corner inside, or whose readings
+            // disagree, is judged by its normal.
+            let [ra, rb, rc] = t.map(round);
             let step = |from: f64, to: f64| (to - from).rem_euclid(3.0);
-            let turns = step(a, b) + step(b, c) + step(c, a);
-            found = Some((*me, if turns < 4.5 { 1.0 } else { -1.0 }));
+            let mut ways = (false, false);
+            for a in &ra {
+                for b in &rb {
+                    for c in &rc {
+                        if (0..3).any(|k| {
+                            let k = f64::from(k);
+                            on_side(*a, k) && on_side(*b, k) && on_side(*c, k)
+                        }) {
+                            continue;
+                        }
+                        if step(*a, *b) + step(*b, *c) + step(*c, *a) < 4.5 {
+                            ways.0 = true;
+                        } else {
+                            ways.1 = true;
+                        }
+                    }
+                }
+            }
+            let along = match ways {
+                (true, false) => 1.0,
+                (false, true) => -1.0,
+                _ => dot(n, normal(t)),
+            };
+            found = Some((*me, along));
             break;
         }
         if let Some(slot) =
@@ -2908,80 +2933,28 @@ fn charge(work: &mut u64, n: u64, cancelled: &dyn Fn() -> bool) -> Result<(), Re
     Ok(())
 }
 
-/// A grid of cells over the bounds of a mesh's shells, for [`by_nesting`]: each shell is listed
-/// in the cells its bounds cover, or, when they cover more than [`ShellGrid::MOST_CELLS`], among
-/// the large shells weighed for every point. A shell that holds another holds its lowest corner,
-/// so the shells listed in that corner's cell, and the large ones, are all that can hold it.
-/// A cell is, along each axis, as long as the shells typically are along it (their median
-/// extent), so parts in a row, a sheet or a block each cover a cell or a few. Only the cells a
-/// shell covers are kept, so a shell far from the rest makes no cell larger.
+/// Grids of cells over the bounds of a mesh's shells, for [`by_nesting`], in levels: each
+/// level's cell is, along each axis, as long as its shells typically are (their median extent),
+/// and lists each of them in the cells its bounds cover; a shell that would cover more than
+/// [`ShellGrid::MOST_CELLS`] goes up to the next level, made over the shells that came up. So
+/// parts in a row, a sheet or a block, small and large mixed, each cover a cell or a few at
+/// their own level, and only the cells a shell covers are kept, so a shell far from the rest
+/// makes no cell larger. A shell that holds another holds its lowest corner, so the shells
+/// listed in that corner's cell at every level, and those left over the last level, are all
+/// that can hold it.
 struct ShellGrid {
-    lo: V3,
-    cell: V3,
-    cells: HashMap<[i64; 3], Vec<usize>>,
+    levels: Vec<GridLevel>,
     large: Vec<usize>,
 }
 
-impl ShellGrid {
-    /// How many cells a shell may be listed in before it counts as large.
-    const MOST_CELLS: u64 = 64;
+/// One level of a [`ShellGrid`].
+struct GridLevel {
+    lo: V3,
+    cell: V3,
+    cells: HashMap<[i64; 3], Vec<usize>>,
+}
 
-    /// The grid over `bounds`; each shell and each cell it is listed in is charged to `work`.
-    fn new(
-        bounds: &[(V3, V3)],
-        work: &mut u64,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, RepairError> {
-        let mut lo = [f64::INFINITY; 3];
-        for (l, _) in bounds {
-            charge(work, 1, cancelled)?;
-            for (a, x) in lo.iter_mut().zip(l) {
-                *a = a.min(*x);
-            }
-        }
-        let mut cell = [1.0; 3];
-        for (i, c) in cell.iter_mut().enumerate() {
-            let mut extents: Vec<f64> = Vec::new();
-            for (l, h) in bounds {
-                charge(work, 1, cancelled)?;
-                extents.push(h.get(i).copied().unwrap_or(0.0) - l.get(i).copied().unwrap_or(0.0));
-            }
-            extents.sort_by(f64::total_cmp);
-            let typical = extents.get(extents.len() >> 1).copied().unwrap_or(0.0);
-            if typical > 0.0 && typical.is_finite() {
-                *c = typical;
-            }
-        }
-        let mut grid = Self {
-            lo,
-            cell,
-            cells: HashMap::new(),
-            large: Vec::new(),
-        };
-        for (i, (l, h)) in bounds.iter().enumerate() {
-            charge(work, 1, cancelled)?;
-            let ([ax, ay, az], [bx, by, bz]) = (grid.at(*l), grid.at(*h));
-            let count = [(ax, bx), (ay, by), (az, bz)]
-                .iter()
-                .fold(1u64, |n, (a, b)| {
-                    n.saturating_mul(b.saturating_sub(*a).unsigned_abs().saturating_add(1))
-                });
-            if count > Self::MOST_CELLS {
-                grid.large.push(i);
-                continue;
-            }
-            charge(work, count, cancelled)?;
-            for x in ax..=bx {
-                for y in ay..=by {
-                    for z in az..=bz {
-                        grid.cells.entry([x, y, z]).or_default().push(i);
-                    }
-                }
-            }
-        }
-        Ok(grid)
-    }
-
+impl GridLevel {
     /// The cell a point lies in.
     fn at(&self, p: V3) -> [i64; 3] {
         [0, 1, 2].map(|i| {
@@ -2998,12 +2971,96 @@ impl ShellGrid {
             }
         })
     }
+}
 
-    /// The shells that could hold the point `p`: those listed in its cell, and the large ones.
+impl ShellGrid {
+    /// How many cells a shell may be listed in at one level before it goes up a level.
+    const MOST_CELLS: u64 = 64;
+    /// Most levels; the shells left over the last are weighed for every point.
+    const MOST_LEVELS: usize = 32;
+
+    /// The grid over `bounds`; each shell, at each level it is placed at, and each cell it is
+    /// listed in are charged to `work`.
+    fn new(
+        bounds: &[(V3, V3)],
+        work: &mut u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, RepairError> {
+        let mut levels = Vec::new();
+        let mut rest: Vec<usize> = (0..bounds.len()).collect();
+        while !rest.is_empty() && levels.len() < Self::MOST_LEVELS {
+            let mut lo = [f64::INFINITY; 3];
+            for (l, _) in rest.iter().filter_map(|i| bounds.get(*i)) {
+                charge(work, 1, cancelled)?;
+                for (a, x) in lo.iter_mut().zip(l) {
+                    *a = a.min(*x);
+                }
+            }
+            let mut cell = [1.0; 3];
+            for (i, c) in cell.iter_mut().enumerate() {
+                let mut extents: Vec<f64> = Vec::new();
+                for (l, h) in rest.iter().filter_map(|k| bounds.get(*k)) {
+                    charge(work, 1, cancelled)?;
+                    extents
+                        .push(h.get(i).copied().unwrap_or(0.0) - l.get(i).copied().unwrap_or(0.0));
+                }
+                extents.sort_by(f64::total_cmp);
+                let typical = extents.get(extents.len() >> 1).copied().unwrap_or(0.0);
+                if typical > 0.0 && typical.is_finite() {
+                    *c = typical;
+                }
+            }
+            let mut level = GridLevel {
+                lo,
+                cell,
+                cells: HashMap::new(),
+            };
+            let mut up = Vec::new();
+            for i in rest {
+                charge(work, 1, cancelled)?;
+                let Some((l, h)) = bounds.get(i) else {
+                    continue;
+                };
+                let ([ax, ay, az], [bx, by, bz]) = (level.at(*l), level.at(*h));
+                let count = [(ax, bx), (ay, by), (az, bz)]
+                    .iter()
+                    .fold(1u64, |n, (a, b)| {
+                        n.saturating_mul(b.saturating_sub(*a).unsigned_abs().saturating_add(1))
+                    });
+                if count > Self::MOST_CELLS {
+                    up.push(i);
+                    continue;
+                }
+                charge(work, count, cancelled)?;
+                for x in ax..=bx {
+                    for y in ay..=by {
+                        for z in az..=bz {
+                            level.cells.entry([x, y, z]).or_default().push(i);
+                        }
+                    }
+                }
+            }
+            let placed = !level.cells.is_empty();
+            levels.push(level);
+            rest = up;
+            // A level that placed no shell would place none again (the same shells, the same
+            // medians): the rest are large.
+            if !placed {
+                break;
+            }
+        }
+        Ok(Self {
+            levels,
+            large: rest,
+        })
+    }
+
+    /// The shells that could hold the point `p`: those listed in its cell at every level, and
+    /// the large ones.
     fn holding(&self, p: V3) -> impl Iterator<Item = usize> + '_ {
-        self.cells
-            .get(&self.at(p))
-            .into_iter()
+        self.levels
+            .iter()
+            .filter_map(move |level| level.cells.get(&level.at(p)))
             .flatten()
             .chain(&self.large)
             .copied()

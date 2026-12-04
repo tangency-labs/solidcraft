@@ -822,30 +822,25 @@ fn a_collapse_that_would_take_a_corner_past_the_limit_is_not_made() {
     let mut reach = vec![0.0; points.len()];
     reach[8] = 0.006;
     let mut tris = triangles.clone();
+    let mut names = HashMap::new();
     assert_eq!(
-        remove_slivers(
-            &points,
-            &mut tris,
-            &mut reach,
-            &mut dropped,
-            &mut HashMap::new()
-        ),
+        remove_slivers(&points, &mut tris, &mut reach, &mut dropped, &mut names),
         0
     );
     assert_eq!(tris, triangles);
-    // From where it was, the collapse is made, and corner 4 now reaches 5 µm.
+    assert!(
+        names.is_empty(),
+        "a collapse not made is not recorded: {names:?}"
+    );
+    // From where it was, the collapse is made, corner 4 now reaches 5 µm, and the renaming of
+    // corner 8 into 4 is recorded for step 7.
     let mut reach = vec![0.0; points.len()];
     assert_eq!(
-        remove_slivers(
-            &points,
-            &mut tris,
-            &mut reach,
-            &mut dropped,
-            &mut HashMap::new()
-        ),
+        remove_slivers(&points, &mut tris, &mut reach, &mut dropped, &mut names),
         1
     );
     assert!((reach[4] - 0.005).abs() < 1e-12, "{}", reach[4]);
+    assert_eq!(names, HashMap::from([(8, 4)]));
 }
 
 /// A comb-shaped rim with `teeth` teeth: each tooth's tip is a convex corner, and each gap
@@ -1854,6 +1849,50 @@ fn renaming_follows_a_chain_and_drops_what_it_folds() {
 }
 
 #[test]
+fn a_split_corner_near_two_sides_keeps_the_side_it_was_split_on() {
+    // CodeRabbit's case: the base A-C-B is 1.4 µm wide, and M, where it is split, lies within
+    // the weld of both A-B (0.86 µm) and A-C (0.58 µm). Read on A-C, the piece A-C-M would lie
+    // all on that side, with no area in the facet, so M is read on A-B, where the split put it,
+    // and the piece runs the base's way. With A-M-D and C-A-D given reversed, the base is one
+    // of three votes out of five, and the tetrahedron stays a solid, its volume added.
+    // In both mirror images, so the facets run round both ways.
+    for mirror in [1.0, -1.0] {
+        let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+        let base = points.len() as u32;
+        let (a, b, c, d, m) = (base, base + 1, base + 2, base + 3, base + 4);
+        let at = |p: V3| [p[0] + 4.0, mirror * p[1] + 5.0, p[2] + 4.0];
+        points.extend([
+            at([0.0, 0.0, 0.0]),
+            at([2.0, 0.0, 0.0]),
+            at([1.4, 0.0014, 0.0]),
+            at([0.0, 0.0, 2.0]),
+            at([1.0, 0.0007, 0.0005]),
+        ]);
+        let mut closed = vec![
+            [a, c, m],
+            [m, c, b],
+            [a, m, d],
+            [m, b, d],
+            [b, c, d],
+            [c, a, d],
+        ];
+        let mut tetra = vec![[a, c, b], [a, m, d], [m, b, d], [b, c, d], [c, a, d]];
+        if volume(&points, &closed) < 0.0 {
+            for t in closed.iter_mut().chain(tetra.iter_mut()) {
+                t.swap(1, 2);
+            }
+        }
+        let solid = volume(&points, &closed);
+        for t in tetra.iter_mut().skip(1).step_by(3) {
+            t.swap(1, 2);
+        }
+        triangles.extend(tetra);
+        let r = repaired(&points, &triangles);
+        assert_solid(&r, 1000.0 + solid, 1e-9);
+    }
+}
+
+#[test]
 fn a_narrow_facet_split_off_its_plane_keeps_its_way() {
     // CodeRabbit's case: the base A-C-B is 0.2 µm wide (C 0.2 µm off A-B) and is split at M,
     // half the weld above A-B. Its pieces lean far off its plane, yet they run its way, so it
@@ -2042,6 +2081,52 @@ fn shells_given_looking_out_are_not_looked_for() {
 }
 
 #[test]
+fn large_shells_are_indexed_too() {
+    // CodeRabbit's case: 25,000 long tetrahedra (100 × 1 × 1 mm) given looking out, and 25,001
+    // unit ones beside them given inside out, each looked for. The long ones are too large for
+    // the first level's cells (the median extent is 1 mm), so they go up to a second level,
+    // with cells their own size, where each unit one meets a long one or two, not all 25,000
+    // (625 million units, past the limit). The unit ones are turned out, the long ones kept.
+    let tetra = |o: V3, long: f64, out: bool, points: &mut Vec<V3>, triangles: &mut Vec<Tri>| {
+        let base = points.len() as u32;
+        points.extend([
+            o,
+            [o[0] + long, o[1], o[2]],
+            [o[0], o[1] + 1.0, o[2]],
+            [o[0], o[1], o[2] + 1.0],
+        ]);
+        let way: [Tri; 4] = if out {
+            [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+        } else {
+            [[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]]
+        };
+        triangles.extend(way.map(|t: Tri| t.map(|c| c + base)));
+    };
+    // The same shells, every one looking out: what the pass should give.
+    let (mut points, mut given, mut expected) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..25_001u32 {
+        let x = f64::from(i) * 110.0;
+        if i < 25_000 {
+            tetra([x, 0.0, 0.0], 100.0, true, &mut points, &mut given);
+        }
+        tetra([x, 3.0, 0.0], 1.0, false, &mut points, &mut given);
+    }
+    let mut scratch = Vec::new();
+    for i in 0..25_001u32 {
+        let x = f64::from(i) * 110.0;
+        if i < 25_000 {
+            tetra([x, 0.0, 0.0], 100.0, true, &mut scratch, &mut expected);
+        }
+        tetra([x, 3.0, 0.0], 1.0, true, &mut scratch, &mut expected);
+    }
+    assert_eq!(scratch, points);
+    let mut tris = given.clone();
+    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    assert!(tris == expected, "every shell looks out");
+    assert!(work < 10_000_000, "{work}");
+}
+
+#[test]
 fn the_grid_is_polled_while_it_is_built() {
     // 30,000 parts: building the grid charges every part and every cell, so a cancel asked
     // for at the second poll stops it, before any containment search.
@@ -2065,13 +2150,20 @@ fn the_grid_is_polled_while_it_is_built() {
     let grid = ShellGrid::new(&bounds, &mut work, NEVER).unwrap();
     assert!(grid.large.is_empty() && work > 4 * 30_000, "{work}");
     // A shell whose bounds cover the whole sheet, and one past every cell (the count of its
-    // cells saturates rather than wraps): both are large, listed in no cell.
+    // cells saturates rather than wraps): both go up to a second level, made over them alone,
+    // and are still found for a point inside them.
     let mut more = bounds;
     more.push(([0.0, 0.0, 0.0], [200.0, 600.0, 1.0]));
     more.push(([0.0, 0.0, 0.0], [1e300, 1e300, 1e300]));
     let mut work = 0;
     let grid = ShellGrid::new(&more, &mut work, NEVER).unwrap();
-    assert_eq!(grid.large, [30_000, 30_001]);
+    assert_eq!(grid.levels.len(), 2);
+    assert!(grid.large.is_empty());
+    let holding: Vec<usize> = grid.holding([50.5, 50.5, 0.5]).collect();
+    assert!(
+        holding.contains(&30_000) && holding.contains(&30_001),
+        "{holding:?}"
+    );
 }
 
 #[test]
