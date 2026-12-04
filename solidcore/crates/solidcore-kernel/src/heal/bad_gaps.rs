@@ -149,7 +149,10 @@ fn bump_ulps(x: f64, count: usize) -> f64 {
 }
 
 /// Extracts a `BSplineCurve` sharing the exact parameterisation of `c`, if supported.
-fn curve_as_bspline<'a>(k: &Kernel, c: &'a Curve) -> Result<Option<Cow<'a, BSplineCurve>>> {
+pub(crate) fn curve_as_bspline<'a>(
+    k: &Kernel,
+    c: &'a Curve,
+) -> Result<Option<Cow<'a, BSplineCurve>>> {
     match c.kind() {
         CurveKind::BSpline(bs) => Ok(Some(Cow::Borrowed(bs))),
         CurveKind::Line(l) => Ok(Some(l.base_with_nurb()?)),

@@ -1640,6 +1640,116 @@ fn edge_end_edit_certified(
     Ok(true)
 }
 
+/// Not upstream (#21898): the part of an edge's geometry that [`carry_far_edge_ends`]'s edit
+/// from `old` to `new` adds: for a re-trim (`same_curve`), the span between the old and the
+/// new parameter of the moved end when the edge grows there, and nothing when it shrinks (its
+/// points are then all points it had); for an edited curve, the whole new interval (a line is
+/// redrawn end to end). `None` when nothing is added.
+fn added_span(old: &Extent1d, new: &Extent1d, same_curve: bool) -> Option<Extent1d> {
+    if !same_curve {
+        return Some(*new);
+    }
+    if new.min() < old.min() {
+        Some(Extent1d::from_min_max(new.min(), old.min()))
+    } else if new.max() > old.max() {
+        Some(Extent1d::from_min_max(old.max(), new.max()))
+    } else {
+        None
+    }
+}
+
+/// Not upstream (#21898): whether `span` of `curve`, the part of edge `x` that
+/// [`carry_far_edge_ends`]'s edit at `v` adds ([`added_span`]), may reach geometry `x` does
+/// not bound. It is clear only when both are proven:
+/// - the tube of radius `x`'s tolerance round the span misses the ball of every vertex of
+///   `v`'s other edges that `x` does not bound ([`curve_clears`]: boxes, never samples).
+///   The neighbour edges themselves are not tested: two edges leave their shared vertex
+///   side by side, and their tubes overlap near it at any angle between them, which is why
+///   [`edge_tube_reaches`] skips the edges at an edge's ends too;
+/// - for each face that uses `x`, the span lies within `x`'s tolerance of the face's surface
+///   over the surface's parameter box ([`curve_face_gap_bound_within`], the tolerance
+///   pass's edge/face gap), so it stays inside the surface's domain, where the trims
+///   rebuilt after the change can follow it.
+///
+/// A bound that cannot be had counts as reaching. `floor` for the gap bound is a hundredth
+/// of the tolerance it is held to, as [`curve_face_gap_bound_within`] asks; a line adds the
+/// rounding of its analytic evaluation against its NURBS data ([`line_evaluation_slack`]).
+///
+/// [`curve_clears`]: crate::topology::brep::validation::curve_clears
+/// [`edge_tube_reaches`]: crate::topology::brep::validation::edge_tube_reaches
+/// [`curve_face_gap_bound_within`]: crate::query::curve_surface_gap::curve_face_gap_bound_within
+/// [`line_evaluation_slack`]: crate::query::curve_surface_gap::line_evaluation_slack
+fn added_span_reaches(
+    k: &Kernel,
+    b: &Brep,
+    v: VertexId,
+    x: EdgeId,
+    (curve, span): (&Curve, &Extent1d),
+) -> Result<bool> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::query::curve_surface_gap::{curve_face_gap_bound_within, line_evaluation_slack};
+    use crate::topology::edge;
+    let edge_tol = b.edge(x)?.tolerance;
+    let (s0, s1) = edge::start_end_vertices(b, x)?;
+    for y in edges(b, v, None)? {
+        if y == x {
+            continue;
+        }
+        let (u0, u1) = edge::start_end_vertices(b, y)?;
+        for u in [u0, u1].into_iter().flatten() {
+            if u == v || Some(u) == s0 || Some(u) == s1 {
+                continue;
+            }
+            let rec = b.vertex(u)?;
+            let clear = crate::topology::brep::validation::curve_clears(
+                k,
+                curve,
+                span,
+                edge_tol,
+                rec.point,
+                rec.tolerance,
+            )?;
+            if !clear {
+                return Ok(true);
+            }
+        }
+    }
+    let faces = edge::faces(b, x, None)?;
+    if faces.is_empty() {
+        return Ok(false);
+    }
+    let Some(bs) = crate::heal::bad_gaps::curve_as_bspline(k, curve)? else {
+        return Ok(true);
+    };
+    let slack = match curve.kind() {
+        CurveKind::Line(l) => match line_evaluation_slack(l, false) {
+            Some(s) if s.is_finite() && s >= 0.0 => s,
+            _ => return Ok(true),
+        },
+        _ => 0.0,
+    };
+    let within = (Ivl::from(edge_tol) - Ivl::from(slack)).lo;
+    if !within.is_finite() || within <= 0.0 {
+        return Ok(true);
+    }
+    for f in faces {
+        let gap = curve_face_gap_bound_within(
+            k,
+            b,
+            f,
+            bs.as_ref(),
+            [span.min(), span.max()],
+            0.01 * edge_tol,
+            [within, within],
+        )?;
+        let on = gap.is_some_and(|g| (Ivl::from(g) + Ivl::from(slack)).hi <= edge_tol);
+        if !on {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Not upstream (#21511): after a point merge moved `v` to its surf/surf/surf point
 /// (`SmPointClassification::MergeIntoObject`'s `SetPoint(m_vSSSPoint)`), moves the ends of
 /// `v`'s edges that the move left outside `v`'s ball (farther than its tolerance by the
@@ -1677,7 +1787,10 @@ fn edge_end_edit_certified(
 /// carries no spatial-cache slot, so no cached box goes stale between the two.)
 /// An edit is certified by [`edge_end_edit_certified`]: every far end moved and within
 /// half `v`'s tolerance, and every other end of the edge that was within half its
-/// vertex's tolerance still within it.
+/// vertex's tolerance still within it. It is kept only when, besides, the geometry it adds
+/// to the edge is proven not to reach what the edge does not bound ([`added_span_reaches`]:
+/// the vertices of `v`'s other edges, and for a face's edge, the surface's domain), so the
+/// edit never trades the edge-end gap for an overlap or an edge off its face (#21898).
 /// When the chosen edit is not certified or cannot be made, and for a curve neither edit
 /// applies to, the edge is left as upstream leaves it.
 ///
@@ -1741,7 +1854,11 @@ pub(crate) fn carry_far_edge_ends(
         if let Some(iv) = retrim {
             // 1. the point on the curve within the edge's traversal: the curve kept, its far
             // end re-trimmed to it
-            if edge_end_edit_certified(k, b, ends, old, (&curve, &iv), far)? {
+            if edge_end_edit_certified(k, b, ends, old, (&curve, &iv), far)?
+                && !added_span(&interval, &iv, true).map_or(Ok(false), |span| {
+                    added_span_reaches(k, b, v, x, (&curve, &span))
+                })?
+            {
                 // the exact copy of the edge's own curve, unchanged
                 kept = Some((curve, iv));
             }
@@ -1764,7 +1881,9 @@ pub(crate) fn carry_far_edge_ends(
                 }
             }
             if let Some(c) = moved.filter(|_| moved_ends == far) {
-                if edge_end_edit_certified(k, b, ends, old, (&c, &interval), far)? {
+                if edge_end_edit_certified(k, b, ends, old, (&c, &interval), far)?
+                    && !added_span_reaches(k, b, v, x, (&c, &interval))?
+                {
                     kept = Some((c, interval));
                 }
             }
