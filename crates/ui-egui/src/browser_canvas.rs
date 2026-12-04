@@ -617,4 +617,76 @@ mod tests {
             assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().a, before);
         }
     }
+
+    #[test]
+    fn tablet_finger_taps_reach_canvas_point_picking() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+
+        let tap = |h: &mut crate::scenario::Harness, pos| {
+            for (phase, native_phase) in [(TouchPhase::Start, Phase::Down), (TouchPhase::End, Phase::Up)] {
+                let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
+                input.push(PointerEvent::new(Source::Touch, 1, native_phase, pos, 0.0));
+                input.note_touch_source(egui::TouchId(1), Source::Touch);
+                let mut events = vec![Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None }];
+                if phase == TouchPhase::Start {
+                    events.push(Event::PointerMoved(pos));
+                }
+                events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: phase == TouchPhase::Start,
+                    modifiers: Modifiers::NONE,
+                });
+                if phase == TouchPhase::End {
+                    events.push(Event::PointerGone);
+                }
+                h.frame_with_input(events, input);
+            }
+            h.frames(3);
+        };
+        for operation in ["calibrate", "straighten", "trace"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.ui.show_browser = false;
+            h.app.ui.show_timeline = false;
+            h.app.preferences.tablet_layout = true;
+            h.app.preferences.pencil_mode = false;
+            h.app.preferences.touchscreen_navigation = true;
+            h.call("ui.resize", json!({"width":1280,"height":900}));
+            let id = canvas(&mut h);
+            h.call("ui.view", json!({"view":"top"}));
+            h.frames(40);
+            h.app.tree.canvas_panel = Some(match operation {
+                "straighten" => crate::browser::CanvasPanel::straighten(&h.app, id),
+                "trace" => crate::browser::CanvasPanel::trace(&h.app, id),
+                _ => crate::browser::CanvasPanel::new(&h.app, id, true),
+            });
+            h.frames(6);
+            assert!(h.app.tool.is_none() && h.app.dialog.is_none(), "Canvas point picking uses its own panel");
+            let rect = h.app.viewport.rect.unwrap();
+            let proj = crate::viewport::projection(&h.app, rect);
+            let c = h.app.session.doc.canvases[0].clone();
+            let (vals, _) = h.app.session.doc.param_values();
+            let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+            let camera = h.app.cam;
+            for (index, x) in [c.center.x - 20.0, c.center.x].into_iter().enumerate() {
+                let pos = proj.to_screen(plane.to_world(super::Vec2::new(x, c.center.y))).unwrap();
+                assert!(rect.contains(pos) && !crate::shell::covered(&h.app, pos), "the {operation} tap is on the image");
+                tap(&mut h, pos);
+                let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+                let picked = if operation == "trace" {
+                    assert_eq!(panel.points.len(), 1, "each plain Trace tap replaces the region");
+                    assert!(panel.picked_both);
+                    panel.points[0]
+                } else {
+                    assert_eq!(panel.next, if index == 0 { 1 } else { 0 }, "{operation} advances to the next point");
+                    assert_eq!(panel.picked_both, index == 1);
+                    if index == 0 { panel.a } else { panel.b }
+                };
+                assert!((picked[0] - x).abs() < 0.5 && (picked[1] - c.center.y).abs() < 0.5, "{operation}: {picked:?}");
+                assert_eq!(h.app.cam, camera, "a tap must not navigate");
+            }
+        }
+    }
 }

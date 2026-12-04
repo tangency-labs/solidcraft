@@ -143,6 +143,7 @@ pub struct EventLoop<T: 'static> {
     // system instead cleans it up next time it would have posted a notification to it.
     //
     // Though we do still need to keep the observers around to prevent them from being deallocated.
+    _scene_observers: Vec<Retained<NSObject>>,
     _did_finish_launching_observer: Retained<NSObject>,
     _did_become_active_observer: Retained<NSObject>,
     _will_resign_active_observer: Retained<NSObject>,
@@ -191,7 +192,9 @@ impl<T: 'static> EventLoop<T> {
             // `applicationDidBecomeActive:`
             unsafe { UIApplicationDidBecomeActiveNotification },
             move |_| {
-                app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Resumed));
+                if !super::scene::adopted() {
+                    app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Resumed));
+                }
             },
         );
         let _will_resign_active_observer = create_observer(
@@ -199,7 +202,9 @@ impl<T: 'static> EventLoop<T> {
             // `applicationWillResignActive:`
             unsafe { UIApplicationWillResignActiveNotification },
             move |_| {
-                app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Suspended));
+                if !super::scene::adopted() {
+                    app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Suspended));
+                }
             },
         );
         let _will_enter_foreground_observer = create_observer(
@@ -213,7 +218,9 @@ impl<T: 'static> EventLoop<T> {
                 // SAFETY: The `object` in `UIApplicationWillEnterForegroundNotification` is
                 // documented to be `UIApplication`.
                 let app: Retained<UIApplication> = unsafe { Retained::cast(app) };
-                send_occluded_event_for_all_windows(&app, false);
+                if !super::scene::adopted() {
+                    send_occluded_event_for_all_windows(&app, false);
+                }
             },
         );
         let _did_enter_background_observer = create_observer(
@@ -227,7 +234,9 @@ impl<T: 'static> EventLoop<T> {
                 // SAFETY: The `object` in `UIApplicationDidEnterBackgroundNotification` is
                 // documented to be `UIApplication`.
                 let app: Retained<UIApplication> = unsafe { Retained::cast(app) };
-                send_occluded_event_for_all_windows(&app, true);
+                if !super::scene::adopted() {
+                    send_occluded_event_for_all_windows(&app, true);
+                }
             },
         );
         let _will_terminate_observer = create_observer(
@@ -260,6 +269,7 @@ impl<T: 'static> EventLoop<T> {
             sender,
             receiver,
             window_target: RootActiveEventLoop { p: ActiveEventLoop { mtm }, _marker: PhantomData },
+            _scene_observers: super::scene::observers(&center, mtm),
             _did_finish_launching_observer,
             _did_become_active_observer,
             _will_resign_active_observer,

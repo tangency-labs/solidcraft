@@ -134,7 +134,7 @@ required-features = ["raytrace-cpu"]
 name = "wood_texture_workflow"
 required-features = ["raytrace-cpu"]
 
-[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+[target.'cfg(all(not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 # Component-model sandbox; no WASI, cache deserialization, network or process imports.
 craft-plugin-wasm = { workspace = true, optional = true }
 
@@ -142,15 +142,19 @@ craft-plugin-wasm = { workspace = true, optional = true }
 # Every shipped app ships stripped and carries a symbol index for its crash reports instead
 # (src/crash_symbols.rs, docs/crash-reports.md): capture the frames' addresses, read the index, and
 # demangle the names it holds.
-backtrace = "0.3"
 flate2 = "1"
 rustc-demangle = "0.1"
 # Shared GitHub fetches for plugin installation and desktop updates.
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
-[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
+[target.'cfg(all(not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
 craft-plugin-wasm = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 wat = "1"
+
+[target.'cfg(all(any(unix, windows), not(target_os = "ios")))'.dependencies]
+# The symbol-index helper uses desktop dyld APIs unavailable in libc on iOS.
+# iPad uses std::backtrace for its ordinary unstripped development binary.
+backtrace = "0.3"

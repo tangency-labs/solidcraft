@@ -142,6 +142,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // apps and tooling
     ("solidcraft", Class::Exempt),
     ("cli", Class::Exempt),
+    // the native iPad host: UIKit/Metal, sandbox files and shared CAD UI
+    ("ios", Class::Exempt),
     ("quicklook", Class::Exempt),
     ("web", Class::Exempt),
     // the UI kit's component gallery (docs.solidcraft.io/kit/), desktop and browser

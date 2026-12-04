@@ -62,6 +62,26 @@ pub(crate) fn ribbon_height(labels: bool) -> f32 {
     if labels { RIBBON_HEIGHT } else { TAB_ROW_HEIGHT + ICON_GROUP_HEIGHT + 1.0 }
 }
 
+fn ribbon_labels(app: &SolveApp) -> bool {
+    app.preferences.ribbon_labels || crate::tablet::chrome(app)
+}
+
+fn tab_row_height(app: &SolveApp) -> f32 {
+    if crate::tablet::chrome(app) { Tokens::get().space_24 * 2.0 + ribbon::CARD_INSET * 2.0 } else { TAB_ROW_HEIGHT }
+}
+
+fn full_ribbon_height(app: &SolveApp) -> f32 {
+    if crate::tablet::chrome(app) {
+        tab_row_height(app) + ribbon::group_height(ribbon_labels(app), ribbon_target(app)) + 1.0
+    } else {
+        ribbon_height(app.preferences.ribbon_labels)
+    }
+}
+
+fn ribbon_target(app: &SolveApp) -> f32 {
+    if crate::tablet::chrome(app) { Tokens::get().space_24 * 2.0 } else { 0.0 }
+}
+
 /// The commands a panel's drop-down (or its » submenu) lists: its own, then any button moved
 /// into it from another panel.
 fn menu_commands(
@@ -222,6 +242,14 @@ const APP_BAR_HANDLES: app_bar::Handles<'static> = app_bar::Handles {
 };
 
 pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
+    if crate::tablet::chrome(app) {
+        crate::plugin_slots::set_context(app, ui.ctx());
+        crate::plugin_slots::refresh(app);
+        crate::tablet::app_bar(app, ui);
+        file_menu(app, ui.ctx());
+        crate::plugin_menu::menu(app, &ui.ctx().clone());
+        return;
+    }
     let preview_layout = crate::app_bar_custom::preview(app, ui.ctx());
     let customizing = app.toolbar_custom.app_bar_customizing;
     let bar_height = crate::app_bar::height(customizing);
@@ -1380,7 +1408,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     let render = crate::render_workspace::active(app);
     // The application bar may hold the search field instead ([`HeaderLayout`]): the tabs then
     // run to the row's end.
-    let in_ribbon = !search_in_header(app);
+    let in_ribbon = crate::tablet::chrome(app) || !search_in_header(app);
     let job_labels = [app.tr_label("Render").to_string(), app.tr_label("Cancel").to_string()];
     let jobs: Vec<(&str, &str, Result<(), String>)> = if render {
         RENDER_JOBS.iter().zip(&job_labels).map(|(id, label)| (*id, label.as_str(), crate::render_workspace::job_ready(app, id))).collect()
@@ -1407,7 +1435,9 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             // Render workspace's one tab can't be hidden.
             add: (!render).then_some(add_tip.as_str()),
             menu_open_from: &|rect| crate::context_menu::open_from(app, rect, &crate::context_menu::Target::Toolbar),
-            search_width: if in_ribbon {
+            search_width: if crate::tablet::chrome(app) {
+                ribbon_target(app)
+            } else if in_ribbon {
                 crate::ui_kit::CommandSearch::closed_width(ui.ctx(), crate::keymap::display_for(app, "ui.palette").as_deref())
             } else {
                 0.0
@@ -1470,7 +1500,7 @@ pub(crate) fn tabs_only(app: &SolveApp) -> bool {
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
 /// then open over the view.
 pub(crate) fn reserved_height(app: &SolveApp) -> f32 {
-    if tabs_only(app) { TAB_ROW_HEIGHT + 1.0 } else { ribbon_height(app.preferences.ribbon_labels) }
+    if tabs_only(app) { tab_row_height(app) + 1.0 } else { full_ribbon_height(app) }
 }
 
 /// Where one pass of the ribbon draws: the folded tab row, the whole ribbon, or the whole ribbon
@@ -1507,7 +1537,7 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
     let t = Tokens::get();
     let layout = shell_layout(app);
     let floating = Container::for_layout(layout, Surface::Panel).floating();
-    let height = ribbon_height(app.preferences.ribbon_labels);
+    let height = full_ribbon_height(app);
     let margin = Container::for_layout(layout, Surface::Chrome).gap();
     let top = reveal_top.unwrap_or(content.top());
     let slide = (height + 2.0 * margin) * (1.0 - fraction);
@@ -1592,7 +1622,7 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
     let t = Tokens::get();
     let layout = shell_layout(app);
     let floating = Container::for_layout(layout, Surface::Panel).floating();
-    let full = ribbon_height(app.preferences.ribbon_labels);
+    let full = full_ribbon_height(app);
     let cards = crate::ui_kit::Cards::new(available, layout, full, WORKSPACE_WIDTH);
     let r = if floating {
         Rect::from_min_max(cards.workspace.min, cards.ribbon.max)
@@ -1630,7 +1660,16 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
         || app.plugin_menu.open
         || app.viewport.context_menu.is_some()
         || ribbon::dragging(&ctx);
-    let left = ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| !r.expand(t.space_4).contains(p));
+    let left = if crate::tablet::chrome(app) {
+        // A lifted finger has no hover position. Only an outside press dismisses the touch ribbon.
+        ctx.input(|i| {
+            let outside = |p| !r.expand(t.space_4).contains(p);
+            (i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(outside))
+                || i.events.iter().any(|event| matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } if outside(*pos)))
+        })
+    } else {
+        ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| !r.expand(t.space_4).contains(p))
+    };
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     if tab_click == Some(true) || (!busy && (left || escape)) {
         app.ui.ribbon_open = false;
@@ -1721,7 +1760,7 @@ struct RibbonPanels {
 
 impl RibbonPanels {
     fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, lists: &[PanelList], painter: &egui::Painter, running: Option<String>) -> Self {
-        let labels = app.preferences.ribbon_labels;
+        let labels = ribbon_labels(app);
         let open_menu = ui.ctx().data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")));
         let panels = lists
             .iter()
@@ -1738,7 +1777,9 @@ impl RibbonPanels {
                     let info = crate::render_workspace::interactive_command_info(app, selected);
                     let persistent = persistent_available(app, selected.id);
                     let size = if labels {
-                        ButtonSize { width: ribbon::button_width(painter, ribbon_size_label(app, c, family)), min_width: BUTTON_MIN_WIDTH }
+                        let min_width =
+                            if family.is_some() && crate::tablet::chrome(app) { ribbon_target(app) * 2.0 + 1.0 } else { BUTTON_MIN_WIDTH };
+                        ButtonSize { width: ribbon::button_width(painter, ribbon_size_label(app, c, family)).max(min_width), min_width }
                     } else {
                         let width = if family.is_some() { 50.0 } else { 40.0 };
                         ButtonSize { width, min_width: width }
@@ -1844,7 +1885,12 @@ impl RibbonPanels {
                 .iter()
                 .map(|b| {
                     if labels {
-                        ButtonSize { width: ribbon::button_width(painter, &b.label), min_width: BUTTON_MIN_WIDTH }
+                        let min_width = if crate::tablet::chrome(app) && b.id.starts_with(crate::plugin_menu::RIBBON_GROUP_PREFIX) {
+                            ribbon_target(app) * 2.0 + 1.0
+                        } else {
+                            BUTTON_MIN_WIDTH
+                        };
+                        ButtonSize { width: ribbon::button_width(painter, &b.label).max(min_width), min_width }
                     } else {
                         ButtonSize { width: 40.0, min_width: 40.0 }
                     }
@@ -2015,8 +2061,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
     let t = Tokens::get();
     let layout = shell_layout(app);
     let host = Container::for_layout(layout, Surface::Chrome);
-    let labels = app.preferences.ribbon_labels;
-    let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
+    let labels = ribbon_labels(app);
+    let group_height = ribbon::group_height(labels, ribbon_target(app));
     let RibbonShape { floating, cards, r, ws, folded } = shape;
     {
         let ribbon_left = if floating { cards.ribbon.left() } else { ws.right() };
@@ -2091,7 +2137,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             crate::render_ui::stage_bar(app, ui, cards.ribbon);
             return None;
         }
-        let tab_click = ribbon_tabs(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), pos2(r.right(), r.top() + TAB_ROW_HEIGHT)));
+        let tab_click = ribbon_tabs(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), pos2(r.right(), r.top() + tab_row_height(app))));
         if folded {
             crate::scenario::publish_rect("ribbon:folded", r);
             return tab_click;
@@ -2109,7 +2155,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             ui.ctx().request_repaint();
         }
         let mut persistent_paints = Vec::new();
-        let top = r.top() + TAB_ROW_HEIGHT;
+        let top = r.top() + tab_row_height(app);
         let mut drop: Option<(String, &'static str, Option<String>)> = None;
         // A command's menu to open, and whether the drop-down stays open under it (its ⋯).
         let mut menu: Option<(egui::Pos2, &'static str, bool)> = None;
@@ -2125,6 +2171,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         let follow_panel_hover = app.preferences.ribbon_menus_follow_hover
             && ui.input(|i| {
                 !i.pointer.any_down()
+                    && (!crate::tablet::chrome(app) || i.pointer.hover_pos().is_some())
                     && i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone))
                     && !i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
             })
@@ -2187,7 +2234,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 let (panel, cmds, shown) = panels.panel_index(original).and_then(|index| lists.get(index))?;
                 Some(command_menu_items(app, &tab, panel, &menu_commands(cmds, shown)))
             };
-            ribbon::show(ui, &row, Rect::from_min_max(pos2(ribbon_left, top), r.max), &mut more_items)
+            ribbon::show_with_minimum_target(ui, &row, Rect::from_min_max(pos2(ribbon_left, top), r.max), ribbon_target(app), &mut more_items)
         };
         record_command_menu_rows(app, ui, &out.menu_rows);
         for picked in std::mem::take(&mut out.menu_picked) {
@@ -2264,6 +2311,9 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 ribbon::Action::Run { id, rect, place } => {
                     if crate::plugin_menu::toggle_ribbon_group(app, ui.ctx(), &id, rect) {
                         continue;
+                    }
+                    if crate::tablet::chrome(app) {
+                        app.ui.ribbon_open = false;
                     }
                     // A plugin command's button opens that command's dialog, and nothing else.
                     if crate::plugin_menu::choose_ribbon(app, &id) {
@@ -2710,6 +2760,9 @@ fn dispatch_command_menu(app: &mut SolveApp, item: &ui_kit::Item, rect: Option<R
     }
     if crate::plugin_menu::choose_pin(app, &item.id) {
         return;
+    }
+    if crate::tablet::chrome(app) && !item.keep_open {
+        app.ui.ribbon_open = false;
     }
     if let Some(id) = item.id.strip_prefix("plugin_ribbon_menu:") {
         crate::plugin_menu::choose(app, id);
@@ -5996,6 +6049,43 @@ mod dropdown_toggle_tests {
 #[cfg(test)]
 mod app_bar_tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tablet_plugin_split_buttons_keep_both_targets_when_the_ribbon_fits() {
+        let mut h = crate::scenario::Harness::new();
+        let root = h.dir.join("plugin-split-targets");
+        let package = root.join("gears");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("entry.wasm"), []).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            json!({
+                "id":"gears", "name":"Gears", "version":"1", "capabilities":["commands@0.1"],
+                "runtime":{"module":"entry.wasm","commands":[],"entries":["spur","bevel"],"ribbon_groups":[
+                    {"label":"Gears","entries":["spur","bevel"]}
+                ]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(root);
+        crate::plugin_menu::refresh(&mut h.app);
+        h.app.preferences.tablet_layout = true;
+        for width in [400.0, 130.0] {
+            crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {
+                let panels = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter(), None);
+                let row = panels.row(crate::workspace::tab_accent(&solidcraft_theme::Tokens::get(), "MODEL"), true, None, "More");
+                let rect = Rect::from_min_size(ui.min_rect().min, vec2(width, 100.0));
+                let out = ribbon::show_with_minimum_target(ui, &row, rect, ribbon_target(&h.app), &mut |_| None);
+                let button = out.buttons.iter().find(|drawn| drawn.split.is_some()).expect("the plugin's split button fits");
+                let arrow = crate::scenario::rect_of("family:plugin_group:gears:0").unwrap();
+                for target in [button.rect, arrow] {
+                    assert!(target.width() >= 48.0 && target.height() >= 48.0, "each fitted target remains touch-sized: {target:?}");
+                }
+            });
+        }
+    }
 
     /// Plugin entries still appear in the menu after their individual buttons are removed.
     #[cfg(not(target_arch = "wasm32"))]

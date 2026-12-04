@@ -566,7 +566,7 @@ fn remove(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
     let p: crate::schema::plugin::PrecompileParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.precompile", e.to_string()))?;
-    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let start = std::time::Instant::now();
         let root = s.plugin_state.plugins_dir().ok_or_else(|| bad("plugin.precompile", "no plugins folder configured"))?;
@@ -596,7 +596,7 @@ fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .map_err(|e| bad("plugin.precompile", e.to_string()))
     }
-    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = (s, p);
         Err(bad("plugin.precompile", "plugin precompilation requires the plugins feature and a native x86-64 or AArch64 build"))

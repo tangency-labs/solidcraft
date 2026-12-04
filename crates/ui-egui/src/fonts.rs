@@ -42,11 +42,50 @@ pub fn setup_bundled_fonts(ctx: &egui::Context) {
     install(ctx, look::definitions());
 }
 
+/// Existing licensed script faces, embedded for offline iPad use in each interface language.
+/// Never search a system directory to obtain the characters of a translated interface.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+fn ipad_font_definitions(language: &str, selected_font: &str) -> FontDefinitions {
+    let mut fonts = look::definitions();
+    for name in fallback_order(language) {
+        let bytes: &'static [u8] = match name {
+            CJK_FALLBACK => include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf")),
+            CHINESE_FALLBACK => include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/noto-sans-sc/NotoSansSC-Regular.otf")),
+            HANGUL_FALLBACK => include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/craft-ui-kr/CraftUI-KR.otf")),
+            ARABIC_FALLBACK => include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf")),
+            _ => &[],
+        };
+        let data = if name == HEBREW_FALLBACK {
+            // The sketch's bundled Liberation Sans includes Hebrew, including vowel marks.
+            let Ok(font) = solidcraft_engine::sketch::font_data(None) else { continue };
+            egui::FontData::from_owned(font.bytes().to_vec())
+        } else if bytes.is_empty() {
+            continue;
+        } else {
+            egui::FontData::from_static(bytes)
+        };
+        fonts.font_data.insert(name.to_owned(), Arc::new(data));
+        for family in all_families() {
+            fonts.families.entry(family).or_default().push(name.to_owned());
+        }
+    }
+    if needs_cjk_font(language)
+        && let Some(primary) = fallback_order(language).into_iter().find(|name| fonts.font_data.contains_key(*name))
+    {
+        promote_font_to_front(&mut fonts, primary);
+    }
+    if let Some(font) = ui_font(selected_font) {
+        fonts = with_ui_font(fonts, font);
+    }
+    with_symbol_fallback(fonts)
+}
+
 /// The interface font a preference names (#1290): an installed family, a font file, or the
 /// sketch text's built-in family. `None` for the default (empty) or a font that can't be read.
 pub fn ui_font(name: &str) -> Option<egui::FontData> {
     let name = name.trim();
-    if name.is_empty() {
+    // The iPad host uses bundled faces, without probing fonts outside its app container.
+    if name.is_empty() || (cfg!(target_os = "ios") && !name.eq_ignore_ascii_case(solidcraft_engine::sketch::DEFAULT_FONT_FAMILY)) {
         return None;
     }
     let data = solidcraft_engine::sketch::font_data(Some(name)).ok()?;
@@ -379,6 +418,7 @@ fn try_read_font(path: &std::path::Path) -> Option<Vec<u8>> {
 
 /// Recursively search for matching font files up to a bounded depth, testing names with `matches`.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 fn scan_dir_for_font(dir: &std::path::Path, depth_remaining: usize, matches: fn(&str) -> bool) -> Option<Vec<u8>> {
     scan_dir_for_font_where(dir, depth_remaining, matches, |_| true)
 }
@@ -508,6 +548,10 @@ fn find_system_cjk_font() -> Option<Vec<u8>> {
 /// when one is chosen (see [`ui_font`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn setup_fonts_for(ctx: &egui::Context, language: &str, ui_font: &str) {
+    if cfg!(target_os = "ios") {
+        install(ctx, ipad_font_definitions(language, ui_font));
+        return;
+    }
     install_fonts(ctx, language, ui_font, Some(system_fallbacks()));
 }
 
@@ -548,7 +592,7 @@ fn system_fallbacks() -> &'static SystemFonts {
 /// Whether the system fallback faces have been searched for.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn system_fonts_ready() -> bool {
-    SYSTEM_FONTS.get().is_some()
+    cfg!(target_os = "ios") || SYSTEM_FONTS.get().is_some()
 }
 
 /// Draws a character none of the faces has with an installed font that has it (#20005), the
@@ -564,6 +608,9 @@ pub fn add_system_font_fallback(_ctx: &egui::Context) {}
 /// Search for the system fallback faces on a thread and repaint when they are found.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_system_fonts_in_background(ctx: &egui::Context) {
+    if cfg!(target_os = "ios") {
+        return;
+    }
     static STARTED: std::sync::Once = std::sync::Once::new();
     if SYSTEM_FONTS.get().is_some() {
         return;
@@ -587,6 +634,10 @@ pub fn load_system_fonts_in_background(ctx: &egui::Context) {
 /// [`setup_fonts_for`] with the system fallbacks that are there already, never waiting for the search.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn setup_fonts_without_waiting(ctx: &egui::Context, language: &str, ui_font: &str) {
+    if cfg!(target_os = "ios") {
+        install(ctx, ipad_font_definitions(language, ui_font));
+        return;
+    }
     install_fonts(ctx, language, ui_font, SYSTEM_FONTS.get());
 }
 
@@ -673,6 +724,7 @@ fn draws_simplified_chinese(bytes: &[u8]) -> bool {
 /// on every desktop system (#3376, #12670: covers distro layouts like openSUSE, Flatpak, and per-user installs).
 #[cfg(not(target_arch = "wasm32"))]
 fn system_font_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg_attr(target_os = "ios", allow(unused_mut))]
     let mut dirs = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -853,6 +905,47 @@ mod tests {
     use super::*;
     use crate::ui_kit::type_face::{RichTextExt as _, SYMBOL_FALLBACK, bold, medium, semibold};
     use egui::{FontId, RichText};
+
+    #[test]
+    fn ipad_bundled_faces_draw_interface_scripts_after_language_changes() {
+        let ctx = test_context();
+        let samples = [
+            ("ar", "إعدادات العرض"),
+            ("de", "Größe ändern"),
+            ("en", "Settings tools"),
+            ("he", "הגדרות תצוגה"),
+            ("ja", "日本語テスト"),
+            ("ko", "설정 도구 모형"),
+            ("vi", "Thiết lập chế độ"),
+            ("zh", "设置专属工具缩略图"),
+        ];
+        for ((language, sample), selected_font) in samples
+            .into_iter()
+            .cycle()
+            .take(samples.len() * 2)
+            .flat_map(|sample| ["", solidcraft_engine::sketch::DEFAULT_FONT_FAMILY].into_iter().map(move |selected| (sample, selected)))
+        {
+            let fonts = ipad_font_definitions(language, selected_font);
+            if !selected_font.is_empty() {
+                for family in sans_families() {
+                    assert_eq!(fonts.families[&family][0], UI_FONT);
+                }
+            }
+            if needs_cjk_font(language) {
+                let expected = fallback_order(language)[0];
+                for family in all_families() {
+                    let first_script =
+                        fonts.families[&family].iter().find(|name| [CJK_FALLBACK, CHINESE_FALLBACK, HANGUL_FALLBACK].contains(&name.as_str()));
+                    assert_eq!(first_script.map(String::as_str), Some(expected), "{language}: {family:?}");
+                }
+            }
+            install(&ctx, fonts);
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            for family in all_families() {
+                assert!(ctx.fonts_mut(|f| f.has_glyphs(&FontId::new(14.0, family.clone()), sample)), "{language}: {family:?}");
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

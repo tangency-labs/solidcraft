@@ -92,7 +92,7 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
     if exporter.needs_plugin_data {
         warnings.push(format!("{} asks for this design's plugin data, which exports don't pass yet; it exported without it", package.manifest.name));
     }
-    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let host = SolidCraftHost {
             session: session.scratch(),
@@ -153,7 +153,7 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
             param_warnings: Vec::new(),
         })
     }
-    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = (runtime, warnings, file, options, overwrite);
         Err(error("exporting with a plugin needs the desktop app"))
@@ -161,7 +161,7 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
 }
 
 /// Validate all entries before touching either destination, including a target kept as a zip.
-#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn write_archive(path: &str, bytes: &[u8], overwrite: bool) -> Result<Vec<String>> {
     use solidcraft_io::safe_zip::{self, Error};
     const MAX_BYTES: u64 = craft_plugin::MAX_EXPORT_FILE_BYTES as u64;

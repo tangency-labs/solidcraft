@@ -121,5 +121,5 @@ smithay-clipboard = { workspace = true, optional = true }
 # a slightly newer version. Remove this when winit upgrades past this version.
 wayland-cursor = { workspace = true, optional = true }
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 arboard = { workspace = true, optional = true, features = ["image-data"] }

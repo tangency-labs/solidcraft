@@ -36,6 +36,7 @@ impl Prompt {
     pub fn new(sender: mpsc::Sender<Question>) -> Self {
         Self(Arc::new(State { sender, context: None, answer: Mutex::new(None) }))
     }
+    #[cfg(any(test, not(target_os = "ios")))]
     pub(super) fn for_import(&self, plugin: String, folder: String, root: PathBuf, id: String, grants: Grants) -> Self {
         Self(Arc::new(State { sender: self.0.sender.clone(), context: Some((plugin, folder, root, id, grants)), answer: Mutex::new(None) }))
     }

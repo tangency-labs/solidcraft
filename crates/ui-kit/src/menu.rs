@@ -687,7 +687,11 @@ impl<'a> MenuItem<'a> {
             painter.rect_filled(r, t.control_radius, t.accent_soft);
         }
         let indent = t.space_16 * self.indent.min(16) as f32;
-        let icon = Rect::from_center_size(pos2(r.left() + indent + t.control_height / 2.0, r.center().y), vec2(t.space_16, t.space_16));
+        // Explicit touch-sized rows keep the same painter with a larger icon and label gutter.
+        let touch = r.height() >= t.space_24 * 2.0;
+        let icon_side = if touch { t.space_24 } else { t.space_16 };
+        let icon_slot = if touch { icon_side + t.space_16 } else { t.control_height };
+        let icon = Rect::from_center_size(pos2(r.left() + indent + icon_slot / 2.0, r.center().y), vec2(icon_side, icon_side));
         if let Some(on) = self.checked.filter(|_| self.icon.is_blank()) {
             if self.radio {
                 painter.circle_stroke(icon.center(), t.space_4, Stroke::new(1.0, dim));
@@ -718,10 +722,13 @@ impl<'a> MenuItem<'a> {
             ));
             right -= t.space_16;
         }
-        let check_width = Self::trailing_check_width(self.icon, self.checked.is_some());
+        let mut check_width = Self::trailing_check_width(self.icon, self.checked.is_some());
+        if touch && check_width > 0.0 {
+            check_width += icon_side - t.space_16;
+        }
         if check_width > 0.0 {
             if self.checked == Some(true) {
-                let check = Rect::from_center_size(pos2(right - t.space_8, r.center().y), icon.size());
+                let check = Rect::from_center_size(pos2(right - icon_side / 2.0, r.center().y), icon.size());
                 if self.radio {
                     painter.circle_filled(check.center(), t.space_3, t.form_primary);
                 } else {
@@ -749,7 +756,7 @@ impl<'a> MenuItem<'a> {
                 response.clone().backing_on_hover_text(whole);
             }
         }
-        let left = r.left() + indent + t.control_height + t.space_2;
+        let left = r.left() + indent + icon_slot + t.space_2;
         let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), FontId::proportional(t.font_label), ink);
         job.wrap.max_width = (right - left).max(0.0);
         job.wrap.max_rows = 1;
