@@ -67,6 +67,34 @@ General nested-media support, compatibility shadows, optical slot/budget
 growth and full render acceptance remain separate. No runtime scene
 admission was relaxed.
 
+### Containment check for the non-contact cases
+
+The component diagnostic matched contact and containment data by SHA-256
+in the same shot-relative coordinates, then re-certified each used optical
+shell in both Float64 and retained Float32 without recentering or welding.
+Of the 134 optical–non-optical pairs, three real surface contacts were
+excluded by design and two pairs were withheld because their optical body
+is the original crossed M2. Each of the remaining **129 pairs** had only
+outside components in both precisions: **607 component checks per precision**,
+no embedded component, ambiguous result or disagreement. Counts are
+component checks per pair, not unique bodies. For a certified closed shell
+and a pair already proven free of exact surface contact, an exact-vertex
+connected component cannot change side without touching the shell.
+
+Parity uses robust projected edge and plane predicates and abandons
+ambiguous axis rays rather than assuming a miss. The native tests include
+an inside component attached through shared vertices, a separate outside
+component in the same open subject, and a grazing-ray control. This proof
+does not alter production admission, shadow semantics or material rules.
+
+[Component evidence](../../tools/penumbra/evidence/opus-optical-component-audit.json)
+
+After producing a fresh private pair receipt using the commands below, run
+`tools/penumbra/run_opus_component_audit.py` with the built
+`penumbra_optical_component_check` executable, the same private directory,
+the contact receipt and a new private component receipt. It refuses using a
+receipt for different input bytes.
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

@@ -41,9 +41,6 @@ pub(super) const LARGE_PREPARATION_BYTES: u64 = 8 << 20;
 fn invalid(detail: &str) -> JobError {
     JobError::new(ErrorCode::InvalidScene, format!("Penumbra closed mesh: {detail}"))
 }
-fn key(p: V3) -> [u32; 3] {
-    p.map(|x| if x == 0.0 { 0 } else { x.to_bits() })
-}
 fn geometric(p: V3) -> Vec3 {
     Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
 }
@@ -290,26 +287,48 @@ fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool, can
     {
         return Err(invalid("camera outside bounds and a bounded camera-relative shell are required"));
     }
-    let mut raw = Vec::with_capacity(input.len());
+    certify_retained_topology(input.len(), input.iter().map(|p| {
+        if p.iter().any(|a| (0..3).any(|k| !a[k].is_finite() || !(lo[k]..=hi[k]).contains(&a[k]))) {
+            return Err(invalid("nonfinite coordinate or inexact bounds"));
+        }
+        Ok(p.map(geometric))
+    }), geometric(lo), audit, cancel)
+}
+
+/// Diagnose already placed coordinates in exactly the input precision,
+/// without re-centering, tolerance welding or lifting render admission.
+pub fn certify_placed_optical_shell(input: &[[Vec3; 3]], cancel: &CancelToken) -> Result<()> {
+    cancel.check()?;
+    if !(13..=AUDIT_MAX_FACES).contains(&input.len()) {
+        return Err(JobError::new(ErrorCode::LimitExceeded,"placed optical shell needs 13 to 100000 triangles"));
+    }
+    certify_retained_topology(input.len(), input.iter().map(|&p| {
+        if p.iter().flat_map(|x| [x.x,x.y,x.z]).any(|v| !v.is_finite() || v.abs()>8192.) {
+            return Err(invalid("invalid placed-coordinate diagnostic domain"));
+        }
+        Ok(p)
+    }),input[0][0],true,cancel).map(|_| ())
+}
+
+fn certify_retained_topology(
+    count:usize, input:impl Iterator<Item=Result<[Vec3;3]>>, center:Vec3, audit:bool, cancel:&CancelToken,
+)->Result<(f64,ContactResult)> {
+    let mut raw = Vec::with_capacity(count);
     let mut corners = BTreeMap::new();
     let mut edges = BTreeMap::<(usize, usize), Vec<(usize, bool)>>::new();
     let mut incident = BTreeMap::<usize, Vec<usize>>::new();
     let mut volume6: f64 = 0.0;
-    let center = geometric(lo);
-    for (f, &p) in input.iter().enumerate() {
+    for (f, p) in input.enumerate() {
         cancel.check()?;
-        if p.iter().any(|a| (0..3).any(|k| !a[k].is_finite() || !(lo[k]..=hi[k]).contains(&a[k]))) {
-            return Err(invalid("nonfinite coordinate or inexact bounds"));
-        }
-        let [a, b, c] = p.map(geometric);
+        let [a,b,c]=p?;
         if (b-a).cross(c-a).len() <= 1e-8 {
             return Err(invalid("degenerate or undersized retained triangle"));
         }
         raw.push([a, b, c]);
         volume6 += (a-center).dot((b-center).cross(c-center));
-        let ids = p.map(|p| {
+        let ids = [a,b,c].map(|p| {
             let at = corners.len();
-            *corners.entry(key(p)).or_insert(at)
+            *corners.entry([p.x,p.y,p.z].map(|x| if x==0. {0}else{x.to_bits()})).or_insert(at)
         });
         for i in ids { incident.entry(i).or_default().push(f); }
         for (u, v) in [(ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])] {
@@ -318,7 +337,8 @@ fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool, can
             sides.push((f, u < v));
         }
     }
-    let mut faces = vec![Vec::new(); input.len()];
+    if raw.len()!=count { return Err(invalid("placed shell triangle count changed")); }
+    let mut faces = vec![Vec::new(); count];
     let mut vertex_links = BTreeMap::<usize, Vec<(usize,usize)>>::new();
     for ((a,b), sides) in edges {
         let [(f, a_dir), (g, b_dir)] = sides.as_slice() else {
@@ -329,7 +349,7 @@ fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool, can
         faces[*g].push(*f);
         for id in [a,b] { vertex_links.entry(id).or_default().push((*f,*g)); }
     }
-    if visit(&faces, 0, cancel)?.len() != input.len() { return Err(invalid("more than one closed shell")); }
+    if visit(&faces, 0, cancel)?.len() != count { return Err(invalid("more than one closed shell")); }
     for (v, around) in incident {
         if !single_vertex_cycle(&around, &vertex_links[&v], cancel)? {
             return Err(invalid("pinched boundary vertex"));
