@@ -14156,16 +14156,16 @@ mod tests {
         }
         // The touch start can arrive in a later frame than the pen's pointer down.
         h.frame_with_input(vec![button(start, true), touch(egui::TouchPhase::Start, start)], source);
-        let mut kept = h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+        let mut kept = h.last_raw_events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count();
         let mut at = start;
         for _ in 0..12 {
             at += egui::vec2(8.0, 3.0);
             h.frame_with_input(vec![egui::Event::PointerMoved(at), touch(egui::TouchPhase::Move, at)], stream(Phase::Move, at));
-            kept += h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+            kept += h.last_raw_events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count();
         }
         h.frame_with_input(vec![button(at, false)], stream(Phase::Up, at));
         h.frame_with_input(vec![button(at, false), egui::Event::PointerGone, touch(egui::TouchPhase::End, at)], PointerFrame::default());
-        kept += h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+        kept += h.last_raw_events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count();
         h.frames(10);
         assert_eq!(h.app.cam, before, "named {named}, Pencil mode {pencil}: the pen never moves the view");
         assert_eq!(kept, 0, "named {named}, Pencil mode {pencil}: no pen touch reaches navigation");
@@ -14239,11 +14239,9 @@ mod tests {
                 vec![button(old, false), egui::Event::PointerGone, touch(end, old), button(start, true), touch(egui::TouchPhase::Start, start)],
                 PointerFrame::default(),
             );
-            h.ctx.input(|i| {
-                assert!(i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } if *pos == start)));
-                assert!(i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, pos, .. } if *pos == start)));
-                assert!(!i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { phase, .. } if *phase == end)));
-            });
+            assert!(h.last_raw_events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } if *pos == start)));
+            assert!(h.last_raw_events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, pos, .. } if *pos == start)));
+            assert!(!h.last_raw_events.iter().any(|e| matches!(e, egui::Event::Touch { phase, .. } if *phase == end)));
             let before = h.app.cam;
             let mut at = start;
             for _ in 0..12 {
