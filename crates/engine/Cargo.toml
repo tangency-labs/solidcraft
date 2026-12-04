@@ -26,6 +26,10 @@ param-audit = []
 # Count the commands the person runs, by id, for the app's anonymous usage statistics
 # (docs/privacy.md, `src/usage.rs`). Off: nothing is counted.
 usage-stats = []
+# The Mac App Store build (issue #26091; the app's `mas` feature turns it on): plugins install
+# from a file the user picks only, never from GitHub or another address (App Review guideline
+# 2.5.2). Never a default feature; every other build is unchanged.
+mas = []
 solver-profiling = ["solidcraft-sketch/solver-profiling"]
 # Lets a test stop the clock its plugin calls' time limits read (`plugin::AppState::set_time_limit_clock_stopped`).
 # Enable it only as a dev-dependency.
@@ -112,8 +116,8 @@ solidcraft-derive = { workspace = true }
 # The engine's own tests may stop a plugin call's time-limit clock.
 craft-plugin = { workspace = true, features = ["test-support"] }
 solidcraft-profile = { workspace = true, features = ["enabled"] }
-# Model-cache tests also run in a source tarball build (no git commit).
-solidcraft-io = { workspace = true, features = ["dxf-legacy-baseline-tests", "trust-unknown-source"] }
+# Export tests simulate portal destinations. Model-cache tests also run without a git commit.
+solidcraft-io = { workspace = true, features = ["dxf-legacy-baseline-tests", "test-support", "trust-unknown-source"] }
 # Normal CI exercises profiling assertions without enabling the production feature.
 solidcraft-sketch = { workspace = true, features = ["solver-profiling", "test-font-gate"] }
 # Sheet metal tests read the joints of a sheet made from surfaces.

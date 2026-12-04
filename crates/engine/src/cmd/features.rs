@@ -216,7 +216,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "corner?: rolling|g2 (rolling, the default: the corners where three blended edges meet are pieces of the rolling ball's sphere, tangent to each blend; a curvature round's corners are always g2 patches, between its own sections; g2: each corner where three or more rounded edges meet, and every edge there is rounded, is set back (1.5 × the radius along each edge unless `setbacks` names it) and filled with a patch meeting the rounds and the faces round it to the second order (curvature-continuous seams, clear of the points where a round's section ends on a face), constant-radius exact fillets only, refused where it cannot be built); ",
             "setbacks?: [{vertex: [x,y,z], distance: expr}, …] (corner setbacks: the corner at the vertex nearest `vertex`, where every edge meeting it is rounded, starts its patch `distance` along each of those edges from the vertex, past where the rounds would meet (past the radius at a square corner), so the rounds blend through a larger patch; one distance for all of a corner's edges; constant-radius exact fillets only; with `corner: g2`, the G2 patch's corners); ",
             "turn?: mitre|swept (where two rounds turn round a sharp, straight, convex side edge square to both on a plane, such as the rounds along a boss's base at its upright edges: mitre, the default, runs them on to meet in a mitre; swept ends them at the side edge and fills the corner with their section revolved about it, a torus; swept takes type: constant, corner: rolling, no setbacks and fit: exact or reduce, and is refused with the reason where the rounds are unequal or the side edge is concave, curved or tangent); ",
-            "fit?: exact|reduce|taper|keep_edge (keep_edge: a concave edge whose flat wall is lower than the radius is rounded by a round tangent to the floor only, ending on the wall's top edge, so the top face and its edge stay as they are; the wall needs a straight top edge parallel to the edge and each end square to the edge or an upright face bounding the floor, such as a ring's cylinder; every other edge is rounded as usual; constant radius only; exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
+            "fit?: exact|reduce|taper (exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; keep_edge is kept for older scripts: the same as exact; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
         )),
     CommandSpec::new("solid.chamfer", "Chamfer", crate::checked!("solid.chamfer", chamfer)).begins_edit()
         .at("SOLID", "MODIFY")
@@ -3174,7 +3174,12 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
-    let picks = edge_points(s, p, cmd)?;
+    let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
+    let picks = if p.get("edges").is_none() && !faces.is_empty() {
+        EdgePicks { points: Vec::new(), body: str_(p, "body").map(str::to_string) }
+    } else {
+        edge_points(s, p, cmd)?
+    };
     // Each picked edge's own radius, in the order of `edges` (all rounded in one blend).
     let mut edge_radii = Vec::new();
     if let Some(list) = p.get("edge_radii") {
@@ -3265,14 +3270,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(o) => return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, two_distance, variable, spline or curvature)"))),
     };
     let fit = match str_(p, "fit").map(str::to_ascii_lowercase).as_deref() {
-        None | Some("exact") => solidcraft_doc::FilletFit::Exact,
+        // `keep_edge`, from older scripts, is the default fit now: it builds that round.
+        None | Some("exact" | "keep_edge") => solidcraft_doc::FilletFit::Exact,
         Some("reduce") => solidcraft_doc::FilletFit::Reduce,
         Some("taper") => solidcraft_doc::FilletFit::Taper,
-        Some("keep_edge") => solidcraft_doc::FilletFit::KeepEdge,
-        Some(o) => return Err(bad(cmd, format!("unknown fit `{o}` (exact, reduce, taper or keep_edge)"))),
+        Some(o) => return Err(bad(cmd, format!("unknown fit `{o}` (exact, reduce or taper)"))),
     };
     if !fit.is_exact() && !style.is_constant() {
-        return Err(bad(cmd, "`fit: reduce`, `fit: taper` and `fit: keep_edge` take a constant radius"));
+        return Err(bad(cmd, "`fit: reduce` and `fit: taper` take a constant radius"));
     }
     // What fills the corners where three blended edges meet.
     let corner = match str_(p, "corner").map(str::to_ascii_lowercase).as_deref() {
@@ -3321,6 +3326,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         s,
         p,
         FeatureKind::Fillet {
+            faces: faces.into_iter().map(FacePick).collect(),
             edges: picks.points.into_iter().map(Position).collect(),
             radius,
             body: picks.body.map(BodyName::from),
@@ -3375,6 +3381,125 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
         },
     )
+}
+
+/// The bodies a combine changes or consumes, as one placement of a part: a body of a part that is
+/// placed more than once is copied at its placement into a component of its own (no link), and its
+/// placement is removed from the part, so the other placements keep their link and place.
+/// Returns the names to combine, and (body, copy, note anchor) for each body made independent. A
+/// note says so (the design's notes list it), and a placement a joint holds is refused.
+fn separate_placements(
+    s: &mut Session,
+    cmd: &str,
+    target: &str,
+    tools: Vec<String>,
+    keep_tools: bool,
+    join: bool,
+) -> Result<(String, Vec<String>, Vec<(String, String, Vec3)>)> {
+    // (name as given, is the target)
+    let wanted: Vec<(String, bool)> = std::iter::once((target.to_string(), true)).chain(tools.iter().map(|t| (t.clone(), false))).collect();
+    // Each body by its part, placement and source name, which stay as the others are separated.
+    let mut keys = Vec::new();
+    {
+        let state = s.model.state();
+        let frames = s.doc.body_frames_with_source(&state);
+        for (name, is_target) in &wanted {
+            let key = frames.iter().find(|f| f.0 == *name).map(|f| (f.2, f.3.clone(), f.1.clone()));
+            keys.push((name.clone(), *is_target, key));
+        }
+    }
+    let mut done: Vec<(String, String, Vec3)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut target_component = None;
+    for (name, is_target, key) in keys {
+        let Some((comp, path, source)) = key else {
+            names.push(name);
+            continue;
+        };
+        let shared = s.doc.placements().iter().filter(|(c, ..)| *c == comp).count() > 1;
+        let own = if is_target { s.active_component == comp } else { keep_tools || Some(comp) == target_component };
+        // A cut's or intersect's tool that is a further placement is kept, with a warning (#20040).
+        let kept_tool = !is_target && !join && {
+            let state = s.model.state();
+            s.doc.body_frames_with_source(&state).iter().any(|f| f.0 == name && f.0 != f.1)
+        };
+        if !shared || own || kept_tool {
+            if is_target {
+                target_component = Some(comp);
+            }
+            // The name now: separating other placements renumbers them. The target is a body of
+            // the model: a further placement of it is its source's body.
+            let state = s.model.state();
+            let current = s.doc.body_frames_with_source(&state).into_iter().find(|f| f.2 == comp && f.3 == path && f.1 == source);
+            drop(state);
+            let own_name = current.map(|f| if is_target { f.1 } else { f.0 });
+            names.push(own_name.unwrap_or(name));
+            continue;
+        }
+        // The name now (earlier separations can renumber the placements), and where it stands.
+        let (_, world) = {
+            let state = s.model.state();
+            let frames = s.doc.body_frames_with_source(&state);
+            match frames.iter().find(|f| f.2 == comp && f.3 == path && f.1 == source) {
+                Some(f) => (f.0.clone(), f.4),
+                None => {
+                    names.push(name);
+                    continue;
+                }
+            }
+        };
+        let occurrence = match path.as_slice() {
+            [only] => *only,
+            _ => {
+                return Err(bad(
+                    cmd,
+                    format!("`{name}` is placed inside an assembly that is placed more than once: make that placement independent first"),
+                ));
+            }
+        };
+        let held = s.doc.assembly.joints.iter().any(|j| j.a.occurrences().chain(j.b.occurrences()).any(|o| o == occurrence));
+        if held {
+            return Err(bad(
+                cmd,
+                format!("`{name}` is a placement with a joint: remove its joints first, as making it independent would delete them"),
+            ));
+        }
+        // Which body of the part it is, to find its copy in the independent one.
+        let index = {
+            let state = s.model.state();
+            let frames = s.doc.body_frames_with_source(&state);
+            frames.iter().filter(|f| f.2 == comp && f.3 == path).position(|f| f.1 == source)
+        };
+        let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
+        let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
+        let copy_occurrence = made["occurrence"].as_u64();
+        s.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([occurrence]));
+        s.refresh();
+        let copy = {
+            let state = s.model.state();
+            let frames = s.doc.body_frames_with_source(&state);
+            let first = copy_occurrence.map(|o| vec![o]);
+            let found = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).nth(index.unwrap_or(0));
+            found.map(|f| f.0.clone())
+        }
+        .ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
+        if is_target {
+            target_component = Some(copy_comp);
+        }
+        done.push((name.clone(), copy.clone(), Vec3::new(world[3][0], world[3][1], world[3][2])));
+        names.push(copy);
+    }
+    let mut it = names.into_iter();
+    let target = it.next().unwrap_or_else(|| target.to_string());
+    let tools: Vec<String> = it.collect();
+    for (from, to, anchor) in &done {
+        let text = format!(
+            "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
+        );
+        let id = s.doc_mut().allocate_id()?;
+        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false });
+    }
+    Ok((target, tools, done))
 }
 
 fn combine(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3435,6 +3560,10 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`offset_radius` must be positive"));
         }
     }
+    let keep_tools = bool_(p, "keep_tools").unwrap_or(false);
+    // A body that is one of several placements of a part is made independent first, so the
+    // combine takes this placement only.
+    let (target, tools, made_independent) = separate_placements(s, cmd, &target, tools, keep_tools, op == Operation::Join)?;
     // Where the one tool goes against the target (#23542).
     let placement = super::joints::constraint::combine_placement(s, p, &target, &tools, cmd)?;
     let mut out = add_feature(
@@ -3444,7 +3573,7 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             target: target.clone().into(),
             tools: tools.into_iter().map(BodyName).collect(),
             operation: op,
-            keep_tools: bool_(p, "keep_tools").unwrap_or(false),
+            keep_tools,
             offset,
             offset_edges,
             offset_faces,
@@ -3452,6 +3581,9 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             placement,
         },
     )?;
+    if !made_independent.is_empty() {
+        out["independent"] = json!(made_independent.iter().map(|(from, to, _)| json!({"body": from, "copy": to})).collect::<Vec<_>>());
+    }
     // How free a placed tool is left: 0 when its rules fix it (#23542).
     if let Some(Ok(placed)) = out["feature"].as_u64().and_then(|id| s.model.combine_placement(&s.doc, id)) {
         out["dof"] = json!(placed.dof);

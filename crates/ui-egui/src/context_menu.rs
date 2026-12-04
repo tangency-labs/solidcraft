@@ -135,6 +135,10 @@ pub enum Target {
     NamedView {
         name: String,
     },
+    /// One named selection in the Named Selections folder (#18716).
+    NamedSelection {
+        name: String,
+    },
     /// A canvas (reference image).
     Canvas {
         id: u64,
@@ -330,6 +334,8 @@ pub enum RenameWhat {
     TimelineGroup(u64),
     Canvas(u64),
     View(String),
+    /// A named selection, by name (#18716).
+    Selection(String),
     Joint(u64),
     SavedSection(String),
 }
@@ -687,16 +693,19 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         ],
         Target::Body { name } => {
             let mut v = body_items(app, std::slice::from_ref(name), true);
-            // A selected browser body hands every selected body to Export, the mesh dialogs
-            // (#18902), Isolate, Show/Hide and Edge Lines. A row outside the selection still
-            // targets only that row.
+            // Commands that work on several bodies keep the selection when opened on one of its
+            // rows. A row outside the selection still targets only that body.
             let selected = sel_bodies(app);
             if selected.len() > 1 && selected.contains(name) {
                 let all_hidden = selected.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
                 let all_edgeless = selected.iter().all(|b| app.session.doc.edgeless_bodies.contains(b));
                 for item in &mut v {
                     match item.id.as_str() {
-                        "ui.export" | "ui.saveMesh" | "ui.sendToSlicer" | "ui.isolate" => {
+                        "ui.moveBodies" => {
+                            item.enabled = !selected.iter().any(|b| app.session.visibility.locked_bodies.contains(b));
+                            item.params = Some(json!({ "bodies": selected }));
+                        }
+                        "component.from_bodies" | "ui.export" | "ui.saveMesh" | "ui.sendToSlicer" | "ui.isolate" => {
                             item.params = Some(json!({ "bodies": selected }));
                         }
                         "ui.hide" | "ui.show" => {
@@ -801,6 +810,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             })
             .collect(),
         Target::NamedView { name } => crate::browser::view_items(app, name),
+        Target::NamedSelection { name } => crate::browser::named_selection_items(app, name),
         Target::InsertDesign => insert_design_items(app),
         Target::ReplaceSketchFile { sketch, path, sketches } => sketches
             .iter()
@@ -902,6 +912,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     if let Some(p) = crate::browser::selection_group(app, target) {
         v.push(Item::sep());
         v.push(act("ui.groupSelected", "Group Selected", "folder").with(p));
+    }
+    // Anything of the model selected: it can be kept as a named selection (#18716).
+    if crate::browser::selection_savable(app, target) {
+        v.push(Item::sep());
+        v.push(cmd(app, "named_selection.save", solidcraft_ui_text::tr("cmd.named_selection_save")).with(json!({})));
     }
     each_item(&mut v, &mut |item: &mut Item| {
         if item.id != "ui.appearance" {
@@ -2458,6 +2473,27 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     {
         v.push(cmd(app, "sketch.spline.remove_point", "Remove Spline Point").with(json!({ "curve": spline.id, "point": point })));
     }
+    // #8131: a point that curves share, or that a coincident constraint holds, alone, detaches
+    // here too, not only from the badge that shows beside it while one of its curves is
+    // selected. Each click detaches one curve, the last drawn, and moves its end 10 px along it
+    // so the gap shows.
+    if let ([], [point]) = (curves.as_slice(), points.as_slice())
+        && let Some(pi) = ss.sketch.resolve_point(point)
+        && let Some(curve) = ss.sketch.curves.iter().enumerate().rev().find_map(|(ci, c)| {
+            (!ss.sketch.is_linked_curve(ci)
+                && ss.sketch.group_refusal(&c.id).is_none()
+                && crate::sketch_tools::point_is_detachable_for_curve(&ss.sketch, ci, pi))
+            .then(|| c.id.clone())
+        })
+    {
+        let mut params = json!({ "curve": curve, "point": point });
+        if let Some(rect) = app.viewport.rect
+            && let Some(px_per_mm) = crate::sketch_tools::sketch_px_per_mm(&ss.plane, &crate::viewport::projection(app, rect))
+        {
+            params["distance"] = json!(10.0 / f64::from(px_per_mm.max(1e-3)));
+        }
+        v.push(cmd(app, "sketch.detach_point", "Detach Sketch Point").with(params));
+    }
     // Projected geometry is fixed by its source already.
     let projected = ents.iter().all(|e| {
         ss.sketch.curve_index(e).map_or_else(
@@ -2836,6 +2872,8 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 RenameWhat::Canvas(c)
             } else if let Some(v) = p.get("view").and_then(Value::as_str) {
                 RenameWhat::View(v.to_string())
+            } else if let Some(v) = p.get("selection").and_then(Value::as_str) {
+                RenameWhat::Selection(v.to_string())
             } else if let Some(j) = id_of(&p, "joint") {
                 RenameWhat::Joint(j)
             } else if let Some(s) = p.get("section").and_then(Value::as_str) {
@@ -3225,6 +3263,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.folderVisible" => {
             if let Some(key) = p.get("key").and_then(Value::as_str) {
                 crate::browser::toggle_folder(app, key);
+            }
+        }
+        "ui.groupContentsVisible" => {
+            if let (Some(group), Some(scope)) = (id_of(&p, "group"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_group_contents(app, group, scope);
             }
         }
         "ui.originAll" => {
@@ -3647,6 +3690,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::TimelineGroup(g) => doc.timeline_groups.iter().find(|group| group.id == *g).map(|group| group.name.clone()).unwrap_or_default(),
         RenameWhat::Canvas(c) => doc.canvases.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
         RenameWhat::View(v) => v.clone(),
+        RenameWhat::Selection(v) => v.clone(),
         RenameWhat::SavedSection(s) => s.clone(),
         RenameWhat::Joint(j) => doc.assembly.joints.iter().find(|x| x.id == *j).map(|x| x.name.clone()).unwrap_or_default(),
     };
@@ -3685,6 +3729,7 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         RenameWhat::TimelineGroup(g) => app.run("timeline.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::Canvas(c) => app.run("canvas.edit", json!({ "canvas": c, "name": name })).map(|_| ()),
         RenameWhat::View(v) => app.run("view.rename", json!({ "view": v, "name": name })).map(|_| ()),
+        RenameWhat::Selection(v) => app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ()),
         RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
     };
@@ -4025,6 +4070,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::NamedView { name } => {
             doc.named_views.iter().any(|v| v.name == *name) || crate::browser::STANDARD_VIEWS.iter().any(|(label, _)| label == name)
         }
+        Target::NamedSelection { name } => doc.named_selections.iter().any(|x| x.name == *name),
         Target::Canvas { id } => doc.canvases.iter().any(|c| c.id == *id),
         Target::PointCloud { id } => doc.point_clouds.iter().any(|c| c.id == *id),
         // Shown or hidden, the browser lists it, in the Analysis folder while it has any plane.
@@ -5025,6 +5071,52 @@ mod tests {
         assert!(item.enabled);
         h.step(&json!({"click":{"handle":"menu:sketch.spline.remove_point"}})).unwrap();
         assert_eq!(places(&h), left, "the spline runs through its other points");
+    }
+
+    /// #8131: a right-click on the point two lines share offers Detach Sketch Point, which
+    /// detaches the last drawn line there and leaves a gap that shows. A free end isn't offered it.
+    #[test]
+    fn shared_point_context_menu_detaches_the_last_line() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let drawn = h.app.run("sketch.line", json!({"points":[[5,5],[25,5],[25,20]]})).unwrap();
+        let lines: Vec<String> = drawn["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let [first, last] = lines.as_slice() else { panic!("two lines: {drawn}") };
+        let sid = h.app.session.active_sketch.unwrap();
+        let ends = |h: &crate::scenario::Harness, line: &str| {
+            let state = h.app.session.world_state().unwrap();
+            let sk = &state.sketch(sid).unwrap().sketch;
+            let ids = sk.curves[sk.curve_index(line).unwrap()].kind.point_ids();
+            (ids[0], ids[1], sk.point(ids[0]).unwrap(), sk.point(ids[1]).unwrap())
+        };
+        let (_, shared, _, corner) = ends(&h, first);
+        assert_eq!(ends(&h, last).0, shared, "the lines share their corner");
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.settle();
+
+        h.step(&json!({"click":{"world":[5,5,0]},"button":"right"})).unwrap();
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "{:?}", h.app.session.selection);
+        assert!(items(&h.app, &Target::Viewport).iter().all(|item| item.id != "sketch.detach_point"), "a free end");
+        close(&mut h.app);
+
+        h.step(&json!({"click":{"world":[25,5,0]},"button":"right"})).unwrap();
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "{:?}", h.app.session.selection);
+        let menu = items(&h.app, &Target::Viewport);
+        let item = menu.iter().find(|item| item.id == "sketch.detach_point").expect("a shared point offers Detach Sketch Point");
+        assert_eq!(item.label, "Detach Sketch Point");
+        assert_eq!(item.params.as_ref().and_then(|p| p["curve"].as_str()), Some(last.as_str()), "the last drawn line goes");
+        assert!(item.enabled);
+        h.step(&json!({"click":{"handle":"menu:sketch.detach_point"}})).unwrap();
+
+        let (_, kept, _, still) = ends(&h, first);
+        let (start, _, moved, _) = ends(&h, last);
+        assert_eq!((kept, still), (shared, corner), "the first line keeps its corner");
+        assert_ne!(start, shared, "the last line has its own end now");
+        let gap = moved.dist(corner);
+        assert!(gap > 0.1 && gap < 10.0, "its end moved a few pixels along it: {gap} mm");
+        assert!((moved.x - 25.0).abs() < 1e-6 && moved.y > 5.0, "along the line, toward its other end: {moved:?}");
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub mod tool_body;
 mod tool_definitions;
 pub(crate) use auto::Auto;
 pub(crate) use dense::angle_step;
+pub(crate) use dense::name_row;
 #[cfg(test)]
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
@@ -651,6 +652,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Frame(crate::dialogs_frame::Member),
             /// End caps on frame members (`dialogs_end_cap`).
             EndCap(crate::dialogs_end_cap::EndCap),
+            /// Endplate Connector types (`dialogs_end_plate`).
+            EndPlate(crate::dialogs_end_plate::EndPlate),
             /// Weld tool (`dialogs_weld`).
             Weld(Box<crate::dialogs_weld::WeldDialog>),
             /// Dogbone reliefs in inside corners (`dialogs_dogbone`).
@@ -1740,6 +1743,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_frame::start(app, id))
                     .or_else(|| crate::dialogs_shaft_spline::start(app, id))
                     .or_else(|| crate::dialogs_end_cap::start(app, id))
+                    .or_else(|| crate::dialogs_end_plate::start(app, id))
                     .or_else(|| crate::dialogs_weld::start(app, id))
                     .or_else(|| crate::dialogs_dogbone::start(app, id))
                     .or_else(|| crate::dialogs_tab_slot::start(app, id))
@@ -2144,6 +2148,7 @@ impl Dialog {
             Kind::Plastic(k) => return k.previews(),
             Kind::Frame(_)
             | Kind::EndCap(_)
+            | Kind::EndPlate(_)
             | Kind::Dogbone(_)
             | Kind::CellGrid(_)
             | Kind::RotateMember(_)
@@ -2791,6 +2796,14 @@ impl Dialog {
         }
         // Move/Copy moves one kind at a time (`dialogs_move::admit`).
         let Some(sel) = crate::dialogs_move::admit(s, &mut *self, sel) else { return };
+        // Endplate Connector's Member Ends take only ends that fit the type, and say why not.
+        if let Kind::EndPlate(k) = &self.kind
+            && self.active == 0
+            && let Some(why) = crate::dialogs_end_plate::refused_end(s, k, &self.inputs, &sel)
+        {
+            self.error = Some(why);
+            return;
+        }
         // Frame Member's Corner Overrides take only corners of the frame, and say why not.
         if let Kind::Frame(m) = &self.kind
             && self.active == 2
@@ -4189,6 +4202,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Plastic(k) => k.title(),
         Kind::Frame(_) => "FRAME MEMBER",
         Kind::EndCap(_) => "ui.end_cap_title",
+        Kind::EndPlate(_) => "ui.end_plate_title",
         Kind::Weld(_) => "cmd.weld.create",
         Kind::Dogbone(_) => "ui.dogbone_title",
         Kind::TabSlot(_) => "ui.tab_slot_title",
@@ -6188,6 +6202,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
     let docked = egui::pos2(side.anchor_x(placement), top);
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
+    // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
+    let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let mut keep = true;
     let mut ok = false;
@@ -6408,6 +6424,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(r) = app.viewport.dialog_rect {
         crate::scenario::publish_rect("dialog:outer", r);
         crate::scenario::publish_target("dialog:card", r);
+    }
+    // Endplate Connector's Edit Plate window, beside the dialog.
+    if let Kind::EndPlate(k) = &mut d.kind {
+        crate::end_plate_canvas::show_window(app, ctx, k);
     }
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives
@@ -7735,6 +7755,47 @@ fn with_single_body(mut p: Value, picks: &[Sel]) -> Value {
     p
 }
 
+/// Keep face intent in the command instead of the face's current edge expansion.
+fn fillet_face_params(s: &Session, p: &mut Value, picks: &[Sel], owner: Option<&str>) -> Result<(), String> {
+    if let Some(object) = p.as_object_mut() {
+        object.remove("faces");
+    }
+    let selected = |body: &str| owner.is_none_or(|o| o == body);
+    let state = crate::open_meshing::session_world(s);
+    let faces: Result<Vec<Value>, String> = picks
+        .iter()
+        .filter_map(|x| match x {
+            Sel::Face { body, index, .. } if selected(body) => Some(
+                state
+                    .body(body)
+                    .and_then(|b| solidcraft_engine::doc::naming::face_names(b).get(*index).filter(|n| !n.is_empty()).cloned())
+                    .map(Value::String)
+                    .ok_or_else(|| "select faces first".to_string()),
+            ),
+            _ => None,
+        })
+        .collect();
+    let faces = faces?;
+    if !faces.is_empty() {
+        p["faces"] = Value::Array(faces);
+        p["edges"] = Value::Array(
+            picks
+                .iter()
+                .filter_map(|x| match x {
+                    Sel::Edge { body, point, .. } if selected(body) => Some(pt(*point)),
+                    _ => None,
+                })
+                .collect(),
+        );
+        if p["edges"].as_array().is_some_and(Vec::is_empty)
+            && let Some(object) = p.as_object_mut()
+        {
+            object.remove("edges");
+        }
+    }
+    Ok(())
+}
+
 /// The points a fillet or chamfer takes, grouped by the body each lies on, in the order the
 /// bodies were first picked. A picked face stands for its edges. A point is kept once per body (#12453).
 fn edges_by_body(s: &Session, picks: &[Sel]) -> Vec<(String, Vec<Vec3>)> {
@@ -8501,6 +8562,9 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
     if let Kind::PartSize(k) = &d.kind {
         crate::dialogs_part_size::preview(k, &mut cmds);
     }
+    if let Kind::EndPlate(k) = &d.kind {
+        crate::dialogs_end_plate::preview(app, k, &mut cmds);
+    }
     if matches!(d.kind, Kind::Part(_)) {
         for (_, p) in &mut cmds {
             if p.get("thread").and_then(Value::as_str) == Some("modeled")
@@ -8900,6 +8964,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     json!({"edges": edges, "radius": radius})
                 };
                 let mut p = with_single_body(sizes, sels(d, 0));
+                fillet_face_params(s, &mut p, sels(d, 0), None)?;
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
@@ -10138,6 +10203,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::Plastic(k) => return crate::dialogs_plastic::commands(app, k, &d.inputs, &d.extra),
         Kind::Frame(k) => return crate::dialogs_frame::commands(app, k, &d.inputs, &d.extra),
         Kind::EndCap(k) => return crate::dialogs_end_cap::commands(app, k, &d.inputs, &d.extra),
+        Kind::EndPlate(k) => return crate::dialogs_end_plate::commands(app, k, &d.inputs, &d.extra),
         Kind::Weld(k) => return crate::dialogs_weld::params(k).map(|p| vec![("weld.create".into(), p)]),
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),
@@ -10203,7 +10269,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if fillet && (variable || params.get("setbacks").is_some()) {
                 return Err("a variable or spline fillet, or corner setbacks, take edges on one body".into());
             }
-            return Ok(groups
+            return groups
                 .into_iter()
                 .enumerate()
                 .map(|(i, (body, pts))| {
@@ -10216,9 +10282,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     }
                     p["edges"] = Value::Array(pts.into_iter().map(pt).collect());
                     p["body"] = json!(body);
-                    (cmd.to_string(), p)
+                    if fillet {
+                        fillet_face_params(s, &mut p, sels(d, 0), Some(&body))?;
+                    }
+                    Ok((cmd.to_string(), p))
                 })
-                .collect());
+                .collect();
         }
     }
     Ok(vec![(cmd.to_string(), params)])
@@ -11563,7 +11632,6 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     FilletFit::Exact => None,
                     FilletFit::Reduce => Some("reduce"),
                     FilletFit::Taper => Some("taper"),
-                    FilletFit::KeepEdge => Some("keep_edge"),
                 };
                 if let Some(mode) = mode {
                     d.extra.insert("fit".into(), json!(mode));
@@ -11640,6 +11708,21 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     _ => {
                         let saved = setbacks.iter().map(|c| json!({"vertex": pt3(c.vertex.0), "distance": c.distance.to_string()}));
                         d.extra.insert("setbacks".into(), Value::Array(saved.collect()));
+                    }
+                }
+            }
+            if let FeatureKind::Fillet { faces, .. } = &f.kind
+                && let Some(input) = d.inputs.first_mut()
+            {
+                for (i, face) in faces.iter().enumerate() {
+                    if let Some(sel) = f
+                        .face_names
+                        .get(i)
+                        .and_then(|name| named_refill(s, body.as_deref(), name, face.0, false))
+                        .or_else(|| face_sel_on(s, body.as_deref(), face.0))
+                    {
+                        d.picked_edges.push(sel.clone());
+                        input.items.push(sel);
                     }
                 }
             }
@@ -12882,6 +12965,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 .or_else(|| crate::dialogs_plastic::for_feature(app, other))
                 .or_else(|| crate::dialogs_frame::for_feature(app, &f))
                 .or_else(|| crate::dialogs_end_cap::for_feature(app, other))
+                .or_else(|| crate::dialogs_end_plate::for_feature(app, id, other))
                 .or_else(|| crate::dialogs_dogbone::for_feature(app, &f))
                 .or_else(|| crate::dialogs_tab_slot::for_feature(app, other))
                 .or_else(|| crate::dialogs_cell_grid::for_feature(app, other))

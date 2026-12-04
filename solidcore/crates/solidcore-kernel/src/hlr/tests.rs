@@ -5161,6 +5161,53 @@ fn surface_groups_match_comparing_every_pair_and_preparing_can_be_cancelled() {
     ));
 }
 
+/// A prepared body's heap estimate counts its trims' boundaries, which grow with its holes,
+/// not with its size: sixteen holes hold more than four times what four do, and a box far less.
+#[test]
+fn a_prepared_bodys_heap_grows_with_its_trims() {
+    let bytes = |b: &Brep| prepare(b, &Options::default()).unwrap().heap_bytes();
+    let (box_, four, sixteen) = (
+        bytes(&cuboid([0.; 3], [40., 40., 2.])),
+        bytes(&holed_plate(2, 10., 3., 2.)),
+        bytes(&holed_plate(4, 10., 3., 2.)),
+    );
+    assert!(box_ * 10 < four, "{box_} {four}");
+    assert!(sixteen > 3 * four, "{four} {sixteen}");
+    // Each hole's two rims are sampled at `trim_samples` chords at least, in space and in the chart.
+    let rims = 2 * 16 * Options::default().trim_samples;
+    assert!(sixteen >= rims * size_of::<(Vec3, Vec3)>(), "{sixteen}");
+}
+
+/// A prepared body's heap estimate counts what its curves and surfaces own, not only its trims
+/// (SolidCraft #26295's review): a spline edge's control points and Bézier pieces, and a spline
+/// patch's net and sample grid, on top of the trims and the entries.
+#[test]
+fn a_prepared_bodys_heap_counts_its_curves_and_surfaces() {
+    let n = 1000;
+    let points: Vec<[f64; 4]> = (0..n).map(|i| [i as f64, (i % 7) as f64, 0., 1.]).collect();
+    let mut knots = vec![0.; 4];
+    knots.extend((1..n - 3).map(|i| i as f64));
+    knots.extend([(n - 3) as f64; 4]);
+    let spline = C3::Spline {
+        degree: 3,
+        pieces: spline::pieces(&knots, &points),
+        knots,
+        points,
+    };
+    let C3::Spline { pieces, .. } = &spline else {
+        unreachable!()
+    };
+    assert!(!pieces.is_empty());
+    assert!(
+        spline.heap_bytes() >= n * size_of::<[f64; 4]>() + pieces.len() * 4 * size_of::<[f64; 4]>()
+    );
+    let def = prepare(&twisted_patch(), &Options::default()).unwrap();
+    let face = &def.faces[0];
+    let surface = face.surface.heap_bytes();
+    assert!(matches!(face.surface, S3::Nurbs(_)) && surface > 0);
+    assert!(def.heap_bytes() >= face.trim.heap_bytes() + surface);
+}
+
 #[test]
 fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
     // The plate's top face: 16 circles and a square, thousands of chords.

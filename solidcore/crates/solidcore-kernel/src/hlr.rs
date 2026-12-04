@@ -198,6 +198,42 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// An estimate of the heap the prepared body holds: what keeping it costs. It counts each
+    /// face's trim (its boundaries, sampled per face whatever the face's size, usually the most)
+    /// and surface (a spline patch's net and sample grid), and each edge's curve (a spline's
+    /// control points and pieces).
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let faces = self
+            .faces
+            .iter()
+            .map(|f| {
+                size_of::<FaceData>()
+                    + f.trim.heap_bytes()
+                    + f.surface.heap_bytes()
+                    + f.group.capacity() * size_of::<usize>()
+            })
+            .fold(0usize, usize::saturating_add);
+        let edges = self
+            .edges
+            .iter()
+            .map(|e| {
+                size_of::<EdgeData>()
+                    + e.curve.heap_bytes()
+                    + e.faces.capacity() * size_of::<usize>()
+                    + e.ranges
+                        .as_ref()
+                        .map_or(0, |r| r.capacity() * size_of::<[f64; 2]>())
+            })
+            .fold(0usize, usize::saturating_add);
+        let clips = self
+            .silhouette_clips
+            .iter()
+            .map(SilhouetteClip::heap_bytes)
+            .fold(0usize, usize::saturating_add);
+        faces.saturating_add(edges).saturating_add(clips)
+    }
+
     /// Leave the named record edges out of the drawing. Their surfaces still trim and occlude
     /// other lines. An omitted edge does not cover any coincident line.
     pub fn omit_edges(&mut self, edges: impl IntoIterator<Item = usize>) {
