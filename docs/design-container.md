@@ -144,9 +144,14 @@ Engine Save/Save As write the evaluated model with the design by default
 `cache/bodies.bin`. Plain JSON, recovery/autosave and browser downloads do not
 carry it. Saving never forces placement, evaluation or tessellation: the model is
 the session's own evaluation, and only when it is the evaluation of the document
-being saved (`Model::is_current`). An active sketch or feature errors leave the
-cache out; the design saves as before. A component moved and not captured yet
-stops the save instead, naming it: capture or revert the move first (#9736). A cache
+being saved (`Model::is_current`). An active sketch, or a timeline in which every
+feature fails, leaves the cache out; the design saves as before. A failing feature
+is kept with its outcome: its error, the code of the kernel call it failed in, its
+warning and the state it left (the one before it). Opening with the same build shows
+that failure without running the feature again; a changed input, or another build,
+evaluates it as before. A kernel panic, a sketch's lost projections and a repair's
+report are left out, and opening evaluates only those features again (#18815).
+A component moved and not captured yet stops the save instead, naming it: capture or revert the move first (#9736). A cache
 over its budgets keeps fewer states (below) and is left out only when not even
 the final state fits.
 

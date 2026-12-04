@@ -748,11 +748,23 @@ impl Writer {
     }
 }
 
+impl FeatureResult {
+    /// Whether a saved model keeps this failing feature's outcome (its error, code, warning and
+    /// the state it left), so opening the design takes the failure as it was instead of running
+    /// the feature again. A kernel panic is no outcome to keep (the kernel was replaced after
+    /// it), and a sketch's lost projections and a repair's report are not recorded.
+    pub fn failure_saved(&self) -> bool {
+        self.error.is_some() && !self.internal && self.repair.is_none() && self.lost_projections.is_none()
+    }
+}
+
 impl Model {
     /// The model as a design file keeps it: `None` unless it is `doc`'s evaluation with at least
     /// one valid non-skipped feature (when any feature has an error) and `doc` keeps no names
-    /// saved before format 14. Failing features are left out of the cached states so opening
-    /// re-evaluates only them and reproduces their exact errors (#18815). Works out the face names
+    /// saved before format 14. A failing feature keeps its error and the state it left, so
+    /// opening with this build shows the same failure without running it again; the few whose
+    /// failure holds more than the records keep ([`FeatureResult::failure_saved`]) are left out,
+    /// and opening evaluates only them again (#18815). Works out the face names
     /// not asked for yet (a saved model keeps them as worked out).
     ///
     /// An import whose SMLib check of its parts is still running is saved with what the check
@@ -828,16 +840,36 @@ impl Model {
             let mut features = Vec::with_capacity(self.results.len());
             let mut pending = Vec::new();
             for (k, (feature, r)) in doc.features.iter().zip(&self.results).enumerate() {
-                if r.error.is_some() {
-                    // Omit failing features' states so opening re-evaluates them and reproduces
-                    // their exact errors while reusing all valid features (#18815).
-                    features.push(json!({
+                if let Some(error) = &r.error {
+                    let mut f = json!({
                         "id": r.id,
                         "fingerprint": hex(r.fingerprint),
                         "ms": r.ms,
                         "skipped": r.skipped,
                         "errored": true,
-                    }));
+                    });
+                    // A failing feature keeps its outcome: its error, the kernel call's code, its
+                    // warning and the state it left (the one before it), so opening the design
+                    // with this build shows the same failure without running the feature again
+                    // (fast, then certified). Its fingerprint is its inputs: a design changed
+                    // since, or another build, evaluates it as before. A kernel panic, a sketch's
+                    // lost projections and a repair's report hold more than these records keep:
+                    // those still leave the state out, and opening evaluates them again (#18815).
+                    if r.failure_saved() {
+                        let state = w.state(&r.state).ok_or_else(|| kernel::KernelError::Invalid("not kept".into()))?;
+                        f["state"] = json!(state);
+                        f["error"] = json!(error);
+                        if let Some(code) = &r.error_code {
+                            f["error_code"] = serde_json::to_value(code).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
+                        }
+                        if let Some(w) = &r.warning {
+                            f["warning"] = json!(w);
+                        }
+                        if let Some(report) = &r.import_report {
+                            f["import_report"] = serde_json::to_value(report.as_ref()).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
+                        }
+                    }
+                    features.push(f);
                     continue;
                 }
                 if let Some(report) = r.import_report.as_ref().filter(|i| !i.checks.is_empty()) {
@@ -1734,15 +1766,28 @@ impl Model {
                 return Err(bad("saved model: the document changed"));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;
-            // A file without room for every state keeps some features without one (#3220), and
-            // failing features are saved without a state so opening re-evaluates them (#18815).
+            // A file without room for every state keeps some features without one (#3220). A
+            // failing feature is saved with its error and the state it left, and is taken as it
+            // failed; one saved without them (a kernel panic, lost projections, a repair's
+            // report, or a state a thinned file left out) is evaluated again (#18815).
             let errored = match r.get("errored") {
                 None => false,
                 Some(v) => v.as_bool().ok_or_else(|| bad("saved model: errored"))?,
             };
-            let state = r.get("state").map(|s| index(Some(s), states.len())).transpose()?;
-            if errored && state.is_some() {
+            let mut state = r.get("state").map(|s| index(Some(s), states.len())).transpose()?;
+            let error = r.get("error").map(|e| text(Some(e))).transpose()?;
+            if errored != error.is_some() && (!errored || state.is_some()) {
                 return Err(bad("saved model: errored"));
+            }
+            let error_code = match r.get("error_code") {
+                Some(_) if !errored => return Err(bad("saved model: error code")),
+                Some(v) => Some(serde_json::from_value::<kernel::ErrorCode>(v.clone()).map_err(|_| bad("saved model: error code"))?),
+                None => None,
+            };
+            // Its error without its state, or its state without its error: evaluated again.
+            let failed = errored && error.is_some() && state.is_some();
+            if errored && !failed {
+                state = None;
             }
             if let Some(at) = state
                 && prepared_states.insert(at)
@@ -1773,8 +1818,8 @@ impl Model {
             let result = FeatureResult {
                 id: f.id,
                 name: f.name.clone(),
-                error: None,
-                error_code: None,
+                error: error.filter(|_| failed),
+                error_code: error_code.filter(|_| failed),
                 internal: false,
                 warning: r.get("warning").map(|w| text(Some(w))).transpose()?,
                 import_report: r
@@ -1788,7 +1833,7 @@ impl Model {
                 stale: false,
                 fingerprint: prev,
                 unkept: state.is_none(),
-                unkept_error: errored,
+                unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
             };
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
@@ -1796,6 +1841,7 @@ impl Model {
             // intentionally emit no such record.
             if !result.skipped
                 && !result.unkept
+                && result.error.is_none()
                 && super::frame_member::needs_trim_records(&result.state, &f.kind)?
                 && result
                     .state
@@ -1849,7 +1895,8 @@ impl Model {
         }
         // The retained-outline notes as the model is now, whatever the file kept (an older one
         // has none; a sketch may have been renamed since).
-        for (f, r) in doc.features.iter().zip(results.iter_mut()).filter(|(_, r)| !r.skipped && !r.unkept) {
+        // A failing feature's warning is as it failed: evaluating adds no notes to it either.
+        for (f, r) in doc.features.iter().zip(results.iter_mut()).filter(|(_, r)| !r.skipped && !r.unkept && r.error.is_none()) {
             r.warning = crate::eval::with_retained_notes(doc, r.warning.take(), f, &r.state);
         }
         let resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&before)).unwrap_or_default();
@@ -1945,6 +1992,11 @@ fn cache_adopted_result(
     component_digests: &super::ComponentDigests,
 ) -> u64 {
     let key = EvalKey::new(eval_doc, vals, f, r.fingerprint, ctx, shared, before, import_digests, constructions, component_digests);
+    // A failing feature taken from the file is no result to store: its key is where it was
+    // evaluated, and an evaluation finds it in the model's results.
+    if r.error.is_some() {
+        return key.reached;
+    }
     let whole = CachedEval {
         error: None,
         error_code: None,
