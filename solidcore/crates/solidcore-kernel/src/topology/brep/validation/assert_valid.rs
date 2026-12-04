@@ -616,7 +616,7 @@ fn check_brep_counted(
 /// (not upstream, #21105) Where a face of `b` lacks its UV trim curves, the whole check runs
 /// on a copy standing for `b` (`standing_where_trims_lack`), so the trims it builds and the
 /// tolerances their attaching raises stay off `b`. (not upstream, #21131) The copy gets those
-/// trims once, before the passes (`standing_with_face_trims`).
+/// trims once, before the passes (`give_face_trims`).
 ///
 /// # Errors
 ///
@@ -656,17 +656,23 @@ fn check_with_keys_counted(
     scope: ValidityScope,
 ) -> Result<(BrepCheck, usize)> {
     use crate::geom::check_memo;
-    let mut standing = standing_with_face_trims(k, b)?;
-    let b = standing.as_mut().unwrap_or(b);
+    let mut standing = standing_where_trims_lack(b)?;
     // not upstream: the incremental check ([`crate::geom::check_memo`]): the geometric
     // tests of entities whose neighbourhoods passed them before are skipped, and a body
     // found valid with no report at all leaves its neighbourhoods clean
     let salt = check_memo::salt(k, level.code(), scope == ValidityScope::Stitched);
     if let Some(salt) = salt {
-        check_memo::begin(k, check_memo::Stars::of(b, salt));
+        check_memo::begin(
+            k,
+            check_memo::Stars::of(standing.as_ref().unwrap_or(b), salt),
+        );
     }
-    let stamps = salt.map(|_| b.write_stamps());
-    let ran = check_once(k, b, level, keys, scope);
+    let stamps = salt.map(|_| standing.as_ref().unwrap_or(b).write_stamps());
+    let ran = match give_face_trims(k, b, &mut standing) {
+        Ok(()) => check_once(k, standing.as_mut().unwrap_or(b), level, keys, scope),
+        Err(e) => Err(e),
+    };
+    let b = standing.as_mut().unwrap_or(b);
     let (clean, after) = match (&ran, salt) {
         (Ok((c, _, true)), Some(salt))
             if c.pointers.is_passed()
@@ -797,7 +803,8 @@ pub fn assert_valid_scoped(
     if level > LEVEL_GIVEN {
         return Err(super::invalid("invalid assert test level"));
     }
-    let mut standing = standing_with_face_trims(k, b)?;
+    let mut standing = standing_where_trims_lack(b)?;
+    give_face_trims(k, b, &mut standing)?;
     let b = standing.as_mut().unwrap_or(b);
     assert_valid_with(k, b, reports, level, walk, keys, scope, true)
 }
@@ -822,52 +829,61 @@ pub fn assert_valid_scoped(
 /// Those of the copy's geometry copies.
 fn standing_where_trims_lack(b: &Brep) -> Result<Option<Brep>> {
     for &f in b.face_list() {
-        if !matches!(
-            crate::topology::trimming_tools::face_uv_curves_present(b, f),
-            Ok(true)
-        ) {
+        if !trims_present(b, f) {
             return Ok(Some(b.clone_standing_for_self_keeping_definitions()?));
         }
     }
     Ok(None)
 }
 
-/// (not upstream, #21131) [`standing_where_trims_lack`], with its faces' missing UV trims
-/// built before the check runs on it: each face's as `CheckFace` builds them
+/// Whether face `f` of `b` has its UV trim curves; `false` where they cannot be looked up.
+fn trims_present(b: &Brep, f: crate::topology::FaceId) -> bool {
+    matches!(
+        crate::topology::trimming_tools::face_uv_curves_present(b, f),
+        Ok(true)
+    )
+}
+
+/// (not upstream, #21131) Gives `standing`, the copy [`standing_where_trims_lack`] made for
+/// `b`, its faces' missing UV trims before the check runs on it, so a check builds each of
+/// them once. Each face's are built as `CheckFace` builds them
 /// ([`create_uv_trim_curves`](crate::topology::trimming_tools::create_uv_trim_curves)), in
-/// the pointer pass's face order. The pointer pass then finds the trims on the copy, checks
-/// those faces there and writes nothing (so the second pass may still be skipped), and the
-/// walk builds none: a check builds each missing trim once. Otherwise the pointer pass builds
-/// them on a copy of its own, which it drops, and the walk builds them again on this one, each
-/// time with the trim's certified distance bound. Where a face's trims cannot all be built (a
-/// failed build, a broken link), the check runs on a fresh copy and builds and reports them as
-/// before. A cancellation stops the check.
+/// the pointer pass's face order, with the raise of their edges' and vertices' tolerances held
+/// ([`Kernel::with_held_trim_raise_ref`]), so every test of the check still judges the body's
+/// own tolerances. The pointer pass then finds the trims on the copy, checks those faces there
+/// and writes nothing for them (so the second pass may still be skipped), and the walk builds
+/// none. Without this the pointer pass builds them on a copy of its own, which it drops, and
+/// the walk builds them again on this one. A face whose neighbourhood passed the check before
+/// ([`face_clean`](crate::geom::check_memo::face_clean)) is left to the check, which skips its
+/// tests. Where a face's trims cannot all be built (a failed build, a broken link), `standing`
+/// becomes a fresh copy of `b`, on which the check builds and reports them as before: twice,
+/// after the builds here.
 ///
 /// # Errors
 ///
 /// Those of the copy's geometry copies; a cancellation.
-fn standing_with_face_trims(k: &Kernel, b: &Brep) -> Result<Option<Brep>> {
-    let Some(mut copy) = standing_where_trims_lack(b)? else {
-        return Ok(None);
+fn give_face_trims(k: &Kernel, b: &Brep, standing: &mut Option<Brep>) -> Result<()> {
+    let Some(copy) = standing else {
+        return Ok(());
     };
-    let present = |copy: &Brep, f| {
-        matches!(
-            crate::topology::trimming_tools::face_uv_curves_present(copy, f),
-            Ok(true)
-        )
-    };
-    for f in crate::topology::brep::faces(&copy, None)? {
-        if present(&copy, f) {
+    for f in crate::topology::brep::faces(copy, None)? {
+        if trims_present(copy, f) || crate::geom::check_memo::face_clean(k, f) {
             continue;
         }
         k.check_cancelled("topology::brep::validation::check_brep")?;
-        match crate::topology::trimming_tools::create_uv_trim_curves(k, &mut copy, f) {
-            Ok(()) if present(&copy, f) => {}
+        let built = k.with_held_trim_raise_ref(|k| {
+            crate::topology::trimming_tools::create_uv_trim_curves(k, copy, f)
+        });
+        match built {
+            Ok(()) if trims_present(copy, f) => {}
             Err(e) if e.is_cancelled() => return Err(e),
-            _ => return standing_where_trims_lack(b),
+            _ => {
+                *standing = standing_where_trims_lack(b)?;
+                return Ok(());
+            }
         }
     }
-    Ok(Some(copy))
+    Ok(())
 }
 
 /// [`assert_valid_scoped`]; without `pointers`, its `ValidatePointers` pass is taken as
@@ -1697,6 +1713,83 @@ mod tests {
                 k.work_counters.uv_trim_builds() - before,
                 missing,
                 "memoize {memoize}: trims built by AssertValid with the walk"
+            );
+        }
+    }
+
+    /// #21131: a repeated check of a body the memo found clean builds fewer trims than the
+    /// first: the faces it skips are not given trims before it runs.
+    #[test]
+    fn a_repeated_check_builds_fewer_trims_than_the_first() {
+        let (mut k, mut b) = box_and_cylinder(true);
+        let mut builds = Vec::new();
+        for _ in 0..2 {
+            let before = k.work_counters.uv_trim_builds();
+            assert!(check_brep(&mut k, &mut b, CheckLevel::Level2)
+                .unwrap()
+                .is_valid());
+            builds.push(k.work_counters.uv_trim_builds() - before);
+        }
+        assert!(builds[1] < builds[0], "builds per check: {builds:?}");
+    }
+
+    /// #21131: the trims a check builds before its passes leave the tolerances its tests
+    /// judge as they are. A box's edge moved 1e-3 off its face, whose trims are dropped, is
+    /// still reported (`ValidateGeometry`, Brep test 61): attaching the face's trims would
+    /// otherwise raise that edge's tolerance past the gap before the pointer pass reads it.
+    #[test]
+    fn a_check_of_a_face_without_trims_reports_an_edge_off_it() {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let (mut k, mut b) = checked_box(true);
+        assert!(check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .is_valid());
+        let f = b.face_list()[0];
+        let mut first = None;
+        for l in crate::topology::face::p2::loops(&b, f, false, None).unwrap() {
+            let lu = b.loop_(l).unwrap().loopuse.unwrap();
+            for eu in crate::topology::loopuse::edgeuses(&b, lu, None, None).unwrap() {
+                b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+                if first.is_none() {
+                    first = crate::topology::edgeuse::p1::edge(&b, eu).unwrap();
+                }
+            }
+        }
+        let e = first.unwrap();
+        let interval = b.edge(e).unwrap().interval;
+        let old = b.edge(e).unwrap().curve.clone().unwrap();
+        let start = old.evaluate_point(&k, interval.min()).unwrap();
+        let end = old.evaluate_point(&k, interval.max()).unwrap();
+        let along = end - start;
+        let axis = if along.x.abs() < 0.5 * along.length() {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let across = along.cross(axis);
+        let off = across * (1e-3 / across.length());
+        let control = [start + off, end + off];
+        let line = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &control,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[interval.min(), interval.max()],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let mut moved = Curve::from(line);
+        moved.set_owner(old.owner(), None);
+        b.edge_mut(e).unwrap().curve = Some(moved);
+        for level in [CheckLevel::Level2, CheckLevel::Level0] {
+            let c = check_brep(&mut k, &mut b, level).unwrap();
+            assert!(
+                c.lines().iter().any(|l| l.contains("Test #61")),
+                "{level:?}: {:?}",
+                c.lines()
             );
         }
     }
