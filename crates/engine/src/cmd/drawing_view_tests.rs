@@ -4855,7 +4855,8 @@ fn an_auxiliary_view_of_a_30_degree_slope_shows_its_true_length() {
 /// along the fold line (the line the slope's edge shows as in the right view), so each lies on a
 /// projector square to it; and it is moved along its side until its boundary is 20 mm past its
 /// parent's on the nearer axis. Toward the other side it goes there; a point given is kept. Folded
-/// right of the front view it is the right view, placed where the projected view goes.
+/// right of the front view it is the right view, unfolded where the projected view goes; that view
+/// is there already, so it is moved on along its side, 20 mm past it (B24).
 #[test]
 fn an_auxiliary_view_lines_up_a_gap_past_its_parent() {
     let (mut s, [front, right]) = sloped("1:2");
@@ -4886,8 +4887,10 @@ fn an_auxiliary_view_lines_up_a_gap_past_its_parent() {
     let (folded, folded_id) = create(&mut s, AUXILIARY, p);
     let d = s.drawing("test").unwrap().clone();
     assert_eq!(d.resolve_view(folded_id).unwrap().basis, d.resolve_view(right).unwrap().basis);
+    // It unfolds onto the right view's own box, so it goes on to the right, 20 mm past it.
     let (lo, hi) = (point(&folded["boundary_mm"]["min"]), point(&folded["boundary_mm"]["max"]));
-    assert!((lo - their_lo).len() < EPS && (hi - their_hi).len() < EPS, "{folded} {theirs}");
+    let on = Vec2::new(their_hi.x - their_lo.x + 20.0, 0.0);
+    assert!((lo - (their_lo + on)).len() < EPS && (hi - (their_hi + on)).len() < EPS, "{folded} {theirs}");
 }
 
 /// What `drawing.view.auxiliary` refuses, each with the drawing and the undo steps unchanged: no edge
@@ -5274,6 +5277,150 @@ fn a_section_view_sits_where_the_projection_puts_it() {
     assert_box(&section(&mut s, json!([[50.0, -10.0], [50.0, 30.0]])).0, [140.0, 143.5], [165.0, 153.5]);
     set_projection(&mut s, Projection::First);
     assert_box(&section(&mut s, across).0, [185.0, 98.5], [235.0, 123.5]);
+}
+
+/// A drawing of `s` in `projection` with its standard views at their own fitted scale: on ANSI B
+/// landscape paper in third angle, on the template's A3 in first. The session and the views'
+/// ids by key (view, top, right, iso).
+fn standard_drawing(mut s: Session, projection: &str) -> (Session, Value) {
+    let mut p = json!({"template": "iso-a3-part", "projection": projection, "units": "mm"});
+    if projection == "third" {
+        p["first_sheet_paper"] = json!({"size": {"standard": "ansi_b"}, "orientation": "landscape"});
+    }
+    run(&mut s, "drawing.create", p);
+    let standard = run(&mut s, STANDARD, json!({"sheet": "Sheet 1"}));
+    (s, standard)
+}
+
+/// The id `reply` gives under `key`.
+fn id_of(reply: &Value, key: &str) -> u64 {
+    ids::decode(reply[key].as_str().unwrap()).unwrap()
+}
+
+/// View `view`'s boundary shares no paper with any other view on its sheet (edge and corner contact
+/// share none) and lies inside its sheet's drawing space, off its title block; and `drawing.check`
+/// finds no view overlapping another or outside the sheet. `case` names the case.
+fn assert_clear_and_on_the_sheet(s: &mut Session, view: u64, case: &str) {
+    let d = s.drawing("test").unwrap().clone();
+    let sheet = saved(s, view).sheet;
+    let ours = crate::drawing_view::on_sheet(s, &d, view, "test").unwrap().boundary;
+    for other in d.views.iter().filter(|v| v.sheet == sheet && v.id != view) {
+        let theirs = crate::drawing_view::on_sheet(s, &d, other.id, "test").unwrap().boundary;
+        let shared = ours.intersection(&theirs).size();
+        assert!(shared.x <= EPS || shared.y <= EPS, "{case}: {ours:?} shares {shared:?} with view {}'s {theirs:?}", other.id);
+    }
+    let room = Room::on(crate::drawing_view::sheet(&d, sheet, "test").unwrap(), "test").unwrap();
+    assert!(room.holds(&ours), "{case}: {ours:?} leaves the drawing space {:?} or lies over the block {:?}", room.space, room.block);
+    let check = run(s, "drawing.check", json!({"sheet": ids::encode(sheet)}));
+    let findings: Vec<&Value> = check["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| ["overlapping_views", "outside_sheet"].contains(&f["kind"].as_str().unwrap()) && f["object"]["kind"] == "view")
+        .collect();
+    assert!(findings.is_empty(), "{case}: {findings:?}");
+}
+
+/// A section view with no place given keeps clear of the views already on its sheet (B24). A
+/// 40 x 30 x 60 mm block drilled 10 mm through along z, its standard views at their fitted 1:1, and
+/// a full section of the top view across the hole: looking toward the front view, the section's own
+/// place beside the top view is the front view's (the section is the front view's 40 x 60 mm box,
+/// exactly on it), and looking the other way it is off the paper. In both projections and with the
+/// arrows either way, the section now shares no paper with another view and stays on the sheet,
+/// with no `overlapping_views` or `outside_sheet` finding.
+#[test]
+fn a_default_section_view_keeps_clear_of_the_views_on_its_sheet() {
+    for projection in ["third", "first"] {
+        for arrows in ["left", "right"] {
+            let mut part = Session::default();
+            run(&mut part, "solid.box", json!({"length": 40, "width": 30, "height": 60, "body_name": "Block"}));
+            run(&mut part, "solid.cylinder", json!({"diameter": 10, "height": 62, "base": [20, 15, -1], "operation": "cut", "targets": ["Block"]}));
+            let (mut s, standard) = standard_drawing(part, projection);
+            assert_eq!(standard["scale"]["text"], "1:1", "{standard}");
+            let top = id_of(&standard, "top");
+            // Across the top view along its x, through the hole's middle, 5 mm past the part each side.
+            let basis = inspect_view(&mut s, top)["direction"].clone();
+            let along = |p: [f64; 3], axis: &str| {
+                (0..3).map(|i| (p[i] - basis["origin"][i].as_f64().unwrap()) * basis[axis][i].as_f64().unwrap()).sum::<f64>()
+            };
+            let corner = |i: u8| [f64::from(i & 1) * 40.0, f64::from((i >> 1) & 1) * 30.0, f64::from((i >> 2) & 1) * 60.0];
+            let xs: Vec<f64> = (0..8).map(|i| along(corner(i), "x")).collect();
+            let (lo, hi) = (xs.iter().copied().fold(f64::INFINITY, f64::min), xs.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+            let y = along([20.0, 15.0, 60.0], "y");
+            let line = json!({"kind": "full", "points": [[lo - 5.0, y], [hi + 5.0, y]], "arrows": arrows});
+            let (made, section) = create(&mut s, SECTION, json!({"parent": ids::encode(top), "line": line}));
+            assert!(made.get("outside").is_none(), "{projection} {arrows}: {made}");
+            assert_clear_and_on_the_sheet(&mut s, section, &format!("{projection} angle, arrows {arrows}"));
+        }
+    }
+}
+
+/// An auxiliary view with no place given keeps clear of the views already on its sheet where the
+/// sheet has room for it, and keeps its unfolded place where it hasn't (B24). A prism 60 x 30 x 40 mm
+/// along x, y and z with a 15 x 15 mm 45° chamfer on its top edge at x = 60, its standard views in
+/// third angle on ANSI B, and an auxiliary view of the front view square to the chamfer: it unfolds
+/// up and right, with its left side on the front view's right side and its foot on the top view's,
+/// so it takes the iso view's corner, which starts 20 mm right of the front view at the top view's
+/// foot. At 1:1 the sheet has room for it: it now shares no paper with another view and stays on the
+/// sheet. At the fitted 2:1 it is 142.4 mm square, and no place on the 431.8 x 279.4 mm sheet is 20 mm
+/// clear of the four views and inside the drawing space (right of the iso view, which ends at
+/// x = 277.28, is too narrow), so it keeps the place it unfolds to, on the iso view, for
+/// `drawing.check` to list as before.
+#[test]
+fn a_default_auxiliary_view_keeps_clear_of_the_views_on_its_sheet_where_there_is_room() {
+    let prism = || {
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 60, "width": 30, "height": 40, "body_name": "Block"}));
+        run(&mut part, "solid.chamfer", json!({"edges": [[60, 15, 40]], "distance": 15, "body": "Block"}));
+        part
+    };
+    let chamfer = json!({"point": [52.5, 15.0, 32.5]});
+    // At 1:1, room: clear of every view and on the sheet.
+    let (mut s, _) = standard_drawing(prism(), "third");
+    run(&mut s, "edit.undo", json!({}));
+    let standard = run(&mut s, STANDARD, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let front = id_of(&standard, "view");
+    let (made, aux) = create(&mut s, AUXILIARY, json!({"parent": ids::encode(front), "face": chamfer}));
+    assert!(made.get("outside").is_none(), "{made}");
+    assert_clear_and_on_the_sheet(&mut s, aux, "third angle at 1:1");
+    // At the fitted 2:1, no room at the gap: unfolded onto the iso view, as before, and listed.
+    let (mut s, standard) = standard_drawing(prism(), "third");
+    assert_eq!(standard["scale"]["text"], "2:1", "{standard}");
+    let (front, iso) = (id_of(&standard, "view"), id_of(&standard, "iso"));
+    let (made, aux) = create(&mut s, AUXILIARY, json!({"parent": ids::encode(front), "face": chamfer}));
+    let (lo, hi) = (point(&made["boundary_mm"]["min"]), point(&made["boundary_mm"]["max"]));
+    let theirs = inspect_view(&mut s, front);
+    let (their_lo, their_hi) = (point(&theirs["boundary_mm"]["min"]), point(&theirs["boundary_mm"]["max"]));
+    assert!((lo.x - their_hi.x).abs() < 1e-6 && (lo.y - their_hi.y - 20.0).abs() < 1e-6, "unfolded, 20 mm above the front view: {made}");
+    assert!(their_lo.x < lo.x, "{theirs}");
+    let size = hi - lo;
+    assert!((size.x - 142.43).abs() < 0.01 && (size.y - 142.42).abs() < 0.01, "{made}");
+    let sheet = saved(&s, aux).sheet;
+    let check = run(&mut s, "drawing.check", json!({"sheet": ids::encode(sheet)}));
+    let overlapping = |view: u64| {
+        check["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "overlapping_views" && f["object"]["id"] == json!(ids::encode(view)))
+    };
+    assert!(overlapping(aux) && overlapping(iso), "listed: {check}");
+}
+
+/// [`clear_of`] keeps a default place that is free, moves one taken along its way until it is 20 mm
+/// past each view in its way, goes on to the next way when the first leaves the room, and gives
+/// nothing (the default place is kept) when no way is clear.
+#[test]
+fn a_taken_default_place_moves_past_the_views_in_its_way_or_stays() {
+    let b = |x0: f64, y0: f64, x1: f64, y1: f64| Aabb2 { min: Vec2::new(x0, y0), max: Vec2::new(x1, y1) };
+    let xy = |v: Option<Vec2>| v.map(|v| (v.x, v.y));
+    let room = Room { space: b(0.0, 0.0, 400.0, 300.0), block: None };
+    let ours = b(100.0, 100.0, 140.0, 160.0);
+    let down = (Vec2::ZERO, Vec2::new(0.0, -1.0));
+    let right = (Vec2::new(60.0, 0.0), Vec2::new(1.0, 0.0));
+    assert_eq!(xy(clear_of(ours, &[b(0.0, 200.0, 50.0, 250.0), b(140.0, 100.0, 180.0, 160.0)], &room, &[down])), Some((0.0, 0.0)), "edge contact");
+    assert_eq!(xy(clear_of(ours, &[ours], &room, &[down])), Some((0.0, -80.0)), "20 mm below the view on its place");
+    let two = [ours, b(100.0, 0.0, 140.0, 40.0)];
+    assert_eq!(xy(clear_of(ours, &two, &room, &[down])), None, "past both is off the room");
+    assert_eq!(xy(clear_of(ours, &two, &room, &[down, right])), Some((60.0, 0.0)), "the next way");
+    let blocked = Room { space: room.space, block: Some(b(150.0, 0.0, 400.0, 300.0)) };
+    assert_eq!(xy(clear_of(ours, &two, &blocked, &[down, right])), None, "the title block is in the way too");
 }
 
 /// What the drawing would refuse is refused before anything is saved, naming the command: a line
