@@ -811,3 +811,309 @@ fn escape_cancels_a_pen_stroke_until_the_tip_lifts() {
     assert!(h.app.tool.as_ref().unwrap().pts.is_empty(), "the lift does not restart the chain");
     assert!(h.app.viewport.pen_line_stroke.is_none());
 }
+
+// ---- Pen shakes switch the segment being drawn, using reported samples only. ----
+fn wiggle_event(
+    source: crate::input_sources::Source,
+    phase: crate::input_sources::Phase,
+    p: egui::Pos2,
+    time: f64,
+) -> crate::input_sources::PointerEvent {
+    let mut e = crate::input_sources::PointerEvent::new(source, 7, phase, p, time);
+    e.buttons = if matches!(phase, crate::input_sources::Phase::Up | crate::input_sources::Phase::Cancel | crate::input_sources::Phase::Leave) {
+        0
+    } else {
+        1
+    };
+    e.button = matches!(phase, crate::input_sources::Phase::Down | crate::input_sources::Phase::Up).then_some(0);
+    e
+}
+
+#[test]
+fn pen_wiggle_synthetic_samples_require_two_local_quick_reversals() {
+    use crate::input_sources::{Phase, Source};
+    for axis in [egui::vec2(1.0, 0.0), egui::vec2(0.0, 1.0), egui::vec2(0.6, 0.8)] {
+        let mut detector = crate::sketch_line_arc::PenWiggle::default();
+        for (i, x) in [0.0, 3.0, 6.0, 5.0, 0.0, 2.0, 6.0].into_iter().enumerate() {
+            let e = wiggle_event(Source::Pen, if i == 0 { Phase::Down } else { Phase::Move }, egui::Pos2::ZERO + axis * x, i as f64 * 0.04);
+            assert_eq!(detector.event(&e), i == 6, "axis {axis:?}, sample {i}");
+        }
+        for (i, x) in [0.0, 6.0, 0.0, 6.0].into_iter().enumerate() {
+            assert!(!detector.event(&wiggle_event(Source::Pen, Phase::Move, egui::Pos2::ZERO + axis * x, 0.25 + i as f64 * 0.04)), "cooldown");
+        }
+        let switches = [0.0, 6.0, 0.0, 6.0]
+            .into_iter()
+            .enumerate()
+            .filter(|(i, x)| detector.event(&wiggle_event(Source::Pen, Phase::Move, egui::Pos2::ZERO + axis * *x, 0.8 + *i as f64 * 0.04)))
+            .count();
+        assert_eq!(switches, 1, "another deliberate shake switches once");
+        let mut rested = crate::sketch_line_arc::PenWiggle::default();
+        for (i, (x, time)) in [(0., 0.), (6., 1.0), (0., 1.05), (6., 1.1)].into_iter().enumerate() {
+            assert_eq!(
+                rested.event(&wiggle_event(Source::Pen, if i == 0 { Phase::Down } else { Phase::Move }, egui::Pos2::ZERO + axis * x, time)),
+                i == 3,
+                "a pause before the shake does not use its reversal window"
+            );
+        }
+        // Drawing direction, the last forward distance and sampling density do not choose the mode.
+        for incoming in [axis, egui::vec2(-axis.y, axis.x)] {
+            for distance in [0., 1.5, 4., 8.] {
+                for step in [0.5_f32, 2., 6.] {
+                    let mut detector = crate::sketch_line_arc::PenWiggle::default();
+                    detector.event(&wiggle_event(Source::Pen, Phase::Down, egui::Pos2::ZERO, 0.0));
+                    let end = egui::Pos2::ZERO + incoming * distance;
+                    detector.event(&wiggle_event(Source::Pen, Phase::Move, end, 0.005));
+                    let steps = (6.0 / step) as usize;
+                    let (mut sample, mut switches) = (0, 0);
+                    for leg in 0..3 {
+                        for i in 1..=steps {
+                            sample += 1;
+                            let x = if leg == 1 { 6.0 - i as f32 * step } else { i as f32 * step };
+                            switches +=
+                                usize::from(detector.event(&wiggle_event(Source::Pen, Phase::Move, end + axis * x, 0.01 + sample as f64 * 0.005)));
+                        }
+                    }
+                    assert_eq!(switches, 1, "axis {axis:?}, incoming {incoming:?}, distance {distance}, step {step}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pen_wiggle_ordinary_strokes_jitter_loops_and_other_sources_do_not_switch() {
+    use crate::input_sources::{Phase, Source};
+    let streams = [
+        (vec![[0., 0.], [6., 0.], [12., 0.], [18., 0.], [24., 0.]], 0.04),
+        (vec![[0., 0.], [1., 1.], [-1., -1.], [2., 0.], [-2., 0.], [1., 0.]], 0.04),
+        (vec![[0., 0.], [6., 0.], [12., 1.], [11., 0.], [18., 1.], [17., 0.], [24., 1.]], 0.04),
+        (vec![[0., 0.], [6., 0.], [0., 0.], [6., 0.]], 0.4),
+        (vec![[0., 0.], [20., 0.], [0., 0.], [20., 0.]], 0.04),
+        (vec![[0., 0.], [6., 0.], [6., 6.], [0., 6.], [0., 0.]], 0.04),
+    ];
+    for (points, interval) in streams {
+        let mut detector = crate::sketch_line_arc::PenWiggle::default();
+        for (i, [x, y]) in points.into_iter().enumerate() {
+            assert!(!detector.event(&wiggle_event(
+                Source::Pen,
+                if i == 0 { Phase::Down } else { Phase::Move },
+                egui::pos2(x, y),
+                i as f64 * interval
+            )));
+        }
+    }
+    let mut circle = crate::sketch_line_arc::PenWiggle::default();
+    for i in 0..=80 {
+        let angle = i as f32 * std::f32::consts::TAU / 80.0;
+        let p = egui::pos2(6.0 * angle.cos(), 6.0 * angle.sin());
+        assert!(
+            !circle.event(&wiggle_event(Source::Pen, if i == 0 { Phase::Down } else { Phase::Move }, p, i as f64 * 0.003)),
+            "a smooth circle is not a side-to-side shake: sample {i}"
+        );
+    }
+    for source in [Source::Mouse, Source::Touch, Source::Eraser, Source::Unknown] {
+        let mut detector = crate::sketch_line_arc::PenWiggle::default();
+        for (i, x) in [0., 6., 0., 6.].into_iter().enumerate() {
+            assert!(!detector.event(&wiggle_event(source, if i == 0 { Phase::Down } else { Phase::Move }, egui::pos2(x, 0.), i as f64 * 0.04)));
+        }
+    }
+}
+
+#[test]
+fn pen_wiggle_coalesced_samples_count_but_predictions_and_cancelled_contacts_do_not() {
+    use crate::input_sources::{Phase, Sample, Source};
+    let mut detector = crate::sketch_line_arc::PenWiggle::default();
+    detector.event(&wiggle_event(Source::Pen, Phase::Down, egui::Pos2::ZERO, 0.0));
+    let samples: Vec<_> = [6., 0., 6.]
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| Sample { pos: egui::pos2(x, 0.), time: (i + 1) as f64 * 0.04, ..Default::default() })
+        .collect();
+    let mut contact = crate::sketch_line_arc::PenWiggle::default();
+    let mut press = wiggle_event(Source::Pen, Phase::Down, egui::Pos2::ZERO, 0.16);
+    press.coalesced = samples.clone();
+    assert!(!contact.event(&press), "history before pen-down cannot be a drawing gesture");
+    let mut e = wiggle_event(Source::Pen, Phase::Move, egui::Pos2::ZERO, 0.01);
+    e.predicted = samples.clone();
+    assert!(!detector.event(&e));
+    e.coalesced = samples;
+    e.sample = *e.coalesced.last().unwrap();
+    assert!(detector.event(&e));
+    assert!(!detector.event(&e), "replayed samples cannot toggle twice");
+    assert!(!detector.event(&wiggle_event(Source::Pen, Phase::Down, egui::Pos2::ZERO, 0.0)));
+    assert!(!detector.event(&e), "repainting the complete frame, including its press, cannot toggle twice");
+    for phase in [Phase::Up, Phase::Cancel, Phase::Leave] {
+        let mut detector = crate::sketch_line_arc::PenWiggle::default();
+        for (i, x) in [0., 6., 0.].into_iter().enumerate() {
+            detector.event(&wiggle_event(Source::Pen, if i == 0 { Phase::Down } else { Phase::Move }, egui::pos2(x, 0.), i as f64 * 0.04));
+        }
+        assert!(!detector.event(&wiggle_event(Source::Pen, phase, egui::Pos2::ZERO, 0.09)));
+        assert!(!detector.event(&wiggle_event(Source::Pen, Phase::Move, egui::pos2(6., 0.), 0.12)));
+    }
+}
+
+#[test]
+fn pen_wiggle_changes_the_live_chain_and_mode_chip_then_lift_places_one_arc() {
+    use crate::input_sources::{Phase, PointerFrame, Source};
+    use egui::{Event, PointerButton, Pos2};
+    let mut h = chain_with_a_line(false);
+    let screen = |h: &mut Harness, at| {
+        let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+        Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32)
+    };
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    h.settle();
+    let a = screen(&mut h, [0., 0.]);
+    let b = screen(&mut h, [20., 15.]);
+    pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
+    pen_wiggle_frame(&mut h, Phase::Move, b, 0.05);
+    pen_wiggle_evidence(&mut h, b, "before-line");
+    for (i, x) in [6., 0., 6.].into_iter().enumerate() {
+        pen_wiggle_frame(&mut h, Phase::Move, b + egui::vec2(x, 0.), 0.1 + i as f64 * 0.05);
+    }
+    pen_wiggle_evidence(&mut h, b, "after-arc");
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+    assert_eq!(h.app.tool.as_ref().and_then(crate::sketch_line_arc::shown_label), Some("Tangent Arc"));
+    assert_eq!(crate::scenario::count_of("line_arc_mode_chip"), Some(1.0));
+    assert_eq!(curves(&h), 1, "shake changes only the draft");
+    // A second deliberate shake switches back, then a third chooses the arc again.
+    for (n, expected) in [(1, "Line"), (2, "Tangent Arc")] {
+        for (i, x) in [0., 6., 0., 6.].into_iter().enumerate() {
+            let e = wiggle_event(Source::Pen, Phase::Move, b + egui::vec2(x, 0.), n as f64 + i as f64 * 0.05);
+            h.frame_with_input(vec![Event::PointerMoved(e.sample.pos)], PointerFrame { events: vec![e], ..Default::default() });
+        }
+        assert_eq!(h.app.tool.as_ref().and_then(crate::sketch_line_arc::shown_label), Some(expected));
+        assert_eq!(crate::scenario::count_of("line_arc_mode_chip"), Some(if n == 1 { 2.0 } else { 1.0 }));
+        if n == 1 {
+            pen_wiggle_evidence(&mut h, b, "after-line");
+        }
+    }
+    let mut e = wiggle_event(Source::Pen, Phase::Up, b, 2.3);
+    e.buttons = 0;
+    e.button = Some(0);
+    h.frame_with_input(
+        vec![Event::PointerButton { pos: b, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        PointerFrame { events: vec![e], ..Default::default() },
+    );
+    h.settle();
+    assert_eq!(curves(&h), 2, "{:?}", h.app.status);
+    assert!(sketch(&h).curves.iter().any(|c| matches!(c.kind, CurveKind::Arc { .. })));
+    assert!(h.app.viewport.pen_line_stroke.is_none());
+    let c = screen(&mut h, [35., 30.]);
+    pen_wiggle_frame(&mut h, Phase::Down, b, 3.0);
+    assert!(h.app.viewport.pen_line_stroke.is_some(), "the next stroke can continue in arc mode");
+    pen_wiggle_frame(&mut h, Phase::Move, c, 3.05);
+    pen_wiggle_frame(&mut h, Phase::Up, c, 3.1);
+    h.settle();
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    assert_eq!(sketch(&h).curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. })).count(), 2);
+}
+
+#[test]
+fn pen_wiggle_rejects_bad_samples_buttons_and_other_contacts() {
+    use crate::input_sources::{Phase, Source};
+    for interrupt in ["barrel", "outside", "new_contact"] {
+        let mut detector = crate::sketch_line_arc::PenWiggle::default();
+        for (i, x) in [0., 6., 0.].into_iter().enumerate() {
+            detector.event(&wiggle_event(Source::Pen, if i == 0 { Phase::Down } else { Phase::Move }, egui::pos2(x, 0.), i as f64 * 0.04));
+        }
+        let mut e = wiggle_event(Source::Pen, Phase::Move, egui::pos2(6., 0.), 0.12);
+        match interrupt {
+            "barrel" => e.buttons = 3,
+            "outside" => e.on_canvas = false,
+            _ => e.id = 8,
+        }
+        assert!(!detector.event(&e));
+    }
+    let mut detector = crate::sketch_line_arc::PenWiggle::default();
+    detector.event(&wiggle_event(Source::Pen, Phase::Down, egui::Pos2::ZERO, 0.0));
+    for (p, time) in [(egui::pos2(f32::NAN, 0.), 0.01), (egui::Pos2::ZERO, f64::INFINITY), (egui::pos2(6., 0.), -1.)] {
+        assert!(!detector.event(&wiggle_event(Source::Pen, Phase::Move, p, time)));
+    }
+    assert!(!detector.event(&wiggle_event(Source::Pen, Phase::Move, egui::pos2(6., 0.), 0.05)));
+    assert!(!detector.event(&wiggle_event(Source::Pen, Phase::Move, egui::Pos2::ZERO, 0.10)));
+    assert!(!detector.event(&wiggle_event(Source::Pen, Phase::Move, egui::pos2(6., 0.), 0.5)), "late second reversal starts again");
+}
+
+fn pen_wiggle_frame(h: &mut Harness, phase: crate::input_sources::Phase, p: egui::Pos2, time: f64) {
+    use crate::input_sources::{Phase, PointerFrame, Source};
+    use egui::{Event, PointerButton};
+    let mut e = wiggle_event(Source::Pen, phase, p, time);
+    if phase == Phase::Up {
+        e.buttons = 0;
+        e.button = Some(0);
+    }
+    let mut events = vec![Event::PointerMoved(p)];
+    if phase != Phase::Move {
+        events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: phase == Phase::Down, modifiers: Default::default() });
+    }
+    h.frame_with_input(events, PointerFrame { events: vec![e], ..Default::default() });
+}
+
+/// Optional evidence from the production UI renderer; no files are needed to run the test.
+fn pen_wiggle_evidence(h: &mut Harness, pointer: egui::Pos2, name: &str) {
+    let Ok(dir) = std::env::var("SOLIDCRAFT_WIGGLE_EVIDENCE") else { return };
+    let ctx = crate::fonts::test_context();
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 720.));
+    let mut textures = std::collections::HashMap::new();
+    let mut last = None;
+    for frame in 0..4 {
+        let mut events = vec![egui::Event::PointerMoved(pointer)];
+        if frame == 0 {
+            events.push(egui::Event::PointerButton {
+                pos: pointer,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+        }
+        let raw = egui::RawInput { screen_rect: Some(bounds), focused: true, events, ..Default::default() };
+        let output = ctx.run_ui(raw, |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        });
+        crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+        last = Some(output);
+    }
+    let output = last.unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures)
+        .save(std::path::Path::new(&dir).join(format!("{name}-1280x720.png")))
+        .unwrap();
+}
+
+#[test]
+fn pen_wiggle_a_short_shaken_stroke_is_an_arc_even_inside_the_pen_tap_distance() {
+    use crate::input_sources::Phase;
+    let mut h = chain_with_a_line(false);
+    let at = h.call("ui.at", json!({"sketch":[0.,0.]}))["result"].clone();
+    let a = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+    let b = a + egui::vec2(0., -10.);
+    pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
+    pen_wiggle_frame(&mut h, Phase::Move, b, 0.05);
+    for (i, x) in [6., 0., 6.].into_iter().enumerate() {
+        pen_wiggle_frame(&mut h, Phase::Move, b + egui::vec2(x, 0.), 0.1 + i as f64 * 0.05);
+    }
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+    assert!(h.ctx.input(|i| i.pointer.could_any_button_be_click()), "the shake stayed inside the pen tap allowance");
+    pen_wiggle_frame(&mut h, Phase::Up, b, 0.25);
+    h.settle();
+    assert_eq!(curves(&h), 2, "{:?}", h.app.status);
+    assert!(sketch(&h).curves.iter().any(|c| matches!(c.kind, CurveKind::Arc { .. })));
+}
+
+#[test]
+fn pen_wiggle_the_final_real_samples_on_lift_can_complete_a_shake() {
+    use crate::input_sources::{Phase, Sample, Source};
+    let mut detector = crate::sketch_line_arc::PenWiggle::default();
+    detector.event(&wiggle_event(Source::Pen, Phase::Down, egui::Pos2::ZERO, 0.0));
+    let mut lift = wiggle_event(Source::Pen, Phase::Up, egui::pos2(6., 0.), 0.15);
+    lift.buttons = 0;
+    lift.button = Some(0);
+    lift.coalesced = vec![
+        Sample { pos: egui::pos2(6., 0.), time: 0.05, ..Default::default() },
+        Sample { pos: egui::pos2(0., 0.), time: 0.10, ..Default::default() },
+    ];
+    assert!(detector.event(&lift));
+    assert!(!detector.event(&wiggle_event(Source::Pen, Phase::Move, egui::pos2(0., 0.), 0.2)), "the lift ended this contact");
+}
