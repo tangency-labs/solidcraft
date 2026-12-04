@@ -155,6 +155,9 @@ struct Row {
     text: Option<String>,
     /// Read-only evaluated parameter (e.g. driven sketch dimension, #14426).
     read_only: bool,
+    /// A driven dimension placed without a name (#25214): its sketch feature's id and its
+    /// constraint id. It has no parameter yet, so `name` holds a key no parameter can have.
+    unnamed: Option<(u64, String)>,
 }
 
 impl Row {
@@ -198,6 +201,7 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
     for f in &doc.features {
         component_of.insert(f.name.as_str(), shown_component(&doc.components, f.component));
     }
+    let unnamed = unnamed_driven_rows(&app.session.doc, &component_of);
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     list["parameters"]
         .as_array()
@@ -227,12 +231,57 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
                 favorite: r.get("favorite").and_then(Value::as_bool).unwrap_or(false),
                 text: r.get("text").and_then(Value::as_str).map(str::to_string),
                 read_only: r.get("read_only").and_then(Value::as_bool).unwrap_or(false),
+                unnamed: None,
                 source,
                 group,
                 name,
             }
         })
+        .chain(unnamed)
         .collect()
+}
+
+/// The key of the row for driven dimension `constraint` of sketch feature `feature`, which has
+/// no parameter name (#25214). A parameter name cannot hold a colon, so no parameter shares it.
+pub(super) fn unnamed_key(feature: u64, constraint: &str) -> String {
+    format!("unnamed:{feature}:{constraint}")
+}
+
+/// Whether `key` is an `unnamed_key`.
+pub(super) fn is_unnamed_key(key: &str) -> bool {
+    key.starts_with("unnamed:")
+}
+
+/// One read-only row for each driven dimension that has no name yet, so it can be found in the
+/// window and given one (#25214). Their measure and group read as a named one's do.
+fn unnamed_driven_rows(doc: &solidcraft_engine::doc::Document, component_of: &std::collections::HashMap<&str, u64>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for f in &doc.features {
+        let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+        for c in sketch.constraints.iter().filter(|c| c.driven && c.driven_param.is_none() && c.kind.is_dimension()) {
+            let Some(measured) = c.kind.value().filter(|v| v.is_finite()) else { continue };
+            let (unit, expression) = if c.kind.is_angle() {
+                ("deg".to_owned(), format!("{} deg", (measured.to_degrees() * 1e6).round() / 1e6))
+            } else {
+                doc.design_length(measured)
+            };
+            let value = expression.split_whitespace().next().and_then(|n| n.parse::<f64>().ok());
+            rows.push(Row {
+                name: unnamed_key(f.id, &c.id),
+                expression,
+                unit,
+                value,
+                source: "driven".into(),
+                group: f.name.clone(),
+                component: component_of.get(f.name.as_str()).copied().unwrap_or(0),
+                measures: redesign::measure(sketch, &c.kind),
+                read_only: true,
+                unnamed: Some((f.id, c.id.clone())),
+                ..Row::default()
+            });
+        }
+    }
+    rows
 }
 
 /// The component to list a feature under: its own when it is in the design tree, else the top
@@ -740,6 +789,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         }
         match col {
             STAR => Cow::Borrowed(if r.favorite { "★" } else { "" }),
+            NAME if r.unnamed.is_some() => Cow::Borrowed(""),
             NAME => Cow::Borrowed(&r.name),
             UNIT => Cow::Borrowed(unit_label(&r.unit)),
             EXPRESSION => Cow::Borrowed(self.expression(r)),
@@ -770,6 +820,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         let col = self.column(col);
         let Some(r) = self.row(row) else { return Err(String::new()) };
         match col {
+            // A blank name leaves a driven dimension unnamed (#25214).
+            NAME if r.unnamed.is_some() && text.trim().is_empty() => Err(String::new()),
+            COMMENT if r.unnamed.is_some() => Err(String::new()),
             NAME if !redesign::named(r) => redesign::validate_name(self.app, &r.name, text, true),
             NAME if text.trim().is_empty() => Err(tr!("parameters.grid_name_required").to_owned()),
             UNIT => unit_from(text).map(|_| ()),
@@ -812,7 +865,8 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             ),
             NAME => {
                 // Keep long identifiers readable (#8533) without stacking the cell's own tooltip.
-                let response = ui_kit::name_cell_with_hint(ui, &r.name, false, solidcraft_ui_text::tr_label("Double-click to rename"));
+                let shown = if r.unnamed.is_some() { tr!("parameters.redesign.unnamed_driven") } else { r.name.as_str() };
+                let response = ui_kit::name_cell_with_hint(ui, shown, false, solidcraft_ui_text::tr_label("Double-click to rename"));
                 crate::scenario::publish_handle(&format!("param:name:{}", r.name), response.rect.center());
                 Some(response)
             }
@@ -825,7 +879,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 } else {
                     &shown
                 };
-                Some(ui_kit::text(ui, number, ui_kit::Text::Value(&format!("value:{}", r.name), error)).backing_on_hover_text(&shown))
+                Some(ui_kit::value_cell_with_tooltip(ui, number, &format!("value:{}", r.name), error, &shown))
             }
             COMMENT => {
                 let request = egui::Id::unique(("sc_parameter_comment_expand", self.d.opening, self.salt, &r.name));
@@ -834,7 +888,8 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 if response.clicked() && !ui.input(|input| input.modifiers.shift) {
                     ui.data_mut(|data| data.insert_temp(request, true));
                 }
-                Some(response)
+                // The cell clips a long comment: the tooltip has all of it, wrapped (#25750).
+                Some(if text.is_empty() { response } else { response.backing_on_hover_text(text) })
             }
             redesign::MEASURES => Some(ui_kit::text(ui, &r.measures, ui_kit::Text::MonoCell)),
             redesign::USED => Some(redesign::used_by(self.app, ui, self.d, r)),
@@ -1152,7 +1207,12 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
                     NAME => {
                         let new = text.trim();
                         if !new.is_empty() && new != r.name {
-                            renames.push(("parameters.rename", json!({"name": r.name, "new_name": new})));
+                            if let Some((feature, constraint)) = &r.unnamed {
+                                // No parameter exists yet: name the driven dimension itself (#25214).
+                                renames.push(("parameters.name_driven", json!({"sketch": feature, "constraint": constraint, "name": new})));
+                            } else {
+                                renames.push(("parameters.rename", json!({"name": r.name, "new_name": new})));
+                            }
                             if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &r.name && *star) {
                                 renames.push(("parameters.favorite", json!({"name":new,"favorite":true})));
                             }
@@ -1583,7 +1643,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                         submit = !completed && enter_for(ui, focused_id.is_some());
                         left |= !completed && response.lost_focus();
                     } else {
-                        ui_kit::text(ui, &value, ui_kit::Text::Value("new_value", invalid)).backing_on_hover_text(&value);
+                        ui_kit::text(ui, &value, ui_kit::Text::Value("new_value", invalid));
                     }
                 }
                 COMMENT => {
@@ -1834,6 +1894,10 @@ impl ui_kit::Expressions for DocExpressions {
 
     fn complete(&self, ui: &mut egui::Ui, response: &egui::Response, text: &mut String) -> bool {
         complete(ui, response, text)
+    }
+
+    fn wheel_steps(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
+        crate::value_step::drag_notches(ui, id, hovered)
     }
 
     fn unit_scale(&self, units: &str) -> (f64, &'static str) {
@@ -2338,6 +2402,76 @@ mod tests {
                 assert!(h.app.params.as_ref().unwrap().renaming.is_some(), "the name still renames by double-click");
             }
         }
+    }
+
+    /// #25751: hovering a parameter value cell (with or without a unit, and in the new-parameter
+    /// row) must show one tooltip box containing the formatted value, never stacked duplicate boxes.
+    #[test]
+    fn parameter_values_show_one_tooltip_without_duplicating_the_value() {
+        fn text_in(shape: &egui::Shape, within: egui::Rect, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) if within.contains(text.pos) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        text_in(shape, within, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (name, expression, unit, expected) in [("with_unit", "140 mm", Some("mm"), "140.0000 mm"), ("unitless", "5", Some(""), "5.0000")] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            let mut params = json!({"name": name, "expression": expression});
+            if let Some(u) = unit {
+                params["unit"] = json!(u);
+            }
+            h.app.run("parameters.add", params).unwrap();
+            h.step(&json!({"start":"parameters.change"})).unwrap();
+            h.frames(6);
+            let at = crate::scenario::handle_at(&format!("dialog:report:value:{name}")).unwrap();
+            h.step(&json!({"move":[at.x,at.y]})).unwrap();
+            h.frames(90);
+            let tooltips: Vec<_> = h.ctx.memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .filter(|layer| layer.order == egui::Order::Tooltip)
+                    .filter_map(|layer| m.area_rect(layer.id))
+                    .collect()
+            });
+            assert_eq!(tooltips.len(), 1, "value cell must not stack tooltips for {name}");
+            let mut texts = Vec::new();
+            for shape in &h.shapes {
+                text_in(&shape.shape, tooltips[0], &mut texts);
+            }
+            assert_eq!(texts.last().map(String::as_str), Some(expected), "tooltip for {name}: {texts:?}");
+            assert_ne!(texts.iter().rev().nth(1).map(String::as_str), Some(expected), "tooltip text must not repeat for {name}: {texts:?}");
+        }
+
+        // New-parameter preview value cell also shows a single tooltip box.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(6);
+        let d = h.app.params.as_mut().unwrap();
+        d.adding = true;
+        d.new_name = "fresh".into();
+        d.new_expr = "25".into();
+        h.frames(6);
+        let at = crate::scenario::handle_at("dialog:report:new_value").unwrap();
+        h.step(&json!({"move":[at.x,at.y]})).unwrap();
+        h.frames(90);
+        let tooltips: Vec<_> = h.ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|layer| layer.order == egui::Order::Tooltip)
+                .filter_map(|layer| m.area_rect(layer.id))
+                .collect()
+        });
+        assert_eq!(tooltips.len(), 1, "new-parameter value cell must not stack tooltips");
     }
 
     fn escape_dialog() -> crate::scenario::Harness {
@@ -3874,6 +4008,27 @@ mod tests {
         assert!(d.listed.as_ref().unwrap().1.iter().any(|r| r.name == "p1" && r.comment == "hello"));
     }
 
+    /// #25750: a comment cell clips a long comment; resting the pointer on it shows all of it.
+    #[test]
+    fn resting_on_a_comment_cell_shows_the_whole_comment() {
+        let long = "bore for the left bearing, ream after printing and check against the shaft END";
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1200}));
+        h.app.run("parameters.add", json!({"name":"w","expression":"1 mm"})).unwrap();
+        h.app.run("parameters.comment", json!({"name":"w","comment":long})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(6);
+        let cell = crate::scenario::handle_at("param:comment:w").unwrap();
+        let shown = |h: &crate::scenario::Harness| {
+            h.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == long && !t.galley.elided)).count()
+        };
+        assert_eq!(shown(&h), 0, "the cell itself clips it");
+        h.frame_with(vec![egui::Event::PointerMoved(cell - egui::vec2(20.0, 0.0))]);
+        h.frames(120);
+        assert_eq!(shown(&h), 1, "the tooltip has it whole");
+    }
+
     /// #8551 review: a long name only in User cannot shift its Expression column relative to Favorites.
     #[test]
     fn parameter_bands_share_the_same_columns_and_have_distinct_row_keys() {
@@ -4192,6 +4347,62 @@ mod tests {
         h.frames(2);
         let short = crate::scenario::rect_of("param:width").unwrap();
         assert!(short.width() <= cell.width() + 0.5, "a formula that fits stays in its cell: {short:?} vs {cell:?}");
+    }
+
+    /// #25214: a driven dimension placed without a name is listed in the Dimensions view, and
+    /// naming it there gives it a read-only parameter in one undo step. A blank, invalid or
+    /// taken name leaves it unnamed, and listing it changes nothing in the design.
+    #[test]
+    fn unnamed_driven_dimension_is_listed_and_can_be_named() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]})).unwrap();
+        h.app.run("sketch.constraint.coincident", json!({"a": "p1", "b": "origin"})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": 30})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l2"], "value": 40})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+
+        let all = rows(&mut h.app);
+        let row = all.iter().find(|r| r.unnamed.is_some()).expect("the unnamed driven dimension is listed").clone();
+        assert!(is_unnamed_key(&row.name) && row.read_only && !redesign::named(&row), "{row:?}");
+        assert_eq!(row.group, "Sketch1");
+        assert_eq!(row.unit, "mm");
+        assert!((row.value.unwrap() - 50.0).abs() < 1e-6, "the 30 by 40 rectangle's diagonal: {:?}", row.value);
+        assert!(row.measures.contains("Distance"), "{}", row.measures);
+        assert_eq!(all.iter().filter(|r| r.unnamed.is_some()).count(), 1, "the driving dimensions are not listed as unnamed");
+
+        for refused in ["", "  ", "1bad", "d99"] {
+            assert!(redesign::validate_name(&h.app, &row.name, refused, true).is_err(), "{refused:?}");
+        }
+        let before = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        let mut d = h.app.params.take().unwrap();
+        d.redesign.start_name(&row, false);
+        apply_grid(
+            &mut h.app,
+            &h.ctx,
+            &mut d,
+            &[&row],
+            &row.group,
+            ui_kit::GridOutput {
+                edits: vec![ui_kit::Edit::Set { row: ui_kit::RowRef::Existing(row.name.clone()), col: NAME, text: "diag".into() }],
+                ..Default::default()
+            },
+        );
+        assert!(d.error.is_none(), "{:?}", d.error);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert!(h.app.session.doc.is_driven_param("diag"));
+        let named = rows(&mut h.app);
+        assert!(named.iter().all(|r| r.unnamed.is_none()), "nothing is left unnamed");
+        let diag = named.iter().find(|r| r.name == "diag").expect("the name is listed");
+        assert!(diag.read_only && diag.source == "driven" && redesign::named(diag));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), before);
+        assert!(rows(&mut h.app).iter().any(|r| r.unnamed.is_some()), "undo leaves it unnamed and listed again");
     }
 
     /// #14426 + #21892: a named driven sketch dimension appears in Named (and moves to Dimensions

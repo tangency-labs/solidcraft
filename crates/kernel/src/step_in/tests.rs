@@ -3808,6 +3808,59 @@ fn benchmark_declared_void_order() {
     }
 }
 
+/// A block whose top is one cubic B-spline of 4,400 x 2 control points (more than the 4096 a
+/// spline held before #25446) imports whole, six faces facing out, its volume the closed form
+/// of its poles' outline to within the curve's distance from it. Its orientation check is
+/// bounded by a work budget (`solidcore_step`'s
+/// `a_shell_with_a_net_past_4096_controls_is_oriented_within_a_work_budget`): it evaluated
+/// 27,000 enclosure cells first, half the import's time.
+#[test]
+fn a_block_with_a_4400_point_spline_lid_imports_whole_facing_out() {
+    let mut w = Synthetic::default();
+    let block = w.spline_lid_block(4_400, 3, |x| 10.0 + (x / 40.0).sin());
+    let imp = step_import(&w.file(&[block])).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert_eq!(imp.bodies[0].body.face_count(), 6);
+    // 10 mm deep, under 10 + sin(x / 40) from 0 to 4399
+    let length = 4_399.0_f64;
+    let want = 10.0 * (10.0 * length + 40.0 * (1.0 - (length / 40.0).cos()));
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, want) < 1e-5, "volume {} vs {want}", m.volume);
+}
+
+/// Times importing a block whose top is one B-spline surface of 4,400 x 2 control points (cubic
+/// along its length, a gentle wave; [`Synthetic::spline_lid_block`]), and prints its faces,
+/// volume and warnings. `SPLINE_LID_POLES` and `SPLINE_LID_DEGREE` change the net. Run by hand:
+/// `cargo test -p solidcraft-kernel --release --lib benchmark_spline_lid_block -- --ignored --nocapture`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn benchmark_spline_lid_block() {
+    let env = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (poles, degree) = (env("SPLINE_LID_POLES", 4_400), env("SPLINE_LID_DEGREE", 3));
+    let mut w = Synthetic::default();
+    let block = w.spline_lid_block(poles, degree, |x| 10.0 + (x / 40.0).sin());
+    let text = w.file(&[block]);
+    for run in 0..env("SPLINE_LID_RUNS", 1) {
+        let start = std::time::Instant::now();
+        let imp = step_import(&text);
+        let elapsed = start.elapsed().as_secs_f64();
+        match imp {
+            Ok(imp) => {
+                let faces: usize = imp.bodies.iter().map(|b| b.body.face_count()).sum();
+                let volume: f64 = imp.bodies.iter().filter_map(|b| measure(&b.body).ok()).map(|m| m.volume).sum();
+                println!(
+                    "SPLINE_LID poles={poles} degree={degree} run={run} s={elapsed:.3} bodies={} faces={faces} volume={volume:.6} warnings={:?}",
+                    imp.bodies.len(),
+                    imp.warnings
+                );
+            }
+            Err(e) => println!("SPLINE_LID poles={poles} degree={degree} run={run} s={elapsed:.3} error={e}"),
+        }
+    }
+}
+
 fn boxes_step(count: usize, name: &str) -> String {
     let bodies: Vec<_> = (0..count)
         .map(|i| {
@@ -4343,6 +4396,54 @@ fn step_conformance_parts_read_back_their_exact_shape() {
     }
 }
 
+/// Synthetic parts (`tests/synthetic-step`, written entity by entity from formulas by
+/// `tools/synthetic-step/generate.py`): shafts and washers of planes, cones, cylinders and tori
+/// (their rims as circles or as rational splines), plates with through holes, blocks with a flat or
+/// a bulged spline top, and one file of nine bodies, among them a box with a void and an open
+/// sheet. Each body reads back under its generated name with the generator's closed-form values in
+/// `truth.json`: whether it is closed, its face count, its exact box and, where the formulas give
+/// one, its volume, all to 1e-6.
+#[test]
+fn synthetic_parts_read_back_their_formula_truth() {
+    let truth: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/synthetic-step/truth.json")).unwrap();
+    #[rustfmt::skip]
+    let files: [(&str, &str); 10] = [
+        ("cr_mix_0054", include_str!("../../../../tests/synthetic-step/step/cr_mix_0054.step")),
+        ("cr_mix_0076", include_str!("../../../../tests/synthetic-step/step/cr_mix_0076.step")),
+        ("cr_plate_0012", include_str!("../../../../tests/synthetic-step/step/cr_plate_0012.step")),
+        ("cr_plate_0014", include_str!("../../../../tests/synthetic-step/step/cr_plate_0014.step")),
+        ("cr_shaft_0000", include_str!("../../../../tests/synthetic-step/step/cr_shaft_0000.step")),
+        ("cr_shaft_0002", include_str!("../../../../tests/synthetic-step/step/cr_shaft_0002.step")),
+        ("cr_spline_block_0020", include_str!("../../../../tests/synthetic-step/step/cr_spline_block_0020.step")),
+        ("cr_spline_block_0022", include_str!("../../../../tests/synthetic-step/step/cr_spline_block_0022.step")),
+        ("cr_washer_0006", include_str!("../../../../tests/synthetic-step/step/cr_washer_0006.step")),
+        ("cr_washer_0008", include_str!("../../../../tests/synthetic-step/step/cr_washer_0008.step")),
+    ];
+    assert_eq!(truth.as_object().map(serde_json::Map::len), Some(files.len()), "truth.json lists the files below");
+    for (name, text) in files {
+        let imp = step_import(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported")), "{name}: {:?}", imp.warnings);
+        let bodies = truth[name]["bodies"].as_array().unwrap();
+        assert_eq!(imp.bodies.len(), bodies.len(), "{name}");
+        for t in bodies {
+            let label = t["name"].as_str().unwrap();
+            let body = imp.bodies.iter().find(|b| b.name == label).unwrap_or_else(|| panic!("{name}: no body {label}"));
+            assert_eq!(body.closed, !t["open"].as_bool().unwrap_or(false), "{label}: closed");
+            let m = measure(&body.body).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(t["faces"], serde_json::json!(m.faces), "{label}: faces");
+            let bbox: Vec<f64> = t["bbox_mm"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            let (lo, hi) = (Vec3::new(bbox[0], bbox[1], bbox[2]), Vec3::new(bbox[3], bbox[4], bbox[5]));
+            let size = hi.dist(lo);
+            for (got, want) in [(m.bbox.min, lo), (m.bbox.max, hi)] {
+                assert!(got.dist(want) <= size * 1e-6, "{label}: box corner {got:?} vs {want:?}");
+            }
+            if let Some(volume) = t["volume_mm3"].as_f64() {
+                assert!(rel(m.volume, volume) < 1e-6, "{label}: volume {} vs {volume}", m.volume);
+            }
+        }
+    }
+}
+
 /// `tiny_rounds_coarse_tolerance` (tests/step-regressions): a pin's quarter round, a corner ball
 /// and a rim's quarter torus, each of radius 0.05 mm, in a file of 0.1 mm uncertainty. Every
 /// face comes in with its exact area (a quarter turn of the round 1 mm long, an eighth of the
@@ -4362,6 +4463,55 @@ fn faces_smaller_than_a_coarse_tolerance_read() {
     let half = std::f64::consts::FRAC_PI_2;
     let area = half * r + 4.0 * std::f64::consts::PI * r * r / 8.0 + half * r * (ring * half + r);
     assert!(rel(m.area, area) < 1e-3, "area {} vs {area}", m.area);
+}
+
+/// Knot insertion leaves a rational quarter-cylinder unchanged. A ball as wide as
+/// the quarter-cylinder rounds its top edge into an octant of the sphere (#431).
+#[test]
+fn a_top_fillet_at_the_radius_of_an_imported_spline_corner_builds() {
+    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+    use std::fmt::Write as _;
+
+    let (cx, cy) = (300.0, 8.0);
+    let block = box_solid(Vec3::new(cx - 9.0, cy - 11.0, 0.0), Vec3::new(cx + 1.0, cy + 1.0, 10.0)).unwrap();
+    let rounded = fillet(&block, &[Vec3::new(cx + 1.0, cy + 1.0, 5.0)], 1.0).unwrap();
+    let text = step_export(&[&rounded], "corner").unwrap();
+
+    // The quadratic quarter-circle's three homogeneous poles are (0,1,1), (k,k,k)
+    // and (1,0,1), k = cos(pi/4). Knot insertion gives each new pole by evaluating
+    // the symmetric bilinear form of the original arc at two successive knots.
+    let mut points = String::new();
+    let mut rows = Vec::new();
+    let mut weights = Vec::new();
+    for (i, span) in [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0].windows(2).enumerate() {
+        let (u, v) = (span[0], span[1]);
+        let a = (1.0 - u) * (1.0 - v);
+        let b = FRAC_1_SQRT_2 * ((1.0 - u) * v + u * (1.0 - v));
+        let c = u * v;
+        let w = a + b + c;
+        let (x, y) = (cx + (b + c) / w, cy + (a + b) / w);
+        let top = 900000 + 2 * i;
+        let bottom = top + 1;
+        writeln!(points, "#{top}=CARTESIAN_POINT('',({x:?},{y:?},10.0));").unwrap();
+        writeln!(points, "#{bottom}=CARTESIAN_POINT('',({x:?},{y:?},0.0));").unwrap();
+        rows.push(format!("(#{top},#{bottom})"));
+        weights.push(format!("({w:?},{w:?})"));
+    }
+    let wall = text.lines().find(|line| line.contains("=CYLINDRICAL_SURFACE(")).unwrap();
+    let (id, _) = wall.split_once('=').unwrap();
+    let spline = format!(
+        "{id}=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,1,1,1,3),(2,2),(0.,0.25,0.5,0.75,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE());",
+        rows.join(","),
+        weights.join(",")
+    );
+    let imported = step_import(&stating(&text.replace(wall, &spline), &points)).unwrap();
+    let edges = [Vec3::new(cx + 1.0, cy - 5.5, 10.0), Vec3::new(cx + FRAC_1_SQRT_2, cy + FRAC_1_SQRT_2, 10.0), Vec3::new(cx - 4.5, cy + 1.0, 10.0)];
+    let top = fillet(&imported.bodies[0].body, &edges, 1.0).unwrap();
+    // The straight rounds remove corners of cross-section 1 - pi/4 along 10, 9 and 11 mm.
+    // The meeting of the three rounds leaves a sphere octant in the quarter cylinder's top 1 mm.
+    let expected = 1200.0 - 30.0 * (1.0 - PI / 4.0) - PI / 12.0;
+    let actual = measure(&top).unwrap().volume;
+    assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
 }
 
 /// `cylinder_spline_rims` (tests/step-regressions): a cylinder of radius 10 and height 5 whose
@@ -4445,6 +4595,33 @@ fn a_tube_whose_closed_patch_is_shorter_than_its_face_keeps_its_wall() {
     assert_eq!(m.faces, 3);
     let volume = 1000.0 / 3.0 * 10.01;
     assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
+}
+
+/// `block_bore_rim_edge_without_curve` (tests/step-regressions): a 30 x 30 x 10 block with a bore
+/// of radius 5 through it, in a file stating 1 µm, whose bore's top rim is three arcs of 120°, the
+/// middle one an EDGE_CURVE with no curve (`$`), as one exporter writes some edges between two
+/// faces. Read as a reference, the edge refused its faces ("edge geometry: expected a
+/// reference") and the block came in open. Its curve is traced where the bore's cylinder meets
+/// the top plane, and the block reads closed with 7 faces and the volume 30² · 10 − π 5² · 10.
+/// Moving the rim's 10.47 mm (2π · 5 / 3) by up to its tolerance moves the top face's and the
+/// wall's areas by at most that times its length, their volume terms (p · n / 3: 10 / 3 and 5 / 3)
+/// by 5 times it: under 1e-7 of the volume for any tolerance below 1.5e-5 mm.
+#[test]
+fn a_block_whose_bore_rim_edge_has_no_curve_reads_closed() {
+    let text = include_str!("../../../../tests/step-regressions/block_bore_rim_edge_without_curve.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        !imp.warnings.iter().any(|w| w.contains("expected a reference") || w.contains("left out") || w.contains("as surfaces")),
+        "{:?}",
+        imp.warnings
+    );
+    assert!(imp.warnings.iter().any(|w| w.contains("edges with no curve rebuilt from their faces' intersection")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_surface(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 7);
+    let volume = 9000.0 - std::f64::consts::PI * 250.0;
+    assert!(rel(m.volume, volume) < 1e-7, "volume {} vs {volume}", m.volume);
 }
 
 /// A cylinder of radius 5 and height 4 as a general placement writes one (#18779): its wall an
@@ -9095,6 +9272,240 @@ fn hidden_bodies_and_reads_of_one_body_are_not_checked() {
     assert!(!one.warnings.iter().any(|w| w.contains("the file states")), "{:?}", one.warnings);
 }
 
+/// #25511: a solid whose curved wall is a surface of revolution written as two 180-degree
+/// rational B-spline halves (straight cylinder, circular-arc torus, or parabolic barrel) merges
+/// both halves as one surface across their seam edges for `seam_flags`, `surface_patch`, and
+/// `with_same_surface`, and recognises the analytic cylinder and torus walls.
+#[test]
+fn rational_bspline_revolution_halves_merge_as_one_surface() {
+    use solidcraft_geom::prelude::*;
+    let build_step = |profile: [([f64; 2], f64); 3]| -> String {
+        let mut lines = Vec::<String>::new();
+        let add = |lines: &mut Vec<String>, s: String| -> usize {
+            lines.push(s);
+            lines.len()
+        };
+        let pt = |lines: &mut Vec<String>, p: [f64; 3]| -> usize {
+            lines.push(format!("CARTESIAN_POINT('',({:.16},{:.16},{:.16}))", p[0], p[1], p[2]));
+            lines.len()
+        };
+        let dr = |lines: &mut Vec<String>, d: [f64; 3]| -> usize {
+            lines.push(format!("DIRECTION('',({:.16},{:.16},{:.16}))", d[0], d[1], d[2]));
+            lines.len()
+        };
+        let ax = |lines: &mut Vec<String>, o: [f64; 3], z: [f64; 3], x: [f64; 3]| -> usize {
+            let po = pt(lines, o);
+            let dz = dr(lines, z);
+            let dx = dr(lines, x);
+            lines.push(format!("AXIS2_PLACEMENT_3D('',#{po},#{dz},#{dx})"));
+            lines.len()
+        };
+        let vtx = |lines: &mut Vec<String>, p: [f64; 3]| -> usize {
+            let po = pt(lines, p);
+            lines.push(format!("VERTEX_POINT('',#{po})"));
+            lines.len()
+        };
+        let ([r0, z0], w0) = profile[0];
+        let ([r1, z1], w1) = profile[1];
+        let ([r2, z2], w2) = profile[2];
+        let s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let a = vtx(&mut lines, [r0, 0.0, z0]);
+        let b = vtx(&mut lines, [-r0, 0.0, z0]);
+        let c = vtx(&mut lines, [r2, 0.0, z2]);
+        let d = vtx(&mut lines, [-r2, 0.0, z2]);
+        let ax_bot = ax(&mut lines, [0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let cb = add(&mut lines, format!("CIRCLE('',#{ax_bot},{r0:.16})"));
+        let ax_top = ax(&mut lines, [0.0, 0.0, z2], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let ct = add(&mut lines, format!("CIRCLE('',#{ax_top},{r2:.16})"));
+        let e1 = add(&mut lines, format!("EDGE_CURVE('',#{a},#{b},#{cb},.T.)"));
+        let e2 = add(&mut lines, format!("EDGE_CURVE('',#{b},#{a},#{cb},.T.)"));
+        let e3 = add(&mut lines, format!("EDGE_CURVE('',#{c},#{d},#{ct},.T.)"));
+        let e4 = add(&mut lines, format!("EDGE_CURVE('',#{d},#{c},#{ct},.T.)"));
+        let meridian = |lines: &mut Vec<String>, sign: f64| -> usize {
+            let p0 = pt(lines, [sign * r0, 0.0, z0]);
+            let p1 = pt(lines, [sign * r1, 0.0, z1]);
+            let p2 = pt(lines, [sign * r2, 0.0, z2]);
+            let s = if (w1 - 1.0).abs() < 1e-12 {
+                format!("B_SPLINE_CURVE_WITH_KNOTS('',2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)")
+            } else {
+                format!(
+                    "(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({w0:.16},{w1:.16},{w2:.16}))REPRESENTATION_ITEM(''))"
+                )
+            };
+            lines.push(s);
+            lines.len()
+        };
+        let s0c = meridian(&mut lines, 1.0);
+        let s1c = meridian(&mut lines, -1.0);
+        let s0 = add(&mut lines, format!("EDGE_CURVE('',#{a},#{c},#{s0c},.T.)"));
+        let s1 = add(&mut lines, format!("EDGE_CURVE('',#{b},#{d},#{s1c},.T.)"));
+        let half_srf = |lines: &mut Vec<String>, sign: f64| -> usize {
+            let dir_xy = [(1.0, 0.0, 1.0), (1.0, 1.0, s2), (0.0, 1.0, 1.0), (-1.0, 1.0, s2), (-1.0, 0.0, 1.0)];
+            let mut rows = Vec::new();
+            let mut wrows = Vec::new();
+            for (ux, uy, wu) in dir_xy {
+                let mut rpts = Vec::new();
+                let mut rwts = Vec::new();
+                for ([r, z], wv) in profile {
+                    let pid = pt(lines, [sign * ux * r, sign * uy * r, z]);
+                    rpts.push(format!("#{pid}"));
+                    rwts.push(format!("{:.16}", wu * wv));
+                }
+                rows.push(format!("({})", rpts.join(",")));
+                wrows.push(format!("({})", rwts.join(",")));
+            }
+            lines.push(format!(
+                "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,3),(3,3),(0.,0.5,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+                rows.join(","),
+                wrows.join(",")
+            ));
+            lines.len()
+        };
+        let sf0 = half_srf(&mut lines, 1.0);
+        let sf1 = half_srf(&mut lines, -1.0);
+        let face = |lines: &mut Vec<String>, uses: &[(usize, bool)], surf: usize, sense: bool| -> usize {
+            let oes: Vec<String> = uses
+                .iter()
+                .map(|&(e, o)| {
+                    lines.push(format!("ORIENTED_EDGE('',*,*,#{e},{})", if o { ".T." } else { ".F." }));
+                    format!("#{}", lines.len())
+                })
+                .collect();
+            lines.push(format!("EDGE_LOOP('',({}))", oes.join(",")));
+            let el = lines.len();
+            lines.push(format!("FACE_OUTER_BOUND('',#{el},.T.)"));
+            let fb = lines.len();
+            lines.push(format!("ADVANCED_FACE('',(#{fb}),#{surf},{})", if sense { ".T." } else { ".F." }));
+            lines.len()
+        };
+        let f0 = face(&mut lines, &[(e1, true), (s1, true), (e3, false), (s0, false)], sf0, true);
+        let f1 = face(&mut lines, &[(e2, true), (s0, true), (e4, false), (s1, false)], sf1, true);
+        let ax_pb = ax(&mut lines, [0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let pb = add(&mut lines, format!("PLANE('',#{ax_pb})"));
+        let ax_pt = ax(&mut lines, [0.0, 0.0, z2], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let ptop = add(&mut lines, format!("PLANE('',#{ax_pt})"));
+        let fb = face(&mut lines, &[(e2, false), (e1, false)], pb, false);
+        let ft = face(&mut lines, &[(e3, true), (e4, true)], ptop, true);
+        let sh = add(&mut lines, format!("CLOSED_SHELL('',(#{f0},#{f1},#{fb},#{ft}))"));
+        let sb = add(&mut lines, format!("MANIFOLD_SOLID_BREP('part',#{sh})"));
+        let u1 = add(&mut lines, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+        let u2 = add(&mut lines, "(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+        let u3 = add(&mut lines, "(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))".into());
+        let unc =
+            add(&mut lines, format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#{u1},'distance_accuracy_value','confusion accuracy')"));
+        let ctx = add(
+            &mut lines,
+            format!(
+                "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u1},#{u2},#{u3}))REPRESENTATION_CONTEXT('c','3D'))"
+            ),
+        );
+        let _sr = add(&mut lines, format!("ADVANCED_BREP_SHAPE_REPRESENTATION('part',(#{sb}),#{ctx})"));
+        let body: String = lines.iter().enumerate().map(|(i, s)| format!("#{}={s};\n", i + 1)).collect();
+        format!(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\nFILE_NAME('t.step','2026-01-01T00:00:00',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{body}ENDSEC;\nEND-ISO-10303-21;\n"
+        )
+    };
+
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let cases = [
+        ("cyl_bspline_halves", [([20.0, 0.0], 1.0), ([20.0, 15.0], 1.0), ([20.0, 30.0], 1.0)], "cylinder"),
+        ("cone_bspline_halves", [([20.0, 0.0], 1.0), ([15.0, 15.0], 1.0), ([10.0, 30.0], 1.0)], "cone"),
+        (
+            "sphere_bspline_halves",
+            [([20.0 * s2, 20.0 - 20.0 * s2], 1.0), ([20.0 * std::f64::consts::SQRT_2, 20.0], s2), ([20.0 * s2, 20.0 + 20.0 * s2], 1.0)],
+            "sphere",
+        ),
+        (
+            "torus_bspline_halves",
+            [
+                ([20.0 + 10.0 * s2, 10.0 - 10.0 * s2], 1.0),
+                ([20.0 + 10.0 * std::f64::consts::SQRT_2, 10.0], s2),
+                ([20.0 + 10.0 * s2, 10.0 + 10.0 * s2], 1.0),
+            ],
+            "torus",
+        ),
+        ("barrel_halves", [([20.0, 0.0], 1.0), ([24.0, 15.0], 1.0), ([20.0, 30.0], 1.0)], "revolution"),
+    ];
+    for (name, profile, expected_kind) in cases {
+        let imp = step_import(&build_step(profile)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{name}");
+        assert!(imp.bodies[0].closed, "{name} must import closed");
+        let b = &imp.bodies[0].body;
+        let mesh = b.mesh(&crate::MeshTolerance::display(0.1)).unwrap();
+        let seams = crate::topo::seam_flags(b, &mesh);
+        let non_planar: Vec<usize> = (0..b.face_count())
+            .filter(|&f| !matches!(crate::face_surface_kind(b, f), crate::FaceSurfaceKind::Analytic(crate::FaceSurface::Plane { .. })))
+            .collect();
+        assert_eq!(non_planar.len(), 2, "{name}: expected 2 curved wall faces");
+        let rec = b.record();
+        let mut wall_edges = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
+        for (slot, &fi) in non_planar.iter().enumerate() {
+            for l in &rec.faces[fi].loops {
+                if let solidcore_record::brep::Loop::Edges { edges } = l {
+                    for u in edges {
+                        wall_edges[slot].insert(u.edge as usize);
+                    }
+                }
+            }
+        }
+        let shared_meridians: Vec<usize> = wall_edges[0].intersection(&wall_edges[1]).copied().collect();
+        assert_eq!(shared_meridians.len(), 2, "{name}: expected 2 shared meridian edges, got {shared_meridians:?}");
+        let flagged: Vec<usize> = seams.iter().enumerate().filter_map(|(i, &s)| s.then_some(i)).collect();
+        assert_eq!(flagged, shared_meridians, "{name}: seam_flags must flag exactly the two shared meridian edges");
+        let mut patch = mesh.surface_patch(non_planar[0]);
+        patch.sort_unstable();
+        assert_eq!(patch, non_planar, "{name}: surface_patch must merge exactly the two wall halves");
+        let mut same = crate::offset::with_same_surface(b, &[non_planar[0]]);
+        same.sort_unstable();
+        assert_eq!(same, non_planar, "{name}: with_same_surface must merge exactly the two wall halves");
+        for &f in &non_planar {
+            let kind = crate::face_surface_kind(b, f);
+            match expected_kind {
+                "cylinder" => assert!(
+                    matches!(kind, crate::FaceSurfaceKind::Analytic(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 20.0).abs() < 1e-6),
+                    "{name}: {kind:?}"
+                ),
+                "cone" => assert!(matches!(kind, crate::FaceSurfaceKind::Analytic(crate::FaceSurface::Cone { .. })), "{name}: {kind:?}"),
+                "sphere" => assert!(
+                    matches!(kind, crate::FaceSurfaceKind::Analytic(crate::FaceSurface::Sphere { radius, .. }) if (radius - 20.0).abs() < 1e-6),
+                    "{name}: {kind:?}"
+                ),
+                "torus" => assert!(
+                    matches!(kind, crate::FaceSurfaceKind::Analytic(crate::FaceSurface::Torus { major, minor, .. }) if (major - 20.0).abs() < 1e-6 && (minor - 10.0).abs() < 1e-6),
+                    "{name}: {kind:?}"
+                ),
+                _ => assert!(matches!(kind, crate::FaceSurfaceKind::Spline | crate::FaceSurfaceKind::Other), "{name}: {kind:?}"),
+            }
+        }
+    }
+}
+
+/// Oracle `77-fillet-variable-linear`: a linear variable fillet (2 → 5 mm along a 40 mm box edge)
+/// exports as a rational B-spline surface whose exact support is a tilted cone trimmed obliquely by
+/// the `x = 0` and `x = 40` end planes. Re-importing it recognises the cone cleanly with zero
+/// raised-edge warnings because the cone's linear height (`v`) form widens to cover the smooth
+/// cubic pcurve's control polygon at the `x = 0` arc's minimum height instead of shifting its joint.
+#[test]
+fn variable_linear_fillet_step_roundtrip_recognises_cone_without_raising_edges() {
+    let bx = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let part = crate::fillet_variable(&bx, Vec3::new(20.0, 0.0, 20.0), Vec3::new(0.0, 0.0, 20.0), 2.0, 5.0).unwrap();
+    let orig_vol = measure(&part).unwrap().volume;
+    let step =
+        crate::step_export_bodies(&[crate::ExportBody { name: "Part".into(), body: &part, color: None }], &crate::StepHeader::default()).unwrap();
+    let imp = step_import(&step).unwrap();
+    assert!(imp.warnings.is_empty(), "expected clean round-trip, got warnings: {:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    let back = &imp.bodies[0].body;
+    assert!(back.validity().is_empty(), "{:?}", back.validity());
+    assert_eq!(back.face_count(), 7);
+    let cone_faces = (0..back.face_count())
+        .filter(|&fi| matches!(crate::face_surface_kind(back, fi), crate::FaceSurfaceKind::Analytic(crate::FaceSurface::Cone { .. })))
+        .count();
+    assert_eq!(cone_faces, 1, "variable linear fillet face should be recognised as a cone");
+    let back_vol = measure(back).unwrap().volume;
+    assert!((back_vol - orig_vol).abs() <= 1e-6 * orig_vol, "volume drift: {back_vol} vs {orig_vol}");
+}
+
 /// STEP text written entity by entity for the import benchmarks: shells of planes and extruded
 /// cubic B-splines, every face's normal out of its material (a void is its shell written `.F.`).
 #[derive(Default)]
@@ -9236,6 +9647,67 @@ impl Synthetic {
         self.add(format_args!("BREP_WITH_VOIDS('',#{shell},({}))", voids.join(",")))
     }
 
+    /// A clamped B-spline curve of `degree` on `poles`, uniform knots.
+    fn spline_of_degree(&mut self, poles: &[[f64; 3]], degree: usize) -> u64 {
+        let ps: Vec<String> = poles.iter().map(|p| format!("#{}", self.point(*p))).collect();
+        let (mults, knots) = Self::clamped_knots(poles.len(), degree);
+        self.add(format_args!("B_SPLINE_CURVE_WITH_KNOTS('',{degree},({}),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.)", ps.join(",")))
+    }
+
+    /// A clamped uniform knot vector over `count` control points of `degree`, as STEP writes it:
+    /// its multiplicities and its distinct knots.
+    fn clamped_knots(count: usize, degree: usize) -> (String, String) {
+        let spans = count - degree;
+        let mults: Vec<String> = (0..=spans).map(|i| if i == 0 || i == spans { degree + 1 } else { 1 }.to_string()).collect();
+        let knots: Vec<String> = (0..=spans).map(|i| format!("{i}.")).collect();
+        (mults.join(","), knots.join(","))
+    }
+
+    /// A block `length` x 10 x 10 mm from the origin whose top is one B-spline surface of
+    /// `poles` x 2 control points (`degree` along x, 1 across), its poles a millimetre apart
+    /// along x at height `top(x)`; the other five faces planes, the top's two long edges
+    /// B-spline curves on its poles. `length` is `poles - 1`.
+    fn spline_lid_block(&mut self, poles: usize, degree: usize, top: impl Fn(f64) -> f64) -> u64 {
+        let length = (poles - 1) as f64;
+        let (z0, z1) = (top(0.0), top(length));
+        let corners = [[0.0, 0.0, 0.0], [length, 0.0, 0.0], [length, 10.0, 0.0], [0.0, 10.0, 0.0]];
+        let lids = [[0.0, 0.0, z0], [length, 0.0, z1], [length, 10.0, z1], [0.0, 10.0, z0]];
+        let low: Vec<(u64, [f64; 3])> = corners.iter().map(|p| (self.vertex(*p), *p)).collect();
+        let high: Vec<(u64, [f64; 3])> = lids.iter().map(|p| (self.vertex(*p), *p)).collect();
+        let [a, b, c, d] = [low[0], low[1], low[2], low[3]];
+        let [ta, tb, tc, td] = [high[0], high[1], high[2], high[3]];
+        let row = |y: f64| -> Vec<[f64; 3]> { (0..poles).map(|i| [i as f64, y, top(i as f64)]).collect() };
+        let (front_poles, back_poles) = (row(0.0), row(10.0));
+        let front_curve = self.spline_of_degree(&front_poles, degree);
+        let back_curve = self.spline_of_degree(&back_poles, degree);
+        let front = self.add(format_args!("EDGE_CURVE('',#{},#{},#{front_curve},.T.)", ta.0, tb.0));
+        let back = self.add(format_args!("EDGE_CURVE('',#{},#{},#{back_curve},.T.)", td.0, tc.0));
+        let (ab, bc, dc, da) = (self.line_edge(a, b), self.line_edge(b, c), self.line_edge(d, c), self.line_edge(d, a));
+        let (a_up, b_up, c_up, d_up) = (self.line_edge(a, ta), self.line_edge(b, tb), self.line_edge(c, tc), self.line_edge(d, td));
+        let (top_left, top_right) = (self.line_edge(ta, td), self.line_edge(tb, tc));
+        let ids = |s: &mut Self, ps: &[[f64; 3]]| -> Vec<String> { ps.iter().map(|p| format!("#{}", s.point(*p))).collect() };
+        let rows: Vec<String> = ids(self, &front_poles).iter().zip(ids(self, &back_poles)).map(|(f, k)| format!("({f},{k})")).collect();
+        let (mults, knots) = Self::clamped_knots(poles, degree);
+        let lid = self.add(format_args!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',{degree},1,({}),.UNSPECIFIED.,.F.,.F.,.F.,({mults}),(2,2),({knots}),(0.,1.),.UNSPECIFIED.)",
+            rows.join(",")
+        ));
+        let mut faces = vec![self.face(&[(front, true), (top_right, true), (back, false), (top_left, false)], lid)];
+        let floor = self.plane([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(da, false), (dc, true), (bc, false), (ab, false)], floor));
+        let near = self.plane([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(ab, true), (b_up, true), (front, false), (a_up, false)], near));
+        let far = self.plane([0.0, 10.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(d_up, true), (back, true), (c_up, false), (dc, false)], far));
+        let left = self.plane([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        faces.push(self.face(&[(a_up, true), (top_left, true), (d_up, false), (da, true)], left));
+        let right = self.plane([length, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        faces.push(self.face(&[(bc, true), (c_up, true), (top_right, false), (b_up, false)], right));
+        let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+        let shell = self.add(format_args!("CLOSED_SHELL('',({}))", list.join(",")));
+        self.add(format_args!("MANIFOLD_SOLID_BREP('spline lid',#{shell})"))
+    }
+
     /// The file: every item in one shape representation, in millimetres.
     fn file(mut self, items: &[u64]) -> String {
         let l = self.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
@@ -9252,4 +9724,239 @@ impl Synthetic {
             self.text
         )
     }
+}
+
+/// The stepped block of #25731 at an uncertainty of 1e-5 mm, written by the issue's CC0 script
+/// (`tests/step-regressions/README.md`): the section (0,0) (10,0) (10,2) (5,2) (5,1) (0,1) in
+/// (y, z), extruded from x = 0 to 10, 15 mm² × 10 = 150 mm³. `stepped_block_plain.step` has one
+/// plain edge where the step face (y = 5) meets the lower top face (z = 1); in the lens files,
+/// between x = 4.9999 and 5, that edge is two edges between the same two vertices, a line the top
+/// face uses and an arc of radius R (in y = 5, over the top) the step face uses, and a face of the
+/// plane y = 5 between them: R = 0.8128 in `stepped_block_lens.step`, and in
+/// `stepped_block_wide_lens.step` R = (h² + s²) / 2s = 7.25e-5 for a sagitta s = 2e-5 over the
+/// half chord h = 5e-5.
+const STEPPED_BLOCK_PLAIN: &str = include_str!("../../../../tests/step-regressions/stepped_block_plain.step");
+const STEPPED_BLOCK_LENS: &str = include_str!("../../../../tests/step-regressions/stepped_block_lens.step");
+const STEPPED_BLOCK_WIDE_LENS: &str = include_str!("../../../../tests/step-regressions/stepped_block_wide_lens.step");
+
+/// #25731: a face between two edges on the same two vertices that lie within the file's
+/// uncertainty of each other (the arc bulges R − √(R² − h²) = 1.54e-9 mm off the line, h the
+/// half chord of 5e-5) imported as it was, and SMLib's check failed it (Face tests #33, #34), so
+/// every split of the body failed. It is left out as the file is read: the body is the plain
+/// block's, 8 faces and 150 mm³, its check passes, and it splits at y = 5 (into 5 × 1 × 10 = 50
+/// and 5 × 2 × 10 = 100 mm³), y = 2.5 (25 and 125), x = 2 (15 × 2 = 30 and 15 × 8 = 120),
+/// z = 1.5 (10 × 1.5 − 5 × 0.5 = 12.5 mm² × 10 = 125, and 25) and x = 4.99995, across the lens
+/// (15 × 4.99995 = 74.99925 and 15 × 5.00005 = 75.00075), as the plain block does. An arc bulging
+/// 2e-5, twice the uncertainty, bounds a face the check takes, and it is kept.
+#[test]
+fn a_face_between_two_coincident_edges_imports_as_the_plain_block_and_splits() {
+    let splits: [(Vec3, Vec3, [f64; 2]); 5] = [
+        (Vec3::new(0.0, 5.0, 0.0), Vec3::Y, [50.0, 100.0]),
+        (Vec3::new(0.0, 2.5, 0.0), Vec3::Y, [25.0, 125.0]),
+        (Vec3::new(2.0, 0.0, 0.0), Vec3::X, [30.0, 120.0]),
+        (Vec3::new(0.0, 0.0, 1.5), Vec3::Z, [25.0, 125.0]),
+        (Vec3::new(4.99995, 0.0, 0.0), Vec3::X, [74.99925, 75.00075]),
+    ];
+    for (what, text) in [("plain", STEPPED_BLOCK_PLAIN), ("lens", STEPPED_BLOCK_LENS)] {
+        let imp = step_import(text).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        let body = &imp.bodies[0].body;
+        let m = measure(body).unwrap();
+        assert_eq!(m.faces, 8, "{what}: {:?}", imp.warnings);
+        assert!((m.volume - 150.0).abs() < 1e-9, "{what}: {}", m.volume);
+        assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None, "{what}");
+        for (origin, normal, expected) in &splits {
+            let parts =
+                crate::split_by_plane(body, &Plane::from_normal(*origin, *normal).unwrap()).unwrap_or_else(|e| panic!("{what} at {origin:?}: {e}"));
+            let mut volumes: Vec<f64> = parts.iter().map(|p| measure(p).unwrap().volume).collect();
+            volumes.sort_by(f64::total_cmp);
+            assert_eq!(volumes.len(), 2, "{what} at {origin:?}");
+            for (got, want) in volumes.iter().zip(expected) {
+                assert!((got - want).abs() < 1e-9, "{what} at {origin:?}: {volumes:?} vs {expected:?}");
+            }
+        }
+    }
+    let wide = step_import(STEPPED_BLOCK_WIDE_LENS).unwrap();
+    let body = &wide.bodies[0].body;
+    assert_eq!(body.face_count(), 9, "{:?}", wide.warnings);
+    assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None);
+}
+
+/// An import store held in memory, counting its reads and hits ([`super::store`]).
+#[derive(Default)]
+struct MemoryStore {
+    entries: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+    reads: std::sync::atomic::AtomicUsize,
+    hits: std::sync::atomic::AtomicUsize,
+}
+
+impl super::ImportStore for MemoryStore {
+    fn identity(&self) -> &str {
+        "tests"
+    }
+
+    fn read(&self, key: &str) -> Option<Vec<u8>> {
+        use std::sync::atomic::Ordering;
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let found = self.entries.lock().unwrap().get(key).cloned();
+        if found.is_some() {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+        }
+        found
+    }
+
+    fn write(&self, key: &str, bytes: &[u8]) {
+        self.entries.lock().unwrap().insert(key.to_owned(), bytes.to_vec());
+    }
+}
+
+impl MemoryStore {
+    /// Wait (at most a minute) until `n` entries are kept: they are written on a thread of their
+    /// own once the import's check ends.
+    fn wait_for(&self, n: usize) {
+        let start = std::time::Instant::now();
+        while self.entries.lock().unwrap().len() < n {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the checked import was not kept");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// Each body's native encoding, its other fields, and the rest of the import, for comparing two
+/// reads of one file (the report without its checks, which are a run, not a result).
+fn import_fingerprint(imp: &StepImport) -> serde_json::Value {
+    use sha2::Digest as _;
+    // Which bodies show one shared display (numbered as first seen), and where each places it.
+    let mut shares: Vec<usize> = Vec::new();
+    let bodies: Vec<serde_json::Value> = imp
+        .bodies
+        .iter()
+        .map(|b| {
+            let share = b.body.display_share().map(|(share, t)| {
+                let n = shares.iter().position(|id| *id == share.id()).unwrap_or_else(|| {
+                    shares.push(share.id());
+                    shares.len() - 1
+                });
+                let original = format!("{:x}", sha2::Sha256::digest(crate::encode_native_body(share.original()).unwrap()));
+                serde_json::json!([n, t.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(), original])
+            });
+            serde_json::json!({
+                "share": share,
+                "brep": format!("{:x}", sha2::Sha256::digest(crate::encode_native_body(&b.body).unwrap())),
+                "source_item": b.source_item, "face_origin": b.face_origin, "name": b.name,
+                "common_face_name": b.common_face_name, "color": b.color, "path": b.path, "instance": b.instance,
+                "closed": b.closed, "file_faces": b.file_faces, "refused": b.refused, "hidden": b.hidden, "layer": b.layer,
+                "faces": b.body.face_count(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "bodies": bodies, "tree": imp.tree, "warnings": imp.warnings, "report": imp.report,
+        "schema": imp.schema, "system": imp.system, "preprocessor": imp.preprocessor, "description": imp.description,
+    })
+}
+
+/// A kept import reads back as the import its check ended on: every body number for number (the
+/// same native encoding and faces), the copies of a part still sharing one display, the same
+/// tree, warnings and report, and no check left to run.
+#[test]
+fn a_kept_import_reads_back_as_the_checked_import() {
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    let post = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 4.0, 12.0).unwrap();
+    let text = step_export(&[&block, &post], "kept").unwrap();
+    // Two files: separate solids, and one part an assembly places twice, whose copies share
+    // one display.
+    for text in [text, two_instance_assembly()] {
+        let read = step_import(&text).unwrap();
+        let bytes = super::store::encode(&read).unwrap();
+        let kept = super::store::decode(&bytes).unwrap();
+        assert_eq!(import_fingerprint(&kept), import_fingerprint(&read));
+        assert!(kept.report.checks.is_empty(), "nothing is left to check");
+        // Kept again, it is the same bytes.
+        assert_eq!(super::store::encode(&kept).unwrap(), bytes);
+    }
+    let shared = super::store::decode(&super::store::encode(&step_import(&two_instance_assembly()).unwrap()).unwrap()).unwrap();
+    let (Some((a, _)), Some((b, _))) = (shared.bodies[0].body.display_share(), shared.bodies[1].body.display_share()) else {
+        panic!("both kept instances share a display")
+    };
+    assert_eq!(a.id(), b.id(), "the copies still show one display");
+    let bytes = super::store::encode(&step_import(&step_export(&[&block], "kept").unwrap()).unwrap()).unwrap();
+    // Bytes cut short, or of another format, are no import.
+    assert!(super::store::decode(&bytes[..bytes.len() - 1]).is_err());
+    assert!(super::store::decode(b"SCSTEPI0").is_err());
+}
+
+/// What an import's check found and healed is kept with it, and comes back as the check's run,
+/// ended: the same issues, and each healed part number for number with its file faces and the
+/// faces of the body as read they came from.
+#[test]
+fn a_kept_import_comes_back_with_what_its_check_found_and_healed() {
+    let mut read = step_import(&two_instance_assembly()).unwrap();
+    let healed = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 5.0, 6.0)).unwrap();
+    let issue = ImportIssue {
+        kind: IssueKind::NeedsRepair,
+        item: Some(7),
+        part: "Block".into(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "solid 'Block': healed".into(),
+    };
+    let heal = HealedBody { index: 1, body: healed.clone(), face_origin: vec![11; 6], face_source: vec![0, 1, 2, 3, 4, 5] };
+    read.report.checks = ImportChecks::ended_for_tests(vec![issue.clone()], vec![heal]);
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    assert_eq!(kept.report.checks.issues().as_deref(), Some(&vec![issue]));
+    let heals = kept.report.checks.heals().expect("the healed part comes back");
+    let [h] = heals.bodies() else { panic!("one healed part") };
+    assert_eq!((h.index, h.face_origin.clone(), h.face_source.clone()), (1, vec![11; 6], vec![0, 1, 2, 3, 4, 5]));
+    assert_eq!(crate::encode_native_body(&h.body).unwrap(), crate::encode_native_body(&healed).unwrap());
+    // The import itself is the read, its warnings and report the read's own.
+    read.report.checks = ImportChecks::default();
+    let mut back = kept;
+    back.report.checks = ImportChecks::default();
+    assert_eq!(import_fingerprint(&back), import_fingerprint(&read));
+}
+
+/// A STEP file read again under the same store is taken as kept once its check has ended, and is
+/// the same import, also when the design let go of the read before its check ended (it keeps only
+/// the bodies and the check); a file with other bytes is read.
+#[test]
+fn a_store_gives_back_a_checked_import_only_for_the_same_bytes() {
+    use std::sync::atomic::Ordering;
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 5.0)).unwrap();
+    let text = step_export(&[&block], "stored").unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let first = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 0, "nothing was kept yet");
+    first.report.checks.wait();
+    store.wait_for(1);
+    let checked = import_fingerprint(&step_import(&text).unwrap());
+    drop(first);
+    super::forget_recent_step_imports();
+    let again = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 1, "the second read is the kept import");
+    assert!(!again.report.checks.is_empty() && !again.report.checks.is_running(), "it comes with its check run, ended");
+    assert_eq!(import_fingerprint(&again), checked);
+    drop(again);
+    super::forget_recent_step_imports();
+    // A design keeps the import's bodies and its check, not the import: let go of while the
+    // check still runs, the import is kept all the same once the check ends.
+    let wider = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 12.0, 5.0)).unwrap();
+    let wider = step_export(&[&wider], "stored").unwrap();
+    let open = ImportChecks::hold_open_for_tests();
+    let read = super::with_import_store(store.clone(), || step_import_shared(&wider)).unwrap();
+    let checks = read.report.checks.clone();
+    assert!(checks.is_running(), "the check is held open");
+    drop(read);
+    super::forget_recent_step_imports();
+    drop(open);
+    checks.wait();
+    store.wait_for(2);
+    drop(checks);
+    // Other bytes (a longer block) are another entry: read, not found.
+    let longer = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(31.0, 10.0, 5.0)).unwrap();
+    let other = step_export(&[&longer], "stored").unwrap();
+    let changed = super::with_import_store(store.clone(), || step_import_shared(&other)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 1, "changed bytes are read again");
+    assert_ne!(import_fingerprint(&changed), checked);
 }

@@ -13,7 +13,9 @@
 //! to the command as they are.
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
+use crate::tool_form::{Accessory, Field};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Item, Menu};
 use crate::viewport::Proj;
@@ -366,10 +368,10 @@ pub(crate) fn add_from_menu(app: &mut SolveApp) {
 
 /// The first and the last section's Angle and Strength rows, while their arrows show: typed
 /// values move the arrows, dragged arrows rewrite the text. True when Enter was pressed in one.
-pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
+pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) -> bool {
     let doc = &app.session.doc;
     let mut enter = false;
-    notes(ui, d);
+    notes(host, d);
     for end in 0..2 {
         let labels = if end == 0 { ["ui.loft_start_angle", "ui.loft_start_strength"] } else { ["ui.loft_end_angle", "ui.loft_end_strength"] };
         for field in 0..2 {
@@ -409,8 +411,11 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
             };
             let label = labels.get(field).copied().unwrap_or_default();
             let hint = if field == 0 { "0 deg" } else { "1" };
-            let (pressed, _) = crate::ui_kit::checked_row(ui, label, &mut text, hint, warning.as_deref());
-            enter |= pressed;
+            let mut focused = false;
+            enter |= host.show([Field::accessory(
+                label,
+                Accessory::ValidatedExpression { label, value: &mut text, placeholder: hint, warning: warning.as_deref(), focused: &mut focused },
+            )]);
             if text != slot.0 {
                 if let Some(v) = read(&text).filter(|v| *v != current) {
                     if field == 0 {
@@ -431,26 +436,27 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
 /// picked and are not used (Undo of the pick brings them back), and why the engine left any out.
 /// Stored connectors the engine left out (a curve their section no longer has) have no dot to
 /// reset, so a button removes them (Undo brings them back).
-fn notes(ui: &mut egui::Ui, d: &mut Dialog) {
+fn notes(host: &mut impl ToolBody, d: &mut Dialog) {
     let sections = d.loft_shape.asked.as_ref().and_then(|a| a.params.get("sections")).and_then(Value::as_array).map(Vec::len);
     let stored = d.extra.get(CONNECTORS).and_then(Value::as_array).is_some_and(|l| !l.is_empty());
     if let Some(n) = sections
         && stored
         && connector_list(&d.extra, n).is_empty()
     {
-        crate::ui_kit::status_line(ui, tr!("ui.loft_connectors_unused"), crate::ui_kit::StatusTone::Warning);
+        host.show([Field::warning("unused_connectors", tr!("ui.loft_connectors_unused"))]);
     }
-    for problem in d.loft_shape.shown.iter().flat_map(|s| &s.handles.problems) {
-        crate::ui_kit::status_line(ui, problem, crate::ui_kit::StatusTone::Warning);
+    for (i, problem) in d.loft_shape.shown.iter().flat_map(|s| &s.handles.problems).enumerate() {
+        host.show([Field::warning(&format!("connector_problem_{i}"), problem)]);
     }
     if let Some(why) = &d.loft_shape.notice {
-        crate::ui_kit::status_line(ui, why, crate::ui_kit::StatusTone::Warning);
+        host.show([Field::warning("loft_notice", why)]);
     }
     let (count, lost) = unplaced(d);
     if !lost.is_empty() {
-        let response = crate::ui_kit::button(ui, tr!("ui.loft_remove_lost_connectors"), crate::ui_kit::Button::Small);
-        crate::scenario::publish_target("dialog:loft_remove_lost_connectors", response.rect);
-        if response.clicked() {
+        let mut remove = false;
+        host.show([Field::action("remove_lost_connectors", tr!("ui.loft_remove_lost_connectors"), true, &mut remove)
+            .target("dialog:loft_remove_lost_connectors")]);
+        if remove {
             let before = d.extra.clone();
             let kept: Vec<Value> =
                 connector_list(&d.extra, count).into_iter().enumerate().filter(|(i, _)| !lost.contains(i)).map(|(_, c)| c).collect();

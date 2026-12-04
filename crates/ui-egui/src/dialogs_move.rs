@@ -10,8 +10,9 @@
 //! Where no sum of angles can make a turn, the turns so far go into the move made so far and the
 //! angle starts over (`bake_turn`).
 
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
-use crate::ui_kit::{choice_row, expr_row};
+use crate::tool_form::Field;
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
@@ -66,14 +67,14 @@ pub fn inputs(mode: usize) -> Vec<SelInput> {
 
 /// The Object row (above Selection). Object follows what is picked, and choosing it turns the
 /// picks into that kind ([`switch_object`]). An edited Move feature moves bodies alone.
-pub fn object_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+pub fn object_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     if !matches!(d.kind, Kind::Move { .. }) || d.editing.is_some() {
         return;
     }
     one_kind(app, d);
     let current = object(d);
     let mut o = current;
-    choice_row(ui, "Object", "move_object", &mut o, &OBJECTS);
+    render(host, [Field::choice("move_object", "Object", &mut o, &OBJECTS)]);
     if o != current {
         switch_object(app, d, o);
     }
@@ -81,10 +82,10 @@ pub fn object_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
 
 /// The Move Type row (below Selection, above the type's own picks). Switching keeps the picks and
 /// the move made so far (`chain`), and starts the new type's values at zero.
-pub fn type_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     let Kind::Move { mode, .. } = d.kind else { return };
     let mut m = mode;
-    choice_row(ui, "Move Type", "move_type", &mut m, &TYPES);
+    render(host, [Field::choice("move_type", "Move Type", &mut m, &TYPES)]);
     if m != mode {
         switch_type(app, d, m);
     }
@@ -688,25 +689,25 @@ fn carried(d: &Dialog, moved: bool, p: Vec3) -> Vec3 {
 }
 
 /// The value rows after the inputs; true when Enter was pressed in one.
-pub fn rows(ui: &mut egui::Ui, k: &mut Kind) -> bool {
+pub fn rows(host: &mut impl ToolBody, k: &mut Kind) -> bool {
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = k else { return false };
     let mut enter = false;
     match *mode {
         FREE | TRANSLATE => {
-            enter |= expr_row(ui, "X Distance", x);
-            enter |= expr_row(ui, "Y Distance", y);
-            enter |= expr_row(ui, "Z Distance", z);
+            enter |= render(host, [Field::expr("x_distance", "X Distance", x, "")]);
+            enter |= render(host, [Field::expr("y_distance", "Y Distance", y, "")]);
+            enter |= render(host, [Field::expr("z_distance", "Z Distance", z, "")]);
             if *mode == FREE {
-                enter |= expr_row(ui, "X Angle", rx);
-                enter |= expr_row(ui, "Y Angle", ry);
-                enter |= expr_row(ui, "Z Angle", rz);
+                enter |= render(host, [Field::expr("x_angle", "X Angle", rx, "")]);
+                enter |= render(host, [Field::expr("y_angle", "Y Angle", ry, "")]);
+                enter |= render(host, [Field::expr("z_angle", "Z Angle", rz, "")]);
             }
         }
-        ROTATE => enter |= expr_row(ui, "Angle", angle),
+        ROTATE => enter |= render(host, [Field::expr("angle", "Angle", angle, "")]),
         POINT_TO_POSITION => {
-            enter |= expr_row(ui, "X", x);
-            enter |= expr_row(ui, "Y", y);
-            enter |= expr_row(ui, "Z", z);
+            enter |= render(host, [Field::expr("x", "X", x, "")]);
+            enter |= render(host, [Field::expr("y", "Y", y, "")]);
+            enter |= render(host, [Field::expr("z", "Z", z, "")]);
         }
         _ => {}
     }
@@ -1184,11 +1185,11 @@ fn kept_axis_line(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
 }
 
 /// Under Rotate's Angle row, while an edited turn keeps its own axis: says so (#17560).
-pub fn kept_axis_note(ui: &mut egui::Ui, inputs: &[SelInput], extra: &serde_json::Map<String, Value>) {
+pub fn kept_axis_note(host: &mut impl ToolBody, inputs: &[SelInput], extra: &serde_json::Map<String, Value>) {
     if kept_axis(inputs, extra).is_some() {
         let key = if extra.contains_key("about") { "dialog.move_kept_edge" } else { "dialog.move_kept_axis" };
         let text = solidcraft_ui_text::tr_by_id(key);
-        ui.add(egui::Label::new(egui::RichText::new(text).color(solidcraft_theme::Tokens::get().text_dim)).wrap());
+        render(host, [crate::tool_form::Field::hint("kept_axis", text)]);
     }
 }
 

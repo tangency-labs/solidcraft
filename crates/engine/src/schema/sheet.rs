@@ -990,6 +990,10 @@ pub struct ConvertParams {
     /// The side of the faces the material lies on: inside (default) or outside.
     #[serde(default)]
     pub direction: Option<MaterialSide>,
+    /// Keep the body as it was and make the sheet a new body beside it, so one body can be the
+    /// template for several sheets. Default: false (the body becomes the sheet).
+    #[serde(default)]
+    pub keep_body: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1821,6 +1825,9 @@ pub enum FlatPerforationPattern {
 pub struct FlatHardware {
     /// The hole feature's id (a pattern's or mirror's, for a copy).
     pub feature: u64,
+    /// Which of the feature's holes it is, from 0, as cut: a later cut that removes another of them
+    /// doesn't change it (`drawing.hardware_callout.add` names a hole by it).
+    pub copy: u32,
     /// The kind of hardware.
     pub kind: HardwareKindParam,
     /// The thread (`M3`).

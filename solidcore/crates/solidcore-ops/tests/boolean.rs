@@ -5393,6 +5393,254 @@ fn a_short_edge_joined_onto_a_body_read_coarser_is_kept() {
     }
 }
 
+/// A closed polyhedron record from its corners and its faces, each a cycle of corner indices
+/// counter-clockwise seen from outside: planar faces (each on the plane through its first
+/// corner, its second and its last), straight edges and pcurves. An edge's line runs between
+/// its two corners, but where `curve_ends` has `(corner, other, point)` the line of the edge
+/// from `corner` to `other` ends at `point` at `corner`'s end. Every tolerance is `tolerance`,
+/// but a corner's in `corner_tolerances`.
+fn polyhedron(
+    corners: &[[f64; 3]],
+    cycles: &[&[usize]],
+    tolerance: f64,
+    corner_tolerances: &[(usize, f64)],
+    curve_ends: &[(usize, usize, [f64; 3])],
+) -> Record {
+    use solidcore_record::brep::{
+        Curve as Curve3, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region,
+        Shell, Vertex, VERSION,
+    };
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit = |a: [f64; 3]| {
+        let n = det::sqrt(dot(a, a));
+        [a[0] / n, a[1] / n, a[2] / n]
+    };
+    let end_at = |c: usize, other: usize| {
+        curve_ends
+            .iter()
+            .find(|&&(a, b, _)| (a, b) == (c, other))
+            .map_or(corners[c], |&(_, _, p)| p)
+    };
+    let mut ends: Vec<(usize, usize)> = Vec::new();
+    let mut uses: Vec<Vec<EdgeUseRef>> = Vec::new();
+    let mut faces = Vec::new();
+    for (fi, cycle) in cycles.iter().enumerate() {
+        let o = corners[cycle[0]];
+        let x = unit(sub(corners[cycle[1]], o));
+        let z = unit(cross(x, sub(corners[cycle[cycle.len() - 1]], o)));
+        let y = cross(z, x);
+        let uv = |p: [f64; 3]| [dot(sub(p, o), x), dot(sub(p, o), y)];
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        let mut edges = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let b = cycle[(k + 1) % cycle.len()];
+            let (e, forward) = if let Some(e) = ends.iter().position(|&end| end == (b, a)) {
+                (e, false)
+            } else {
+                ends.push((a, b));
+                uses.push(Vec::new());
+                (ends.len() - 1, true)
+            };
+            uses[e].push(EdgeUseRef {
+                face: fi as u32,
+                r#loop: 0,
+                position: k as u32,
+                upper: !forward,
+            });
+            let (s, t) = ends[e];
+            let (ps, pt) = (uv(end_at(s, t)), uv(end_at(t, s)));
+            for p in [ps, pt] {
+                for i in 0..2 {
+                    lo[i] = lo[i].min(p[i]);
+                    hi[i] = hi[i].max(p[i]);
+                }
+            }
+            edges.push(OrientedEdge {
+                edge: e as u32,
+                forward,
+                pcurve: Curve2::Spline {
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points: vec![ps, pt],
+                },
+            });
+        }
+        faces.push(Face {
+            nurbs: None,
+            surface: Surface::Plane {
+                origin: o,
+                u_axis: x,
+                v_axis: y,
+            },
+            domain: [[lo[0], hi[0]], [lo[1], hi[1]]],
+            loops: vec![Loop::Edges { edges }],
+        });
+    }
+    // the vertices in the order the edges first reach them (the record's canonical order)
+    let corner_tolerance = |c: usize| {
+        corner_tolerances
+            .iter()
+            .find(|&&(i, _)| i == c)
+            .map(|&(_, t)| t)
+    };
+    let mut order: Vec<usize> = Vec::new();
+    let mut number = |c: usize| {
+        if let Some(i) = order.iter().position(|&o| o == c) {
+            i as u32
+        } else {
+            order.push(c);
+            order.len() as u32 - 1
+        }
+    };
+    let edges = ends
+        .iter()
+        .zip(uses)
+        .map(|(&(s, t), uses)| Edge {
+            nurbs: None,
+            curve: Curve3::Line {
+                start: end_at(s, t),
+                end: end_at(t, s),
+            },
+            interval: [0.0, 1.0],
+            vertices: [number(s), number(t)],
+            tolerance,
+            uses,
+        })
+        .collect();
+    let vertices = order
+        .iter()
+        .map(|&c| Vertex {
+            point: corners[c],
+            tolerance: corner_tolerance(c).unwrap_or(tolerance),
+        })
+        .collect();
+    Record {
+        version: VERSION,
+        tolerance,
+        regions: vec![
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+        ],
+        shells: vec![Shell::Faces {
+            faces: (0..cycles.len() as u32)
+                .map(|face| OrientedFace {
+                    face,
+                    forward: true,
+                })
+                .collect(),
+            wires: vec![],
+        }],
+        faces,
+        edges,
+        vertices,
+    }
+}
+
+/// tangency-labs/solidcraft#4102: a part whose corner is one vertex with a tolerance wider than
+/// the body's (an imported corner off its edges' ends, its gap covered, as Repair leaves one),
+/// cut against the same part built with an edge shorter than that tolerance at the corner. The
+/// tolerance says the corner's exact point lies anywhere in its ball, and the short edge lies
+/// wholly in it: one point in the result. The boolean paired the corner with both of the
+/// edge's ends and refused the merged vertex for reaching the edge's other end ("a merged
+/// vertex needs tolerance ... which reaches a vertex it does not bound"); the short edge is now
+/// squeezed into one vertex before the boolean.
+///
+/// The part is the 10 mm cube with its top front edge (y = 10, z = 10) and its right front edge
+/// (x = 10, y = 10) chamfered 1 mm: the planes y + z = 19 and x + y = 19. Its right face leans
+/// in by `t` = 1.06e-5 (x = 10 - t z), so the right face, the top chamfer and the side chamfer
+/// meet at q = (10 - t z2, 19 - z2, z2), z2 = 10 / (1 + t), 1.5e-4 from p = (10 - 10 t, 9, 10),
+/// where the right face, the top and the top chamfer meet: built, the right face has the edge
+/// p q, 1.5e-4 long, as a chamfer leaves one. The other part has one vertex at the middle of
+/// p and q, of record tolerance 4e-4 (a zone of 2e-4, twice its 7.5e-5 gaps and more), where
+/// its four edges' lines still end at p or q and its faces lie on the same planes. The two are
+/// one part within their tolerances, so each takes the other away whole.
+#[test]
+fn a_part_less_itself_with_a_short_edge_inside_its_corners_tolerance_is_empty() {
+    all_fixes();
+    let t = 1.06e-5;
+    let z2 = 10.0 / (1.0 + t);
+    let (p, q) = ([10.0 - 10.0 * t, 9.0, 10.0], [10.0 - t * z2, 19.0 - z2, z2]);
+    let mid = [
+        0.5 * (p[0] + q[0]),
+        0.5 * (p[1] + q[1]),
+        0.5 * (p[2] + q[2]),
+    ];
+    let corners = |p: [f64; 3], q: [f64; 3]| {
+        [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 9.0, 0.0],
+            [9.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0 - 10.0 * t, 0.0, 10.0],
+            p,
+            [0.0, 9.0, 10.0],
+            [9.0, 10.0, 9.0],
+            [0.0, 10.0, 9.0],
+            q,
+        ]
+    };
+    let built = polyhedron(
+        &corners(p, q),
+        &[
+            &[0, 4, 3, 2, 1],   // bottom
+            &[5, 6, 7, 8],      // top
+            &[0, 1, 6, 5],      // back
+            &[0, 5, 8, 10, 4],  // left
+            &[4, 10, 9, 3],     // front
+            &[8, 7, 11, 9, 10], // top chamfer
+            &[3, 9, 11, 2],     // side chamfer
+            &[1, 2, 11, 7, 6],  // right
+        ],
+        2e-5,
+        &[],
+        &[],
+    );
+    // the same faces with p and q one corner (7), each face's plane through corners left as built
+    let one_corner = polyhedron(
+        &corners(mid, mid),
+        &[
+            &[0, 4, 3, 2, 1],
+            &[5, 6, 7, 8],
+            &[0, 1, 6, 5],
+            &[0, 5, 8, 10, 4],
+            &[4, 10, 9, 3],
+            &[10, 8, 7, 9],
+            &[3, 9, 7, 2],
+            &[1, 2, 7, 6],
+        ],
+        2e-5,
+        &[(7, 4e-4)],
+        &[(7, 6, p), (7, 8, p), (7, 9, q), (7, 2, q)],
+    );
+    let built = Body::from_record(&built, true).unwrap().0;
+    let one_corner = Body::from_record(&one_corner, true).unwrap().0;
+    assert_eq!(built.counts().unwrap(), [8, 18, 12]);
+    assert_eq!(one_corner.counts().unwrap(), [8, 17, 11]);
+    for (name, body) in [("built", &built), ("one corner", &one_corner)] {
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name}: {}", report.text);
+    }
+    for (a, b) in [(&one_corner, &built), (&built, &one_corner)] {
+        let r = boolean(a.copy().unwrap(), b.copy().unwrap(), BooleanOp::Subtract).unwrap();
+        assert!(r.is_none(), "{:?}", r.map(|r| volume(&r)));
+    }
+}
+
 /// The lower rim of the clipped sphere has radius sqrt(10² − 6²) = 8. A bore starting
 /// in that face opens to the exterior even when its rim is only one tolerance inside.
 /// The volume alone cannot distinguish the opening from a sealed cylindrical void.
@@ -6870,6 +7118,259 @@ fn a_cylinder_just_inside_a_ball_at_its_seam_is_cut_from_it() {
     }
 }
 
+/// #19680's outline: the closed cubic spline SolidCraft fits through the eight points (chord
+/// lengths, C2 all round, closed at its first point (2, 0)), as one B-spline the way SolidCraft's
+/// profiles pass it: the Bézier pieces joined end to end, each span as long as keeps the joint C1.
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn issue_19680_outline() -> (Vec<[Vec2; 4]>, Curve) {
+    let p = [
+        (2.0, 0.0),
+        (1.51, 1.14),
+        (0.0, 1.35),
+        (-1.51, 1.14),
+        (-2.0, 0.0),
+        (-1.31, -0.986),
+        (0.0, -1.65),
+        (1.31, -0.986),
+        (2.0, 0.0),
+    ]
+    .map(|(x, y)| Vec2 { x, y });
+    let pieces = solidcore_ops::fit_projection::fit_beziers(&p, true).unwrap();
+    let (mut points, mut knots) = (Vec::<[f64; 4]>::new(), vec![0.0; 4]);
+    let (mut at, mut span) = (0.0, 1.0);
+    for (i, b) in pieces.iter().enumerate() {
+        let q = |v: Vec2| [v.x, v.y, 0.0, 1.0];
+        if i == 0 {
+            points.extend(b.iter().copied().map(q));
+            continue;
+        }
+        let (last, before) = (points[points.len() - 1], points[points.len() - 2]);
+        let ending = det::hypot(last[0] - before[0], last[1] - before[1]) / span;
+        let starting = det::hypot(b[1].x - b[0].x, b[1].y - b[0].y);
+        at += span;
+        span = starting / ending;
+        points.extend(b.iter().skip(1).copied().map(q));
+        knots.extend([at; 3]);
+    }
+    knots.extend([at + span; 4]);
+    let curve = Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    };
+    (pieces, curve)
+}
+
+/// The area inside the closed cubic Bézier `pieces` (counter-clockwise), by Green's theorem:
+/// the sum of (x y' - y x') / 2 over each piece, a quintic in its parameter, which the
+/// three-point Gauss-Legendre rule integrates exactly.
+fn bezier_loop_area(pieces: &[[Vec2; 4]]) -> f64 {
+    pieces.iter().map(|b| bezier_green(b, 0.0, 1.0)).sum()
+}
+
+/// The point and the derivative of the cubic Bézier `b` at `t`.
+fn bezier_at(b: &[Vec2; 4], t: f64) -> ([f64; 2], [f64; 2]) {
+    let s = 1.0 - t;
+    let w = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+    let dw = [
+        -3.0 * s * s,
+        3.0 * s * (s - 2.0 * t),
+        3.0 * t * (2.0 * s - t),
+        3.0 * t * t,
+    ];
+    let mut p = [0.0; 2];
+    let mut d = [0.0; 2];
+    for i in 0..4 {
+        p[0] += w[i] * b[i].x;
+        p[1] += w[i] * b[i].y;
+        d[0] += dw[i] * b[i].x;
+        d[1] += dw[i] * b[i].y;
+    }
+    (p, d)
+}
+
+/// ∫ (x y' - y x') / 2 dt over the Bézier `b` from `t0` to `t1` (three-point Gauss-Legendre,
+/// exact for the quintic integrand).
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn bezier_green(b: &[Vec2; 4], t0: f64, t1: f64) -> f64 {
+    let g = 0.6_f64.sqrt();
+    let (mid, half) = (0.5 * (t0 + t1), 0.5 * (t1 - t0));
+    [(-g, 5.0 / 9.0), (0.0, 8.0 / 9.0), (g, 5.0 / 9.0)]
+        .iter()
+        .map(|&(x, w)| {
+            let (p, d) = bezier_at(b, mid + half * x);
+            w * half * 0.5 * (p[0] * d[1] - p[1] * d[0])
+        })
+        .sum()
+}
+
+/// The parameters in [0, 1] where the cubic Bézier `b` crosses the circle of radius `r`
+/// about `c`: the sign changes of |B(t) - c|² - r² on a grid of 2^17 steps, each bisected
+/// to the last bit.
+fn bezier_circle_crossings(b: &[Vec2; 4], c: [f64; 2], r: f64) -> Vec<f64> {
+    let f = |t: f64| {
+        let (p, _) = bezier_at(b, t);
+        let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
+        dx * dx + dy * dy - r * r
+    };
+    let n = 1 << 17;
+    let mut roots = Vec::new();
+    for i in 0..n {
+        let (mut lo, mut hi) = (f64::from(i) / f64::from(n), f64::from(i + 1) / f64::from(n));
+        if f(lo).signum() == f(hi).signum() {
+            continue;
+        }
+        for _ in 0..80 {
+            let m = 0.5 * (lo + hi);
+            if f(m).signum() == f(lo).signum() {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        roots.push(0.5 * (lo + hi));
+    }
+    roots
+}
+
+/// #19680 (S8071): a 2 mm extrusion of the closed spline through (2, 0), (1.51, 1.14), ...
+/// closed at (2, 0), less a blind hole of radius 0.145 from z = 1 up through the top, its
+/// axis at x = 1.855 - d. The outline leans about 7° at (2, 0), so the hole's circle leaves
+/// the outline between y ≈ -0.0376 and y ≈ -7.7e-5 (at d = 1e-5), and passes d from the
+/// outline's seam: a wall at most d thick is left beside the seam. The line L1 where the
+/// hole's wall meets the spline wall lies 7.8e-5 from the seam (1.2e-4 at d = 1.5e-5), and
+/// the rims cross the seam at the same 7° as they cross the outline: the seam vertices
+/// took L1's ends, "One edge or two" kept L1 and the seam piece as two edges between them
+/// (the B-spline side has no proved reach, so the seam stands for L1 only within the band
+/// of both tolerances, 2e-5), and the check refused coincident edges (`SmFace` 33, 34, loop
+/// 2) from d = 5e-6 to 1.2e-5, and the merge an open loop at 1.5e-5 and 1.8e-5.
+///
+/// Closed form: the profile's area A by Green's theorem over its eight cubic pieces
+/// (9.373966815733254 mm²), and the hole's cross-section, the disc less the lens of it
+/// outside the outline, the lens bounded by the last piece between its two crossings of
+/// the circle and the circle's arc back (Green's theorem again; on the arc,
+/// (x dy - y dx) / 2 = (r² + r (cx cos φ + cy sin φ)) dφ / 2). The hole runs 1 mm deep:
+/// V = 2 A - (π r² - lens), 18.681923069639971 mm³ at d = 1e-5. The wall left between L1
+/// and the seam is under d thick and within both tolerances of the hole, so the body may
+/// take it as the hole's wall: the volume is the closed form within that wall, d times
+/// L1's distance from the seam over the 1 mm height.
+///
+/// The seam's crossings with the hole's rims are known only 2e-5 / sin 7° = 7.9e-5 along the
+/// rims, which takes L1's end into the seam's corner vertex at the top and the bottom. L1 and
+/// the seam piece are one edge only where they bound a proved strip (docs/booleans.md, the
+/// strip beside a seam). At d = 1.5e-5 the cut is still refused, by name
+/// (`Error::LoopLeftOpen`), rather than leave a sliver between two edges.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn a_hole_whose_wall_passes_a_hair_from_an_extruded_splines_seam_leaves_one_valid_body() {
+    all_fixes();
+    for d in [5e-6, 1e-5, 1.5e-5] {
+        let (part, hole, want, wall) = issue_19680_first_hole(d);
+        let cut = boolean(part, hole, BooleanOp::Subtract);
+        // at 1.5e-5 the cut is still refused, by name (the intersection loop left open across
+        // the cut), never a body with a sliver
+        if d > 1.2e-5 {
+            assert!(
+                matches!(cut, Err(Error::LoopLeftOpen(_))),
+                "{d}: {:?}",
+                cut.map(|_| ())
+            );
+            continue;
+        }
+        let cut = cut.unwrap_or_else(|e| panic!("{d}: {e}")).unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{d}");
+        let v = cut.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= wall,
+            "{d}: volume {v}, closed form {want}, wall {wall}"
+        );
+    }
+}
+
+/// #19680's part and first hole at the offset `d` (see
+/// `a_hole_whose_wall_passes_a_hair_from_an_extruded_splines_seam_leaves_one_valid_body`): the
+/// 2 mm extrusion of the issue's outline, the hole (radius 0.145, axis at x = 1.855 - d, from
+/// z = 1 up through the top), the closed form of the part less the hole,
+/// V = 2 A - (π r² - lens), and the thin wall's bound on the volume, d times L1's distance from
+/// the seam over the 1 mm height.
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn issue_19680_first_hole(d: f64) -> (Body, Body, f64, f64) {
+    let (pieces, outline) = issue_19680_outline();
+    let area = bezier_loop_area(&pieces);
+    assert!((area - 9.373966815733254).abs() < 1e-12, "{area}");
+    let r = 0.145;
+    let c = [1.855 - d, 0.0];
+    let last = pieces.last().unwrap();
+    let roots = bezier_circle_crossings(last, c, r);
+    assert_eq!(roots.len(), 2, "{d}: {roots:?}");
+    let (t1, t2) = (roots[0], roots[1]);
+    let angle = |t: f64| {
+        let (p, _) = bezier_at(last, t);
+        det::atan2(p[1] - c[1], p[0] - c[0])
+    };
+    let (phi1, phi2) = (angle(t1), angle(t2));
+    // the curve from t1 to t2, then the arc from phi2 back to phi1
+    let along_curve = bezier_green(last, t1, t2);
+    let along_arc = 0.5
+        * (r * r * (phi1 - phi2)
+            + r * (c[0] * (det::sin(phi1) - det::sin(phi2))
+                - c[1] * (det::cos(phi1) - det::cos(phi2))));
+    let lens = (along_curve + along_arc).abs();
+    let want = 2.0 * area - (PI * r * r - lens);
+    let part = extrude(
+        std::slice::from_ref(&outline),
+        [0.0, 0.0, 1.0],
+        2.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let hole = cylinder_with_seam([c[0], 0.0, 1.0], r, 1.0, 0.6131_f64.to_degrees());
+    // the thin wall: d thick at most, from the seam (2, 0) to L1, 1 mm high
+    let (l1, _) = bezier_at(last, t2);
+    let wall = d * det::hypot(2.0 - l1[0], l1[1]);
+    (part, hole, want, wall)
+}
+
+/// #19680's whole script, at the offsets the check refused with `SmFace` tests 33 and 34
+/// ("Face has Coincident Edges", "partially Coincident Edges") and loop 2: d = 5e-6, and
+/// 1e-5 as the issue drills it. After the first hole, a second one of radius 0.12 is cut
+/// 0.8 deep at the outline's centre (0, 0), from z = 1.2 up through the top, 1.6 mm from the
+/// first and well inside the outline (it reaches y = 1.35 and -1.65). Both cuts give one valid
+/// solid. The second hole takes its whole cylinder, π 0.12² 0.8 = 0.0361911473: V = 2 A -
+/// (π 0.145² - lens) - π 0.12² 0.8, 18.645731922 mm³ at d = 1e-5, within the first hole's thin
+/// wall as before.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn issue_19680s_second_hole_is_cut_beside_the_first_holes_thin_wall() {
+    all_fixes();
+    for d in [5e-6, 1e-5] {
+        let (part, hole, first, wall) = issue_19680_first_hole(d);
+        let want = first - PI * 0.12 * 0.12 * 0.8;
+        if (d - 1e-5).abs() < 1e-12 {
+            assert!((want - 18.645731922).abs() < 1e-8, "{want}");
+        }
+        let cut = boolean(part, hole, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{d}: {e}"))
+            .unwrap();
+        let second = cylinder_with_seam([0.0, 0.0, 1.2], 0.12, 0.8, 0.0);
+        let cut = boolean(cut, second, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{d}, the second hole: {e}"))
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{d}");
+        let v = cut.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= wall,
+            "{d}: volume {v}, closed form {want}, wall {wall}"
+        );
+    }
+}
+
 /// #22596: countersinks cut one by one into a plate far from the origin. Each boolean there
 /// moves both operands to the origin and back, and each move bounds every trim of the plate
 /// again (`cover_moved_trims`): the rims of every earlier countersink's cone were bisected
@@ -7225,4 +7726,175 @@ fn a_ball_ended_hole_cutting_a_hair_across_a_circular_edge_cuts_like_the_touch()
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// #19680, as the hole command drills it (`a_hole_a_hair_inside_a_spline_extrusions_edge_is_cut`
+/// in SolidCraft's hole tests): the same outline and hole, the hole's wall `w` = 4e-5 down to 0
+/// inside the outline's seam point (2, 0), its tool running on 0.1 above the top face. At
+/// w = 1e-5 its wall meets the spline wall in a line L1 7.8e-5 from the seam, and the whole
+/// seam line lies within the band of both tolerances (2e-5) of the hole's wall: the strip of
+/// spline wall between L1 and the seam lies within that band of the hole's wall, the two
+/// walls proved to cross at about 7° along L1 by their normal cones (the extrusion's from its
+/// generator's tangent cones). The seam and L1 bound that proved strip, so the seam stands
+/// for L1 within the strip's width (docs/booleans.md, "Seams and poles").
+///
+/// Closed form as in
+/// `a_hole_whose_wall_passes_a_hair_from_an_extruded_splines_seam_leaves_one_valid_body`
+/// (Green's theorem over the outline's cubic pieces and the lens): V = 2 A - (π r² - lens),
+/// the hole 1 mm deep (the tool's run-on above the top takes nothing), within the wall
+/// left between L1 and the seam (w times L1's distance from the seam over the 1 mm height)
+/// and the integration's own 1e-9.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn a_hole_run_on_above_the_top_a_hair_inside_an_extruded_splines_seam_is_cut() {
+    all_fixes();
+    let (pieces, outline) = issue_19680_outline();
+    let area = bezier_loop_area(&pieces);
+    let r = 0.145;
+    let mut last = f64::NEG_INFINITY;
+    for w in [4e-5, 3e-5, 2e-5, 1e-5, 0.0] {
+        let c = [2.0 - w - r, 0.0];
+        let last_piece = pieces.last().unwrap();
+        let roots = bezier_circle_crossings(last_piece, c, r);
+        assert_eq!(roots.len(), 2, "{w}: {roots:?}");
+        let (t1, t2) = (roots[0], roots[1]);
+        let angle = |t: f64| {
+            let (p, _) = bezier_at(last_piece, t);
+            det::atan2(p[1] - c[1], p[0] - c[0])
+        };
+        let (phi1, phi2) = (angle(t1), angle(t2));
+        let along_curve = bezier_green(last_piece, t1, t2);
+        let along_arc = 0.5
+            * (r * r * (phi1 - phi2)
+                + r * (c[0] * (det::sin(phi1) - det::sin(phi2))
+                    - c[1] * (det::cos(phi1) - det::cos(phi2))));
+        let lens = (along_curve + along_arc).abs();
+        let want = 2.0 * area - (PI * r * r - lens);
+        let part = extrude(
+            std::slice::from_ref(&outline),
+            [0.0, 0.0, 1.0],
+            2.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        // the hole command's tool: its circle (seam at 0.613 rad) extruded from the hole's
+        // depth to 0.1 above the top
+        let (s, co) = det::sin_cos(0.613);
+        let circle = Curve::Arc {
+            center: [c[0], 0.0, 1.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [co, s, 0.0],
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        };
+        let hole = extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            1.1,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        // as the design keeps them: each body read back from its record (the spline wall a
+        // B-spline net, linear along the extrusion)
+        let stored = |b: Body| {
+            Body::from_record(&b.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        };
+        let (part, hole) = (stored(part), stored(hole));
+        let cut = boolean(part, hole, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{w}: {e}"))
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{w}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{w}");
+        let (l1, _) = bezier_at(last_piece, t2);
+        let wall = w * det::hypot(2.0 - l1[0], l1[1]) + 1e-9;
+        let v = cut.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= wall,
+            "{w}: volume {v}, closed form {want}, wall {wall}"
+        );
+        // moved out, more of the bore lies past the outline: the body keeps more
+        assert!(v > last || last.is_infinite(), "{w}: {v} after {last}");
+        last = v;
+    }
+}
+
+/// Booleans of a part 0.0015 across whose faces are a hundredth of it apart
+/// (tangency-labs/solidcore#3528, brep-bench tangent/small-*): the operands are read at the
+/// zone tolerance of their size (1e-7), so the 1.5e-5 slab is kept. Closed forms: the cube
+/// s = 0.0015 and its copy raised h = s / 100 leave the slab s^2 h, area 2 s^2 + 4 s h, cut;
+/// s^2 (s - h) and 2 s^2 + 4 s (s - h) in common; s^2 (s + h) and 2 s^2 + 4 s (s + h) united.
+/// The cylinder r = s / 2 raised h has the common pi r^2 (s - h), area 2 pi r^2 + 2 pi r (s - h).
+#[test]
+fn a_part_a_thousandth_across_keeps_features_a_hundredth_of_it_apart() {
+    let s = 0.0015;
+    let h = s / 100.0;
+    let cube = || make_box([0.0; 3], [s; 3]).unwrap();
+    let raised = || make_box([0.0, 0.0, h], [s; 3]).unwrap();
+    let rel = |got: f64, want: f64| (got - want).abs() <= 1e-9 * want;
+    let mut failures = Vec::new();
+    let mut expect = |what: &str, b: Option<Body>, v: f64, a: f64| match b {
+        Some(b) => {
+            let (gv, ga) = (b.volume(1e-10).unwrap(), b.area(1e-10).unwrap());
+            if !rel(gv, v) || !rel(ga, a) {
+                failures.push(format!("{what}: V {gv:e} A {ga:e}, want {v:e} {a:e}"));
+            }
+            if !b.check(CheckLevel::All).unwrap().is_valid() {
+                failures.push(format!("{what}: not valid"));
+            }
+        }
+        None => failures.push(format!("{what}: empty, want V {v:e}")),
+    };
+    expect(
+        "cut",
+        boolean(cube(), raised(), BooleanOp::Subtract).unwrap(),
+        s * s * h,
+        2.0 * s * s + 4.0 * s * h,
+    );
+    expect(
+        "common",
+        boolean(cube(), raised(), BooleanOp::Intersect).unwrap(),
+        s * s * (s - h),
+        2.0 * s * s + 4.0 * s * (s - h),
+    );
+    expect(
+        "union",
+        boolean(cube(), raised(), BooleanOp::Union).unwrap(),
+        s * s * (s + h),
+        2.0 * s * s + 4.0 * s * (s + h),
+    );
+    let r = s / 2.0;
+    let cylinder = |z: f64| solidcore_ops::make_cylinder([0.0, 0.0, z], r, s).unwrap();
+    expect(
+        "cylinder common",
+        boolean(cylinder(0.0), cylinder(h), BooleanOp::Intersect).unwrap(),
+        PI * r * r * (s - h),
+        2.0 * PI * r * r + 2.0 * PI * r * (s - h),
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The same cut a thousand times larger is of normal size: its operands keep the default
+/// tolerance (the size rule of #3528 leaves parts 0.5 across and larger as they were).
+#[test]
+fn the_size_rule_leaves_a_part_of_normal_size_at_the_default_tolerance() {
+    let s = 1.5;
+    let h = s / 100.0;
+    let b = boolean(
+        make_box([0.0; 3], [s; 3]).unwrap(),
+        make_box([0.0, 0.0, h], [s; 3]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let (record, _) = b.to_record().unwrap();
+    assert_eq!(record.tolerance, 2e-5);
+    assert!(((b.volume(1e-10).unwrap()) - s * s * h).abs() <= 1e-12);
 }

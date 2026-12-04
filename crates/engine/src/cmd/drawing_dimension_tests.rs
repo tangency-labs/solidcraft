@@ -829,6 +829,47 @@ fn a_set_edit_is_counted_before_any_target_is_looked_up() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// A hole whose rims are two half circles each, with no seam edge in the file
+/// (`tests/step-regressions/block_hole_two_half_arc_rims.step`, and `..._reversed.step`, whose top
+/// rim runs the other way round so that both its halves start at x = 25). Import gives the wall a
+/// seam at x = 35, so the rim vertex there has three edges; the one at x = 25 has only its two half
+/// circles, which meet at both vertices, so their names alone find two corners. Picked as a point,
+/// the vertex at 25 is saved with which end of its first edge it is, whichever way the edges run,
+/// and both read as they are: 25 and 35 from the block's left side. A corner that its edges find
+/// alone (the vertex at 35, the block's corner) saves no end.
+#[test]
+fn a_corner_where_two_half_circles_meet_at_both_ends_reads_the_end_picked() {
+    let files = [
+        ("forward", include_str!("../../../../tests/step-regressions/block_hole_two_half_arc_rims.step")),
+        ("reversed", include_str!("../../../../tests/step-regressions/block_hole_two_half_arc_rims_reversed.step")),
+    ];
+    for (which, text) in files {
+        let dir = std::env::temp_dir().join(format!("solidcraft-half-arcs-{which}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = dir.join("block.step");
+        std::fs::write(&step, text).unwrap();
+        let mut s = Session::default();
+        let ins = run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
+        let import = ins["feature"].as_u64().unwrap();
+        s.model.result(import).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut s, view) = drawn_from_the_front(s);
+        let set = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [[25, 20, 20], [35, 20, 20]], "direction": "horizontal"}}));
+        let texts: Vec<&str> = set["members"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str()).collect();
+        assert_eq!((set["status"].as_str(), texts), (Some("ok"), vec!["25.00", "35.00"]), "{which}: {set}");
+        let ordinate = &set["record"]["kind"]["ordinate"];
+        let (near, far) = (&ordinate["targets"][0], &ordinate["targets"][1]);
+        let edges = |t: &Value| t["edges"].as_array().map_or(0, Vec::len);
+        let end = near["end_of_first"].as_str();
+        assert_eq!(edges(near), 2, "{which}: {set}");
+        assert!(matches!(end, Some("start" | "end")), "{which}: {set}");
+        assert_eq!((edges(far), far.get("end_of_first")), (3, None), "{which}: {set}");
+        assert!(ordinate["origin"].get("end_of_first").is_none(), "{which}: {set}");
+        let again = run(&mut s, INSPECT, json!({"dimension": set["dimension"]}));
+        assert_eq!(again["status"].as_str(), Some("ok"), "{which}: {again}");
+    }
+}
+
 /// An ordinate set from the box's bottom front corner to the box's top corner over it and holes at
 /// x = 10, 30 and 60 (z = 15), read horizontally: 0, 10, 30 and 60, in target order, its value the
 /// farthest, below the box as a chain from the origin to its last target would be. A target in line with its origin reads 0, as the origin shows. It follows a model
@@ -1896,8 +1937,14 @@ fn an_edge_whose_name_is_past_512_bytes_is_dimensioned_and_found_again_after_reo
 #[test]
 fn each_slot_reaches_its_own_reference() {
     let edge = |name: &str| ModelEdge { body: "Box".into(), origin_feature: 1, name: format!("edge {name}"), path: Vec::new() };
-    let point =
-        |name: &str| ModelPoint { body: "Box".into(), origin_feature: 1, edges: vec![format!("corner {name}")], centre: false, path: Vec::new() };
+    let point = |name: &str| ModelPoint {
+        body: "Box".into(),
+        origin_feature: 1,
+        edges: vec![format!("corner {name}")],
+        centre: false,
+        end_of_first: None,
+        path: Vec::new(),
+    };
     let face = |name: &str| ModelFace { body: "Box".into(), origin_feature: 1, name: format!("face {name}"), path: Vec::new() };
     let side = |name: &str| Silhouette { face: face(name), side: solidcraft_doc::drawing::measure::SilhouetteSide::Far };
     let (direction, reading) = (LinearDirection::Aligned, Reading::Projected);
@@ -2924,17 +2971,16 @@ fn add_and_repair_answer_with_the_layout_inspect_gives() {
 }
 
 /// A layout follows the drawing's units in its text alone: the top front edge's length in an inch
-/// drawing reads "3.1496" (80 / 25.4; an inch length shows at least three decimals, four when the
-/// fourth counts, whatever the record's decimals: `display_units::length_precision`), with the lines
-/// and arrows it has in millimetres, and each box as wide as its own text measures over the same
-/// middle (x 200).
+/// drawing reads "3.15" (80 / 25.4 = 3.1496062992125986, and a new dimension's 2 decimals round
+/// that), with the lines and arrows it has in millimetres, and each box as wide as its own text
+/// measures over the same middle (x 200).
 #[test]
 fn a_layout_follows_the_drawings_units() {
     let (mut s, view) = front_view();
     let mm = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
     run(&mut s, "drawing.set", json!({"units": "in"}));
     let inches = run(&mut s, INSPECT, json!({"dimension": mm["dimension"]}));
-    assert_eq!(inches["text"], json!("3.1496"), "{inches}");
+    assert_eq!(inches["text"], json!("3.15"), "{inches}");
     for key in ["extension_lines", "dimension_lines"] {
         assert_eq!(layout_lines(&inches, key), layout_lines(&mm, key), "{key}");
     }
@@ -2944,10 +2990,31 @@ fn a_layout_follows_the_drawings_units() {
         let corners = &layout_boxes(reply)[0];
         (corners[1].x - corners[0].x, (corners[0].x + corners[1].x) * 0.5)
     };
-    for (reply, text) in [(&inches, "3.1496"), (&mm, "80.00")] {
+    for (reply, text) in [(&inches, "3.15"), (&mm, "80.00")] {
         let (width, middle) = across(reply);
         assert!((width - measured(text)).abs() < 1e-9 && (middle - 200.0).abs() < 1e-9, "{text}: {reply}");
     }
+}
+
+/// An inch drawing honours the decimals a dimension asks for (#25623). A box 38.1 mm long is 1.5 in
+/// (38.1 / 25.4 = 1.5000000000000002). With 0, 1, 2 and 3 decimals its length reads "2", "1.5",
+/// "1.50" and "1.500". The same length in millimetres reads "38" and "38.1" at 0 and 1 decimals.
+#[test]
+fn an_inch_dimension_shows_the_decimals_it_asks_for() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 38.1, "width": 10, "height": 10, "body_name": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    let view_id = ids::encode(view);
+    let kind = json!({"length": {"edge": [19.05, 0, 10]}});
+    for (decimals, text) in [(0, "2"), (1, "1.5"), (2, "1.50"), (3, "1.500")] {
+        let added = run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": decimals}));
+        reads(&added, 38.1, text);
+        assert_eq!(added["record"]["decimals"], json!(decimals), "{added}");
+    }
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    reads(&run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": 0})), 38.1, "38");
+    reads(&run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": 1})), 38.1, "38.1");
 }
 
 /// In a deferred drawing the layout reads the model as it is now, as `value` and `text` do, while the

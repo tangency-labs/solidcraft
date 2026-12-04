@@ -699,6 +699,24 @@ fn an_unchanged_snapped_chamfer_drag_takes_focus_from_the_other_distance() {
     }
 }
 
+/// Frames until the fillet window's preview has settled after a drag: no preview running, and
+/// the radius and the size the preview names as the largest that fits unchanged by one more frame.
+/// A refused preview can name a larger size than the next one does, and a slow worker only answers
+/// a frame later, so one frame after the drag may show an earlier answer. Bounded, so a preview
+/// that never settles fails the test instead of hanging it.
+fn settle_blend_preview(h: &mut Harness) {
+    let mut last = None;
+    for _ in 0..60 {
+        h.frames_after_preview(1);
+        let now = (value(h).to_bits(), h.app.preview.largest_fit().and_then(solidcraft_engine::kernel::BlendFit::length_mm).map(f64::to_bits));
+        if !h.app.preview.busy && last == Some(now) {
+            return;
+        }
+        last = Some(now);
+    }
+    panic!("the preview did not settle: {} mm, {:?}", value(h), h.app.preview.error);
+}
+
 /// #18722: a fillet's radius arrow dragged far past what the faces beside its edge allow stops at
 /// the largest radius that fits, as the preview's refusal names it, not at the size under the
 /// pointer. The first drag comes back to it once the preview names it; a later drag stops there
@@ -718,12 +736,7 @@ fn a_fillet_arrow_dragged_past_the_largest_radius_that_fits_stops_there() {
     // box.
     let far = at + dir * 1000.0;
     h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [far.x, far.y, far.z]}], "ctrl": true})).unwrap();
-    for _ in 0..40 {
-        h.frames_after_preview(1);
-        if value(&h) < 900.0 {
-            break;
-        }
-    }
+    settle_blend_preview(&mut h);
     let Some(fit) = h.app.preview.largest_fit().and_then(solidcraft_engine::kernel::BlendFit::length_mm) else {
         panic!("the preview names the largest radius that fits: {} mm, {:?}", value(&h), h.app.preview.error)
     };

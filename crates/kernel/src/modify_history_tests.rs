@@ -391,6 +391,46 @@ fn offset_an_annular_end_near_either_circular_rim() {
     }
 }
 
+/// #21721's ring: circles of 100 and 50 mm, extruded `h`.
+fn thin_ring(h: f64) -> Body {
+    let region = Region2 { outer: Loop2::circle(Vec2::ZERO, 50.0), holes: vec![Loop2::circle(Vec2::ZERO, 25.0)] };
+    extrude(&Plane::XY, &[region], 0.0, h).unwrap().pop().unwrap()
+}
+
+#[test]
+fn offsetting_the_outer_wall_of_a_thin_ring_moves_the_wall_and_not_the_bottom() {
+    let (pi, d) = (std::f64::consts::PI, 0.45);
+    for h in [0.1, 0.2, 1.0] {
+        let ring = thin_ring(h);
+        let (outer, bore) = (Vec3::new(50.0, 0.0, h / 2.0), Vec3::new(-25.0, 0.0, h / 2.0));
+        let r = crate::offset_faces(&ring, &[outer], d).unwrap();
+        let want = pi * ((50.0 + d).powi(2) - 25.0f64.powi(2)) * h;
+        assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}: {} vs {want}", volume(&r));
+        assert!(r.face_at_point(Vec3::new(50.0 + d, 0.0, h / 2.0)).unwrap().is_some(), "h {h}: the outer wall did not move");
+        let r = crate::offset_faces(&ring, &[outer, bore], d).unwrap();
+        let want = pi * ((50.0 + d).powi(2) - (25.0 - d).powi(2)) * h;
+        assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}, both walls: {} vs {want}", volume(&r));
+    }
+}
+
+#[test]
+fn shell_and_draft_on_a_thin_ring_take_the_outer_wall_and_not_the_bottom() {
+    let (pi, h) = (std::f64::consts::PI, 0.1);
+    let ring = thin_ring(h);
+    let outer = Vec3::new(50.0, 0.0, h / 2.0);
+    // Open at the outer wall, the skins of the top, bottom and bore are left, joined at the bore.
+    let t = 0.02;
+    let r = crate::shell(&ring, &[outer], t).unwrap();
+    let want = pi * (50.0f64.powi(2) - 25.0f64.powi(2)) * h - pi * (50.0f64.powi(2) - (25.0 + t).powi(2)) * (h - 2.0 * t);
+    assert!((volume(&r) - want).abs() < want * 1e-6, "shell: {} vs {want}", volume(&r));
+    // The outer wall leans in to radius 50 - h tan 5 deg at the top: a frustum less the bore.
+    let a = 5f64.to_radians();
+    let r = crate::draft(&ring, &[outer], &Plane::XY, Vec3::Z, a).unwrap();
+    let top = 50.0 - h * a.tan();
+    let want = pi * h * (2500.0 + 50.0 * top + top * top) / 3.0 - pi * 625.0 * h;
+    assert!((volume(&r) - want).abs() < want * 1e-6, "draft: {} vs {want}", volume(&r));
+}
+
 #[test]
 fn split_a_face() {
     let b = cube();
@@ -495,8 +535,14 @@ fn thicken_offsets_the_surface() {
     let m = both.mesh(&crate::MeshTolerance::chord(TOL)).unwrap();
     let (lo, hi) = m.positions.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)));
     assert!((lo + 1.0).abs() < 1e-9 && (hi - 1.0).abs() < 1e-9, "z {lo}..{hi}");
-    let h = verified(&both, &s, reach(1.0));
-    assert_eq!(with(h, &[FaceOrigin::Offset { operand: 0, face: 0 }]).len(), 2, "{h:?}");
+    // Half each way: the skin in front is the face's offset, the one behind the face itself,
+    // moved half the thickness, so the two skins have names of their own (#16784).
+    let h = checked(&both, &[&s], Reach { made: 1.0, moved: 1.0 + 1e-6 }, &|_| false);
+    assert_eq!(with(h, &[FaceOrigin::Offset { operand: 0, face: 0 }]).len(), 1, "{h:?}");
+    assert_eq!(with(h, &[face(0)]).len(), 1, "{h:?}");
+    let front = h.faces.iter().position(|f| f.origins[..] == [FaceOrigin::Offset { operand: 0, face: 0 }]).unwrap();
+    let front_z = m.triangles.iter().zip(&m.tri_face).find(|(_, f)| **f as usize == front).and_then(|(t, _)| m.tri(t)).map(|[a, ..]| a.z).unwrap();
+    assert!((front_z - 1.0).abs() < 1e-9, "the offset skin is the one along the normal: {front_z}");
     assert_eq!(blends(h).len(), 4, "{h:?}");
     let against = crate::thicken(&s, -2.0, false).unwrap();
     assert!((volume(&against) - 200.0).abs() < 1e-6);
@@ -666,7 +712,7 @@ mod smlib {
         assert_eq!(walls.len(), 3);
         assert!(walls.iter().all(|w| *w < 0.8 && *w > 0.0), "{walls:?}");
         assert!(thinner_walls(2.0, None).iter().all(|w| *w <= 1.0));
-        let folds = SmError::WallFolds { largest: Some(0.8) };
+        let folds = SmError::WallFolds { largest: Some(0.8), at: None };
         let first = || crate::KernelError::Invalid("fold".into());
         // The 0.95 wall fails, the 0.75 wall builds: that is the one named.
         let e = thinner_shell_hint(2.0, &folds, first(), |w| w < 0.8 * 0.8).to_string();
@@ -682,7 +728,7 @@ mod smlib {
     fn a_folding_shell_no_thinner_wall_fixes_says_so_in_its_words() {
         use crate::offset_backend::thinner_shell_hint;
         use solidcraft_smlib::Error as SmError;
-        let folds = SmError::WallFolds { largest: None };
+        let folds = SmError::WallFolds { largest: None, at: None };
         let e = thinner_shell_hint(1.5875, &folds, crate::KernelError::Invalid("fold".into()), |_| false);
         assert_eq!(
             e,
@@ -693,6 +739,22 @@ mod smlib {
                     .into()
             )
         );
+    }
+
+    /// A wall refused for folding says where the fold is proved and the largest wall that works
+    /// on that side; one that rounds to 0 mm says that no wall works on that side, because the
+    /// face comes to a crease there, rather than naming a 0 mm wall.
+    #[test]
+    fn a_folding_wall_names_where_it_folds_and_a_crease_as_a_crease() {
+        let folds = |largest, at| crate::KernelError::WallFolds { op: "thicken".into(), largest, at }.to_string();
+        assert_eq!(
+            folds(Some(0.25), Some([1.0, -2.5, 3.0])),
+            "invalid input: thicken: the wall is thicker than the face curves at (1, -2.5, 3), so the face's offset would fold there; the largest wall that works on that side is 0.25 mm"
+        );
+        let crease = folds(Some(1e-9), Some([1.0, 2.0, 3.0]));
+        assert!(crease.contains("comes to a sharp crease or point at (1, 2, 3)") && crease.contains("at any wall on that side"), "{crease}");
+        assert!(!crease.contains("largest wall"), "{crease}");
+        assert_eq!(folds(None, None), "invalid input: thicken: the wall is thicker than a face curves, so the face's offset would fold there");
     }
 
     /// A shell the kernel refuses for any other reason than a fold (a result that is not a solid,
