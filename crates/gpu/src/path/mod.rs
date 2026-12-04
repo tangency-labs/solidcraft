@@ -2113,7 +2113,12 @@ impl ImageWork for Task {
                 // sample advances only after every tile and Fresnel stratum of
                 // the pass. Readback cannot observe a partially updated film.
                 self.encoding_preview = true;
-                let linear = self.resolve_output(self.read_checkpoint()?)?;
+                let linear = if self.denoised_replaces_film() {
+                    self.validate_failures(None)?;
+                    Vec::new()
+                } else {
+                    self.resolve_output(self.read_checkpoint()?)?
+                };
                 return self.finish_output(linear);
             }
             return Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: u64::from(self.sample), total: u64::from(self.target_samples()) }));
@@ -2143,7 +2148,12 @@ impl ImageWork for Task {
             self.exr = Some(bytes);
             pixels
         } else {
-            let pixels = self.resolve_output(self.read_linear()?)?;
+            let pixels = if self.denoised_replaces_film() && !self.options.linear_exr {
+                self.validate_failures(None)?;
+                Vec::new()
+            } else {
+                self.resolve_output(self.read_linear()?)?
+            };
             if self.options.linear_exr {
                 self.exr_work = Some(solidcraft_render::job::linear_exr::ExrTask::new(
                     self.output_request.width,
@@ -2159,6 +2169,13 @@ impl ImageWork for Task {
     }
 }
 impl Task {
+    /// A denoised image is read back only once, from the filter output, which validates it. The raw
+    /// film then needs no readback of its own: every sample is checked shader-side (`failures`),
+    /// and the failure words are still validated. An adaptive film or a raw EXR master needs it.
+    fn denoised_replaces_film(&self) -> bool {
+        self.options.denoise && self.denoiser.is_some() && self.options.adaptive.is_none()
+    }
+
     fn resolve_output(&self, linear: Vec<[f32; 4]>) -> Result<Vec<[f32; 4]>> {
         if self.options.supersampling == 1 {
             return Ok(linear);
