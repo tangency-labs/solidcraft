@@ -1908,7 +1908,7 @@ fn an_edit_shows_the_corner_settings_and_overrides() {
 /// default one the card scrolls, and its OK and Cancel lie over the last rows.
 fn tall_harness() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
-    h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+    h.call("ui.resize", json!({"width": 1600, "height": 1600}));
     h.app.home.open = false;
     h
 }
