@@ -121,9 +121,18 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
             1.0,
         );
         let label = solidcraft_ui_text::tr_command(&item.id, &item.label);
-        let mut job = egui::text::LayoutJob::simple(label.to_string(), FontId::proportional(t.font_small), ink, 74.0);
-        job.wrap.max_rows = 2;
-        let galley = painter.layout_job(job);
+        let layout = |scale| {
+            let mut job = egui::text::LayoutJob::simple(label.to_string(), FontId::proportional(t.font_small * scale), ink, 74.0);
+            job.wrap.max_rows = 2;
+            painter.layout_job(job)
+        };
+        let mut galley = layout(1.0);
+        for scale in [0.95, 0.9, 0.85, 0.8] {
+            if !galley.elided {
+                break;
+            }
+            galley = layout(scale);
+        }
         painter.galley(at + vec2(-galley.size().x / 2.0, t.space_10), galley, ink);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
         if lit && ui.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| contains(k, p - center))) {
@@ -157,23 +166,24 @@ mod tests {
 
     #[test]
     fn long_radial_labels_wrap_without_losing_the_action_name() {
-        let ctx = egui::Context::default();
-        let label = "Transform selection";
-        let item = Item::action("test.radial_transform", label, "");
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            radial_menu(ui, egui::pos2(300.0, 300.0), std::slice::from_ref(&item), None);
-        });
-        let text = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => Some(text),
-                _ => None,
-            })
-            .expect("the wheel draws the action name");
-        assert_eq!(text.galley.rows.len(), 2, "long action names use the second line");
-        assert!(!text.galley.elided, "the complete action name remains visible");
-        assert!(text.galley.size().x <= 74.5);
+        for label in ["Transform selection", "Repeat Transform Face"] {
+            let ctx = egui::Context::default();
+            let item = Item::action("test.radial_transform", label, "");
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                radial_menu(ui, egui::pos2(300.0, 300.0), std::slice::from_ref(&item), None);
+            });
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                    _ => None,
+                })
+                .expect("the wheel draws the action name");
+            assert_eq!(text.galley.rows.len(), 2, "long action names use the second line");
+            assert!(!text.galley.elided, "the complete action name remains visible: {label}");
+            assert!(text.galley.size().x <= 74.5);
+        }
     }
 
     #[test]
