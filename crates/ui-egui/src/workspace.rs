@@ -885,13 +885,13 @@ pub const SECTIONS: &[Section] = &[
     Section {
         tab: "INSPECT",
         panel: "CHECK",
-        promoted: 5,
+        promoted: 4,
         ids: &[
             "inspect.interference",
             "inspect.draft",
-            "inspect.overhang",
             "inspect.accessibility",
             "contact.check",
+            "inspect.overhang",
             "inspect.compare",
             "inspect.socket_reach",
             "inspect.thickness",
