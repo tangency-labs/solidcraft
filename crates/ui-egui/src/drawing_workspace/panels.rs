@@ -3,6 +3,7 @@ use solidcraft_engine::doc::drawing::view::SetBy;
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
+    length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
     table::{Kind, MassFormat, PartsList},
 };
@@ -1145,6 +1146,7 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_form(ui, t.form_label_width + t.space_24, |ui| {
             sheet_notice(app, ui, &drawing, sheet);
             sheet_fields(app, ui, sheet);
+            length_format_fields(app, ui, &drawing);
 
             next_sheet_section(ui, "ui.drawing_panel.screen");
             ui_kit::row(ui, tr!("ui.sheet_page.colour"), |ui| crate::drawing_sheet_page::colour_choice(app, ui));
@@ -1163,6 +1165,51 @@ fn next_sheet_section(ui: &mut egui::Ui, key: &'static str) {
 fn settings_note(ui: &mut egui::Ui, key: &'static str) {
     let t = Tokens::get();
     ui.add(egui::Label::new(egui::RichText::new(tr(key)).size(t.font_small).color(t.form_dim)).wrap());
+}
+
+/// How the drawing's dimensions write a length: a decimal, or fractional inches rounded to a chosen
+/// fraction. The drawing's own setting, not the sheet's: `drawing.set`, one undo step.
+fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
+    next_sheet_section(ui, "ui.drawing_panel.dimension_numbers");
+    let denominator = match drawing.length_format {
+        LengthFormat::FractionalInch { denominator } => Some(denominator),
+        LengthFormat::Decimal => None,
+    };
+    let mut fractional = usize::from(denominator.is_some());
+    let changed = ui_kit::row(ui, tr!("ui.drawing_panel.length_format"), |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut fractional,
+            &[tr!("ui.drawing_panel.length_decimal"), tr!("ui.drawing_panel.length_fraction")],
+            ui_kit::Segments { workspace_accent: true, ..Default::default() },
+        )
+    });
+    if changed {
+        change_drawing(app, "length_format", json!(if fractional == 0 { "decimal" } else { "fractional_inch" }));
+    }
+    if let Some(denominator) = denominator {
+        let labels: Vec<String> = DENOMINATORS.iter().map(|d| format!("1/{d}")).collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let current =
+            DENOMINATORS.iter().position(|d| *d == denominator).or_else(|| DENOMINATORS.iter().position(|d| *d == DEFAULT_DENOMINATOR)).unwrap_or(0);
+        let mut chosen = current;
+        ui_kit::choice_row(ui, tr!("ui.drawing_panel.fraction_round"), "drawing:settings:fraction", &mut chosen, &labels);
+        if chosen != current {
+            if let Some(next) = DENOMINATORS.get(chosen) {
+                change_drawing(app, "fraction_denominator", json!(next));
+            }
+        }
+    }
+    settings_note(ui, "ui.drawing_settings.length_format_help");
+}
+
+/// One setting of the open drawing, by `drawing.set`: an error is the status line's.
+fn change_drawing(app: &mut SolveApp, key: &str, value: Value) {
+    let mut params = json!({});
+    params[key] = value;
+    if let Err(error) = app.run("drawing.set", params) {
+        app.set_status(error, true);
+    }
 }
 
 fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
