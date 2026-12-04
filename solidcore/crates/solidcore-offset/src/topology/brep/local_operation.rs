@@ -5016,7 +5016,7 @@ mod tests {
             .evaluate_point(&k, face_domain.evaluate(0.0, 0.5))
             .unwrap();
         let along = Vec3::new(seam.x, seam.y, 0.0).unitize().unwrap();
-        let (sin, cos) = (crate::math::det::sin(1e-4), crate::math::det::cos(1e-4));
+        let (sin, cos) = (det::sin(1e-4), det::cos(1e-4));
         // a turn by 1e-4 about `along`, through the apex: `x ↦ apex + R (x − apex)`
         let turn = |v: Vec3| {
             along * along.dot(v) + (v - along * along.dot(v)) * cos + along.cross(v) * sin
