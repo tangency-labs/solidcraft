@@ -1019,6 +1019,12 @@ impl ChatBackend for ApiBackend {
             h.shutdown(wait);
         }
     }
+
+    fn shutdown_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cmds = None;
+        self.mcp.take().and_then(|h| h.shutdown_async())
+    }
 }
 
 impl Drop for ApiBackend {

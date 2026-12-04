@@ -2807,6 +2807,25 @@ pub(crate) fn disconnect_background_chats(app: &mut SolveApp, wait: bool) {
     }
 }
 
+/// Begin shutting down every hidden conversation concurrently and return join handles to wait on
+/// during app exit (#25422).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn disconnect_background_chats_async(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    if let Some(chat) = app.docs.parked_agent_chat.as_mut()
+        && let Some(handle) = chat.disconnect_document_async(&mut app.session)
+    {
+        handles.push(handle);
+    }
+    for slot in app.docs.background_mut() {
+        if let Some(handle) = slot.agent_chat.disconnect_document_async(&mut slot.session) {
+            handles.push(handle);
+        }
+        slot.jobs.chat_jobs.cancel_all();
+    }
+    handles
+}
+
 /// Stop only the hidden conversations whose endpoint permission was revoked.
 pub(crate) fn disconnect_background_endpoint(app: &mut SolveApp, id: &str) {
     if let Some(chat) = app.docs.parked_agent_chat.as_mut() {

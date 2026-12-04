@@ -10783,3 +10783,71 @@ fn external_mcp_doc_open_and_document_activate_keep_busy_assistant_turn_alive() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shutdown_stops_all_tab_agents_in_parallel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct ParallelState {
+        in_flight: Mutex<usize>,
+        cv: Condvar,
+        expected: usize,
+        saw_parallel: AtomicBool,
+    }
+
+    struct ParallelBackend {
+        state: Arc<ParallelState>,
+    }
+
+    impl ChatBackend for ParallelBackend {
+        fn poll(&mut self) -> Vec<Event> {
+            Vec::new()
+        }
+        fn prompt(&mut self, _: &[PromptPart]) {}
+        fn cancel(&mut self) {}
+        fn new_session(&mut self) {}
+        fn answer_permission(&mut self, _: u64, _: Option<&str>) {}
+        fn authenticate(&mut self, _: &str) {}
+        fn shutdown(&mut self, _: bool) {}
+        fn shutdown_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+            let state = Arc::clone(&self.state);
+            Some(std::thread::spawn(move || {
+                let mut count = state.in_flight.lock().unwrap();
+                *count += 1;
+                if *count >= state.expected {
+                    state.saw_parallel.store(true, Ordering::Release);
+                }
+                state.cv.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while *count < state.expected {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    let (next, _) = state.cv.wait_timeout(count, left).unwrap();
+                    count = next;
+                }
+            }))
+        }
+    }
+
+    let state = Arc::new(ParallelState { in_flight: Mutex::new(0), cv: Condvar::new(), expected: 2, saw_parallel: AtomicBool::new(false) });
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.preferences.agent_shared_session = false;
+    app.agent_chat.backend = Some(Box::new(ParallelBackend { state: Arc::clone(&state) }));
+    app.agent_chat.state = Some(State::Ready);
+
+    let sess_b = solidcraft_engine::Session::default();
+    crate::documents::open_tab(&mut app, sess_b).unwrap();
+    app.agent_chat.backend = Some(Box::new(ParallelBackend { state: Arc::clone(&state) }));
+    app.agent_chat.state = Some(State::Ready);
+
+    shutdown(&mut app);
+
+    assert!(state.saw_parallel.load(Ordering::Acquire), "all tab backends must shut down concurrently");
+    assert_eq!(app.agent_chat.state(), State::Off);
+    assert_eq!(app.docs.slot(0).unwrap().agent_chat.state(), State::Off);
+}
