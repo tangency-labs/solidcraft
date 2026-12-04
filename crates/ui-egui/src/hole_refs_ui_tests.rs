@@ -2,7 +2,9 @@
 //! face, pick two edges (each distance is measured from the pick), type the distances (one in
 //! the dialog, one in its box on the canvas), OK. The hole sits at those distances; Edit Feature
 //! picks the edges again with their distances, and moving the hole's place measures them again.
-//! A Cylinder standing on a picked face takes reference edges the same way (#6380).
+//! A Cylinder standing on a picked face takes reference edges the same way (#6380), and so does a
+//! Cone (#24230). A round edge
+//! picked as Reference 1 puts the hole on its centre, moved by Offset X and Y (#18047).
 
 use serde_json::json;
 use solidcore_record::Vec3;
@@ -346,6 +348,63 @@ fn a_cylinder_started_first_takes_its_face_then_its_edges() {
     assert_eq!(references.len(), 2);
 }
 
+/// The open Cone dialog's reference distances and where it stands.
+fn cone_dialog(h: &Harness) -> ([String; 2], Vec3) {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Primitive { cmd: "solid.cone", refs, at: Some((p, _)), .. }) => (refs.distance.clone(), *p),
+        other => panic!("the cone dialog is open on a face: {other:?}"),
+    }
+}
+
+/// The Cone as the Cylinder (#24230), with the mouse alone: started with nothing selected, click
+/// the top face, then two edges (each distance measured from the click), OK. Edit Feature picks
+/// the edges again, and a typed distance moves the base.
+#[test]
+fn a_cone_is_placed_by_its_distances_from_two_edges() {
+    let mut h = plate();
+    h.step(&json!({"start": "solid.cone"})).unwrap();
+    h.frames(2);
+    let labels: Vec<&str> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
+    assert_eq!(labels, ["Face", "Reference 1", "Reference 2"]);
+    let at = screen(&mut h, Vec3::new(30.0, 25.0, 10.0));
+    h.step(&json!({"click": at})).unwrap();
+    h.frames(2);
+    let (_, picked) = cone_dialog(&h);
+    assert!(picked.dist(Vec3::new(30.0, 25.0, 10.0)) < 0.5, "it stands where the face was clicked: {picked:?}");
+    let left = screen(&mut h, Vec3::new(0.0, 20.0, 10.0));
+    h.step(&json!({"click": left})).unwrap();
+    let front = screen(&mut h, Vec3::new(25.0, 0.0, 10.0));
+    h.step(&json!({"click": front})).unwrap();
+    h.frames(2);
+    assert!(picked_edge(&h, "Reference 1").is_some_and(|p| p.x.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 1"));
+    assert!(picked_edge(&h, "Reference 2").is_some_and(|p| p.y.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 2"));
+    let (measured, _) = cone_dialog(&h);
+    let value = |s: &str| h.app.session.doc.eval(s, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((value(&measured[0]) - picked.x).abs() < 1e-3 && (value(&measured[1]) - picked.y).abs() < 1e-3, "{measured:?} from {picked:?}");
+    assert!(h.at(&json!({"handle": "canvas:Distance 1"})).is_ok() && h.at(&json!({"handle": "canvas:Distance 2"})).is_ok());
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    let FeatureKind::Cone { references, .. } = &f.kind else { panic!("the last feature is a cone: {}", f.kind.type_name()) };
+    assert_eq!(references.len(), 2);
+    assert_eq!(f.edge_names.len(), 2);
+    assert!(h.app.session.model.result(f.id).is_some_and(|r| r.error.is_none()));
+
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    let labels: Vec<&str> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
+    assert_eq!(labels, ["Face", "Reference 1", "Reference 2"]);
+    assert!(picked_edge(&h, "Reference 1").is_some_and(|p| p.x.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 1"));
+    assert!(picked_edge(&h, "Reference 2").is_some_and(|p| p.y.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 2"));
+    assert_eq!(cone_dialog(&h).0, measured);
+    type_into(&mut h, "dialog:Distance 1", "10 mm");
+    type_into(&mut h, "canvas:Distance 2", "12 mm");
+    assert!(cone_dialog(&h).1.dist(Vec3::new(10.0, 12.0, 10.0)) < 1e-6, "{:?}", cone_dialog(&h).1);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(solid_at(&h, Vec3::new(10.0, 12.0, 11.0)) && !solid_at(&h, Vec3::new(picked.x, picked.y, 11.0)), "the edit moved it to (10, 12)");
+}
+
 /// Clicked into, a pick field keeps the keyboard until a click picks something (#10428): a click
 /// that picks nothing (off the model) leaves it waiting and says what it is for, instead of giving
 /// the keyboard to Diameter; the next click on a face fills it. Each placement field of the
@@ -373,14 +432,16 @@ fn a_pick_field_clicked_into_waits_for_its_pick_and_says_what_it_takes() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!((d.awaiting_pick, d.pick_refused), (false, None));
 
-    let tips: Vec<_> = crate::hole_refs::cylinder_inputs().iter().map(|i| i.tip).collect();
-    assert_eq!(tips, [Some("dialog.cylinder_face_tip"), Some("dialog.reference_edge_tip"), Some("dialog.reference_edge_tip")]);
+    for (cmd, face) in [("solid.cylinder", "dialog.cylinder_face_tip"), ("solid.cone", "dialog.cone_face_tip")] {
+        let tips: Vec<_> = crate::hole_refs::cylinder_inputs(cmd).iter().map(|i| i.tip).collect();
+        assert_eq!(tips, [Some(face), Some("dialog.reference_edge_tip"), Some("dialog.reference_edge_tip")], "{cmd}");
+    }
     for cmd in ["solid.box", "solid.sphere", "solid.torus"] {
         let tips: Vec<_> = crate::primitive_placement::inputs(cmd).iter().map(|i| i.tip).collect();
         assert_eq!(tips, [Some("dialog.primitive_point_tip")], "{cmd}");
     }
-    for id in ["dialog.cylinder_face_tip", "dialog.reference_edge_tip", "dialog.primitive_point_tip"] {
-        assert_ne!(solidcraft_ui_text::tr(id), id, "{id} is in the catalog");
+    for id in ["dialog.cylinder_face_tip", "dialog.cone_face_tip", "dialog.reference_edge_tip", "dialog.primitive_point_tip"] {
+        assert_ne!(solidcraft_ui_text::tr_by_id(id), id, "{id} is in the catalog");
     }
 }
 
@@ -416,4 +477,151 @@ fn a_pick_fields_note_goes_with_a_value_field_or_a_marquee_that_takes_something(
     d.take_box(&h.app.session, vec![face], false);
     assert!(!d.inputs[0].items.is_empty(), "the marquee took the face");
     assert_eq!((d.awaiting_pick, d.pick_refused), (false, None), "a marquee that takes something ends the wait and its note");
+}
+
+/// At the viewport wall a reference box's ordinary clamp can cover the feature's placement
+/// marker. Both Hole and Cylinder keep the real marker exposed and the distance editable.
+#[test]
+fn floating_reference_fields_leave_hole_and_cylinder_placement_markers_clear() {
+    for command in ["solid.hole", "solid.cylinder"] {
+        let mut h = plate();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1200}));
+        h.app.preferences.placement_handles = true;
+        h.app.preferences.hole_moves = true;
+        h.step(&json!({"start":command})).unwrap();
+        if command == "solid.cylinder" {
+            h.step(&json!({"click":{"handle":"dialog:Face"}})).unwrap();
+        }
+        h.step(&json!({"click":{"world":[40,12,10]}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:Reference 1"}})).unwrap();
+        h.step(&json!({"click":{"world":[50,20,10]}})).unwrap();
+        h.frames(4);
+        assert!(picked_edge(&h, "Reference 1").is_some_and(|p| (p.x - 50.0).abs() < 1e-6));
+        let view = h.app.viewport.rect.unwrap();
+        let window = h.app.viewport.dialog_rect.unwrap();
+        let title = crate::scenario::handle_at("dialog:title").unwrap();
+        let delta = egui::vec2(view.left() + 20.0 - window.left(), view.top() + 40.0 - window.top());
+        h.call("ui.drag", json!({"x0":title.x,"y0":title.y,"x1":title.x+delta.x,"y1":title.y+delta.y,"steps":8}));
+        h.frames(24);
+        h.app.cam.target = Vec3::new(40.0, 12.0, 10.0);
+        h.frames(3);
+        let marker_name = if command == "solid.hole" { "hole:0" } else { "primitive:position" };
+        let marker = crate::scenario::handle_at(marker_name).expect("the actual placement marker");
+        let px = 2.0 * h.app.cam.half_height() / f64::from(view.height());
+        h.app.cam.target += h.app.cam.basis().0 * (f64::from(marker.x - (view.right() - 60.0)) * px);
+        h.frames(24);
+        let marker = crate::scenario::handle_at(marker_name).unwrap();
+        let dialog = h.app.dialog.as_ref().unwrap();
+        let grips = crate::place_gizmo::value_box_obstacles(&h.app, dialog);
+        let grip = grips.iter().find(|r| r.contains(marker)).expect("the actual marker's registered hit region");
+        let area = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_hole_ref_area", 0usize)))).expect("the actual reference value box");
+        // Prove the wall-clamped position without marker clearance would overlap this grip.
+        let foot = screen(&mut h, Vec3::new(50.0, 12.0, 10.0));
+        let naive = egui::Rect::from_min_size(egui::pos2(foot[0] as f32 + 10.0, foot[1] as f32 - area.height() * 0.5), area.size());
+        let naive = egui::Rect::from_min_size(naive.min.clamp(view.min, (view.max - naive.size()).max(view.min)), naive.size());
+        assert!(naive.intersects(*grip), "{command}: fixture must exercise a box clamped over the actual marker: {naive:?}, {grip:?}");
+        assert!(!area.intersects(*grip), "{command}: field {area:?} covers actual placement grip {grip:?}");
+        let design = h.app.session.doc.to_json();
+        type_into(&mut h, "canvas:Distance 1", "7 mm");
+        let actual = if command == "solid.hole" { distances(&h)[0].clone() } else { cylinder_dialog(&h).0[0].clone() };
+        assert_eq!(actual, "7 mm", "{command}: reference input keeps its own text target");
+        assert_eq!(h.app.session.doc.to_json(), design, "typing into a preview does not commit the feature");
+    }
+}
+
+/// The open Hole dialog's circle offsets.
+fn offsets(h: &Harness) -> [String; 2] {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Hole { opts, .. }) => opts.refs.offset.clone(),
+        _ => panic!("the hole dialog is open"),
+    }
+}
+
+#[test]
+fn a_round_edge_puts_the_hole_on_its_centre() {
+    let mut h = plate();
+    // A Ø16 boss 5 mm high on the plate, about (20, 15).
+    h.app.run("solid.cylinder", json!({"base": [20, 15, 10], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join"})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let at = screen(&mut h, Vec3::new(22.0, 17.0, 15.0));
+    h.step(&json!({"click": at})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Reference 1"}})).unwrap();
+    let rim = screen(&mut h, Vec3::new(28.0, 15.0, 15.0));
+    h.step(&json!({"click": rim})).unwrap();
+    h.frames(2);
+    assert!(picked_edge(&h, "Reference 1").is_some(), "the boss's top edge is Reference 1");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[d.active].label, "Reference 1", "the next edge pick goes to Reference 1, not to the hidden Reference 2");
+    // The hole jumps onto the centre; the offsets take the place of Distance 1 and Reference 2.
+    assert!(place(&h).dist(Vec3::new(20.0, 15.0, 15.0)) < 1e-6, "the hole is on the boss's centre: {:?}", place(&h));
+    assert_eq!(offsets(&h), ["0.00 mm", "0.00 mm"]);
+    assert!(h.at(&json!({"handle": "dialog:Offset Z"})).is_err(), "a hole starts on its face: no Z");
+    assert!(h.at(&json!({"handle": "dialog:Offset X"})).is_ok(), "Offset X has a row");
+    assert!(h.at(&json!({"handle": "dialog:Distance 1"})).is_err() && h.at(&json!({"handle": "dialog:Reference 2"})).is_err());
+    // A typed offset moves it.
+    type_into(&mut h, "dialog:Offset X", "3 mm");
+    assert!(place(&h).dist(Vec3::new(23.0, 15.0, 15.0)) < 1e-6, "the offset moved the hole: {:?}", place(&h));
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    let FeatureKind::Hole { position, references, .. } = &f.kind else { panic!("the last feature is a hole: {}", f.kind.type_name()) };
+    assert!(position.0.dist(Vec3::new(23.0, 15.0, 15.0)) < 1e-6, "{position:?}");
+    assert_eq!(references.len(), 1);
+    assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3 mm".into()), "{references:?}");
+
+    // Edit Feature: the circle picked again with its offsets, the hole where they put it.
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    assert!(picked_edge(&h, "Reference 1").is_some());
+    assert_eq!(offsets(&h)[0], "3.00 mm");
+    assert!(place(&h).dist(Vec3::new(23.0, 15.0, 15.0)) < 1e-6, "{:?}", place(&h));
+    // A click on the face moves the hole and measures the offsets again, and so does the next
+    // one: the Face pick stays active, as Reference 2 is hidden.
+    for (p, want) in [(Vec3::new(18.0, 19.0, 15.0), ["-2.00 mm", "4.00 mm"]), (Vec3::new(22.0, 12.0, 15.0), ["2.00 mm", "-3.00 mm"])] {
+        let at = screen(&mut h, p);
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(3);
+        assert_eq!(offsets(&h), want, "a click at {p:?} moves the hole there");
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[d.active].label, "Face", "the next face click moves it again");
+    }
+}
+
+#[test]
+fn a_saved_circle_offset_keeps_its_exact_value_when_edited() {
+    let mut h = plate();
+    h.app.run("solid.cylinder", json!({"base": [20, 15, 10], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join"})).unwrap();
+    h.app
+        .run(
+            "solid.hole",
+            json!({"position": [23.004, 15, 15], "diameter": 5, "depth": 4, "references": [{"circle": [28, 15, 15], "offset": ["3.004 mm", 0]}]}),
+        )
+        .unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    // The field shows the document's precision; the hole stays where the exact offset puts it.
+    assert_eq!(offsets(&h)[0], "3.00 mm");
+    assert!(place(&h).dist(Vec3::new(23.004, 15.0, 15.0)) < 1e-6, "{:?}", place(&h));
+    // OK without an edit keeps 3.004 mm.
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let g = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Hole { references, .. } = &g.kind else { panic!("a hole") };
+    assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3.004 mm".into()), "{references:?}");
+
+    // Typed to 3.01 mm and back to 3.00 mm, the field is the user's: the hole is at 3 mm.
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    type_into(&mut h, "dialog:Offset X", "3.01 mm");
+    type_into(&mut h, "dialog:Offset X", "3.00 mm");
+    assert!(place(&h).dist(Vec3::new(23.0, 15.0, 15.0)) < 1e-6, "{:?}", place(&h));
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let f = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Hole { references, .. } = &f.kind else { panic!("a hole") };
+    assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3.00 mm".into()), "{references:?}");
 }

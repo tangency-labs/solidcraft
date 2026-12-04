@@ -48,6 +48,7 @@ use solidcore::SolidError;
 use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::{Case, CaseSource, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// The op status of an op the runner does not run (undefined upstream).
 const REJECTED: f64 = -2.0;
@@ -896,7 +897,7 @@ fn gen_bspline(rng: &mut Rng, s: f64, tube: bool) -> SurfaceIn {
         for j in 0..nv {
             let (x, y, z) = if tube {
                 let a = core::f64::consts::TAU * (i % (nu - 1)) as f64 / (nu - 1) as f64;
-                (s * a.cos(), s * a.sin(), s * j as f64 / (nv - 1) as f64)
+                (s * det::cos(a), s * det::sin(a), s * j as f64 / (nv - 1) as f64)
             } else {
                 (
                     s * i as f64 / (nu - 1) as f64,
@@ -1325,8 +1326,8 @@ fn gen_case(rng: &mut Rng) -> Option<Inputs> {
             _ => 0.3,
         };
         *d = [
-            mag * (n[2] - n[0]) * ang.cos(),
-            mag * (n[3] - n[1]) * ang.sin(),
+            mag * (n[2] - n[0]) * det::cos(ang),
+            mag * (n[3] - n[1]) * det::sin(ang),
         ];
     }
     if b.is_none() || rng.chance(0.3) {
@@ -1553,7 +1554,7 @@ fn edge_cases() -> Vec<(String, Value)> {
         for i in 0..5 {
             let a = core::f64::consts::TAU * f64::from(i % 4) / 4.0;
             let row: Vec<Value> = (0..2)
-                .map(|j| json!([a.cos(), a.sin(), f64::from(j), null]))
+                .map(|j| json!([det::cos(a), det::sin(a), f64::from(j), null]))
                 .collect();
             net.push(Value::Array(row));
         }
@@ -1799,10 +1800,12 @@ mod wr51_tests {
     /// WR-51 over every case of the unit: each `IsPointOnStartPoint` answer is the
     /// definition (both surface points closer than the tolerance, as a real
     /// distance), and lists the cases where upstream's test (the squared distance
-    /// against the tolerance itself) answers differently: 26 answers in 25 cases. 21
-    /// of those cases are the records that moved when the flag was retired; the other
-    /// 4 (gen0450, gen0673, gen0942, gen1039) have golden blocks holding entries of
-    /// about 2e20, whose checksums round away a change of 1.
+    /// against the tolerance itself) answers differently: 25 answers in 24 cases. 4 of
+    /// them (gen0136, gen0450, gen0673, gen0942) have golden blocks holding entries of
+    /// about 2e20, whose checksums round away a change of 1. (At the first surface's
+    /// tolerance, the default before tangency-labs/solidcraft#17720, the list was 26
+    /// answers in 25 cases, 21 of them the records that moved when the flag was retired:
+    /// gen0552 and gen1039 flipped, gen0136 did not.)
     #[test]
     fn wr51_every_on_start_answer_is_a_real_distance_to_the_tolerance() {
         let ctx = CaseContext {
@@ -1908,9 +1911,10 @@ mod wr51_tests {
             (1510, 0, 0, 652),
             "cases, unbuilt, stopped, answers"
         );
-        let hidden = ["gen0450", "gen0673", "gen0942", "gen1039"];
+        let hidden = ["gen0136", "gen0450", "gen0673", "gen0942"];
         let expected: Vec<(String, usize, bool)> = [
             ("gen0135", 1),
+            ("gen0136", 1),
             ("gen0148", 1),
             ("gen0177", 1),
             ("gen0400", 1),
@@ -1920,7 +1924,6 @@ mod wr51_tests {
             ("gen0495", 1),
             ("gen0502", 1),
             ("gen0535", 1),
-            ("gen0552", 1),
             ("gen0666", 1),
             ("gen0673", 1),
             ("gen0749", 1),
@@ -1929,7 +1932,6 @@ mod wr51_tests {
             ("gen0806", 1),
             ("gen0881", 1),
             ("gen0942", 1),
-            ("gen1039", 1),
             ("gen1215", 1),
             ("gen1235", 1),
             ("gen1387", 2),

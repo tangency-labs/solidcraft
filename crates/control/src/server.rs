@@ -6,7 +6,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,10 @@ pub struct Summary {
 /// What an app's requests mean to its control server.
 pub trait Protocol: Send + Sync {
     fn summary(&self, method: &str, params: &Value) -> Summary;
+    /// Whether a request belongs to this live connection and should stop on disconnect.
+    fn stop_on_disconnect(&self, _method: &str) -> bool {
+        false
+    }
     /// What the app calls its document in messages ("design").
     fn document(&self) -> &'static str;
     /// The event a subscribed connection is sent when the document moves ("design.changed").
@@ -49,6 +53,21 @@ pub trait Protocol: Send + Sync {
     /// version has, for a client to find out before it relies on it (an older app answers
     /// `control.capabilities` with "unknown method").
     fn capabilities(&self) -> Value;
+    /// Work the app runs for no connection's request in particular (a plugin package job, say) that
+    /// still holds something the others need. `control.pending` and `control.running` list it, so a
+    /// client that is refused can see what holds the app. Each entry is a JSON object.
+    fn background(&self) -> Vec<Value> {
+        Vec::new()
+    }
+}
+
+/// `result` with the app's background work added as `background`, when there is any.
+fn with_background(mut result: Value, protocol: &dyn Protocol) -> Value {
+    let jobs = protocol.background();
+    if !jobs.is_empty() {
+        result["background"] = Value::Array(jobs);
+    }
+    result
 }
 
 /// An app's control server: its [`Protocol`], how it wakes the window for a request, and the
@@ -62,6 +81,8 @@ pub struct Hub {
     watch: &'static DocumentWatch,
     running: Arc<Running>,
     open: Arc<AtomicUsize>,
+    /// Requests whose client hung up before the window answered them (#24359).
+    orphans: Orphans,
 }
 
 impl Hub {
@@ -75,6 +96,7 @@ impl Hub {
             watch: &DOCUMENT_WATCH,
             running: Arc::new(Running::new()),
             open: Arc::new(AtomicUsize::new(0)),
+            orphans: Orphans::default(),
         }
     }
 
@@ -120,8 +142,9 @@ impl Hub {
             // Dropped when this thread ends, after `accept` has dropped the listener: `Stop::stop`
             // waits for that.
             let _closed = closed_tx;
+            let connections = Arc::clone(&shared);
             accept(listener, open, MAX_CONNECTIONS, max_line, REFUSAL_DRAIN, &shared, move |stream| {
-                hub.serve(stream, &token, requests.clone(), patient)
+                hub.serve_inner(stream, &token, requests.clone(), patient, Some(Arc::clone(&connections)))
             });
         });
         Ok(stop)
@@ -196,7 +219,7 @@ fn accept(
             open.fetch_sub(1, Ordering::Relaxed);
             if let Ok(socket) = stream.try_clone() {
                 let mut out = stream;
-                let mut reader = BufReader::new(ClientInput { socket, deadline: None });
+                let mut reader = BufReader::new(ClientInput { socket, deadline: None, stopped: None });
                 refuse(&mut out, &mut reader, &json!({"ok": false, "error": TOO_MANY_CONNECTIONS}), max_line, drain);
             }
             continue;
@@ -252,23 +275,17 @@ fn read_line(r: &mut impl BufRead, max: usize) -> std::io::Result<Option<Vec<u8>
             if available.is_empty() {
                 return Ok((!line.is_empty()).then_some(line));
             }
-            match available.iter().position(|b| *b == b'\n') {
-                Some(i) => {
-                    line.extend_from_slice(available.get(..i).unwrap_or(&[]));
-                    (true, i + 1)
-                }
-                None => {
-                    line.extend_from_slice(available);
-                    (false, available.len())
-                }
+            let newline = available.iter().position(|b| *b == b'\n');
+            let len = newline.unwrap_or(available.len());
+            if len > max.saturating_sub(line.len()) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request too large"));
             }
+            line.extend_from_slice(&available[..len]);
+            (newline.is_some(), len + usize::from(newline.is_some()))
         };
         r.consume(used);
         if done {
             return Ok(Some(line));
-        }
-        if line.len() > max {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request too large"));
         }
     }
 }
@@ -336,18 +353,85 @@ fn refuse(out: &mut TcpStream, reader: &mut BufReader<ClientInput>, reply: &Valu
 struct ClientInput {
     socket: TcpStream,
     deadline: Option<Instant>,
+    stopped: Option<Arc<Accepted>>,
 }
 
 impl ClientInput {
+    fn stop_requested(&self) -> bool {
+        cfg!(windows) && self.stopped.as_ref().is_some_and(|connections| connections.stopped.load(Ordering::SeqCst))
+    }
+
     /// No deadline any more: the client showed the token.
     fn admit(&mut self) -> std::io::Result<()> {
         self.deadline = None;
         self.socket.set_read_timeout(None)
     }
+
+    /// Wait for a request's reply: `Ok(None)` when `wait` runs out first (or the window drops the
+    /// request), an error once the client hangs up. While the window works on it, look for EOF
+    /// without consuming the next line. A client's unread pipelined input can mask EOF. A client
+    /// that closes only its sending side counts as gone too: it is read for no more requests.
+    fn wait_for_reply(&self, reply: &Receiver<Value>, wait: Duration) -> std::io::Result<Option<Value>> {
+        const CHECK_INTERVAL: Duration = Duration::from_millis(100);
+        const PEEK_WAIT: Duration = Duration::from_millis(1);
+        let start = Instant::now();
+        loop {
+            let left = wait.saturating_sub(start.elapsed());
+            match reply.recv_timeout(left.min(CHECK_INTERVAL)) {
+                Ok(reply) => return Ok(Some(reply)),
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+
+            if self.stop_requested() {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            self.socket.set_read_timeout(Some(PEEK_WAIT))?;
+            let probe = self.socket.peek(&mut [0u8; 1]);
+            self.socket.set_read_timeout(None)?;
+            match probe {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
+            }
+            if start.elapsed() >= wait {
+                return Ok(None);
+            }
+        }
+    }
 }
 
 impl std::io::Read for ClientInput {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // On Windows, shutdown can leave an already-blocked receive waiting even
+        // on the same socket handle. Only a stoppable listener needs these bounded
+        // waits: their timeouts stay internal while it is live, including idle
+        // authenticated clients. The token still has its one absolute deadline.
+        #[cfg(windows)]
+        if self.stopped.is_some() && !buf.is_empty() {
+            const STOP_POLL: Duration = Duration::from_millis(100);
+            loop {
+                if self.stop_requested() {
+                    return Ok(0);
+                }
+                let wait = match self.deadline {
+                    Some(deadline) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(std::io::ErrorKind::TimedOut.into());
+                        }
+                        left.min(STOP_POLL)
+                    }
+                    None => STOP_POLL,
+                };
+                self.socket.set_read_timeout(Some(wait))?;
+                match self.socket.read(buf) {
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
+                    result => return result,
+                }
+            }
+        }
         if let Some(deadline) = self.deadline {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -515,6 +599,38 @@ impl Running {
     }
 }
 
+/// Requests whose client hung up while the window still had them (#24359). The connection gives
+/// its seat back at once, as a client that hangs up and connects again would otherwise lock every
+/// client out once [`MAX_CONNECTIONS`] such requests wait (for up to an hour on a patient
+/// listener). The request itself was not cancelled, so it still runs, as a timed-out one does
+/// (#1618), and `control.running` lists it until the window answers. Each one is only its reply's
+/// receiver and its listing: no thread waits for it, so hanging up costs no thread. Requests that
+/// were answered leave when `control.running` is asked, and when another one joins.
+#[derive(Default)]
+struct Orphans(Mutex<Vec<(Receiver<Value>, Listing)>>);
+
+impl Orphans {
+    fn lock(&self) -> MutexGuard<'_, Vec<(Receiver<Value>, Listing)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep `ticket` listed until `reply` arrives.
+    fn keep(&self, reply: Receiver<Value>, ticket: Listing) {
+        let mut orphans = self.lock();
+        orphans.retain(Self::unanswered);
+        orphans.push((reply, ticket));
+    }
+
+    /// Drop the ones the window has answered (or dropped).
+    fn prune(&self) {
+        self.lock().retain(Self::unanswered);
+    }
+
+    fn unanswered((reply, _): &(Receiver<Value>, Listing)) -> bool {
+        matches!(reply.try_recv(), Err(TryRecvError::Empty))
+    }
+}
+
 /// A listed request; dropped when its reply arrives.
 struct Listing {
     running: Arc<Running>,
@@ -615,8 +731,8 @@ impl Drop for Seat {
     }
 }
 
-/// A connection's `control.subscribe` (#6985): its `design.changed` lines, sent from a thread of
-/// their own until the connection ends.
+/// A connection's `control.subscribe` (#6985): its events and `design.changed` lines, sent from a
+/// thread of their own until the connection ends.
 struct Subscription {
     lines: Arc<Lines>,
     stop: Arc<AtomicBool>,
@@ -637,6 +753,7 @@ impl Subscription {
     ) -> Option<(Self, std::io::Result<()>)> {
         let lines = Arc::new(Lines { socket: out.try_clone().ok()?, turn: Mutex::new(()) });
         let stop = Arc::new(AtomicBool::new(false));
+        let from = counted.from();
         let seat = Arc::new(Seat::new(counted));
         let first = lines.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let (l, s, watch_seat) = (lines.clone(), stop.clone(), Arc::clone(&seat));
@@ -644,7 +761,7 @@ impl Subscription {
         // does, so the next failed write to a closed client retires it even while the connection's
         // own thread is slow to see the end of the stream (#7226). The connection's own thread
         // leaves it too, so a closed connection stops counting at once (#8315).
-        std::thread::Builder::new().stack_size(64 * 1024).spawn(move || send_events(watch, event, &l, &s, seen, watch_seat)).ok()?;
+        std::thread::Builder::new().stack_size(64 * 1024).spawn(move || send_events(watch, event, &l, &s, seen, from, watch_seat)).ok()?;
         let sent = send(&mut &lines.socket, reply);
         drop(first);
         Some((Subscription { lines, stop, seat }, sent))
@@ -669,13 +786,25 @@ impl Drop for Subscription {
     }
 }
 
-/// The `design.changed` lines of a subscribed connection, each time the design differs from the
-/// last one it was told of (`seen`), until `stop`. Holds the connection's seat on the watch
-/// (`seat`), which it leaves when the thread ends: on `stop`, or on the first write a closed
-/// client refuses (#7226).
-fn send_events(watch: &DocumentWatch, event: &str, lines: &Lines, stop: &AtomicBool, mut seen: (String, u64), seat: Arc<Seat>) {
-    while !stop.load(Ordering::Relaxed) {
-        let Some(now) = watch.wait(&seen, stop, Duration::from_secs(1)).filter(|now| *now != seen) else { continue };
+/// The events of a subscribed connection, until `stop`. From `cursor` (the subscriber's first
+/// posted event), each round sends `events.dropped` if the connection fell behind the watch's
+/// bound, then the one-off events posted since, in order; then the `design.changed` line if the
+/// design differs from the last one the connection was told of (`seen`), after those events. Holds
+/// the connection's seat on the watch (`seat`), which it leaves when the thread ends: on `stop`, or
+/// on the first write a closed client refuses (#7226).
+fn send_events(watch: &DocumentWatch, event: &str, lines: &Lines, stop: &AtomicBool, mut seen: (String, u64), mut cursor: u64, seat: Arc<Seat>) {
+    'events: while !stop.load(Ordering::Relaxed) {
+        let n = watch.next(&seen, cursor, stop, Duration::from_secs(1));
+        cursor = n.cursor;
+        if n.dropped > 0 && lines.send(&json!({"event": "events.dropped", "params": {"count": n.dropped}})).is_err() {
+            break;
+        }
+        for posted in &n.events {
+            if lines.send(posted).is_err() {
+                break 'events;
+            }
+        }
+        let Some(now) = n.design.filter(|now| *now != seen) else { continue };
         if lines.send(&json!({"event": event, "params": {"document_id": now.0, "revision": now.1}})).is_err() {
             break;
         }
@@ -699,11 +828,16 @@ impl Hub {
     /// Serve one connection until it closes: the token first, then one request per line, each
     /// sent to the window on `requests` and its reply written back.
     pub fn serve(&self, stream: TcpStream, token: &str, requests: Sender<ControlRequest>, patient: bool) {
+        self.serve_inner(stream, token, requests, patient, None);
+    }
+
+    fn serve_inner(&self, stream: TcpStream, token: &str, requests: Sender<ControlRequest>, patient: bool, stopped: Option<Arc<Accepted>>) {
         let (waits, running, documents, tx) = (self.waits, &self.running, self.watch, requests);
         let connection = running.connections.fetch_add(1, Ordering::Relaxed) + 1;
         let Ok(read) = stream.try_clone() else { return };
+        let connection_owner = Arc::new(());
         let mut out = stream;
-        let mut reader = BufReader::new(ClientInput { socket: read, deadline: Some(Instant::now() + waits.token) });
+        let mut reader = BufReader::new(ClientInput { socket: read, deadline: Some(Instant::now() + waits.token), stopped });
         let mut bad = 0usize;
         let mut authenticated = false;
         let mut pending: Option<Pending> = None;
@@ -711,7 +845,12 @@ impl Hub {
         loop {
             // A first `control.subscribe` on its way to the window (#6985).
             let mut joining = None;
-            let line = match read_line(&mut reader, self.max_line) {
+            let input = read_line(&mut reader, self.max_line);
+            // A stop-induced EOF must not turn a buffered partial line into a request.
+            if reader.get_ref().stop_requested() {
+                break;
+            }
+            let line = match input {
                 Ok(Some(l)) => String::from_utf8_lossy(&l).into_owned(),
                 Ok(None) => break,
                 // Closed without a word: a client that connected early and only now sends its first
@@ -756,7 +895,8 @@ impl Hub {
                         }
                     });
                     let mut r = if method == "control.running" {
-                        json!({"ok": true, "result": running.result(connection)})
+                        self.orphans.prune();
+                        json!({"ok": true, "result": with_background(running.result(connection), &*self.protocol)})
                     } else if method == "control.capabilities" {
                         json!({"ok": true, "result": self.protocol.capabilities()})
                     } else if method == "control.cancel" {
@@ -765,12 +905,12 @@ impl Hub {
                         r
                     } else if method == "control.pending" {
                         match (pending.take(), late) {
-                            (None, _) => json!({"ok": true, "result": {"pending": null}}),
+                            (None, _) => json!({"ok": true, "result": with_background(json!({"pending": null}), &*self.protocol)}),
                             (Some(p), Some(reply)) => {
-                                json!({"ok": true, "result": {"pending": p.id, "method": p.method, "done": true, "reply": reply}})
+                                json!({"ok": true, "result": with_background(json!({"pending": p.id, "method": p.method, "done": true, "reply": reply}), &*self.protocol)})
                             }
                             (Some(p), None) => {
-                                let r = json!({"ok": true, "result": {"pending": p.id, "method": p.method, "done": false}});
+                                let r = json!({"ok": true, "result": with_background(json!({"pending": p.id, "method": p.method, "done": false}), &*self.protocol)});
                                 pending = Some(p);
                                 r
                             }
@@ -801,19 +941,34 @@ impl Hub {
                         // Counted before the window answers, so it publishes every change from its
                         // answer on.
                         joining = (method == "control.subscribe").then(|| documents.join());
-                        let (req, rrx) = ControlRequest::new(method.clone(), params);
+                        let (mut req, rrx) = ControlRequest::new(method.clone(), params);
+                        req.connection = Some(Arc::downgrade(&connection_owner));
                         let job = Arc::clone(&req.ticket);
                         let ticket = running.add(connection, &id, &req, command, steps);
+                        if reader.get_ref().stop_requested() {
+                            break;
+                        }
                         if tx.send(req).is_err() {
                             break;
                         }
                         (self.wake)();
-                        match rrx.recv_timeout(wait) {
-                            Ok(r) => r,
-                            Err(_) => {
+                        match reader.get_ref().wait_for_reply(&rrx, wait) {
+                            Ok(Some(r)) => r,
+                            Ok(None) => {
                                 let r = json!({"ok": false, "running": true, "error": timeout_message(&what, effect, self.protocol.document())});
                                 pending = Some(Pending { id: id.clone(), method, what, reply: watch(rrx, ticket), job });
                                 r
+                            }
+                            // The client hung up: the seat goes now, not when the window answers
+                            // (#24359). A request this connection owns stops with it; any other
+                            // still runs, as it would have, and stays listed until it is answered.
+                            Err(_) => {
+                                if self.protocol.stop_on_disconnect(&method) {
+                                    job.stop();
+                                } else {
+                                    self.orphans.keep(rrx, ticket);
+                                }
+                                break;
                             }
                         }
                     };
@@ -848,6 +1003,14 @@ impl Hub {
                 break;
             }
         }
+        // The window can discard work owned by this connection even with no requests left.
+        drop(connection_owner);
+        if let Some(pending) = pending.filter(|p| self.protocol.stop_on_disconnect(&p.method)) {
+            pending.job.stop();
+        }
+        if authenticated {
+            (self.wake)();
+        }
     }
 }
 
@@ -865,6 +1028,9 @@ mod tests {
         fn summary(&self, method: &str, _: &Value) -> Summary {
             Summary { what: format!("`{method}`"), effect: Effect::Changes, command: None, steps: None, long: false }
         }
+        fn stop_on_disconnect(&self, method: &str) -> bool {
+            method == "test.connection_owned"
+        }
         fn document(&self) -> &'static str {
             "design"
         }
@@ -880,6 +1046,42 @@ mod tests {
         fn capabilities(&self) -> Value {
             json!({})
         }
+    }
+
+    /// An app with a job of its own running: `control.pending` and `control.running` name it.
+    struct Busy;
+
+    impl Protocol for Busy {
+        fn summary(&self, method: &str, p: &Value) -> Summary {
+            Plain.summary(method, p)
+        }
+        fn document(&self) -> &'static str {
+            "design"
+        }
+        fn change_event(&self) -> &'static str {
+            "design.changed"
+        }
+        fn revision_method(&self) -> &'static str {
+            "document.revision"
+        }
+        fn docs(&self) -> &'static str {
+            "docs/control-protocol.md"
+        }
+        fn capabilities(&self) -> Value {
+            json!({})
+        }
+        fn background(&self) -> Vec<Value> {
+            vec![json!({"job": "package", "command": "plugin.install"})]
+        }
+    }
+
+    #[test]
+    fn background_work_is_listed_only_when_there_is_some() {
+        let plain = with_background(json!({"pending": null}), &Plain);
+        assert_eq!(plain, json!({"pending": null}));
+        let busy = with_background(json!({"pending": null}), &Busy);
+        assert_eq!(busy["background"][0]["command"], "plugin.install", "{busy}");
+        assert_eq!(busy["pending"], Value::Null);
     }
 
     /// A server for [`Plain`] with these waits and this document watch.
@@ -1275,6 +1477,272 @@ mod tests {
         assert!(!WATCH.subscribed());
     }
 
+    /// The one-off events a window posts (`DocumentWatch::post`): a subscribed connection gets them
+    /// in order after the subscribe reply, ahead of the `design.changed` line of the same moment;
+    /// a connection that subscribes later gets none of the events posted before it joined.
+    #[test]
+    fn subscribed_connections_are_sent_posted_events_in_order() {
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        // The window: a subscribe that asks for it posts an event before its reply, as the app
+        // does when a design opens; the reply names the design as it is now.
+        std::thread::spawn(move || {
+            for req in rx {
+                if req.method == "control.subscribe" {
+                    if req.params.get("post").is_some() {
+                        WATCH.post("design.opened", json!({"document_id": "d-1"}));
+                    }
+                    let (document_id, revision) = WATCH.current().unwrap_or_else(|| ("none".to_string(), 0));
+                    let _ = req.reply.send(json!({"ok": true, "result": {"document_id": document_id, "revision": revision}}));
+                } else {
+                    let _ = req.reply.send(json!({"ok": true, "result": req.method}));
+                }
+            }
+        });
+        WATCH.publish("d-1", 3);
+        let hub = hub(Waits::default(), &WATCH);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (tx, hub) = (tx.clone(), Arc::clone(&hub));
+                std::thread::spawn(move || hub.serve(stream, token, tx, false));
+            }
+        });
+        let open = || {
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            (s.try_clone().unwrap(), BufReader::new(s))
+        };
+        let next = |lines: &mut BufReader<TcpStream>| -> Value {
+            let mut l = String::new();
+            lines.read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+        let event = |name: &str, params: Value| json!({"event": name, "params": params});
+
+        // The reply comes first; the event the window posted while handling the subscribe after it.
+        let (mut first_out, mut first) = open();
+        writeln!(first_out, "{}", json!({"id": 1, "method": "control.subscribe", "token": token, "params": {"post": true}})).unwrap();
+        assert_eq!(next(&mut first), json!({"id": 1, "ok": true, "result": {"document_id": "d-1", "revision": 3}}));
+        assert_eq!(next(&mut first), event("design.opened", json!({"document_id": "d-1"})), "posted while subscribing: after the reply");
+
+        // Later posts come in order, and an event posted in the same moment as a publish comes
+        // before its `design.changed` line.
+        WATCH.post("step", json!({"n": 1}));
+        WATCH.post("step", json!({"n": 2}));
+        WATCH.publish("d-1", 4);
+        assert_eq!(next(&mut first), event("step", json!({"n": 1})));
+        assert_eq!(next(&mut first), event("step", json!({"n": 2})));
+        assert_eq!(next(&mut first), json!({"event": "design.changed", "params": {"document_id": "d-1", "revision": 4}}));
+
+        // A connection that subscribes now is sent nothing posted before it joined.
+        WATCH.post("earlier", json!({"n": 3}));
+        let (mut second_out, mut second) = open();
+        writeln!(second_out, "{}", json!({"id": 1, "method": "control.subscribe", "token": token})).unwrap();
+        assert_eq!(next(&mut second), json!({"id": 1, "ok": true, "result": {"document_id": "d-1", "revision": 4}}));
+        WATCH.post("later", json!({"n": 4}));
+        assert_eq!(next(&mut second), event("later", json!({"n": 4})), "only what was posted after it joined");
+        assert_eq!(next(&mut first), event("earlier", json!({"n": 3})));
+        assert_eq!(next(&mut first), event("later", json!({"n": 4})));
+    }
+
+    #[test]
+    fn requests_keep_their_connection_identity_until_it_closes() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        let (wake, wakes) = channel();
+        let hub = Arc::new(Hub::new(
+            Plain,
+            move || {
+                let _ = wake.send(());
+            },
+            MAX_LINE,
+        ));
+        let stop = hub.listen_stoppable(listener, token.into(), tx, false).unwrap();
+        let timeout = Duration::from_secs(10);
+        let connect = || {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            BufReader::new(stream)
+        };
+        let ask = |client: &mut BufReader<TcpStream>, request: Value| {
+            writeln!(client.get_mut(), "{request}").unwrap();
+            wakes.recv_timeout(timeout).unwrap();
+            let req = rx.recv_timeout(timeout).unwrap();
+            let owner = req.connection.unwrap();
+            assert_eq!(owner.strong_count(), 1);
+            req.reply.send(json!({"ok": true})).unwrap();
+            let mut line = String::new();
+            client.read_line(&mut line).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"id": 1, "ok": true}));
+            owner
+        };
+        let first_request = || json!({"id": 1, "method": "ui.view", "token": token});
+        assert!(ControlRequest::new("ui.view", json!({})).0.connection.is_none());
+
+        let mut first = connect();
+        let first_owner = ask(&mut first, first_request());
+        let same_owner = ask(&mut first, json!({"id": 1, "method": "ui.view"}));
+        assert!(first_owner.ptr_eq(&same_owner));
+
+        let mut other = connect();
+        let other_owner = ask(&mut other, first_request());
+        assert!(!first_owner.ptr_eq(&other_owner));
+        drop(first);
+        wakes.recv_timeout(timeout).unwrap();
+        assert_eq!(first_owner.strong_count(), 0, "the idle client is gone before the window wakes");
+        assert_eq!(other_owner.strong_count(), 1);
+
+        let mut reconnected = connect();
+        let reconnected_owner = ask(&mut reconnected, first_request());
+        assert!(!first_owner.ptr_eq(&reconnected_owner));
+        assert!(!other_owner.ptr_eq(&reconnected_owner));
+
+        stop.stop();
+        wakes.recv_timeout(timeout).unwrap();
+        wakes.recv_timeout(timeout).unwrap();
+        assert_eq!(other_owner.strong_count(), 0);
+        assert_eq!(reconnected_owner.strong_count(), 0);
+    }
+
+    #[test]
+    fn disconnect_stops_a_connection_owned_request_before_its_reply() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        let (wake, wakes) = channel();
+        let hub = Arc::new(Hub::new(
+            Plain,
+            move || {
+                let _ = wake.send(());
+            },
+            MAX_LINE,
+        ));
+        let stop = hub.listen_stoppable(listener, token.into(), tx, false).unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        send(&mut client, &json!({"id": 1, "method": "test.connection_owned", "token": token})).unwrap();
+
+        let timeout = Duration::from_secs(10);
+        wakes.recv_timeout(timeout).unwrap();
+        let request = rx.recv_timeout(timeout).unwrap();
+        let owner = request.connection.as_ref().unwrap();
+        assert_eq!(owner.strong_count(), 1);
+        let (stopped, stop_seen) = channel();
+        request.ticket.on_stop(move || {
+            let _ = stopped.send(());
+        });
+        request.ticket.computing(false);
+        // Keep the request held so the server cannot reach EOF by first receiving its reply.
+        drop(client);
+        wakes.recv_timeout(timeout).unwrap();
+        assert_eq!(owner.strong_count(), 0);
+        assert!(request.ticket.is_cancelled());
+        stop_seen.try_recv().unwrap();
+        assert!(request.reply.send(Value::Null).is_err());
+        stop.stop();
+    }
+
+    /// #24359: a client that hangs up while the window still has its request gives its seat back at
+    /// once. The Assistant's MCP server hangs up and connects again when a call takes long, and the
+    /// window may hold a request for a long time; its seat used to wait out the hour of the patient
+    /// wait, and the seats are shared by every listener of the app, so after 16 such calls the
+    /// user's own port refused every client. The request still runs (it was not cancelled) and
+    /// `control.running` lists it until the window answers it.
+    #[test]
+    fn a_client_that_hangs_up_gives_its_seat_back_and_its_request_still_runs() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let hub = hub(Waits::default(), &DOCUMENT_WATCH);
+        let (tx, rx) = channel::<ControlRequest>();
+        let (kept_tx, kept) = channel::<ControlRequest>();
+        // The window: answers `test.answer` and keeps every other request without answering it.
+        std::thread::spawn(move || {
+            for req in rx {
+                if req.method == "test.answer" {
+                    let _ = req.reply.send(json!({"ok": true, "result": "answered"}));
+                } else {
+                    let _ = kept_tx.send(req);
+                }
+            }
+        });
+        let agent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let user = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (agent_addr, user_addr) = (agent.local_addr().unwrap(), user.local_addr().unwrap());
+        // As the app: the Assistant's endpoint is patient, the user's port is not; one hub.
+        let agent_stop = hub.listen_stoppable(agent, token.into(), tx.clone(), true).unwrap();
+        let user_stop = hub.listen_stoppable(user, token.into(), tx, false).unwrap();
+        let ask = |method: &str| -> Value {
+            let mut s = TcpStream::connect(user_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            send(&mut s, &json!({"id": 1, "method": method, "token": token})).unwrap();
+            let mut l = String::new();
+            let _ = BufReader::new(s).read_line(&mut l);
+            serde_json::from_str(&l).unwrap_or(json!({"no_reply": l}))
+        };
+
+        // Every seat taken by a call that hangs up once the window has its request, twice over:
+        // each time the seats come back within moments, not after `Waits::long` (an hour).
+        let timeout = Duration::from_secs(10);
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let mut clients = Vec::with_capacity(MAX_CONNECTIONS);
+            for _ in 0..MAX_CONNECTIONS {
+                let mut s = TcpStream::connect(agent_addr).unwrap();
+                send(&mut s, &json!({"id": 1, "method": "engine.batch", "token": token})).unwrap();
+                requests.push(kept.recv_timeout(timeout).unwrap());
+                clients.push(s);
+            }
+            assert_eq!(hub.open.load(Ordering::Relaxed), MAX_CONNECTIONS);
+            drop(clients);
+            let deadline = Instant::now() + timeout;
+            while hub.open.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(hub.open.load(Ordering::Relaxed), 0, "the entire wave released its connection slots");
+        }
+        let r = ask("test.answer");
+        assert_eq!(r["result"], "answered", "{r}");
+
+        // Not cancelled: each still runs, and `control.running` lists it until it is answered.
+        assert!(requests.iter().all(|req| !req.ticket.is_cancelled()));
+        let r = ask("control.running");
+        let rows = r["result"]["running"].as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), MAX_CONNECTIONS * 2, "{r}");
+        assert!(rows.iter().all(|row| row["method"] == "engine.batch"), "{r}");
+        for req in &requests {
+            req.reply.send(json!({"ok": true, "result": "late"})).unwrap();
+        }
+        assert_eq!(ask("control.running")["result"]["running"], json!([]));
+        agent_stop.stop();
+        user_stop.stop();
+    }
+
+    #[test]
+    fn closing_the_write_side_releases_the_connection_while_a_reply_is_pending() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let hub = hub(Waits::default(), &DOCUMENT_WATCH);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        let stop = hub.listen_stoppable(listener, token.into(), tx, true).unwrap();
+        let timeout = Duration::from_secs(10);
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(timeout)).unwrap();
+        send(&mut client, &json!({"id": 1, "method": "ui.inspect", "token": token})).unwrap();
+
+        let request = rx.recv_timeout(timeout).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reader = BufReader::new(client);
+        assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0, "the connection closes before the app replies");
+        assert!(!request.ticket.is_cancelled());
+        request.reply.send(Value::Null).unwrap();
+        stop.stop();
+    }
+
     /// #8315: a closed connection leaves the watch at once. The seat of a subscribed connection
     /// goes when the connection's own thread sees the end of the stream, not only when the
     /// events thread notices: that thread waits for the design to move, so a connection that
@@ -1345,7 +1813,6 @@ mod tests {
     /// need not be repeated on that connection.
     #[test]
     fn requests_run_only_after_the_token() {
-        use std::io::Read;
         let token = "0123456789abcdef0123456789abcdef";
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1368,13 +1835,13 @@ mod tests {
         let session = |lines: &[String]| {
             let mut s = TcpStream::connect(addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            for l in lines {
-                let _ = writeln!(s, "{l}");
-            }
-            let _ = s.shutdown(std::net::Shutdown::Write);
-            let mut text = String::new();
-            let _ = s.read_to_string(&mut text);
-            text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>()
+            writeln!(s, "{}", lines.join("\n")).unwrap();
+            BufReader::new(s)
+        };
+        let read_reply = |reader: &mut BufReader<TcpStream>| {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "expected a reply");
+            serde_json::from_str::<Value>(&line).unwrap()
         };
         for first in [
             json!({"id": 1, "method": "app.quit", "params": {"force": true}}).to_string(),
@@ -1383,16 +1850,17 @@ mod tests {
             json!({"id": 1, "method": "app.quit", "token": 7}).to_string(),
             "not json".to_string(),
         ] {
-            let replies = session(&[first.clone(), json!({"id": 2, "method": "app.quit", "token": token}).to_string()]);
-            assert_eq!(replies.len(), 1, "{first}: closed after refusing: {replies:?}");
-            assert!(replies[0]["error"].as_str().is_some_and(|e| e.starts_with("unauthorized")), "{first}: {replies:?}");
+            let mut reader = session(&[first.clone(), json!({"id": 2, "method": "app.quit", "token": token}).to_string()]);
+            let reply = read_reply(&mut reader);
+            assert!(reply["error"].as_str().is_some_and(|e| e.starts_with("unauthorized")), "{first}: {reply}");
+            assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0, "{first}: closed after refusing");
         }
         assert!(ran.lock().unwrap().is_empty(), "nothing ran without the token");
-        let replies = session(&[
+        let mut reader = session(&[
             json!({"id": 1, "method": "ui.inspect", "token": token}).to_string(),
             json!({"id": 2, "method": "engine.commands"}).to_string(),
         ]);
-        assert_eq!(replies.len(), 2, "{replies:?}");
+        let replies = [read_reply(&mut reader), read_reply(&mut reader)];
         assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
         assert_eq!(*ran.lock().unwrap(), ["ui.inspect", "engine.commands"]);
     }
@@ -1405,6 +1873,22 @@ mod tests {
         let e = read_line(&mut r, MAX_LINE).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         assert!(e.to_string().contains("request too large"), "{e}");
+    }
+
+    #[test]
+    fn newline_terminated_lines_obey_the_cap() {
+        for capacity in [4, 8, 32] {
+            for (line, accepted) in [("12345678", true), ("123456789", false)] {
+                let input = format!("{line}\n");
+                let mut reader = BufReader::with_capacity(capacity, input.as_bytes());
+                let result = read_line(&mut reader, 8);
+                if accepted {
+                    assert_eq!(result.unwrap().unwrap(), line.as_bytes());
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+                }
+            }
+        }
     }
 
     /// Ordinary framing: lines split on newlines, blank lines kept, no trailing newline needed.

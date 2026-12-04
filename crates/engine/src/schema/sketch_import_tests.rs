@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::MAX_DRAWING_BYTES;
 
 use super::{
@@ -32,7 +33,25 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    let insert = ["align", "angle", "at", "fixed", "height", "name", "path", "plane", "scale", "size_from", "sketch", "text", "tolerance", "width"];
+    let insert = [
+        "align",
+        "angle",
+        "at",
+        "dpi",
+        "fixed",
+        "group",
+        "height",
+        "name",
+        "path",
+        "plane",
+        "scale",
+        "simplify",
+        "size_from",
+        "sketch",
+        "text",
+        "tolerance",
+        "width",
+    ];
     assert_keys(input_schema_for::<InsertDxfParams>(), &insert);
     assert_keys(input_schema_for::<InsertSvgParams>(), &insert);
     assert_keys(
@@ -40,7 +59,7 @@ fn schemas_and_the_key_check_agree() {
         &["angle", "at", "chord", "flip", "format", "name", "path", "pivot", "plane", "sketch", "text", "tolerance"],
     );
     assert_keys(input_schema_for::<ExportDxfParams>(), &["join", "layer", "layers", "path", "sketch", "units"]);
-    assert_keys(input_schema_for::<DrawingBoundsParams>(), &["format", "path", "text"]);
+    assert_keys(input_schema_for::<DrawingBoundsParams>(), &["dpi", "fit", "format", "path", "text"]);
 }
 
 /// Strict gives the handlers' messages for the calls they refuse for a key (a missing `path` and
@@ -59,6 +78,9 @@ fn strict_keeps_todays_errors() {
         ("sketch.insert_svg", json!({})),
         ("sketch.insert_svg", json!({"path": " "})),
         ("sketch.insert_svg", json!({"text": null})),
+        ("sketch.insert_svg", json!({"group": "yes", "text": SVG})),
+        ("sketch.insert_dxf", json!({"group": 1, "text": DXF})),
+        ("sketch.insert_dxf", json!({"group": [true], "text": DXF})),
         ("sketch.drawing_bounds", json!({})),
         ("sketch.drawing_bounds", json!({"path": ""})),
         ("sketch.drawing_bounds", json!({"path": "  "})),
@@ -193,6 +215,9 @@ fn the_types_read_like_the_handler() {
     assert_eq!(issues(json!({"text": "x", "size_from": "sheet"})), ["`size_from` must be \"geometry\" or \"viewbox\""]);
     assert!(issues(json!({"text": "x", "size_from": "viewbox", "fixed": true})).is_empty());
     assert_eq!(issues(json!({"text": "x", "fixed": "yes"})).len(), 1);
+    assert!(issues(json!({"text": "x", "group": true, "fixed": true})).is_empty() && issues(json!({"text": "x", "group": null})).is_empty());
+    assert_eq!(issues(json!({"text": "x", "group": "yes"})), ["`group` must be true or false"]);
+    assert_eq!(issues(json!({"text": "x", "group": 1})), ["`group` must be true or false"]);
     assert_eq!(issues(json!({"path": " "})), ["give `path` or `text`"]);
     assert_eq!(issues(json!({"text": "x", "sketch": true})), ["`sketch` must be an id or a name"]);
     assert_eq!(issues(json!({"text": "x", "wdth": 5})), ["unknown key `wdth`; did you mean `width`?"]);
@@ -329,7 +354,7 @@ fn drawing_bounds_replies_as_its_output_schema_says() {
 
     // A DXF, named as one: the box around its lines, and no sheet.
     let r = bounds(&mut s, json!({"text": DXF, "format": "dxf"}));
-    assert_eq!(r, json!({"min": [0.0, 0.0], "max": [30.0, 20.0], "width": 30.0, "height": 20.0}), "{r}");
+    assert_eq!(r, json!({"min": [0.0, 0.0], "max": [30.0, 20.0], "width": 30.0, "height": 20.0, "edges": 4}), "{r}");
     // An SVG with a viewBox: the box around its geometry, and the sheet the viewBox names. The
     // file's y axis points down, so both boxes come back in SolidCraft's y-up ones.
     let r = bounds(&mut s, json!({"text": SVG}));
@@ -410,6 +435,11 @@ fn replies_match_the_output_schema() {
     let r = run(&mut s, "sketch.insert_svg", json!({"text": SVG, "fixed": true, "size_from": "geometry"}));
     matches(output_schema_for::<DrawingInserted>(), &r);
     assert_eq!(r["fixed"], json!(4), "{r}");
+    // As a group: the reply names it, and matches the schema.
+    let r = run(&mut s, "sketch.insert_svg", json!({"text": SVG, "group": true, "fixed": true}));
+    matches(output_schema_for::<DrawingInserted>(), &r);
+    assert_eq!(r["fixed"], json!(2), "{r}");
+    assert!(r["group"]["id"].is_string() && r["group"]["axis"].is_string() && r["group"]["origin"].is_string(), "{r}");
     let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
     // With no sketch being edited: a new one is made, on the plane and with the name given.
     let r = run(&mut s, "sketch.insert_dxf", json!({"text": DXF, "plane": "XZ", "name": "Plate", "at": [5, 5]}));

@@ -514,7 +514,7 @@
 {"case":"gen0062","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[0.0004785206060777339,0.0003709704224361115,0.001965361840324404],"min":[0.00043950655597575013,0.00027599033722162957,0.0019285855542282625]}}
 {"case":"gen0063","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[0.931781862845332,0.5503768339622698,-1.4179557624392567],"min":[0.5374252937643829,0.38579188885459,-1.809469375245695]}}
 {"case":"gen0064","deferred":null,"error":null,"ints":{"sector":[0,0,0]},"topology":null,"values":{}}
-{"case":"gen0065","deferred":null,"error":null,"ints":{"sector":[1,0,0]},"topology":null,"values":{}}
+{"case":"gen0065","deferred":null,"error":null,"ints":{"sector":[1,1,5]},"topology":null,"values":{}}
 {"case":"gen0066","deferred":null,"error":null,"ints":{"sector":[1,0,0]},"topology":null,"values":{}}
 {"case":"gen0067","deferred":null,"error":null,"ints":{"sector":[1,0,0]},"topology":null,"values":{}}
 {"case":"gen0068","deferred":null,"error":null,"ints":{"sector":[0,0,0]},"topology":null,"values":{}}
@@ -537,7 +537,7 @@
 {"case":"gen0085","deferred":null,"error":null,"ints":{"sector":[1,0,0]},"topology":null,"values":{}}
 {"case":"gen0086","deferred":null,"error":null,"ints":{"sector":[1,0,0]},"topology":null,"values":{}}
 {"case":"gen0087","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[-14.147331939086682,4.348587548900197,1.3980045196029978]}}
-{"case":"gen0088","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[0.0014729126801314965,0.0014729126801314965,0.0018145657424669742],"min":[-0.0014729126801314965,-0.0014729126801314965,0.00039258433153128644]}}
+{"case":"gen0088","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[0.0014729126801314967,0.0014729126801314967,0.001814565621316433],"min":[-0.0014729126801314965,-0.0014729126801314965,0.000392584331531286]}}
 {"case":"gen0089","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[0.0008918451858768851,0.0021032282286646982,0.0002765015534359033],"min":[0.0003802638135964174,0.0008967717713353021,-0.00014436417902092627]}}
 {"case":"gen0090","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[2199.4665701339736,722.2009431106296,-930.5010590260467],"min":[1186.2059784771418,158.61470975004198,-1951.028668314923]}}
 {"case":"gen0091","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[13.000000000000002,7.0,7.000000000000001],"min":[-2.0,-5.362311101832848,0.0]}}
@@ -767,7 +767,7 @@
 {"case":"gen0315","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[-0.5460244955095087,1.7979334350335714,0.9788384742878278],"min":[-1.3963076049063186,1.3707311868780967,0.825415080613815]}}
 {"case":"gen0316","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[-0.001123360192853182,0.0008786669623992563,0.0005597596652185846],"min":[-0.0014245529089332502,0.0006810853377208075,0.000263435116914636]}}
 {"case":"gen0317","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[0.6488988523537497,1.059432177777683,0.0]}}
-{"case":"gen0318","deferred":null,"error":null,"ints":{"sector":[1,0,0]},"topology":null,"values":{}}
+{"case":"gen0318","deferred":null,"error":null,"ints":{"sector":[1,1,5]},"topology":null,"values":{}}
 {"case":"gen0319","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[1.3872109384399305,-0.39465634587390375,-0.4801561585867844],"min":[1.0621857528805831,-1.2833191936703194,-1.4260501735245514]}}
 {"case":"gen0320","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[1640.9937198065838,3188.2502948089636,0.0],"min":[355.3216367940388,1012.3126919577815,0.0]}}
 {"case":"gen0321","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[1.4739643814597527,0.14285714285714285,0.0838172945044772]}}
@@ -854,7 +854,7 @@
 {"case":"gen0402","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[0.0009757178877678066,0.00014285714285714281,0.0]}}
 {"case":"gen0403","deferred":null,"error":null,"ints":{"sector":[1,0,0]},"topology":null,"values":{}}
 {"case":"gen0404","deferred":null,"error":null,"ints":{"sector":[0,0,0]},"topology":null,"values":{}}
-{"case":"gen0405","deferred":null,"error":null,"ints":{"sector":[0,0,0]},"topology":null,"values":{}}
+{"case":"gen0405","deferred":null,"error":null,"ints":{"sector":[0,1,4]},"topology":null,"values":{}}
 {"case":"gen0406","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[0.0006105679738629926,0.0011609475630218863,0.0001899734705719586],"min":[0.0003145632972374017,0.0005870176147856999,0.00011003449245597845]}}
 {"case":"gen0407","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[-1.3165972211285148,1.8400450176870788,1.9197650991480177],"min":[-1.772410214062868,1.6062451250155192,1.3765766486566235]}}
 {"case":"gen0408","deferred":null,"error":null,"ints":{},"topology":null,"values":{"max":[539.551337876703,2075.5441902774282,432.51500149201013],"min":[246.03107438416555,1275.0494348762109,-15.170678849771905]}}
@@ -1061,7 +1061,7 @@
 {"case":"internal_box_with_large_fillet_f3","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[10.0,4.5,0.47619047619047616]}}
 {"case":"internal_box_with_large_fillet_f4","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[5.5,10.0,0.47619047619047616]}}
 {"case":"internal_box_with_large_fillet_f5","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[0.0,5.5,0.47619047619047616]}}
-{"case":"internal_box_with_large_fillet_f6","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[7.169649755180594,0.05921058053578565,8.105302728674577]}}
+{"case":"internal_box_with_large_fillet_f6","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[7.20442547877639,0.05921058053579825,8.075685593894992]}}
 {"case":"internal_box_with_large_fillet_f7","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[0.47619047619047616,4.5,0.0]}}
 {"case":"internal_cone_f0","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[0.4761904761904764,-1.3991044652932765,-4.551729743366544]}}
 {"case":"internal_disk_f0","deferred":null,"error":null,"ints":{},"topology":null,"values":{"point":[-0.499437089912278,0.2371904761904764,0.0]}}

@@ -128,6 +128,35 @@ fn a_long_mirrored_body_measures_as_its_source() {
     }
 }
 
+/// A cylinder mirrored in x = 0 keeps its two end circles as circles of the same radius, centred
+/// on the mirrored axis, not as the rational B-splines of their NURBs (WR-21139); its volume is
+/// the source's, pi * 10^2 * 100, and it reads back valid.
+#[test]
+fn a_mirrored_cylinder_keeps_its_circles() {
+    let mirror = [[-1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
+    let body = crate::cylinder(Vec3::new(50., 0., 0.), Vec3::Z, 10.0, 100.0).unwrap();
+    let mirrored = transform_matrix(&body, mirror).unwrap();
+    let mut circles = 0;
+    for e in &mirrored.record().edges {
+        match &e.curve {
+            solidcore_record::brep::Curve::Line { .. } => {}
+            solidcore_record::brep::Curve::Circle { frame, radius } => {
+                circles += 1;
+                assert!((radius - 10.).abs() < 1e-12, "radius {radius}");
+                let [x, y, _] = frame.origin;
+                assert!((x + 50.).abs() < 1e-12 && y.abs() < 1e-12, "centre {:?}", frame.origin);
+            }
+            other => panic!("a curved edge of the mirrored cylinder is not a circle: {other:?}"),
+        }
+    }
+    assert_eq!(circles, 2);
+    let want = std::f64::consts::PI * 100. * 100.;
+    let got = crate::measure(&mirrored).unwrap().volume;
+    assert!((got - want).abs() < 1e-9 * want, "volume {got}, expected {want}");
+    let read_back = Body::from_record(mirrored.record().clone()).unwrap();
+    assert!(matches!(crate::validity(&read_back).smlib, Some(crate::SmlibCheck::Valid)), "{:?}", crate::validity(&read_back).smlib);
+}
+
 /// A scaling or shear of a box maps its record as a rigid motion does: its faces stay planes, on
 /// the same parameters, and the volume is the determinant's (#14422). A reflection, or a body
 /// with a cylinder, still goes through SMLib and keeps the right volume.
@@ -164,6 +193,8 @@ fn blend_kinds(body: &Body) -> Vec<&'static str> {
             Surface::Blend { definition } => Some(match definition.as_ref() {
                 BlendDefinition::Procedural(_) => "procedural",
                 BlendDefinition::ExactRound(_) => "exact",
+                BlendDefinition::Offset(_) => "offset",
+                BlendDefinition::BlendOffset(_) => "blend offset",
             }),
             _ => None,
         })
@@ -216,8 +247,8 @@ fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
         kinds.extend(found.iter().copied());
         let before = body.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
         for m in matrices {
-            let motion = solidcraft_geom::brep::placement::Rigid::of_matrix(&m).unwrap();
-            assert!(solidcraft_geom::brep::placement::moved(body.record(), &motion).is_some(), "{what} {found:?}: moved exactly");
+            let motion = crate::placement::Rigid::of_matrix(&m).unwrap();
+            assert!(crate::placement::moved(body.record(), &motion).is_some(), "{what} {found:?}: moved exactly");
             let placed = transform_matrix(&body, m).unwrap();
             assert_topology(&body, &placed, m);
             assert_eq!(blend_kinds(&placed), found, "{what}: the rounds stay rounds by their definitions");
@@ -260,8 +291,8 @@ fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
             // more than rounding: that is left to the kernel, as before.
             let mut near = matrices[1];
             near[0][0] *= 1.0 + 1e-12;
-            let motion = solidcraft_geom::brep::placement::Rigid::of_matrix(&near).unwrap();
-            assert!(solidcraft_geom::brep::placement::moved(body.record(), &motion).is_none(), "{what}");
+            let motion = crate::placement::Rigid::of_matrix(&near).unwrap();
+            assert!(crate::placement::moved(body.record(), &motion).is_none(), "{what}");
         }
     }
     assert!(kinds.contains(&"exact") && kinds.contains(&"procedural"), "{kinds:?}");
@@ -276,12 +307,11 @@ fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
 #[test]
 fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     let source = periodic_cylinder();
+    assert!(std::sync::Arc::ptr_eq(&source.shared_record(), &source.shared_record()), "sharing a ready record keeps its allocation");
     let (c, s) = (0.6f64.cos(), 0.6f64.sin());
     let turn = [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -3.0, 2.0, 1.0]];
     let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
-    let eager = |m: &[[f64; 4]; 4]| {
-        solidcraft_geom::brep::placement::moved(source.record(), &solidcraft_geom::brep::placement::Rigid::of_matrix(m).unwrap()).unwrap()
-    };
+    let eager = |m: &[[f64; 4]; 4]| crate::placement::moved(source.record(), &crate::placement::Rigid::of_matrix(m).unwrap()).unwrap();
     let placed = transform_matrix(&source, turn).unwrap();
     assert!(placed.record.pending(), "placed without moving its record");
     assert_eq!((placed.face_count(), placed.edge_count(), placed.vertex_count()), (source.face_count(), source.edge_count(), source.vertex_count()));
@@ -307,17 +337,18 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     let twice = transform_matrix(&placed, shift).unwrap();
     assert!(twice.record.pending() && placed.record.pending());
     // Read: exactly the eager move's record.
-    let made = crate::lazy_moves_made();
-    let eager = |m: &[[f64; 4]; 4]| {
-        solidcraft_geom::brep::placement::moved(source.record(), &solidcraft_geom::brep::placement::Rigid::of_matrix(m).unwrap()).unwrap()
-    };
+    let eager = |m: &[[f64; 4]; 4]| crate::placement::moved(source.record(), &crate::placement::Rigid::of_matrix(m).unwrap()).unwrap();
+    let shared = placed.shared_record();
+    assert_eq!(*shared, eager(&turn));
+    assert!(std::sync::Arc::ptr_eq(&shared, &placed.clone().shared_record()), "the placed record is moved once and shared by clones");
+    assert!(!placed.record.pending(), "sharing exact geometry resolves the lazy placement");
     assert_eq!(*placed.record(), eager(&turn));
     assert_topology(&source, &placed, turn);
     let both: [[f64; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| turn[i][k] * shift[k][j]).sum()));
     for v in &twice.record().vertices {
         assert!(source.record().vertices.iter().any(|s| Vec3::from(v.point).dist(moved(both, s.point)) < 1e-9), "moved by both motions");
     }
-    assert!(crate::lazy_moves_made() >= made + 2, "each moved once it was read");
+    assert!(placed.lazy_move_made() && twice.lazy_move_made(), "each moved once it was read");
     let volume = |b: &Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
     assert!((volume(&twice) - volume(&source)).abs() < 1e-3 * volume(&source));
     // Orthonormal only to the looser bound (an imported assembly's rotations are, written to
@@ -340,4 +371,19 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert_eq!(shown, both);
     let _ = again.mesh(&crate::MeshTolerance::chord(1e-2)).unwrap();
     assert!(again.record.pending(), "meshed from the part's display");
+}
+
+/// A translation that lands a vertex past `validate_built`'s ceiling (finite, absolute
+/// value at most 1e12) is an error. The same cylinder translated by 1e9, or by 10 mm, stays a
+/// lazy record: 1e9 plus the radius is still under the ceiling, which is not the 1e9 parameter cap.
+#[test]
+fn a_translation_past_the_coordinate_ceiling_is_refused() {
+    let body = crate::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 8.0).unwrap();
+    let shift = |tx: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [tx, 0.0, 0.0, 1.0]];
+    let err = transform_matrix(&body, shift(1e12)).unwrap_err();
+    assert!(err.to_string().contains("excessive coordinate"), "{err}");
+    let near = transform_matrix(&body, shift(1e9)).unwrap();
+    assert!(near.record.pending(), "a 1e9 translation stays lazy");
+    let short = transform_matrix(&body, shift(10.0)).unwrap();
+    assert!(short.record.pending(), "a 10 mm translation stays lazy");
 }

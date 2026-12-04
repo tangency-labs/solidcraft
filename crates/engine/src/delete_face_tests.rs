@@ -1,6 +1,7 @@
 //! Delete Face: a fillet, a hole and a chamfer taken off, healed from the neighbouring planes.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -31,6 +32,39 @@ fn delete_a_fillet_face() {
     assert_eq!(f.kind.type_name(), "DeleteFaceFeature");
 }
 
+/// A selection point stays in the viewport's frame even when its component is active.
+#[test]
+fn delete_a_selected_fillet_on_a_moved_component() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 20]], "radius": 5}));
+    let full = 40.0 * 30.0 * 20.0;
+    // The round cuts the area outside a quarter circle from a 5 mm square along the 30 mm edge.
+    let rounded = full - 30.0 * 25.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    assert!((volume(&mut s, "B") - rounded).abs() < 1e-6);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Part:1", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 100, 0]}));
+
+    let h = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let point = [35.0 + h, 115.0, 15.0 + h];
+    for active in ["root", "Part"] {
+        run(&mut s, "component.activate", json!({"component": active}));
+        run(&mut s, "select.set", json!({"items": [{"type": "face", "body": "B", "point": point}]}));
+        let selected = json!({"items": &s.selection});
+        let mut preview = selected.clone();
+        preview["dry_run"] = true.into();
+        let before = s.doc.features.len();
+        run(&mut s, "selection.delete", preview);
+        assert_eq!(s.doc.features.len(), before);
+        run(&mut s, "selection.delete", selected);
+        assert!((volume(&mut s, "B") - full).abs() < 1e-6, "{active}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s, "B") - rounded).abs() < 1e-6, "{active}");
+    }
+}
+
 /// A through hole picked in the Delete selection: both halves of its wall go, and the plate
 /// closes up.
 #[test]
@@ -57,9 +91,7 @@ fn a_box_face_cannot_be_deleted() {
 }
 
 /// Deleting the round on a cylinder's top edge gives the plain cylinder back: the cylinder's
-/// side extends up to the top plane to close the gap. Delete Face refuses it today because only
-/// planar neighbours extend ([T-40](https://tickets.solidcraft.io/t/40), #14938); a chamfer on
-/// the same edge is refused the same way.
+/// side extends up to the top plane to close the gap (#14938).
 #[test]
 fn delete_a_round_on_a_cylinder_edge() {
     let mut s = Session::default();
@@ -72,4 +104,41 @@ fn delete_a_round_on_a_cylinder_edge() {
     let r = run(&mut s, "face.delete", json!({"faces": [[8.0 + h, 0, 18.0 + h]]}));
     assert!(r["feature"].is_u64(), "{r}");
     assert!((volume(&mut s, "Post") - full).abs() < 1e-3 * full, "{} vs {full}", volume(&mut s, "Post"));
+}
+
+/// A deleted face whose stored name no longer finds a face (a design saved by an older version
+/// names merged faces differently) is still deleted by the point it was picked at (#14206).
+#[test]
+fn a_deleted_face_with_a_stale_name_is_found_by_its_point() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 20]], "radius": 5}));
+    let h = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "face.delete", json!({"faces": [[35.0 + h, 15, 15.0 + h]]}));
+    assert!((volume(&mut s, "B") - 24000.0).abs() < 1e-3 * 24000.0);
+    let id = s.doc.features.last().map(|f| f.id).unwrap_or_default();
+    s.doc_mut().feature_mut(id).unwrap().face_names = vec!["F99:side:l9".to_string()];
+    s.refresh();
+    assert!((volume(&mut s, "B") - 24000.0).abs() < 1e-3 * 24000.0, "{}", volume(&mut s, "B"));
+}
+
+/// With a stale name, the point must hold exactly one face of the feature's body: on an edge two
+/// faces hold it, and in the air none does, so nothing is deleted and the face is to be picked again.
+#[test]
+fn a_stale_name_deletes_nothing_when_the_point_holds_no_face_or_several() {
+    for point in [[35.0, 15.0, 20.0], [20.0, 15.0, 60.0]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 20]], "radius": 5}));
+        let h = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+        run(&mut s, "face.delete", json!({"faces": [[35.0 + h, 15, 15.0 + h]]}));
+        let id = s.doc.features.last().map(|f| f.id).unwrap_or_default();
+        let f = s.doc_mut().feature_mut(id).unwrap();
+        f.face_names = vec!["F99:side:l9".to_string()];
+        for (p, q) in f.kind.face_points_mut().into_iter().zip([point]) {
+            *p = solidcore_record::Vec3::new(q[0], q[1], q[2]);
+        }
+        s.refresh();
+        assert!(volume(&mut s, "B") < 24000.0 - 1.0, "{point:?}: the fillet stays");
+    }
 }
