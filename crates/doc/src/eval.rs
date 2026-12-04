@@ -1352,6 +1352,11 @@ impl ModelState {
         self.kept_separate.get(&feature).copied()
     }
 
+    /// The faces Delete Face `feature` deleted beyond its pick, when it deleted any.
+    pub fn grown_faces(&self, feature: u64) -> Option<&GrownFaces> {
+        self.grown_pick.get(&feature)
+    }
+
     /// How Frame Member `feature` finished its members' ends: each body it made with its two ends ([start, end] along
     /// its line); none for any other feature.
     pub fn member_ends(&self, feature: u64) -> &[crate::frame_corners::MemberEnds] {
@@ -1494,6 +1499,9 @@ pub struct ModelState {
     /// How the pieces a join split off into bodies of their own touched the others (by feature
     /// id), for its notice.
     kept_separate: BTreeMap<u64, KeptSeparate>,
+    /// The faces each Delete Face deleted beyond its pick (by feature id), for its notice and the
+    /// dialog's highlight.
+    grown_pick: BTreeMap<u64, GrownFaces>,
     /// What each dogbone feature relieved and skipped (by feature id), for its result.
     pub(crate) dogbones: BTreeMap<u64, crate::dogbone::DogboneReport>,
     /// What each Tab and Slot did (by feature id), for its result.
@@ -1580,6 +1588,29 @@ impl PatternBodyLayout {
 /// where the source was built (see [`replay`]).
 pub type SourceStates = BTreeMap<u64, Arc<ModelState>>;
 
+/// The faces a Delete Face deleted beyond its pick, where the healer refused the pick alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrownFaces {
+    /// The body the faces were on.
+    pub body: String,
+    /// The faces, by index in the body as the feature found it (the state before it).
+    pub faces: Vec<usize>,
+    /// Why they went.
+    pub growth: kernel::Growth,
+}
+
+impl GrownFaces {
+    /// What the app says about it once the feature is made (the status line, the dialog).
+    pub fn notice(&self) -> String {
+        let n = self.faces.len();
+        let why = match (self.growth, n) {
+            (kernel::Growth::Enclosed, 1) => "the face closed in by the pick",
+            (kernel::Growth::Enclosed, _) => "the faces closed in by the pick",
+        };
+        if n == 1 { format!("Delete Face: also removed 1 face ({why})") } else { format!("Delete Face: also removed {n} faces ({why})") }
+    }
+}
+
 /// How a piece a join split off into a body of its own (`Touching::Separate`) touched the
 /// pieces it was joined with: the most any such piece shared with another, least first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1651,6 +1682,7 @@ impl ModelState {
             fitted,
             tapered,
             kept_separate,
+            grown_pick,
             pattern_left_out,
             pattern_body_layouts,
             member_ends,
@@ -1680,6 +1712,7 @@ impl ModelState {
             fitted: fitted.clone(),
             tapered: tapered.clone(),
             kept_separate: kept_separate.clone(),
+            grown_pick: grown_pick.clone(),
             pattern_left_out: pattern_left_out.clone(),
             pattern_body_layouts: pattern_body_layouts.clone(),
             member_ends: member_ends.clone(),
@@ -4989,6 +5022,8 @@ struct ModelChange {
     tapered: Option<Vec<(Vec3, kernel::Taper)>>,
     /// A join's touching pieces it kept as bodies of their own.
     kept_separate: Option<KeptSeparate>,
+    /// A Delete Face's faces deleted beyond its pick.
+    grown: Option<GrownFaces>,
     /// A Tab and Slot's joints and tool faces.
     tab_slot: Option<tab_slot::TabSlotReport>,
     /// A body Pattern's sources it left out.
@@ -5333,6 +5368,7 @@ impl ModelState {
             && self.fitted == before.fitted
             && self.tapered.keys().eq(before.tapered.keys())
             && self.kept_separate == before.kept_separate
+            && self.grown_pick == before.grown_pick
             && self.pattern_left_out == before.pattern_left_out
             && self.named_faces == before.named_faces
             && self.cut_extents.len() == before.cut_extents.len();
@@ -5383,6 +5419,7 @@ impl ModelState {
             && others_same(&self.fitted, &before.fitted, feature)
             && self.tapered.keys().filter(|k| **k != feature).eq(before.tapered.keys().filter(|k| **k != feature))
             && others_same(&self.kept_separate, &before.kept_separate, feature)
+            && others_same(&self.grown_pick, &before.grown_pick, feature)
             && others_same(&self.tab_slots, &before.tab_slots, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
@@ -5450,6 +5487,7 @@ impl ModelState {
             fitted: self.fitted.get(&feature).cloned(),
             tapered: self.tapered.get(&feature).cloned(),
             kept_separate: self.kept_separate.get(&feature).copied(),
+            grown: self.grown_pick.get(&feature).cloned(),
             tab_slot: self.tab_slots.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
@@ -5572,6 +5610,10 @@ impl ModelState {
         next.kept_separate.remove(&feature);
         if let Some(k) = change.kept_separate {
             next.kept_separate.insert(feature, k);
+        }
+        next.grown_pick.remove(&feature);
+        if let Some(g) = &change.grown {
+            next.grown_pick.insert(feature, g.clone());
         }
         next.tab_slots.remove(&feature);
         if let Some(r) = &change.tab_slot {
@@ -26523,7 +26565,7 @@ fn eval_feature_kind(
             st.named_faces.entry(f.id).or_insert_with(|| vec![face.0]);
             Ok(())
         }
-        FeatureKind::DeleteFace { faces, body, heal } => {
+        FeatureKind::DeleteFace { faces, body, heal, grow } => {
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mut picked: Vec<usize> = Vec::new();
@@ -26535,7 +26577,18 @@ fn eval_feature_kind(
                 }
             }
             let all = kernel::with_same_surface(&mb.body, &picked);
-            let left = if *heal { kernel::delete_faces(&mb.body, &all)? } else { kernel::remove_faces(&mb.body, &all)? };
+            st.grown_pick.remove(&f.id);
+            let left = match (*heal, *grow) {
+                (true, true) => {
+                    let grown = kernel::delete_faces_grown(&mb.body, &all)?;
+                    if let Some(growth) = grown.growth.filter(|_| !grown.added.is_empty()) {
+                        st.grown_pick.insert(f.id, GrownFaces { body: mb.name.clone(), faces: grown.added, growth });
+                    }
+                    grown.body
+                }
+                (true, false) => kernel::delete_faces(&mb.body, &all)?,
+                (false, _) => kernel::remove_faces(&mb.body, &all)?,
+            };
             let nb = Traced::step(left, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);

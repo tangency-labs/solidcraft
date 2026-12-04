@@ -1979,6 +1979,11 @@ impl SolveApp {
             })
             .unwrap_or_default();
         self.home.forgotten = keys("recent_forgotten");
+        // The Mac App Store build starts access to the recent files through their bookmarks
+        // before anything reads them (thumbnails, Open Recent, reopening). A no-op elsewhere.
+        for path in &self.home.recent {
+            solidcraft_bookmarks::restore(std::path::Path::new(path));
+        }
         if let Some(s) = v.get("shortcut_box") {
             self.sbox.load(s);
         }
@@ -2347,6 +2352,11 @@ impl SolveApp {
         if let Ok(v) = &r {
             sheet_views::command_opened(self, id, v);
             brush_3d::forget_picks(self);
+            if matches!(id, "face.delete" | "timeline.redefine")
+                && let Some(note) = delete::grown_note(self, v)
+            {
+                self.set_status(note, false);
+            }
             // A sketch id can be reused after undo or deletion. Its predecessor's view
             // must never become the starting camera of the newly created sketch.
             if id == "sketch.create"
