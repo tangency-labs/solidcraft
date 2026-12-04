@@ -462,6 +462,14 @@ impl Brep {
         r
     }
 
+    /// A closed single-shell sheet thickened into a hollow two-shell solid by `thickness` along
+    /// its faces' normals (negative: against them), or half each way when `symmetric`.
+    pub fn thicken_closed(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
+        let r = core::offset::thicken_closed(self.core(), thickness, symmetric).map(Brep::made_core);
+        trace::made("thicken_closed", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
+        r
+    }
+
     /// This closed solid grown by `distance` along its faces' outward normals (negative: shrunk):
     /// the convex edges extended until the moved faces meet, or (`round`) rounded with `distance`
     /// as the radius. A body that is not a closed solid is [`Error::Argument`].

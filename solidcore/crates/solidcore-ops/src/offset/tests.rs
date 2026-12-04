@@ -8,7 +8,9 @@ use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
-use super::{offset_faces, offset_sheet, offset_solid, shell, thicken, transform_face};
+use super::{
+    offset_faces, offset_sheet, offset_solid, shell, thicken, thicken_closed, transform_face,
+};
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
 use crate::{make_box, make_cylinder, make_sphere, Body, Error, Order};
@@ -8822,4 +8824,110 @@ fn a_torus_grown_past_its_hole_is_trimmed_at_its_axis() {
     assert!(rel(volume(&x), v) < 1e-9, "V {} vs {v}", volume(&x));
     assert!(rel(area, a) < 1e-9, "A {area} vs {a}");
     assert!(x.check(crate::CheckLevel::All).unwrap().is_valid());
+}
+
+/// Thickening a closed single-shell sheet produces a hollow two-shell solid (solidcraft#2693):
+/// outer shell facing outward, inner shell facing into the void cavity. Tested against exact
+/// closed-form volumes and areas on a sphere, a cube, a circular torus, and an inside-out box,
+/// plus clear refusals when thickness exceeds curvature or leaves no room.
+#[test]
+fn closed_sheet_thickens_into_two_shell_hollow_solid() {
+    all_fixes();
+
+    let check_hollow = |b: &Body, want_v: f64, want_a: f64, label: &str| {
+        assert!(b.is_manifold_solid().unwrap(), "{label}: not manifold solid");
+        let (rec, _) = b.to_record().unwrap();
+        assert_eq!(rec.shells.len(), 2, "{label}: expected 2 shells, got {}", rec.shells.len());
+        assert_eq!(rec.regions.len(), 3, "{label}: expected infinite + solid + void");
+        assert!(!rec.regions[1].void && rec.regions[2].void, "{label}: {:?}", rec.regions);
+        assert!(rel(volume(b), want_v) < 1e-9, "{label}: V {} vs {want_v}", volume(b));
+        let area = b.area(1e-10).unwrap();
+        assert!(rel(area, want_a) < 1e-9, "{label}: A {area} vs {want_a}");
+        assert!(b.check(crate::CheckLevel::All).unwrap().is_valid(), "{label}: check failed");
+    };
+
+    // Sphere R = 10: outward +2, inward -2, symmetric 2 (±1).
+    let sphere_v = |r: f64| (4.0 / 3.0) * PI * r * r * r;
+    let sphere_a = |r: f64| 4.0 * PI * r * r;
+    for (t, sym, ro, ri, label) in [
+        (2.0, false, 12.0, 10.0, "sphere +2"),
+        (-2.0, false, 10.0, 8.0, "sphere -2"),
+        (2.0, true, 11.0, 9.0, "sphere sym 2"),
+    ] {
+        let s = make_sphere([0.0; 3], 10.0).unwrap();
+        thicken_closed(&s, t, sym).unwrap();
+        check_hollow(&s, sphere_v(ro) - sphere_v(ri), sphere_a(ro) + sphere_a(ri), label);
+        assert_eq!(s.counts().unwrap()[0], 2, "{label}");
+    }
+
+    // Cube 20x20x20: outward +2 (extended corners), inward -2, symmetric 2 (±1).
+    let cube_v = |a: f64| a * a * a;
+    let cube_a = |a: f64| 6.0 * a * a;
+    for (t, sym, ao, ai, label) in [
+        (2.0, false, 24.0, 20.0, "cube +2"),
+        (-2.0, false, 20.0, 16.0, "cube -2"),
+        (2.0, true, 22.0, 18.0, "cube sym 2"),
+    ] {
+        let c = make_box([0.0; 3], [20.0; 3]).unwrap();
+        thicken_closed(&c, t, sym).unwrap();
+        check_hollow(&c, cube_v(ao) - cube_v(ai), cube_a(ao) + cube_a(ai), label);
+        assert_eq!(c.counts().unwrap(), [12, 24, 16], "{label}");
+    }
+
+    // Circular torus R = 20, r = 4: outward +1, inward -1, symmetric 2 (±1).
+    let torus_v = |r: f64| 2.0 * PI * PI * 20.0 * r * r;
+    let torus_a = |r: f64| 4.0 * PI * PI * 20.0 * r;
+    for (t, sym, ro, ri, label) in [
+        (1.0, false, 5.0, 4.0, "torus +1"),
+        (-1.0, false, 4.0, 3.0, "torus -1"),
+        (2.0, true, 5.0, 3.0, "torus sym 2"),
+    ] {
+        let tor = crate::make_torus([0.0; 3], 20.0, 4.0).unwrap();
+        thicken_closed(&tor, t, sym).unwrap();
+        check_hollow(&tor, torus_v(ro) - torus_v(ri), torus_a(ro) + torus_a(ri), label);
+        assert_eq!(tor.counts().unwrap()[0], 2, "{label}");
+    }
+
+    // Inside-out closed cube (all faces oriented inward): +2 grows inward along its normals,
+    // -2 grows outward against its normals, symmetric 2 grows ±1.
+    let inside_out_cube = || {
+        let (mut rec, _) = make_box([0.0; 3], [20.0; 3]).unwrap().to_record().unwrap();
+        if let solidcore_record::brep::Shell::Faces { faces, .. } = &mut rec.shells[0] {
+            for f in faces {
+                f.forward = !f.forward;
+            }
+        }
+        let rec = rec.canonical().unwrap().brep;
+        Body::from_record(&rec, true).unwrap().0
+    };
+    for (t, sym, ao, ai, label) in [
+        (2.0, false, 20.0, 16.0, "inside-out cube +2"),
+        (-2.0, false, 24.0, 20.0, "inside-out cube -2"),
+        (2.0, true, 22.0, 18.0, "inside-out cube sym 2"),
+    ] {
+        let c = inside_out_cube();
+        thicken_closed(&c, t, sym).unwrap();
+        check_hollow(&c, cube_v(ao) - cube_v(ai), cube_a(ao) + cube_a(ai), label);
+    }
+
+    // Thickness too large for curvature / room is refused clearly.
+    for (t, sym) in [(-10.0, false), (-12.0, false), (20.0, true), (24.0, true)] {
+        let s = make_sphere([0.0; 3], 10.0).unwrap();
+        assert!(thicken_closed(&s, t, sym).is_err(), "sphere R=10 t={t} sym={sym} must be refused");
+    }
+    for (t, sym) in [(-10.0, false), (-12.0, false), (22.0, true)] {
+        let c = make_box([0.0; 3], [20.0; 3]).unwrap();
+        assert_eq!(thicken_closed(&c, t, sym), Err(Error::NoRoom), "cube 20 t={t} sym={sym}");
+    }
+    for (t, sym) in [(-4.0, false), (-5.0, false), (10.0, true)] {
+        let tor = crate::make_torus([0.0; 3], 20.0, 4.0).unwrap();
+        assert!(thicken_closed(&tor, t, sym).is_err(), "torus r=4 t={t} sym={sym} must be refused");
+    }
+
+    // Open sheet and already-hollow two-shell solid are refused as Argument by thicken_closed.
+    let p = plate();
+    assert_eq!(thicken_closed(&p, 2.0, false), Err(Error::Argument));
+    let hollow = make_box([0.0; 3], [20.0; 3]).unwrap();
+    thicken_closed(&hollow, -2.0, false).unwrap();
+    assert_eq!(thicken_closed(&hollow, 1.0, false), Err(Error::Argument));
 }

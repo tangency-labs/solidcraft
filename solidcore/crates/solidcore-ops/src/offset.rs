@@ -28,9 +28,12 @@ use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::draft::{draft_surface, refuse_closing_wall, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::offset_by_shell;
+use solidcore::offset::offset_executive::closed_thicken::{
+    orient_closed_sheet_outward, thicken_closed_symmetric,
+};
 use solidcore::offset::offset_executive::p1::certified_offset_surface;
 use solidcore::offset::offset_executive::p2::{
-    local_operation_simple, offset_brep_simple, OffsetOptions, ShellOptions,
+    local_operation_simple, offset_brep_simple, shell_brep_simple, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
@@ -748,6 +751,66 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
         }
         match shell_brep_full(k, b, thickness, &[]) {
             Ok(made) => replace_closed(k, b, made, expect),
+            Err(e) => Ok(Err(status(e, &in_list(b)))),
+        }
+    })?
+}
+
+/// The closed single-shell sheet `body` thickened into a hollow two-shell solid by `thickness`
+/// along its faces' normals (negative: against them), or (`symmetric`) half each way: the outer
+/// shell faces outward and the inner shell faces into the cavity.
+///
+/// # Errors
+/// [`Error::Argument`] for a thickness not finite, zero or past 1e6, or a body that is not a
+/// closed manifold single-shell sheet (an open sheet, a multi-lump body, or one that already has
+/// an inner void); [`Error::NoRoom`] when an inward offset leaves no cavity inside the sheet; the
+/// kernel's refusals (folds, collapses, unsound offsets); those of [`finish_closed`].
+pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    with_body("ThickenClosed", body, |k, b| {
+        let (mut work, flipped) = match orient_closed_sheet_outward(k, b) {
+            Ok(Some(oriented)) => oriented,
+            Ok(None) => return Ok(Err(Error::Argument)),
+            Err(e) => return Ok(Err(status(e, &in_list(b)))),
+        };
+        let expect = Expect::SOLID;
+        let made = if symmetric {
+            #[allow(
+                clippy::float_arithmetic,
+                reason = "half the asked thickness for each side of a symmetric closed thicken"
+            )]
+            let half = 0.5 * thickness.abs();
+            if let Err(e) = room(k, &mut work, &[], half)? {
+                return Ok(Err(e));
+            }
+            thicken_closed_symmetric(k, &work, half)
+        } else {
+            #[allow(
+                clippy::float_arithmetic,
+                reason = "sign flip when an inward-facing closed sheet is oriented outward"
+            )]
+            let effective = if flipped { -thickness } else { thickness };
+            if effective < 0.0 {
+                #[allow(
+                    clippy::float_arithmetic,
+                    reason = "inward wall thickness for the room test: a sign, not geometry"
+                )]
+                let inward = -effective;
+                if let Err(e) = room(k, &mut work, &[], inward)? {
+                    return Ok(Err(e));
+                }
+            }
+            let options = ShellOptions {
+                offset: offset_options(effective),
+                create_offset_solid: true,
+                merge_sheet_side_walls: true,
+            };
+            shell_brep_simple(k, &work, options, &[])
+        };
+        match made {
+            Ok(hollow) => replace_closed(k, b, hollow, expect),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
