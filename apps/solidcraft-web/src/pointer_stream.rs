@@ -71,7 +71,9 @@ pub fn phase(kind: &str) -> Option<Phase> {
         "pointerdown" => Phase::Down,
         "pointermove" => Phase::Move,
         "pointerup" => Phase::Up,
-        "pointercancel" => Phase::Cancel,
+        // A capture lost with a button still held (another element took it, or the browser let it
+        // go): the release won't come here. The one after every `pointerup` holds none.
+        "pointercancel" | "lostpointercapture" => Phase::Cancel,
         "pointerover" => Phase::Enter,
         "pointerleave" => Phase::Leave,
         _ => return None,
@@ -107,9 +109,19 @@ pub fn sample(p: &WebPointer, canvas: Canvas) -> Sample {
 }
 
 /// The stream's event for a browser event with its coalesced and predicted events; `None` for an
-/// event type the stream doesn't take or a position that is not usable.
+/// event type the stream doesn't take or a position that is not usable. An end without a usable
+/// position becomes a cancellation, so the contact ends without a tap.
 pub fn convert(p: &WebPointer, coalesced: &[WebPointer], predicted: &[WebPointer], canvas: Canvas, on_canvas: bool) -> Option<PointerEvent> {
-    let phase = phase(&p.kind)?;
+    if p.kind == "lostpointercapture" && p.buttons == 0 {
+        return None;
+    }
+    let mut phase = phase(&p.kind)?;
+    let mut own_sample = sample(p, canvas);
+    if own_sample.sanitized().is_none() && matches!(phase, Phase::Up | Phase::Cancel) {
+        // End the contact without inventing a tap at a made-up position.
+        phase = Phase::Cancel;
+        own_sample.pos = Pos2::ZERO;
+    }
     let button = (matches!(phase, Phase::Down | Phase::Up) && (0..=31).contains(&p.button)).then_some(p.button as u8);
     PointerEvent {
         source: source(p),
@@ -119,7 +131,7 @@ pub fn convert(p: &WebPointer, coalesced: &[WebPointer], predicted: &[WebPointer
         buttons: p.buttons,
         button,
         on_canvas,
-        sample: sample(p, canvas),
+        sample: own_sample,
         coalesced: coalesced.iter().take(solidcraft_ui_egui::input_sources::MAX_SAMPLES).map(|c| sample(c, canvas)).collect(),
         predicted: predicted.iter().take(solidcraft_ui_egui::input_sources::MAX_PREDICTED).map(|c| sample(c, canvas)).collect(),
     }
@@ -206,7 +218,7 @@ mod web {
             // The listeners live as long as the page.
             on.forget();
         };
-        for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerover", "pointerleave"] {
+        for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "lostpointercapture", "pointerover", "pointerleave"] {
             let (pending, canvas, ctx) = (pending.clone(), canvas.clone(), ctx.clone());
             listen(
                 name,
@@ -365,10 +377,41 @@ mod tests {
             assert_eq!(convert(&pointer(kind, "pen"), &[], &[], CANVAS, true).map(|e| e.phase), Some(phase));
         }
         assert!(convert(&pointer("gotpointercapture", "pen"), &[], &[], CANVAS, true).is_none());
+        // A lost capture cancels a contact only while it still holds a button.
+        let mut lost = pointer("lostpointercapture", "pen");
+        lost.buttons = 0;
+        assert!(convert(&lost, &[], &[], CANVAS, true).is_none(), "the one after every pointerup");
+        lost.buttons = 4;
+        assert_eq!(convert(&lost, &[], &[], CANVAS, true).map(|e| e.phase), Some(Phase::Cancel));
         assert_eq!(touch_source(Some("stylus")), Some(Source::Pen));
         assert_eq!(touch_source(Some("direct")), Some(Source::Touch));
         assert_eq!(touch_source(Some("other")), None);
         assert_eq!(touch_source(None), None);
+    }
+
+    #[test]
+    fn an_end_with_no_position_cancels_the_contact() {
+        use solidcraft_ui_egui::input_sources::Pointers;
+        for kind in ["pointerup", "pointercancel"] {
+            for client in [(f64::NAN, 0.0), (0.0, f64::INFINITY), (1.0e300, 0.0)] {
+                let mut pointers = Pointers::default();
+                let mut frame = PointerFrame::default();
+                note(&mut frame, convert(&pointer("pointerdown", "pen"), &[], &[], CANVAS, true).unwrap());
+                pointers.begin_frame(frame, &[]);
+                assert!(pointers.pen_down());
+                let mut up = pointer(kind, "pen");
+                up.client = client;
+                up.buttons = 0;
+                let end = convert(&up, &[], &[], CANVAS, false).unwrap();
+                assert_eq!(end.phase, Phase::Cancel);
+                let mut frame = PointerFrame::default();
+                note(&mut frame, end);
+                let taps = pointers.begin_frame(frame, &[]);
+                assert!(!pointers.pen_down());
+                assert!(pointers.contacts().is_empty());
+                assert_eq!(taps.pen_release, None);
+            }
+        }
     }
 
     /// Hostile numbers: a position that is not a number drops the event, a zero or broken zoom

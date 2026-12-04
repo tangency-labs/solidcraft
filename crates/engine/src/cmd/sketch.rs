@@ -48,7 +48,7 @@ use drag::drag_entity;
 /// The `connect` parameter every drawing command takes (see `connect_points_except`).
 macro_rules! connect_doc {
     () => {
-        "; connect?: bool (default true: a new point landing exactly on an existing point, the origin too, is made coincident with it)"
+        "; connect?: bool (default true: a new point landing exactly on an existing point, the origin too, is joined to it: merged into it when neither point is special (the origin, linked, fixed, placed by or named in expressions, owned by a pattern or offset), otherwise made coincident with it; a point placed by expressions is not joined; `sketch.point` with an `id` keeps its point and makes it coincident)"
     };
 }
 
@@ -403,7 +403,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params("entities: [curve, point or constraint ids]; preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why)"),
+        .params("entities: [curve, point, constraint or group ids] (a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why)"),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -591,16 +591,27 @@ pub(super) fn edit_solved<T>(
             sk.points.clone(),
             sk.curves.clone(),
             sk.constraints.clone(),
+            sk.groups.clone(),
             sk.wires.clone(),
             sk.wire_constraints.clone(),
             sk.wire_constraints_holding(),
             big,
         )
     });
+    // A closed group keeps its shape, and an open one keeps everything outside it still.
+    let guard = super::sketch_group::GroupGuard::new(&sk);
     let (out, left) = f(&mut sk, &mut doc)?;
+    if let Some(guard) = &guard {
+        guard.check(&sk, "")?;
+    }
+    // A group the edit left without members goes with its axis (positions kept by index for a
+    // drag's reference stay as they are).
+    if !matches!(left, Left::MovedFrom(_)) {
+        sk.prune_groups_and_axes();
+    }
     let strictness = match before {
-        Some((points, curves, constraints, wires, wire_constraints, held, was_big)) => Strict {
-            planar: sk.points != points || sk.curves != curves || sk.constraints != constraints,
+        Some((points, curves, constraints, groups, wires, wire_constraints, held, was_big)) => Strict {
+            planar: sk.points != points || sk.curves != curves || sk.constraints != constraints || sk.groups != groups,
             wires: sk.wires != wires || sk.wire_constraints != wire_constraints,
             held,
             was_big,
@@ -714,7 +725,7 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
     // that curve away (a corner made the midpoint of the opposite side of its rectangle).
     let gone = shrunk(&unsolved, sk);
     if strict && let Some(curve) = &gone {
-        return Err(EngineError::Other(format!("that would shrink {curve} to a point: its constraints can only be met without it")));
+        return Err(EngineError::Other(shrink_message(sk, curve)));
     }
     if !rep.keeps_orientation() || far || gone.is_some() {
         let (wires, wire_constraints) = (std::mem::take(&mut sk.wires), std::mem::take(&mut sk.wire_constraints));
@@ -795,6 +806,15 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
         .and_then(|i| after.curves.get(i).map(|c| c.id.clone()))
 }
 
+/// Why a solve that shrank `curve` to a point is refused; a group's curve or axis names the group,
+/// which would collapse onto its origin.
+fn shrink_message(sk: &Sketch, curve: &str) -> String {
+    match sk.groups.iter().find(|b| b.axis == curve || b.curves.iter().any(|c| c == curve)) {
+        Some(b) => format!("that would shrink group {} to a point: its constraints can only be met by collapsing it", b.label()),
+        None => format!("that would shrink {curve} to a point: its constraints can only be met without it"),
+    }
+}
+
 /// A solve moving some point further than this many times the sketch's size (and its largest
 /// dimension value) has thrown the geometry to a far solution.
 const FLUNG: f64 = 1000.0;
@@ -806,7 +826,7 @@ const FLUNG: f64 = 1000.0;
 /// store a sketch whose curve has been squeezed away and which can never be solved back.
 pub(crate) fn collapse_reason(before: &Sketch, after: &Sketch) -> Option<String> {
     if let Some(curve) = shrunk(before, after) {
-        return Some(format!("that would shrink {curve} to a point: its constraints can only be met without it"));
+        return Some(shrink_message(after, &curve));
     }
     if flung(before, after) {
         return Some("that would throw points of the sketch far away: its constraints have no solution near the sketch as it is".into());
@@ -915,6 +935,12 @@ fn point_is_protected(sk: &Sketch, idx: usize) -> bool {
     if pt.fixed || pt.link.is_some() || pt.exprs.is_some() {
         return true;
     }
+    // A group keeps its points by id, each tied to its axis.
+    if sk.groups.iter().any(|b| b.points.iter().any(|(id, _)| *id == pt.id))
+        || sk.curves.iter().any(|c| c.kind.uses(idx) && sk.groups.iter().any(|b| b.axis == c.id || b.curves.contains(&c.id)))
+    {
+        return true;
+    }
     if sk.text_exprs().into_iter().any(|(_, expr)| expr_mentions_ident(expr, &pt.id))
         || sk.constraints.iter().filter_map(|c| c.param.as_deref()).any(|expr| expr_mentions_ident(expr, &pt.id))
     {
@@ -995,6 +1021,13 @@ fn connect_points_remapping(sk: &mut Sketch, first: usize, p: &Value, remap: &mu
 /// which are not joined again, to that point or to another at the same place. Any caller-owned
 /// point indices in `remap` are updated whenever a merged point is removed.
 fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usize], remap: &mut [usize]) -> Result<Vec<String>> {
+    connect_points_keeping(sk, first, p, joined, &[], remap)
+}
+
+/// [`connect_points_except`], where the new points `keep` are never merged away: each gets a
+/// coincident constraint instead, so a point made with an id the caller asked for keeps that
+/// id (#24863).
+fn connect_points_keeping(sk: &mut Sketch, first: usize, p: &Value, joined: &[usize], keep: &[usize], remap: &mut [usize]) -> Result<Vec<String>> {
     if !bool_(p, "connect").unwrap_or(true) {
         return Ok(Vec::new());
     }
@@ -1018,7 +1051,7 @@ fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usi
     ties.sort_by_key(|a| std::cmp::Reverse(a.1));
     let mut cons = Vec::new();
     for (o, q) in ties {
-        if let Some(survive_after) = merge_points(sk, o, q) {
+        if let Some(survive_after) = if keep.contains(&q) { None } else { merge_points(sk, o, q) } {
             for idx in remap.iter_mut() {
                 if *idx == q {
                     *idx = survive_after;
@@ -1837,6 +1870,8 @@ fn finish_sketch(s: &mut Session, p: &Value) -> Result<Value> {
 /// the sketch leaves them apart (#15414): one Undo then takes back one change of the sketch,
 /// not the whole session the person had drawn.
 pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> Result<Value> {
+    // Leaving the sketch closes the group open in it, in the edit's last step.
+    super::sketch_group::close_on_leaving(s);
     let id = s.active_sketch.take();
     s.sketching_view = None;
     let profiles = id.and_then(|i| s.model.state().sketch(i).map(|ss| ss.profiles.len())).unwrap_or(0);
@@ -1905,6 +1940,7 @@ fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) {
     use std::sync::Arc;
     let doc = Arc::make_mut(&mut step.doc);
     doc.marker = marker.filter(|m| *m < doc.features.len());
+    super::sketch_group::close_open_groups(doc);
     step.active_sketch = None;
     step.sketching_view = None;
     step.sketch_restore_marker = None;
@@ -1956,6 +1992,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
         if snap.active_sketch == Some(entry.sketch) {
             let doc = Arc::make_mut(&mut snap.doc);
             doc.marker = marker.filter(|m| *m < doc.features.len());
+            super::sketch_group::close_open_groups(doc);
             snap.active_sketch = None;
             snap.sketching_view = None;
             snap.sketch_restore_marker = None;
@@ -3225,7 +3262,9 @@ fn draw_point(s: &mut Session, p: &Value) -> Result<Value> {
             None => sk.add_point(req_vec2(cmd, p, "point")?, id.as_deref())?,
         };
         let mut tracked = [i];
-        let cons = connect_points_remapping(sk, i, p, &mut tracked)?;
+        // A point given an id keeps it: merged into the point it lands on, the id would be gone.
+        let keep: &[usize] = if id.is_some() { &[i] } else { &[] };
+        let cons = connect_points_keeping(sk, i, p, &[], keep, &mut tracked)?;
         Ok((sk.points.get(tracked[0]).map(|q| q.id.clone()).unwrap_or_default(), cons))
     })?;
     point_reply(pid, cons, info)
@@ -3471,7 +3510,7 @@ fn apply_in_order_with_size(
                 return Err(bad(cmd, "that would throw points of the sketch far away: its constraints have no solution near the sketch as it is"));
             }
             if let Some(curve) = shrunk(sk, &trial) {
-                return Err(bad(cmd, format!("that would shrink {curve} to a point: its constraints can only be met without it")));
+                return Err(bad(cmd, shrink_message(&trial, &curve)));
             }
             *sk = trial;
             return Ok(());
@@ -3681,6 +3720,10 @@ fn c_vertical(s: &mut Session, p: &Value) -> Result<Value> {
 /// A line made horizontal or vertical, or two points made level or plumb: `horizontal` says
 /// which, or, when it is `None`, the way they run now (the nearer of the two).
 fn align_axis(s: &mut Session, p: &Value, cmd: &'static str, horizontal: Option<bool>) -> Result<Value> {
+    if p.get("points").and_then(Value::as_array).is_some_and(|pts| pts.len() != 2) {
+        return Err(bad(cmd, "`points` needs exactly two point references"));
+    }
+    let p = &super::sketch_project::project_operand_array(s, p, cmd, "points", true)?;
     constrain_reply(s, p, cmd, |sk| {
         if let Some(pts) = p.get("points").and_then(Value::as_array) {
             if pts.len() != 2 {
@@ -4214,6 +4257,20 @@ fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize,
 /// can, so a dimensioned curve keeps its size and the others take it, whatever the order.
 fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.equal";
+    if let Some(Value::Array(items)) = p.get("curves") {
+        if items.len() > crate::params::MAX_STRING_LIST {
+            return Err(bad(cmd, format!("`curves` may list at most {}", crate::params::MAX_STRING_LIST)));
+        }
+        for (i, item) in items.iter().enumerate() {
+            if !item.is_string() && !super::sketch_project::model_ref(item) {
+                return Err(bad(cmd, format!("`curves` must list names; the entry {} is {item}", i + 1)));
+            }
+        }
+        if !(2..=200).contains(&items.len()) {
+            return Err(bad(cmd, "`curves` must list 2 to 200 lines, circles/arcs or ellipses"));
+        }
+    }
+    let p = &super::sketch_project::project_operand_array(s, p, cmd, "curves", false)?;
     let ids = string_list(cmd, p, "curves")?;
     if !(2..=200).contains(&ids.len()) {
         return Err(bad(cmd, "`curves` must list 2 to 200 lines, circles/arcs or ellipses"));
@@ -5083,6 +5140,16 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             }
             driven = true;
         }
+        // A closed group already holds its own sizes: with `if_redundant: "driven"`, a dimension
+        // wholly inside one at its current size measures it.
+        if !driven
+            && defines.is_none()
+            && p.get("value").is_none_or(Value::is_null)
+            && str_(p, "if_redundant").is_some_and(|m| m.eq_ignore_ascii_case("driven"))
+            && sk.locks_a_closed_group(&k)
+        {
+            driven = true;
+        }
         if driven {
             let dname = if let Some(n) = driven_name.as_deref() {
                 if let Some(why) = solidcraft_doc::Document::param_name_problem(n) {
@@ -5771,6 +5838,13 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         // 3D constraints and curves (#10608) go after the loop, so a curve and its own
         // constraint can be deleted together.
         let (mut wire_cons, mut wires) = (Vec::new(), Vec::new());
+        // Every member of the open group named: it is closed first, so the curves drawn in it go
+        // with it.
+        let mut ids = ids.clone();
+        if let Some(open) = sk.open_group_now().filter(|b| !b.curves.is_empty() && b.curves.iter().all(|c| ids.contains(c))).map(|b| b.id.clone()) {
+            let closed = sk.close_group(&open).map_err(|e| bad(cmd, e.to_string()))?;
+            ids.extend(closed.added);
+        }
         for id in &ids {
             if let Some(c) = sk.curve_index(id) {
                 curves.push(c);
@@ -5788,9 +5862,26 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             } else if sk.link(id).is_some() {
                 curves.extend(sk.link_curves(id));
                 points.extend(sk.link_points(id));
+            } else if sk.groups.iter().any(|b| &b.id == id) {
+                // A group's id ungroups it: its curves stay, as plain geometry.
+                sk.ungroup(id)?;
             } else {
                 return Err(bad(cmd, format!("unknown sketch entity `{id}`")));
             }
+        }
+        super::sketch_group::refuse_open_axis(sk, &curves, &points, cmd)?;
+        // A group whose axis goes is ungrouped first, while its axis still gives its size.
+        let ungrouping: Vec<String> = sk
+            .groups
+            .iter()
+            .filter(|b| {
+                sk.curve_index(&b.axis)
+                    .is_some_and(|a| curves.contains(&a) || sk.curves.get(a).is_some_and(|c| c.kind.point_ids().iter().any(|q| points.contains(q))))
+            })
+            .map(|b| b.id.clone())
+            .collect();
+        for b in &ungrouping {
+            sk.ungroup(b)?;
         }
         sk.remove_wire_constraints(&wire_cons);
         sk.remove_wires(&wires);
@@ -6053,6 +6144,7 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
         if sk.is_linked_curve(ci) {
             return Err(bad(cmd, "cannot detach a projected or linked curve; break its link first"));
         }
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&curve_id), cmd)?;
         let in_offset =
             sk.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &curve_id)) || sk.freeform_offsets.iter().any(|o| o.output == curve_id);
         if in_offset {
@@ -6095,6 +6187,9 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
                     let Some((ax_a, ax_b)) = line_pts(sk, l) else { continue };
                     let Some(mir_pos) = reflect_across_line(cur_new_pos, ax_a, ax_b) else { continue };
                     let Some(mir_ci) = find_mirrored_curve(sk, cur_ci, cur_new_idx, other_pi, l, &seen_curves) else { continue };
+                    if let Some(why) = sk.curves.get(mir_ci).and_then(|c| sk.group_refusal(&c.id)) {
+                        return Err(bad(cmd, why));
+                    }
                     let other_users = sk.curves.iter().filter(|c| c.kind.uses(other_pi)).count();
                     let other_protected =
                         other_pi == 0 || sk.points.get(other_pi).is_some_and(|pt| pt.fixed || pt.link.is_some() || pt.exprs.is_some());
@@ -6139,6 +6234,7 @@ fn unlink_curve_group(s: &mut Session, p: &Value) -> Result<Value> {
         serde_json::from_value(p.get("kind").cloned().unwrap_or(Value::Null)).map_err(|_| bad(cmd, "`kind` must be `equal` or `parallel`"))?;
     let ((removed, added), info) = edit_solve(s, p, cmd, false, |sk, _| {
         let ci = sk.curve_index(&curve_id).ok_or_else(|| bad(cmd, format!("unknown curve `{curve_id}`")))?;
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&curve_id), cmd)?;
         let matches_kind = |c: &ConstraintKind| match (kind, c) {
             (CurveGroupKind::Equal, ConstraintKind::Equal { a, b }) => Some((*a, *b)),
             (CurveGroupKind::Parallel, ConstraintKind::Parallel { a, b }) => Some((*a, *b)),

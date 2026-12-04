@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::history::{FaceOrigin, FaceProv, History};
 
 use crate::ModelBody;
@@ -133,10 +133,12 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     let named: Vec<Named> = named.into_iter().collect::<Option<_>>()?;
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
-    let names = qualify_at(named, &adjacency(h), by_place(&o.feature, &centres));
+    let adjacent = adjacency(h);
+    let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
+    let names = qualify_at(named, &adjacent, by_place(&o.feature, &centres));
     let names = fold_cap_pieces(names, &parents, &lineage.cap_pieces);
     Some(match lineage.pieces.as_deref() {
-        Some(pieces) => split_pieces(names, &parents, pieces, fid, &centres),
+        Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, &centres),
         None => names,
     })
 }
@@ -161,13 +163,15 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         Vec::new()
     };
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
-    let names = qualify_at(named, &adjacency(h), by_place(&o.feature, &centres));
+    let adjacent = adjacency(h);
+    let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
+    let names = qualify_at(named, &adjacent, by_place(&o.feature, &centres));
     if needed_centres.get() {
         return None;
     }
     let names = fold_cap_pieces(names, &parents, &lineage.cap_pieces);
     let names = match lineage.pieces.as_deref() {
-        Some(pieces) => split_pieces(names, &parents, pieces, fid, &centres),
+        Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, &centres),
         None => names,
     };
     (!needed_centres.get()).then_some(names)
@@ -176,18 +180,33 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
 /// What starts the role of a piece of a Split Face (`F7:split:in`): no face has it.
 const SPLIT_ROLE: &str = "split:";
 
+/// If `q` is a feature's piece role (`F7:split:in`, `F30:fold:1`), returns its prefix
+/// (`"split:"` or `"fold:"`); otherwise `None`.
+pub(crate) fn piece_role_prefix(q: &str) -> Option<&'static str> {
+    let (id, role) = q.strip_prefix('F')?.split_once(':')?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if role.starts_with(SPLIT_ROLE) {
+        Some(SPLIT_ROLE)
+    } else if role.starts_with(crate::sheet::FOLD_ROLE) {
+        Some(crate::sheet::FOLD_ROLE)
+    } else {
+        None
+    }
+}
+
 /// Whether a piece qualifier is a feature's role of the piece, not a face around it: a Split
 /// Face's (`F7:split:in`) or a Fold's of a piece of a panel's cap (`F30:fold:1`).
 pub(crate) fn is_piece_role(q: &str) -> bool {
-    q.strip_prefix('F').and_then(|rest| rest.split_once(':')).is_some_and(|(id, role)| {
-        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && (role.starts_with(SPLIT_ROLE) || role.starts_with(crate::sheet::FOLD_ROLE))
-    })
+    piece_role_prefix(q).is_some()
 }
 
 /// Whether `name` names a piece of a face by a feature's own role for it (a piece a Split Face cut,
 /// a piece of a cap a Fold parted): then it stands for that piece alone, not every piece of the face.
 pub fn names_split_piece(name: &str) -> bool {
-    crate::piece_names::piece_parts(name).is_some_and(|(_, around)| around.iter().any(|q| is_piece_role(q)))
+    let (core, _) = instance_suffix(name);
+    crate::piece_names::piece_parts(core).is_some_and(|(_, around)| around.iter().any(|q| is_piece_role(q)))
 }
 
 /// The pieces of panel caps folds parted that nothing around them told apart (numbered by place,
@@ -240,9 +259,18 @@ fn fold_cap_pieces(mut names: Names, parents: &[(String, bool)], roles: &[Option
 /// finds every piece; one to a piece finds that piece alone, wherever upstream edits move it.
 /// What the faces around a piece called it before (`F1:+z#[F1:+x,F1:+y]`, or the face's bare name
 /// for the piece nothing around it told apart) stays its [`FaceInfo::former`] name, so a design
-/// saved before still finds it. Pieces with one role (an open curve crossing a face twice) are
-/// numbered by place, and not exact.
-fn split_pieces(mut names: Names, parents: &[(String, bool)], pieces: &[Option<String>], fid: u64, centres: &dyn Fn() -> Vec<Vec3>) -> Names {
+/// saved before still finds it. A piece of a face an earlier Split Face cut takes the name a
+/// build before then gave it (`legacy`, see [`former_pieces`]), not one worked out from the
+/// face's new name, which no design saved then holds. Pieces with one role (an open curve
+/// crossing a face twice) are numbered by place, and not exact.
+fn split_pieces(
+    mut names: Names,
+    parents: &[(String, bool)],
+    legacy: Option<&[String]>,
+    pieces: &[Option<String>],
+    fid: u64,
+    centres: &dyn Fn() -> Vec<Vec3>,
+) -> Names {
     if pieces.len() != names.faces.len() || parents.len() != names.faces.len() {
         return names;
     }
@@ -260,7 +288,11 @@ fn split_pieces(mut names: Names, parents: &[(String, bool)], pieces: &[Option<S
         key.insert(marker.as_str());
         let key: Vec<&str> = key.into_iter().collect();
         let name = piece_name(&stem, &key, tie.as_deref());
-        info.former = Some(std::mem::replace(slot, name.clone()));
+        // The face it came from has a former name of its own (an earlier Split Face cut it): the
+        // piece's is the one worked out from that, as the build that saved it named the piece.
+        let before = info.former.as_ref().and(legacy).and_then(|l| l.get(i)).cloned();
+        let now = std::mem::replace(slot, name.clone());
+        info.former = Some(before.unwrap_or(now));
         info.bounds.insert(marker);
         renamed.entry(name).or_default().push(i);
     }
@@ -283,11 +315,28 @@ fn split_pieces(mut names: Names, parents: &[(String, bool)], pieces: &[Option<S
     names
 }
 
-/// Whether `face` came only from faces of tools the feature built whose roles are not known.
+/// The names a build before Split Face named its pieces (#22228) gave these faces, where one of
+/// them is such a piece (`None` otherwise): each face as it was named then, its
+/// [`FaceInfo::former`] name, told apart from the faces that share it by the faces around it, as
+/// [`qualify_at`] told them apart then. A piece of a piece (a face two Split Faces cut) is named
+/// after its parent's former name this way, so a design saved then still finds it (#24956). The
+/// names are each one face's, as `qualify_at` numbers any it cannot tell apart; a stored name that
+/// still matches several faces asks for a reselection.
+fn former_pieces(named: &[Named], adjacent: &[(usize, usize)], centres: Option<&dyn Fn() -> Vec<Vec3>>) -> Option<Vec<String>> {
+    if named.iter().all(|n| n.former.is_none()) {
+        return None;
+    }
+    let then: Vec<Named> = named.iter().map(|n| Named { name: n.former.clone().unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
+    Some(qualify_at(then, adjacent, centres).faces.as_ref().clone())
+}
+
+/// Whether `face` was built by this feature without roles (either from an unnamed tool operand or
+/// directly from a profile/cap origin, such as a wrapped cylinder emboss).
 fn built_by_unnamed_tool(face: &FaceProv, operands: &[OperandNames]) -> bool {
     !face.origins.is_empty()
         && face.origins.iter().all(|origin| match *origin {
             FaceOrigin::Face { operand, face } => operands.get(operand).is_some_and(|op| op.is_unnamed_tool_face(face)),
+            FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => true,
             _ => false,
         })
 }

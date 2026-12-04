@@ -30,9 +30,9 @@ pub(crate) fn thread_size_references(source: &str) -> Vec<String> {
     if is_literal_thread_size(source) { Vec::new() } else { crate::text_params::references(source) }
 }
 
+/// A designation the thread service reads is the size itself, not an expression to evaluate.
 fn is_literal_thread_size(source: &str) -> bool {
-    crate::parse_tapped_thread(source).is_some()
-        || crate::thread_forms::ThreadForm::of_designation(source).is_some_and(|form| form.parse(source, 1).is_ok())
+    crate::read_thread(source).is_ok()
 }
 
 impl FeatureKind {
@@ -409,6 +409,11 @@ impl Document {
 
     /// The next free `dN` name.
     pub fn next_d_name(&self) -> String {
+        self.free_d_names().next().unwrap_or_else(|| "d1".into())
+    }
+
+    /// Available model parameter names in order, including when an edit adds several inputs.
+    pub fn free_d_names(&self) -> impl Iterator<Item = String> + use<> {
         // Their numbers, so trying d1, d2 … writes no names: a design with thousands of named
         // inputs wrote that many for every new one.
         let driven: Vec<&str> = self
@@ -422,8 +427,7 @@ impl Document {
             .map(String::as_str)
             .collect();
         let taken = numbers_after("d", self.taken_names().chain(driven));
-        let n = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
-        format!("d{n}")
+        (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
     }
 
     /// Give a feature's inputs parameter names (keeping existing names in place).
@@ -1058,6 +1062,9 @@ pub enum ParamUser {
     Joint { joint: u64, name: String, input: String },
     /// A component's quantity in bills of materials ([`crate::metadata::BOM_QUANTITY`]).
     Quantity { component: u64, name: String },
+    /// A part number built from an expression ([`crate::metadata::PART_NUMBER_EXPRESSION`]): a
+    /// component's, or the design's own (component 0).
+    PartNumber { component: u64, name: String },
     /// A sheet metal or plastic rule's value (`kind` says which, `field` which value).
     Rule { kind: String, name: String, field: String },
     /// The plane a canvas lies on (`input` is its label, e.g. `Offset`).
@@ -1078,6 +1085,8 @@ impl ParamUser {
             },
             ParamUser::Joint { name, input, .. } => format!("joint {name} ({input})"),
             ParamUser::Quantity { name, .. } => format!("component {name} (quantity)"),
+            ParamUser::PartNumber { component: 0, .. } => "the design's part number".into(),
+            ParamUser::PartNumber { name, .. } => format!("component {name} (part number)"),
             ParamUser::Rule { kind, name, field } => format!("{kind} rule {name} ({field})"),
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
@@ -1411,10 +1420,27 @@ impl Document {
                 }
             }
         }
+        for study in &self.assembly.studies {
+            for pk in &study.params {
+                if pk.name == name || expr::references(&pk.value).iter().any(|r| r == name) {
+                    out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
+                }
+            }
+        }
         for c in &self.components {
             if c.metadata.bom_quantity().is_some_and(|e| expr::references(e).iter().any(|r| r == name)) {
                 out.push(ParamUser::Quantity { component: c.id, name: c.name.clone() });
             }
+        }
+        // Part numbers built from an expression (#26038).
+        let part_number_uses = |m: &crate::Metadata| {
+            m.text(crate::metadata::PART_NUMBER_EXPRESSION).is_some_and(|e| crate::text_params::references(e).iter().any(|r| r == name))
+        };
+        if part_number_uses(&self.metadata) {
+            out.push(ParamUser::PartNumber { component: 0, name: "the design".into() });
+        }
+        for c in self.components.iter().filter(|c| part_number_uses(&c.metadata)) {
+            out.push(ParamUser::PartNumber { component: c.id, name: c.name.clone() });
         }
         let uses = |e: &str| expr::references(e).iter().any(|r| r == name);
         let rule_uses = |field: &str, e: &str| rule_references(field, e).iter().any(|r| r == name);
@@ -1482,12 +1508,21 @@ impl Document {
     /// saved the design read it (`2 g` was 2 × `g`, not 2 grams), and its comment says why. No
     /// value changes. A listed name that isn't reserved now, or that nothing has, is left alone.
     pub(crate) fn rename_unit_word_params(&mut self, names: &[String]) -> Result<()> {
+        self.rename_unit_params_with(names, expr::rename_word)
+    }
+
+    /// Recover names from readers that already recognised unit literals.
+    pub(crate) fn recover_unit_word_params(&mut self, names: &[String]) -> Result<()> {
+        self.rename_unit_params_with(names, expr::rename_reference)
+    }
+
+    fn rename_unit_params_with(&mut self, names: &[String], rename: fn(&str, &str, &str) -> String) -> Result<()> {
         for old in names {
             if !expr::is_reserved(old) || !self.name_taken(old) {
                 continue;
             }
             let new = self.free_name(&format!("{old}_param"));
-            self.rename_param_with(old, &new, expr::rename_word)?;
+            self.rename_param_with(old, &new, rename)?;
             let note = format!("renamed from `{old}`, which is now a unit");
             let had = self.param_comment(&new);
             let comment = if had.is_empty() { note } else { format!("{had} ({note})") };
@@ -1652,10 +1687,36 @@ impl Document {
                 }
             }
         }
+        for study in &mut self.assembly.studies {
+            for pk in &mut study.params {
+                let target_is_text = texts.contains(&pk.name);
+                if pk.name == old {
+                    pk.name = new.to_string();
+                    n += 1;
+                }
+                if !text && !target_is_text {
+                    let r = rename(&pk.value, old, new);
+                    if r != pk.value {
+                        pk.value = r;
+                        n += 1;
+                    }
+                }
+            }
+        }
         for c in &mut self.components {
             let Some(e) = c.metadata.bom_quantity() else { continue };
             let r = expr::rename_reference(e, old, new);
             if r != e && c.metadata.set(crate::metadata::Owner::Component, crate::metadata::BOM_QUANTITY, r.into()).is_ok() {
+                n += 1;
+            }
+        }
+        // Part numbers built from an expression (#26038).
+        let owners = std::iter::once((crate::metadata::Owner::Design, &mut self.metadata))
+            .chain(self.components.iter_mut().map(|c| (crate::metadata::Owner::Component, &mut c.metadata)));
+        for (owner, m) in owners {
+            let Some(e) = m.text(crate::metadata::PART_NUMBER_EXPRESSION) else { continue };
+            let r = crate::text_params::rename_reference(e, old, new);
+            if r != e && m.set(owner, crate::metadata::PART_NUMBER_EXPRESSION, r.into()).is_ok() {
                 n += 1;
             }
         }
@@ -2272,7 +2333,7 @@ pub(crate) mod param_rows_tests {
 
     fn cube(sizes: [&str; 3]) -> FeatureKind {
         let [length, width, height] = sizes.map(Expr::new);
-        FeatureKind::Box { corner: crate::point_expr(Vec3::ZERO), length, width, height, operation: Operation::NewBody, centred: false }
+        FeatureKind::Box { corner: crate::point_expr(Vec3::ZERO), length, width, height, operation: Operation::NewBody, centred: false, turn: None }
     }
 
     /// A feature as `add_feature` makes one, to give another id, name, kind and input names.
@@ -2553,5 +2614,28 @@ pub(crate) mod param_rows_tests {
         // `p0` lists every feature, in timeline order.
         let all: Vec<String> = (0..features).map(|i| format!("Feature:F{i}")).collect();
         assert_eq!(rows[0].used_by, all);
+    }
+
+    #[test]
+    fn renaming_numeric_param_keeps_text_study_param_values_unchanged() {
+        let mut doc = Document::new("rename-study-param");
+        doc.set_param("width", "10 mm", None, None).unwrap();
+        doc.set_text_param("caption", "width", None).unwrap();
+        doc.set_param("height", "20 mm", None, None).unwrap();
+        doc.assembly.studies.push(crate::motion::MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: Vec::new(),
+            configs: Vec::new(),
+            params: vec![
+                crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "width".into() },
+                crate::motion::StudyParamKey { step: 0, name: "height".into(), value: "width * 2".into() },
+            ],
+        });
+        doc.rename_param("width", "span").unwrap();
+        let pks = &doc.assembly.studies[0].params;
+        assert_eq!(pks[0].value, "width");
+        assert_eq!(pks[1].value, "span * 2");
     }
 }

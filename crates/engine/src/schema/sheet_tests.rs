@@ -1,5 +1,6 @@
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::CornerJoinParams;
 use super::{
@@ -90,7 +91,7 @@ fn schemas_and_the_key_check_agree() {
         &keys(&["angle", "body", "curve", "fixed", "flip", "points", "position", "radius", "sketch", "stays"]),
     );
     assert_keys(input_schema_for::<UnfoldParams>(), &keys(&["body", "fixed"]));
-    assert_keys(input_schema_for::<ConvertParams>(), &keys(&["bends", "body", "direction", "engrave", "face", "faces", "rule", "skip"]));
+    assert_keys(input_schema_for::<ConvertParams>(), &keys(&["bends", "body", "direction", "engrave", "face", "faces", "keep_body", "rule", "skip"]));
     assert_keys(input_schema_for::<RecognizeParams>(), &keys(&["bends", "body", "face", "new_rule", "rule", "skip"]));
     assert_keys(input_schema_for::<MeasureBodyParams>(), &["body", "face"]);
     assert_keys(input_schema_for::<PathFlangeParams>(), &keys(&["body", "curves", "edge", "radius", "sketch"]));
@@ -1328,4 +1329,26 @@ fn a_bead_reply_matches_the_output_schema() {
     let warned = r["param_warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("colour"))));
     assert!(warned, "{r}");
     assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+}
+
+#[test]
+fn flat_pattern_blank_fields_match_the_output_schema() {
+    let schema = output_schema_for::<FlatPatternResult>();
+    let schema = schema.as_value();
+    let mut s = sheet();
+    s.param_check = ParamCheck::Warn;
+    let plain = quiet(&mut s, "sheet.flat_pattern", json!({}));
+    assert!(conforms(schema, schema, &plain), "{plain}");
+    assert_eq!(plain["blank_axes"], "min_area");
+    assert!(plain["blank_size_mm"].is_array() && plain["blank_angle_deg"].is_number());
+    let summary = quiet(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+    assert!(conforms(schema, schema, &summary), "{summary}");
+    for key in ["blank_size_mm", "blank_angle_deg", "blank_axes"] {
+        assert_eq!(summary[key], plain[key], "{key}");
+    }
+    let mut bent = worked_sheet();
+    bent.param_check = ParamCheck::Warn;
+    let r = quiet(&mut bent, "sheet.flat_pattern", json!({}));
+    assert!(conforms(schema, schema, &r), "{r}");
+    assert_eq!(r["blank_axes"], "bends");
 }

@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_sketch::linalg;
 
 use super::{
@@ -215,26 +215,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     }
     let scale = loop_scale(tree, &around, &vals);
     let raw_bounds = limit_bounds(tree, &vars);
-    let mut bounds = raw_bounds.clone();
     let start: Vec<f64> = vars.iter().map(|(id, i)| vals.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
-    // A ball joint moves by a turn from where it starts, not by its Euler angles (`BallTurn`).
-    let balls = ball_turns(tree, &vars, &start, &raw_bounds);
-    let mut x0 = start.clone();
-    for k in balls.iter().flat_map(|b| b.at..b.at + 3) {
-        if let (Some(x), Some(b)) = (x0.get_mut(k), bounds.get_mut(k)) {
-            (*x, *b) = (0.0, (f64::NEG_INFINITY, f64::INFINITY));
-        }
-    }
-    // The joints' values for the solve's `x`.
-    let values = |x: &[f64]| -> Vec<f64> {
-        let mut v = x.to_vec();
-        for b in &balls {
-            if let (Some(q), Some(slot)) = (b.values(x), v.get_mut(b.at..b.at + 3)) {
-                slot.copy_from_slice(&q);
-            }
-        }
-        v
-    };
     // A distance steps by a share of the chain's size, of the way to the target or of the point's
     // reach from its joints, whichever is longest (one slider on its own has no size, and a part
     // turning about a joint far from its point moves that far).
@@ -251,47 +232,75 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
         .iter()
         .map(|(id, i)| if tree.joints.get(id).is_some_and(|j| j.kind.is_angle(*i)) { STEP_ANGLE.to_radians() } else { STEP_SHARE * span })
         .collect();
-    // Every value around the chain and its loops, links included, moves at most a step at a time:
-    // a value a link sets can turn far more than the one that drives it, and a loop must stay
-    // closed on the way, as joint.drive steps its loops.
-    let mut paced: Vec<((u64, usize), f64)> = Vec::new();
-    // A ball joint is paced by its turn (`cap`) instead: near pitch 0 a small turn changes its yaw
-    // and roll a lot.
-    for j in around.iter().filter_map(|id| tree.joints.get(id)).filter(|j| !balls.iter().any(|b| b.id == j.id)) {
-        for i in 0..j.kind.dofs().len() {
-            paced.push(((j.id, i), if j.kind.is_angle(i) { STEP_ANGLE.to_radians() } else { STEP_SHARE * span }));
-        }
-    }
+    // A ball joint moves by a turn from where it starts (`BallTurn`) unless it is resting on a
+    // limit away from pitch 0 / ±π: there its Z-Y-Z angles don't lock and `bounded_step` holds
+    // the limit directly without clamping after the step (#25705).
+    let mut balls: Vec<BallTurn> = ball_turns(tree, &vars, &start, &raw_bounds).into_iter().filter(|b| !b.on_a_limit()).collect();
+    let (mut x, mut bounds, paced) = parametrise(tree, &around, &raw_bounds, span, &start, &balls);
     let tol = (1e-10 * scale).min(1e-7);
     let mt = if r.axis.is_some() { 6 } else { 3 };
     let spent = Cell::new(0usize);
     let mut work = vals.clone();
     let mut workspace = super::PlacementWorkspace::new(tree);
-    let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &values(x), &mut work, &spent);
-    let mut x = x0.clone();
     let miss = |res: &[f64]| res.iter().take(mt).map(|v| v * v).sum::<f64>().sqrt();
-    let before = f(&x0).map_or(f64::INFINITY, |r| miss(&r));
+    let before =
+        misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(&x, &balls), &mut work, &spent).map_or(f64::INFINITY, |r| miss(&r));
     let effort = if explain { THOROUGH } else { FRAME };
     let mut damping = frame.as_ref().map_or(START_DAMPING, |carry| carry.damping);
-    let res = approach(
-        &mut f,
-        &|a, b| stride(asm, &vals, &vars, &paced, &values(a), &values(b)),
-        mt,
-        &mut x,
-        &bounds,
-        &cap,
-        tol,
-        loose_gap(scale),
-        effort,
-        &mut damping,
-    )
+    let mut res = {
+        let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent);
+        approach(
+            &mut f,
+            &|a, b| stride(asm, &vals, &vars, &paced, &apply_balls(a, &balls), &apply_balls(b, &balls)),
+            mt,
+            &mut x,
+            &bounds,
+            &cap,
+            tol,
+            loose_gap(scale),
+            effort,
+            &mut damping,
+        )
+    }
     .ok_or("a closed loop on its chain is open and can't close (joint.list shows its conflict)")?;
+    // If a ball joint started inside its limits (solved via `BallTurn`) and ran into a limit away
+    // from pitch 0 / ±π, finish from there in its Z-Y-Z angles so `bounded_step` slides smoothly
+    // along the cone without carrying high clamping damping into the next frame (#25705).
+    if !balls.is_empty() && miss(&res) > tol {
+        let reached = apply_balls(&x, &balls);
+        let next_balls: Vec<BallTurn> = ball_turns(tree, &vars, &reached, &raw_bounds).into_iter().filter(|b| !b.on_a_limit()).collect();
+        if balls.iter().any(|b| next_balls.iter().all(|n| n.id != b.id)) {
+            let (mut x2, bounds2, paced2) = parametrise(tree, &around, &raw_bounds, span, &reached, &next_balls);
+            let mut damping2 = START_DAMPING;
+            let res2 = {
+                let mut f2 = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &next_balls), &mut work, &spent);
+                approach(
+                    &mut f2,
+                    &|a, b| stride(asm, &vals, &vars, &paced2, &apply_balls(a, &next_balls), &apply_balls(b, &next_balls)),
+                    mt,
+                    &mut x2,
+                    &bounds2,
+                    &cap,
+                    tol,
+                    loose_gap(scale),
+                    effort,
+                    &mut damping2,
+                )
+            };
+            if let Some(res2) = res2
+                && miss(&res2) <= miss(&res)
+            {
+                (x, bounds, balls, res, damping) = (x2, bounds2, next_balls, res2, damping2);
+            }
+        }
+    }
     if let Some(carry) = frame {
         carry.damping = if damping.is_finite() { damping.clamp(1e-9, MOST_CARRIED_DAMPING) } else { START_DAMPING };
     }
     let mut out = Reached::default();
     let point_miss = res.iter().take(3).map(|v| v * v).sum::<f64>().sqrt();
     let turn_miss = (res.iter().skip(3).take(mt - 3).map(|v| v * v).sum::<f64>().sqrt() / scale).to_degrees();
+    let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent);
     if explain && (point_miss > REACH_TOL || turn_miss > REACH_TOL) {
         // The limits it rests on: the target pulls the value past them (−Jᵀr over the target's
         // rows, ignoring pulls at right angles to the miss: under a millionth of the value's own
@@ -371,7 +380,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     // The stored values that changed, when that got it closer (by more than the solver's noise:
     // a held part doesn't creep).
     let gained = before - miss(&res) > 1e-7;
-    for ((id, i), v) in vars.iter().zip(&values(&x)).filter(|_| gained) {
+    for ((id, i), v) in vars.iter().zip(&apply_balls(&x, &balls)).filter(|_| gained) {
         let Some(j) = tree.joints.get(id) else { continue };
         if j.values.get(*i) == Some(v) {
             continue;
@@ -503,6 +512,60 @@ impl BallTurn {
         }
         Some(out)
     }
+
+    /// Whether this ball starts at a limit, far enough from pitch `0` / `±π` that its Z-Y-Z angles
+    /// don't lock — solving it directly in Z-Y-Z lets `bounded_step` hold active limits instead of
+    /// clamping after a rotation-vector step (#25705).
+    fn on_a_limit(&self) -> bool {
+        let rem = self.start[1].rem_euclid(std::f64::consts::PI);
+        if !(rem > 0.1 && rem < std::f64::consts::PI - 0.1) {
+            return false;
+        }
+        self.start.iter().zip(self.bounds).any(|(v, (lo, hi))| {
+            let at = |l: f64| l.is_finite() && (v - l).abs() <= 1e-9 * l.abs().max(1.0);
+            at(lo) || at(hi)
+        })
+    }
+}
+
+/// Convert solver state `x` into joint values by applying each `BallTurn`.
+fn apply_balls(x: &[f64], balls: &[BallTurn]) -> Vec<f64> {
+    let mut v = x.to_vec();
+    for b in balls {
+        if let (Some(q), Some(slot)) = (b.values(x), v.get_mut(b.at..b.at + 3)) {
+            slot.copy_from_slice(&q);
+        }
+    }
+    v
+}
+
+/// Initial solver state, bounds, and paced scalar values for `base` given `balls`.
+fn parametrise(
+    tree: &Tree,
+    around: &BTreeSet<u64>,
+    raw_bounds: &[(f64, f64)],
+    span: f64,
+    base: &[f64],
+    balls: &[BallTurn],
+) -> (Vec<f64>, Vec<(f64, f64)>, Vec<((u64, usize), f64)>) {
+    let mut x0 = base.to_vec();
+    let mut bounds = raw_bounds.to_vec();
+    for k in balls.iter().flat_map(|b| b.at..b.at + 3) {
+        if let (Some(x), Some(b)) = (x0.get_mut(k), bounds.get_mut(k)) {
+            (*x, *b) = (0.0, (f64::NEG_INFINITY, f64::INFINITY));
+        }
+    }
+    // Every value around the chain and its loops, links included, moves at most a step at a time:
+    // a value a link sets can turn far more than the one that drives it, and a loop must stay
+    // closed on the way, as joint.drive steps its loops. A ball joint in `balls` is paced by its
+    // turn (`cap`) instead: near pitch 0 a small turn changes its yaw and roll a lot.
+    let mut paced = Vec::new();
+    for j in around.iter().filter_map(|id| tree.joints.get(id)).filter(|j| !balls.iter().any(|b| b.id == j.id)) {
+        for i in 0..j.kind.dofs().len() {
+            paced.push(((j.id, i), if j.kind.is_angle(i) { STEP_ANGLE.to_radians() } else { STEP_SHARE * span }));
+        }
+    }
+    (x0, bounds, paced)
 }
 
 /// The ball joints among `vars` with all three values there, in order.

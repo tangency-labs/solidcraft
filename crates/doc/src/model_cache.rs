@@ -22,8 +22,8 @@ pub struct SavedModel {
 
 /// Records refer to these at most.
 const MAX_ITEMS: usize = 1_000_000;
-/// Bodies, sketches, sheets, sketch keys and named face points all the states hold together, at
-/// most (a state is a list of clones).
+/// Bodies, sketches, surface sheets, sketch keys, named face points and pattern slots all states
+/// hold together, at most (a state is a list of clones).
 const MAX_HELD: usize = 50_000_000;
 /// Longest text a record holds (bytes). A feature's warning can quote every generated name of
 /// the edges it picked: 122,701 characters in one design, whose saved model was refused, so it
@@ -47,7 +47,8 @@ fn same_marking(a: &ThreadInfo, b: &ThreadInfo) -> bool {
             axis,
             start,
             end,
-            form: _,
+            series: _,
+            class: _,
             hand: _,
             starts: _,
         } = t;
@@ -57,7 +58,8 @@ fn same_marking(a: &ThreadInfo, b: &ThreadInfo) -> bool {
         && a.body == b.body
         && a.designation == b.designation
         && a.internal == b.internal
-        && a.form == b.form
+        && a.series == b.series
+        && a.class == b.class
         && a.hand == b.hand
         && a.starts == b.starts
         && numbers(a).iter().zip(numbers(b).iter()).all(|(x, y)| x.to_bits() == y.to_bits())
@@ -348,6 +350,7 @@ struct BodyKey {
     name: String,
     source_name: Option<String>,
     source_transform: [u64; 16],
+    support_frame: Option<[[u64; 4]; 4]>,
 }
 
 impl BodyKey {
@@ -370,6 +373,7 @@ impl BodyKey {
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
+            support_frame: b.support_frame.map(|m| m.map(|col| col.map(f64::to_bits))),
         }
     }
 }
@@ -534,6 +538,9 @@ impl Writer {
         if b.source_transform != crate::IDENTITY {
             r["source_transform"] = json!(b.source_transform);
         }
+        if let Some(m) = b.support_frame {
+            r["support_frame"] = json!(m);
+        }
         if let Some(line) = &b.frame_member_line {
             r["frame_member_line"] = json!(line.as_ref());
         }
@@ -545,6 +552,12 @@ impl Writer {
         }
         if b.envelope {
             r["envelope"] = json!(true);
+        }
+        // The faces built with Certify Geometry off and not proved: the application's to keep,
+        // not the record's ([`kernel::rigor`]).
+        let fast = b.body.unchecked_faces();
+        if !fast.is_empty() {
+            r["unchecked_faces"] = json!(fast);
         }
         if let Some(look) = &b.imported {
             let faces: Vec<Json> = look.faces.iter().map(|(name, (color, opacity))| json!([name, color, opacity])).collect();
@@ -578,7 +591,7 @@ impl Writer {
         self.body_index.entry(key(body)).or_insert(first);
         let (mut at, mut of) = (body.clone(), first);
         // Down the rounds, until a body made on one already written.
-        while let Some((before, edges)) = at.rounds().map(|(b, e)| (b.clone(), e.to_vec())) {
+        while let Some((before, edges, turn)) = at.rounds().map(|(b, e, t)| (b.clone(), e.to_vec(), t)) {
             let (i, new) = match self.body_index.get(&key(&before)) {
                 Some(i) => (*i, false),
                 None => {
@@ -587,7 +600,12 @@ impl Writer {
                     (self.bodies.len() - 1, true)
                 }
             };
-            self.rounds.push(json!({"body": of, "before": i, "edges": edges}));
+            let turn = match turn {
+                solidcraft_kernel::FilletTurn::Mitre => "mitre",
+                solidcraft_kernel::FilletTurn::Swept => "swept",
+                solidcraft_kernel::FilletTurn::Auto => "auto",
+            };
+            self.rounds.push(json!({"body": of, "before": i, "edges": edges, "turn": turn}));
             if !new {
                 break;
             }
@@ -717,6 +735,9 @@ impl Writer {
             "tapered": serde_json::to_value(&st.tapered).ok()?,
             "pattern_left_out": serde_json::to_value(&st.pattern_left_out).ok()?,
         });
+        if !st.pattern_body_layouts.is_empty() {
+            r["pattern_body_layouts"] = serde_json::to_value(&st.pattern_body_layouts).ok()?;
+        }
         // Only a state after a Frame Member has ends to keep: the rest stay as small as before.
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
@@ -980,6 +1001,13 @@ impl SavedModel {
                 }
                 b.source_transform = m;
             }
+            if let Some(m) = r.get("support_frame") {
+                let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: support frame"))?;
+                if m.iter().flatten().any(|x| !x.is_finite()) {
+                    return Err(bad("saved model: support frame"));
+                }
+                b.support_frame = Some(m);
+            }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
             if let Some(record) = r.get("round_member") {
@@ -988,6 +1016,13 @@ impl SavedModel {
                 b.certify_round_member(data);
             }
             b.envelope = r.get("envelope").and_then(Json::as_bool).unwrap_or(false);
+            if let Some(faces) = r.get("unchecked_faces") {
+                let faces: Vec<usize> = serde_json::from_value(faces.clone()).map_err(|_| bad("saved model: unchecked faces"))?;
+                if faces.iter().any(|&f| f >= b.body.face_count()) {
+                    return Err(bad("saved model: unchecked faces"));
+                }
+                b.body = b.body.clone().with_unchecked_faces(faces);
+            }
             // Measured once here, so every state holding it adds it up for the cache's budget.
             b.bytes = b.body.retained_bytes();
             if let Some(look) = r.get("imported") {
@@ -1121,6 +1156,13 @@ impl SavedModel {
                 held = held.saturating_add(surface_weight.get(index(Some(i), surface_weight.len())?).copied().unwrap_or(usize::MAX));
             }
             held = held.saturating_add(key_sets.get(index(s.get("sketch_key_set"), key_sets.len())?).map_or(0, BTreeMap::len));
+            if let Some(layouts) = s.get("pattern_body_layouts") {
+                let invalid = || bad("saved model: pattern layouts");
+                for layout in layouts.as_object().ok_or_else(invalid)?.values() {
+                    let slots = layout.get("made_slots").and_then(Json::as_array).ok_or_else(invalid)?;
+                    held = held.saturating_add(1).saturating_add(slots.len());
+                }
+            }
             if held > MAX_HELD {
                 return Err(bad("saved model: states"));
             }
@@ -1196,6 +1238,10 @@ impl SavedModel {
                     Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },
+                pattern_body_layouts: match s.get("pattern_body_layouts") {
+                    Some(v) => serde::Deserialize::deserialize(v).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 // Older saved models have none: a cache is read back only by the source that wrote it.
                 member_ends: match s.get("member_ends") {
                     Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
@@ -1204,6 +1250,8 @@ impl SavedModel {
                 named_faces,
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
+                // So is a Delete Face's: the notice and highlight are for the pick just made.
+                grown_pick: BTreeMap::new(),
                 // A Tab and Slot's report is for the evaluation that made it too.
                 tab_slots: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
@@ -1212,6 +1260,11 @@ impl SavedModel {
                 legacy_picks: BTreeMap::new(),
                 // What a cut was drawn as is read by the evaluation that made it.
                 cut_extents: BTreeMap::new(),
+                // Fold replay falls back to `sources` (pre-fold state) when opened from cache.
+                fold_runs: BTreeMap::new(),
+                // What a join added is read against the evaluation that made it.
+                grown: BTreeMap::new(),
+                hole_start_moved: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -1239,13 +1292,22 @@ impl SavedModel {
         let refused = || bad("saved model: rounds");
         let list = self.records.get("rounds").and_then(Json::as_array).filter(|l| l.len() <= self.bodies.len()).ok_or_else(refused)?;
         let place = |v: Option<&Json>| v.and_then(Json::as_u64).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < self.bodies.len());
-        // Per body, the body its rounds were made on and their edges.
-        let mut made: Vec<Option<(usize, Vec<(usize, f64)>)>> = vec![None; self.bodies.len()];
+        // Per body, the body its rounds were made on, their edges, and their turn choice.
+        let mut made: Vec<Option<(usize, Vec<(usize, f64)>, solidcraft_kernel::FilletTurn)>> = vec![None; self.bodies.len()];
         for r in list {
             let (body, before) = (place(r.get("body")).ok_or_else(refused)?, place(r.get("before")).ok_or_else(refused)?);
             let edges: Vec<(usize, f64)> = serde_json::from_value(r.get("edges").cloned().ok_or_else(refused)?).map_err(|_| refused())?;
+            let turn = match r.get("turn") {
+                None => solidcraft_kernel::FilletTurn::Mitre,
+                Some(v) => match v.as_str() {
+                    Some("mitre") => solidcraft_kernel::FilletTurn::Mitre,
+                    Some("swept") => solidcraft_kernel::FilletTurn::Swept,
+                    Some("auto") => solidcraft_kernel::FilletTurn::Auto,
+                    _ => return Err(refused()),
+                },
+            };
             match made.get_mut(body) {
-                Some(slot @ None) => *slot = Some((before, edges)),
+                Some(slot @ None) => *slot = Some((before, edges, turn)),
                 _ => return Err(refused()),
             }
         }
@@ -1262,7 +1324,7 @@ impl SavedModel {
                     *on = true;
                 }
                 match made.get(at).and_then(Option::as_ref) {
-                    Some((before, _)) => at = *before,
+                    Some((before, _, _)) => at = *before,
                     None => break,
                 }
                 if on_chain.get(at).copied().unwrap_or(false) {
@@ -1273,10 +1335,10 @@ impl SavedModel {
                 if let Some(on) = on_chain.get_mut(k) {
                     *on = false;
                 }
-                let Some(Some((before, edges))) = made.get(k) else { continue };
+                let Some(Some((before, edges, turn))) = made.get(k) else { continue };
                 let before = bodies.get(*before).cloned().ok_or_else(refused)?;
                 let body = bodies.get(k).cloned().ok_or_else(refused)?;
-                *bodies.get_mut(k).ok_or_else(refused)? = body.with_rounds_of(&before, edges.clone())?;
+                *bodies.get_mut(k).ok_or_else(refused)? = body.with_rounds_of(&before, edges.clone(), *turn)?;
             }
         }
         Ok(bodies)
@@ -1636,8 +1698,9 @@ impl Model {
         }
         let marker = doc.marker.unwrap_or(usize::MAX);
         let constructions = super::construction_indices(doc);
-        let ctx = context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal);
-        let shared = shared_context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal);
+        let certify = certify_digest(kernel::rigor::for_design(doc.certify_geometry));
+        let ctx = context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
+        let shared = shared_context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
         let origin_frames = states.first().map(|s| s.origin_frames.clone()).unwrap_or_default();
         let empty = Arc::new(ModelState { origin_frames, ..ModelState::default() });
         let mut before = empty.clone();
@@ -1728,12 +1791,17 @@ impl Model {
                 unkept_error: errored,
                 state: state.unwrap_or_else(|| before.clone()),
             };
-            // A model saved before rebuildable ordinary members were recorded (#4003) needs
-            // reevaluation for trims. Auto and path bodies intentionally emit no such record.
+            // A model saved before every member laid along lines was recorded (#4003), jointed ones
+            // and pieces of split lines included, needs reevaluation for trims. Path bodies
+            // intentionally emit no such record.
             if !result.skipped
                 && !result.unkept
                 && super::frame_member::needs_trim_records(&result.state, &f.kind)?
-                && !result.state.frame_members.iter().any(|m| m.feature == f.id)
+                && result
+                    .state
+                    .bodies
+                    .iter()
+                    .any(|b| b.feature == f.id && !result.state.frame_members.iter().any(|m| m.feature == f.id && m.body == b.name))
             {
                 return Err(bad("saved model: frame members"));
             }
@@ -1947,5 +2015,65 @@ mod tests {
         assert_eq!(w.surface_sheets(&st_neg), Some(vec![1]), "-0.0 sheet must not reuse +0.0 index");
         assert_eq!(w.surface_sheets(&st_neg_again), Some(vec![1]), "bit-identical -0.0 sheet must reuse its index");
         assert_eq!(w.surface_sheets.len(), 2);
+    }
+
+    #[test]
+    fn saved_model_round_trips_rounds_turn_and_defaults_missing_turn_to_mitre() {
+        let mut doc = Document::new("rounds turn cache");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        doc.add_feature(
+            FeatureKind::Fillet {
+                edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
+                radius: "2".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: crate::FilletTurn::Auto,
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let orig = st.bodies.first().expect("filleted block");
+        let (_, orig_edges, orig_turn) = orig.body.rounds().expect("rounds recorded on filleted body");
+        assert_eq!(orig_turn, solidcraft_kernel::FilletTurn::Auto);
+
+        let saved = model.saved(&doc).expect("saved model");
+        let adopted = Model::adopt(&doc, &saved).expect("adopt with turn");
+        let st_restored = adopted.state();
+        let restored = st_restored.bodies.first().expect("restored block");
+        let (_, restored_edges, restored_turn) = restored.body.rounds().expect("restored rounds");
+        assert_eq!(restored_edges, orig_edges);
+        assert_eq!(restored_turn, solidcraft_kernel::FilletTurn::Auto);
+
+        // Older saved models without a `"turn"` key in `"rounds"` default cleanly to Mitre.
+        let mut legacy = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        for r in legacy.records["rounds"].as_array_mut().expect("rounds array") {
+            r.as_object_mut().expect("round object").remove("turn");
+        }
+        let legacy_adopted = Model::adopt(&doc, &legacy).expect("adopt legacy rounds without turn");
+        let st_legacy = legacy_adopted.state();
+        let legacy_block = st_legacy.bodies.first().expect("legacy block");
+        let (_, _, legacy_turn) = legacy_block.body.rounds().expect("legacy rounds");
+        assert_eq!(legacy_turn, solidcraft_kernel::FilletTurn::Mitre);
     }
 }

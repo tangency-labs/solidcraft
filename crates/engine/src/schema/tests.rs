@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 
 use schemars::Schema;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::check::schema_keys;
 use super::features::{BoxParams, ExtrudeParams};
@@ -1510,21 +1511,28 @@ fn step_and_component_link_schema_keys_and_replies() {
     assert_keys(
         input_schema_for::<InsertStepParams>(),
         &[
+            "angle",
+            "axis",
             "body_index",
             "envelope",
             "flatten",
             "folder",
+            "format",
             "history",
             "link",
             "matrix",
             "name",
             "names",
+            "options",
+            "origin",
             "overwrite",
+            "parent",
             "path",
             "reader",
             "split_folder",
             "split_to_files",
             "tolerance",
+            "translate",
             "up",
         ],
     );

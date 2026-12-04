@@ -87,6 +87,16 @@ impl Turn {
     }
 }
 
+/// Per-edge turn rule for [`Brep::blend_dropping_turns`]: at a two-round sharp-side-edge Turn
+/// corner, whichever blended edge carries the highest `group` chooses how the corner turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeTurn {
+    /// How turns owned by this edge's group close.
+    pub turn: Turn,
+    /// Chronological precedence group (higher wins where two groups meet at one Turn corner).
+    pub group: u32,
+}
+
 /// The second side of [`Brep::chamfer_sides`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ChamferSecond {
@@ -271,6 +281,35 @@ impl Brep {
         r
     }
 
+    /// [`Brep::blend_dropping`] with per-edge turn overrides ([`EdgeTurn`]), one per entry of
+    /// `edges` (or empty to use `turn` for every edge).
+    pub fn blend_dropping_turns(
+        &self,
+        kind: Blend,
+        turn: Turn,
+        edge_turns: &[EdgeTurn],
+        edges: &[[f64; 3]],
+        sizes: &[f64],
+        tolerance: f64,
+    ) -> Result<(Brep, Vec<bool>)> {
+        if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() || !(edge_turns.is_empty() || edge_turns.len() == edges.len()) {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::blend_dropping_turns(self.core(), kind, turn, edge_turns, edges, sizes, tolerance).map(|(b, d)| (Brep::made_core(b), d));
+        trace::call(
+            "blend_dropping_turns",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || {
+                let turns: Vec<(&str, u32)> = edge_turns.iter().map(|t| (t.turn.word(), t.group)).collect();
+                json!({"kind": kind.word(), "turn": turn.word(), "edge_turns": turns,
+                    "edges": trace::picks(self, PickKind::Edge, edges, tolerance), "sizes": sizes})
+            },
+        );
+        r
+    }
+
     /// [`Brep::blend`] with corner setbacks: each of `corners` picks the vertex nearest it
     /// (within `tolerance`), a corner where every edge is blended, and that corner's patch starts
     /// `setbacks[j]` along each of its edges from the vertex (one distance per corner, as SMLib
@@ -411,6 +450,17 @@ impl Brep {
             &r,
             || json!({"open_faces": trace::picks(self, PickKind::Face, open_faces, tolerance), "thickness": thickness}),
         );
+        r
+    }
+
+    /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
+    /// body's face order. An empty selection gives a closed hollow body.
+    pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
+        let r = core::offset::shell_faces(self.core(), open, thickness).map(Brep::made_core);
+        trace::made("shell", &[self], &r, || {
+            let picked: Vec<_> = open.iter().map(|face| json!({"index": face, "at": []})).collect();
+            json!({"open_faces": {"kind": "face", "picked": picked}, "thickness": thickness})
+        });
         r
     }
 

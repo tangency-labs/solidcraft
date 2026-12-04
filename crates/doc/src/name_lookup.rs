@@ -556,6 +556,14 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
+    let whole = numbered_edge_whole_faces(name)?;
+    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
+    // Each face it separates is whole: no other piece of it is left to be the one picked. The
+    // edge is verified by that name, so the faces it separates are the `whole` stems.
+    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+}
+
+pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
     // Each face of the name without its piece number (`F4:side:l6#2` is `F4:side:l6`).
     let mut numbered = false;
     let whole: Vec<&str> = name
@@ -574,13 +582,7 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
             _ => part,
         })
         .collect();
-    if !numbered {
-        return None;
-    }
-    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    // Each face it separates is whole: no other piece of it is left to be the one picked. The
-    // edge is verified by that name, so the faces it separates are the `whole` stems.
-    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+    numbered.then_some(whole)
 }
 
 /// The pieces of a saved whole closed edge that a later feature split by putting a vertex on it
@@ -1433,14 +1435,15 @@ impl FaceHit {
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
         use solidcraft_kernel::{Members, point_closest};
         let b = st.bodies.get(self.body)?;
-        let record = b.body.record();
+        let topology = b.body.topology();
         let tolerance = on_tolerance(b);
         let nearest = point_closest(p, &b.body, Members::Faces(&[self.face])).ok()??;
         if nearest.distance <= tolerance {
             return Some(p);
         }
-        let edges: Vec<usize> =
-            record.edges.iter().enumerate().filter(|(_, e)| e.uses.iter().any(|u| u.face as usize == self.face)).map(|(i, _)| i).collect();
+        let edges: Vec<usize> = (0..topology.edge_count())
+            .filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == self.face)))
+            .collect();
         let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
         Some(if clear { nearest.to } else { self.pick_point(st, p) })
     }
@@ -1451,7 +1454,7 @@ impl FaceHit {
 /// 1e-7. [`FaceHit::exact_pick`] keeps a pick this near its face and moves one this near an edge of it clear
 /// of the edge; the extrude's edge pick reads a pick this near an edge as on it, so the two agree.
 pub(crate) fn on_tolerance(b: &ModelBody) -> f64 {
-    b.body.record().tolerance.max(1e-7)
+    b.body.tolerance().max(1e-7)
 }
 
 /// The incentre and inradius of triangle abc (`None`: degenerate).
@@ -1828,7 +1831,110 @@ pub(crate) fn face_resolved_on_body(st: &ModelState, body_index: usize, name: &s
 /// [`resuffixed_level_face`]. A feature that works on the face's material (a shell, an offset
 /// face, a draft) still uses [`locate_face_on_body`] and refuses split or un-split faces.
 pub fn locate_level_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
-    locate_face_on_body(st, body, name, p).or_else(|| split_face_piece(st, name, p)).or_else(|| resuffixed_level_face(st, body, name, p))
+    locate_face_on_body(st, body, name, p)
+        .or_else(|| split_face_piece(st, name, p))
+        .or_else(|| resuffixed_level_face(st, body, name, p))
+        .or_else(|| numbered_level_face(st, body, name, p))
+}
+
+/// For a hole's start face saved under a name that several bodies' faces carry exactly at the
+/// saved point `p`: the one face the hole's `axis` enters, its outward normal against the
+/// drilling direction. A Combine that keeps its tool leaves such a pair (#25379): the cut body's
+/// new face and the tool's face it came from lie on each other and keep the tool face's name,
+/// facing opposite ways, so the point alone cannot tell them apart ([`locate_in`] refuses it).
+/// `None` without a finite point and axis, or when not exactly one such face is entered.
+pub fn hole_entry_face(st: &ModelState, name: &str, p: Vec3, axis: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || !axis.is_finite() || name.is_empty() || legacy_name(name).is_some() {
+        return None;
+    }
+    let axis = crate::unit_direction(axis)?;
+    let mut entered = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).flat_map(|(bi, b)| {
+        let names = naming::names(b);
+        (0..names.faces.len())
+            .filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly))
+            .filter_map(|f| on_face(b, f, p))
+            .filter(|&(face, point)| b.body.face_normal_at(face, point).ok().flatten().is_some_and(|n| n.dot(axis) < -1e-6))
+            .map(|(face, point)| FaceHit { body: bi, face, point, verified: names.verified(face), on_point: true })
+            .collect::<Vec<_>>()
+    });
+    let hit = entered.next()?;
+    entered.next().is_none().then_some(hit)
+}
+
+/// For a surface-level reference saved under a numbered piece (`stem#k`, `stem#[…]#k`: only its
+/// number told it from pieces nothing else told apart): the one face of that stem the saved point
+/// `p` lies on. An edit can leave the face whole again, or split it otherwise, so the number ranks
+/// other pieces or none; every piece of a face lies on that face's surface, so the face of the
+/// stem that holds the point is at the level the pick stood for. Prefers the target `body` (when
+/// named) before scanning all solid bodies, as [`locate_face_on_body`] does. `None` without a
+/// point, for any other name, or when the point lies on no face of the stem or on several.
+fn numbered_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() || crate::sheet::split_sheet_face_name(name).is_some() {
+        return None;
+    }
+    let (core, _) = crate::history_names::instance_suffix(name);
+    let (_, number) = core.rsplit_once('#')?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let search = |bodies: &[(usize, &ModelBody)]| -> Option<FaceHit> {
+        let mut on = bodies.iter().flat_map(|&(bi, b)| {
+            let names = naming::names(b);
+            (0..names.faces.len())
+                .filter(|&f| crate::history_names::matches(&names, f, name).is_some())
+                .filter_map(|f| on_face(b, f, p))
+                .map(|(face, point)| FaceHit { body: bi, face, point, verified: names.verified(face), on_point: true })
+                .collect::<Vec<_>>()
+        });
+        let hit = on.next()?;
+        on.next().is_none().then_some(hit)
+    };
+    if let Some(i) = body.and_then(|n| st.bodies.iter().position(|b| b.name == n))
+        && let Some(b) = st.bodies.get(i).filter(|b| !b.body.is_mesh())
+        && let Some(hit) = search(&[(i, b)])
+    {
+        return Some(hit);
+    }
+    let solids: Vec<(usize, &ModelBody)> = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).collect();
+    search(&solids)
+}
+
+/// For a reference that reads only a face's surface (a tangent plane), saved under a piece name
+/// (`stem#k`, `stem#[…]`, `stem#[…]#k`) whose stem now names one face: that face, when the
+/// saved point moved onto the face's surface (its foot there, along the surface's normal) lands
+/// on the face. An edit can join the pieces into one face again (the cut that split it no longer
+/// reaches it) and move the face off the saved point at the same time (a smaller radius): then no
+/// piece name and no point find it. Every piece lay on the stem's surface, so the one face of the
+/// stem is the surface the pick stood for, and the foot is where the pick is now, at the same
+/// angle round a round face. A point whose foot falls past the face's edges (beyond the end of a
+/// cylinder) still finds nothing. The hit is not `on_point`: the caller says that it found the face
+/// by geometry. `None` for a name that is no piece name, without a point, for a face that is no
+/// plane, cylinder, cone, sphere or torus, or when the stem names no face or several, on one body
+/// or across bodies.
+pub fn whole_again_surface_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() || crate::sheet::split_sheet_face_name(name).is_some() {
+        return None;
+    }
+    let (core, _) = crate::history_names::instance_suffix(name);
+    if naming::strip_piece(core) == core {
+        return None;
+    }
+    let mut found = None;
+    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for face in (0..names.faces.len()).filter(|&f| crate::history_names::matches(&names, f, name).is_some()) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((bi, face, names.verified(face)));
+        }
+    }
+    let (body, face, verified) = found?;
+    let b = st.bodies.get(body)?;
+    let surface = solidcraft_kernel::face_surface(&b.body, face)?;
+    let (foot, _) = solidcraft_kernel::datum::surface_foot_and_normal(surface, p).ok()?;
+    let (face, point) = on_face(b, face, foot)?;
+    Some(FaceHit { body, face, point, verified, on_point: false })
 }
 
 /// For a surface-level reference (`Hole`, `Extrude` From/To, …) saved under a non-numbered
@@ -2249,6 +2355,29 @@ pub(crate) fn body_has_face_named(b: &ModelBody, name: &str) -> bool {
         return false;
     }
     body_has_exact_face_named(b, name) || unique_resuffixed_on_body(&naming::names(b), name).is_some()
+}
+
+/// Whether a stored face name `name` targets only the specific split/fold piece(s) in `named`
+/// (not every piece sharing the face stem): either `name` itself carries a piece role
+/// (`names_split_piece`), or `name` is a legacy linked-piece synonym on a face whose current name
+/// carries a piece role (for assemblies saved before linked split/fold piece roles kept their
+/// prefix).
+pub fn is_split_piece_match(b: &ModelBody, name: &str, named: &[usize]) -> bool {
+    if crate::history_names::names_split_piece(name) {
+        return true;
+    }
+    if named.is_empty() {
+        return false;
+    }
+    let (core, _) = crate::history_names::instance_suffix(name);
+    if crate::piece_names::piece_parts(core).is_none() {
+        return false;
+    }
+    let names = naming::names(b);
+    named.iter().all(|&i| {
+        names.faces.get(i).is_some_and(|live| crate::history_names::names_split_piece(live))
+            && names.info.get(i).is_some_and(|info| info.synonyms.iter().any(|s| s == name))
+    })
 }
 
 /// The faces of a body that are the stored name's face or pieces of it (by stem). A name saved

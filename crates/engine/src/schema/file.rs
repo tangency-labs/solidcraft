@@ -99,6 +99,9 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
+    /// Per-export names by placed body and persistent face reference. Each name can appear on several faces.
+    #[serde(default)]
+    pub face_names: solidcraft_io::StepFaceNames,
     /// The file to write.
     pub path: String,
     /// The bodies to export, by name. Default: every body.
@@ -611,11 +614,11 @@ fn chord_value<E: serde::de::Error>(v: &Value) -> Result<Option<f64>, E> {
 }
 
 /// `chord` of a command whose contract derives its reading: `null` is left out.
-fn chord_mm<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+pub(super) fn chord_mm<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     chord_value(&Value::deserialize(d)?)
 }
 
-fn chord_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn chord_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": ["number", "null"], "minimum": solidcraft_io::MIN_CHORD, "maximum": solidcraft_io::MAX_CHORD})
 }
 

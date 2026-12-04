@@ -55,7 +55,8 @@ fn only_test_code_can_stop_a_plugin_time_limit_clock() {
 }
 
 use super::*;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 #[test]
 fn edit_form_prefill_validates_fields_and_programmatic_open_is_refused() {
@@ -273,7 +274,14 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
                 json!({"plugin":"sample","grant":"fuel","approve":tools::APPROVE}),
             ),
         ] {
-            let failure = PluginFailure { requested_limits: None, plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
+            let failure = PluginFailure {
+                requested_limits: None,
+                fixed_budget: false,
+                plugin: "Sample".into(),
+                file: file.map(String::from),
+                exporting: false,
+                error,
+            };
             let original = failure.text();
             let explained = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure))).to_string();
             assert!(explained.starts_with(&original), "{explained}");
@@ -286,7 +294,14 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
             let unchanged = explain_named(&session, &manifest, "make", error.clone().into());
             assert!(matches!(&unchanged, EngineError::Plugin(actual) if actual == &error));
             assert!(structured_tool_error(&unchanged.to_string()).is_none());
-            let failure = PluginFailure { requested_limits: None, plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
+            let failure = PluginFailure {
+                requested_limits: None,
+                fixed_budget: false,
+                plugin: "Sample".into(),
+                file: file.map(String::from),
+                exporting: false,
+                error,
+            };
             let original = failure.text();
             let unchanged = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure)));
             assert!(matches!(unchanged, EngineError::PluginFailed(_)));
@@ -593,6 +608,89 @@ fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
     assert!(craft_plugin::parse_manifest_with_layouts(&oversized, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| Ok(Vec::new())).is_err());
 }
 
+fn design_host(session: Session) -> SolidCraftHost {
+    SolidCraftHost {
+        user_data: None,
+        session,
+        input_folders: Vec::new(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        messages: Vec::new(),
+    }
+}
+
+/// A 6 mm wall does not fit in a 10 mm cube, so this shell fails to compute.
+fn failing_shell(suppressed: bool) -> Value {
+    json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
+}
+
+/// A feature that fails to compute comes back in the command's reply, as it does from a script,
+/// and the run goes on (#24815). The run may not commit while that feature still fails.
+#[test]
+fn a_failing_feature_is_in_the_reply_and_refuses_only_the_commit_that_keeps_it() {
+    let mut host = design_host(Session::default());
+    host.begin_transaction().unwrap();
+    host.run_command("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    let reply = host.run_command("timeline.add", &failing_shell(false)).unwrap();
+    assert!(reply["error"].as_str().is_some_and(|e| !e.is_empty()), "{reply}");
+    // Calls after it still run, and see the error on the feature.
+    let inspected = host.run_command("timeline.inspect", &json!({"feature": "Thin"})).unwrap();
+    assert_eq!(inspected["error"], reply["error"], "{inspected}");
+    let refused = host.commit_transaction();
+    assert!(matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("`Thin`")), "{refused:?}");
+    assert!(host.session.doc.features.is_empty(), "a refused commit changes nothing");
+    // Deleting the feature that failed lets the same run commit what worked.
+    host.run_command("timeline.delete", &json!({"features": ["Thin"]})).unwrap();
+    host.commit_transaction().unwrap();
+    let names: Vec<_> = host.session.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Block"]);
+
+    // Added suppressed, then switched on: the same.
+    host.begin_transaction().unwrap();
+    host.run_command("timeline.add", &failing_shell(true)).unwrap();
+    host.run_command("timeline.suppress", &json!({"feature": "Thin", "suppressed": false})).unwrap();
+    assert!(host.commit_transaction().is_err());
+    host.run_command("timeline.suppress", &json!({"feature": "Thin", "suppressed": true})).unwrap();
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.doc.features.len(), 2, "a suppressed feature that would fail may stay");
+}
+
+/// A feature that failed before the run, and that the run leaves alone, does not refuse it; once
+/// the run changes that feature, it must compute. A feature the run breaks without touching it
+/// refuses the run too.
+#[test]
+fn a_feature_that_failed_before_the_run_refuses_it_only_when_the_run_changes_it() {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    let reply = session.execute("timeline.add", &failing_shell(false)).unwrap();
+    assert!(reply["error"].is_string(), "{reply}");
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    host.run_command("solid.cylinder", &json!({"radius": 2, "height": 4, "name": "Pin"})).unwrap();
+    host.commit_transaction().unwrap();
+    host.begin_transaction().unwrap();
+    host.run_command("timeline.rename", &json!({"feature": "Thin", "name": "Thinner"})).unwrap();
+    assert!(host.commit_transaction().is_err());
+    host.rollback_transaction().unwrap();
+
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    session.execute("solid.shell", &json!({"faces": [[5, 5, 10]], "thickness": "2 mm", "name": "Walls"})).unwrap();
+    assert!(session.model.results.iter().all(|r| r.error.is_none()));
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    host.run_command("timeline.edit", &json!({"feature": "Block", "set": {"height": "1.5"}})).unwrap();
+    let refused = host.commit_transaction();
+    assert!(matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("`Walls`")), "{refused:?}");
+}
+
 fn panel_host() -> SolidCraftHost {
     let package = Package {
         requested_limits: None,
@@ -618,6 +716,25 @@ fn panel_host() -> SolidCraftHost {
         form_source: None,
         messages: Vec::new(),
     }
+}
+
+#[test]
+fn a_panel_declared_hidden_waits_for_show_panel() {
+    let mut manifest = panel_manifest();
+    manifest["runtime"]["ui"]["panels"][0]["initially_visible"] = json!(false);
+    let package = Package {
+        requested_limits: None,
+        manifest: parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap(),
+        approval: "approved".into(),
+        component: Vec::new(),
+    };
+    let mut session = Session::default();
+    panels::register_package(&mut session, &package).unwrap();
+    assert!(!session.plugin_panels()[0].visible);
+    assert!(panel_host().session.plugin_panels()[0].visible, "without the key a panel starts visible");
+    session.plugin_state.ui_caller = Some("sample".into());
+    panels::show_panel(Some(&mut session), "jobs", true).unwrap();
+    assert!(session.plugin_panels()[0].visible);
 }
 
 #[test]
@@ -1220,6 +1337,7 @@ fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
     for allowed in [1, 50, 5000] {
         let failure = PluginFailure {
             requested_limits: None,
+            fixed_budget: false,
             plugin: "Sample".into(),
             file: None,
             exporting: false,
@@ -1239,6 +1357,7 @@ fn limit_stop_advice_identifies_the_budget_that_must_change() {
         for requested in [50, 100, 150] {
             let failure = PluginFailure {
                 requested_limits: Some(json!({(limit): requested})),
+                fixed_budget: false,
                 plugin: "Sample".into(),
                 file: None,
                 exporting: false,
@@ -1257,6 +1376,7 @@ fn limit_stop_advice_identifies_the_budget_that_must_change() {
 fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     let failure = |file: &str, reason: &str| PluginFailure {
         requested_limits: None,
+        fixed_budget: false,
         plugin: "Sample".into(),
         file: Some(file.into()),
         exporting: false,
@@ -1315,6 +1435,7 @@ mod native {
             let package = read_package(&fixture.path()).unwrap();
             let failure = PluginFailure {
                 requested_limits: package.requested_limits,
+                fixed_budget: false,
                 plugin: "Sample".into(),
                 file: None,
                 exporting: false,
@@ -1365,6 +1486,46 @@ mod native {
         // Outside any plugin run the command answers too.
         assert_eq!(s.execute("plugin.preview", &json!({})).unwrap()["preview"], json!(false));
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
+    }
+
+    /// A plugin can try a feature, see it fail and delete it, and its run goes on and commits
+    /// (#24815). Leaving the failing feature behind refuses the whole run.
+    #[test]
+    fn a_plugin_run_goes_on_after_a_feature_fails_and_commits_once_it_is_deleted() {
+        let f = Fixture::new("call $box");
+        let mut m = manifest();
+        m["runtime"]["commands"] = json!(["solid.box", "timeline.add", "timeline.delete"]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        // A 6 mm shell on the top face of a 10 mm cube fails to compute.
+        let shell = r#"{"feature":{"type":"shell","name":"Thin","faces":[[5,5,10]],"thickness":"6 mm"}}"#;
+        let delete = r#"{"features":["Thin"]}"#;
+        let data = |at: u32, text: &str| format!("(data (i32.const {at}) \"{}\")", text.replace('"', r"\22"));
+        let call = |name: u32, name_len: usize, args: u32, args_len: usize| {
+            format!("i32.const {name} i32.const {name_len} i32.const {args} i32.const {args_len} i32.const 0 call $run\n")
+        };
+        let add = call(2048, "timeline.add".len(), 2560, shell.len());
+        let remove = call(3072, "timeline.delete".len(), 3328, delete.len());
+        let segments = [data(2048, "timeline.add"), data(2560, shell), data(3072, "timeline.delete"), data(3328, delete)].join("\n    ");
+        let write = |body: &str| {
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", body)
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        };
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+
+        write(&format!("      {add}      {remove}      call $box\n"));
+        let run = f.run(&mut s).unwrap();
+        assert_eq!(s.doc.features.len(), 2, "the cube and the plugin's box: {run}");
+        assert!(s.doc.find_feature("Thin").is_none());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+
+        write(&format!("      {add}      call $box\n"));
+        let before = s.doc.to_json();
+        let refused = f.run(&mut s).unwrap_err().to_string();
+        assert!(refused.contains("`Thin`"), "{refused}");
+        assert_eq!(s.doc.to_json(), before, "a refused run changes nothing");
     }
 
     #[test]
@@ -2042,6 +2203,81 @@ mod native {
     }
 
     #[test]
+    fn a_fixed_budget_entry_that_runs_out_of_fuel_does_not_advise_the_preference() {
+        // A listener and a workspace hook each have a fuel budget of 1,000,000 that no preference or
+        // install approval raises, so the message must not send the user to Max plugin fuel.
+        let fixed = |text: &str, what: &str| {
+            assert!(text.contains("1,000,000"), "{what}: {text}");
+            assert!(text.contains("fixed budget"), "{what}: {text}");
+            assert!(!text.contains("Preferences"), "{what}: {text}");
+            assert!(!text.contains("Max plugin fuel"), "{what}: {text}");
+            assert!(!text.contains("when you install it"), "{what}: {text}");
+        };
+        let f = workspace_fixture_running("document.inspect", "{}", "(loop $forever br $forever)");
+        let mut session = Session::default();
+        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+        fixed(&error.to_string(), "workspace hook");
+
+        let f = Fixture::new("(loop $forever br $forever)");
+        let mut m = manifest();
+        m["capabilities"] = json!(["commands@0.2", "design@0.1"]);
+        m["runtime"]["commands"] = json!([]);
+        m["runtime"]["limits"] = json!({"fuel":200_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
+        m["runtime"]["entries"] = json!([{"name":"refresh","effect":"read","input_schema":{"type":"object"}}]);
+        m["runtime"]["listeners"] = json!([{"entry":"refresh","on":["design.changed"]}]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let mut s = Session::default();
+        f.install(&mut s, json!({}));
+        let token = s.design_token();
+        design_changed(&mut s, Some(token));
+        fixed(&s.plugin_state.listener_failures["sample"], "listener");
+    }
+
+    /// The fuel a workspace hook's stop names depends on what bound its budget: the preference, the
+    /// manifest's own request, or the 1,000,000 cap that neither of them raises.
+    fn workspace_hook_fuel_stop(max_fuel: Option<u64>, request: Option<u64>) -> (crate::EngineError, String) {
+        let f = workspace_fixture_running("document.inspect", "{}", "(loop $forever br $forever)");
+        if let Some(request) = request {
+            let path = f.0.join("sample/plugin.json");
+            let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            m["runtime"]["limits"]["fuel"] = json!(request);
+            std::fs::write(path, m.to_string()).unwrap();
+        }
+        let mut session = Session::default();
+        if let Some(max_fuel) = max_fuel {
+            session.plugin_limits.max_fuel = max_fuel;
+        }
+        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+        let text = error.to_string();
+        (error, text)
+    }
+
+    #[test]
+    fn a_hook_stopped_by_a_lowered_preference_still_advises_raising_it() {
+        let (_, text) = workspace_hook_fuel_stop(Some(500_000), None);
+        assert!(text.contains("all 500,000 fuel"), "{text}");
+        assert!(text.contains("Max plugin fuel"), "{text}");
+        assert!(!text.contains("fixed budget"), "{text}");
+    }
+
+    #[test]
+    fn a_hook_stopped_by_a_small_manifest_request_advises_raising_the_request() {
+        let (_, text) = workspace_hook_fuel_stop(None, Some(200_000));
+        assert!(text.contains("all 200,000 fuel"), "{text}");
+        assert!(text.contains("raise runtime.limits"), "{text}");
+        assert!(!text.contains("fixed budget"), "{text}");
+    }
+
+    #[test]
+    fn a_fixed_budget_fuel_stop_stays_a_plugin_failure() {
+        // Callers and the usage counter tell plugin failures apart by the variant and its host error.
+        let (error, text) = workspace_hook_fuel_stop(None, None);
+        assert!(text.contains("fixed budget"), "{text}");
+        assert!(matches!(error, crate::EngineError::PluginFailed(_)), "{error:?}");
+        assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, allowed: 1_000_000 }) if limit == "fuel"), "{error:?}");
+    }
+
+    #[test]
     fn workspace_hooks_stop_at_the_fuel_and_memory_caps() {
         for (code, diagnostic) in [("(loop $forever br $forever)", "1,000,000 fuel"), ("i32.const 10000 memory.grow drop", "32 MiB")] {
             let f = workspace_fixture_running("document.inspect", "{}", code);
@@ -2352,14 +2588,14 @@ mod native {
                 code.push_str(&format!("i32.const {} i32.const {byte} i32.store8\n", base + i));
             }
         }
-        code + &format!("i32.const 2200 i32.const {} i32.const 2400 i32.const {} i32.const 2600 call $run\n", command.len(), args.len())
+        code + format!("i32.const 2200 i32.const {} i32.const 2400 i32.const {} i32.const 2600 call $run\n", command.len(), args.len()).as_str()
     }
 
     /// #22038: a dialog hook runs as a read entry. It can list the components and read its own
     /// data, and a write is still refused.
     #[test]
     fn a_dialog_hook_lists_components_and_reads_its_own_data() {
-        let code = hook_runs("component.list", r#"{"compact":true,"bodies":true}"#) + &hook_runs("storage.get", "{}");
+        let code = hook_runs("component.list", r#"{"compact":true,"bodies":true}"#) + hook_runs("storage.get", "{}").as_str();
         let f = dialog_fixture(&code);
         let path = f.0.join("sample/plugin.json");
         let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -4501,6 +4737,37 @@ mod importers {
             assert!(refused.contains("one component"), "{refused}");
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn insert_part_routes_an_importer_plugin_file_to_its_importer() {
+        let (mut s, root) = installed("insert-part-linked", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &design());
+        let direct = s.execute("component.insert_design", &json!({"path": file})).unwrap();
+        let params = json!({"path": file, "format": "smp.convert", "options": {}, "name": "Part", "translate": [1, 2, 3]});
+        assert!(crate::cmd::runs_plugin_importer(&s, "file.insert_step", &params));
+        let part = s.execute("file.insert_step", &params).unwrap();
+        assert_eq!(part["bodies"].as_array().map(Vec::len), Some(1));
+        assert_eq!(part["bodies"].as_array().map(Vec::len), direct["bodies"].as_array().map(Vec::len));
+        let component = part["component"].as_u64().unwrap();
+        assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().format, "smp.convert");
+        for extra in [json!({"body_index": 0}), json!({"up": "z"}), json!({"link": false})] {
+            let mut params = json!({"path": file});
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let error = s.execute("file.insert_step", &params).unwrap_err().to_string();
+            assert!(error.contains("importer files"), "{error}");
+        }
+        let error = s.execute("file.insert_step", &json!({"path": root.join("unknown.unclaimed")})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn insert_part_without_an_importer_explains_how_to_install_one() {
+        let mut s = Session::default();
+        let error = s.execute("file.insert_step", &json!({"path": "part.unclaimed"})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        assert!(error.contains("Workshop") && error.contains("Insert Part or Insert Design"), "{error}");
     }
 
     /// A design's file bytes with a box of the given size: what the fixture hands back.
@@ -6789,7 +7056,8 @@ fn user_storage_stale_commits_conflict_without_losing_keys_and_can_be_retried() 
         let error = second.commit_transaction().unwrap_err();
         assert_eq!(error, HostError::UserStorageConflict { plugin: "gears".into() });
         assert_eq!(serde_json::to_value(&error).unwrap(), json!({"kind":"user_storage_conflict", "plugin":"gears"}));
-        let message = PluginFailure { requested_limits: None, plugin: "Gears".into(), file: None, exporting: false, error }.text();
+        let message =
+            PluginFailure { requested_limits: None, fixed_budget: false, plugin: "Gears".into(), file: None, exporting: false, error }.text();
         assert!(message.starts_with("Gears:"), "{message}");
         assert!(message.contains("Retry the plugin run"), "{message}");
         assert!(std::sync::Arc::ptr_eq(&original, &second.session.doc));
