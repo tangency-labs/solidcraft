@@ -87,3 +87,57 @@ fn measured_text_box_moves_its_gap_and_removing_it_restores_the_stroke() {
     obstacles.boxes.clear();
     assert_eq!(gaps(Vec2::ZERO, Vec2::new(10.0, 0.0), &obstacles, 0.5).unwrap(), vec![(Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }, 0.0)]);
 }
+
+#[test]
+fn indexed_gaps_match_the_full_scan_for_a_small_hole_grid() {
+    let mut obstacles = GapObstacles::default();
+    for x in (0..8).map(|i| 12.0 * f64::from(i)) {
+        obstacles.lines.push((Vec2::new(x, 0.0), Vec2::new(x + 4.0, 0.0)));
+        obstacles.lines.push((Vec2::new(x + 3.0, -2.0), Vec2::new(x + 3.0, 2.0)));
+        // Rotated text passes within the gap margin even when its original bounds do not.
+        obstacles.boxes.push([Vec2::new(x + 6.0, 0.5), Vec2::new(x + 8.0, 2.5), Vec2::new(x + 7.0, 3.5), Vec2::new(x + 5.0, 1.5)]);
+    }
+    // The offset of this acute corner extends beyond four margins.
+    obstacles.boxes.push([Vec2::new(43.0, 4.0), Vec2::new(47.0, 4.0), Vec2::new(39.0, 5.0), Vec2::new(35.0, 5.0)]);
+    // The margin can reach a stroke from a collinear line past its endpoint.
+    obstacles.lines.push((Vec2::new(110.75, 0.0), Vec2::new(112.0, 0.0)));
+    let mut cutter = GapCutter::new(&obstacles, 1.0);
+    for x in (0..8).map(|i| 12.0 * f64::from(i)) {
+        for stroke in strokes(Vec2::new(x + 4.0, 0.0), 3.0, 1.0).unwrap() {
+            let (a, b) = (stroke.start(), stroke.end());
+            assert_eq!(cutter.cut(a, b), gaps(a, b, &obstacles, 1.0));
+        }
+    }
+    let a = Vec2::new(53.0, 3.25);
+    let b = Vec2::new(65.0, 3.25);
+    let expected = gaps(a, b, &obstacles, 1.0).unwrap();
+    assert_eq!(expected.len(), 1);
+    assert!(expected[0].0.start().x > a.x);
+    assert_eq!(cutter.cut(a, b).unwrap(), expected);
+    let a = Vec2::new(100.0, 0.0);
+    let b = Vec2::new(110.0, 0.0);
+    let expected = gaps(a, b, &obstacles, 1.0).unwrap();
+    assert_eq!(expected.len(), 1);
+    assert!((expected[0].0.end().x - 109.75).abs() < EPS);
+    assert_eq!(cutter.cut(a, b).unwrap(), expected);
+}
+
+#[test]
+fn a_malformed_obstacle_is_refused_outside_the_stroke_bounds() {
+    let far = Vec2::new(100.0, 100.0);
+    let obstacles = GapObstacles { lines: vec![(far, far)], boxes: Vec::new() };
+    let mut cutter = GapCutter::new(&obstacles, 1.0);
+    assert_eq!(cutter.cut(Vec2::ZERO, Vec2::X), Err(INVALID_GAP));
+}
+
+#[test]
+fn the_gap_budget_bounds_dense_queries() {
+    let obstacles = GapObstacles { lines: vec![(Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0)); 100], boxes: Vec::new() };
+    let mut cutter = GapCutter::new(&obstacles, 1.0);
+    cutter.remaining = 110;
+    let a = Vec2::ZERO;
+    let b = Vec2::new(10.0, 0.0);
+    assert_eq!(cutter.cut(a, b).unwrap().len(), 2);
+    assert_eq!(cutter.cut(a, b), Err(GAP_WORK_LIMIT));
+    assert_eq!(cutter.cut(a, b), Err(GAP_WORK_LIMIT));
+}

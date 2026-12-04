@@ -265,13 +265,13 @@ fn stroke(line: solidcore_record::Seg2) -> Item {
 }
 
 /// Apply the same sheet obstacles to manual and automatic centre strokes at assembly time.
-pub(super) fn cut_gaps(mut group: Group, obstacles: &drawing_centre_mark::GapObstacles) -> std::result::Result<Group, String> {
+pub(super) fn cut_gaps(mut group: Group, gaps: &mut drawing_centre_mark::GapCutter<'_>) -> std::result::Result<Group, String> {
     let mut items = Vec::new();
     for item in group.items {
         match item {
             Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern) } if path.len() == 1 => {
                 if let Some(solidcore_record::Seg2::Line { a, b }) = path.first().copied() {
-                    let pieces = drawing_centre_mark::gaps(a, b, obstacles, 1.0).map_err(|e| e.to_string())?;
+                    let pieces = gaps.cut(a, b).map_err(|e| e.to_string())?;
                     let period: f64 = pattern.lengths_mm.iter().sum();
                     for (piece, from) in pieces {
                         items.push(Item::Stroke {

@@ -5179,8 +5179,7 @@ fn centre_annotations_respect_the_cumulative_paper_budget() {
     assembly.add(&filler, &[], Vec2::ZERO, DrawnFor::View).unwrap_or_else(|_| panic!("filler fits"));
     let mark =
         |object, kind, count| Mark { object, view: front, kind, group: Some(Group { object, kind, items: vec![stroke.clone(); count] }), why: None };
-    assembly.add_centre_annotation(mark(1, ObjectKind::CentreMark, 2));
-    assembly.add_centre_annotation(mark(2, ObjectKind::CentreLine, 1));
+    assembly.add_centre_annotations([mark(1, ObjectKind::CentreMark, 2), mark(2, ObjectKind::CentreLine, 1)]);
     assert_eq!(assembly.annotation_failures.len(), 1);
     let failure = &assembly.annotation_failures[0];
     assert_eq!((failure.object, failure.view, failure.kind), (1, front, ObjectKind::CentreMark));
@@ -5594,9 +5593,7 @@ fn automatic_mark_scan_failure_is_reported_without_hiding_manual_annotations() {
     let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)));
     let record = sheet_of(&d, sheet).unwrap();
     let mut assembly = assemble(record, d.projection, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
-    for mark in marks {
-        assembly.add_centre_annotation(mark);
-    }
+    assembly.add_centre_annotations(marks);
     assert!(assembly.objects.iter().any(|(_, object)| object.object == manual));
     assert!(!assembly.objects.iter().any(|(_, object)| object.object == front));
     assert_eq!(assembly.annotation_failures.len(), 1);
@@ -7687,11 +7684,44 @@ fn centre_line_gap_follows_measured_dimension_text_and_deferred_publication() {
 }
 
 #[test]
+fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
+    // Paper projection of a 30 by 20 hole grid. Each hole has a nearby dimension
+    // stroke and text box. Only its own dimension stroke crosses the mark.
+    for paper in ["ansi_b", "a3"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 304, "width": 204, "height": 5}));
+        run(&mut s, "drawing.create", json!({"first_sheet_paper":{"size":{"standard":paper}},"omit_first_sheet_title_block":true}));
+        let drawing = s.drawing("test").unwrap();
+        let sheet = &drawing.sheets[0];
+        let mut assembly = assemble(sheet, drawing.projection, &Set::default(), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
+        let view = 42;
+        let mut annotations = Vec::new();
+        for row in 0..20 {
+            for column in 0..30 {
+                let centre = Vec2::new(35.0 + 10.0 * f64::from(column), 35.0 + 10.0 * f64::from(row));
+                let group = marks::group(view, centre, 2.0, 0.5).unwrap();
+                annotations.push(Mark { object: view, view, kind: ObjectKind::CentreMark, group: Some(group), why: None });
+                let crossing = centre + Vec2::X;
+                assembly.gap_obstacles.lines.push((crossing - Vec2::Y * 0.5, crossing + Vec2::Y * 0.5));
+                let text = centre + Vec2::new(3.0, 3.0);
+                assembly.gap_obstacles.boxes.push(crate::drawing_dimension_paper::text_box(text, Vec2::X, Vec2::new(1.0, 0.5)));
+            }
+        }
+        assembly.add_centre_annotations(annotations);
+        assert!(assembly.annotation_failures.is_empty(), "{paper}: {:?}", assembly.annotation_failures.first());
+        let (scene, ..) = assembly.finish().unwrap();
+        let groups = automatic_scene_groups(&scene, view);
+        assert_eq!(groups.len(), 600, "{paper}");
+        assert!(groups.iter().all(|group| group.items.len() == 3), "{paper}: two horizontal pieces and a vertical stroke per hole");
+    }
+}
+
+#[test]
 fn centre_gap_pieces_keep_the_original_dash_phase() {
-    use solidcraft_feature_drawing::drawing_centre_mark::GapObstacles;
+    use solidcraft_feature_drawing::drawing_centre_mark::{GapCutter, GapObstacles};
     let original = marks::group(42, Vec2::ZERO, 5.0, 2.0).unwrap();
     let obstacles = GapObstacles { lines: vec![(Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0))], boxes: Vec::new() };
-    let cut = marks::cut_gaps(original.clone(), &obstacles).unwrap();
+    let cut = marks::cut_gaps(original.clone(), &mut GapCutter::new(&obstacles, 1.0)).unwrap();
     assert_eq!(cut.items.len(), 3);
     let Item::Stroke { pattern: Some(first), .. } = &original.items[0] else { panic!("expected patterned stroke") };
     let Item::Stroke { path, pattern: Some(later), .. } = &cut.items[1] else { panic!("expected second piece") };
