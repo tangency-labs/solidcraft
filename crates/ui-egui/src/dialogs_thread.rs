@@ -1223,6 +1223,10 @@ pub(crate) fn rows(
     // How far in from the end it starts at the thread starts: a plain stretch at that end.
     enter |= render(host, [Field::positive("offset", "Offset", &mut o.offset, "")]);
 
+    // Cosmetic threads cannot cut a runout, even when the Ends section is closed.
+    if !*modeled {
+        o.ease_out = Ease::default();
+    }
     if host.expanded("thread_ends", "Ends", true) {
         if o.offers_point(*modeled, doc) {
             pick(host, "thread.point", "thread_point", &mut o.point, POINTS);
@@ -1259,7 +1263,9 @@ pub(crate) fn rows(
                 );
             }
         }
-        enter |= end_rows(host, &mut o.ease_out);
+        if *modeled {
+            enter |= end_rows(host, &mut o.ease_out);
+        }
         // A square end of a modelled thread can run down to a blind hole's bottom (#22616).
         if *modeled && !o.ease_out.fade {
             render(host, [Field::toggle("to_bottom", "Run to the hole's bottom", &mut o.to_bottom)]);
@@ -1585,7 +1591,7 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
     {
         p["from"] = from;
     }
-    if let Some(e) = o.ease_out.param() {
+    if modeled && let Some(e) = o.ease_out.param() {
         p["ease_out"] = e;
     }
     if o.to_bottom && !o.ease_out.fade && modeled {

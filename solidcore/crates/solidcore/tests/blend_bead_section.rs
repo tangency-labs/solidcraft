@@ -26,7 +26,7 @@
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::foot_blend::FootBlend;
 use solidcore::blend::weld_bead::{
-    bead_body as weld_bead_body, beads_apart, span_lengths, BeadEnd,
+    bead_body as weld_bead_body, beads_apart, inside_corners, pair_angle, span_lengths, BeadEnd,
 };
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
@@ -5825,6 +5825,67 @@ fn shaped_ends_read_only_the_bead_s_two_faces() {
         }
         assert!(smb(&k, &b) == before, "{ends:?}: the sheet changed");
     }
+}
+
+/// The reads an application sizes and places a bead by, on a solid corner at 60 and 90 degrees
+/// and on the stitched T of sheets: the angle between the pair's faces is the corner's, and the
+/// inside corners are the edge's one corner on a solid and one each side of the stem on the T
+/// (its two flanges, 180 degrees apart, are no corner), each pair in the part's face order; the
+/// part's file is unchanged after every read.
+#[test]
+fn the_pair_angle_and_the_inside_corners_are_read_without_changing_the_part() {
+    let mut k = kernel();
+    for alpha in [FRAC_PI_3, FRAC_PI_2] {
+        let (b, at) = corner(&mut k, alpha);
+        let e = pick(&k, &b, at);
+        let before = smb(&k, &b);
+        let got = pair_angle(&k, &b, e, None).unwrap();
+        assert!((got - alpha).abs() < 1e-12, "{alpha}: {got}");
+        let corners = inside_corners(&k, &b, e).unwrap();
+        assert_eq!(corners.len(), 1, "{alpha}: {corners:?}");
+        let got = pair_angle(&k, &b, e, Some(corners[0])).unwrap();
+        assert!(
+            (got - alpha).abs() < 1e-12,
+            "{alpha}: {got} on the corner's pair"
+        );
+        assert!(smb(&k, &b) == before, "{alpha}: the part changed");
+    }
+    let mut b = sheet(
+        &mut k,
+        &[
+            ([-SHEET_ARM, 0.0], [0.0, 0.0]),
+            ([0.0, 0.0], [SHEET_ARM, 0.0]),
+            ([0.0, 0.0], [0.0, SHEET_ARM]),
+        ],
+    );
+    solidcore::topology::brep::p4::stitch_faces(&mut k, &mut b, 1e-5, None, true).unwrap();
+    let joint = pick(&k, &b, [0.0, 0.0, LENGTH / 2.0]);
+    let [left, right, upright] = t_faces(&k, &b, joint);
+    let before = smb(&k, &b);
+    let corners = inside_corners(&k, &b, joint).unwrap();
+    assert_eq!(corners.len(), 2, "{corners:?}");
+    let rank = |f: FaceId| b.face_list().iter().position(|g| *g == f).unwrap();
+    for pair in &corners {
+        assert!(rank(pair[0]) < rank(pair[1]), "{pair:?} not in face order");
+        assert!(pair.contains(&upright), "{pair:?} without the stem");
+        let got = pair_angle(&k, &b, joint, Some(*pair)).unwrap();
+        assert!((got - FRAC_PI_2).abs() < 1e-12, "{pair:?}: {got}");
+    }
+    assert!(corners.iter().any(|p| p.contains(&left)), "{corners:?}");
+    assert!(corners.iter().any(|p| p.contains(&right)), "{corners:?}");
+    assert!(
+        rank(corners[0][0]) <= rank(corners[1][0]),
+        "{corners:?} not in order"
+    );
+    assert!(
+        pair_angle(&k, &b, joint, None).is_err(),
+        "no pair on three faces"
+    );
+    assert!(
+        pair_angle(&k, &b, joint, Some([left, right])).is_err(),
+        "the flanges are no corner"
+    );
+    assert!(smb(&k, &b) == before, "the sheet changed");
 }
 
 mod among {

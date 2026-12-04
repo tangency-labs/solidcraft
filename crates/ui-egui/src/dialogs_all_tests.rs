@@ -687,6 +687,35 @@ fn representative(h: &Harness, command: &str) -> Dialog {
     d
 }
 
+#[test]
+fn extrude_target_bodies_follow_operation_in_the_form() {
+    for operation in [1, 2, 3] {
+        let mut h = fixture();
+        let mut d = representative(&h, "solid.extrude");
+        if let Kind::Extrude { operation: op, auto_op, .. } = &mut d.kind {
+            *op = operation;
+            *auto_op = false;
+        }
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
+        for _ in 0..2 {
+            scenario::clear_handles();
+            let mut out = h.ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
+                |ui| {
+                    ui_kit::scope(ui, |ui| {
+                        rows(&mut h.app, &h.ctx, &mut d, ui);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let op = scenario::rect_of("dialog:row:Operation").unwrap();
+        let targets = scenario::rect_of(&format!("dialog:row:{}", super::targets::TARGETS)).unwrap();
+        assert!(targets.top() >= op.bottom(), "the target picker follows Operation");
+        assert!(targets.top() - op.bottom() < Tokens::get().control_height, "the rows are adjacent");
+    }
+}
+
 fn check_form(command: &str, labels: &[&str]) {
     check_form_with(command, labels, &[], |_| {});
 }
@@ -751,6 +780,7 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
         "inspect.section" => &["Hatch lines", "Show Planes"],
         "solid.move" => &["Create Copy"],
         "solid.combine" => &["Keep Tools", "New Component"],
+        "sheet.convert" => &["Keep Original Body"],
         "solid.thread" => &["Modeled", "Automatic size"],
         "solid.boundary_fill" => &["Remove Tools"],
         "surface.offset" => &["Tangent chain"],
@@ -843,6 +873,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Mode" | "Clip" | "Keep-out clip" | "Dot grid" if command == "solid.cell_grid" => Role::ComboBox,
         "Animate" => Role::Button,
         "Ratio" if command.starts_with("joint.") && command != "joint.motion_link" => return None,
+        "Method" if command == "mesh.convert" => Role::ComboBox,
         _ => Role::TextInput,
     })
 }
@@ -1005,7 +1036,7 @@ form_case!(loft, "solid.loft", ["Operation"]);
 form_case!(sweep, "solid.sweep", ["Orientation"]);
 form_case!(offset_plane, "construct.plane.offset", ["Distance"]);
 form_case!(midplane, "construct.plane.midplane", []);
-form_case!(mesh_convert, "mesh.convert", ["Tolerance"]);
+form_case!(mesh_convert, "mesh.convert", ["Method", "Tolerance"]);
 form_case!(mesh_reduce, "mesh.reduce", ["Target", "Retained percentage"]);
 
 #[test]
@@ -1703,11 +1734,19 @@ fn pipe_type_governs_the_command_and_keeps_the_inactive_wall_draft() {
 form_case!(stock, "solid.bounding_solid", ["Margin"]);
 form_case!(frame_plate, "frame.plate", ["Shape", "Width", "Height", "Thickness", "Offset", "Bolt Pattern"]);
 form_case!(frame_member, "frame.member", ["All Lines", "Anchor", "Angle", "Mirror", "Name"]);
-form_case!(
-    thread,
-    "solid.thread",
-    ["thread.series", "Size", "Designation", "Hand", "thread.interleaved_grooves", "Extent", "Offset", "Chamfer", "End"]
-);
+#[test]
+fn thread() {
+    for modeled in [false, true] {
+        let mut labels = vec!["thread.series", "Size", "Designation", "Hand", "thread.interleaved_grooves", "Extent", "Offset", "Chamfer"];
+        if modeled {
+            labels.push("End");
+        }
+        let absent: &[&str] = if modeled { &["Fade Length"] } else { &["End", "Fade Length"] };
+        check_form_with("solid.thread", &labels, absent, |d| {
+            d.extra.insert("modeled".into(), json!(modeled));
+        });
+    }
+}
 form_case!(primitive_box, "solid.box", ["ui.length", "ui.width", "ui.height", "Operation"]);
 form_case!(cylinder, "solid.cylinder", ["Size", "ui.diameter", "ui.height", "Operation"]);
 form_case!(sphere, "solid.sphere", ["Size", "ui.diameter", "Operation"]);
@@ -1891,6 +1930,7 @@ fn remaining_dialogs_keep_kit_chrome_and_cancel_restores_preview() {
         "parts.insert",
         "joint.drive",
         "inspect.interference",
+        "inspect.socket_reach",
         "file.save_mesh",
         "file.export_view_dxf",
         "sheet.flat_pattern",
@@ -1931,6 +1971,7 @@ fn top_dialog_buttons_keep_every_cards_states_handles_and_close() {
         "parts.insert",
         "joint.drive",
         "inspect.interference",
+        "inspect.socket_reach",
         "file.save_mesh",
         "file.export_view_dxf",
         "sheet.flat_pattern",
@@ -2641,8 +2682,8 @@ fn rectangular_pattern_groups_each_direction_in_the_same_order() {
             keys
         };
         let mut order = vec![format!("dialog:row:{objects}")];
-        order.extend(group("1", ["Direction", "Quantity", "Spacing"]));
-        order.extend(group("2", ["Direction 2", "Quantity 2", "Spacing 2"]));
+        order.extend(group("1", ["Direction", "Quantity", "ui.pattern_pitch"]));
+        order.extend(group("2", ["Direction 2", "Quantity 2", "ui.pattern_pitch_2"]));
         let tops: Vec<f32> =
             order.iter().map(|key| scenario::rect_of(key).unwrap_or_else(|| panic!("features {features}: {key} is shown")).top()).collect();
         for (pair, keys) in tops.windows(2).zip(order.windows(2)) {
@@ -2660,7 +2701,7 @@ fn rectangular_pattern_spacing_editors_keep_separate_focus_and_values() {
     h.app.start("solid.pattern.rectangular");
     h.frames(4);
     let mut focus_ids = Vec::new();
-    for (label, text) in [("Spacing", "13 mm"), ("Spacing 2", "29 mm"), ("Spacing", "41 mm")] {
+    for (label, text) in [("ui.pattern_pitch", "13 mm"), ("ui.pattern_pitch_2", "29 mm"), ("ui.pattern_pitch", "41 mm")] {
         h.step(&json!({"click":{"handle":format!("dialog:{label}")}})).unwrap();
         focus_ids.push(h.ctx.memory(|m| m.focused()).expect("spacing expression received focus"));
         h.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -2696,7 +2737,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label }),
+                listed: expanded.then_some(PickList { count, label: &label, missing: 0 }),
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
@@ -3038,7 +3079,7 @@ fn rectangular_pattern_spacing_list_sends_its_gaps_and_reopens() {
     h.app.dialog = Some(d);
     h.settle();
     assert!(scenario::rect_of("dialog:row:ui.pattern_spacing_list").is_some(), "the Spacing List row is shown");
-    assert!(scenario::rect_of("dialog:row:Spacing").is_none(), "no Spacing row");
+    assert!(scenario::rect_of("dialog:row:ui.pattern_pitch").is_none(), "no Pitch row");
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     h.settle();
     h.app.run(id, p.clone()).unwrap();
@@ -5110,6 +5151,39 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
 }
 
+/// A Box's Target Bodies: empty, it is All; the bodies picked there are the ones its Cut cuts,
+/// stored as its participants, and the edit shows them again (#17895).
+#[test]
+fn a_box_cut_cuts_the_bodies_in_its_target_bodies() {
+    let mut h = Harness::new();
+    // Two overlapping blocks round the origin, where the 20 mm box goes.
+    for name in ["A", "B"] {
+        h.app.run("solid.box", json!({"length":40,"width":40,"height":40,"corner":[-20,-20,-20],"body_name":name})).unwrap();
+    }
+    h.app.start("solid.box");
+    h.frames(4);
+    if let Some(Kind::Primitive { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *operation = 2;
+    }
+    h.app.dialog.as_mut().unwrap().op_auto.manual = true;
+    h.frames(2);
+    let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
+    assert_eq!(shown(&h), Some(vec![]), "a box has no body of its own to start with: All");
+    crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &["A"]);
+    h.frames(2);
+    assert_eq!(shown(&h), Some(vec!["A".to_string()]));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "error={:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    assert_eq!(f.participants, ["A"]);
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let volume = |name: &str| solidcraft_engine::doc::kernel::measure(&st.body(name).unwrap().body).unwrap().volume;
+    assert!((volume("A") - 56_000.0).abs() < 1e-6 && (volume("B") - 64_000.0).abs() < 1e-6, "{} {}", volume("A"), volume("B"));
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":f.name}})).unwrap();
+    h.frames(8);
+    assert_eq!(shown(&h), Some(vec!["A".to_string()]), "the edit shows the stored body");
+}
+
 #[test]
 fn dome_body_drives_a_command_without_desktop_widgets() {
     use super::tool_body::{Picks, ToolBody, describe};
@@ -5214,4 +5288,28 @@ fn escape_cancels_blend_dialogs_while_typing_without_applying() {
         assert!(h.app.dialog.is_none(), "one Escape cancels {command}");
         assert_eq!(h.app.session.doc.to_json(), authored, "{command} must not apply");
     }
+}
+
+#[test]
+fn fillet_dialog_accepts_a_curved_display_triangle_hit() {
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Cylinder"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let body = state.body("Cylinder").unwrap();
+    let index = body.body.face_at_point(Vec3::new(10.0, 0.0, 10.0)).unwrap().unwrap();
+    let name = naming::face_names(body)[index].clone();
+    let mesh = body.mesh();
+    let triangle = mesh.triangles.iter().zip(&mesh.tri_face).find_map(|(t, f)| if *f as usize == index { mesh.tri(t) } else { None }).unwrap();
+    let point = Vec3::from(annular_samples::triangle_centroid(triangle.map(|p| [p.x, p.y, p.z])));
+    assert_eq!(body.body.face_at_point(point).unwrap(), None, "the display hit is beyond modelling tolerance");
+    h.app.session.selection = vec![Sel::Face { body: "Cylinder".into(), index, point }];
+    let d = Dialog::for_command(&h.app, "solid.fillet").unwrap();
+
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
+    let (command, params) = &commands[0];
+    assert_eq!(params["faces"], json!([name]));
+    assert_eq!(params["body"], "Cylinder");
+    h.app.run(command, params.clone()).unwrap();
 }

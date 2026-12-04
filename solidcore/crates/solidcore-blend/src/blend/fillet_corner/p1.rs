@@ -3293,7 +3293,9 @@ impl FilletCorner {
                 return Err(miss(CornerPatchMiss::ConstantRadiusLinearGenerator))
             }
             // no solver is made: pNewFS->SetFilletExecutive on NULL
-            FilletSurfaceGeneratorType::Unknown => return Err(deref()),
+            FilletSurfaceGeneratorType::Unknown | FilletSurfaceGeneratorType::Conic => {
+                return Err(deref())
+            }
         };
         // the temporary solver's identity: past the solver table
         let new_fs_id = FilletSolverId(
