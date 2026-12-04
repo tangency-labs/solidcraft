@@ -2758,8 +2758,13 @@ fn inherit_faces(
             local.remove(index);
             replaced.push(old);
         } else {
-            if let Some(name) = &old.name {
-                blocked.extend(solidcraft_doc::naming::faces_with_stem(body, name));
+            if let Some(face_name) = &old.name {
+                let named: Vec<usize> = (0..body.body.face_count()).filter(|i| solidcraft_doc::naming::face_has_name(body, *i, face_name)).collect();
+                if solidcraft_doc::naming::is_split_piece_match(body, face_name, &named) {
+                    blocked.extend(named);
+                } else {
+                    blocked.extend(solidcraft_doc::naming::faces_with_stem(body, face_name));
+                }
             }
             // Remember an explicit local removal too, including after save/reopen.
             inherited.push(old);
@@ -2773,7 +2778,10 @@ fn inherit_faces(
         if blocked.contains(index) {
             // An appended local override can coexist with the old inherited entry.
             // Keep that baseline as a tombstone if the local override is later removed.
-            if let Some(old) = names.get(*index).and_then(|name| previous.iter().find(|old| old.name.as_ref() == Some(name))) {
+            if let Some(old) = previous.iter().find(|old| {
+                names.get(*index).is_some_and(|name| old.name.as_ref() == Some(name))
+                    || old.name.as_deref().is_some_and(|old_name| solidcraft_doc::naming::face_has_name(body, *index, old_name))
+            }) {
                 let mut old = old.clone();
                 old.body = name.into();
                 if !inherited.contains(&old) {
