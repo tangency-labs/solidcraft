@@ -4250,6 +4250,38 @@ fn views_drawn_beside_the_window_prepare_each_body_once() {
     assert_eq!(drawn(&mut s), [(1, 1), (0, 1)]);
 }
 
+/// A command that reads a sheet the window has drawn draws no view again (#25781): it takes each
+/// view as its job drew it, and its scene is the built one, byte for byte. A view whose scale
+/// changed since is drawn for the read, and kept, so the next read draws none.
+#[test]
+fn a_read_of_a_sheet_takes_the_views_the_window_drew() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    extract(&mut s, sheet).unwrap();
+    while let Some(job) = begin(&mut s) {
+        assert!(finish(&mut s, job.run()));
+    }
+    let d = s.drawing("test").unwrap().clone();
+    let read = |s: &mut Session, d: &Drawing| {
+        super::built_views::take();
+        let scene = as_shown(s, d, sheet).unwrap();
+        (bytes(&scene.scene), super::built_views::take())
+    };
+    let (taken, drawn) = read(&mut s, &d);
+    assert_eq!(drawn, 0, "both views are the window's");
+    assert_eq!(taken, bytes(&built(&s, sheet).scene));
+    assert_eq!(super::built_views::take(), 2, "a build with no cache to read draws both");
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:1"}}));
+    let d = s.drawing("test").unwrap().clone();
+    let (scaled, drawn) = read(&mut s, &d);
+    assert_eq!((drawn, &scaled), (2, &bytes(&built(&s, sheet).scene)), "the top view follows its parent's scale");
+    super::built_views::take();
+    assert_eq!(read(&mut s, &d), (scaled.clone(), 0));
+    // A view whose reason was replaced when it took a new model state is drawn again for the read:
+    // what drawing it says besides is not in what was kept.
+    s.drawing_scenes.views.get_mut(&front).unwrap().retold = true;
+    assert_eq!(read(&mut s, &d), (scaled, 1));
+}
+
 /// Only the latest request's lines are taken: asking again leaves the earlier result to be
 /// dropped, whichever comes back first.
 #[test]
