@@ -466,6 +466,8 @@ pub struct ViewportState {
     pub mouse: Option<Pos2>,
     /// Box selection being dragged.
     pub boxsel: Option<BoxSel>,
+    /// Where that box's drag was pressed: egui forgets it in the release frame (#26394).
+    pub(crate) boxsel_origin: Option<Pos2>,
     /// Timeline item or browser feature row under the cursor: its bodies or resulting faces
     /// are highlighted.
     pub hover_feature: Option<u64>,
@@ -11407,10 +11409,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if crate::occurrence_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::occurrence_drag::end(app);
     }
-    // Pulling a face or profile extrudes it; the release applies.
-    if resp.dragged_by(egui::PointerButton::Primary)
-        && let Some(p) = drag_at
-    {
+    // Pulling a face or profile extrudes it; the release applies. A move that arrives with the
+    // release (#26394) is followed first, by the same rule as any move (`drag_at`).
+    if canvas_drag && let Some(p) = drag_at {
         crate::drag_extrude::to(app, &proj, p);
     }
     if resp.drag_stopped() || !primary_down {
@@ -11446,8 +11447,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::sketch_text_handles::dragging(app)
         && !crate::plane_resize::dragging()
     {
-        let origin = ui.input(|i| i.pointer.press_origin());
-        if resp.dragged_by(egui::PointerButton::Primary)
+        // The release frame (#26394) moves a running box to where the button went up, from the
+        // press kept beside it; it never starts one, so a box dropped earlier stays dropped.
+        let releasing_box = resp.drag_stopped_by(egui::PointerButton::Primary) && app.viewport.boxsel.is_some();
+        let origin = ui.input(|i| i.pointer.press_origin()).or(app.viewport.boxsel_origin.filter(|_| releasing_box));
+        app.viewport.boxsel_origin = origin;
+        if (resp.dragged_by(egui::PointerButton::Primary) || releasing_box)
             && let (Some(a), Some(b)) = (origin, drag_at)
             && rect.contains(a)
             && !crate::shell::covered(app, a)
@@ -24311,6 +24316,50 @@ mod tests {
         h.call("ui.set", json!({"lassoSelect": false}));
         h.step(&json!({"drag": loop_at(&[[15.0, 15.0], [85.0, 85.0]])})).unwrap();
         assert_eq!(curves(&h).len(), 4, "the window box takes all four lines inside it: {:?}", curves(&h));
+    }
+
+    /// #26394: the last move and the release in one frame (a quick flick, or input queued while
+    /// the app is busy) end a box or a lasso where the button went up, as a release alone does.
+    #[test]
+    fn a_move_that_arrives_with_the_release_still_moves_the_box() {
+        let select = |lasso: bool, one_frame: bool| {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"Near"})).unwrap();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[15,0,0],"body_name":"Far","operation":"new"})).unwrap();
+            h.call("ui.view", json!({"view": "top"}));
+            h.call("ui.view", json!({"view": "fit"}));
+            h.call("ui.set", json!({"lassoSelect": lasso}));
+            h.settle();
+            h.app.session.selection.clear();
+            let path: &[[f64; 2]] = if lasso {
+                &[[-2.0, 12.0], [-2.0, -2.0], [12.0, -2.0], [27.0, -2.0], [27.0, 12.0]]
+            } else {
+                &[[-2.0, 12.0], [12.0, -2.0], [12.0, -2.0], [27.0, -2.0]]
+            };
+            let at: Vec<Pos2> =
+                path.iter().map(|p| h.at(&json!({"world": [p[0], p[1], 0.0]})).unwrap()).map(|[x, y]| pos2(x as f32, y as f32)).collect();
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let (last, moves) = at.split_last().unwrap();
+            h.frame_with(vec![egui::Event::PointerMoved(at[0])]);
+            h.frame_with(vec![button(at[0], true)]);
+            for p in &moves[1..] {
+                h.frame_with(vec![egui::Event::PointerMoved(*p)]);
+            }
+            if one_frame {
+                h.frame_with(vec![egui::Event::PointerMoved(*last), button(*last, false)]);
+            } else {
+                h.frame_with(vec![egui::Event::PointerMoved(*last)]);
+                h.frame_with(vec![button(*last, false)]);
+            }
+            h.frames(3);
+            assert!(h.app.viewport.boxsel.is_none(), "the release ends it");
+            h.app.session.selection.len()
+        };
+        for lasso in [false, true] {
+            assert_eq!(select(lasso, false), 2, "lasso {lasso}: the release alone takes both boxes");
+            assert_eq!(select(lasso, true), 2, "lasso {lasso}: the move with the release");
+        }
     }
 }
 

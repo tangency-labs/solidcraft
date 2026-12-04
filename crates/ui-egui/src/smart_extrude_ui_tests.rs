@@ -277,6 +277,39 @@ fn a_pull_keeps_following_the_pointer_over_a_floating_panel() {
     assert!((tops[0] - tops[1]).abs() < 0.05, "over the panel and without it: {tops:?}");
 }
 
+/// The last move and the release in one frame (a quick flick, or input queued while the app is
+/// busy) end the pull where the button went up, as when the release comes alone (#26394).
+#[test]
+fn a_move_that_arrives_with_the_release_still_moves_the_pull() {
+    let pull = |one_frame: bool| {
+        let mut h = Harness::new();
+        h.app.preferences.direct_interaction = true;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+        h.settle();
+        let [a, b, c] = [10, 12, 17].map(|z| h.at(&json!({"world":[10,10,z]})).expect("on screen")).map(|[x, y]| egui::pos2(x as f32, y as f32));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![button(a, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(b)]);
+        h.frame_with(vec![egui::Event::PointerMoved(b)]);
+        if one_frame {
+            h.frame_with(vec![egui::Event::PointerMoved(c), button(c, false)]);
+        } else {
+            h.frame_with(vec![egui::Event::PointerMoved(c)]);
+            h.frame_with(vec![button(c, false)]);
+        }
+        h.frames(3);
+        match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Extrude { distance, .. }) => distance.clone(),
+            other => panic!("one frame {one_frame}: no extrude window ({})", other.is_some()),
+        }
+    };
+    assert_eq!(pull(false), "7.00 mm", "the release alone");
+    assert_eq!(pull(true), "7.00 mm", "the move with the release");
+}
+
 /// Direct interaction is a setting, off until someone turns it on: a pull then does nothing.
 #[test]
 fn direct_interaction_is_off_until_the_setting_is_on() {
