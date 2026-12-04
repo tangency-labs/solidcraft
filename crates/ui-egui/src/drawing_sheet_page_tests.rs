@@ -838,6 +838,28 @@ fn a_refused_step_takes_back_the_ones_before_it_with_a_full_undo_history() {
     assert_eq!(revision_rows(&h).0[0].0, "First", "the first step is taken back");
 }
 
+/// A gesture of more steps than the undo history holds is still all or none, and one undo step:
+/// its steps run on a copy of the design, so nothing depends on the history's length.
+#[test]
+fn a_gesture_longer_than_the_undo_history_is_all_or_none_and_one_undo_step() {
+    let (mut h, _) = sheet_with_revision_table(2);
+    let keys = revision_rows(&h).1;
+    let before = revision_rows(&h).0;
+    let undo = h.app.session.undo.len();
+    let designer = |n: usize| ("drawing.revision.edit", json!({"row": keys[1], "set": {"designer": format!("D{n}")}}));
+    let mut steps: Vec<(&str, Value)> = (0..250).map(designer).collect();
+    steps.push(("drawing.revision.edit", json!({"row": keys[0], "set": {"revision": "A\nB"}})));
+    assert!(h.app.run_as_one(&steps).is_err(), "a two-line revision is refused");
+    assert_eq!((revision_rows(&h).0, h.app.session.undo.len()), (before.clone(), undo), "all 250 steps taken back, the history as it was");
+
+    steps.pop();
+    h.app.run_as_one(&steps).unwrap();
+    assert_eq!(revision_rows(&h).0[1].1, "D249", "all 250 steps ran");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "as one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(revision_rows(&h).0, before, "one Undo takes all 250 back");
+}
+
 /// The Browser's revision table row and the sheet menu's Edit open its window, showing the revision
 /// table (a parts list opens in the same window), and Esc closes it. Shown off hides the row from the table on paper, and its box shows it again.
 /// During a cell edit, Esc cancels the edit first, and with a range of cells it collapses the range:
