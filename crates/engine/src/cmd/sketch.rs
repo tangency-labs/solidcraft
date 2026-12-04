@@ -4016,7 +4016,8 @@ fn coincident_circles(s: &mut Session, p: &Value, cmd: &str, a: usize, b: usize)
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
         let rep = solve(&mut sk.clone());
         let pair = |x: usize, y: usize| (x, y) == (a, b) || (x, y) == (b, a);
-        let concentric = sk.constraints.iter().any(|c| !c.driven && c.drives() && matches!(c.kind, ConstraintKind::Concentric { a: x, b: y } if pair(x, y)));
+        let concentric =
+            sk.constraints.iter().any(|c| !c.driven && c.drives() && matches!(c.kind, ConstraintKind::Concentric { a: x, b: y } if pair(x, y)));
         let equal = sk.constraints.iter().any(|c| !c.driven && c.drives() && matches!(c.kind, ConstraintKind::Equal { a: x, b: y } if pair(x, y)));
         let mut ids = Vec::new();
         if !concentric {
@@ -4114,10 +4115,9 @@ fn ended_by(sk: &Sketch, q: usize, other: Option<usize>) -> Option<usize> {
 fn already_held(sk: &Sketch, k: &ConstraintKind) -> bool {
     let joined = |p: usize, q: usize| {
         p == q
-            || sk
-                .constraints
-                .iter()
-                .any(|c| !c.driven && c.drives() && matches!(c.kind, ConstraintKind::Coincident { p: x, q: y } if (x, y) == (p, q) || (x, y) == (q, p)))
+            || sk.constraints.iter().any(|c| {
+                !c.driven && c.drives() && matches!(c.kind, ConstraintKind::Coincident { p: x, q: y } if (x, y) == (p, q) || (x, y) == (q, p))
+            })
     };
     match *k {
         ConstraintKind::Coincident { p, q } => joined(p, q),
