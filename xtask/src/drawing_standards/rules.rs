@@ -177,7 +177,7 @@ fn check_sheet_and_text_heights(bundle: &SheetBundle, standard: Standard, texts:
             continue;
         }
         let min_h = match entry.group_kind {
-            "drawing_border" if standard.is_asme() => 6.0,
+            "drawing_border" if standard.is_asme() && is_zone_label_text(entry.text()) => 6.0,
             "title_block" => 2.5,
             "dimension" | "note" => 3.0,
             _ => continue,
@@ -238,13 +238,14 @@ fn check_title_block_and_notes(bundle: &SheetBundle, standard: Standard, texts: 
     let sheet_obj = bundle.sheet.clone().or_else(|| Some("sheet".to_string()));
     let all_upper: String = texts.iter().map(|t| t.text()).collect::<Vec<_>>().join(" ").to_ascii_uppercase();
 
-    // Checklist 8: units note present.
+    // Checklist 8: units note present (ASME Y14.5-2018 §1.6 / ISO 129-1).
     let has_units_note = all_upper.contains("DIMENSIONS ARE IN")
         || all_upper.contains("DIMENSION ARE IN")
         || all_upper.contains("DIMENSIONS IN")
         || all_upper.contains("MILLIMET")
         || all_upper.contains("IN INCHES")
-        || all_upper.contains("UNLESS OTHERWISE");
+        || all_upper.contains("UNLESS OTHERWISE")
+        || has_units_cell_declaration(&all_upper);
     if !has_units_note {
         push_finding(
             out,
@@ -335,16 +336,19 @@ fn check_title_block_and_notes(bundle: &SheetBundle, standard: Standard, texts: 
             );
         }
 
-        // Checklist 66: ASME decimal-keyed tolerance block and angular tolerance.
-        if standard.is_asme() && !has_asme_decimal_tolerance_key(&tb_upper) {
+        // Checklist 66: ASME inch decimal-keyed tolerance block and angular tolerance.
+        // ASME Y14.5-2018 §1.6.2 keys inch tolerances to decimal places (trailing zeros match
+        // tolerance precision), whereas metric ASME §1.6.1 omits trailing zeros on whole numbers
+        // and permits a uniform general tolerance (e.g. ±0.2 mm) or ISO 2768.
+        if standard == Standard::AsmeInch && !has_asme_decimal_tolerance_key(&tb_upper) {
             push_finding(
                 out,
                 "asme_general_tolerance_keyed",
                 "66",
-                "ASME Y14.5-2018 §1.4",
+                "ASME Y14.5-2018 §1.4, §1.6.2",
                 tb_obj.clone(),
-                "ASME general tolerance block is not keyed to decimal places (e.g. .XX ±.01, X.X ±0.2)".to_string(),
-                "Add a decimal-place tolerance table (.X / .XX / .XXX or X.X / X.XX) to the ASME title block.",
+                "ASME inch general tolerance block is not keyed to decimal places (e.g. .XX ±.01, .XXX ±.005)".to_string(),
+                "Add a decimal-place tolerance table (.X / .XX / .XXX or X.XX / X.XXX) to the ASME inch title block.",
             );
         }
         if !tb_upper.contains("ANGL") {
@@ -688,15 +692,16 @@ fn check_lines_and_sections(bundle: &SheetBundle, standard: Standard, out: &mut 
                 "Select a line group where visible lines are at least 2x the thin line width.",
             );
         }
-        if standard.is_asme() && !((0.6 - 1e-9..=0.8).contains(&wide) && thin.iter().all(|&t| (0.3 - 1e-9..=0.4).contains(&t))) {
+        // ASME Y14.2-2014 §3.1: approximate thick ~0.6 mm (0.032 in = 0.813 mm) and thin ~0.3 mm (0.016 in = 0.406 mm).
+        if standard.is_asme() && !((0.55 - 1e-9..=0.85).contains(&wide) && thin.iter().all(|&t| (0.27 - 1e-9..=0.45).contains(&t))) {
             push_finding(
                 out,
                 "line_pair_asme_weights",
                 "24",
-                "ASME Y14.2 §3",
+                "ASME Y14.2 §3.1",
                 sheet_obj,
-                format!("ASME wants about 0.6 mm wide and 0.3 mm thin lines, got {wide} mm and {thin:?} mm"),
-                "Set the drawing line group to 0.7 (0.7 mm wide / 0.35 mm thin) for ASME sheets.",
+                format!("ASME wants about 0.6 mm (0.032 in) wide and 0.3 mm (0.016 in) thin lines, got {wide} mm and {thin:?} mm"),
+                "Set the drawing line group to 0.7 (0.7 mm wide / 0.35 mm thin) and use one consistent thin width for ASME sheets.",
             );
         }
     }
@@ -735,13 +740,14 @@ fn check_lines_and_sections(bundle: &SheetBundle, standard: Standard, out: &mut 
                 && w > 0.0
             {
                 group_max_w = group_max_w.max(w);
-                // Checklist 25: ISO 128 width series.
-                if standard == Standard::Iso && ISO_LINE_WIDTHS_MM.iter().all(|&s| (w - s).abs() > 1e-3) {
+                // Checklist 25: ISO 128-20 §3.2 width series (nominal 0.13-2.0 mm, ±5% relative
+                // tolerance; ISO 128-20 allows ±10% and ISO 5456-2 uses h/20 = 0.175 mm for h=3.5).
+                if standard == Standard::Iso && ISO_LINE_WIDTHS_MM.iter().all(|&s| (w - s).abs() > 0.05 * s) {
                     push_finding(
                         out,
                         "iso_line_width",
                         "25",
-                        "ISO 128-20",
+                        "ISO 128-20 §3.2",
                         obj.clone(),
                         format!("line width {w} mm is not in the ISO 128 series (0.13-2.0 mm)"),
                         "Use a standard ISO 128 line width (0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, or 2.0 mm).",
@@ -1084,12 +1090,16 @@ fn check_dimension_and_annotation_text(bundle: &SheetBundle, standard: Standard,
             }
 
             // Checklist 55: zero distance with decimals or 90° angle should be implied.
-            if is_implied_zero_or_90(t) {
+            // ASME Y14.5-2018 §1.4(j) implies 90° only where orthographic centerlines/features meet
+            // at right angles; a conical feature's included angle (e.g. 90° chamfer/countersink)
+            // lies at ±45° to the axis and must be dimensioned explicitly.
+            let dim_kind = lookup_dim_kind(&bundle.dim_kinds, &groups[entry.group_index]);
+            if dim_kind != Some("cone") && is_implied_zero_or_90(t) {
                 push_finding(
                     out,
                     "implied_zero_or_90",
                     "55",
-                    "ASME Y14.5-2018 §1.4",
+                    "ASME Y14.5-2018 §1.4(j)",
                     obj.clone(),
                     format!("'{t}' is a zero distance or 90° angle that should be implied"),
                     "Remove explicit 90° or 0.00 dimensions where orthogonality or coincidence is implied.",
@@ -1975,8 +1985,43 @@ fn has_zero_dot_decimal(text: &str) -> bool {
     false
 }
 
-/// True if `text` contains a whole number with trailing zeros like `100.00` or `25.0`.
+/// True if a `drawing_border` text item looks like a border zone letter or numeral (e.g. `A`, `1`,
+/// `12`, `AA`, `A1`), excluding sheet-size labels printed in the margin (e.g. `ANSI B`, `Letter`,
+/// `210 x 297 mm`).
+fn is_zone_label_text(text: &str) -> bool {
+    let s = text.trim();
+    !s.is_empty() && s.len() <= 3 && s.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// True if sheet text explicitly declares units in a title-block `UNITS` cell (e.g. `UNITS: MM` or
+/// `UNITS IN`).
+fn has_units_cell_declaration(upper: &str) -> bool {
+    let toks: Vec<&str> = upper.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
+    toks.windows(2).any(|w| {
+        matches!(w[0], "UNIT" | "UNITS")
+            && matches!(w[1], "MM" | "CM" | "M" | "IN" | "INCH" | "INCHES" | "MILLIMETER" | "MILLIMETERS" | "MILLIMETRE" | "MILLIMETRES")
+    })
+}
+
+/// True if `text` contains a whole number with trailing zeros like `100.00`, `25.0`, or `100,00`.
+/// Exempts metric limit dimensions (`45.00-45.25`, ASME Y14.5 §2.2 / Cogorno p. 31) and toleranced
+/// angles (`25.0° ±0.4°`, ASME Y14.5 §1.6.4 / Cogorno p. 33) where matching decimal places are
+/// required by the standard.
 fn has_whole_number_trailing_zeros(text: &str) -> bool {
+    let trimmed = text.trim();
+    // Single-line limit dimension like `45.00-45.25` or `45,00–45,25`: matching decimals required.
+    for sep in ['-', '–'] {
+        if let Some((a, b)) = trimmed.split_once(sep)
+            && parse_exact_positive_number(a.trim()).is_some()
+            && parse_exact_positive_number(b.trim()).is_some()
+        {
+            return false;
+        }
+    }
+    // Toleranced angle like `25.0° ±0.4°`: angle and tolerance must share decimal places.
+    if trimmed.contains('°') && (trimmed.contains('±') || trimmed.contains('/')) {
+        return false;
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -1984,7 +2029,7 @@ fn has_whole_number_trailing_zeros(text: &str) -> bool {
             while i < chars.len() && chars[i].is_ascii_digit() {
                 i += 1;
             }
-            if i < chars.len() && chars[i] == '.' {
+            if i < chars.len() && matches!(chars[i], '.' | ',') {
                 let dot = i;
                 i += 1;
                 let frac_start = i;
