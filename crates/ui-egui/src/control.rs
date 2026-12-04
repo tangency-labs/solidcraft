@@ -2250,6 +2250,7 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) start_page: bool,
     pub(crate) open_paths: Vec<String>,
     pub(crate) inspection_versions: &'a mut std::collections::BTreeMap<(u64, String), usize>,
+    pub(crate) lock_info: crate::agent_chat::BackgroundLockInfo,
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
     pub(crate) saved_recent_paths: Vec<String>,
     pub(crate) revoked_plugins: Vec<String>,

@@ -11324,3 +11324,430 @@ fn dedicated_assistant_file_save_notifies_parent_assembly_link_stamps() {
     poll(&mut app, &ctx);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Dedicated assistant owns its entire recursive linked assembly subtree: it can `doc.open`,
+/// mutate/save, close temporary descendant tabs it opened, and run `component.edit_in_place` /
+/// `component.finish_edit` / `component.update_links` on linked children inside its subtree (#25499).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_assistant_subtree_allows_descendant_open_edit_and_edit_in_place() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-dedicated-subtree-allow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let grandchild_path = dir.join("grandchild.solidcraft");
+    let child_path = dir.join("child_asm.solidcraft");
+    let sub_asm_path = dir.join("sub_asm.solidcraft");
+    let master_path = dir.join("master.solidcraft");
+
+    save_box_design(&grandchild_path, 0.0);
+
+    let mut child = solidcraft_engine::Session::default();
+    child.doc_mut().name = "ChildAsm".into();
+    child.execute("component.insert_design", &json!({"path": grandchild_path})).unwrap();
+    child.execute("file.save_as", &json!({"path": child_path})).unwrap();
+
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.update_changed_links = false;
+
+    // Master assembly on Tab 0; sub-assembly `S` (linking ChildAsm -> Grandchild) on Tab 1.
+    let mut sub_asm = solidcraft_engine::Session::default();
+    sub_asm.doc_mut().name = "SubAsm".into();
+    sub_asm.execute("component.insert_design", &json!({"path": child_path})).unwrap();
+    let comp_child_id = *sub_asm.doc.links.keys().next().expect("child link in SubAsm");
+    sub_asm.execute("file.save_as", &json!({"path": sub_asm_path})).unwrap();
+
+    app.session.doc_mut().name = "MasterAsm".into();
+    app.run("component.insert_design", json!({"path": sub_asm_path})).unwrap();
+    app.run("file.save_as", json!({"path": master_path})).unwrap();
+
+    crate::documents::open_tab(&mut app, sub_asm).unwrap();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded_tx, ded_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded_rx);
+    send(&mut app, &ctx, "update sub-assembly subtree".into());
+
+    // Opening recursive grandchild (2 hops down) inside S's subtree is allowed.
+    let open_gc =
+        ask(&ded_tx, "engine.execute", json!({"command": "doc.open", "params": {"path": grandchild_path, "new_tab": true}, "allow_paths": [&dir]}));
+    let open_gc_res = pump_and_drain_reply(&mut app, &ctx, &open_gc);
+    assert_eq!(open_gc_res["ok"], true, "dedicated must be allowed to doc.open 2-hop descendant: {open_gc_res}");
+    assert_eq!(app.docs.active, 1, "background/new_tab open in dedicated mode must not steal active Tab 1");
+
+    // Mutate and save the opened descendant tab, then close only that temporary tab.
+    let box_gc = ask(&ded_tx, "engine.execute", boxed(25.0));
+    let box_gc_res = pump_and_drain_reply(&mut app, &ctx, &box_gc);
+    assert_eq!(box_gc_res["ok"], true, "dedicated must mutate opened descendant tab: {box_gc_res}");
+
+    let save_gc = ask(&ded_tx, "engine.execute", json!({"command": "file.save", "params": {}, "allow_paths": [&dir]}));
+    let save_gc_res = pump_and_drain_reply(&mut app, &ctx, &save_gc);
+    assert_eq!(save_gc_res["ok"], true, "dedicated must save opened descendant tab: {save_gc_res}");
+
+    let gc_doc_id = crate::documents::open_sessions(&app)
+        .into_iter()
+        .find(|s| s.doc.name == "grandchild" || app.docs.slot(2).is_some_and(|sl| sl.session.document_id == s.document_id))
+        .map(|s| s.document_id.clone());
+    assert!(gc_doc_id.is_some());
+    let close_gc = ask(&ded_tx, "engine.execute", json!({"command": "document.close", "params": {"document_id": gc_doc_id}, "allow_paths": [&dir]}));
+    let close_gc_res = pump_and_drain_reply(&mut app, &ctx, &close_gc);
+    assert_eq!(close_gc_res["ok"], true, "dedicated must close temporary tab it opened: {close_gc_res}");
+    assert_eq!(app.docs.count(), 2, "only Master (Tab 0) and SubAsm (Tab 1) should remain open");
+
+    // Edit-in-place, box, save, finish_edit, and update_links on child inside S's subtree succeed.
+    let eip =
+        ask(&ded_tx, "engine.execute", json!({"command": "component.edit_in_place", "params": {"component": comp_child_id}, "allow_paths": [&dir]}));
+    let eip_res = pump_and_drain_reply(&mut app, &ctx, &eip);
+    assert_eq!(eip_res["ok"], true, "dedicated must be allowed to edit_in_place child inside subtree: {eip_res}");
+
+    let eip_box = ask(&ded_tx, "engine.execute", boxed(50.0));
+    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &eip_box)["ok"], true);
+
+    let eip_save = ask(&ded_tx, "engine.execute", json!({"command": "file.save", "params": {}, "allow_paths": [&dir]}));
+    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &eip_save)["ok"], true);
+
+    let finish = ask(&ded_tx, "engine.execute", json!({"command": "component.finish_edit", "params": {}, "allow_paths": [&dir]}));
+    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &finish)["ok"], true);
+
+    let upd =
+        ask(&ded_tx, "engine.execute", json!({"command": "component.update_links", "params": {"component": comp_child_id}, "allow_paths": [&dir]}));
+    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &upd)["ok"], true);
+
+    ended(&ded_script, "");
+    poll(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Dedicated assistant on `S` remains strictly refused from opening, activating, closing,
+/// mutating, or propagating to sibling `B` or parent Master `M` outside `S`'s subtree (#25499).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_assistant_subtree_still_refuses_outside_sibling_and_parent() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-dedicated-subtree-refuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let child_path = dir.join("child.solidcraft");
+    let sub_asm_path = dir.join("sub_asm.solidcraft");
+    let sibling_path = dir.join("sibling.solidcraft");
+    let master_path = dir.join("master.solidcraft");
+
+    save_box_design(&child_path, 0.0);
+    save_box_design(&sibling_path, 15.0);
+
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+
+    let mut sub_asm = solidcraft_engine::Session::default();
+    sub_asm.doc_mut().name = "SubAsm".into();
+    sub_asm.execute("component.insert_design", &json!({"path": child_path})).unwrap();
+    sub_asm.execute("file.save_as", &json!({"path": sub_asm_path})).unwrap();
+    let sub_id = sub_asm.document_id.clone();
+
+    let mut sibling = solidcraft_engine::Session::default();
+    sibling.execute("file.open", &json!({"path": sibling_path})).unwrap_or_else(|_| {
+        sibling.execute("solid.box", &boxed(15.0)["params"]).unwrap();
+        sibling.execute("file.save_as", &json!({"path": sibling_path})).unwrap();
+        json!({})
+    });
+    let sibling_id = sibling.document_id.clone();
+
+    app.session.doc_mut().name = "MasterAsm".into();
+    app.run("component.insert_design", json!({"path": sub_asm_path})).unwrap();
+    app.run("component.insert_design", json!({"path": sibling_path})).unwrap();
+    app.run("file.save_as", json!({"path": master_path})).unwrap();
+    let master_id = app.session.document_id.clone();
+
+    crate::documents::open_tab(&mut app, sub_asm).unwrap();
+    crate::documents::open_tab(&mut app, sibling).unwrap();
+    crate::documents::switch(&mut app, 1);
+
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded_tx, ded_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded_rx);
+    send(&mut app, &ctx, "try outside operations".into());
+
+    for (method, params) in [
+        ("engine.execute", json!({"command": "file.new", "params": {}})),
+        ("engine.execute", json!({"command": "file.save_all", "params": {}, "allow_paths": [&dir]})),
+        ("engine.execute", json!({"command": "view.next_tab", "params": {}})),
+        ("engine.execute", json!({"command": "doc.open", "params": {"path": sibling_path, "new_tab": true}, "allow_paths": [&dir]})),
+        ("engine.execute", json!({"command": "doc.open", "params": {"path": master_path, "new_tab": true}, "allow_paths": [&dir]})),
+        ("engine.execute", json!({"command": "document.activate", "params": {"document_id": master_id}})),
+        ("engine.execute", json!({"command": "document.activate", "params": {"document_id": sibling_id}})),
+        ("engine.execute", json!({"command": "document.close", "params": {}})),
+        ("engine.execute", json!({"command": "document.close", "params": {"document_id": sub_id}})),
+        ("engine.execute", json!({"command": "document.close", "params": {"document_id": sibling_id}})),
+        ("engine.execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "document_id": sibling_id}})),
+        ("engine.execute", json!({"command": "assembly.propagate", "params": {"target": "MasterAsm"}})),
+    ] {
+        let reply = ask(&ded_tx, method, params.clone());
+        let res = pump_and_drain_reply(&mut app, &ctx, &reply);
+        assert_eq!(res["ok"], false, "dedicated assistant must refuse {params}: {res}");
+        assert!(res["error"].as_str().is_some_and(|e| e.contains("confined")), "expected confinement refusal for {params}: {res}");
+    }
+    assert_eq!(app.docs.active, 1);
+    assert_eq!(app.docs.count(), 3);
+
+    ended(&ded_script, "");
+    poll(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Main assistant is write-locked across every descendant `C` inside an active dedicated
+/// subtree `S`, while read-only inspection on `C` remains allowed and Main regains write access
+/// as soon as `S`'s dedicated assistant is closed (#25499).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_assistant_subtree_write_locks_descendants_against_main() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-dedicated-subtree-mainlock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let child_path = dir.join("descendant_c.solidcraft");
+    let sub_asm_path = dir.join("sub_asm_s.solidcraft");
+
+    let mut child_sess = solidcraft_engine::Session::default();
+    child_sess.doc_mut().name = "DescendantC".into();
+    child_sess.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    child_sess.execute("file.save_as", &json!({"path": child_path})).unwrap();
+    let child_id = child_sess.document_id.clone();
+
+    let (mut app, main_script, ctx) = app_with_script();
+    let (main_tx, main_rx) = channel();
+    app.agent_chat.tools_rx = Some(main_rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+
+    // Tab 0 (`Other`) also links DescendantC; Tab 1 (`SubAsm`) links DescendantC and owns a dedicated assistant;
+    // Tab 2 (`DescendantC`) is open as a tab too.
+    app.session.doc_mut().name = "OtherAsm".into();
+    app.run("component.insert_design", json!({"path": child_path})).unwrap();
+    let other_comp_c = *app.session.doc.links.keys().next().expect("link to DescendantC");
+
+    let mut sub_asm = solidcraft_engine::Session::default();
+    sub_asm.doc_mut().name = "SubAsm".into();
+    sub_asm.execute("component.insert_design", &json!({"path": child_path})).unwrap();
+    sub_asm.execute("file.save_as", &json!({"path": sub_asm_path})).unwrap();
+
+    crate::documents::open_tab(&mut app, sub_asm).unwrap();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+
+    crate::documents::open_tab(&mut app, child_sess).unwrap();
+    crate::documents::switch(&mut app, 0);
+    assert!(app.docs.slot(1).unwrap().dedicated_chat);
+    assert!(!app.docs.slot(2).unwrap().dedicated_chat);
+
+    send(&mut app, &ctx, "attempt descendant writes from main".into());
+
+    let cross_box = chat_tool(
+        &mut app,
+        &main_tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "document_id": child_id}}),
+    );
+    assert_eq!(cross_box["ok"], false, "Main cross-tab write on descendant must be refused: {cross_box}");
+    assert!(cross_box["error"].as_str().is_some_and(|e| e.contains("write-locked")), "{cross_box}");
+
+    let eip_c = chat_tool(
+        &mut app,
+        &main_tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.edit_in_place", "params": {"component": other_comp_c}, "allow_paths": [&dir]}),
+    );
+    assert_eq!(eip_c["ok"], false, "Main edit_in_place on locked descendant path must be refused: {eip_c}");
+    assert!(eip_c["error"].as_str().is_some_and(|e| e.contains("write-locked")), "{eip_c}");
+
+    // Activate Tab 2 (DescendantC): read-only inspect succeeds, while foreground mutating write is refused!
+    assert_eq!(
+        chat_tool(
+            &mut app,
+            &main_tx,
+            &ctx,
+            "engine.execute",
+            json!({"command": "document.activate", "params": {"document_id": child_id}, "allow_paths": [&dir]})
+        )["ok"],
+        true
+    );
+    let inspect_c = pump_and_drain_reply(&mut app, &ctx, &ask(&main_tx, "document.inspect", json!({})));
+    assert_eq!(inspect_c["ok"], true, "Main read-only inspect on descendant must succeed: {inspect_c}");
+
+    let fg_write_c = pump_and_drain_reply(&mut app, &ctx, &ask(&main_tx, "engine.execute", boxed(30.0)));
+    assert_eq!(fg_write_c["ok"], false, "Main foreground write on descendant must be refused: {fg_write_c}");
+    assert!(fg_write_c["error"].as_str().is_some_and(|e| e.contains("write-locked")), "{fg_write_c}");
+
+    // Close S's dedicated assistant on Tab 1: Main can now write DescendantC on Tab 2!
+    crate::documents::switch(&mut app, 1);
+    close_dedicated_chat(&mut app);
+    crate::documents::switch(&mut app, 2);
+    let unlocked_write = chat_tool(&mut app, &main_tx, &ctx, "engine.execute", boxed(30.0));
+    assert_eq!(unlocked_write["ok"], true, "Main must regain write access after dedicated closes: {unlocked_write}");
+
+    ended(&main_script, "");
+    poll(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// If a linked component `V` is a descendant of two active dedicated subtrees `S1` and `S2`,
+/// writes to `V` are refused for BOTH `S1` and `S2` (while read-only inspection and `doc.open`
+/// stay allowed, and closing `S2` lifts the conflict for `S1`) (#25499).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_assistant_shared_descendant_is_write_refused_for_both_owners() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-dedicated-shared-part-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared_path = dir.join("shared_bracket.solidcraft");
+    let s1_path = dir.join("sub_s1.solidcraft");
+    let s2_path = dir.join("sub_s2.solidcraft");
+
+    let mut shared_sess = solidcraft_engine::Session::default();
+    shared_sess.doc_mut().name = "SharedBracket".into();
+    shared_sess.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    shared_sess.execute("file.save_as", &json!({"path": shared_path})).unwrap();
+    let shared_id = shared_sess.document_id.clone();
+
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+
+    let mut s1 = solidcraft_engine::Session::default();
+    s1.doc_mut().name = "Sub1".into();
+    s1.execute("component.insert_design", &json!({"path": shared_path})).unwrap();
+    let s1_comp_v = *s1.doc.links.keys().next().expect("shared link in S1");
+    s1.execute("file.save_as", &json!({"path": s1_path})).unwrap();
+
+    let mut s2 = solidcraft_engine::Session::default();
+    s2.doc_mut().name = "Sub2".into();
+    s2.execute("component.insert_design", &json!({"path": shared_path})).unwrap();
+    let s2_comp_v = *s2.doc.links.keys().next().expect("shared link in S2");
+    s2.execute("file.save_as", &json!({"path": s2_path})).unwrap();
+
+    // Tab 1 = S1 (dedicated), Tab 2 = S2 (dedicated), Tab 3 = SharedBracket (open).
+    crate::documents::open_tab(&mut app, s1).unwrap();
+    open_dedicated_chat(&mut app, None);
+    let ded1_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded1_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded1_tx, ded1_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded1_rx);
+
+    crate::documents::open_tab(&mut app, s2).unwrap();
+    open_dedicated_chat(&mut app, None);
+    let ded2_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded2_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded2_tx, ded2_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded2_rx);
+
+    crate::documents::open_tab(&mut app, shared_sess).unwrap();
+
+    // Start turns on S1 and S2; check S2 first while S2 is on Tab 2.
+    crate::documents::switch(&mut app, 2);
+    send(&mut app, &ctx, "try shared part in S2".into());
+    let s2_eip =
+        ask(&ded2_tx, "engine.execute", json!({"command": "component.edit_in_place", "params": {"component": s2_comp_v}, "allow_paths": [&dir]}));
+    let s2_eip_res = pump_and_drain_reply(&mut app, &ctx, &s2_eip);
+    assert_eq!(s2_eip_res["ok"], false, "S2 must not edit_in_place shared part V: {s2_eip_res}");
+    assert!(s2_eip_res["error"].as_str().is_some_and(|e| e.contains("shared ownership")), "{s2_eip_res}");
+
+    let s2_cross =
+        ask(&ded2_tx, "engine.execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "document_id": shared_id}}));
+    let s2_cross_res = pump_and_drain_reply(&mut app, &ctx, &s2_cross);
+    assert_eq!(s2_cross_res["ok"], false, "S2 must not cross-write shared part V: {s2_cross_res}");
+    assert!(s2_cross_res["error"].as_str().is_some_and(|e| e.contains("shared ownership")), "{s2_cross_res}");
+
+    let s2_read = ask(&ded2_tx, "document.inspect", json!({"document_id": shared_id}));
+    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &s2_read)["ok"], true, "read-only inspect of shared V must stay allowed");
+    let s2_open =
+        ask(&ded2_tx, "engine.execute", json!({"command": "doc.open", "params": {"path": shared_path, "new_tab": true}, "allow_paths": [&dir]}));
+    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &s2_open)["ok"], true, "read doc.open of shared V must stay allowed");
+
+    // Check S1 while on Tab 1: S1 is also write-refused on shared part V, while S1 owns S1 itself!
+    crate::documents::switch(&mut app, 1);
+    send(&mut app, &ctx, "try shared part in S1".into());
+    let s1_eip =
+        ask(&ded1_tx, "engine.execute", json!({"command": "component.edit_in_place", "params": {"component": s1_comp_v}, "allow_paths": [&dir]}));
+    let s1_eip_res = pump_and_drain_reply(&mut app, &ctx, &s1_eip);
+    assert_eq!(s1_eip_res["ok"], false, "S1 must not edit_in_place shared part V: {s1_eip_res}");
+    assert!(s1_eip_res["error"].as_str().is_some_and(|e| e.contains("shared ownership")), "{s1_eip_res}");
+
+    let s1_own = ask(&ded1_tx, "engine.execute", boxed(12.0));
+    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &s1_own)["ok"], true, "S1 must still write its own root S1");
+
+    // Closing S2's dedicated assistant resolves shared contention so S1 can write V.
+    crate::documents::switch(&mut app, 2);
+    close_dedicated_chat(&mut app);
+    crate::documents::switch(&mut app, 1);
+    let s1_after =
+        ask(&ded1_tx, "engine.execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "document_id": shared_id}}));
+    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &s1_after)["ok"], true, "S1 must regain write access to V once S2 closes");
+
+    ended(&ded1_script, "");
+    poll(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Clicking `+ Dedicated` is cleanly refused when the active tab already lies inside another
+/// active dedicated assistant's subtree OR when the active tab's linked subtree already contains
+/// another dedicated tab (#25499).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_assistant_refuses_nested_subtree_dedication() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-dedicated-nested-refuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let child_path = dir.join("child.solidcraft");
+    let sub_asm_path = dir.join("sub_asm.solidcraft");
+    let master_path = dir.join("master.solidcraft");
+
+    let mut child_sess = solidcraft_engine::Session::default();
+    child_sess.doc_mut().name = "Child".into();
+    child_sess.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    child_sess.execute("file.save_as", &json!({"path": child_path})).unwrap();
+
+    let (mut app, _main_script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+
+    let mut sub_asm = solidcraft_engine::Session::default();
+    sub_asm.doc_mut().name = "SubAsm".into();
+    sub_asm.execute("component.insert_design", &json!({"path": child_path})).unwrap();
+    sub_asm.execute("file.save_as", &json!({"path": sub_asm_path})).unwrap();
+
+    app.session.doc_mut().name = "MasterAsm".into();
+    app.run("component.insert_design", json!({"path": sub_asm_path})).unwrap();
+    app.run("file.save_as", json!({"path": master_path})).unwrap();
+
+    // Tab 0 = MasterAsm, Tab 1 = SubAsm (dedicated), Tab 2 = Child.
+    crate::documents::open_tab(&mut app, sub_asm).unwrap();
+    open_dedicated_chat(&mut app, None);
+    assert!(app.docs.active_dedicated_chat);
+
+    crate::documents::open_tab(&mut app, child_sess).unwrap();
+    app.status = None;
+    open_dedicated_chat(&mut app, None);
+    assert!(!app.docs.active_dedicated_chat, "child inside S's subtree must not allow a second dedicated assistant");
+    assert_eq!(app.docs.active, 2);
+    assert!(app.status.as_ref().is_some_and(|(_, _, is_err)| *is_err), "expected error status when dedicating nested child");
+
+    crate::documents::switch(&mut app, 0);
+    app.status = None;
+    open_dedicated_chat(&mut app, None);
+    assert!(!app.docs.active_dedicated_chat, "parent MasterAsm containing dedicated SubAsm must not allow dedicating");
+    assert_eq!(app.docs.active, 0);
+    assert!(!app.docs.slot(2).unwrap().dedicated_chat);
+    assert!(app.docs.slot(1).unwrap().dedicated_chat);
+    assert!(app.status.as_ref().is_some_and(|(_, _, is_err)| *is_err), "expected error status when dedicating enclosing parent");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

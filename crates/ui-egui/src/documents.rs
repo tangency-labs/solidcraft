@@ -58,7 +58,7 @@ pub struct DocSlot {
     pub(crate) link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
     /// The folders the caller that opened it may use (`Documents::link_scope`).
     link_scope: Option<solidcraft_engine::io::vfs::PathScope>,
-    edit_in_place: Option<crate::edit_in_place::PartContext>,
+    pub(crate) edit_in_place: Option<crate::edit_in_place::PartContext>,
     /// The dialog or tool it had open and its toolbar tab, kept while another design is shown.
     work: DocWork,
     /// What it has computing off the window thread or waiting its turn.
@@ -324,6 +324,16 @@ pub struct Documents {
     pub(crate) active_dedicated_chat: bool,
     /// Whether `app.agent_chat` currently displays the active tab's dedicated assistant vs Main (#25499).
     pub(crate) viewing_dedicated: bool,
+    /// Identity of the assistant conversation currently executing a synchronous tool dispatch
+    /// (`agent_chat::with_tool_request`), so foreground command guards see whether Main or a
+    /// specific Dedicated owner tab is following.
+    pub(crate) active_tool_caller: ActiveToolCaller,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ActiveToolCaller {
+    pub(crate) following: bool,
+    pub(crate) dedicated_owner_tab: Option<u64>,
 }
 
 /// A view of the shown design whose name is being typed: the view, the text and whether the
@@ -472,6 +482,23 @@ impl Documents {
         (self.slots.iter_mut().filter_map(Option::as_mut), self.shared_agent_chat.as_deref_mut())
     }
 
+    /// Disjoint mutable access to background tab slots and the active tab's parked dedicated assistant.
+    pub(crate) fn background_and_active_dedicated_mut(&mut self) -> (impl Iterator<Item = &mut DocSlot>, Option<&mut crate::agent_chat::AgentChat>) {
+        (self.slots.iter_mut().filter_map(Option::as_mut), self.active_tab_dedicated_chat.as_deref_mut())
+    }
+
+    /// Find a background dedicated slot whose active turn currently targets `tab`, returning
+    /// `(slot_index, owner_tab)`.
+    pub(crate) fn slots_iter_dedicated_targeting(&self, tab: u64) -> Option<(usize, u64)> {
+        if tab == 0 {
+            return None;
+        }
+        self.slots.iter().enumerate().find_map(|(idx, slot)| {
+            let slot = slot.as_ref()?;
+            (slot.dedicated_chat && slot.agent_chat.is_busy_on_tab(tab)).then_some((idx, slot.tab))
+        })
+    }
+
     pub(crate) fn take_parked_agent_chat(&mut self) -> Option<Box<crate::agent_chat::AgentChat>> {
         self.parked_agent_chat.take()
     }
@@ -491,6 +518,20 @@ impl Documents {
         self.slots.iter_mut().flatten().find(|slot| slot.session.uid == uid)
     }
 
+    /// Disjoint mutable access to two distinct background slots by their tab strip indices.
+    pub(crate) fn slot_pair_mut(&mut self, a: usize, b: usize) -> Option<(&mut DocSlot, &mut DocSlot)> {
+        if a == b || a >= self.slots.len() || b >= self.slots.len() {
+            return None;
+        }
+        if a < b {
+            let (left, right) = self.slots.split_at_mut(b);
+            Some((left.get_mut(a)?.as_mut()?, right.first_mut()?.as_mut()?))
+        } else {
+            let (left, right) = self.slots.split_at_mut(a);
+            Some((right.first_mut()?.as_mut()?, left.get_mut(b)?.as_mut()?))
+        }
+    }
+
     /// The background slot (a tab not shown) for stable tab id `tab`.
     pub(crate) fn slot_for_tab(&self, tab: u64) -> Option<&DocSlot> {
         (tab != 0).then(|| self.slots.iter().flatten().find(|slot| slot.tab == tab)).flatten()
@@ -499,6 +540,16 @@ impl Documents {
     /// [`Self::slot_for_tab`], to change.
     pub(crate) fn slot_for_tab_mut(&mut self, tab: u64) -> Option<&mut DocSlot> {
         (tab != 0).then(|| self.slots.iter_mut().flatten().find(|slot| slot.tab == tab)).flatten()
+    }
+
+    /// Borrow both `active_tab_dedicated_chat` and a background tab's slot mutably at once.
+    pub(crate) fn active_dedicated_and_slot_mut(&mut self, tab: u64) -> Option<(&mut crate::agent_chat::AgentChat, &mut DocSlot)> {
+        if tab == 0 {
+            return None;
+        }
+        let chat = self.active_tab_dedicated_chat.as_deref_mut()?;
+        let slot = self.slots.iter_mut().flatten().find(|slot| slot.tab == tab)?;
+        Some((chat, slot))
     }
 
     /// Tab strip index of `tab`, whether shown or in the background.
@@ -602,6 +653,25 @@ fn put_view(app: &mut SolveApp, v: DocView) {
     crate::edit_clipboard::drop_stale(app);
 }
 
+/// Stable tab id for tab strip `index` (`active_tab` when shown, or `slot.tab` behind it).
+pub(crate) fn tab_id_at_index(app: &mut SolveApp, index: usize) -> Option<u64> {
+    if index == app.docs.active { Some(app.docs.active_tab()) } else { app.docs.slot(index).map(|slot| slot.tab) }
+}
+
+/// Stable tab id for an open session with `uid`.
+pub(crate) fn tab_id_for_uid(app: &mut SolveApp, uid: u64) -> Option<u64> {
+    if app.session.uid == uid {
+        Some(app.docs.active_tab())
+    } else {
+        app.docs.background_slots().find(|slot| slot.session.uid == uid).map(|slot| slot.tab)
+    }
+}
+
+/// Tab strip index for stable `tab` id (without allocating an id for tab 0).
+pub(crate) fn tab_index_for_tab_id(app: &SolveApp, tab: u64) -> Option<usize> {
+    app.docs.tab_index(tab)
+}
+
 /// Put `slot` into the app and return what was there.
 fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
     keep_look(app);
@@ -633,8 +703,9 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
             let main_following = if app.docs.active_dedicated_chat && app.docs.viewing_dedicated {
                 app.docs.shared_agent_chat.as_ref().is_some_and(|chat| chat.following_document)
             } else {
-                app.agent_chat.following_document
+                app.agent_chat.following_document && !app.agent_chat.dedicated
             };
+            let dedicated_following_owner = crate::agent_chat::following_dedicated_owner_tab(app);
             if main_following {
                 let target_tab = if app.docs.active_dedicated_chat && app.docs.viewing_dedicated {
                     app.docs.shared_agent_chat.as_ref().and_then(|chat| chat.target_tab())
@@ -648,6 +719,31 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
                     app.agent_chat.active_turn()
                 };
                 if let Some(turn) = main_turn {
+                    let take_held = |held: &mut std::collections::VecDeque<crate::control::ControlRequest>, out: &mut Vec<_>| {
+                        let mut kept = std::collections::VecDeque::new();
+                        while let Some(req) = held.pop_front() {
+                            if req.chat_turn.as_ref().is_some_and(|t| std::sync::Arc::ptr_eq(t, &turn)) {
+                                out.push(req);
+                            } else {
+                                kept.push_back(req);
+                            }
+                        }
+                        *held = kept;
+                    };
+                    match target_tab {
+                        Some(tab) if tab != app.docs.current_tab() => {
+                            if tab == slot.tab {
+                                take_held(&mut slot.jobs.chat_jobs.held, &mut held);
+                            } else if let Some(bg_slot) = app.docs.slot_for_tab_mut(tab) {
+                                take_held(&mut bg_slot.jobs.chat_jobs.held, &mut held);
+                            }
+                        }
+                        _ => take_held(&mut app.chat_jobs.held, &mut held),
+                    }
+                }
+            } else if let Some(owner_tab) = dedicated_following_owner {
+                if let Some((target_tab, Some(turn))) = crate::agent_chat::merge_following_dedicated_turn(app, owner_tab, &mut slot.session, slot.tab)
+                {
                     let take_held = |held: &mut std::collections::VecDeque<crate::control::ControlRequest>, out: &mut Vec<_>| {
                         let mut kept = std::collections::VecDeque::new();
                         while let Some(req) = held.pop_front() {
@@ -713,6 +809,18 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
             && let Some(turn) = main.active_turn()
         {
             extract_turn_jobs(app, &turn);
+        }
+        if shared_chat {
+            let outgoing_tab = app.docs.current_tab();
+            let bg_ded_turns: Vec<_> = app
+                .docs
+                .background_slots()
+                .filter(|bg| bg.dedicated_chat && !bg.agent_chat.following_document && bg.agent_chat.is_busy_on_tab(outgoing_tab))
+                .filter_map(|bg| bg.agent_chat.active_turn())
+                .collect();
+            for turn in bg_ded_turns {
+                extract_turn_jobs(app, &turn);
+            }
         }
         app.edit_anchor_hint = None;
         shared_follow_held = held;
@@ -848,10 +956,13 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         let main_following = if app.docs.active_dedicated_chat && app.docs.viewing_dedicated {
             app.docs.shared_agent_chat.as_ref().is_some_and(|chat| chat.following_document)
         } else {
-            app.agent_chat.following_document
+            app.agent_chat.following_document && !app.agent_chat.dedicated
         };
+        let dedicated_following_owner = crate::agent_chat::following_dedicated_owner_tab(app);
         if main_following {
             crate::agent_chat::rebind_and_continue_in_document(app);
+        } else if let Some(owner_tab) = dedicated_following_owner {
+            crate::agent_chat::rebind_following_dedicated_turn(app, owner_tab);
         } else if !app.docs.active_dedicated_chat && !app.agent_chat.has_active_turn() {
             crate::agent_chat::continue_in_document(app);
         } else {
@@ -2241,12 +2352,15 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
         app.docs.slots.iter().position(|s| s.as_ref().is_some_and(|s| matches(&s.session)))
     };
     let Some(index) = index else { return Ok(false) };
-    if app.agent_chat.following_document && index != app.docs.active && (!app.preferences.agent_shared_session || app.agent_chat.dedicated) {
-        return Err(if app.agent_chat.dedicated {
-            crate::agent_chat::dedicated_confinement_refusal("doc.open")
-        } else {
-            ALREADY_OPEN_IN_OTHER_TAB_ERR.into()
-        });
+    if crate::agent_chat::active_tool_caller_following(app) && index != app.docs.active {
+        if !app.preferences.agent_shared_session {
+            return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
+        }
+        if let Some(owner_tab) = crate::agent_chat::active_tool_caller_dedicated_owner(app)
+            && !crate::agent_chat::tab_index_in_dedicated_subtree(app, owner_tab, index)
+        {
+            return Err(crate::agent_chat::dedicated_confinement_refusal("doc.open"));
+        }
     }
     if app.file_picker_busy() {
         return Err("finish choosing a file before switching designs".into());
@@ -2591,15 +2705,30 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
             return Err("document.activate: that design is outside the folders this caller may use".into());
         }
     }
-    if app.agent_chat.following_document && at != app.docs.active && (!app.preferences.agent_shared_session || app.agent_chat.dedicated) {
-        return Err(if app.agent_chat.dedicated {
-            crate::agent_chat::dedicated_confinement_refusal("document.activate")
-        } else {
-            ALREADY_OPEN_IN_OTHER_TAB_ERR.into()
-        });
-    }
-    if app.agent_chat.following_document && app.agent_chat.dedicated {
-        return Err(crate::agent_chat::dedicated_confinement_refusal("document.activate"));
+    if crate::agent_chat::active_tool_caller_following(app) {
+        if !app.preferences.agent_shared_session && at != app.docs.active {
+            return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
+        }
+        if let Some(owner_tab) = crate::agent_chat::active_tool_caller_dedicated_owner(app) {
+            if !crate::agent_chat::tab_index_in_dedicated_subtree(app, owner_tab, at) {
+                return Err(crate::agent_chat::dedicated_confinement_refusal("document.activate"));
+            }
+            let working_tab = crate::agent_chat::dedicated_working_tab(app, owner_tab).unwrap_or(owner_tab);
+            if working_tab != app.docs.current_tab() {
+                let Some(target_tab_id) = tab_id_at_index(app, at) else {
+                    return Err("document.activate: the design could not be shown".into());
+                };
+                crate::agent_chat::set_dedicated_working_tab(app, owner_tab, target_tab_id);
+                app.home.open = false;
+                let s = open_sessions(app)[at];
+                return reply(serde_json::to_value(DocumentActivateResult {
+                    document_id: s.document_id.clone(),
+                    name: tab_name(app, s),
+                    path: s.path.clone(),
+                    param_warnings: Vec::new(),
+                }));
+            }
+        }
     }
     if at != app.docs.active {
         if app.docs.group.is_some() || app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
@@ -2609,7 +2738,7 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         if app.docs.active != at {
             return Err("document.activate: the design could not be shown".into());
         }
-    } else if app.preferences.agent_shared_session && app.agent_chat.following_document {
+    } else if app.preferences.agent_shared_session && crate::agent_chat::is_main_following_document(app) {
         crate::agent_chat::switch_shared_turn_to_active_tab(app);
     }
     // Shown means on screen: the File / Start page steps aside, as Back to the design does (#24254).
@@ -2730,17 +2859,86 @@ pub fn prepare_open(app: &mut SolveApp) {
 pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     use solidcraft_engine::schema::documents::{DocumentCloseParams, DocumentCloseResult};
     let request: DocumentCloseParams = read_params("document.close", p)?;
+    if let Some(owner_tab) = crate::agent_chat::active_tool_caller_dedicated_owner(app) {
+        let working_tab = crate::agent_chat::dedicated_working_tab(app, owner_tab).unwrap_or(owner_tab);
+        let at = if let Some(id) = request.document_id.as_deref() {
+            open_sessions(app).iter().position(|s| s.document_id == id).ok_or("the active document changed; nothing was closed")?
+        } else {
+            tab_index_for_tab_id(app, working_tab).ok_or("the active document changed; nothing was closed")?
+        };
+        let Some(target_tab_id) = tab_id_at_index(app, at) else {
+            return Err(crate::agent_chat::dedicated_confinement_refusal("document.close"));
+        };
+        if target_tab_id == owner_tab
+            || !crate::agent_chat::tab_index_in_dedicated_subtree(app, owner_tab, at)
+            || !crate::agent_chat::dedicated_opened_tab(app, owner_tab, target_tab_id)
+        {
+            return Err(crate::agent_chat::dedicated_confinement_refusal("document.close"));
+        }
+        if let Some(path) = open_sessions(app)[at].path.as_deref()
+            && solidcraft_engine::io::vfs::check(path).is_err()
+        {
+            return Err("document.close: that design is outside the folders this caller may use".into());
+        }
+        if at == app.docs.active && app.docs.count() > 1 {
+            let next = if app.docs.active + 1 < app.docs.count() { app.docs.active + 1 } else { app.docs.active - 1 };
+            if let Some(path) = open_sessions(app)[next].path.as_deref()
+                && solidcraft_engine::io::vfs::check(path).is_err()
+            {
+                return Err("document.close: the next design is outside the folders this caller may use".into());
+            }
+        }
+        if app.file_picker_busy()
+            || app.file_load.busy()
+            || app.saving.is_some()
+            || app.docs.closing.is_some()
+            || app.docs.quitting.is_some()
+            || app.docs.batch.is_some()
+            || app.docs.group.is_some()
+        {
+            return Err("finish the file operation or save prompt before closing a document".into());
+        }
+        if app.docs.count() == 1 && active_is_blank(app) {
+            return Err("no open design to close".into());
+        }
+        if dirty(app, at) {
+            return Err("the design has unsaved changes; save it before document.close".into());
+        }
+        let was_active = at == app.docs.active;
+        let closed = open_sessions(app)[at].document_id.clone();
+        close(app, at, false);
+        if app.docs.tab_open(target_tab_id) {
+            return Err("the active design could not be closed".into());
+        }
+        if was_active
+            && let Some(owner_idx) = tab_index_for_tab_id(app, owner_tab)
+            && owner_idx != app.docs.active
+        {
+            switch(app, owner_idx);
+        }
+        crate::agent_chat::set_dedicated_working_tab(app, owner_tab, owner_tab);
+        let current_doc_id = if was_active {
+            app.session.document_id.clone()
+        } else {
+            tab_index_for_tab_id(app, owner_tab)
+                .and_then(|idx| open_sessions(app).get(idx).map(|s| s.document_id.clone()))
+                .unwrap_or_else(|| app.session.document_id.clone())
+        };
+        return serde_json::to_value(DocumentCloseResult {
+            closed_document_id: closed,
+            document_id: current_doc_id,
+            documents: app.docs.count(),
+            param_warnings: Vec::new(),
+        })
+        .map_err(|e| format!("document.close: {e}"));
+    }
     if let Some(id) = request.document_id.as_deref()
         && id != app.session.document_id
     {
         return Err("the active document changed; nothing was closed".into());
     }
-    if app.agent_chat.following_document && (!app.preferences.agent_shared_session || app.agent_chat.dedicated) {
-        return Err(if app.agent_chat.dedicated {
-            crate::agent_chat::dedicated_confinement_refusal("document.close")
-        } else {
-            "cannot close a design tab during an assistant turn unless shared session across tabs is enabled".into()
-        });
+    if crate::agent_chat::active_tool_caller_following(app) && !app.preferences.agent_shared_session {
+        return Err("cannot close a design tab during an assistant turn unless shared session across tabs is enabled".into());
     }
     // Enforce the same folder scope as `document.activate`: a scoped caller cannot close an
     // outside design or land on an outside neighbour tab by closing the current one.
@@ -2866,6 +3064,8 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     }
     if app.preferences.agent_shared_session {
         crate::agent_chat::leave_main_if_busy_on_tab(app, closing_tab);
+        crate::agent_chat::forget_opened_tab(app, closing_tab);
+        crate::agent_chat::retarget_dedicated_on_close(app, closing_tab);
     }
     if i == app.docs.active {
         // Show a neighbour first, then drop this one.

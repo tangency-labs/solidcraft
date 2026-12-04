@@ -1638,6 +1638,7 @@ impl SolveApp {
         let start_page = self.home.open;
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
+        let lock_info = crate::agent_chat::background_lock_info(self);
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
             let active_dedicated = docs.active_dedicated_chat;
@@ -1664,6 +1665,7 @@ impl SolveApp {
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
+                lock_info,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
@@ -1733,11 +1735,7 @@ impl SolveApp {
                                     .as_ref()
                                     .and_then(|c| c.active_turn())
                                     .is_some_and(|t| chat_turn.is_some_and(|rt| Arc::ptr_eq(&t, rt)));
-                                let chat = if !slot.dedicated_chat || from_main {
-                                    shared_chat.as_deref_mut().unwrap_or(&mut slot.agent_chat)
-                                } else {
-                                    &mut slot.agent_chat
-                                };
+                                let chat = if from_main { shared_chat.as_deref_mut().unwrap_or(&mut slot.agent_chat) } else { &mut slot.agent_chat };
                                 let replies = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, chat_turn, |session| {
                                     session.accept_commands(prepared)
                                 });
@@ -1811,13 +1809,15 @@ impl SolveApp {
                     .as_ref()
                     .and_then(|c| c.active_turn())
                     .is_some_and(|t| job.req.chat_turn.as_ref().is_some_and(|rt| Arc::ptr_eq(&t, rt)));
-                if slot.dedicated_chat && from_main && !is_read_only_call(&job.req.method, &job.req.params) {
-                    let _ = job.req.reply.send(json!({"ok": false, "error": crate::agent_chat::dedicated_write_lock_refusal(None)}));
+                if !is_read_only_call(&job.req.method, &job.req.params)
+                    && let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main)
+                {
+                    let _ = job.req.reply.send(json!({"ok": false, "error": error}));
                     continue;
                 }
                 slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
                 slot.session.model.keep(Some(kept));
-                let slot_chat = if !slot.dedicated_chat || from_main { shared_chat.as_deref_mut() } else { None };
+                let slot_chat = if from_main { shared_chat.as_deref_mut() } else { None };
                 let reply = crate::control::handle_background_slot(slot, &mut bg, slot_chat, &job.req);
                 slot.session.model.keep(None);
                 let _ = job.req.reply.send(reply);
@@ -1853,6 +1853,7 @@ impl SolveApp {
         #[cfg(test)]
         let apply_gate = self.apply_gate.clone();
         let mut need_repaint = false;
+        let lock_info = crate::agent_chat::background_lock_info(self);
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
             let active_dedicated = docs.active_dedicated_chat;
@@ -1879,6 +1880,7 @@ impl SolveApp {
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
+                lock_info,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
@@ -1905,8 +1907,10 @@ impl SolveApp {
                         .as_ref()
                         .and_then(|c| c.active_turn())
                         .is_some_and(|t| req.chat_turn.as_ref().is_some_and(|rt| Arc::ptr_eq(&t, rt)));
-                    if slot.dedicated_chat && from_main && !is_read_only_call(&req.method, &req.params) {
-                        let _ = req.reply.send(json!({"ok": false, "error": crate::agent_chat::dedicated_write_lock_refusal(None)}));
+                    if !is_read_only_call(&req.method, &req.params)
+                        && let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main)
+                    {
+                        let _ = req.reply.send(json!({"ok": false, "error": error}));
                         continue;
                     }
                     if !req.ticket.take() {
@@ -1915,7 +1919,7 @@ impl SolveApp {
                     }
                     req.started.store(true, Ordering::Relaxed);
                     need_repaint = true;
-                    let slot_chat = if !slot.dedicated_chat || from_main { shared_chat.as_deref_mut() } else { None };
+                    let slot_chat = if from_main { shared_chat.as_deref_mut() } else { None };
                     let Some(req) = offload_background_chat_control(
                         slot,
                         &mut bg,
@@ -1928,7 +1932,7 @@ impl SolveApp {
                     ) else {
                         continue;
                     };
-                    let slot_chat = if !slot.dedicated_chat || from_main { shared_chat.as_deref_mut() } else { None };
+                    let slot_chat = if from_main { shared_chat.as_deref_mut() } else { None };
                     let reply = crate::control::handle_background_slot(slot, &mut bg, slot_chat, &req);
                     let _ = req.reply.send(reply);
                 }

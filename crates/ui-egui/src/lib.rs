@@ -2169,15 +2169,27 @@ impl SolveApp {
         if id == "document.close" {
             return documents::close_clean(self, &params);
         }
+        let caller_following = agent_chat::active_tool_caller_following(self);
+        let caller_dedicated = agent_chat::active_tool_caller_dedicated_owner(self);
         if matches!(id, "view.next_tab" | "view.previous_tab")
-            && self.agent_chat.following_document
-            && (!self.preferences.agent_shared_session || self.agent_chat.dedicated)
+            && caller_following
+            && (!self.preferences.agent_shared_session || caller_dedicated.is_some())
         {
-            return Err(if self.agent_chat.dedicated { agent_chat::dedicated_confinement_refusal(id) } else { documents::per_tab_cycle_refusal(id) });
+            return Err(if caller_dedicated.is_some() {
+                agent_chat::dedicated_confinement_refusal(id)
+            } else {
+                documents::per_tab_cycle_refusal(id)
+            });
         }
-        if self.agent_chat.following_document && self.agent_chat.dedicated && matches!(id, "file.new" | "doc.open" | "doc.recover" | "file.save_all")
-        {
-            return Err(agent_chat::dedicated_confinement_refusal(id));
+        if caller_following && let Some(owner_tab) = caller_dedicated {
+            if matches!(id, "file.new" | "doc.recover" | "file.save_all") {
+                return Err(agent_chat::dedicated_confinement_refusal(id));
+            }
+            if id == "doc.open"
+                && let Some(reason) = agent_chat::check_dedicated_doc_open(self, owner_tab, &params)
+            {
+                return Err(reason);
+            }
         }
         if id == "file.save_all" {
             return save_job::run_save_all(self, &params);
