@@ -1119,6 +1119,14 @@ fn explicit_plugin_host_settings_allow_reviewed_larger_requests_and_reject_bad_p
     assert!(consumed > 0 && remaining < limit);
     assert_eq!(limit, 200_000_000_000);
     assert_eq!(consumed + remaining, limit);
+    // The reply carries the same figures without `--debug`, beside the run's limits (#26189).
+    let usage = serde_json::from_slice::<Value>(&output.stdout).unwrap()["usage"].clone();
+    assert_eq!((&usage["fuel_consumed"], &usage["fuel_limit"]), (&json!(consumed), &json!(limit)), "{usage}");
+    assert_eq!((&usage["host_calls"], &usage["host_calls_limit"]), (&json!(2), &json!(300)), "{usage}");
+    // The fixture grows its memory by 2048 pages, past the 128 MiB default ceiling, of the 256 MiB it asks for.
+    let (peak, memory_limit) = (usage["memory_peak_bytes"].as_u64().unwrap(), usage["memory_limit_bytes"].as_u64().unwrap());
+    assert!(peak > 128 << 20 && peak <= memory_limit && memory_limit == 256 << 20, "{usage}");
+    assert!(usage["running_ms"].as_u64().unwrap() <= 80000 && usage["deadline_ms"] == 80000, "{usage}");
     let mut bom = vec![0xef, 0xbb, 0xbf];
     bom.extend(json!({"max_memory_mib":512}).to_string().as_bytes());
     std::fs::write(&policy, bom).unwrap();

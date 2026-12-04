@@ -1040,6 +1040,52 @@ rules, canvases or placements, or a message that quotes the old name, is still e
 feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
 18660 ms to 1.4 ms.
 
+## A modelled Thread on holes: every wall set to size in one face move, then one cut (2026-12-04)
+
+A modelled Thread feature on several holes took time that grew with the square of its faces. A
+120 × 200 × 13 mm plate with 4 mm holes 20 mm apart, threaded M4x0.7, took 68 s for 6 holes and
+269 s for 12. Each hole's wall is first set to the thread's size by a face move (`sized_face`,
+`kernel::offset_faces`), then its groove is cut. The holes went one at a time, so the face move
+of the k-th hole ran on a body that already had k − 1 grooves. The face move copies the whole
+body, bounds the trim curves of every face again and checks that the body faces outward. The
+grooves' helical faces are most of that work: 12 holes with 6 of them threaded took 70 s, as 6
+holes all threaded did (69 s). Threading 5 holes, then a 6th in a second feature, took 49.3 s
+and 21.9 s; the 6th hole alone takes 1.5 s.
+
+A Thread feature now cuts internal threads on holes that lie apart as a pattern of tapped holes
+does (`cut_apart_taps`): it sets every wall to size first, joins the grooves into one tool, and
+cuts them with one boolean and one check. The grooves keep the feature's flank style.
+
+The walls also move to size together (`sized_faces`). A face move works on the whole body, so one
+move per wall still cost each wall the body's size: 0.57 s a wall with 6 holes, 0.82 to 0.88 s
+with 12, 10.0 s of the feature's 23.9 s. Walls whose moves differ by no more than `AT_SIZE` (1e-6
+mm) now share one move. One thread's holes measure radii a few bits apart: grouped by exact
+distance, 12 holes made 3 moves and 4 holes 4. A group of external threads (`cut_grouped`) moves
+its faces the same way.
+
+Release builds on a 14-core Mac, run with the command-line tool. `main` (41d4326ba3) and one move
+per wall (131ee45ca5 with the grouped cut) ran alternately, load average under 8. One face move is
+this change on ae46216a22, 6 and 12 holes alternating. The thread code and the face move are the
+same on both bases. `main` at ae46216a22 took 71.8 s for 6 holes and 283.1 s for 12 (one run
+each, load average up to 16).
+
+| Holes threaded | `main` | One move per wall | One face move |
+|---|---|---|---|
+| 1 | 1.6 s | 1.5 s | 1.5 s |
+| 6 | 68.2 s (67.8 to 69.6, 3 runs) | 10.1 s (10.0 to 10.3, 3 runs) | 9.1 s (9.1 to 9.3, 3 runs) |
+| 12 | 269.4 s | 23.3 s | 18.3 s (18.2 to 18.3, 3 runs) |
+| 54 | not run | 218.3 s | not run |
+
+The times are the Thread feature's. A whole run of the 6-hole plate took 10.0 to 10.2 s and the
+12-hole plate 20.0 s (3 runs each), 1.99 times as long. The one face move took 2.29 s for 6 walls
+and 4.55 s for 12, 0.38 s a wall at both. At 6 and 12 holes the plate's volume, area, face count
+and edge count match `main`: 311,212.60 and 310,425.20 mm³.
+
+The walls still go one at a time where the grooves can't share a cut: tools that meet, chamfered
+ends, a thread run to a hole's bottom, a taper thread, a hole narrowed first, and a build with
+validation other than each feature. Each wall there still pays for the grooves before it; that
+cost is the kernel's face move.
+
 ## Mirror: a body of planes and splines is its record reflected (2026-12-03)
 
 Mirroring a body made a new body in SMLib: the body's SMLib form, `SmBrep::Transform` on a copy
@@ -1587,8 +1633,10 @@ view and the two projected from it were drawn from nothing. Two things were thro
 drawn again can use:
 
 1. **The prepared bodies went once the sheet was drawn.** They now stay with the drawing, without
-   the meshes, which are most of the bytes (and without the bodies themselves past 200,000 faces;
-   what `hlr` can't draw stays known either way).
+   the meshes, and without the bodies themselves once they hold more than 256 MiB as
+   `hlr::Prepared::heap_bytes` estimates it (what `hlr` can't draw stays known either way). The
+   cap was first 200,000 faces, which let a 2,244-body assembly keep about 7.5 GB: a face's trim
+   is sampled whatever the face's size, so the faces alone don't say what a body holds.
 2. **`hlr` drew each scene again.** A scene's hidden lines do not depend on the view's scale or on
    what the view shows of them (hidden lines, tangent edges' style), only on its bodies, where they
    stand, and the direction of sight. What `hlr` drew is kept by those (up to 400,000 lines over

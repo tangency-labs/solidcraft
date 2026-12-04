@@ -2332,7 +2332,8 @@ struct ArrowLine {
 /// Whether the window is a Fillet or Chamfer of one size, which its main arrow drags (a variable
 /// or spline fillet has several radii).
 fn one_size_blend(d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Fillet { .. }) && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline"))
+    matches!(d.kind, Kind::Fillet { .. })
+        && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline" | "two_distance"))
 }
 
 /// The most the main arrow of a Fillet or Chamfer window may be dragged to: the largest size
