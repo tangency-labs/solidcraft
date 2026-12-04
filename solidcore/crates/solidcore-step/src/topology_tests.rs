@@ -7970,3 +7970,175 @@ fn a_shell_with_a_net_past_4096_controls_is_oriented_within_a_work_budget() {
     assert!(!crate::kernel::sign_cells_estimate(&small.brep, 0).0);
     assert_eq!(crate::kernel::shell_volume_positive(&small.brep, 0), Ok(true));
 }
+
+/// A kernel making the missing pcurves of a face by projecting its edges onto the face's NURBS
+/// form at `LENS_SAMPLES + 1` points each (a polyline in (u, v), as a kernel drops an edge onto a
+/// surface), counting the uses it is asked for.
+struct DroppedOnForm(std::sync::atomic::AtomicUsize);
+
+const LENS_SAMPLES: usize = 256;
+
+impl Trims for DroppedOnForm {
+    fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        let on = SurfaceEval::new(face.nurbs.unwrap_or(face.surface)).map_err(|m| m.to_string())?;
+        let mut out = Vec::new();
+        for l in &face.loops {
+            let mut pcs = Vec::new();
+            for u in l {
+                if let Some(pc) = &u.pcurve {
+                    pcs.push(pc.clone());
+                    continue;
+                }
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let e = face.edges.get(u.edge as usize).ok_or("edge")?;
+                let eval = CurveEval::new(e.nurbs.unwrap_or(e.curve)).map_err(|m| m.to_string())?;
+                let [t0, t1] = e.interval;
+                let ts: Vec<f64> = (0..=LENS_SAMPLES).map(|k| t0 + (t1 - t0) * k as f64 / LENS_SAMPLES as f64).collect();
+                let mut points: Vec<[f64; 2]> = Vec::new();
+                for &t in &ts {
+                    let p = eval.point(t).ok_or("a point")?;
+                    points.push(on.project(p, points.last().copied(), f64::INFINITY).ok_or("a projection")?);
+                }
+                let mut knots = vec![t0];
+                knots.extend(&ts);
+                knots.push(t1);
+                pcs.push(Curve2::Spline { knots, points });
+            }
+            out.push(pcs);
+        }
+        Ok(out)
+    }
+}
+
+/// A 20 x 20 x 2 mm plate with a D-shaped pocket 0.02 mm deep (a half circle of radius 5 about
+/// (10, 10) on the +y side and its diameter), whose straight wall has collapsed into one line edge
+/// at mid-depth and whose curved wall is a lens on the cylinder bounded by two arcs between the
+/// same two vertices: the floor arc z = M - (D / 2) sin u and the top arc z = M + (D / 2) sin u.
+/// `cubic`: each arc two cubic Bézier quarters (off the cylinder by a little), else an exact
+/// rational quadratic on the cylinder.
+fn lens_plate(cubic: bool) -> p21::Exchange {
+    let (l, t, cx, cy, r, d) = (20.0, 2.0, 10.0, 10.0, 5.0, 0.02);
+    let m = t - d / 2.0;
+    let mut w = W::default();
+    let (p0, p1) = ([cx + r, cy, m], [cx - r, cy, m]);
+    let (v0, v1) = (w.vertex(p0), w.vertex(p1));
+    let arc = |w: &mut W, sign: f64| {
+        let z = |y: f64| m + sign * (d / 2.0) * y / r;
+        let k = 4.0 / 3.0 * (std::f64::consts::SQRT_2 - 1.0);
+        let xy: Vec<[f64; 2]> = if cubic {
+            vec![[r, 0.0], [r, k * r], [k * r, r], [0.0, r], [-k * r, r], [-r, k * r], [-r, 0.0]]
+        } else {
+            vec![[r, 0.0], [r, r], [0.0, r], [-r, r], [-r, 0.0]]
+        };
+        let ids: Vec<u64> = xy.iter().map(|&[x, y]| w.pt([cx + x, cy + y, z(y)])).collect();
+        let curve = if cubic {
+            w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,3,4),(0.,0.5,1.),.UNSPECIFIED.)", list(&ids)))
+        } else {
+            let h = real(std::f64::consts::FRAC_1_SQRT_2);
+            w.add(format!(
+                "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,2,3),(0.,0.5,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((1.,{h},1.,{h},1.))REPRESENTATION_ITEM(''))",
+                list(&ids)
+            ))
+        };
+        w.add(format!("EDGE_CURVE('',#{v0},#{v1},#{curve},.T.)"))
+    };
+    let floor_arc = arc(&mut w, -1.0);
+    let top_arc = arc(&mut w, 1.0);
+    let diameter = w.line_edge((v1, p1), (v0, p0), true, 2.0 * r);
+    let mut corners = std::collections::HashMap::new();
+    for x in [0.0, l] {
+        for y in [0.0, l] {
+            for z in [0.0, t] {
+                let v = w.vertex([x, y, z]);
+                corners.insert([x, y, z].map(f64::to_bits), v);
+            }
+        }
+    }
+    let mut lines: std::collections::HashMap<([u64; 3], [u64; 3]), u64> = std::collections::HashMap::new();
+    let mut quad = |w: &mut W, pts: [V; 4], normal: V, xdir: V, hole: &[(u64, bool)]| {
+        let mut oes = Vec::new();
+        for i in 0..4 {
+            let (a, b) = (pts[i], pts[(i + 1) % 4]);
+            let (ka, kb) = (a.map(f64::to_bits), b.map(f64::to_bits));
+            let (e, fwd) = if let Some(&e) = lines.get(&(kb, ka)) {
+                (e, false)
+            } else {
+                let e = match lines.get(&(ka, kb)) {
+                    Some(&e) => e,
+                    None => {
+                        let e = w.line_edge((corners[&ka], a), (corners[&kb], b), true, len3(sub3(b, a)));
+                        lines.insert((ka, kb), e);
+                        e
+                    }
+                };
+                (e, true)
+            };
+            oes.push(w.oe(e, fwd));
+        }
+        let mut bounds = vec![w.bound(&oes, true, true)];
+        if !hole.is_empty() {
+            let oes: Vec<u64> = hole.iter().map(|&(e, f)| w.oe(e, f)).collect();
+            bounds.push(w.bound(&oes, false, true));
+        }
+        let plane = w.plane(pts[0], normal, xdir);
+        w.face(&bounds, plane, true)
+    };
+    let mut faces = vec![
+        quad(&mut w, [[0.0, 0.0, 0.0], [0.0, l, 0.0], [l, l, 0.0], [l, 0.0, 0.0]], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], &[]),
+        quad(&mut w, [[0.0, 0.0, t], [l, 0.0, t], [l, l, t], [0.0, l, t]], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], &[(top_arc, false), (diameter, false)]),
+        quad(&mut w, [[0.0, 0.0, 0.0], [l, 0.0, 0.0], [l, 0.0, t], [0.0, 0.0, t]], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], &[]),
+        quad(&mut w, [[l, 0.0, 0.0], [l, l, 0.0], [l, l, t], [l, 0.0, t]], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &[]),
+        quad(&mut w, [[l, l, 0.0], [0.0, l, 0.0], [0.0, l, t], [l, l, t]], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], &[]),
+        quad(&mut w, [[0.0, l, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, t], [0.0, l, t]], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], &[]),
+    ];
+    let oes = [w.oe(diameter, true), w.oe(floor_arc, true)];
+    let b = w.bound(&oes, true, true);
+    let floor = w.plane([cx, cy, t - d], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    faces.push(w.face(&[b], floor, true));
+    let oes = [w.oe(top_arc, true), w.oe(floor_arc, false)];
+    let b = w.bound(&oes, true, true);
+    let a = w.axis([cx, cy, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cyl = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    faces.push(w.face(&[b], cyl, false));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-6)
+}
+
+/// A pocket's curved wall that is a lens between two arcs on the cylinder, both a step's depth
+/// (D / 2 = 0.01 mm) off the neighbouring planes at their ends: the arcs' tolerances are raised to
+/// cover that, wider than the lens, and each lies within its tolerance of the straight mid-depth
+/// line between their shared ends. Given that line both, the wall's loop enclosed no (u, v) area
+/// and the whole solid was refused; the kernel makes their pcurves from the arcs instead, and the
+/// solid reads closed with its analytic volume and area. Volume, by the divergence theorem with
+/// the field (0, 0, z): only the top (z = 2, area 400 - A) and the pocket floor (z = 1.98, area
+/// A = pi R^2 / 2) count, so V = 800 - D A = 800 - 0.25 pi. Area: the plate's 960 with the floor
+/// in place of the top's hole, and the lens, integral over [0, pi] of R D sin u du = 2 R D = 0.2.
+/// The polyline pcurves (256 pieces) are within 3e-7 mm of the arcs, so the measures are within
+/// 1e-5 of these. With cubic arcs (off the cylinder, so never on a closed form) it reads closed
+/// too, the cubics' own departure from the circle (up to 2.7e-4 R) moving the measures by less
+/// than 1e-3.
+#[test]
+fn a_lens_wall_between_two_arcs_on_a_cylinder_reads_closed() {
+    let (volume, area) = (800.0 - 0.25 * PI, 960.2);
+    for cubic in [false, true] {
+        let kernel = DroppedOnForm(Default::default());
+        let read = read_solids_with(&lens_plate(cubic), &kernel);
+        assert!(read.failures.is_empty(), "cubic {cubic}: {:?}", read.failures);
+        assert_eq!(read.solids.len(), 1, "cubic {cubic}");
+        let s = &read.solids[0];
+        assert!(!s.sheet, "cubic {cubic}: {:?}", s.notes);
+        assert_eq!(s.brep.faces.len(), 8, "cubic {cubic}: {:?}", s.notes);
+        assert!(kernel.0.load(std::sync::atomic::Ordering::Relaxed) >= 2, "cubic {cubic}: the arcs' pcurves are the kernel's");
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        solidcore_ops::record_check::agreement(&s.brep).unwrap();
+        // The record as read, without the kernel's healer: the kernel's check of the reader's
+        // own trims and the measures of the solid they bound.
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap_or_else(|e| panic!("cubic {cubic}: {e}"));
+        assert!(body.is_manifold_solid().unwrap(), "cubic {cubic}");
+        let mass = body.mass_properties(1e-8).unwrap();
+        let within = if cubic { 1e-3 } else { 1e-5 };
+        assert!((mass.volume - volume).abs() < within, "cubic {cubic}: volume {} vs {volume}", mass.volume);
+        assert!((mass.area - area).abs() < within, "cubic {cubic}: area {} vs {area}", mass.area);
+    }
+}

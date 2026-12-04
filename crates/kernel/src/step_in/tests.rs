@@ -9782,6 +9782,32 @@ fn a_face_between_two_coincident_edges_imports_as_the_plain_block_and_splits() {
     assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None);
 }
 
+/// A 20 × 20 × 2 mm plate with a D-shaped pocket 0.02 mm deep (`pocket_lens_wall.step`, written
+/// from formulas): the pocket's straight wall collapsed into one line edge at mid-depth, its curved
+/// wall a lens on the cylinder of radius R = 5 between two exact arcs on the same two vertices,
+/// z = 1.99 ∓ 0.01 sin u. Each arc is D / 2 = 0.01 mm off its neighbouring plane at its ends, so
+/// its tolerance is raised past the lens's width, and both were given the straight mid-depth line
+/// between their ends as their (u, v) curve: the wall's loop enclosed no (u, v) area and the solid
+/// came in as surfaces. Expected: one closed solid of 800 − D·πR²/2 = 800 − 0.25π mm³ (by the
+/// divergence theorem with the field (0, 0, z), only the top and the pocket floor count) and
+/// 960 + 2RD = 960.2 mm² (the lens is ∫₀^π R·D sin u du). SMLib's trims are within the file's
+/// 1e-6 mm of the arcs, so over the 31.4 mm of the two arcs the area is within 1e-4; the volume
+/// takes only the plane faces, bounded by exact arcs, within 1e-6. The three edges' raised
+/// tolerances still fail SMLib's tolerance tests (#59, #82) and the body needs repair, as the same
+/// pocket with cubic arcs does: that is the file's 0.01 mm gaps, not the wall.
+#[test]
+fn a_pocket_whose_curved_wall_is_a_lens_between_two_arcs_imports_closed() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/pocket_lens_wall.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("as surfaces")), "{:?}", imp.warnings);
+    let body = &imp.bodies[0].body;
+    let m = measure(body).unwrap();
+    let (volume, area) = (800.0 - 0.25 * std::f64::consts::PI, 960.2);
+    assert_eq!(m.faces, 8, "{:?}", imp.warnings);
+    assert!((m.volume - volume).abs() < 1e-6, "volume {} vs {volume}: {:?}", m.volume, imp.warnings);
+    assert!((m.area - area).abs() < 1e-4, "area {} vs {area}", m.area);
+}
+
 /// An import store held in memory, counting its reads and hits ([`super::store`]).
 #[derive(Default)]
 struct MemoryStore {

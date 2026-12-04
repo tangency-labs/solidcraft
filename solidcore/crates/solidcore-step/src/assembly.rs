@@ -2123,6 +2123,20 @@ impl<'t> Assembly<'t> {
             }
         }
 
+        // A loop of two edges between the same two vertices whose closed forms are one straight
+        // (u, v) line out and back encloses no (u, v) area: each edge was given the line because
+        // it lies within its tolerance of it, and a tolerance raised to cover a gap to a
+        // neighbouring face may be wider than the face (a lens between two arcs on a cylinder).
+        // The kernel makes those two pcurves from the edges' own curves instead
+        // ([`retraced_line`]). Without a kernel the face is refused as before.
+        if self.trims.is_some() && !wound {
+            for (l, es) in exact.iter_mut().zip(&edge_loops) {
+                if retraced_line(&self.edges, es, l) {
+                    l.fill(None);
+                }
+            }
+        }
+
         // Without a kernel, a use with neither is refused below with why.
         let missing = exact.iter().flatten().any(Option::is_none);
         // Closed forms taken on the uncut form, and the producer's pcurves, are given as they
@@ -2789,6 +2803,37 @@ pub(crate) fn reverse(uses: &mut [(u32, bool)]) {
 /// How far, as a share of the period, a seam's trim may lie off its surface's boundary line and
 /// still be put on it ([`seat_seam_trims`]); within that the edge's tolerance decides.
 const SEAM_SLIVER: f64 = 1e-3;
+
+/// Whether a loop of two uses (`uses`, with their closed-form pcurves `pcurves`) runs out along
+/// one straight (u, v) line and back along the same line: two distinct edges between the same
+/// two distinct vertices, at least one of them not a straight 3D line (two straight edges between
+/// the same vertices are one line, and so is their closed form), each pcurve a straight line, and
+/// the second running against the first. Such a loop encloses no (u, v) area. Two uses round a
+/// period (two half circles of one rim) run the same way, and are not this.
+fn retraced_line(edges: &[EdgeB], uses: &[(u32, bool)], pcurves: &[Option<Curve2>]) -> bool {
+    let ([(a, fa), (b, fb)], [Some(pa), Some(pb)]) = (uses, pcurves) else { return false };
+    let (Some(ea), Some(eb)) = (edges.get(*a as usize), edges.get(*b as usize)) else { return false };
+    let ends = |e: &EdgeB, forward: bool| {
+        let [v0, v1] = e.vertices;
+        if forward { [v0, v1] } else { [v1, v0] }
+    };
+    let ([s, t], [s2, t2]) = (ends(ea, *fa), ends(eb, *fb));
+    if a == b || s == t || s2 != t || t2 != s || (matches!(ea.curve, BCurve::Line { .. }) && matches!(eb.curve, BCurve::Line { .. })) {
+        return false;
+    }
+    // A straight pcurve's run in loop order: its two control points, end less start.
+    let run = |pc: &Curve2, forward: bool| match pc {
+        Curve2::Spline { knots, points } if knots.len() == 4 => match points.as_slice() {
+            [p, q] => Some(if forward { [q[0] - p[0], q[1] - p[1]] } else { [p[0] - q[0], p[1] - q[1]] }),
+            _ => None,
+        },
+        _ => None,
+    };
+    match (run(pa, *fa), run(pb, *fb)) {
+        (Some(x), Some(y)) => x[0] * y[0] + x[1] * y[1] < 0.0,
+        _ => false,
+    }
+}
 
 /// The control points of `pcurve` in (u, v), a rational one's divided out (none of weight 0).
 fn pcurve_points(pcurve: &Curve2) -> Vec<[f64; 2]> {
