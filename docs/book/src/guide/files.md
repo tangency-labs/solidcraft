@@ -39,9 +39,11 @@ that cannot be exported that way becomes a mesh with a warning naming the body a
 IFC2X3 intentionally tessellates native solids, and mesh bodies remain meshes in every schema.
 Imported elements keep their GlobalIds. Unmapped bodies become proxies with identities saved
 in the design after a successful export; save the design to keep those identities across reopen
-and body renames. The commands `ifc.model`, `ifc.element` and `ifc.property.set` inspect and edit
-imported metadata. See [IFC import and export](../dev/ifc.md) for supported constructs,
-command examples and interoperability limits; support is not buildingSMART certification.
+and body renames. Right-click an imported element's body and choose **IFC Properties** to see and
+change its IFC class, material and property sets; the commands `ifc.model`, `ifc.element`,
+`ifc.property.set` and `ifc.class.set` inspect and edit imported metadata from scripts. See
+[IFC import and export](../dev/ifc.md) for supported constructs, command examples and
+interoperability limits; support is not buildingSMART certification.
 
 **File → Export GLB…** (`file.export` with a `.glb` path) writes one binary glTF file for web viewers,
 renderers such as Blender, and game engines. Each body is a node named after it, where the design places

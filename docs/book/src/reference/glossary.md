@@ -542,8 +542,9 @@ A design opened from an IFC file keeps that building model beside its bodies, an
 design writes it back. Compare *IFC element*.
 
 - **In SolidCraft:** `doc.open` of a `.ifc` file and its `representation` key (`mesh` or `brep`);
-  `file.export` with `format` `ifc`, `ifc2x3` or `ifc4x3`; `ifc.model`, `ifc.element` and
-  `ifc.property.set`; the `ifc` and `ifc_proxy_ids` design-file keys.
+  `file.export` with `format` `ifc`, `ifc2x3` or `ifc4x3`; `ifc.model`, `ifc.element`,
+  `ifc.property.set` and `ifc.class.set`; **IFC Properties** in the menu of an element's body; the
+  `ifc` and `ifc_proxy_ids` design-file keys.
 - **Don't use:** BIM file, BIM model (for the file).
 - **Elsewhere:** Industry Foundation Classes, ISO 16739; IFC2X3, IFC4 and IFC4X3 are its schema
   versions.
@@ -557,8 +558,9 @@ and the bodies that show its shape.
 An element may have no body, when its bodies are deleted, and a body that no element shows is
 exported as a building element proxy.
 
-- **In SolidCraft:** `ifc.element` (found by `body` or `id`, the GlobalId); the `elements` of
-  `ifc.model`; `ifc.property.set`.
+- **In SolidCraft:** **IFC Properties** in the menu of a body that shows it; `ifc.element` (found
+  by `body` or `id`, the GlobalId); the `elements` of `ifc.model`; `ifc.property.set`;
+  `ifc.class.set`.
 - **Don't use:** object, entity, component (for an element).
 - **Elsewhere:** building element, IfcElement, IfcProduct.
 - **For translators:** not a sketch entity and not a component of the design.

@@ -126,7 +126,7 @@ An `IfcBlock` starts at its placed corner and extends along its positive local a
 - Some half-space-clipped profiles remain open in both import modes even when the source describes a closed solid. These meshes have no reported volume or mass.
 - Of an element made of constituents (`IfcMaterialConstituentSet`: a window's frame and glazing) the first one's material is the element's.
 - Spaces, zones, grids and annotations are not imported.
-- There is no window for the building model yet: `ifc.model`, `ifc.element` and `ifc.property.set` are commands (scripts, the control channel, MCP).
+- There is no window for the building model as a whole yet (its project, site, buildings, storeys and counts): that is the `ifc.model` command (scripts, the control channel, MCP). An element's data is shown and edited in **IFC Properties** (above).
 - In the desktop app, File → Open asks for the **Elements** as **Mesh bodies** or **Solids where possible**; the command-line `doc.open` default is meshes and can be changed with `representation`. The Export IFC… dialog lets you choose the output schema.
 
 ## Checking files of your own
@@ -168,11 +168,9 @@ in the file. The remaining finding was a deliberately coarse IFC2X3 cylinder (`c
 so its 140.4 mm³ deficit is below the 502.7 mm³ that 0.2 mm allows over the 2513.3 mm²
 surface. These are interoperability
 measurements, not proof that the exact surfaces in the files have those volumes.
-IfcOpenShell 0.9.0.post1 (source `b5e509b`) builds an advanced face's B-spline surface
-without its weights (`src/ifcgeom/kernels/opencascade/face.cpp`), so it reads the exact
-cone as a non-rational surface up to about 0.6 mm outside it. Its `IfcSphericalSurface`
-mapping returns no surface (`src/ifcgeom/mapping/IfcSphericalSurface.cpp`), so it drops
-the dome's spherical face.
+IfcOpenShell 0.9.0.post1's triangles of the exact cone lie up to about 0.6 mm outside
+it, as reading the surface with all its weights one predicts. For the dome it logs that
+it cannot convert the `IfcSphericalSurface` (`GEO326`) and leaves that face out.
 
 Six of those outputs (catalog and mixed model in each schema) were also checked by
 buildingSMART: all passed STEP syntax and schema; only the IFC2X3 and IFC4 catalogs
