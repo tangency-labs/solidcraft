@@ -749,6 +749,8 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     // stored name (a pin or a rename) in its slot wins.
     let named = |slot: usize, label: String| f.body_names.get(slot).filter(|n| !n.is_empty()).cloned().unwrap_or(label);
     let mut filled: Vec<usize> = Vec::new();
+    // The ends that got their plate, by number, for the mating faces.
+    let mut placed: Vec<(u32, EndFrame)> = Vec::new();
     for (i, name, fr) in &fitted {
         let (slot, face_slot) = (2 * i, 2 * i + 1);
         let made = (|| -> Result<_> {
@@ -782,6 +784,17 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
             st.bodies.push(ModelBody::traced_new(body_name, crate::lineage::numbered_tool(body), f.id));
             filled.push(slot);
         }
+        if let Some(end) = ends.get(*i) {
+            placed.push((end.number, fr.clone()));
+        }
+    }
+    // The mating faces, found with every plate placed and nothing cut into them yet; their check
+    // lines join the warnings.
+    st.mating.remove(&f.id);
+    if mating.is_some() && !placed.is_empty() {
+        let report = crate::end_plate_mating::report(doc, vals, f, st, &placed);
+        skipped.extend(report.lines.iter().cloned());
+        st.mating.insert(f.id, std::sync::Arc::new(report));
     }
     *warning = crate::eval::import_warning(&skipped);
     // The slots left empty, so the session pins each name in its own (`Feature::body_name_slots_left_out`).

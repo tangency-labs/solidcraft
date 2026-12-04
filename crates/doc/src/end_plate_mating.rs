@@ -1,8 +1,11 @@
 //! An Endplate Connector's Mating Surface: per end, the member face its end plate bolts to
-//! ([`mating_face`]), what the kernel's wall scan finds across that face (one query per end: the
-//! holes, the plate and scan lines across it), the ends grouped into kinds of mating face and
-//! their check lines ([`mating_kinds`]). Nothing is stored: it is all found again from the model.
-use crate::end_plate::{EndFrame, HoleAt, PlateNums, along, end_frame, holes_at, misfit, nums, seg_dist, slot_ends};
+//! ([`mating_face`]), what the kernel's wall scan finds across that face (one query per end: its
+//! holes and a coarse grid over the plate), and the ends grouped into kinds of mating face with
+//! their check lines ([`MatingReport`]). The connector finds them as it places its plates, before
+//! it cuts anything, and keeps them in its result ([`crate::ModelState::mating_report`]); nothing
+//! is saved in the document. The editor asks for one kind's scan lines on demand
+//! ([`MatingReport::scanned`]).
+use crate::end_plate::{EndFrame, HoleAt, PlateNums, along, holes_at, nums, seg_dist, slot_ends};
 use crate::expr::{Kind, Value};
 use crate::{Document, Feature, FeatureKind, ModelBody, ModelState, frame};
 use solidcraft_geom::prelude::*;
@@ -12,16 +15,20 @@ use std::collections::BTreeMap;
 
 /// The farthest a plate stands off its mating face and still finds it, mm.
 pub const MAX_GAP: f64 = 10.0;
-/// How far the scan lines reach past the plate, mm.
+/// How far the editor's scan lines reach past the plate, mm.
 const MARGIN: f64 = 30.0;
-/// The widest spacing of the scan lines, mm (wider only when [`MAX_LINES`] would not cover).
+/// The closest the editor's scan lines lie, mm.
 const SPACING: f64 = 2.0;
-/// The most scan lines one end gets (the kernel's cap).
-const MAX_LINES: usize = 256;
+/// The most scan lines the editor gets each way.
+const LINES: usize = 32;
 /// Points round each hole's rim.
 const RIM: usize = 16;
-/// Points along each side of the grid over the plate.
-const GRID: usize = 32;
+/// The widest spacing of the grid over the plate, mm.
+const GRID_SPACING: f64 = 20.0;
+/// The most grid intervals along each side of the plate (16 x 16 points at most).
+const GRID: usize = 15;
+/// The most points the kernel's wall scan judges in one query.
+const MAX_POINTS: usize = 4096;
 /// The deepest the scan looks past the face, mm (the kernel's cap).
 const MAX_REACH: f64 = 2000.0;
 /// How nearly a face's outward normal must point against the plate's to face it (cosine).
@@ -56,7 +63,7 @@ pub enum HoleState {
 }
 
 /// A mating hole's state, and for a clear one its clearance (mm) to the nearest area that is not
-/// flat plate (none when the scan found none).
+/// flat plate: only from [`MatingReport::scanned`], none when its lines found none.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HoleVerdict {
     pub state: HoleState,
@@ -76,7 +83,8 @@ pub struct MatingKind {
     pub taper: bool,
     /// The face's loops, outer first then its holes, per region.
     pub outline: Vec<Vec<[f64; 2]>>,
-    /// Each scan line, from its first point to its second, with its runs.
+    /// Each scan line, from its first point to its second, with its runs: empty but from
+    /// [`MatingReport::scanned`].
     pub lines: Vec<(([f64; 2], [f64; 2]), Vec<WallRun>)>,
     /// One per hole of the type.
     pub holes: Vec<HoleVerdict>,
@@ -192,15 +200,21 @@ fn asked(p: &PlateNums, holes: &[HoleAt], hole: f64, slot: f64) -> Asked {
         ranges.push(start..points.len());
         capsules.push((a, b, r));
     }
+    // A grid at most GRID_SPACING apart, its edges on the plate's, the chamfered corners left out.
+    let c = p.ch[0].max(0.0);
+    let steps = |span: f64| ((span / GRID_SPACING).ceil() as usize).clamp(1, GRID);
+    let (nx, ny) = (steps(p.x1 - p.x0), steps(p.y1 - p.y0));
     let start = points.len();
-    for i in 0..GRID {
-        for j in 0..GRID {
-            let at = |lo: f64, hi: f64, k: usize| lo + (hi - lo) * (k as f64 + 0.5) / GRID as f64;
-            points.push([at(p.x0, p.x1, i), at(p.y0, p.y1, j)]);
+    for i in 0..=nx {
+        for j in 0..=ny {
+            let (x, y) = (p.x0 + (p.x1 - p.x0) * i as f64 / nx as f64, p.y0 + (p.y1 - p.y0) * j as f64 / ny as f64);
+            let corner = [x - p.x0, p.x1 - x].iter().any(|dx| [y - p.y0, p.y1 - y].iter().any(|dy| dx + dy < c));
+            if !corner {
+                points.push([x, y]);
+            }
         }
     }
     let plate = start..points.len();
-    let c = p.ch[0].max(0.0);
     let outline = if c > 0.0 {
         vec![
             [p.x0 + c, p.y0],
@@ -218,21 +232,72 @@ fn asked(p: &PlateNums, holes: &[HoleAt], hole: f64, slot: f64) -> Asked {
     Asked { points, holes: ranges, plate, outline, capsules }
 }
 
-/// The scan lines over the plate's bounds and [`MARGIN`] round them, at most [`SPACING`] apart:
-/// along x, stepped along y, when `along_x` (the face runs along y), else the other way.
-fn scan_lines(p: &PlateNums, along_x: bool) -> Vec<([f64; 2], [f64; 2])> {
-    let (lo, hi) = ([p.x0 - MARGIN, p.y0 - MARGIN], [p.x1 + MARGIN, p.y1 + MARGIN]);
-    let (k, l) = if along_x { (1, 0) } else { (0, 1) };
-    let span = hi[k] - lo[k];
-    let count = ((span / SPACING).ceil() as usize + 1).clamp(2, MAX_LINES);
-    (0..count)
-        .map(|i| {
-            let s = lo[k] + span * i as f64 / (count - 1) as f64;
-            let (mut a, mut b) = ([0.0; 2], [0.0; 2]);
-            (a[k], b[k], a[l], b[l]) = (s, s, lo[l], hi[l]);
-            (a, b)
-        })
-        .collect()
+/// What a kind's scan lines need again: the mating body as it was before the connector cut it,
+/// the query of the kind's first end without its points, its hand, the plate's bounds
+/// `[x0, y0, x1, y1]` and each hole's slot ends and radius.
+#[derive(Clone, Debug)]
+struct Source {
+    body: kernel::Body,
+    query: WallQuery,
+    hand: f64,
+    bounds: [f64; 4],
+    capsules: Vec<(Vec2, Vec2, f64)>,
+}
+
+impl PartialEq for Source {
+    fn eq(&self, o: &Source) -> bool {
+        self.body.same(&o.body) && self.query == o.query && self.hand == o.hand && self.bounds == o.bounds && self.capsules == o.capsules
+    }
+}
+
+/// What an Endplate Connector with a Mating Surface found of its mating faces as it placed its
+/// plates, before it cut anything: the kinds, most ends first, and the check lines (warnings
+/// first, the info lines last).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatingReport {
+    pub kinds: Vec<MatingKind>,
+    pub lines: Vec<String>,
+    /// One per kind.
+    sources: Vec<Source>,
+}
+
+impl MatingReport {
+    /// Kind `k` with its scan lines (across the plate and 30 mm round it, each way, at most 32,
+    /// at least 2 mm apart) and its clear holes' clearances, scanned on the kind's first end.
+    /// Asks the kernel: for the editor, on demand. `None` for no such kind or a scan the kernel
+    /// refuses.
+    pub fn scanned(&self, k: usize) -> Option<MatingKind> {
+        let (kind, src) = (self.kinds.get(k)?, self.sources.get(k)?);
+        let [x0, y0, x1, y1] = src.bounds;
+        let (lo, hi) = ([x0 - MARGIN, y0 - MARGIN], [x1 + MARGIN, y1 + MARGIN]);
+        let mut lines: Vec<([f64; 2], [f64; 2])> = Vec::new();
+        for (k, l) in [(1, 0), (0, 1)] {
+            let span = hi[k] - lo[k];
+            let count = ((span / SPACING).floor() as usize + 1).clamp(2, LINES);
+            for i in 0..count {
+                let s = lo[k] + span * i as f64 / (count - 1) as f64;
+                let (mut a, mut b) = ([0.0; 2], [0.0; 2]);
+                (a[k], b[k], a[l], b[l]) = (s, s, lo[l], hi[l]);
+                lines.push((a, b));
+            }
+        }
+        let flip = |q: [f64; 2]| [q[0] * src.hand, q[1]];
+        let q = WallQuery { points: Vec::new(), lines: lines.iter().map(|&(a, b)| (flip(a), flip(b))).collect(), ..src.query.clone() };
+        let scan = kernel::probe::probe(&src.body, "wall scan", |p| p.wall_scan(&q)).ok()??;
+        let lines: Vec<(([f64; 2], [f64; 2]), Vec<WallRun>)> = lines.into_iter().zip(scan.lines).collect();
+        let rough = non_flat(&lines);
+        let holes = kind
+            .holes
+            .iter()
+            .zip(&src.capsules)
+            .map(|(h, &(a, b, r))| {
+                let clear = h.state == HoleState::Clear;
+                let clearance = clear.then(|| rough.iter().map(|(_, p, q)| (seg_dist(a, b, *p, *q) - r).max(0.0)).reduce(f64::min)).flatten();
+                HoleVerdict { clearance, ..*h }
+            })
+            .collect();
+        Some(MatingKind { lines, holes, ..kind.clone() })
+    }
 }
 
 /// What one end's scan found.
@@ -241,46 +306,33 @@ struct Read {
     face: MatingFace,
     label: String,
     outline: Vec<Vec<[f64; 2]>>,
-    lines: Vec<([f64; 2], [f64; 2])>,
     scan: WallScan,
     tol: f64,
+    source: Source,
 }
 
-/// The kinds of mating face of the ends of `f`, the state `before` it was evaluated on giving the
-/// ends' frames and the state `after` it holding its plates and the candidate bodies (those that
-/// exist at its evaluation), with their check lines. Empty for a connector without a Mating
-/// Surface or whose numbers don't evaluate.
-pub fn mating_kinds(doc: &Document, f: &Feature, before: &ModelState, after: &ModelState) -> (Vec<MatingKind>, Vec<String>) {
-    let FeatureKind::FrameEndPlate { variant, ends, .. } = &f.kind else { return Default::default() };
-    let vals = doc.evaluation_values();
-    let frames: Vec<(u32, EndFrame)> = ends
-        .iter()
-        .filter_map(|e| {
-            end_frame(doc, &vals, f.component, before, e).ok().filter(|fr| misfit(variant, &fr.variant).is_none()).map(|fr| (e.number, fr))
-        })
-        .collect();
-    kinds(doc, &vals, f, after, &frames)
+/// One end: its mating face read, nothing behind its plate, or a face the kernel would not scan.
+enum Outcome {
+    Read(Box<Read>),
+    Nothing,
+    Refused,
 }
 
-/// [`mating_kinds`] for the ends of `f` fitted at `ends` (number and frame), in `st`, the state
-/// after `f` placed its plates.
-pub(crate) fn kinds(
-    doc: &Document,
-    vals: &BTreeMap<String, Value>,
-    f: &Feature,
-    st: &ModelState,
-    ends: &[(u32, EndFrame)],
-) -> (Vec<MatingKind>, Vec<String>) {
+/// The mating faces of the ends of `f` fitted at `ends` (number and frame), in `st`: the state
+/// with `f`'s plates placed (members cut back for Inward) and nothing cut for the mating holes
+/// yet, its bodies the candidates (those that exist at `f`'s evaluation).
+pub(crate) fn report(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, ends: &[(u32, EndFrame)]) -> MatingReport {
+    let empty = MatingReport { kinds: Vec::new(), lines: Vec::new(), sources: Vec::new() };
     let FeatureKind::FrameEndPlate { mark, ends: all, plate, holes, bolt, slot, mating: Some(m), direction, .. } = &f.kind else {
-        return Default::default();
+        return empty;
     };
     let len = |e: &crate::Expr| crate::eval::val(vals, e, Kind::Length);
-    let Ok((ep, at)) = nums(vals, plate, bolt, slot).and_then(|ep| Ok((ep, holes_at(vals, holes)?))) else { return Default::default() };
-    let (Ok(hole), Ok(mslot)) = (m.hole.as_ref().map_or(Ok(ep.hole), len), len(&m.slot)) else { return Default::default() };
+    let Ok((ep, at)) = nums(vals, plate, bolt, slot).and_then(|ep| Ok((ep, holes_at(vals, holes)?))) else { return empty };
+    let (Ok(hole), Ok(mslot)) = (m.hole.as_ref().map_or(Ok(ep.hole), len), len(&m.slot)) else { return empty };
     let finite =
         [ep.x0, ep.x1, ep.y0, ep.y1, ep.t, hole, mslot].iter().all(|v| v.is_finite()) && at.iter().all(|h| h.x.is_finite() && h.y.is_finite());
     if !(finite && hole > 0.0 && mslot >= 0.0 && ep.x1 > ep.x0 && ep.y1 > ep.y0) {
-        return Default::default();
+        return empty;
     }
     let ask = asked(&ep, &at, hole, mslot);
     let outer_z = if *direction == crate::end_cap::Direction::Inward { 0.0 } else { ep.t };
@@ -290,11 +342,13 @@ pub(crate) fn kinds(
         len(g).ok().filter(|g| g.is_finite() && *g > 0.0)
     };
     let mut reads: Vec<Read> = Vec::new();
-    let mut nothing: Vec<u32> = Vec::new();
+    let (mut nothing, mut refused): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
     for (number, fr) in ends {
-        match read_end(doc, vals, f, st, fr, &ep, &ask, outer_z, gap_of(*number).unwrap_or(0.0).min(MAX_GAP)) {
-            Some(r) => reads.push(Read { number: *number, ..r }),
-            None => nothing.push(*number),
+        let max_gap = gap_of(*number).unwrap_or(0.0).min(MAX_GAP);
+        match read_end(doc, vals, f, st, fr, &ep, &ask, outer_z, max_gap) {
+            Outcome::Read(r) => reads.push(Read { number: *number, ..*r }),
+            Outcome::Nothing => nothing.push(*number),
+            Outcome::Refused => refused.push(*number),
         }
     }
     // Group the ends whose scans match; most ends first.
@@ -308,7 +362,7 @@ pub(crate) fn kinds(
     groups.sort_by_key(|(_, ends)| std::cmp::Reverse(ends.len()));
     let names = |ends: &[u32]| ends.iter().map(|n| format!("{mark}.{n}")).collect::<Vec<_>>().join(", ");
     let (mut lines, mut info) = (Vec::new(), Vec::new());
-    let mut out = Vec::with_capacity(groups.len());
+    let (mut kinds, mut sources) = (Vec::with_capacity(groups.len()), Vec::with_capacity(groups.len()));
     for (k, ends) in groups {
         let Some(r) = reads.get(k) else { continue };
         let kind = kind_of(r, ends, &ask);
@@ -323,7 +377,7 @@ pub(crate) fn kinds(
             };
             lines.push(format!("{who}: hole {} sits {on}", i + 1));
         }
-        for on in plate_conflicts(&kind, &ep) {
+        for on in plate_conflicts(&kind) {
             lines.push(format!("{who}: the plate runs onto the {on}, so it can't sit flat"));
         }
         if kind.gap > r.tol {
@@ -332,17 +386,22 @@ pub(crate) fn kinds(
         if kind.taper {
             info.push(format!("{who}: taper washers needed"));
         }
-        out.push(kind);
+        kinds.push(kind);
+        sources.push(r.source.clone());
+    }
+    if !refused.is_empty() {
+        lines.push(format!("{}: couldn't check the mating face", names(&refused)));
     }
     if !nothing.is_empty() {
         info.push(format!("{}: nothing behind this plate", names(&nothing)));
     }
     lines.extend(info);
-    (out, lines)
+    MatingReport { kinds, lines, sources }
 }
 
-/// One end's mating face and its scan; `None` when nothing lies behind its plate or the kernel
-/// refuses the scan.
+/// One end's mating face and its scan: [`Outcome::Nothing`] when no face lies behind its plate,
+/// [`Outcome::Refused`] when one does but the kernel won't read or scan it (or the points asked
+/// pass its cap).
 #[allow(clippy::too_many_arguments)]
 fn read_end(
     doc: &Document,
@@ -354,13 +413,16 @@ fn read_end(
     ask: &Asked,
     outer_z: f64,
     max_gap: f64,
-) -> Option<Read> {
+) -> Outcome {
     let h = f64::from(fr.hand);
     let n = fr.plane.normal() * h;
-    let outer = Plane::new(fr.plane.origin + n * outer_z, fr.plane.x, fr.plane.y)?;
-    let face = mating_face(doc, st, f, fr, outer, &ask.outline, max_gap)?;
-    let b = st.body(&face.body)?;
-    let regions = face_regions(b, face.face, &outer, n, face.gap, tolerance(b))?;
+    let Some(outer) = Plane::new(fr.plane.origin + n * outer_z, fr.plane.x, fr.plane.y) else { return Outcome::Refused };
+    let Some(face) = mating_face(doc, st, f, fr, outer, &ask.outline, max_gap) else { return Outcome::Nothing };
+    let Some(b) = st.body(&face.body) else { return Outcome::Refused };
+    let Some(regions) = face_regions(b, face.face, &outer, n, face.gap, tolerance(b)) else { return Outcome::Refused };
+    if ask.points.len() > MAX_POINTS {
+        return Outcome::Refused;
+    }
     // The face's long way: the member's axis, across which the tube test looks.
     let extent = |d: Vec2| {
         let (lo, hi) = regions
@@ -370,7 +432,6 @@ fn read_end(
         hi - lo
     };
     let long_x = extent(Vec2::new(1.0, 0.0)) > extent(Vec2::new(0.0, 1.0));
-    let lines = scan_lines(ep, !long_x);
     // The query's frame has its z into the face: the plate's x turned with the hand.
     let flip = |q: [f64; 2]| [q[0] * h, q[1]];
     let size = b.body.exact_bounds().map_or(MAX_REACH, |bb| (bb.max - bb.min).len());
@@ -383,16 +444,25 @@ fn read_end(
         reach: if size.is_finite() { size.clamp(1.0, MAX_REACH) } else { MAX_REACH },
         front: (ep.x1 - ep.x0).max(ep.y1 - ep.y0).clamp(1.0, MAX_REACH),
         points: ask.points.iter().map(|&p| flip(p)).collect(),
-        lines: lines.iter().map(|&(a, b)| (flip(a), flip(b))).collect(),
+        lines: Vec::new(),
     };
-    let (tol, scan) = kernel::probe::probe(&b.body, "wall scan", |p| (p.zone_tolerance(), p.wall_scan(&q))).ok()?;
-    let scan = scan?;
+    let Ok((tol, Some(scan))) = kernel::probe::probe(&b.body, "wall scan", |p| (p.zone_tolerance(), p.wall_scan(&q))) else {
+        return Outcome::Refused;
+    };
     let outline = regions
         .iter()
         .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
         .map(|lp| lp.polyline(0.05).iter().map(|v| [v.x, v.y]).collect())
         .collect();
-    Some(Read { number: 0, label: label(doc, vals, b, scan.thickness, long_x), face, outline, lines, scan, tol })
+    let source = Source {
+        body: b.body.clone(),
+        query: WallQuery { points: Vec::new(), ..q },
+        hand: h,
+        bounds: [ep.x0, ep.y0, ep.x1, ep.y1],
+        capsules: ask.capsules.clone(),
+    };
+    let label = label(doc, vals, b, scan.thickness, long_x);
+    Outcome::Read(Box::new(Read { number: 0, label, face, outline, scan, tol, source }))
 }
 
 /// The kind's label: the mating body's library profile and the face's role (`I-Beam 200x200x8
@@ -415,15 +485,11 @@ fn label(doc: &Document, vals: &BTreeMap<String, Value>, b: &ModelBody, thicknes
     format!("{name} {role}{}", if long_x { ", turned 90°" } else { "" })
 }
 
-/// Whether two ends' scans match relative to the plate: wall, tube, taper, gap, the plate bolted
-/// to, every point's verdict and the scan lines' runs within the zone tolerance.
+/// Whether two ends' scans match relative to the plate: wall, tube, taper, gap and the plate
+/// bolted to within the zone tolerance, and every hole and grid point's verdict.
 fn same(a: &Read, b: &Read) -> bool {
     let tol = 2.0 * a.tol.max(b.tol);
     let (s, t) = (&a.scan, &b.scan);
-    let runs = |(x, y): (&Vec<WallRun>, &Vec<WallRun>), l: &([f64; 2], [f64; 2])| {
-        let len = (l.1[0] - l.0[0]).abs() + (l.1[1] - l.0[1]).abs();
-        x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.verdict == q.verdict && (p.from - q.from).abs() * len <= tol)
-    };
     (s.thickness - t.thickness).abs() <= tol
         && s.tube == t.tube
         && s.taper == t.taper
@@ -431,20 +497,14 @@ fn same(a: &Read, b: &Read) -> bool {
         && a.face.plate_body == b.face.plate_body
         && (!a.face.plate_body || a.face.body == b.face.body)
         && s.points == t.points
-        && a.lines == b.lines
-        && s.lines.len() == t.lines.len()
-        && s.lines.iter().zip(&t.lines).zip(&a.lines).all(|(pair, l)| runs(pair, l))
 }
 
 /// The kind `r` stands for, for `ends`.
 fn kind_of(r: &Read, ends: Vec<u32>, ask: &Asked) -> MatingKind {
-    let lines: Vec<(([f64; 2], [f64; 2]), Vec<WallRun>)> = r.lines.iter().copied().zip(r.scan.lines.iter().cloned()).collect();
-    let rough = non_flat(&lines);
     let holes = ask
         .holes
         .iter()
-        .zip(&ask.capsules)
-        .map(|(range, &(a, b, rad))| {
+        .map(|range| {
             let seen = r.scan.points.get(range.clone()).unwrap_or_default();
             let state = [
                 (WallVerdict::RootRadius, HoleState::OnRoot),
@@ -459,9 +519,7 @@ fn kind_of(r: &Read, ends: Vec<u32>, ask: &Asked) -> MatingKind {
             .into_iter()
             .find(|(v, _)| seen.contains(v))
             .map_or(HoleState::Clear, |(_, s)| s);
-            let clearance =
-                (state == HoleState::Clear).then(|| rough.iter().map(|(_, p, q)| (seg_dist(a, b, *p, *q) - rad).max(0.0)).reduce(f64::min)).flatten();
-            HoleVerdict { state, clearance }
+            HoleVerdict { state, clearance: None }
         })
         .collect();
     MatingKind {
@@ -471,7 +529,7 @@ fn kind_of(r: &Read, ends: Vec<u32>, ask: &Asked) -> MatingKind {
         tube: r.scan.tube,
         taper: r.scan.taper,
         outline: r.outline.clone(),
-        lines,
+        lines: Vec::new(),
         holes,
         plate_on: r.scan.points.get(ask.plate.clone()).unwrap_or_default().to_vec(),
         gap: r.face.gap.max(0.0),
@@ -494,16 +552,13 @@ fn non_flat(lines: &[(([f64; 2], [f64; 2]), Vec<WallRun>)]) -> Vec<(WallVerdict,
 }
 
 /// What the plate of `kind` runs onto that stops it sitting flat ("root radius", "corner
-/// radius", "flange"), each once: any point of the grid over it, or any scan run across it.
-fn plate_conflicts(kind: &MatingKind, ep: &PlateNums) -> Vec<&'static str> {
-    let across = non_flat(&kind.lines)
-        .into_iter()
-        .filter(|(_, p, q)| p.x.min(q.x) < ep.x1 && p.x.max(q.x) > ep.x0 && p.y.min(q.y) < ep.y1 && p.y.max(q.y) > ep.y0)
-        .map(|(v, ..)| v);
-    let seen: Vec<WallVerdict> = kind.plate_on.iter().copied().chain(across).collect();
+/// radius", "flange"), each once, at any point of the grid over it.
+// ponytail: the grid is at most 20 mm apart, so a radius narrower than that between its points
+// is missed; the editor's scan lines see it.
+fn plate_conflicts(kind: &MatingKind) -> Vec<&'static str> {
     [(WallVerdict::RootRadius, "root radius"), (WallVerdict::CornerRadius, "corner radius"), (WallVerdict::Proud, "flange")]
         .into_iter()
-        .filter(|(v, _)| seen.contains(v))
+        .filter(|(v, _)| kind.plate_on.contains(v))
         .map(|(_, s)| s)
         .collect()
 }

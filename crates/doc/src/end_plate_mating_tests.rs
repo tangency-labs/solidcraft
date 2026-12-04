@@ -1,7 +1,7 @@
 use super::*;
 use crate::end_cap::Direction;
 use crate::end_plate::tests::{add_member, bounds, connector, e, end_at, rect, tube, tube_doc};
-use crate::end_plate::{End, Hole, Mating, Plate};
+use crate::end_plate::{End, Hole, Mating, Plate, end_frame};
 use serde_json::json;
 
 /// An I-beam column section, 200 deep and wide, web 8, flanges 12 (root radius 8).
@@ -37,13 +37,20 @@ fn add_connector(doc: &mut Document, st: &ModelState, ends: Vec<End>, plate: Pla
     doc.add_feature(kind, None).unwrap()
 }
 
-/// The kinds and check lines of connector `fid`, which must evaluate without an error.
-fn kinds_of(doc: &Document, fid: u64) -> (Vec<MatingKind>, Vec<String>) {
+/// The mating report of connector `fid`, which must evaluate without an error, and its warning.
+fn report_of(doc: &Document, fid: u64) -> (MatingReport, Option<String>) {
     let mut model = crate::Model::new();
     model.evaluate(doc);
     let r = model.result(fid).unwrap();
     assert!(r.error.is_none(), "{:?}", r.error);
-    mating_kinds(doc, doc.feature(fid).unwrap(), &model.state_before(fid), &r.state)
+    (r.state.mating_report(fid).unwrap().clone(), r.warning.clone())
+}
+
+/// The kinds and check lines of connector `fid`; the lines are its warning too.
+fn kinds_of(doc: &Document, fid: u64) -> (Vec<MatingKind>, Vec<String>) {
+    let (report, warning) = report_of(doc, fid);
+    assert_eq!(warning, crate::eval::import_warning(&report.lines));
+    (report.kinds, report.lines)
 }
 
 /// Column `C` along Y at x 600, turned so a flange faces −X at x 500, and the beam `B` along X
@@ -71,6 +78,7 @@ fn a_beam_onto_a_column_flange_finds_the_flange_and_its_web_behind() {
     let fr = end_frame(&doc, &doc.evaluation_values(), 0, &st, &end).unwrap();
     assert!(along(Vec3::ZERO, Vec3::Z, fr.plane.x).abs() > 1.0 - 1e-9, "the plate's x runs across the flange: {:?}", fr.plane);
     let fid = add_connector(&mut doc, &st, vec![end], rect(-60.0, 60.0, -60.0, 60.0, 10.0), vec![hole(0.0, 30.0), hole(50.0, 30.0)]);
+    let (report, _) = report_of(&doc, fid);
     let (kinds, lines) = kinds_of(&doc, fid);
     assert_eq!(kinds.len(), 1, "{lines:?}");
     let k = &kinds[0];
@@ -80,9 +88,15 @@ fn a_beam_onto_a_column_flange_finds_the_flange_and_its_web_behind() {
     assert_eq!(k.plate_to_plate, None);
     assert_eq!(k.holes[0].state, HoleState::Behind);
     assert_eq!(k.holes[1].state, HoleState::Clear);
-    // The web (8) and its root radii (8) reach 12 from the middle: the rim at 41 clears it by 29.
-    let c = k.holes[1].clearance.unwrap();
-    assert!((c - 29.0).abs() < 1e-3, "{c}");
+    // Evaluation scans no lines, so no clearance; the editor's scan gives both.
+    assert!(k.lines.is_empty() && k.holes[1].clearance.is_none());
+    let scanned = report.scanned(0).unwrap();
+    assert!(!scanned.lines.is_empty() && scanned.lines.len() <= 64);
+    assert_eq!(scanned.holes[0].clearance, None);
+    // The web (8) and its root radii (8) reach 12 from the middle: the rim at 41 clears it by 29,
+    // read along the nearest line, which runs up to half the lines' 5.6 apart off the hole's row.
+    let c = scanned.holes[1].clearance.unwrap();
+    assert!((29.0..29.2).contains(&c), "{c}");
     assert_eq!(lines, vec!["EP-1.1: hole 1 sits on structure behind".to_string()]);
 }
 
@@ -91,9 +105,10 @@ fn two_columns_one_with_a_stiffener_are_two_kinds() {
     let mut doc = Document::new("mating");
     add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C1", turned());
     add_member(&mut doc, [[-100.0, -300.0], [-100.0, 300.0]], column(), "C2", turned());
-    // A stiffener between C2's flanges, 10 thick across the column, under the plate.
+    // A stiffener between C2's flanges, 30 thick across the column, under the plate (the grid
+    // over the plate is 20 apart).
     let stiffener =
-        serde_json::from_value(json!({"type": "box", "corner": [-189, 25, -90], "length": "178", "width": "10", "height": "180"})).unwrap();
+        serde_json::from_value(json!({"type": "box", "corner": [-189, 15, -90], "length": "178", "width": "30", "height": "180"})).unwrap();
     let sid = doc.add_feature(stiffener, None).unwrap();
     let st = evaluated(&doc);
     let made = st.bodies.iter().find(|b| b.feature == sid).unwrap().name.clone();
