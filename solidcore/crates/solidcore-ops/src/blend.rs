@@ -4776,6 +4776,89 @@ fn carried_face_indices(
     Ok(Ok(out))
 }
 
+/// Whether `body` holds a planar face on the plane through `origin` with outward unit normal
+/// along `along` × `across` (the kernel's
+/// [`solidcore::blend::carried_face::plane_face_survives`]).
+///
+/// # Errors
+/// [`Error::Argument`] for non-finite frame vectors or collinear `along` and `across`; the
+/// kernel's refusals.
+pub fn plane_face_survives(
+    body: &Body,
+    origin: [f64; 3],
+    along: [f64; 3],
+    across: [f64; 3],
+) -> Result<bool> {
+    let finite = origin
+        .iter()
+        .chain(&along)
+        .chain(&across)
+        .all(|x| x.is_finite());
+    if !finite {
+        return Err(Error::Argument);
+    }
+    let pt = |a: [f64; 3]| solidcore::Point3::new(a[0], a[1], a[2]);
+    let vec = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    read_body("plane_face_survives", body, |k, b| {
+        solidcore::blend::carried_face::plane_face_survives(
+            k,
+            b,
+            pt(origin),
+            vec(along),
+            vec(across),
+        )
+    })
+}
+
+/// Whether any `(face, edge)` candidate in `rounded` (indexed by `rounded_order`) whose edge
+/// tangent at its middle aligns with `along` meets `other_face` on `body` (indexed by
+/// `body_order`) at an angle past `0.25°` (the kernel's
+/// [`solidcore::blend::carried_face::rolled_edge_samples`] and
+/// [`solidcore::blend::carried_face::any_sample_tilted_from_face`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an out-of-range face or edge index or a non-finite `along`; the
+/// kernel's refusals.
+pub fn rolled_off_other_face(
+    body: &Body,
+    body_order: &crate::Order,
+    other_face: usize,
+    rounded: &Body,
+    rounded_order: &crate::Order,
+    candidates: &[(usize, usize)],
+    along: [f64; 3],
+) -> Result<bool> {
+    if !along.iter().all(|x| x.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let other = crate::order::face(body_order, other_face)?;
+    let mut mapped = Vec::with_capacity(candidates.len());
+    for &(f, e) in candidates {
+        mapped.push((
+            crate::order::face(rounded_order, f)?,
+            crate::order::edge(rounded_order, e)?,
+        ));
+    }
+    if mapped.is_empty() {
+        return Ok(false);
+    }
+    let samples = read_body("rolled_edge_samples", rounded, |k, rb| {
+        Ok(Some(solidcore::blend::carried_face::rolled_edge_samples(
+            k,
+            rb,
+            &mapped,
+            Vec3::new(along[0], along[1], along[2]),
+        )?))
+    })?
+    .unwrap_or_default();
+    if samples.is_empty() {
+        return Ok(false);
+    }
+    read_body("any_sample_tilted_from_face", body, |k, bb| {
+        solidcore::blend::carried_face::any_sample_tilted_from_face(k, bb, other, &samples)
+    })
+}
+
 /// Not upstream: the equal chamfer or the constant round (`kind`) of `body`'s edges `edges`
 /// (through `order`, or the body's own edge order), `each` its distance back along both faces
 /// or its radius, built by carrying the blend on past the edges' ends until it leaves the part,

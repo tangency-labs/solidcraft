@@ -4851,21 +4851,35 @@ fn a_box_with_a_lofted_tunnel_shells_open_at_its_floor_or_top() {
     }
 }
 
-/// #17608: the shelled box with a lofted tunnel of
-/// [`a_box_with_a_lofted_tunnel_shells_open_at_its_side`] passes SMLib's full check. It
-/// fails test #36 ("Face Near missing Seam"): the offset loft face's seam edge ends 4e-9 of
-/// the loft's turn beside the seam at the floor vertex.
+/// #17608: the box with a lofted tunnel passes the full check when shelled with the floor,
+/// top or side open. The offset loft's seam must end at the rim's vertex: a vertex more than
+/// 1e-9 beside the net's seam fails test #36 ("Face Near missing Seam").
 #[test]
-#[ignore = "fails until #17608 is fixed"]
 fn a_box_with_a_lofted_tunnel_shelled_passes_the_full_check() {
     all_fixes();
-    for t in [0.5, 1.0, 2.0] {
+    let floor = [60.0, -25.0, 0.0];
+    let top = [60.0, -25.0, 50.0];
+    let side = [69.0, -25.0, 10.0];
+    let cases = [
+        (floor, 1.0),
+        (floor, 2.0),
+        (top, 1.0),
+        (top, 2.0),
+        (side, 0.5),
+        (side, 1.0),
+        (side, 2.0),
+    ];
+    let mut failed = Vec::new();
+    for (open, t) in cases {
         let b = box_with_a_lofted_tunnel();
         let o = order(&b);
-        shell(&b, &o, &[through(&b, &o, [69.0, -25.0, 10.0])], -t).unwrap();
+        shell(&b, &o, &[through(&b, &o, open)], -t).unwrap();
         let report = b.check(crate::CheckLevel::All).unwrap();
-        assert_eq!(report.failures, 0, "t {t}: {}", report.text);
+        if report.failures != 0 {
+            failed.push(format!("{open:?} t {t}: {}", report.text));
+        }
     }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// #23056's sections: the 16 control points of a closed uniform cubic spline round an ellipse
