@@ -1644,7 +1644,7 @@ mod tests {
             let corner = |i: usize| corners[i % n];
             let dir = |i: usize| {
                 let (s, e) = (corner(i), corner(i + 1));
-                let l = (e[0] - s[0]).hypot(e[1] - s[1]);
+                let l = det::hypot(e[0] - s[0], e[1] - s[1]);
                 [(e[0] - s[0]) / l, (e[1] - s[1]) / l]
             };
             let mut parts = Vec::new();
