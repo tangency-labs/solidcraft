@@ -7577,24 +7577,11 @@ impl Model {
         let previous_context = self.context;
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
-        // untouched while a scratch copy evaluates (#19629). Built lazily only when a body
-        // newly introduced in this pass is superseded by a later feature in the same pass,
-        // avoiding an O(features × bodies) scan on every incremental edit (#24011).
+        // untouched while a scratch copy evaluates (#19629). Built lazily only when a feature
+        // actually supersedes a body in this pass, avoiding an O(features × bodies) scan on
+        // every incremental edit (#24011).
         let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
         let mut kept_before: Option<std::collections::HashSet<usize>> = None;
-        let mut built_this_pass: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        fn record_built_this_pass(before: &ModelState, after: &ModelState, built: &mut std::collections::HashSet<usize>) {
-            for (idx, b) in after.bodies.iter().enumerate() {
-                if before.bodies.get(idx).is_some_and(|prev| prev.body.solid_id() == b.body.solid_id()) {
-                    continue;
-                }
-                let mut cur = Some(&b.body);
-                while let Some(body) = cur {
-                    built.insert(body.solid_id());
-                    cur = body.rounds().map(|(earlier, _)| earlier);
-                }
-            }
-        }
         self.context = base_ctx;
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
@@ -7929,17 +7916,16 @@ impl Model {
                     }
                     restored += 1;
                     component_keys.insert(f.id, key.reached);
-                    let before_rolled = state.clone();
+                    let before_rolled = stepper.is_some().then(|| state.clone());
                     if r.error.is_none() {
                         state = r.state.clone();
-                        record_built_this_pass(&before_rolled, &state, &mut built_this_pass);
                     }
                     reuse &= r.error.is_some() == unkept_error;
                     let ok = r.error.is_none();
                     let warning = if ok { with_retained_notes(doc, r.warning.clone(), f, &state) } else { r.warning.clone() };
                     out.push(FeatureResult { state: state.clone(), unkept: false, unkept_error: false, warning, ..r.clone() });
-                    if ok && let Some(s) = stepper.as_mut() {
-                        s.advance(&mut resolved_joints, vals, f, &before_rolled, &state);
+                    if ok && let (Some(s), Some(before_rolled)) = (stepper.as_mut(), before_rolled.as_ref()) {
+                        s.advance(&mut resolved_joints, vals, f, before_rolled, &state);
                     }
                     continue;
                 }
@@ -7956,10 +7942,9 @@ impl Model {
                         k.put(key.whole, &c);
                     }
                     restored += 1;
-                    let before_cache = state.clone();
+                    let before_cache = stepper.is_some().then(|| state.clone());
                     if c.error.is_none() {
                         state = c.state.clone();
-                        record_built_this_pass(&before_cache, &state, &mut built_this_pass);
                     }
                     // A kept result after an unexpected failure (or unexpected recovery) would not
                     // be this evaluation's; a feature saved as errored leaves `state` unchanged (#18815).
@@ -7994,8 +7979,8 @@ impl Model {
                         unkept_error: false,
                         state: state.clone(),
                     });
-                    if ok && let Some(s) = stepper.as_mut() {
-                        s.advance(&mut resolved_joints, vals, f, &before_cache, &state);
+                    if ok && let (Some(s), Some(before_cache)) = (stepper.as_mut(), before_cache.as_ref()) {
+                        s.advance(&mut resolved_joints, vals, f, before_cache, &state);
                     }
                     continue;
                 }
@@ -8303,18 +8288,18 @@ impl Model {
                         if let Some(s) = stepper.as_mut() {
                             s.advance(&mut resolved_joints, vals, f, &before, &state);
                         }
-                        // Release kernel forms of bodies newly built in this pass once a later
-                        // feature supersedes them so long timelines do not keep every intermediate
+                        // Release kernel forms of bodies superseded by this feature (and not already
+                        // kept by an earlier pass) so long timelines do not keep every intermediate
                         // SMLib/ops form live simultaneously.
                         let unchanged_prefix = state.bodies.len() >= before.bodies.len()
                             && before.bodies.iter().zip(&state.bodies).all(|(a, b)| a.body.solid_id() == b.body.solid_id());
-                        if !built_this_pass.is_empty() && !unchanged_prefix {
+                        if !unchanged_prefix {
                             let state_ids: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
                             for prev in &before.bodies {
                                 let mut cur = Some(&prev.body);
                                 while let Some(body) = cur {
                                     let id = body.solid_id();
-                                    if built_this_pass.contains(&id) && !state_ids.contains(&id) {
+                                    if !state_ids.contains(&id) {
                                         let kept = kept_before.get_or_insert_with(|| {
                                             #[cfg(test)]
                                             cost_tests::count(|c| c.kept_before_scanned += self.results.len());
@@ -8337,9 +8322,6 @@ impl Model {
                                 }
                             }
                         }
-                        // Record bodies introduced or changed by this feature so a later feature
-                        // in the same pass knows whether any superseded body was built here.
-                        record_built_this_pass(&before, &state, &mut built_this_pass);
                         // A window opening the design can show what is built so far.
                         watched.offer_with(i + 1, || {
                             if let Some(s) = stepper.as_mut() {

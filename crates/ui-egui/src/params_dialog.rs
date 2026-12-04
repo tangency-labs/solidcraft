@@ -1716,10 +1716,10 @@ pub(crate) fn request_completions(ctx: &egui::Context) {
 }
 
 /// Populate the completion cache before dialogs and inline editors run when a focused text box
-/// receives identifier-editing or caret-moving keyboard input (`Text`, `Paste`, `Ctrl+Space`,
-/// `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `Backspace`, `Delete`), so a cold cache
-/// still opens its popup on that very frame and never misses a next-frame `Tab` or `Enter`
-/// completion (#24011).
+/// receives identifier-editing or caret-moving input (`Text`, `ImeEvent::Commit`, `Paste`,
+/// `Ctrl+Space`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `Backspace`, `Delete`),
+/// so a cold cache still opens its popup on that very frame and never misses a next-frame `Tab`
+/// or `Enter` completion (#24011).
 pub(crate) fn publish_if_typing(app: &mut SolveApp, ctx: &egui::Context) {
     if ctx.memory(|m| m.focused().is_none()) {
         return;
@@ -1727,7 +1727,7 @@ pub(crate) fn publish_if_typing(app: &mut SolveApp, ctx: &egui::Context) {
     let typing = crate::expression_complete::explicit_open(ctx)
         || ctx.input(|i| {
             i.raw.events.iter().any(|e| match e {
-                egui::Event::Text(t) => t.chars().any(|c| c.is_alphabetic() || c == '_'),
+                egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => t.chars().any(|c| c.is_alphabetic() || c == '_'),
                 egui::Event::Paste(_) => true,
                 egui::Event::Key { key: egui::Key::Space, pressed: true, modifiers, .. } if modifiers.ctrl => true,
                 egui::Event::Key {
@@ -4489,8 +4489,17 @@ mod tests {
         h.frames(3);
         assert_eq!(publish_count::take(), 0, "focusing a default numeric+unit Radius box (`2 mm`) must not rebuild parameter completions");
 
-        // Moving the caret inside an existing expression (`2 mm|` -> Left exposes `m`) on a cold
-        // cache must also populate completions before dialogs run so next-frame Tab accepts.
+        // Moving the caret inside an existing expression (`2 in|` -> Left exposes `i`, which is
+        // not a registered unit) on a cold cache must populate completions before dialogs run so
+        // next-frame Tab accepts (`inner` / `in`).
+        h.app.run("parameters.add", json!({"name": "inner", "expression": "4 mm"})).unwrap();
+        if let Some(d) = h.app.dialog.as_mut() {
+            if let crate::dialogs::Kind::Fillet { radius, .. } = &mut d.kind {
+                *radius = "2 in".to_string();
+            }
+            d.restore_value_focus = true;
+        }
+        h.frames(2);
         h.step(&json!({"key": "End"})).unwrap();
         h.ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
         let _ = publish_count::take();
@@ -4503,7 +4512,7 @@ mod tests {
             _ => None,
         });
         assert!(
-            after_caret.as_deref().is_some_and(|s| s != "2 mm"),
+            after_caret.as_deref().is_some_and(|s| s != "2 in"),
             "next-frame Tab after ArrowLeft on a cold cache must accept a completion, got {after_caret:?}"
         );
 
