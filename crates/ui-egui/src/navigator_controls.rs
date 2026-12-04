@@ -173,7 +173,7 @@ pub(super) fn turn_around(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui:
         "axis_view:turn_around",
         "turn_around",
         "turn_around",
-        &tr!(app, "ui.navigator_turn_around"),
+        tr!(app, "ui.navigator_turn_around"),
     );
 }
 
