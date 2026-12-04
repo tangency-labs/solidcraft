@@ -7,9 +7,9 @@ use serde_json::json;
 use solidcraft_engine::doc::drawing::view::ViewBreaks;
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::{self, SheetView, Status};
-use solidcraft_engine::geom::Vec2Geom as _;
 use solidcraft_engine::geom::drawing_break::Band;
 use solidcraft_engine::geom::paper::ObjectKind;
+use solidcraft_feature_drawing::view_break::same_shortening_axis;
 use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
 
@@ -50,7 +50,7 @@ impl Draft {
         self.saved(app).is_some_and(|saved| {
             // Degrees are presentation only. A round trip through them must not prevent repeat
             // pairs at ordinary angles such as -60 degrees. Compare unit directions as well.
-            (self.angle_degrees.to_radians() - saved.line_angle).abs() > 1e-12 || !same_axis(self.axis, saved.shortening_axis)
+            (self.angle_degrees.to_radians() - saved.line_angle).abs() > 1e-12 || !same_shortening_axis(self.axis, saved.shortening_axis)
         })
     }
 
@@ -112,13 +112,6 @@ impl Draft {
             }
         }
     }
-}
-
-fn same_axis(a: [f64; 2], b: [f64; 2]) -> bool {
-    let (Some(a), Some(b)) = (Vec2::new(a[0], a[1]).normalized(), Vec2::new(b[0], b[1]).normalized()) else {
-        return false;
-    };
-    (a.x - b.x).abs() <= 1e-12 && (a.y - b.y).abs() <= 1e-12
 }
 
 pub(super) fn start(app: &mut SolveApp) {
@@ -225,9 +218,9 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             )
         });
         crate::scenario::publish_rect("drawing:break:angle", angle.rect);
-        let mut axis = if same_axis(draft.axis, [1.0, 0.0]) {
+        let mut axis = if same_shortening_axis(draft.axis, [1.0, 0.0]) {
             0
-        } else if same_axis(draft.axis, [0.0, 1.0]) {
+        } else if same_shortening_axis(draft.axis, [0.0, 1.0]) {
             1
         } else {
             2
