@@ -19,6 +19,13 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             system: String::new(),
             preprocessor: String::new(),
             description: String::new(),
+            author: String::new(),
+            organization: String::new(),
+            authors: Vec::new(),
+            organizations: Vec::new(),
+            file_name: String::new(),
+            time_stamp: String::new(),
+            authorization: String::new(),
         })
     };
     let mut cache = Vec::new();
@@ -9959,4 +9966,61 @@ fn a_store_gives_back_a_checked_import_only_for_the_same_bytes() {
     let changed = super::with_import_store(store.clone(), || step_import_shared(&other)).unwrap();
     assert_eq!(store.hits.load(Ordering::SeqCst), 1, "changed bytes are read again");
     assert_ne!(import_fingerprint(&changed), checked);
+}
+
+/// A unit cube whose product definition carries a part number, description, revision and
+/// properties (`drawing_number`, `material`).
+fn product_with_metadata() -> String {
+    let mut t = String::from(HEAD);
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#51=PRODUCT('Bracket','Bracket','Wspornik produktu',(#52));\n";
+    t += "#52=PRODUCT_CONTEXT('',#9,'mechanical');\n";
+    t += "#53=PRODUCT_DEFINITION_FORMATION('B','formacja',#51);\n";
+    t += "#50=PRODUCT_DEFINITION('BR-1042','Wspornik',#53,#8);\n";
+    t += "#54=PRODUCT_DEFINITION_SHAPE('','',#50);\n";
+    t += "#70=PROPERTY_DEFINITION('drawing_number','numer rysunku',#54);\n";
+    t += "#71=REPRESENTATION('',(#72),#20);\n";
+    t += "#72=DESCRIPTIVE_REPRESENTATION_ITEM('drawing_number','R-77');\n";
+    t += "#73=PROPERTY_DEFINITION_REPRESENTATION(#70,#71);\n";
+    t += "#74=PROPERTY_DEFINITION('material','material',#54);\n";
+    t += "#75=REPRESENTATION('',(#76),#20);\n";
+    t += "#76=DESCRIPTIVE_REPRESENTATION_ITEM('material','1.4301');\n";
+    t += "#77=PROPERTY_DEFINITION_REPRESENTATION(#74,#75);\n";
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
+    t += "#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += TAIL;
+    t
+}
+
+#[test]
+fn step_import_reads_product_metadata() {
+    let imp = step_import(&product_with_metadata()).unwrap();
+    let root = imp.tree.first().expect("a root product");
+    assert_eq!(root.metadata.part_number, "BR-1042");
+    assert_eq!(root.metadata.description, "Wspornik");
+    assert_eq!(root.metadata.revision, "B");
+    assert_eq!(root.metadata.material, "1.4301");
+    assert_eq!(root.metadata.properties.get("drawing_number").map(String::as_str), Some("R-77"));
+    assert_eq!(root.metadata.finish, "");
+}
+
+#[test]
+fn step_import_header_metadata() {
+    let text = product_with_metadata()
+        .replace(
+            "FILE_NAME('t','',(''),(''),'','hand','')",
+            "FILE_NAME('bracket.step','2026-12-03T10:00:00',('Jane Doe','Jan Kowalski'),('ACME','SolidCraft'),'2;1','hand','ACME-1')",
+        )
+        .replace("FILE_DESCRIPTION((''),'2;1')", "FILE_DESCRIPTION(('A bracket','for a rig'),'2;1')");
+    let imp = step_import(&text).unwrap();
+    assert_eq!(imp.file_name, "bracket.step");
+    assert_eq!(imp.time_stamp, "2026-12-03T10:00:00");
+    assert_eq!(imp.authors, ["Jane Doe", "Jan Kowalski"]);
+    assert_eq!(imp.organizations, ["ACME", "SolidCraft"]);
+    assert_eq!(imp.authorization, "ACME-1");
+    assert_eq!(imp.author, "Jane Doe; Jan Kowalski");
+    assert_eq!(imp.organization, "ACME; SolidCraft");
+    assert_eq!(imp.description, "A bracket for a rig");
 }

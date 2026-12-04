@@ -2477,7 +2477,17 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                 .push(format!("cosmetic threads on {} are not linked because the source body was split into several bodies", source.name));
         }
     }
-    Ok(((name, feature, faces, part.doc.metadata.clone(), properties, meshes, Vec::new()), source))
+    // The root component's free properties are the linked design's, mirrored under
+    // `step.properties` so Insert Design and Update Links carry them beside the metadata.
+    let mut metadata = part.doc.metadata.clone();
+    if metadata.get("step.properties").is_none()
+        && let Some(root) = part.doc.components.iter().find(|c| c.parent == 0)
+        && !root.properties.is_empty()
+    {
+        let props: serde_json::Map<String, Value> = root.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+        metadata.0.insert("step.properties".to_string(), Value::Object(props));
+    }
+    Ok(((name, feature, faces, metadata, properties, meshes, Vec::new()), source))
 }
 
 fn material_fingerprint(doc: &Document, material: &str) -> Result<Option<String>> {
@@ -2946,8 +2956,9 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
 fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Metadata) -> (bool, Vec<String>) {
     let Some(taken) = s.doc.links.get(&component).map(|l| l.inherited_metadata.clone()) else { return (false, Vec::new()) };
     let Some(c) = s.doc.components.iter().find(|c| c.id == component) else { return (false, Vec::new()) };
-    let (name, before) = (c.name.clone(), c.metadata.clone());
+    let (name, before, before_props) = (c.name.clone(), c.metadata.clone(), c.properties.clone());
     let mut after = before.clone();
+    let mut after_props = before_props.clone();
     let mut warnings = Vec::new();
     let keys: std::collections::BTreeSet<&String> = source.0.keys().chain(taken.0.keys()).collect();
     for key in keys {
@@ -2967,17 +2978,52 @@ fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Me
             ));
         }
     }
-    let changed = after != before;
+    // Free properties are mirrored under `step.properties`; the same rule keeps a local edit.
+    let taken_props = free_properties(&taken);
+    let source_props = free_properties(source);
+    let prop_keys: std::collections::BTreeSet<&String> = source_props.keys().chain(taken_props.keys()).collect();
+    for key in prop_keys {
+        let (theirs, was) = (source_props.get(key), taken_props.get(key));
+        let here = after_props.get(key);
+        if here == was {
+            match theirs {
+                Some(value) => {
+                    after_props.insert(key.clone(), value.clone());
+                }
+                None => {
+                    after_props.remove(key);
+                }
+            };
+        } else if here != theirs && was != theirs {
+            let shown = |v: Option<&String>| v.map_or_else(|| "none".to_string(), |v| format!("\"{v}\""));
+            warnings.push(format!(
+                "{name} keeps its free property `{key}` ({}), set in this design; the linked design now has {}",
+                shown(here),
+                shown(theirs)
+            ));
+        }
+    }
+    let changed = after != before || after_props != before_props;
     if changed || taken != *source {
         let d = s.doc_mut();
         if changed && let Some(c) = d.components.iter_mut().find(|c| c.id == component) {
             c.metadata = after;
+            c.properties = after_props;
         }
         if let Some(link) = d.links.get_mut(&component) {
             link.inherited_metadata = source.clone();
         }
     }
     (changed, warnings)
+}
+
+/// The free properties a linked design's root metadata mirrors under `step.properties`.
+fn free_properties(metadata: &solidcraft_doc::Metadata) -> std::collections::BTreeMap<String, String> {
+    metadata
+        .get("step.properties")
+        .and_then(Value::as_object)
+        .map(|object| object.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+        .unwrap_or_default()
 }
 
 fn component_key(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<u64> {
@@ -3311,6 +3357,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     // Seed only a new definition: reused links keep any locally edited part properties.
     if let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == comp) {
         c.metadata = metadata.clone();
+        c.properties = free_properties(&metadata);
     }
     let source_names = sf.body_names.clone();
     let id = s.doc_mut().add_feature(sf.kind, Some(&name))?;

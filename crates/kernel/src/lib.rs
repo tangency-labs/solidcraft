@@ -660,6 +660,7 @@ pub use step_in::MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH;
 pub use step_in::MAX_BODIES as IMPORT_MAX_BODIES;
 pub use step_in::MAX_VISITS as IMPORT_MAX_VISITS;
 pub use step_in::StepImport;
+pub use step_in::StepMetadata;
 pub use step_in::StepNode;
 pub use step_in::StepReading;
 pub use step_in::forget_recent_step_imports;
