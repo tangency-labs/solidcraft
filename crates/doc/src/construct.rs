@@ -1209,7 +1209,7 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
     });
     if let Some(id) = later {
         let name = ctx.doc.feature(id).map_or_else(|| id.to_string(), |f| f.name.clone());
-        return Err(bad(format!("the plane `{name}` must come before the extrude in the timeline")));
+        return Err(bad(format!("`{name}` must come before the feature that uses it in the timeline")));
     }
     match &r.0 {
         // A construction plane of another component, where that component puts it (#11734).

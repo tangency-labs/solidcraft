@@ -1686,8 +1686,10 @@ pub enum FeatureKind {
         /// (`format/pending/thread-series.rs`); an edit drops it, and a hole made now never has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         face_as_drawn: bool,
-        /// To Object: drill down to the face (or point) here instead of `depth`.
+        /// To Object: drill down to the face (or point) here instead of `depth`. With `to_ref` it is
+        /// only a point on the reference, so it names no face.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(pick_if = to_ref.is_none())]
         to: Option<FacePick>,
         /// To Object on a construction plane or point (#8527), found again on each evaluation so
         /// the hole follows it; `to` then holds a point on it.

@@ -248,6 +248,20 @@ macro_rules! point {
                 f(&mut self.0)
             }
         }
+
+        // An optional one, as a field that is a pick only sometimes (`pick_if`) holds it.
+        impl Each<Vec3> for Option<$t> {
+            fn each<'a>(&'a self, f: &mut dyn FnMut(&'a Vec3)) {
+                if let Some(t) = self {
+                    f(&t.0)
+                }
+            }
+            fn each_mut<'a>(&'a mut self, f: &mut dyn FnMut(&'a mut Vec3)) {
+                if let Some(t) = self {
+                    f(&mut t.0)
+                }
+            }
+        }
     };
 }
 

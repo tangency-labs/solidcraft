@@ -7248,6 +7248,23 @@ fn hole_to_a_slanted_plane_ends_where_its_axis_meets_it_and_one_along_it_is_refu
     assert!(e.contains("gives no end"), "{e}");
 }
 
+/// A hole to a construction plane follows a rename of the plane, and the stored point on it names
+/// no face. A plane moved after the hole in the timeline is refused, by name (#8527).
+#[test]
+fn a_hole_reference_follows_a_rename_and_must_come_first() {
+    let mut s = hole_reference_box();
+    let v0 = volume(&mut s);
+    let id = run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Floor"}, "name": "H"}))["feature"].clone();
+    // Only the position names a face: the plane's origin, at x = y = 0, lies on the box's edge.
+    assert_eq!(s.doc.feature(id.as_u64().unwrap()).unwrap().face_names.len(), 1);
+    run(&mut s, "timeline.rename", json!({"feature": "Floor", "name": "Bottom"}));
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "6 mm"}));
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 6.0) < 1e-6, "{}", v0 - volume(&mut s));
+    run(&mut s, "timeline.reorder", json!({"feature": "Bottom", "position": 2, "allow_errors": true}));
+    let error = s.model.results.iter().find_map(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("`Bottom` must come before the feature that uses it"), "{error}");
+}
+
 /// Copies of a hole to a construction plane drill to the plane too, and follow it (#8527): a row
 /// of three 4 mm holes to z = 20 - D removes 3 x 4 pi D mm³.
 #[test]

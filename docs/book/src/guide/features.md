@@ -342,7 +342,8 @@ defaults to countersink.
 Scripts and MCP can drill a hole to a construction plane or point: `to: {plane: "Floor"}` (or
 just the plane's name) drills to where the hole's axis meets the plane, and
 `to: {construct_point: "P1"}` drills level with the point, along the axis. The hole follows the
-plane or the point when a parameter moves it, and so do its pattern copies. A plane the hole runs
+plane or the point when a parameter moves it. A pattern's copies drill to the plane or the point
+moved with each copy, as they do to a picked point. A plane the hole runs
 along gives no end, so it is refused. The Hole dialog doesn't offer these picks yet; editing such
 a hole in the dialog keeps its plane or point unless you pick another target.
 
