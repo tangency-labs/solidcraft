@@ -9960,3 +9960,167 @@ fn a_store_gives_back_a_checked_import_only_for_the_same_bytes() {
     assert_eq!(store.hits.load(Ordering::SeqCst), 1, "changed bytes are read again");
     assert_ne!(import_fingerprint(&changed), checked);
 }
+
+/// A tapered tube, radius 4 at z = 0 and 1 at z = 14, its wall one closed cubic B-spline surface
+/// (degree 1 up the wall) whose section is the circle of four cubic Bezier quarter arcs (handles
+/// `k = 4/3 (sqrt 2 - 1)`), `u` once round from the seam at angle 0. The wall is split in two
+/// faces, each with its own copy of the surface: along the ruling `u = 1/2` and along the straight
+/// line from the bottom edge at `u = bottom` to the top edge at `u = top` (each modulo 1: a small
+/// negative value lies just short of the seam). Two planar caps close it. Every section edge is
+/// an exact piece of the wall's bottom or top edge; the near-seam line turns by under a
+/// thousandth of the period, so it lies on the wall to the square of that (under 1e-6 mm).
+fn seam_split_tube_file(bottom: f64, top: f64) -> String {
+    use std::f64::consts::FRAC_PI_2;
+    let (r0, r1, h) = (4.0_f64, 1.0_f64, 14.0_f64);
+    let k = 4.0 / 3.0 * (2.0_f64.sqrt() - 1.0);
+    // One period of the unit section, 13 poles, the last the first.
+    let mut unit: Vec<[f64; 2]> = vec![[1.0, 0.0]];
+    for q in 0..4 {
+        let (a, b) = (q as f64 * FRAC_PI_2, (q + 1) as f64 * FRAC_PI_2);
+        let (p0, p3) = ([a.cos(), a.sin()], [b.cos(), b.sin()]);
+        unit.push([p0[0] - k * a.sin(), p0[1] + k * a.cos()]);
+        unit.push([p3[0] + k * b.sin(), p3[1] - k * b.cos()]);
+        unit.push(p3);
+    }
+    unit[12] = unit[0];
+    // de Casteljau: the part of the cubic Bezier `p` over [0, s].
+    let split = |p: &[P3], s: f64| -> Vec<P3> {
+        let lerp = |a: P3, b: P3| [0, 1, 2].map(|i| a[i] + s * (b[i] - a[i]));
+        let (a, b, c) = (lerp(p[0], p[1]), lerp(p[1], p[2]), lerp(p[2], p[3]));
+        let (d, e) = (lerp(a, b), lerp(b, c));
+        vec![p[0], a, d, lerp(d, e)]
+    };
+    let reversed = |p: Vec<P3>| -> Vec<P3> { p.into_iter().rev().collect() };
+    let mut w = Entities::default();
+    // The section at height z, split at u = 1/2 and at `at`: (vertex at 1/2, its point, vertex
+    // at `at`, its point, the edge from 1/2 round to `at`, the edge from `at` round to 1/2).
+    let section = |w: &mut Entities, r: f64, z: f64, at: f64| {
+        let pts: Vec<P3> = unit.iter().map(|p| [r * p[0], r * p[1], z]).collect();
+        let (first, last) = (&pts[0..4], &pts[9..13]);
+        let (end, upper, lower): (P3, (Vec<P3>, Vec<f64>), (Vec<P3>, Vec<f64>)) = if at < 0.0 {
+            let s = 1.0 + 4.0 * at;
+            let piece = split(last, s);
+            let rest = reversed(split(&reversed(last.to_vec()), 1.0 - s));
+            (
+                piece[3],
+                ([&pts[6..10], &piece[1..]].concat(), vec![0.5, 0.5, 0.5, 0.5, 0.75, 0.75, 0.75, 1.0 + at, 1.0 + at, 1.0 + at, 1.0 + at]),
+                ([&rest[..], &pts[1..7]].concat(), vec![at, at, at, at, 0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 0.5, 0.5, 0.5, 0.5]),
+            )
+        } else if at > 0.0 {
+            let s = 4.0 * at;
+            let piece = split(first, s);
+            let rest = reversed(split(&reversed(first.to_vec()), 1.0 - s));
+            (
+                piece[3],
+                (
+                    [&pts[6..13], &piece[1..]].concat(),
+                    vec![0.5, 0.5, 0.5, 0.5, 0.75, 0.75, 0.75, 1.0, 1.0, 1.0, 1.0 + at, 1.0 + at, 1.0 + at, 1.0 + at],
+                ),
+                ([&rest[..], &pts[4..7]].concat(), vec![at, at, at, at, 0.25, 0.25, 0.25, 0.5, 0.5, 0.5, 0.5]),
+            )
+        } else {
+            (
+                pts[0],
+                (pts[6..13].to_vec(), vec![0.5, 0.5, 0.5, 0.5, 0.75, 0.75, 0.75, 1.0, 1.0, 1.0, 1.0]),
+                (pts[0..7].to_vec(), vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 0.5, 0.5, 0.5, 0.5]),
+            )
+        };
+        let (v_half, v_end) = (w.vertex(pts[6]), w.vertex(end));
+        let up = spline_curve(w, &upper.0, &upper.1);
+        let low = spline_curve(w, &lower.0, &lower.1);
+        let e_up = w.add(format!("EDGE_CURVE('',#{v_half},#{v_end},#{up},.T.)"));
+        let e_low = w.add(format!("EDGE_CURVE('',#{v_end},#{v_half},#{low},.T.)"));
+        (v_half, pts[6], v_end, end, e_up, e_low)
+    };
+    let (v_bh, b_half, v_bs, b_seam, e_bot_hi, e_bot_lo) = section(&mut w, r0, 0.0, bottom);
+    let (v_th, t_half, v_ts, t_seam, e_top_hi, e_top_lo) = section(&mut w, r1, h, top);
+    let line = |w: &mut Entities, from: usize, a: P3, to: usize, b: P3| {
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let p = w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", a[0], a[1], a[2]));
+        let dir = w.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0] / l, d[1] / l, d[2] / l));
+        let v = w.add(format!("VECTOR('',#{dir},{l:?})"));
+        let c = w.add(format!("LINE('',#{p},#{v})"));
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"))
+    };
+    let e_half = line(&mut w, v_bh, b_half, v_th, t_half);
+    let e_seam = line(&mut w, v_bs, b_seam, v_ts, t_seam);
+    let wall = |w: &mut Entities| {
+        let rows: Vec<String> = unit
+            .iter()
+            .map(|p| {
+                let a = w.add(format!("CARTESIAN_POINT('',({:?},{:?},0.0))", r0 * p[0], r0 * p[1]));
+                let b = w.add(format!("CARTESIAN_POINT('',({:?},{:?},{h:?}))", r1 * p[0], r1 * p[1]));
+                format!("(#{a},#{b})")
+            })
+            .collect();
+        w.add(format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',3,1,({}),.UNSPECIFIED.,.T.,.F.,.F.,(4,3,3,3,4),(2,2),(0.0,0.25,0.5,0.75,1.0),(0.0,1.0),.UNSPECIFIED.)",
+            rows.join(",")
+        ))
+    };
+    // The wall's normal points out, so both faces use it as it is, their loops counter-clockwise
+    // in (u, v).
+    let s_lo = wall(&mut w);
+    let face_lo = w.face(&[(e_bot_lo, true), (e_half, true), (e_top_lo, false), (e_seam, false)], s_lo);
+    let s_hi = wall(&mut w);
+    let face_hi = w.face(&[(e_bot_hi, true), (e_seam, true), (e_top_hi, false), (e_half, false)], s_hi);
+    let bottom_axis = w.axis([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let bottom_plane = w.add(format!("PLANE('',#{bottom_axis})"));
+    let bottom_cap = w.face(&[(e_bot_hi, false), (e_bot_lo, false)], bottom_plane);
+    let top_axis = w.axis([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let top_plane = w.add(format!("PLANE('',#{top_axis})"));
+    let top_cap = w.face(&[(e_top_lo, true), (e_top_hi, true)], top_plane);
+    // The file states a distance accuracy of 1e-5 mm.
+    w.solid(&[face_lo, face_hi, bottom_cap, top_cap]).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-5)")
+}
+
+/// The volume of [`seam_split_tube_file`]'s tube: each section is the unit four-arc Bezier circle
+/// scaled by r(z); one unit quarter arc from (1, 0) to (0, 1), poles (1, k) and (k, 1), encloses
+/// `1/2 + 3k/5 - 3k²/20` with the two radii (Green's theorem on the cubic), so the unit section's
+/// area is `A = 2 + 12k/5 - 3k²/5`, and r linear in z from 4 to 1 over 14 gives
+/// `V = 14 A (16 + 4 + 1) / 3 = 98 A`.
+fn seam_split_tube_volume() -> f64 {
+    let k = 4.0 / 3.0 * (2.0_f64.sqrt() - 1.0);
+    98.0 * (2.0 + 12.0 * k / 5.0 - 3.0 * k * k / 5.0)
+}
+
+/// A closed B-spline tube split along a line that sits on the surface's seam at one end and
+/// drifts a little off it (short of it) towards the other came in as a closed body of more than
+/// three times its volume (1024.6 mm³ for 307.96), with only a note that its seams were not
+/// completed: the seam completion's pieces ended a period apart at the vertex on the seam, the
+/// body kept its trims as lifted, and the face across the seam lay half a period past its
+/// surface's range, measured on the surface's continuation there. Split a millionth of the
+/// period inside the seam, the completion left a trim crossing the base period and the face was
+/// left out. Every split now imports as the closed tube of the formula volume, both wall faces
+/// kept; one already right (1e-4 of the period inside the seam at both ends) stays so.
+#[test]
+fn a_closed_spline_tube_split_on_or_near_its_seam_imports_closed_at_its_volume() {
+    let expected = seam_split_tube_volume();
+    assert!(rel(expected, 307.962_288_600_337_7) < 1e-12, "{expected}");
+    for (bottom, top) in [
+        (0.0, -1e-4),
+        (-1e-4, 0.0),
+        (0.0, -1e-3),
+        (0.0, -1e-6),
+        (-1e-6, 0.0),
+        (0.0, 1e-6),
+        (1e-6, 0.0),
+        (0.0, 1e-4),
+        (-1e-6, -1e-6),
+        (1e-6, 1e-6),
+        (-1e-4, -1e-4),
+        (0.0, 0.0),
+    ] {
+        let imported = step_import(&seam_split_tube_file(bottom, top)).unwrap();
+        assert_eq!(imported.bodies.len(), 1, "{bottom} {top}: {:?}", imported.warnings);
+        let body = &imported.bodies[0];
+        assert!(body.closed && body.refused.is_none(), "{bottom} {top}: {:?}", imported.warnings);
+        // Both wall faces kept: four faces, or five where the seam completion cuts one at the seam.
+        assert!((4..=5).contains(&body.face_origin.len()), "{bottom} {top}: {:?}", imported.warnings);
+        assert!(!imported.warnings.iter().any(|w| w.contains("left out")), "{bottom} {top}: {:?}", imported.warnings);
+        let volume = measure(&body.body).unwrap().volume;
+        assert!(rel(volume, expected) < 1e-6, "{bottom} {top}: {volume} against {expected}: {:?}", imported.warnings);
+        assert_face_domains_hold_their_trims(&body.body);
+    }
+}
