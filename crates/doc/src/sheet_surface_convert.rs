@@ -2971,6 +2971,7 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
     // How far along its anchors, as the body has them, each bend cut at a corner now runs.
     let mut spans: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
     let (mut gone, mut cut, mut given_up) = (Vec::new(), Vec::<(usize, Vec2)>::new(), 0.0);
+    let mut used: BTreeSet<(usize, bool)> = BTreeSet::new();
     for (x, first) in bends.iter().enumerate() {
         for second in bends.iter().skip(x + 1) {
             let (j1, p, on1, side1, w1, an1, wside1, bend1) = first;
@@ -2978,23 +2979,23 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
             if j1 == j2 || p != q || w1 == w2 || w1 == p || w2 == p {
                 continue;
             }
-            // The ends of the two lines that are one point: the corner, and each line's far end.
-            let ends = |an: &Anchor, len: f64| [(an.origin, an.origin + an.dir * len, false), (an.origin + an.dir * len, an.origin, true)];
-            let shared = ends(on1, bend1.length).into_iter().find_map(|(c1, far1, end1)| {
-                ends(on2, bend2.length).into_iter().find(|(c2, ..)| c1.dist(*c2) <= tol * 100.0).map(|(_, far2, end2)| (c1, far1, end1, far2, end2))
-            });
-            let Some((corner, far1, end1, far2, end2)) = shared else { continue };
-            if cut.iter().any(|(panel, at)| panel == p && at.dist(corner) <= tol * 100.0) {
+            let Some(panel) = model.panels.get(*p) else { continue };
+            let found = solidcraft_feature_sheet_metal::flat::opening_corner_slit(
+                &panel.region.outer,
+                &panel.region.holes,
+                (on1, bend1),
+                (on2, bend2),
+                t,
+                k,
+                gap,
+                tol * 100.0,
+            );
+            let Some((corner, slit, end1, end2)) = found else { continue };
+            // Each bend's end lies at one corner: one already cut (three walls meeting there) is cut once.
+            if used.contains(&(*j1, end1)) || used.contains(&(*j2, end2)) {
                 continue;
             }
-            let Some(region) = model.panels.get(*p).map(|panel| panel.region.clone()) else { continue };
-            let spread = [bend1, bend2].iter().map(|b| b.allowance(t, k) - 2.0 * b.setback(t)).fold(0.0, f64::max);
-            let depth = bend1.setback(t).max(bend2.setback(t)) + t;
-            let Some(slit) =
-                solidcraft_feature_sheet_metal::flat::inside_corner_slit(&region.outer, &region.holes, corner, far1, far2, gap, spread, depth)
-            else {
-                continue;
-            };
+            let region = panel.region.clone();
             // The slit, cut from the panel.
             let cutter = Region2 { outer: Loop2::polygon(&slit).ccw(), holes: Vec::new() };
             let origins = panel_origins.get(*p).cloned().unwrap_or_else(|| RegionOrigins::unknown(&region));
@@ -3068,6 +3069,7 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
                     gone.push(r);
                 }
             }
+            used.extend([(*j1, end1), (*j2, end2)]);
             cut.push((*p, corner));
         }
     }

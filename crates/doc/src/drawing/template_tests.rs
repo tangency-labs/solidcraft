@@ -246,7 +246,14 @@ fn a_template_drops_centre_annotations_with_their_views() {
     let edge = ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: Vec::new() };
     let mark = d.allocate_id(&mut ids).unwrap();
     d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0 })]);
-    let point = |name: &str| ModelPoint { body: "Part".into(), origin_feature: 1, edges: vec![name.into()], centre: true, path: Vec::new() };
+    let point = |name: &str| ModelPoint {
+        body: "Part".into(),
+        origin_feature: 1,
+        edges: vec![name.into()],
+        centre: true,
+        end_of_first: false,
+        path: Vec::new(),
+    };
     let line = d.allocate_id(&mut ids).unwrap();
     d.add_centre_lines([Arc::new(CentreLine { id: line, view, a: point("a"), b: point("b"), overshoot_mm: 2.0 })]);
     d.validate().unwrap();
