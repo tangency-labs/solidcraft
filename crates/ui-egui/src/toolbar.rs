@@ -3044,7 +3044,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if app.sketch_notices.focus_shortcut(ctx, app.session.uid, app.view_windows.current_window()) {
         return;
     }
-    if crate::view_windows::is_clean(app) && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    // Insert Design's options panel and configuration picker handle Escape before clean view.
+    if crate::view_windows::is_clean(app)
+        && app.insert_design_options.is_none()
+        && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         let window = app.view_windows.current_window();
         drop(app.run("tab.window.clean", json!({"window": window, "on": false})));
         return;
