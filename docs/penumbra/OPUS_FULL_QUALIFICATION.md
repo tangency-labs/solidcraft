@@ -35,15 +35,25 @@ The only local refusal was a 50-triangle body. A separate exhaustive search
 using the original archive Float64 coordinates, with no camera translation
 or Float32 conversion, found a non-topological contact. Two individual
 candidate pairs were then confirmed in both coordinate representations.
-This finding cannot be dismissed as Float32 conversion alone. Do not repair
-or substitute geometry silently or weaken the contact guard.
+Clipping the first source pair against both triangle planes gives a crossing
+segment approximately **5.784 mm** long. This is not a Float32-only defect.
+Do not repair or substitute geometry silently or weaken the contact guard.
 
-The archive’s stored occurrence transforms do not reconstruct the complete
-current solved placement. Local certificates are intentionally **not**
-claims about shell separation or nested media, camera-relative Float32
-quantization, transparent shadows, native slot/memory limits, or a full Opus
-render. The next geometry gate requires exact solved placements followed by
-inter-body contact and ordered-media tests.
+### Authored placement and the two optical–optical candidate pairs
+
+The checker replayed the saved column-major occurrence paths. All 30 optical
+world AABBs reproduced the native inventory without a mismatch at the
+1e-8 mm gate. Both conservative optical–optical pairs are false alarms for
+surface contact: in shot-relative Float64 and retained Float32, the
+broadphase found no potentially touching triangle pairs.
+The independent solid-angle check sampled three face centroids in each
+direction and found no containment; the largest winding residual was
+1.28e-16. The synthetic check also confirmed the expected inside and outside
+winding on an analytical tetrahedron.
+
+The optical–opaque candidate set, general nested-media support,
+compatibility shadows, optical slot/budget growth and full render acceptance
+remain separate. No runtime scene admission was relaxed.
 
 [Aggregate audit evidence](../../tools/penumbra/evidence/opus-optical-shell-audit.json)
 
@@ -51,6 +61,10 @@ inter-body contact and ordered-media tests.
 python tools/penumbra/prepare_opus_optical_audit.py ORIGINAL.sc INVENTORY.json SAVED_SHOT.json NEW_PRIVATE_DIRECTORY
 cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --synthetic
 cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- NEW_PRIVATE_DIRECTORY
+# Append --world-pairs to preparation to stage verified placement probes.
+# Read private-pairs.json, then run one candidate in both precisions:
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --pair-f32 PRIVATE_A.world32 PRIVATE_B.world32
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --pair-f64 PRIVATE_A.world64 PRIVATE_B.world64
 # Optional exact source witness: --witness PRIVATE_SHELL.tri64
 ```
 

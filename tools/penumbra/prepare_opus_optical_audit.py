@@ -13,7 +13,7 @@ import zipfile
 import numpy as np
 
 
-def mine(design, inventory, shot, out):
+def mine(design, inventory, shot, out, world_pairs=False):
     inputs = (design, inventory, shot)
     def digest(p):
         with p.open("rb") as f:
@@ -36,6 +36,8 @@ def mine(design, inventory, shot, out):
         occurrences = {o["id"]: o for o in doc["occurrences"]}
         assert len(occurrences)==len(doc["occurrences"])
         receipts = []
+        world_bounds = []
+        camera = np.array(authored["setup"]["camera"]["target"], dtype=np.float64)
         for i, binding in enumerate(bindings):
             target = binding["target"]
             # Exact stable identity; never infer by similar shape or duplicate title.
@@ -73,7 +75,42 @@ def mine(design, inventory, shot, out):
                 with (out / f"shell-{i:02}.tri64").open("xb") as f:
                     f.write(b"PENWIT01")
                     f.write(p[ix].astype("<f8").tobytes())
+            if world_pairs:
+                # The archive stores column-major transforms. A row vector
+                # therefore applies child first, then its ancestor matrix.
+                column_major = np.eye(4)
+                parent = 0
+                for oid in target["occurrence_path"]:
+                    occ = occurrences[oid]
+                    assert occ["parent"] == parent
+                    transform = np.array(occ["transform"],dtype=np.float64)
+                    assert transform.shape==(4,4) and np.isfinite(transform).all()
+                    assert np.array_equal(transform[:,3],[0,0,0,1])
+                    basis=transform[:3,:3]
+                    assert np.allclose(basis@basis.T,np.eye(3),atol=1e-9,rtol=0) and np.linalg.det(basis)>0
+                    column_major = transform @ column_major
+                    parent = occ["component"]
+                world = p @ column_major[:3,:3] + column_major[3,:3]
+                actual = np.stack((world[np.unique(ix)].min(axis=0),world[np.unique(ix)].max(axis=0)))
+                native = np.array([r["bounds"]["min"],r["bounds"]["max"]],dtype=np.float64)
+                # Refuse stale or incorrectly interpreted placements. There
+                # is no body-name/AABB-only correspondence fallback.
+                assert np.allclose(actual,native,rtol=0,atol=1e-8), label
+                world_bounds.append((native,float(np.max(np.abs(actual-native)))))
+                for suffix,magic,bits in [("world32","PENCERT1","<f4"),("world64","PENWIT01","<f8")]:
+                    with (out / f"shell-{i:02}.{suffix}").open("xb") as f:
+                        f.write(magic.encode())
+                        f.write((world[ix]-camera).astype(bits).tobytes())
             receipts.append({"local_id":label,"stable_target":target,"triangles":len(ix)})
+    if world_pairs:
+        pairs = []
+        for i,(a,_) in enumerate(world_bounds):
+            for j,(b,_) in enumerate(world_bounds[:i]):
+                if not ((a[0]-b[1]>0.001).any() or (b[0]-a[1]>0.001).any()):
+                    pairs.append([f"shell-{j:02}",f"shell-{i:02}"])
+        (out/"private-pairs.json").write_text(json.dumps(pairs)+"\n")
+        print(json.dumps({"world_bounds_verified":len(world_bounds),
+                          "max_world_aabb_error_mm":max(e for _,e in world_bounds),"conservative_optical_pairs":len(pairs)}))
     assert before == [digest(p) for p in inputs]
     (out/"private-manifest.json").write_text(json.dumps(receipts,indent=2)+"\n")
     print(json.dumps({"shells":len(receipts),"authored_counts_match_native_inventory":True,
@@ -83,5 +120,6 @@ def mine(design, inventory, shot, out):
 if __name__ == "__main__":
     p=argparse.ArgumentParser(description=__doc__)
     for n in ("design","inventory","shot","new_output_directory"):p.add_argument(n,type=Path)
+    p.add_argument("--world-pairs",action="store_true")
     a=p.parse_args()
-    mine(a.design,a.inventory,a.shot,a.new_output_directory)
+    mine(a.design,a.inventory,a.shot,a.new_output_directory,a.world_pairs)

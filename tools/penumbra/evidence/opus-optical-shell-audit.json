@@ -27,5 +27,65 @@
   "closed_mesh_unit_tests_passed": 11,
   "original_inputs_unchanged": true,
   "production_limits_unchanged": true,
-  "render_launched": false
+  "render_launched": false,
+  "source_F64_clipped_crossing_length_mm": 5.783806863233,
+  "paired_world_diagnostics": {
+    "world_bounds_verified": 30,
+    "max_world_aabb_error_mm": 0.0,
+    "conservative_optical_pairs": 2,
+    "observable_pairs": [
+      [
+        {
+          "precision": "f32",
+          "triangles": [
+            89600,
+            2352
+          ],
+          "index_visits": 179200,
+          "triangle_pairs_after_bounds": 0,
+          "surface_contact": false,
+          "three_face_centroid_winding_witness_both_directions": "outside",
+          "max_winding_residual": 6.815535944612915e-17
+        },
+        {
+          "precision": "f64",
+          "triangles": [
+            89600,
+            2352
+          ],
+          "index_visits": 179200,
+          "triangle_pairs_after_bounds": 0,
+          "surface_contact": false,
+          "three_face_centroid_winding_witness_both_directions": "outside",
+          "max_winding_residual": 1.2719975496098262e-16
+        }
+      ],
+      [
+        {
+          "precision": "f32",
+          "triangles": [
+            89600,
+            5880
+          ],
+          "index_visits": 179200,
+          "triangle_pairs_after_bounds": 0,
+          "surface_contact": false,
+          "three_face_centroid_winding_witness_both_directions": "outside",
+          "max_winding_residual": 7.857397533842187e-17
+        },
+        {
+          "precision": "f64",
+          "triangles": [
+            89600,
+            5880
+          ],
+          "index_visits": 179200,
+          "triangle_pairs_after_bounds": 0,
+          "surface_contact": false,
+          "three_face_centroid_winding_witness_both_directions": "outside",
+          "max_winding_residual": 6.484039432021075e-17
+        }
+      ]
+    ]
+  }
 }
