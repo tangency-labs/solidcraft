@@ -23,6 +23,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use crate::blend::fillet_section::interval::{round_down, round_up};
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::query::QueryFailure;
 use crate::geom::certified::above;
@@ -340,6 +341,84 @@ pub fn measurable(k: &Kernel, surf: &Surface) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// A certified lower bound in the parameters used by a surface-point solve.
+/// Curve-bounded wrappers evaluate their basis at the same parameters. A STEP
+/// wrapper does so only for kinds whose STEP evaluation is their native evaluation;
+/// the other parameter maps are not inferred. An unsupported or unproved domain
+/// returns `None`, which must not authorize dropping a candidate.
+///
+/// Planes use their full affine point set, so unbounded/extrapolated domains are
+/// covered too. Every other supported case uses the existing finite-patch bound.
+///
+/// # Errors
+///
+/// Cancellation, missing dependencies and preparation failures during certification.
+pub fn surface_solve_distance_lower_bound(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    point: Point3,
+    want: f64,
+) -> Result<Option<f64>> {
+    let mut surface = surface;
+    for _ in 0..crate::surface::surface::p2::MAX_GEOMETRY_NESTING {
+        surface = match surface.kind() {
+            SurfaceKind::CurveBounded(boundary) => boundary.basis(),
+            SurfaceKind::Step(step) => {
+                let Some(base) = step.surface() else {
+                    return Ok(None);
+                };
+                if matches!(
+                    base.geometry().kind(),
+                    SurfaceKind::Cone(_)
+                        | SurfaceKind::Sphere(_)
+                        | SurfaceKind::Torus(_)
+                        | SurfaceKind::SurfOfRevolution(_)
+                        | SurfaceKind::SurfOfExtrusion(_)
+                ) {
+                    return Ok(None);
+                }
+                base
+            }
+            SurfaceKind::Plane(plane) => return Ok(plane_distance_lower_bound(plane, point)),
+            _ => {
+                return crate::error::native_failure(surface_distance_lower_bound(
+                    k,
+                    surface,
+                    Some(domain),
+                    point,
+                    want,
+                ))
+            }
+        };
+    }
+    Ok(None)
+}
+
+/// The distance to the whole affine plane is a lower bound for any of its domains.
+/// For its axes x,y and origin o the exact bound is |(p-o).(x cross y)|/|x cross y|.
+/// The difference, cross and dot round by at most gamma_10 * 6 S X Y;
+/// the denominator is bounded above by its rounded length plus cross-product error.
+/// `None` when the axes are not proved independent or the bound is not finite.
+#[must_use]
+pub fn plane_distance_lower_bound(plane: &crate::surface::plane::Plane, p: Point3) -> Option<f64> {
+    let at = plane.position();
+    let (o, x, y) = (at.origin(), at.x_axis(), at.y_axis());
+    let (xs, ys) = (x.max_dimension(), y.max_dimension());
+    let size = 2.0 * p.max_dimension().max(o.max_dimension());
+    let n = x.cross(y);
+    let n_err = gamma(2) * 2.0 * xs * ys * 3.0_f64.sqrt();
+    let n_lo = n.length() * (1.0 - gamma(4)) - n_err;
+    if n_lo.is_nan() || n_lo <= 0.0 {
+        return None;
+    }
+    let n_hi = round_up(n.length() * (1.0 + gamma(4)) + n_err);
+    let dot = (p - o).dot(n).abs();
+    let err = gamma(10) * 6.0 * size * xs * ys;
+    let lo = round_down(round_down(dot - err) / n_hi * (1.0 - gamma(1)));
+    lo.is_finite().then_some(lo.max(0.0))
 }
 
 /// A certified lower bound of the distance from `p` to `surf` over `uv_box` (its NURB
