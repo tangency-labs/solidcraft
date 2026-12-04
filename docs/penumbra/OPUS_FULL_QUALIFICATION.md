@@ -330,6 +330,38 @@ the opaque BRDF in glass, or render all of Opus.
 [Aggregate native evidence](../../tools/penumbra/evidence/optical-contact-absorber-native.json).
 Run `cargo run -p solidcraft-gpu --example penumbra_absorbing_contact -- NEW_OUTPUT_DIRECTORY`.
 
+### Native reflecting and conducting contact controls
+
+Two hidden controls extend the certified aligned boxes with specular
+reflection: prescribed RGB power reflectance, and a synthetic conductor
+with explicit absolute complex index in three channels. At an opaque hit
+inside glass, the reflected path stays in the incident medium, absorbing
+on both the incident and return legs. A certified bonded hit is a direct
+glass-to-opaque event. The conductor uses the index relative to the glass
+on internal hits and relative to air on external hits, based on the
+[Fresnel equations for conductors](https://pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission#TheFresnelEquationsforConductors).
+This is not a reconstruction of Opus metals from their existing colors.
+
+Radeon and software Vulkan each completed 19 images, with nine energy
+reference cases per backend. The independent solver uses complex amplitudes
+and an analytic return-path sum. Fixed reflectance matched within 0.0000006;
+complex-index oblique center samples matched within 0.000005. At glass IOR
+1.48 the sampled frame means matched the analytic multi-return reference
+within 0.000065. Enclosed and bonded contacts preserved coverage, and
+reverse capture order was byte identical on each backend. Sixty-eight
+archived controls were byte identical, including the 29 original glass
+bodies rendered together without opaque contacts. General intersections,
+rough materials and finite-source lighting remain unqualified.
+
+![Native ideal and conductor reflections, synthetic contact controls](gallery/optical-contact-reflection-native.png)
+
+[Contact reflection evidence](../../tools/penumbra/evidence/optical-contact-reflection-native.json).
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_reflecting_contact -- NEW_OUTPUT_DIRECTORY
+python tools/penumbra/checks/check_contact_reflectance.py NEW_OUTPUT_DIRECTORY
+```
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

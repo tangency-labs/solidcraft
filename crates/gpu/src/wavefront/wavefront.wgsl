@@ -209,27 +209,59 @@ fn triangle_hit(t: Triangle,o: vec3<f32>,d: vec3<f32>,end: f32) -> f32 {
 }
 struct Hit { distance: f32, index:u32, error:u32 };
 const IDEAL_ABSORBER: u32 = 0xfffffffdu;
-fn inside_absorber_entry(slot:u32,o:vec3<f32>,d:vec3<f32>,exit:f32)->Hit {
+const IDEAL_REFLECTOR_BASE: u32 = 0xfffffff0u;
+fn inside_ideal_contact_entry(slot:u32,o:vec3<f32>,d:vec3<f32>,exit:f32)->Hit {
     let lo=camera.optical[slot].planes[0];
     let hi=camera.optical[slot].planes[1].xyz;
     let miss=Hit(exit,MISS,0u);
-    if camera.optical[slot].hi.w!=0.0 || lo.w!=1.0 {return miss;}
+    if camera.optical[slot].hi.w!=0.0 || lo.w<1.0 {return miss;}
     var near=-FAR;
     var far=FAR;
+    var entry_face=0u;
     for (var k=0u;k<3u;k++) {
         if abs(d[k])<1.0e-12 {
             if o[k]<=lo[k] || o[k]>=hi[k] {return miss;}
         } else {
             let a=(lo[k]-o[k])/d[k];
             let b=(hi[k]-o[k])/d[k];
-            near=max(near,min(a,b));
+            let entry=min(a,b);
+            if entry>near {
+                near=entry;
+                entry_face=2u*k+u32(d[k]<0.0);
+            }
             far=min(far,max(a,b));
         }
     }
     // A certified bonded backing shares identical packed plane coordinates,
     // so the repeated slab arithmetic gives the same distance at the tie.
-    if near>=0.0 && near<far && near<=exit {return Hit(near,IDEAL_ABSORBER,0u);}
+    if near>=0.0 && near<far && near<=exit {
+        return Hit(near,select(IDEAL_ABSORBER,IDEAL_REFLECTOR_BASE+entry_face,lo.w>=2.0),0u);
+    }
     return miss;
+}
+// Unpolarized conductor power reflectance using the relative complex
+// index. Use the normal component sqrt(m*m - sin_i^2), algebraically
+// equivalent to complex Snell + the two Fresnel amplitude equations.
+fn contact_fresnel(cos_i:f32,eta:f32,k:f32)->f32 {
+    let c=clamp(cos_i,0.0,1.0);
+    let z=vec2(eta*eta-k*k,2.0*eta*k);
+    let x=z.x-(1.0-c*c);
+    let r=length(vec2(x,z.y));
+    let large=sqrt(0.5*(r+abs(x)));
+    let small=0.5*z.y/large;
+    let gamma=select(vec2(small,large),vec2(large,small),x>=0.0);
+    let v=vec2(c,0.0)-gamma;
+    let w=vec2(c,0.0)+gamma;
+    let u=z*c-gamma;
+    let t=z*c+gamma;
+    return clamp(0.5*(dot(v,v)/dot(w,w)+dot(u,u)/dot(t,t)),0.0,1.0);
+}
+fn contact_reflectance(cos_i:f32,incident_ior:f32)->vec3<f32> {
+    let a=camera.optical[0].planes[2].xyz;
+    if camera.optical[0].planes[0].w==2.0 {return a;}
+    let n=a/incident_ior;
+    let k=camera.optical[0].planes[3].xyz/incident_ior;
+    return vec3(contact_fresnel(cos_i,n.x,k.x),contact_fresnel(cos_i,n.y,k.y),contact_fresnel(cos_i,n.z,k.z));
 }
 // Convex slab clipping for an explicit, certified five-plane prism.
 fn prism_boundary(o:vec3<f32>,d:vec3<f32>,end:f32,inside:bool,slot:u32)->Hit {
@@ -335,8 +367,8 @@ fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, 
         if hit.index!=MISS {
             result=hit;
             if medium>0.0 {
-                let absorber=inside_absorber_entry(slot,o,d,result.distance);
-                if absorber.index==IDEAL_ABSORBER {result=absorber;}
+                let contact=inside_ideal_contact_entry(slot,o,d,result.distance);
+                if contact.index!=MISS {result=contact;}
             }
             if any {return result;}
         }
@@ -952,6 +984,27 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w),ray.weight.w);
         rays[i]=ray;return;
     }
+    if ray.state.y>=IDEAL_REFLECTOR_BASE && ray.state.y<IDEAL_REFLECTOR_BASE+6u {
+        if ray.medium.w==0.0 || ray.value.w==0.0 || camera.optical[0].planes[0].w<2.0 {
+            ray.state.w|=16u;rays[i]=ray;return;
+        }
+        let face=ray.state.y-IDEAL_REFLECTOR_BASE;
+        let axis=face/2u;
+        let high=(face&1u)!=0u;
+        var origin=ray.hit.xyz;
+        origin[axis]=select(camera.optical[0].planes[0][axis],camera.optical[0].planes[1][axis],high);
+        var reflected=ray.d.xyz;
+        reflected[axis]=-reflected[axis];
+        ray.o=vec4(origin,ray.o.w);
+        ray.d=vec4(reflected,1.0);
+        // Reflection does not exit the dielectric. Beer attenuation must
+        // account for this leg as well as the separate reflected leg.
+        ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w)
+            *contact_reflectance(abs(reflected[axis]),camera.optical[0].attenuation_ior.w),ray.weight.w);
+        let q=atomicAdd(&outgoing.size,1u);
+        if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
+        rays[i]=ray;return;
+    }
     let analytic_hit=ray.state.y>=GLASS_SIDE_BASE;
     // Do not dereference a reserved hit ID. A certified box uses the uniform;
     // the triangulated compatibility lane is restricted to standalone probes.
@@ -1075,6 +1128,22 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let unflipped=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
     let back=dot(unflipped,ray.d.xyz)>0.0;
     let ng=select(unflipped,-unflipped,back);
+    if t.color.w <= -2.0 {
+        if camera.optical[0].planes[0].w<2.0 {ray.state.w|=16u;rays[i]=ray;return;}
+        let abs_n=abs(ng);
+        let xy=select(0u,1u,abs_n.y>abs_n.x);
+        let axis=select(xy,2u,abs_n.z>abs_n[xy]);
+        var origin=ray.hit.xyz;
+        origin[axis]=t.a[axis];
+        var reflected=ray.d.xyz;
+        reflected[axis]=-reflected[axis];
+        ray.o=vec4(origin,ray.o.w);
+        ray.d=vec4(reflected,1.0);
+        ray.weight=vec4(ray.weight.xyz*contact_reflectance(abs(reflected[axis]),1.0),ray.weight.w);
+        let q=atomicAdd(&outgoing.size,1u);
+        if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
+        rays[i]=ray;return;
+    }
     var n=ng;
     var use_normals=dot(t.na.xyz,t.na.xyz)>0.0;
     if use_normals {

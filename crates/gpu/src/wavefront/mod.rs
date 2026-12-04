@@ -193,6 +193,24 @@ pub fn absorbing_contact_benchmark_host() -> Result<ImageHost> {
     }))
 }
 
+/// Native control for a passive ideal mirror with known RGB power reflectance.
+#[doc(hidden)]
+pub fn reflecting_contact_benchmark_host() -> Result<ImageHost> {
+    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    ImageHost::with_executor(Arc::new(Executor {
+        gpu, caustic: None, workload: Workload::ReflectingContact, brush: Vec::new(), layout: None,
+    }))
+}
+
+/// Control conductor with explicit synthetic RGB n/k, not a catalog finish.
+#[doc(hidden)]
+pub fn conducting_contact_benchmark_host() -> Result<ImageHost> {
+    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    ImageHost::with_executor(Arc::new(Executor {
+        gpu, caustic: None, workload: Workload::ConductingContact, brush: Vec::new(), layout: None,
+    }))
+}
+
 /// One certified closed mesh carrying polished C/d/F band dispersion.
 #[doc(hidden)]
 pub fn dispersive_closed_mesh_benchmark_host() -> Result<ImageHost> {
@@ -380,6 +398,8 @@ enum Workload {
     ExtendedOpticalPlacement,
     CombinedOpticalPlacement,
     AbsorbingContact,
+    ReflectingContact,
+    ConductingContact,
     CompatibilityShadows,
     MixedAuthoredGlass,
     MixedAuthoredQuality,
@@ -390,7 +410,7 @@ impl Workload {
         match self {
             Self::Standard => LIMIT_TRIANGLES,
             Self::ManyPolishedOptics => 8192,
-            Self::AbsorbingContact => 24,
+            Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact => 24,
             Self::CombinedOpticalPlacement => 208_000,
             Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
             Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
@@ -413,7 +433,7 @@ impl Workload {
         match self {
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => textured::AtlasPolicy::ExtendedAuthored,
             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
-            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
+            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
         }
     }
 
@@ -423,6 +443,19 @@ impl Workload {
 
     fn wide_glass(self) -> bool {
         self.enlarged_meshes() || self.mixed_authored()
+    }
+
+    fn ideal_contact(self) -> bool {
+        matches!(self, Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact)
+    }
+
+    fn ideal_contact_mode(self) -> u8 {
+        match self {
+            Self::AbsorbingContact => 1,
+            Self::ReflectingContact => 2,
+            Self::ConductingContact => 3,
+            _ => 0,
+        }
     }
 
     fn exact_mesh_separation(self) -> bool {
@@ -820,7 +853,8 @@ struct OpticalVolume {
     lo: V3,
     hi: V3,
     prism_planes: Option<[[f32; 4]; 5]>,
-    ideal_absorber: Option<[V3; 2]>,
+    ideal_opaque_box: Option<[V3; 2]>,
+    ideal_contact_mode: u8,
     mesh: bool,
     straight_shadow: bool,
     authored_large: bool,
@@ -830,7 +864,7 @@ struct OpticalVolume {
 const NORMAL_OPTICAL_VOLUME_CAP: usize = 4;
 const OPTICAL_VOLUME_CAP: usize = 32;
 // Each slot gets six IDs in the analytic-hit range, below the emitter and miss IDs.
-const _: () = assert!(0xffff_ff00_u32 + 6 * OPTICAL_VOLUME_CAP as u32 <= 0xffff_fffd_u32);
+const _: () = assert!(0xffff_ff00_u32 + 6 * OPTICAL_VOLUME_CAP as u32 <= 0xffff_fff0_u32);
 fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<Vec<OpticalVolume>> {
     if !scene.has_transmission() {
         return Ok(Vec::new());
@@ -919,7 +953,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         let other_hi = bounded(other_bounds.max - target)?;
         let exact_mesh_gate = workload.exact_mesh_separation() && mesh
             && (other.transmission.is_none() || other.mesh.triangles.len() >= 13);
-        let absorber_gate = workload == Workload::AbsorbingContact && other.transmission.is_none();
+        let absorber_gate = workload.ideal_contact() && other.transmission.is_none();
         if !exact_mesh_gate && !absorber_gate && !(0..3).any(|k| other_lo[k] - hi[k] > 0.001 || lo[k] - other_hi[k] > 0.001) {
             return Err(scene_error("experimental smooth glass rejects touching or overlapping body bounds"));
         }
@@ -934,7 +968,8 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         lo,
         hi,
         prism_planes: None,
-        ideal_absorber: None,
+        ideal_opaque_box: None,
+        ideal_contact_mode: 0,
         mesh,
         straight_shadow: dielectric.shadow_transmission(),
         authored_large,
@@ -1088,8 +1123,8 @@ fn lower_scene_profile(
     Ok(triangles)
 }
 
-fn certify_ideal_absorber(scene:&ProductScene, geometry:&mut [Triangle],
-    glass:&mut [OpticalVolume], origin:Vec3)->Result<()> {
+fn certify_ideal_contact(scene:&ProductScene, geometry:&mut [Triangle],
+    glass:&mut [OpticalVolume], origin:Vec3, mode:u8)->Result<()> {
     let [g] = glass else { return Err(scene_error("Penumbra absorber fixture needs one glass box")); };
     if scene.meshes.len()==1 { return Ok(()); } // no-absorber control
     let idx=1-g.body;
@@ -1110,9 +1145,10 @@ fn certify_ideal_absorber(scene:&ProductScene, geometry:&mut [Triangle],
     if !enclosed && !bonded {
         return Err(scene_error("Penumbra absorber requires strict enclosure or one exact inset bonded face"));
     }
-    g.ideal_absorber=Some([lo,hi]);
+    g.ideal_opaque_box=Some([lo,hi]);
+    g.ideal_contact_mode=mode;
     for t in geometry.iter_mut().filter(|t|t.occurrence==occurrence) {
-        t.color[3]=-1.0; // the paired, certified analytic hit owns interior traversal
+        t.color[3]=-f32::from(mode); // only the paired analytic box owns interior hits
     }
     Ok(())
 }
@@ -1266,10 +1302,23 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
         let [r, g_ext, blue, ior] = g.map_or([0.0; 4], |g| g.attenuation_ior);
         vec4(&mut b, [r, g_ext, blue], ior);
         let mut planes = g.and_then(|g| g.prism_planes).unwrap_or([[0.0; 4]; 5]);
-        if let Some([lo,hi]) = g.and_then(|g| g.ideal_absorber) {
-            // Box-only descriptor; prism plane interpretation is unchanged.
-            planes[0]=[lo[0],lo[1],lo[2],1.0];
-            planes[1]=[hi[0],hi[1],hi[2],0.0];
+        if let Some(g) = g {
+            if let Some([lo,hi])=g.ideal_opaque_box {
+                // Box-only descriptor; prism plane interpretation is unchanged.
+                planes[0]=[lo[0],lo[1],lo[2],f32::from(g.ideal_contact_mode)];
+                planes[1]=[hi[0],hi[1],hi[2],0.0];
+                match g.ideal_contact_mode {
+                    // Prescribed passive power fractions.
+                    2 => planes[2]=[0.25,0.5,0.75,0.0],
+                    // Explicit synthetic absolute complex indices n+i*k, not
+                    // a reconstruction from a material's existing RGB F0.
+                    3 => {
+                        planes[2]=[0.20,0.82,1.35,0.0];
+                        planes[3]=[3.1,2.4,1.9,0.0];
+                    }
+                    _ => {}
+                }
+            }
         }
         for [x, y, z, offset] in planes {
             vec4(&mut b, [x, y, z], offset);
@@ -1402,7 +1451,7 @@ impl ImageExecutor for Executor {
             return Err(JobError::new(ErrorCode::LimitExceeded,
                 "Penumbra optical-array fixture requires at most 64 total bodies, 131072 pixels, 48 samples, 12 bounces and no maps or HDRI"));
         }
-        if self.workload == Workload::AbsorbingContact {
+        if self.workload.ideal_contact() {
             if pixels > BENCHMARK_MAX_PIXELS || o.samples>BENCHMARK_MAX_SAMPLES || o.max_depth>BENCHMARK_MAX_DEPTH
                 || scene.meshes.len()>2 || request.textures.is_some() || request.environment.is_some() || o.aging.active()
                 || o.lighting.is_some_and(|l| !l.punctual_lights.is_empty() || l.area_lights.iter().next().is_some()
@@ -1537,8 +1586,8 @@ impl ImageExecutor for Executor {
         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
             &mut glass, cancel, self.workload.recover_opaque_triangle())?;
-        if self.workload == Workload::AbsorbingContact {
-            certify_ideal_absorber(scene, &mut geometry, &mut glass, request.camera.target)?;
+        if self.workload.ideal_contact() {
+            certify_ideal_contact(scene, &mut geometry, &mut glass, request.camera.target, self.workload.ideal_contact_mode())?;
         }
         if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
@@ -1555,8 +1604,8 @@ impl ImageExecutor for Executor {
         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
             &mut glass, &cancel, self.workload.recover_opaque_triangle())?;
-        if self.workload == Workload::AbsorbingContact {
-            certify_ideal_absorber(&scene, &mut geometry, &mut glass, request.camera.target)?;
+        if self.workload.ideal_contact() {
+            certify_ideal_contact(&scene, &mut geometry, &mut glass, request.camera.target, self.workload.ideal_contact_mode())?;
         }
         if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), &cancel)?;
