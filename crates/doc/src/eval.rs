@@ -26657,6 +26657,10 @@ fn world_state_placed(
     for s in &st.sketches {
         sketches_by_comp.entry(comp_of_feature(s.feature)).or_default().push(s);
     }
+    let mut surface_sketches_by_comp: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
+    for s in &st.surface_sketches {
+        surface_sketches_by_comp.entry(comp_of_feature(s.feature)).or_default().push(s);
+    }
     let mut construct_by_comp: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
     for c in &st.construct {
         construct_by_comp.entry(comp_of_feature(c.feature)).or_default().push(c);
@@ -26755,6 +26759,31 @@ fn world_state_placed(
                 }
                 out.sketches.push(Arc::new(s2));
             }
+            // A sketch on a curved face follows its component like a planar sketch, once at its
+            // first placement: its lifted curves move with the body they are drawn on, and its
+            // saved reference keeps pointing at that body's place (the first placement keeps the
+            // body's own name).
+            for s in surface_sketches_by_comp.get(&comp).into_iter().flatten().copied() {
+                let Some(body) = st.body(&s.surface.target.body) else {
+                    // The attached body is gone: the sketch keeps its place.
+                    out.surface_sketches.push(s.clone());
+                    continue;
+                };
+                let bm = body_matrix(body, &m);
+                if crate::is_identity(&bm) {
+                    out.surface_sketches.push(s.clone());
+                    continue;
+                }
+                let mut s2 = SolvedSurfaceSketch::clone(s);
+                for line in &mut s2.lines {
+                    for point in line {
+                        let placed = crate::apply_point(&bm, Vec3::new(point[0], point[1], point[2]));
+                        *point = [placed.x, placed.y, placed.z];
+                    }
+                }
+                s2.surface.target.point = crate::apply_point(&bm, s2.surface.target.point);
+                out.surface_sketches.push(Arc::new(s2));
+            }
             // The component's construction planes, axes and points where it is placed: once the
             // design has a component the root's constructions are built in this state
             // (`construction_state`), and one built on another finds it here by name.
@@ -26771,6 +26800,13 @@ fn world_state_placed(
             t2.axis_point = crate::apply_point(&frame, t.axis_point);
             t2.axis = crate::apply_vector(&frame, *t.axis).unit().ok_or_else(|| DocError::Invalid("a thread's axis cannot be placed".into()))?;
             out.threads.push(t2);
+        }
+    }
+    // A sketch on a curved face whose component has no placement keeps its place, as its body
+    // does (that body is not placed either): it is carried through, not moved.
+    for s in &st.surface_sketches {
+        if !first_paths.contains_key(&comp_of_feature(s.feature)) {
+            out.surface_sketches.push(s.clone());
         }
     }
     *placed_before = placed_now;
@@ -27287,6 +27323,77 @@ mod world_placement_cache_tests {
             let other = ModelBody::new(before.bodies[0].name.clone(), kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap(), 1);
             assert!(other.display_moved_from(&before.bodies[0]).is_none());
         }
+    }
+
+    /// A component placed with a translation and a rotation keeps a sketch on its cylinder's
+    /// curved wall: the world state carries the sketch, and its lifted points are the placed
+    /// ones, not the body's own (#12660).
+    #[test]
+    fn a_placed_component_moves_a_surface_sketch_with_its_body() {
+        let mut doc = Document::new("placed surface sketch");
+        let component = doc.add_component(Some("Part"), 0).unwrap();
+        let cylinder = doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "5".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(cylinder).unwrap().component = component;
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let surface = {
+            let state = model.state();
+            let body = state.bodies.first().expect("a body");
+            let record = body.body.record();
+            let face = (0..record.faces.len())
+                .find(|&f| matches!(kernel::face_surface(&body.body, f), Some(kernel::FaceSurface::Cylinder { .. })))
+                .expect("a cylinder wall");
+            // A point on the wall of the radius-5, height-10 cylinder standing at the origin.
+            let pick = [5.0, 0.0, 5.0];
+            let built = kernel::surface_chart::SurfaceChart::build(record, face, pick, 1e-6).expect("a chart");
+            let axes = *built.chart();
+            let target = doc.strong_face_target(body, face, Vec3::new(pick[0], pick[1], pick[2])).expect("a face target");
+            crate::SurfaceRef {
+                target,
+                chart: crate::SurfaceChart { origin: axes.origin, u_axis: axes.u_axis, v_axis: axes.v_axis, tolerance: 1e-6 },
+            }
+        };
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let a = sketch.add_point(Vec2::new(0.0, 0.0), Some("a")).expect("a point");
+        let b = sketch.add_point(Vec2::new(3.0, 1.0), Some("b")).expect("a point");
+        sketch.add_line_pts(a, b, Some("l")).expect("a line");
+        let feature = doc.add_feature(FeatureKind::SurfaceSketch { surface, sketch }, None).expect("a surface sketch feature");
+        doc.feature_mut(feature).unwrap().component = component;
+        // A translation and a rotation: the sketch's lifted points must move by both.
+        let matrix = crate::rigid(Vec3::new(10.0, -4.0, 2.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
+        doc.occurrences.iter_mut().find(|o| o.component == component).unwrap().transform = matrix;
+        model.evaluate(&doc);
+        let state = model.state();
+        let source_line = state.surface_sketches.first().expect("a solved surface sketch").lines.first().expect("a lifted line").clone();
+        assert!(source_line.len() >= 2, "{source_line:?}");
+        let world = world_state(&doc, &state).unwrap();
+        let placed = world.surface_sketches.first().expect("the sketch in the world");
+        assert_eq!(placed.lines.len(), 1);
+        let placed_line = &placed.lines[0];
+        assert_eq!(placed_line.len(), source_line.len());
+        // Every lifted point is the source's moved by the placement, not the source's own.
+        for (point, source_point) in placed_line.iter().zip(&source_line) {
+            let expected = crate::apply_point(&matrix, Vec3::new(source_point[0], source_point[1], source_point[2]));
+            assert!(
+                (point[0] - expected.x).abs() < 1e-9 && (point[1] - expected.y).abs() < 1e-9 && (point[2] - expected.z).abs() < 1e-9,
+                "{point:?} vs {expected:?}"
+            );
+        }
+        // A specific point maps exactly: the line's first sample, moved by the placement.
+        let moved = crate::apply_point(&matrix, Vec3::new(source_line[0][0], source_line[0][1], source_line[0][2]));
+        assert_eq!(placed_line[0], [moved.x, moved.y, moved.z]);
     }
 }
 
