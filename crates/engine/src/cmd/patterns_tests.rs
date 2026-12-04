@@ -6393,6 +6393,9 @@ fn a_mirror_of_a_parameterized_extrusion_follows_its_end_face_after_reopen() {
     // Shrink past the original pick: resolving by its saved coordinates would lose the face.
     run(&mut reopened, "parameters.change", json!({"name":"height","expression":"5 mm"}));
     check(&reopened, 5.);
+    // Persist the shrunken extrusion too: its anchor must survive another rebuild.
+    let reopened_again = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    check(&reopened_again, 5.);
 }
 
 /// The feature owner changes from root to the component of the copied seed.
