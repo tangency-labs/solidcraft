@@ -1037,12 +1037,17 @@ fn parallel_takes_one_preselected_3d_line_then_a_planar_line() {
 fn a_tool_that_refuses_a_3d_line_does_not_keep_it_preselected() {
     // The pick is put straight into the running tool, so the per-frame stale-pick filter
     // (`drop_gone_picks`) is what decides, not the seed: tools that refuse a 3D line drop it,
-    // Parallel and Perpendicular keep it.
+    // while tools that accept a drawn 3D line keep it.
     for (cmd, kept) in [
-        ("sketch.constraint.tangent", false),
-        ("sketch.constraint.coincident", false),
+        ("sketch.constraint.concentric", false),
+        ("sketch.constraint.midpoint", false),
+        ("sketch.constraint.on_plane", false),
+        ("sketch.constraint.horizontal_vertical", false),
         ("sketch.constraint.parallel", true),
         ("sketch.constraint.perpendicular", true),
+        ("sketch.constraint.collinear", true),
+        ("sketch.constraint.equal", true),
+        ("sketch.constraint.tangent", true),
     ] {
         let (mut h, _sketch, ids) = two_skew_3d_lines("Refuse3d");
         h.app.start(cmd);
@@ -1067,4 +1072,155 @@ fn a_3d_line_and_an_axis_selected_for_tangent_start_the_tool() {
     assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.tangent"), "the Tangent tool runs: {:?}", h.app.status);
     let state = crate::open_meshing::session_world(&h.app.session);
     assert!(state.sketch(sketch).unwrap().sketch.wire_constraints.is_empty());
+}
+
+#[test]
+fn clicking_and_shift_selecting_3d_wire_endpoints_in_active_3d_sketch() {
+    use solidcraft_engine::Sel;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    assert!(!h.app.preferences.select_3d_curve_points, "preference keeps legacy default false outside 3D sketch mode");
+
+    let s3 = h.app.run("sketch.create", json!({"plane": "XY", "name": "S3d"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    let w1 = h.app.run("sketch.line3d", json!({"points": [[0, 0, 15], [30, 0, 15]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "home"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+
+    // Active 3D sketch lets the user click and Shift-select 3D wire endpoints even with the
+    // preference still off.
+    h.step(&json!({"click": {"world": [0, 0, 15]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, vec![Sel::SketchPoint { id: format!("{s3}:{w1}:0") }]);
+
+    // The selection hint toast sits in the bottom-right corner over the fitted endpoint; dismiss it
+    // before Shift-clicking the second endpoint.
+    h.app.status = None;
+    h.frames(2);
+    h.step(&json!({"click": {"world": [30, 0, 15]}, "shift": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, vec![Sel::SketchPoint { id: format!("{s3}:{w1}:0") }, Sel::SketchPoint { id: format!("{s3}:{w1}:1") }]);
+
+    // Outside active 3D sketch mode (editing another 2D sketch), `select_3d_curve_points == false`
+    // keeps `Hit::SketchPoint3d` disabled so legacy 2D picking behavior is unchanged.
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Plain2d"})).unwrap();
+    h.settle();
+    let [x, y] = h.at(&json!({"world": [0, 0, 15]})).unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let hits = crate::viewport::pick(&h.app, &proj, egui::pos2(x as f32, y as f32));
+    assert!(
+        hits.iter().all(|hit| !matches!(hit, crate::viewport::Hit::SketchPoint3d { .. })),
+        "Hit::SketchPoint3d must remain off outside active 3D sketch mode when preference is false: {hits:?}"
+    );
+}
+
+#[test]
+fn shift_selecting_3d_line_and_clicking_along_x_ribbon_constrains_line() {
+    use solidcraft_engine::sketch::{Axis, WireConstraintKind};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    let sid = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    let w1 = h.app.run("sketch.line3d", json!({"points": [[0, 0, 10], [20, 6, 14]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.resize", json!({"width": 1600, "height": 1000}));
+    h.call("ui.view", json!({"view": "home"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+
+    h.step(&json!({"click": {"world": [10, 3, 12]}, "shift": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::SketchCurve { id: w1.clone(), sketch: None }]);
+
+    h.step(&json!({"click": {"handle": "ribbon:constraint:sketch.constraint.along_x"}})).unwrap();
+    h.settle();
+
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let sk = &st.sketch(sid).unwrap().sketch;
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(&c.kind, WireConstraintKind::AlongAxis { line, axis: Axis::X } if line == &w1)),
+        "expected Along X constraint on {w1}: {:?}",
+        sk.wire_constraints
+    );
+}
+
+#[test]
+fn interactive_pick_tools_apply_on_plane_parallel_to_plane_and_perpendicular_in_3d() {
+    use solidcraft_engine::sketch::{OriginPlane, PlaneOf, WireConstraintKind};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(true);
+    let sid = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    let w1 = h.app.run("sketch.line3d", json!({"points": [[5, 5, 10], [25, 9, 14]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    let w2 = h.app.run("sketch.line3d", json!({"points": [[-5, 10, 10], [-2, 30, 13]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "home"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+
+    // On Plane pick tool: 3D point + XY origin plane.
+    h.app.start("sketch.constraint.on_plane");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [5, 5, 10]}})).unwrap();
+    h.step(&json!({"click": {"plane": "XY"}})).unwrap();
+    h.settle();
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    // Parallel pick tool: 3D line + XY origin plane.
+    let parallel_mid1 = {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let ss = st.sketch(sid).unwrap();
+        ss.sketch.wire_curve_mid_world_at(&w1, &ss.plane).unwrap().0
+    };
+    h.app.start("sketch.constraint.parallel");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [parallel_mid1.x, parallel_mid1.y, parallel_mid1.z]}})).unwrap();
+    h.step(&json!({"click": {"plane": "XY"}})).unwrap();
+    h.settle();
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    // Perpendicular pick tool: two 3D lines (query solved world midpoints after On Plane / Parallel moved `w1`).
+    let (mid1, mid2) = {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let ss = st.sketch(sid).unwrap();
+        let (m1, _) = ss.sketch.wire_curve_mid_world_at(&w1, &ss.plane).unwrap();
+        let (m2, _) = ss.sketch.wire_curve_mid_world_at(&w2, &ss.plane).unwrap();
+        (m1, m2)
+    };
+    h.app.start("sketch.constraint.perpendicular");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [mid1.x, mid1.y, mid1.z]}})).unwrap();
+    h.step(&json!({"click": {"world": [mid2.x, mid2.y, mid2.z]}})).unwrap();
+    h.settle();
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let sk = &st.sketch(sid).unwrap().sketch;
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(
+            &c.kind,
+            WireConstraintKind::OnPlane { p, plane: PlaneOf::Origin(OriginPlane::Xy) } if p.wire == w1 && p.index == 0
+        )),
+        "On Plane missing: {:?}",
+        sk.wire_constraints
+    );
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(
+            &c.kind,
+            WireConstraintKind::ParallelToPlane { line, plane: PlaneOf::Origin(OriginPlane::Xy) } if line == &w1
+        )),
+        "ParallelToPlane missing: {:?}",
+        sk.wire_constraints
+    );
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(
+            &c.kind,
+            WireConstraintKind::Perpendicular { a, b } if (a == &w1 && b == &w2) || (a == &w2 && b == &w1)
+        )),
+        "Perpendicular missing: {:?}",
+        sk.wire_constraints
+    );
 }

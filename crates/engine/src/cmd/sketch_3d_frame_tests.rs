@@ -2741,3 +2741,128 @@ fn blend_curve3d_needs_a_3d_sketch_and_two_curve_ends_and_changes_nothing_when_r
     // The free ends of the two lines can be joined: it closes the path.
     run(&mut s, BLEND, json!({"a": format!("{b}.end"), "b": format!("{a}.start")}));
 }
+
+#[test]
+fn along_x_y_z_constrain_single_and_multiple_3d_lines_undo_reopen_and_refuse_2d() {
+    let mut s = Session::default();
+    let sketch = sketch_3d_on_xy(&mut s);
+    let w1 = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 3, 4]]}))["curves"][0].as_str().unwrap().to_string();
+    let w2 = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [22, 12, 3]]}))["curves"][0].as_str().unwrap().to_string();
+    let w3 = run(&mut s, "sketch.line3d", json!({"points": [[40, 0, 0], [43, -2, 15]]}))["curves"][0].as_str().unwrap().to_string();
+    let w4 = run(&mut s, "sketch.line3d", json!({"points": [[60, 0, 0], [64, 2, 18]]}))["curves"][0].as_str().unwrap().to_string();
+    let l2 = run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 5]]}))["curves"][0].as_str().unwrap().to_string();
+
+    run(&mut s, "sketch.constraint.along_x", json!({"line": w1}));
+    run(&mut s, "sketch.constraint.along_y", json!({"lines": [w2]}));
+    let batch = run(&mut s, "sketch.constraint.along_z", json!({"lines": [w3, w4]}));
+    assert_eq!(batch["constraints"].as_array().map(Vec::len), Some(2), "{batch}");
+
+    let d1 = fit(&s, &w1, 1) - fit(&s, &w1, 0);
+    let d2 = fit(&s, &w2, 1) - fit(&s, &w2, 0);
+    let d3 = fit(&s, &w3, 1) - fit(&s, &w3, 0);
+    let d4 = fit(&s, &w4, 1) - fit(&s, &w4, 0);
+    assert!(d1.y.abs() < 1e-6 && d1.z.abs() < 1e-6 && d1.x.abs() > 1.0, "along_x: {d1:?}");
+    assert!(d2.x.abs() < 1e-6 && d2.z.abs() < 1e-6 && d2.y.abs() > 1.0, "along_y: {d2:?}");
+    assert!(d3.x.abs() < 1e-6 && d3.y.abs() < 1e-6 && d3.z.abs() > 1.0, "along_z w3: {d3:?}");
+    assert!(d4.x.abs() < 1e-6 && d4.y.abs() < 1e-6 && d4.z.abs() > 1.0, "along_z w4: {d4:?}");
+
+    // 2D curves are refused cleanly without touching the document.
+    assert!(s.execute("sketch.constraint.along_x", &json!({"line": l2})).is_err());
+    assert_eq!(s.doc.sketch(sketch).unwrap().wire_constraints.len(), 4);
+
+    // Undo removes the last constraint batch, redo restores it, and finish + reopen preserves it.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.sketch(sketch).unwrap().wire_constraints.len(), 2);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.sketch(sketch).unwrap().wire_constraints.len(), 4);
+    run(&mut s, "sketch.finish", json!({}));
+    let reopened = Session::new(crate::doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(reopened.doc.sketch(sketch).unwrap().wire_constraints.len(), 4);
+}
+
+#[test]
+fn equal_curves_3d_constrains_three_lines_and_three_arcs() {
+    let mut s = Session::default();
+    let sketch = sketch_3d_on_xy(&mut s);
+    let a = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let b = run(&mut s, "sketch.line3d", json!({"points": [[0, 10, 0], [0, 25, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let c = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 5], [0, 0, 30]]}))["curves"][0].as_str().unwrap().to_string();
+
+    let res = run(&mut s, "sketch.constraint.equal", json!({"curves": [a, b, c]}));
+    assert_eq!(res["constraints"].as_array().map(Vec::len), Some(2), "{res}");
+    let la = fit(&s, &a, 1).dist(fit(&s, &a, 0));
+    let lb = fit(&s, &b, 1).dist(fit(&s, &b, 0));
+    let lc = fit(&s, &c, 1).dist(fit(&s, &c, 0));
+    assert!((la - lb).abs() < 1e-6 && (lb - lc).abs() < 1e-6, "lengths {la}, {lb}, {lc}");
+
+    // Mixed or invalid curve sets are rejected cleanly.
+    let before = s.doc.sketch(sketch).unwrap().wire_constraints.len();
+    let a1 = run(&mut s, "sketch.arc3d", json!({"start": [0, 0, 10], "through": [5, 5, 10], "end": [10, 0, 10]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(s.execute("sketch.constraint.equal", &json!({"curves": [a, b, a1]})).is_err());
+    assert_eq!(s.doc.sketch(sketch).unwrap().wire_constraints.len(), before);
+
+    // Three 3D arcs take equal radii via `curves`.
+    let a2 = run(&mut s, "sketch.arc3d", json!({"start": [0, 20, 0], "through": [8, 28, 0], "end": [16, 20, 0]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let a3 = run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [23, 0, 3], "end": [26, 0, 0]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let arc_res = run(&mut s, "sketch.constraint.equal", json!({"curves": [a1, a2, a3]}));
+    assert_eq!(arc_res["constraints"].as_array().map(Vec::len), Some(2), "{arc_res}");
+}
+
+#[test]
+fn sketch_glyphs_reports_3d_wire_constraints_positions_and_conflicts() {
+    let mut s = Session::default();
+    let sketch = sketch_3d_on_xy(&mut s);
+    let w1 = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 10], [10, 0, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    let c_x = run(&mut s, "sketch.constraint.along_x", json!({"line": w1}))["constraints"][0].as_str().unwrap().to_string();
+    let on_res = run(&mut s, "sketch.constraint.on_plane", json!({"point": format!("{w1}.start"), "plane": "xy"}));
+    let c_on = on_res["constraints"][0].as_str().unwrap().to_string();
+
+    let glyphs = run(&mut s, "sketch.glyphs", json!({}));
+    let list = glyphs["glyphs"].as_array().expect("glyphs array");
+    let g_x = list.iter().find(|g| g["id"] == c_x).expect("Along X glyph");
+    assert_eq!(g_x["name"], "Along X");
+    assert!(g_x["at_3d"].as_array().is_some_and(|a| a.len() == 3), "{g_x}");
+    let g_on = list.iter().find(|g| g["id"] == c_on).expect("On Plane glyph");
+    assert_eq!(g_on["name"], "On Plane");
+    assert!(g_on["at_3d"].as_array().is_some_and(|a| a.len() == 3), "{g_on}");
+
+    // Adding a conflicting constraint (fixed off-axis end) populates `conflicts` from `wires.failing`.
+    let mut doc = (*s.doc).clone();
+    let sk = doc.sketch_mut(sketch).unwrap();
+    let start = sk.wire_point(&format!("{w1}.start")).unwrap();
+    let end = sk.wire_point(&format!("{w1}.end")).unwrap();
+    sk.add_wire_constraint(solidcraft_sketch::WireConstraintKind::Fix { p: start, at: Vec3::ZERO, exprs: None }).unwrap();
+    sk.add_wire_constraint(solidcraft_sketch::WireConstraintKind::Fix { p: end, at: Vec3::new(10.0, 5.0, 5.0), exprs: None }).unwrap();
+    s.set_doc(doc);
+    // Re-evaluate the document (as `a_3d_conflict_does_not_block_planar_edits_and_shows` does)
+    // so the solver records the failing 3D constraints before reading `sketch.glyphs`.
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 0]]}));
+    let conflict_glyphs = run(&mut s, "sketch.glyphs", json!({}));
+    let conflicts = conflict_glyphs["conflicts"].as_array().expect("conflicts array");
+    assert!(!conflicts.is_empty(), "expected 3D failing constraint in conflicts: {conflict_glyphs}");
+}
+
+#[test]
+fn sketch_delete_resolves_3d_wire_point_refs() {
+    let mut s = Session::default();
+    let sketch = sketch_3d_on_xy(&mut s);
+    let p1 = run(&mut s, "sketch.point3d", json!({"point": [1, 2, 3]}))["point"].as_str().unwrap().to_string();
+    let w1 = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    assert_eq!(s.doc.sketch(sketch).unwrap().wires.len(), 2);
+
+    run(&mut s, "sketch.delete", json!({"entities": [format!("{sketch}:{p1}:0")]}));
+    assert_eq!(s.doc.sketch(sketch).unwrap().wires.len(), 1);
+    run(&mut s, "sketch.delete", json!({"entities": [format!("{w1}.0")]}));
+    assert!(s.doc.sketch(sketch).unwrap().wires.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.sketch(sketch).unwrap().wires.len(), 1);
+}

@@ -2223,6 +2223,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     let mut rounds = Vec::new();
     let mut curves = Vec::new();
     let mut points = Vec::new();
+    let mut has_3d = false;
     // Selection order: a two-entity constraint keeps the first and moves the second.
     let mut picked: Vec<String> = Vec::new();
     for s in &app.session.selection {
@@ -2230,15 +2231,30 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             Sel::SketchCurve { id, sketch } if sketch.is_none_or(|s| s == sid) => {
                 picked.push(id.clone());
                 curves.push(id.clone());
-                match ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i)).map(|c| &c.kind) {
-                    Some(CurveKind::Line { .. }) => lines.push(id.clone()),
-                    Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }) => rounds.push(id.clone()),
-                    _ => {}
+                if ss.sketch.wire_index(id).is_some() {
+                    has_3d = true;
+                    if ss.sketch.is_drawn_line(id) || ss.sketch.is_line_operand(id) {
+                        lines.push(id.clone());
+                    } else if ss.sketch.is_drawn_arc(id) {
+                        rounds.push(id.clone());
+                    }
+                } else {
+                    match ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i)).map(|c| &c.kind) {
+                        Some(CurveKind::Line { .. }) => lines.push(id.clone()),
+                        Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }) => rounds.push(id.clone()),
+                        _ => {}
+                    }
                 }
             }
             Sel::SketchPoint { id } => {
-                picked.push(id.clone());
-                points.push(id.clone());
+                if let Some(canon) = ss.sketch.wire_point_operand_ref(Some(sid), id) {
+                    has_3d = true;
+                    picked.push(canon.clone());
+                    points.push(canon);
+                } else {
+                    picked.push(id.clone());
+                    points.push(id.clone());
+                }
             }
             _ => {}
         }
@@ -2338,9 +2354,12 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     v.push(cmd(app, "sketch.transform", "Transform").key("G"));
     // Points switch too (#18448): a construction point is reference geometry a Hole leaves out.
     // The origin is the sketch's own and is not offered.
-    let construction_points: Vec<&str> =
-        app.session.selection.iter().filter_map(|sel| crate::sketch_modify_ui::point_id(&app.session, sel)).filter(|id| *id != "origin").collect();
-    if !curves.is_empty() || !construction_points.is_empty() {
+    let construction_points: Vec<&str> = if has_3d {
+        Vec::new()
+    } else {
+        app.session.selection.iter().filter_map(|sel| crate::sketch_modify_ui::point_id(&app.session, sel)).filter(|id| *id != "origin").collect()
+    };
+    if !has_3d && (!curves.is_empty() || !construction_points.is_empty()) {
         let mut params = json!({});
         if !curves.is_empty() {
             params["curves"] = json!(curves);
@@ -2352,27 +2371,17 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     }
     // Centerlines and infinite lines (#1359, #24827): the selected lines switch together, so the
     // menu offers the same line types as the sketch panel's Line Type buttons.
-    let lines: Vec<String> = curves
-        .iter()
-        .filter(|id| {
-            ss.sketch
-                .curve_index(id)
-                .and_then(|i| ss.sketch.curves.get(i))
-                .is_some_and(|c| matches!(c.kind, solidcraft_engine::sketch::CurveKind::Line { .. }))
-        })
-        .cloned()
-        .collect();
-    if !lines.is_empty() {
+    if !has_3d && !lines.is_empty() {
         v.push(cmd(app, "sketch.centerline", "Centerline").with(json!({ "curves": lines })));
         v.push(cmd(app, "sketch.infinite", "Infinite Line").with(json!({ "curves": lines })));
     }
     // Curves in no group can make one: Make Group as the ribbon starts it, with the selection.
-    if in_group.is_none() && curves.len() >= 2 {
+    if !has_3d && in_group.is_none() && curves.len() >= 2 {
         v.push(cmd(app, "sketch.group.make", "Make Group"));
     }
     // #20317: lines joined end to end on one straight line become one. The whole selection goes,
     // so an arc in it is refused rather than left out.
-    if lines.len() >= 2 {
+    if !has_3d && lines.len() >= 2 {
         v.push(cmd(app, "sketch.merge_lines", "Merge Lines").with(json!({ "curves": curves })));
     }
     // Projected geometry: the whole projection, or just the selected members (Delete).
@@ -2459,12 +2468,16 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "sketch.spline.remove_point", "Remove Spline Point").with(json!({ "curve": spline.id, "point": point })));
     }
     // Projected geometry is fixed by its source already.
-    let projected = ents.iter().all(|e| {
-        ss.sketch.curve_index(e).map_or_else(
-            || ss.sketch.point_index(e).is_some_and(|i| ss.sketch.points.get(i).is_some_and(|p| p.link.is_some())),
-            |c| ss.sketch.is_linked_curve(c),
-        )
-    });
+    let projected = !ents.is_empty()
+        && ents.iter().all(|e| {
+            ss.sketch.curve_index(e).map_or_else(
+                || {
+                    ss.sketch.wire_index(e).and_then(|i| ss.sketch.wires.get(i)).is_some_and(|w| w.link.is_some())
+                        || ss.sketch.point_index(e).is_some_and(|i| ss.sketch.points.get(i).is_some_and(|p| p.link.is_some()))
+                },
+                |c| ss.sketch.is_linked_curve(c),
+            )
+        });
     v.push(act("ui.fix", "Fix/Unfix", "c_fix").with(json!({ "entities": ents })).on(!app.ui.project_link_tools || !projected));
     // The clipboard beside Delete, as in every menu.
     v.push(act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")));
@@ -2491,12 +2504,13 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     let geometry: Vec<Sel> = app.session.selection.iter().filter(|s| !matches!(s, Sel::SketchConstraint { .. })).cloned().collect();
     let n = ents.len();
     let (l, p) = (lines.len(), points.len());
-    // Two points, or a point and a line, align horizontally or vertically: one row for each.
+    // Two points, or a point and a line, align horizontally or vertically: one row for each (2D only).
     let mut align = Vec::new();
-    if p == 2 && n == 2 {
+    if !has_3d && p == 2 && n == 2 {
         align.extend(alignment_items(&geometry));
     }
-    if p == 1
+    if !has_3d
+        && p == 1
         && l == 1
         && n == 2
         && let Some(points) = crate::tools::point_line_points(&ss.sketch, &json!(points[0]), &lines[0])
@@ -2526,7 +2540,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     c.extend(align);
     // The rows this menu had before #5501 keep their order; the ones it adds follow, in
     // toolbar order.
-    let before = legacy_constraint_order(l, rounds.len(), p, curves.len(), n);
+    let before = if has_3d { legacy_3d_constraint_order(l, p) } else { legacy_constraint_order(l, rounds.len(), p, curves.len(), n) };
     let rank = |item: &Item| before.iter().position(|id| *id == item.id.as_str()).unwrap_or(before.len());
     c.sort_by_key(rank);
     if !c.is_empty() {
@@ -2577,6 +2591,25 @@ fn legacy_constraint_order(l: usize, r: usize, p: usize, curves: usize, n: usize
     if p == 2 && l == 1 && n == 3 {
         order.push("sketch.constraint.symmetry");
     }
+    order
+}
+
+fn legacy_3d_constraint_order(l: usize, p: usize) -> Vec<&'static str> {
+    let mut order = Vec::new();
+    if l >= 1 && p == 0 {
+        order.extend(["sketch.constraint.along_x", "sketch.constraint.along_y", "sketch.constraint.along_z"]);
+    }
+    if p >= 1 {
+        order.push("sketch.constraint.on_plane");
+    }
+    order.extend([
+        "sketch.constraint.coincident",
+        "sketch.constraint.parallel",
+        "sketch.constraint.perpendicular",
+        "sketch.constraint.collinear",
+        "sketch.constraint.equal",
+        "sketch.constraint.tangent",
+    ]);
     order
 }
 
@@ -5992,5 +6025,46 @@ mod workspace_menu_tests {
         assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &world, [placed]), Some(placed.to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_d_sketch_selection_context_menu_offers_3d_constraints_only() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let sid = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+        let w1 = h.app.run("sketch.line3d", json!({"points": [[0, 0, 10], [10, 2, 12]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        let w2 = h.app.run("sketch.line3d", json!({"points": [[0, 10, 10], [5, 20, 13]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+
+        let ids_of = |items: &[Item]| -> Vec<String> { items.iter().filter(|i| !i.id.is_empty()).map(|i| i.id.clone()).collect() };
+
+        // Single 3D line: offers Along X/Y/Z and Fix, and omits 2D-only curve conversions/group.
+        h.app.session.selection = vec![Sel::SketchCurve { id: w1.clone(), sketch: Some(sid) }];
+        let one_line = ids_of(&sketch_entity_items(&h.app));
+        for expected in ["sketch.constraint.along_x", "sketch.constraint.along_y", "sketch.constraint.along_z", "ui.fix"] {
+            assert!(one_line.iter().any(|id| id == expected), "expected {expected} in {one_line:?}");
+        }
+        for omitted in ["sketch.construction", "sketch.centerline", "sketch.infinite", "sketch.group", "sketch.merge_lines"] {
+            assert!(!one_line.iter().any(|id| id == omitted), "unexpected 2D action {omitted} in {one_line:?}");
+        }
+
+        // Two 3D lines: offers Parallel, Perpendicular, Collinear, Equal (not Coincident).
+        h.app.session.selection =
+            vec![Sel::SketchCurve { id: w1.clone(), sketch: Some(sid) }, Sel::SketchCurve { id: w2.clone(), sketch: Some(sid) }];
+        let two_lines = ids_of(&sketch_entity_items(&h.app));
+        for expected in ["sketch.constraint.parallel", "sketch.constraint.perpendicular", "sketch.constraint.collinear", "sketch.constraint.equal"] {
+            assert!(two_lines.iter().any(|id| id == expected), "expected {expected} in {two_lines:?}");
+        }
+        assert!(!two_lines.iter().any(|id| id == "sketch.constraint.coincident"), "unexpected Coincident for two lines: {two_lines:?}");
+
+        // 3D wire point + origin plane: offers On Plane.
+        h.app.session.selection = vec![Sel::SketchPoint { id: format!("{sid}:{w1}:0") }, Sel::Plane { name: "XY".into() }];
+        let point_plane = ids_of(&sketch_entity_items(&h.app));
+        assert!(point_plane.iter().any(|id| id == "sketch.constraint.on_plane"), "expected On Plane in {point_plane:?}");
+
+        // Two 3D wire points: offers Coincident.
+        h.app.session.selection = vec![Sel::SketchPoint { id: format!("{sid}:{w1}:0") }, Sel::SketchPoint { id: format!("{sid}:{w2}:0") }];
+        let two_points = ids_of(&sketch_entity_items(&h.app));
+        assert!(two_points.iter().any(|id| id == "sketch.constraint.coincident"), "expected Coincident in {two_points:?}");
     }
 }

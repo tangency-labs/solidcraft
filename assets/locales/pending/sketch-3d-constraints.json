@@ -1,0 +1,83 @@
+{
+  "en": {
+    "cmd.sketch.constraint.along_x": "Along X",
+    "cmd.sketch.constraint.along_y": "Along Y",
+    "cmd.sketch.constraint.along_z": "Along Z",
+    "help.sketch.constraint.along_x": "Holds a 3D line parallel to the X axis. Use it to square 3D sketch lines with the coordinate axes.",
+    "help.sketch.constraint.along_y": "Holds a 3D line parallel to the Y axis. Use it to square 3D sketch lines with the coordinate axes.",
+    "help.sketch.constraint.along_z": "Holds a 3D line parallel to the Z axis. Use it to square 3D sketch lines with the coordinate axes.",
+    "help.sketch.constraint.on_plane": "Holds a 3D point on an origin plane, construction plane or planar face. Use it to keep 3D endpoints on a flat surface or reference plane."
+  },
+  "en-GB": {
+    "cmd.sketch.constraint.along_x": "Along X",
+    "cmd.sketch.constraint.along_y": "Along Y",
+    "cmd.sketch.constraint.along_z": "Along Z",
+    "help.sketch.constraint.along_x": "Holds a 3D line parallel to the X axis. Use it to square 3D sketch lines with the coordinate axes.",
+    "help.sketch.constraint.along_y": "Holds a 3D line parallel to the Y axis. Use it to square 3D sketch lines with the coordinate axes.",
+    "help.sketch.constraint.along_z": "Holds a 3D line parallel to the Z axis. Use it to square 3D sketch lines with the coordinate axes.",
+    "help.sketch.constraint.on_plane": "Holds a 3D point on an origin plane, construction plane or planar face. Use it to keep 3D endpoints on a flat surface or reference plane."
+  },
+  "ar": {
+    "cmd.sketch.constraint.along_x": "على امتداد X",
+    "cmd.sketch.constraint.along_y": "على امتداد Y",
+    "cmd.sketch.constraint.along_z": "على امتداد Z",
+    "help.sketch.constraint.along_x": "يجعل خطًا ثلاثي الأبعاد موازيًا للمحور X. استخدمه لمحاذاة خطوط الرسم ثلاثي الأبعاد مع محاور الإحداثيات.",
+    "help.sketch.constraint.along_y": "يجعل خطًا ثلاثي الأبعاد موازيًا للمحور Y. استخدمه لمحاذاة خطوط الرسم ثلاثي الأبعاد مع محاور الإحداثيات.",
+    "help.sketch.constraint.along_z": "يجعل خطًا ثلاثي الأبعاد موازيًا للمحور Z. استخدمه لمحاذاة خطوط الرسم ثلاثي الأبعاد مع محاور الإحداثيات.",
+    "help.sketch.constraint.on_plane": "يثبت نقطة ثلاثية الأبعاد على مستوى أصل أو مستوى إنشاء أو وجه مستوٍ. استخدمه لإبقاء نقاط النهاية ثلاثية الأبعاد على سطح مستوٍ أو مستوى مرجعي."
+  },
+  "de": {
+    "cmd.sketch.constraint.along_x": "Entlang X",
+    "cmd.sketch.constraint.along_y": "Entlang Y",
+    "cmd.sketch.constraint.along_z": "Entlang Z",
+    "help.sketch.constraint.along_x": "Hält eine 3D-Linie parallel zur X-Achse. Verwenden Sie dies, um 3D-Skizzenlinien an den Koordinatenachsen auszurichten.",
+    "help.sketch.constraint.along_y": "Hält eine 3D-Linie parallel zur Y-Achse. Verwenden Sie dies, um 3D-Skizzenlinien an den Koordinatenachsen auszurichten.",
+    "help.sketch.constraint.along_z": "Hält eine 3D-Linie parallel zur Z-Achse. Verwenden Sie dies, um 3D-Skizzenlinien an den Koordinatenachsen auszurichten.",
+    "help.sketch.constraint.on_plane": "Hält einen 3D-Punkt auf einer Ursprungsebene, Konstruktionsebene oder ebenen Fläche. Verwenden Sie dies, um 3D-Endpunkte auf einer Ebene zu halten."
+  },
+  "he": {
+    "cmd.sketch.constraint.along_x": "לאורך X",
+    "cmd.sketch.constraint.along_y": "לאורך Y",
+    "cmd.sketch.constraint.along_z": "לאורך Z",
+    "help.sketch.constraint.along_x": "מחזיק קו תלת-ממדי במקביל לציר X. השתמש בו כדי ליישר קווי סקיצה תלת-ממדית עם צירי הקואורדינטות.",
+    "help.sketch.constraint.along_y": "מחזיק קו תלת-ממדי במקביל לציר Y. השתמש בו כדי ליישר קווי סקיצה תלת-ממדית עם צירי הקואורדינטות.",
+    "help.sketch.constraint.along_z": "מחזיק קו תלת-ממדי במקביל לציר Z. השתמש בו כדי ליישר קווי סקיצה תלת-ממדית עם צירי הקואורדינטות.",
+    "help.sketch.constraint.on_plane": "מחזיק נקודה תלת-ממדית על מישור ראשית, מישור עזר או פאה מישורית. השתמש בו כדי להשאיר נקודות קצה תלת-ממדיות על משטח שטוח או מישור ייחוס."
+  },
+  "ja": {
+    "cmd.sketch.constraint.along_x": "X軸に沿う",
+    "cmd.sketch.constraint.along_y": "Y軸に沿う",
+    "cmd.sketch.constraint.along_z": "Z軸に沿う",
+    "help.sketch.constraint.along_x": "3D直線をX軸と平行に保ちます。3Dスケッチの直線を座標軸に揃えるときに使います。",
+    "help.sketch.constraint.along_y": "3D直線をY軸と平行に保ちます。3Dスケッチの直線を座標軸に揃えるときに使います。",
+    "help.sketch.constraint.along_z": "3D直線をZ軸と平行に保ちます。3Dスケッチの直線を座標軸に揃えるときに使います。",
+    "help.sketch.constraint.on_plane": "3D点を原点平面、構築平面、または平坦面上に保ちます。3D端点を平面や基準面上に拘束するときに使います。"
+  },
+  "ko": {
+    "cmd.sketch.constraint.along_x": "X축 방향",
+    "cmd.sketch.constraint.along_y": "Y축 방향",
+    "cmd.sketch.constraint.along_z": "Z축 방향",
+    "help.sketch.constraint.along_x": "3D 선을 X축과 평행하게 유지합니다. 3D 스케치 선을 좌표축에 맞출 때 사용합니다.",
+    "help.sketch.constraint.along_y": "3D 선을 Y축과 평행하게 유지합니다. 3D 스케치 선을 좌표축에 맞출 때 사용합니다.",
+    "help.sketch.constraint.along_z": "3D 선을 Z축과 평행하게 유지합니다. 3D 스케치 선을 좌표축에 맞출 때 사용합니다.",
+    "help.sketch.constraint.on_plane": "3D 점을 원점 평면, 구성 평면 또는 평면 면 위에 유지합니다. 3D 끝점을 평면이나 기준면 위에 고정할 때 사용합니다."
+  },
+  "vi": {
+    "cmd.sketch.constraint.along_x": "Dọc trục X",
+    "cmd.sketch.constraint.along_y": "Dọc trục Y",
+    "cmd.sketch.constraint.along_z": "Dọc trục Z",
+    "help.sketch.constraint.along_x": "Giữ một đoạn thẳng 3D song song với trục X. Dùng để căn chỉnh các đoạn thẳng phác thảo 3D theo các trục tọa độ.",
+    "help.sketch.constraint.along_y": "Giữ một đoạn thẳng 3D song song với trục Y. Dùng để căn chỉnh các đoạn thẳng phác thảo 3D theo các trục tọa độ.",
+    "help.sketch.constraint.along_z": "Giữ một đoạn thẳng 3D song song với trục Z. Dùng để căn chỉnh các đoạn thẳng phác thảo 3D theo các trục tọa độ.",
+    "help.sketch.constraint.on_plane": "Giữ một điểm 3D nằm trên mặt phẳng gốc, mặt phẳng dựng hình hoặc mặt phẳng. Dùng để giữ các điểm đầu mút 3D trên một bề mặt phẳng hoặc mặt phẳng tham chiếu."
+  },
+  "zh": {
+    "cmd.sketch.constraint.along_x": "沿 X 轴",
+    "cmd.sketch.constraint.along_y": "沿 Y 轴",
+    "cmd.sketch.constraint.along_z": "沿 Z 轴",
+    "help.sketch.constraint.along_x": "使三维直线保持与 X 轴平行。用于使三维草图直线与坐标轴对齐。",
+    "help.sketch.constraint.along_y": "使三维直线保持与 Y 轴平行。用于使三维草图直线与坐标轴对齐。",
+    "help.sketch.constraint.along_z": "使三维直线保持与 Z 轴平行。用于使三维草图直线与坐标轴对齐。",
+    "help.sketch.constraint.on_plane": "将三维点约束在原点基准面、构造平面或平面上。用于将三维端点保持在平面或参考面上。"
+  }
+}

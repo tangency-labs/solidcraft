@@ -5543,6 +5543,13 @@ fn picking_3d_curve_points(app: &SolveApp) -> bool {
     app.preferences.select_3d_curve_points && dialog_accepts_3d_curve_points(app)
 }
 
+/// While actively editing a 3D sketch (and no blocking dialog is open), drawn 3D wire points
+/// are directly clickable and Shift-selectable so users can constrain 3D endpoints without
+/// enabling `select_3d_curve_points` outside 3D sketches.
+fn active_3d_sketch_points(app: &SolveApp, sid: u64) -> bool {
+    app.dialog.is_none() && crate::sketch3d::active(app) && crate::sketch_view::active_sketch(app) == Some(sid)
+}
+
 fn edge_pickable(app: &SolveApp, mesh: &solidcraft_engine::geom::Mesh, index: usize) -> bool {
     mesh.edge_pickable(index) || (measuring_mesh_edges(app) && mesh.display_only_edges && mesh.edge_visible(index))
 }
@@ -5588,6 +5595,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.ui.visual_style.hash(&mut h);
     dialog_accepts_3d_curve_points(app).hash(&mut h);
     picking_3d_curve_points(app).hash(&mut h);
+    crate::sketch3d::active(app).hash(&mut h);
     app.viewport.woken_centre.hash(&mut h);
     crate::sketch3d::drawing(app).hash(&mut h);
     app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept).hash(&mut h);
@@ -5979,12 +5987,15 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let shown = snapping.then(|| crate::dialogs::SnapPoints::of(&ss.sketch));
         let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
         if dialog_accepts_3d_curve_points(app) && !ss.sketch.view.hide_points {
+            let active_wire_nodes = wire_nodes || active_3d_sketch_points(app, sid);
             for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
-                if wire_nodes || (move_points && wire.fit.len() == 1) {
+                if active_wire_nodes || (move_points && wire.fit.len() == 1) {
                     for (index, at) in wire.fit.iter().enumerate() {
                         if let Some(sp) = proj.to_screen(*at) {
                             let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
-                            let rank = (dd, false);
+                            let fixed =
+                                prefer_free && ss.sketch.wire_point_fixed(&solidcraft_engine::sketch::WirePoint { wire: wire.id.clone(), index });
+                            let rank = (dd, fixed);
                             if dd < 8.0 && best.wants(rank) {
                                 best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:{index}", wire.id), at: *at });
                             }
@@ -7367,10 +7378,14 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
     let curve = |sketch: u64, id: &str| {
         let ss = st.sketch(sketch)?;
         let sk = &ss.sketch;
-        let c = sk.curves.get(sk.curve_index(id)?)?;
-        // Its start is where an orbit from the hover would turn about.
-        let point = c.kind.ends().and_then(|(a, _)| sk.point(a)).map_or(Vec3::ZERO, |at| ss.plane.to_world(at));
-        Some(Hit::SketchCurve { sketch, id: id.to_string(), straight: matches!(c.kind, CurveKind::Line { .. }), point, ink_frame: None })
+        if let Some(c) = sk.curve_index(id).and_then(|ci| sk.curves.get(ci)) {
+            // Its start is where an orbit from the hover would turn about.
+            let point = c.kind.ends().and_then(|(a, _)| sk.point(a)).map_or(Vec3::ZERO, |at| ss.plane.to_world(at));
+            return Some(Hit::SketchCurve { sketch, id: id.to_string(), straight: matches!(c.kind, CurveKind::Line { .. }), point, ink_frame: None });
+        }
+        let w = sk.wire_index(id).and_then(|wi| sk.wires.get(wi))?;
+        let point = w.pts.first().copied().or_else(|| w.fit.first().copied()).unwrap_or(Vec3::ZERO);
+        Some(Hit::SketchCurve { sketch, id: id.to_string(), straight: sk.is_drawn_line(id), point, ink_frame: None })
     };
     Some(match sel {
         Sel::Edge { body, index, point } => Hit::Edge { body: body.clone(), index: *index, mid: *point, point: *point },
@@ -7390,13 +7405,22 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
         Sel::PlacedSketchPoint { sketch, id, path } => {
             Hit::PlacedSketchPoint { sketch: *sketch, id: id.clone(), path: path.clone(), at: st.placed_sketch_point(*sketch, path, id)?.0 }
         }
-        // A point of another sketch is picked as `sketch:id`.
+        // A point of another sketch is picked as `sketch:id`, or a 3D wire node as `{sketch}:{wire}:{idx}`.
         Sel::SketchPoint { id } => {
-            let (sketch, id) = match id.split_once(':').and_then(|(s, p)| Some((s.parse().ok()?, p))) {
+            let (sketch, local) = match id.split_once(':').and_then(|(s, p)| Some((s.parse().ok()?, p))) {
                 Some(other) => other,
                 None => (active?, id.as_str()),
             };
-            Hit::SketchPoint { sketch, id: id.to_string(), at: point(sketch, id)? }
+            if let Some(at) = point(sketch, local) {
+                Hit::SketchPoint { sketch, id: local.to_string(), at }
+            } else if let Some(ss) = st.sketch(sketch)
+                && let Some((wp, _)) = ss.sketch.resolve_wire_point_ref(Some(sketch), id)
+                && let Some(at) = ss.sketch.wire_point_at(&wp)
+            {
+                Hit::SketchPoint3d { sketch, id: format!("{}:{}", wp.wire, wp.index), at }
+            } else {
+                return None;
+            }
         }
         Sel::SketchMidpoint { id } => {
             let sketch = active?;
@@ -10788,9 +10812,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else {
                 let annotation = sketch_constraint_at(app, p, cand.as_ref().map(|c| &c.0));
                 let group_glyph = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0));
-                if crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p) {
-                    // A text's resize or rotation handle, or a plane's: it stays selected.
-                } else if !crate::sketch3d::click(app, &proj, p) {
+                if crate::sketch_text_handles::over(app, &proj, p)
+                    || crate::plane_resize::over(app, &proj, p)
+                    || crate::sketch3d::handle_click(app, &proj, p)
+                {
+                    // A text's resize or rotation handle, a plane's, or a 3D point's triad: it stays selected.
+                } else {
+                    let cand_hit = cand.as_ref().map(|(h, _)| h.clone());
                     match annotation {
                         Some(sel) => select(app, Some(sel), add || pen_select, allow_toggle || pen_select),
                         // A group's glyph selects its members, as its Browser row does.
@@ -10834,6 +10862,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             crate::select_other::note_click(app, p, if add || pen_select { None } else { sel });
                         }
                     }
+                    crate::sketch3d::sync_selection(app, cand_hit.as_ref());
                 }
             }
         }
@@ -12236,6 +12265,19 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 }
             }
         }
+        if app.dialog.is_none()
+            && crate::sketch3d::active(app)
+            && !ss.sketch.view.hide_points
+            && accepts.is_none_or(|a| a & crate::selection::SKETCH_POINTS != 0)
+            && !off("sketch")
+            && !off("sketch_points")
+        {
+            for w in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none() && w.fit.len() == 1) {
+                if bx.takes(&to2(&[w.fit[0]])) {
+                    out.push(Sel::SketchPoint { id: format!("{}:{}:0", ss.feature, w.id) });
+                }
+            }
+        }
         let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
         for (i, p) in ss.sketch.points.iter().enumerate().filter(|_| !off("sketch") && !off("sketch_points")) {
             if accepts.is_none_or(|a| a & crate::selection::SKETCH_POINTS != 0)
@@ -12924,18 +12966,22 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             if crate::sketch_tools::trim_hover_piece(app, *sketch, id).is_some()
                 || crate::sketch_tools::trim_hover_piece_3d(app, *sketch, id, *point).is_some() => {}
         Some(Hit::SketchCurve { sketch, id, .. }) => {
-            if let Some(ss) = st.sketch(*sketch)
-                && let Some(ci) = ss.sketch.curve_index(id)
-            {
-                if let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, ci) {
-                    let part = [ss.plane.to_world(a), ss.plane.to_world(b)];
-                    let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, &part);
-                    crate::tools::paint_sketch_path(&part, mode, phase, painter, proj, Stroke::new(3.0, col));
-                } else {
-                    for part in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, proj).parts {
-                        let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, part);
-                        crate::tools::paint_sketch_path(part, mode, phase, painter, proj, Stroke::new(3.0, col));
+            if let Some(ss) = st.sketch(*sketch) {
+                if let Some(ci) = ss.sketch.curve_index(id) {
+                    if let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, ci) {
+                        let part = [ss.plane.to_world(a), ss.plane.to_world(b)];
+                        let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, &part);
+                        crate::tools::paint_sketch_path(&part, mode, phase, painter, proj, Stroke::new(3.0, col));
+                    } else {
+                        for part in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, proj).parts {
+                            let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, part);
+                            crate::tools::paint_sketch_path(part, mode, phase, painter, proj, Stroke::new(3.0, col));
+                        }
                     }
+                } else if let Some(w) = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi))
+                    && w.ink_diameter.is_none()
+                {
+                    crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, Stroke::new(3.0, col));
                 }
             }
         }
@@ -13263,15 +13309,24 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let t = Tokens::get();
     let st = crate::open_meshing::shown_world(app);
     for item in app.session.selection.iter().chain(app.dialog.iter().flat_map(|d| d.inputs.iter().flat_map(|i| i.items.iter()))) {
-        if let Sel::SketchPoint { id } = item
-            && let Some((sketch, point)) = id.split_once(':')
-            && let Ok(sketch) = sketch.parse::<u64>()
-            // Only a drawn wire's node: a planar point's ring is drawn with the sketch's own points.
-            && st.sketch(sketch).is_some_and(|ss| ss.sketch.point_index(point).is_none())
-            && let Some(at) = solidcraft_engine::doc::construct::sketch_point_position(&st, sketch, point)
-            && let Some(pos) = proj.to_screen(at)
-        {
-            painter.circle_stroke(pos, 6.0, Stroke::new(2.0, t.sel_edge));
+        if let Sel::SketchPoint { id } = item {
+            let world = match id.split_once(':') {
+                Some((sketch, point)) => sketch
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|sid| st.sketch(*sid).is_some_and(|ss| ss.sketch.point_index(point).is_none()))
+                    .and_then(|sid| solidcraft_engine::doc::construct::sketch_point_position(&st, sid, point)),
+                None => app
+                    .session
+                    .active_sketch
+                    .and_then(|sid| st.sketch(sid))
+                    .and_then(|ss| ss.sketch.resolve_wire_point_ref(Some(ss.feature), id).and_then(|(wp, _)| ss.sketch.wire_point_at(&wp))),
+            };
+            if let Some(at) = world
+                && let Some(pos) = proj.to_screen(at)
+            {
+                painter.circle_stroke(pos, 6.0, Stroke::new(2.0, t.sel_edge));
+            }
         }
     }
     for item in &app.session.selection {

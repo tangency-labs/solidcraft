@@ -4134,3 +4134,144 @@ fn constraints_project_preselected_external_edges_and_vertices() {
         panic!("expected spline");
     }
 }
+
+#[test]
+fn three_d_selection_rules_and_2d_boundary() {
+    use crate::Sel;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S3d"}));
+    let sid = s.active_sketch.unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let w1 = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 10], [10, 2, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    let w2 = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 10], [22, 15, 11]]}))["curves"][0].as_str().unwrap().to_string();
+    let w3 = run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 10], [5, 25, 16]]}))["curves"][0].as_str().unwrap().to_string();
+    let l2 = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let p2 = run(&mut s, "sketch.point", json!({"point": [1, 1]}))["point"].as_str().unwrap().to_string();
+
+    let params = |s: &mut Session, cmd: &str, sel: Vec<Sel>| -> Option<Value> {
+        s.selection = sel;
+        crate::find_command(cmd).unwrap().for_selection(s)
+    };
+
+    assert_eq!(params(&mut s, "sketch.constraint.along_x", vec![Sel::SketchCurve { id: w1.clone(), sketch: Some(sid) }]), Some(json!({"line": w1})));
+    assert_eq!(
+        params(
+            &mut s,
+            "sketch.constraint.along_y",
+            vec![Sel::SketchCurve { id: w1.clone(), sketch: Some(sid) }, Sel::SketchCurve { id: w2.clone(), sketch: None }]
+        ),
+        Some(json!({"lines": [w1, w2]}))
+    );
+    assert_eq!(
+        params(&mut s, "sketch.constraint.along_axis", vec![Sel::SketchCurve { id: w1.clone(), sketch: None }, Sel::Axis { name: "Z".into() }]),
+        Some(json!({"line": w1, "axis": "z"}))
+    );
+    assert_eq!(
+        params(&mut s, "sketch.constraint.on_plane", vec![Sel::SketchPoint { id: format!("{sid}:{w1}:0") }, Sel::Plane { name: "XY".into() }]),
+        Some(json!({"point": format!("{w1}.0"), "plane": "xy"}))
+    );
+    assert_eq!(
+        params(
+            &mut s,
+            "sketch.constraint.on_plane",
+            vec![
+                Sel::SketchPoint { id: format!("{sid}:{w1}:0") },
+                Sel::SketchPoint { id: format!("{sid}:{w1}:1") },
+                Sel::Plane { name: "YZ".into() },
+            ]
+        ),
+        Some(json!({"points": [format!("{w1}.0"), format!("{w1}.1")], "plane": "yz"}))
+    );
+    assert_eq!(
+        params(&mut s, "sketch.constraint.parallel", vec![Sel::SketchCurve { id: w1.clone(), sketch: None }, Sel::Plane { name: "XY".into() }]),
+        Some(json!({"a": w1, "b": "xy"}))
+    );
+    assert_eq!(
+        params(
+            &mut s,
+            "sketch.constraint.parallel",
+            vec![Sel::SketchCurve { id: w1.clone(), sketch: None }, Sel::SketchCurve { id: w2.clone(), sketch: None }]
+        ),
+        Some(json!({"a": w1, "b": w2}))
+    );
+    assert_eq!(
+        params(
+            &mut s,
+            "sketch.constraint.perpendicular",
+            vec![Sel::SketchCurve { id: w1.clone(), sketch: None }, Sel::SketchCurve { id: w2.clone(), sketch: None }]
+        ),
+        Some(json!({"a": w1, "b": w2}))
+    );
+    assert_eq!(
+        params(
+            &mut s,
+            "sketch.constraint.collinear",
+            vec![Sel::SketchCurve { id: w1.clone(), sketch: None }, Sel::SketchCurve { id: w2.clone(), sketch: None }]
+        ),
+        Some(json!({"a": w1, "b": w2}))
+    );
+    assert_eq!(
+        params(
+            &mut s,
+            "sketch.constraint.equal",
+            vec![
+                Sel::SketchCurve { id: w1.clone(), sketch: None },
+                Sel::SketchCurve { id: w2.clone(), sketch: None },
+                Sel::SketchCurve { id: w3.clone(), sketch: None }
+            ]
+        ),
+        Some(json!({"curves": [w1, w2, w3]}))
+    );
+    assert_eq!(
+        params(
+            &mut s,
+            "sketch.constraint.coincident",
+            vec![Sel::SketchPoint { id: format!("{sid}:{w1}:0") }, Sel::SketchPoint { id: format!("{sid}:{w2}:0") }]
+        ),
+        Some(json!({"a": format!("{w1}.0"), "b": format!("{w2}.0")}))
+    );
+    assert_eq!(
+        params(
+            &mut s,
+            "sketch.constraint.coincident",
+            vec![Sel::SketchCurve { id: w1.clone(), sketch: None }, Sel::SketchCurve { id: w2.clone(), sketch: None }]
+        ),
+        None,
+        "Coincident must not trigger on two 3D lines"
+    );
+    assert_eq!(
+        params(
+            &mut s,
+            "sketch.constraint.fix",
+            vec![Sel::SketchPoint { id: format!("{sid}:{w1}:0") }, Sel::SketchCurve { id: w2.clone(), sketch: None }]
+        ),
+        Some(json!({"entities": [format!("{w1}.0"), w2]}))
+    );
+
+    // Boundary checks: 2D-only constraints refuse 3D geometry, and 3D-only constraints refuse 2D geometry.
+    for cmd_2d in [
+        "sketch.constraint.horizontal",
+        "sketch.constraint.vertical",
+        "sketch.constraint.horizontal_vertical",
+        "sketch.constraint.midpoint",
+        "sketch.constraint.concentric",
+        "sketch.constraint.symmetry",
+        "sketch.constraint.curvature",
+        "sketch.constraint.polygon",
+    ] {
+        assert_eq!(
+            params(&mut s, cmd_2d, vec![Sel::SketchCurve { id: w1.clone(), sketch: None }, Sel::SketchCurve { id: w2.clone(), sketch: None }]),
+            None,
+            "{cmd_2d} must not accept 3D curves"
+        );
+    }
+    for cmd_3d in ["sketch.constraint.along_x", "sketch.constraint.along_y", "sketch.constraint.along_z"] {
+        assert_eq!(params(&mut s, cmd_3d, vec![Sel::SketchCurve { id: l2.clone(), sketch: Some(sid) }]), None, "{cmd_3d} must not accept 2D curves");
+    }
+    assert_eq!(
+        params(&mut s, "sketch.constraint.on_plane", vec![Sel::SketchPoint { id: p2 }, Sel::Plane { name: "XY".into() }]),
+        None,
+        "on_plane must not accept 2D sketch points"
+    );
+}

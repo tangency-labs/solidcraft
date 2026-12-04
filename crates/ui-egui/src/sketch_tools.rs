@@ -2301,13 +2301,23 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     }
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = active_sketch(app).and_then(|s| st.sketch(s)) else { return false };
+    let takes_planes = t.cmd == "sketch.constraint.on_plane" || (t.cmd == "sketch.constraint.parallel" && crate::sketch3d::active(app));
+    let construction_planes: Vec<String> = if takes_planes {
+        solidcraft_engine::view::construction_planes(&app.session).into_iter().map(|(_, name, _)| name).collect()
+    } else {
+        Vec::new()
+    };
     // A dimension also picks a line's middle as `mid:<line>`, which stands while its line does.
     let stands = |id: &str| {
         ss.sketch.curve_index(id).is_some()
-            || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
             || ss.sketch.resolve_point(id).is_some()
+            || (ss.sketch.wire_index(id).is_some()
+                && (!ss.sketch.is_drawn_line(id) || !t.cmd.starts_with("sketch.constraint.") || crate::tools::takes_drawn_3d_line(t.cmd)))
+            || ss.sketch.wire_point_operand_ref(Some(ss.feature), id).is_some()
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
-            || matches!(id, "x" | "y")
+            || matches!(id, "x" | "y" | "z")
+            || (takes_planes
+                && (solidcraft_engine::sketch::OriginPlane::from_name(id).is_some() || construction_planes.iter().any(|name| name == id)))
             || id.starts_with('{')
     };
     // Horizontal and Vertical keep their first point, a point's id or a line's middle, until
@@ -2774,10 +2784,15 @@ pub fn constraint_glyphs_visible_at_scale(px_per_mm: f32, hide_when_zoomed_out: 
 /// stops measuring once that reaches `MIN_GLYPH_SPAN_PX`, so a large sketch costs no more.
 fn sketch_span_px(ss: &solidcraft_engine::doc::SolvedSketch, proj: &Proj) -> f32 {
     let sk = &ss.sketch;
-    let at = sk.points.iter().map(|p| p.pos).chain((0..sk.curves.len()).flat_map(|c| sk.polyline(c)));
+    let planar = sk
+        .points
+        .iter()
+        .map(|p| ss.plane.to_world(p.pos))
+        .chain((0..sk.curves.len()).flat_map(|c| sk.polyline(c).into_iter().map(|q| ss.plane.to_world(q))));
+    let wires = sk.wires.iter().flat_map(|w| w.pts.iter().chain(&w.fit).copied());
     let mut r = egui::Rect::NOTHING;
-    for q in at {
-        if let Some(p) = proj.to_screen(ss.plane.to_world(q)) {
+    for q in planar.chain(wires) {
+        if let Some(p) = proj.to_screen(q) {
             r.extend_with(p);
             if r.width().max(r.height()) >= MIN_GLYPH_SPAN_PX {
                 return r.width().max(r.height());
@@ -2908,27 +2923,39 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         solidcraft_engine::sketch::ConstraintKind::Midpoint { .. } => crate::sketch_group_canvas::held(&hidden, &glyph_group(&ss.sketch, &c.id)),
         _ => hidden.contains(c.id.as_str()),
     };
-    let mut anchors: Vec<(String, Option<Fixed>, Vec2, Option<Vec2>)> = Vec::new();
+    let dir_world = |dir: Option<Vec2>| dir.map(|d| ss.plane.x * d.x + ss.plane.y * d.y);
+    let mut anchors: Vec<(String, Option<Fixed>, Vec3, Option<Vec3>)> = Vec::new();
     for c in glyph_constraints(&ss.sketch).filter(|c| !hides(c)) {
         if app.ui.constraint_glyphs_selected_only
             && !glyph_group_visible_when_selected(&ss.sketch, &c.id, &app.session.selection, picked.as_deref(), |id| ss.report.failing.contains(id))
         {
             continue;
         }
-        anchors.extend(glyph_anchors(&ss.sketch, &c.kind).into_iter().map(|(at, dir)| (c.id.clone(), None, at, dir)));
+        anchors.extend(glyph_anchors(&ss.sketch, &c.kind).into_iter().map(|(at, dir)| (c.id.clone(), None, ss.plane.to_world(at), dir_world(dir))));
+    }
+    let wire_failing = ss.report.wires.as_ref().map(|w| &w.failing);
+    for wc in ss.sketch.wire_constraints.iter().filter(|c| !c.kind.is_dimension() && !hidden.contains(c.id.as_str())) {
+        if app.ui.constraint_glyphs_selected_only
+            && !(wire_failing.is_some_and(|f| f.contains(&wc.id))
+                || picked.as_deref() == Some(wc.id.as_str())
+                || wire_constraint_matches_selection(&ss.sketch, wc, &app.session.selection, Some(sid)))
+        {
+            continue;
+        }
+        anchors.extend(wire_glyph_anchors(&ss.sketch, &ss.plane, &wc.kind).into_iter().map(|(at, dir)| (wc.id.clone(), None, at, dir)));
     }
     // Geometry fixed by its own flag rather than a Fix constraint shows the Fix glyph too.
     for (id, fixed, at, dir) in fixed_anchors(&ss.sketch) {
         if app.ui.constraint_glyphs_selected_only && !fixed_matches_selection(&ss.sketch, fixed, &app.session.selection) {
             continue;
         }
-        anchors.push((id, Some(fixed), at, dir));
+        anchors.push((id, Some(fixed), ss.plane.to_world(at), dir_world(dir)));
     }
     let mut placed: Vec<(String, Pos2, Pos2, Option<Fixed>)> = Vec::new();
     for (id, fixed, at, dir) in anchors {
-        let Some(base) = proj.to_screen(ss.plane.to_world(at)) else { continue };
+        let Some(base) = proj.to_screen(at) else { continue };
         // The entity's direction on screen, and its side.
-        let side = match dir.and_then(|d| proj.to_screen(ss.plane.to_world(at + d))) {
+        let side = match dir.and_then(|d| proj.to_screen(at + d)) {
             Some(q) => {
                 let t = (q - base).normalized();
                 if t.length() > 0.5 { egui::vec2(-t.y, t.x) } else { egui::vec2(0.7, -0.7) }
@@ -2992,6 +3019,28 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
                 painter.circle_filled(q, 4.5, tk.accent);
             }
         }
+        if let Some(wc) = ss.sketch.wire_constraints.iter().find(|c| &c.id == id) {
+            for wid in wc.kind.wires() {
+                if let Some(w) = ss.sketch.wire_index(wid).and_then(|wi| ss.sketch.wires.get(wi)) {
+                    crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, Stroke::new(3.0, tk.accent.gamma_multiply(0.7)));
+                } else if let Some(ci) = ss.sketch.curve_index(wid) {
+                    crate::tools::paint_curve(
+                        &ss.sketch,
+                        ci,
+                        &ss.plane,
+                        painter,
+                        proj,
+                        Stroke::new(3.0, tk.accent.gamma_multiply(0.7)),
+                        &mut display_budget,
+                    );
+                }
+            }
+            for wp in wc.kind.points() {
+                if let Some(q) = ss.sketch.wire_operand_world_at(&wp, &ss.plane).and_then(|world| proj.to_screen(world)) {
+                    painter.circle_filled(q, 4.5, tk.accent);
+                }
+            }
+        }
     }
     let held = crate::sketch_group_canvas::held_set(&ss.sketch);
     let mut drawn: Vec<(String, Pos2)> = Vec::new();
@@ -3010,11 +3059,31 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             drawn_fixed.push((id.clone(), *sp));
             continue;
         }
-        let Some(c) = ss.sketch.constraints.iter().find(|c| &c.id == id) else { continue };
+        let planar = ss.sketch.constraints.iter().find(|c| &c.id == id);
+        let wire_c = if planar.is_none() { ss.sketch.wire_constraints.iter().find(|c| &c.id == id) } else { None };
+        let Some((kind_name, pattern_icon, failing, redundant, held_badge)) = (match (planar, wire_c) {
+            (Some(c), _) => {
+                let group = glyph_group(&ss.sketch, id);
+                let failing = group.iter().any(|g| ss.report.failing.contains(g));
+                let redundant = !failing && group.iter().all(|g| ss.report.redundant.contains(g));
+                let p_icon = ss.sketch.patterns.iter().find(|p| p.instances.first().and_then(|i| i.constraints.first()) == Some(id)).map(|p| {
+                    if matches!(p.kind, solidcraft_engine::sketch::SketchPatternKind::Circular { .. }) {
+                        "sketch_circ_pattern"
+                    } else {
+                        "sketch_rect_pattern"
+                    }
+                });
+                Some((c.kind.name(), p_icon, failing, redundant, crate::sketch_group_canvas::held(&held, &group)))
+            }
+            (None, Some(wc)) => {
+                let failing = wire_failing.is_some_and(|f| f.contains(id));
+                Some((wc.kind.name(), None, failing, false, false))
+            }
+            (None, None) => None,
+        }) else {
+            continue;
+        };
         let group = glyph_group(&ss.sketch, id);
-        let failing = group.iter().any(|g| ss.report.failing.contains(g));
-        // Redundant (already implied by the others, but holding): dimmed, not an error.
-        let redundant = !failing && group.iter().all(|g| ss.report.redundant.contains(g));
         let selected = picked.as_deref() == Some(id.as_str())
             || app.session.selection.iter().any(|s| matches!(s, solidcraft_engine::Sel::SketchConstraint { id: x } if group.contains(x)));
         let lit = selected || hovered.as_deref() == Some(id.as_str());
@@ -3024,7 +3093,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             tk.accent
         } else if redundant {
             tk.glyph_text.gamma_multiply(0.45)
-        } else if crate::sketch_group_canvas::held(&held, &group) {
+        } else if held_badge {
             tk.glyph_text.gamma_multiply(crate::sketch_group_canvas::HELD_FADE)
         } else {
             tk.glyph_text
@@ -3041,14 +3110,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             Stroke::new(1.0, if failing || lit { col } else { tk.glyph_edge }),
             egui::StrokeKind::Inside,
         );
-        let pattern_icon = ss.sketch.patterns.iter().find(|p| p.instances.first().and_then(|i| i.constraints.first()) == Some(id)).map(|p| {
-            if matches!(p.kind, solidcraft_engine::sketch::SketchPatternKind::Circular { .. }) {
-                "sketch_circ_pattern"
-            } else {
-                "sketch_rect_pattern"
-            }
-        });
-        if let Some(icon) = pattern_icon.or_else(|| glyph_icon(c.kind.name())) {
+        if let Some(icon) = pattern_icon.or_else(|| glyph_icon(kind_name)) {
             crate::icons::paint_icon(painter, r.shrink(2.0 * scale), icon, f32::from(col.a()) / 255.0);
         }
         drawn.push((id.clone(), *sp));
@@ -3100,12 +3162,16 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             // Fixed by its own flag: the glyph names the geometry it holds.
             Some(_) => format!("Fix ({id})"),
             None => {
-                let c = ss.sketch.constraints.iter().find(|c| c.id == id)?;
-                let ids = glyph_group(&ss.sketch, &id).join(", ");
-                if ss.report.redundant.contains(&id) {
-                    format!("{} ({ids}), redundant: already implied by other constraints", c.kind.name())
+                if let Some(c) = ss.sketch.constraints.iter().find(|c| c.id == id) {
+                    let ids = glyph_group(&ss.sketch, &id).join(", ");
+                    if ss.report.redundant.contains(&id) {
+                        format!("{} ({ids}), redundant: already implied by other constraints", c.kind.name())
+                    } else {
+                        format!("{} ({ids})", c.kind.name())
+                    }
                 } else {
-                    format!("{} ({ids})", c.kind.name())
+                    let wc = ss.sketch.wire_constraints.iter().find(|c| c.id == id)?;
+                    format!("{} ({id})", wc.kind.name())
                 }
             }
         };
@@ -3257,6 +3323,61 @@ fn glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::
         | Concentric { a, b }
         | Tangent { a, b }
         | Smooth { a, b } => [mid(a), mid(b)].into_iter().flatten().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn wire_constraint_matches_selection(
+    sk: &solidcraft_engine::sketch::Sketch,
+    wc: &solidcraft_engine::sketch::WireConstraint,
+    selected: &[solidcraft_engine::Sel],
+    active: Option<u64>,
+) -> bool {
+    let wires = wc.kind.wires();
+    let points = wc.kind.points();
+    selected.iter().any(|item| match item {
+        solidcraft_engine::Sel::SketchConstraint { id } => id == &wc.id,
+        solidcraft_engine::Sel::SketchCurve { id, .. } => wires.contains(&id.as_str()),
+        solidcraft_engine::Sel::SketchPoint { id } => {
+            if let Some((wp, _)) = sk.resolve_wire_point_ref(active, id) {
+                points.contains(&wp) || wires.contains(&wp.wire.as_str())
+            } else {
+                points.iter().any(|p| p.wire == *id) || wires.contains(&id.as_str())
+            }
+        }
+        _ => false,
+    })
+}
+
+/// World-space anchors for 3D constraint glyphs (`(position, optional curve tangent direction)`).
+fn wire_glyph_anchors(
+    sk: &solidcraft_engine::sketch::Sketch,
+    plane: &Plane,
+    k: &solidcraft_engine::sketch::WireConstraintKind,
+) -> Vec<(Vec3, Option<Vec3>)> {
+    use solidcraft_engine::sketch::WireConstraintKind::*;
+    let mid = |id: &str| sk.wire_curve_mid_world_at(id, plane);
+    let pt = |p: &solidcraft_engine::sketch::WirePoint| sk.wire_operand_world_at(p, plane).map(|v| (v, None));
+    match k {
+        Coincident { a, b } => pt(a).or_else(|| pt(b)).into_iter().collect(),
+        PointOnLine { p, .. } | PointOnCurve { p, .. } | OnPlane { p, .. } => pt(p).into_iter().collect(),
+        Fix { p, at, .. } => sk.wire_operand_world_at(p, plane).or(Some(*at)).map(|v| (v, None)).into_iter().collect(),
+        AlongAxis { line, .. } | ParallelToPlane { line, .. } => mid(line).into_iter().collect(),
+        Parallel { a, b } | Collinear { a, b } | Equal { a, b, .. } => [mid(a), mid(b)].into_iter().flatten().collect(),
+        Perpendicular { a, b } => {
+            let shared = (0..=1).find_map(|ia| {
+                let pa = sk.wire_operand_world_at(&solidcraft_engine::sketch::WirePoint { wire: a.clone(), index: ia }, plane)?;
+                (0..=1).find_map(|ib| {
+                    let pb = sk.wire_operand_world_at(&solidcraft_engine::sketch::WirePoint { wire: b.clone(), index: ib }, plane)?;
+                    (pa.dist(pb) < 1e-4).then_some(pa)
+                })
+            });
+            if let Some(corner) = shared { vec![(corner, None)] } else { [mid(a), mid(b)].into_iter().flatten().collect() }
+        }
+        Tangent { line, arc, line_end, .. } => sk
+            .wire_operand_world_at(&solidcraft_engine::sketch::WirePoint { wire: line.clone(), index: *line_end }, plane)
+            .map(|v| vec![(v, None)])
+            .unwrap_or_else(|| [mid(line), mid(arc)].into_iter().flatten().collect()),
         _ => Vec::new(),
     }
 }
@@ -3694,6 +3815,9 @@ mod glyph_zoom_tests {
     #[test]
     fn constraint_glyph_and_snap_icons_cover_every_kind_without_placeholders() {
         for name in [
+            "Along X",
+            "Along Y",
+            "Along Z",
             "Coincident",
             "Collinear",
             "Concentric",
@@ -3701,6 +3825,7 @@ mod glyph_zoom_tests {
             "Fix",
             "Horizontal",
             "MidPoint",
+            "On Plane",
             "Parallel",
             "Perpendicular",
             "Pierce",
@@ -3983,6 +4108,49 @@ mod glyph_zoom_tests {
             sk.constraints
         );
         h.step(&json!({"key": "Escape"})).unwrap();
+    }
+
+    #[test]
+    fn three_d_constraint_glyphs_render_hover_select_and_delete() {
+        use serde_json::json;
+        use solidcraft_engine::Sel;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.set_origin_shown(false);
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+        let w1 = h.app.run("sketch.line3d", json!({"points": [[0, 0, 10], [20, 4, 10]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        let c_x = h.app.run("sketch.constraint.along_x", json!({"line": w1})).unwrap()["constraints"][0].as_str().unwrap().to_string();
+        h.app.run("sketch.constraint.on_plane", json!({"point": format!("{w1}.start"), "plane": "xy"})).unwrap();
+        h.app.run("sketch.constraint.fix", json!({"entities": [format!("{w1}.end")], "fixed": true})).unwrap();
+        h.call("ui.view", json!({"view": "home"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        h.settle();
+        h.frames(2);
+
+        let glyphs = super::glyph_positions();
+        let at_x = glyphs.iter().find(|(id, _)| id == &c_x).map(|(_, p)| *p).expect("Along X 3D glyph placed");
+        assert!(glyphs.len() >= 3, "expected Along X, On Plane, and Fix 3D glyphs, got {glyphs:?}");
+
+        h.call("ui.move", json!({"x": at_x.x, "y": at_x.y}));
+        h.frames(2);
+        assert_eq!(super::glyph_at(at_x).as_deref(), Some(c_x.as_str()));
+        assert!(crate::scenario::rect_of("sketch:glyph_label").is_some(), "hovering 3D glyph paints its label chip");
+
+        h.call("ui.click", json!({"x": at_x.x, "y": at_x.y}));
+        h.frames(2);
+        assert_eq!(h.app.session.selection, vec![Sel::SketchConstraint { id: c_x.clone() }]);
+
+        h.step(&json!({"key": "Delete"})).unwrap();
+        h.settle();
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let sk = &st.sketch(sid).unwrap().sketch;
+        assert!(sk.wire_constraints.iter().all(|c| c.id != c_x), "Delete removes selected 3D constraint");
+        h.app.run("edit.undo", json!({})).unwrap();
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let sk = &st.sketch(sid).unwrap().sketch;
+        assert!(sk.wire_constraints.iter().any(|c| c.id == c_x), "Undo restores 3D constraint");
     }
 }
 

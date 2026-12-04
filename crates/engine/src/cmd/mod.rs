@@ -192,6 +192,7 @@ pub use sketch::dimension_roles;
 pub(crate) use sketch::face::face_pick_form;
 pub(crate) use sketch::finish_model_edit;
 pub use sketch_3d::extend_wire_preview;
+pub use sketch_3d::is_3d_constraint_command;
 pub use sketch_3d::trim_wire_piece;
 pub use sketch_construction::ConstructionLine;
 pub use sketch_construction::construction_line_choice;

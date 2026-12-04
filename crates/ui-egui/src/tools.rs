@@ -59,6 +59,11 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "sketch.constraint.collinear", scopes: &[], bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.constraint.midpoint", scopes: &[], bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.constraint.symmetry", scopes: &[], bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "sketch.constraint.along_axis", scopes: &[], bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "sketch.constraint.along_x", scopes: &[], bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "sketch.constraint.along_y", scopes: &[], bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "sketch.constraint.along_z", scopes: &[], bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "sketch.constraint.on_plane", scopes: &[], bindings: &[], audit: Audit::VerifiedNoOp },
 ];
 
 #[cfg(test)]
@@ -199,6 +204,11 @@ impl Tool {
             "sketch.constraint.collinear" => ("sketch.constraint.collinear", Kind::Pick(2)),
             "sketch.constraint.midpoint" => ("sketch.constraint.midpoint", Kind::Pick(2)),
             "sketch.constraint.symmetry" => ("sketch.constraint.symmetry", Kind::Pick(3)),
+            "sketch.constraint.along_x" => ("sketch.constraint.along_x", Kind::Pick(1)),
+            "sketch.constraint.along_y" => ("sketch.constraint.along_y", Kind::Pick(1)),
+            "sketch.constraint.along_z" => ("sketch.constraint.along_z", Kind::Pick(1)),
+            "sketch.constraint.along_axis" => ("sketch.constraint.along_axis", Kind::Pick(2)),
+            "sketch.constraint.on_plane" => ("sketch.constraint.on_plane", Kind::Pick(2)),
             _ => return crate::sketch_tools::tool_for(id),
         };
         Some(Tool {
@@ -656,12 +666,46 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 // Keep main's hit order unless the enhanced projection workflow is enabled.
                 hits.iter().find_map(|h| match h {
                     Hit::SketchPoint { id, .. } | Hit::SketchCurve { id, .. } => Some(id.clone()),
+                    Hit::SketchPoint3d { sketch, id, .. } if Some(*sketch) == active => {
+                        let st = crate::open_meshing::session_world(&app.session);
+                        st.sketch(*sketch)?.sketch.wire_point_operand_ref(Some(*sketch), id)
+                    }
                     Hit::Axis { name } => axis_pick(app, &tool, name),
                     _ => None,
                 })
             };
-            // Fix never projects model or foreign-sketch geometry.
-            let projects = tool.cmd != "sketch.constraint.fix";
+            // Fix and single-sketch 3D axis/plane constraints never project external geometry.
+            let projects = !matches!(
+                tool.cmd,
+                "sketch.constraint.fix"
+                    | "sketch.constraint.along_x"
+                    | "sketch.constraint.along_y"
+                    | "sketch.constraint.along_z"
+                    | "sketch.constraint.along_axis"
+                    | "sketch.constraint.on_plane"
+            );
+            let takes_plane = tool.cmd == "sketch.constraint.on_plane" || (tool.cmd == "sketch.constraint.parallel" && crate::sketch3d::active(app));
+            let plane_pick = || -> Option<String> {
+                if !takes_plane {
+                    return None;
+                }
+                hits.iter().find_map(|h| match h {
+                    Hit::Plane { name, .. } => Some(
+                        solidcraft_engine::sketch::OriginPlane::from_name(name)
+                            .map(|o| {
+                                match o {
+                                    solidcraft_engine::sketch::OriginPlane::Xy => "xy",
+                                    solidcraft_engine::sketch::OriginPlane::Yz => "yz",
+                                    solidcraft_engine::sketch::OriginPlane::Xz => "xz",
+                                }
+                                .to_string()
+                            })
+                            .unwrap_or_else(|| name.clone()),
+                    ),
+                    Hit::Face { body, point, .. } => Some(json!({"face": [point.x, point.y, point.z], "body": body}).to_string()),
+                    _ => None,
+                })
+            };
             // With nothing of the sketch there, a body's edge or vertex is picked (kept as its
             // reference): the command projects it, so any body can be constrained to, a mirrored
             // copy too (#6348). Another sketch's curve is projected here first ([`project_pick`]).
@@ -677,10 +721,12 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     })
                     .map(|r| r.to_string())
             };
-            if let Some(id) = entity
+            let picked = entity
                 .or_else(model)
                 .or_else(|| foreign_point.filter(|_| projects).and_then(|h| project_pick(app, &[h])).map(|(id, _)| id))
                 .or_else(|| if projects && app.ui.project_link_tools { project_pick(app, &hits).map(|(id, _)| id) } else { None })
+                .or_else(plane_pick);
+            if let Some(id) = picked
                 && !tool.picks.contains(&id)
             {
                 tool.picks.push(id);
@@ -1115,13 +1161,28 @@ fn line_axis_mode(sk: &solidcraft_engine::sketch::Sketch, line: &str) -> Option<
 }
 
 fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
-    sketch.and_then(|sk| sk.curve_index(id).and_then(|ci| sk.shape(ci))).is_some_and(|sh| matches!(sh, solidcraft_engine::sketch::Shape::Line { .. }))
+    sketch.is_some_and(|sk| {
+        sk.curve_index(id).and_then(|ci| sk.shape(ci)).is_some_and(|sh| matches!(sh, solidcraft_engine::sketch::Shape::Line { .. }))
+            || sk.is_line_operand(id)
+    })
 }
 
-/// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
-/// to another line (`relation_3d`) for Parallel and Perpendicular only.
+/// Whether the constraint `cmd` takes a drawn 3D line as an operand.
 pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
-    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+    matches!(
+        cmd,
+        "sketch.constraint.along_x"
+            | "sketch.constraint.along_y"
+            | "sketch.constraint.along_z"
+            | "sketch.constraint.along_axis"
+            | "sketch.constraint.parallel"
+            | "sketch.constraint.perpendicular"
+            | "sketch.constraint.collinear"
+            | "sketch.constraint.equal"
+            | "sketch.constraint.tangent"
+            | "sketch.constraint.coincident"
+            | "sketch.constraint.fix"
+    )
 }
 
 pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
@@ -1129,6 +1190,10 @@ pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidc
         return takes_drawn_3d_line(cmd);
     }
     match cmd {
+        "sketch.constraint.along_x" | "sketch.constraint.along_y" | "sketch.constraint.along_z" | "sketch.constraint.along_axis" => {
+            sketch.is_some_and(|sk| sk.is_drawn_line(id))
+        }
+        "sketch.constraint.on_plane" => false,
         "sketch.constraint.horizontal"
         | "sketch.constraint.vertical"
         | "sketch.constraint.horizontal_vertical"
@@ -1158,7 +1223,9 @@ pub(crate) fn constraint_preselection(
 /// Move a compatible partial selection into a constraint tool's pick list so the user can finish
 /// by picking only the remaining operands. Returns `true` when `tool` was seeded.
 pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> bool {
-    use solidcraft_engine::Sel::{Axis, Edge, ExternalSketchCurve, ExternalSketchPoint, SketchCurve, SketchMidpoint, SketchPoint, Vertex};
+    use solidcraft_engine::Sel::{
+        Axis, Edge, ExternalSketchCurve, ExternalSketchPoint, Face, Plane, SketchCurve, SketchMidpoint, SketchPoint, Vertex,
+    };
     let selection = &app.session.selection;
     if selection.is_empty() {
         return false;
@@ -1188,8 +1255,13 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
         | "sketch.constraint.perpendicular"
         | "sketch.constraint.equal"
         | "sketch.constraint.collinear"
-        | "sketch.constraint.curvature" => (1, false),
-        "sketch.constraint.tangent" | "sketch.constraint.coincident" | "sketch.constraint.concentric" | "sketch.constraint.midpoint" => (1, true),
+        | "sketch.constraint.curvature"
+        | "sketch.constraint.along_axis" => (1, false),
+        "sketch.constraint.tangent"
+        | "sketch.constraint.coincident"
+        | "sketch.constraint.concentric"
+        | "sketch.constraint.midpoint"
+        | "sketch.constraint.on_plane" => (1, true),
         "sketch.constraint.symmetry" => (2, true),
         "sketch.constraint.polygon" => (2, false),
         "sketch.constrainer" => (200, true),
@@ -1198,9 +1270,13 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
     if selection.len() > max_picks {
         return false;
     }
-    let takes_external = !matches!(tool.cmd, "sketch.constraint.fix" | "sketch.constraint.polygon" | "sketch.constrainer");
+    let takes_external = !matches!(
+        tool.cmd,
+        "sketch.constraint.fix" | "sketch.constraint.polygon" | "sketch.constrainer" | "sketch.constraint.along_axis" | "sketch.constraint.on_plane"
+    );
     // Tangent takes curve end points, never standalone vertices or external sketch points.
     let takes_external_points = takes_external && takes_points && tool.cmd != "sketch.constraint.tangent";
+    let takes_planes = tool.cmd == "sketch.constraint.on_plane" || (tool.cmd == "sketch.constraint.parallel" && crate::sketch3d::active(app));
     let mut picks = Vec::with_capacity(selection.len());
     for sel in selection {
         let Some(id) = (match sel {
@@ -1212,7 +1288,7 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
             {
                 Some(json!({"sketch": s, "curve": id}).to_string())
             }
-            SketchPoint { id } if takes_points => Some(id.clone()),
+            SketchPoint { id } if takes_points => Some(sketch.and_then(|sk| sk.wire_point_operand_ref(active, id)).unwrap_or_else(|| id.clone())),
             Edge { body, point, .. } if takes_external => Some(json!({"edge": [point.x, point.y, point.z], "body": body}).to_string()),
             ExternalSketchCurve { sketch: s, id }
                 if takes_external && curve_compatible_with_constraint(tool.cmd, state.sketch(*s).map(|ss| &ss.sketch), id) =>
@@ -1221,6 +1297,19 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
             }
             Vertex { body, point } if takes_external_points => Some(json!({"vertex": [point.x, point.y, point.z], "body": body}).to_string()),
             ExternalSketchPoint { sketch, id } if takes_external_points => Some(json!({"sketch": sketch, "point": id}).to_string()),
+            Plane { name } if takes_planes => Some(
+                solidcraft_engine::sketch::OriginPlane::from_name(name)
+                    .map(|o| {
+                        match o {
+                            solidcraft_engine::sketch::OriginPlane::Xy => "xy",
+                            solidcraft_engine::sketch::OriginPlane::Yz => "yz",
+                            solidcraft_engine::sketch::OriginPlane::Xz => "xz",
+                        }
+                        .to_string()
+                    })
+                    .unwrap_or_else(|| name.clone()),
+            ),
+            Face { body, point, .. } if takes_planes => Some(json!({"face": [point.x, point.y, point.z], "body": body}).to_string()),
             Axis { name } if tool.cmd == "sketch.constraint.symmetry" => own_axis(app, name).map(str::to_string),
             Axis { name } => axis_pick(app, tool, name),
             _ => None,
@@ -1312,6 +1401,7 @@ fn axis_pick(app: &SolveApp, tool: &Tool, name: &str) -> Option<String> {
         // Symmetry takes no axis reference, so the axis isn't taken when a curve or point of the
         // sketch has its `x` / `y` as id: the command would read that entity instead.
         "sketch.constraint.symmetry" => own_axis(app, name).map(str::to_string),
+        "sketch.constraint.along_axis" => matches!(name, "X" | "Y" | "Z").then(|| json!({"axis": name}).to_string()),
         cmd if cmd == "sketch.constraint.coincident" || takes_axis_curve(cmd) => axis_operand(app, name).map(|v| match v {
             Value::String(id) => id,
             other => other.to_string(),
@@ -1396,6 +1486,10 @@ fn active_entity(app: &SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
     let active = app.session.active_sketch?;
     hits.iter().find_map(|h| match h {
         Hit::SketchPoint { sketch, id, .. } if *sketch == active => Some((id.clone(), false)),
+        Hit::SketchPoint3d { sketch, id, .. } if *sketch == active => {
+            let st = crate::open_meshing::session_world(&app.session);
+            st.sketch(*sketch)?.sketch.wire_point_operand_ref(Some(*sketch), id).map(|r| (r, false))
+        }
         Hit::SketchCurve { sketch, id, .. } if *sketch == active => Some((id.clone(), true)),
         _ => None,
     })
@@ -1430,6 +1524,37 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
     let k: Vec<Value> = t.picks.iter().map(|pick| serde_json::from_str(pick).ok().filter(Value::is_object).unwrap_or_else(|| json!(pick))).collect();
     let params = match t.cmd {
         "sketch.constraint.fix" => json!({"entity": k[0]}),
+        "sketch.constraint.along_x" | "sketch.constraint.along_y" | "sketch.constraint.along_z" => json!({"line": k[0]}),
+        "sketch.constraint.along_axis" => {
+            let axis = |v: &Value| v.get("axis").and_then(Value::as_str).map(str::to_ascii_lowercase);
+            match (axis(&k[0]), axis(&k[1])) {
+                (Some(ax), None) => json!({"line": k[1], "axis": ax}),
+                (None, Some(ax)) => json!({"line": k[0], "axis": ax}),
+                _ => {
+                    app.set_status("Along Axis: pick a drawn 3D line and an origin axis (X, Y or Z)", true);
+                    return false;
+                }
+            }
+        }
+        "sketch.constraint.on_plane" => {
+            let is_point = |v: &Value| {
+                v.as_str().is_some_and(|r| {
+                    let st = crate::open_meshing::session_world(&app.session);
+                    app.session
+                        .active_sketch
+                        .and_then(|sid| st.sketch(sid))
+                        .is_some_and(|ss| ss.sketch.wire_point_operand_ref(Some(ss.feature), r).is_some())
+                })
+            };
+            match (is_point(&k[0]), is_point(&k[1])) {
+                (true, false) => json!({"point": k[0], "plane": k[1]}),
+                (false, true) => json!({"point": k[1], "plane": k[0]}),
+                _ => {
+                    app.set_status("On Plane: pick a 3D point and a plane (XY, YZ, XZ, construction plane or planar face)", true);
+                    return false;
+                }
+            }
+        }
         "sketch.constraint.coincident" => json!({"a": k[0], "b": k[1]}),
         // In pick order: a point and a line either way round, or two lines to centre.
         "sketch.constraint.midpoint" => json!({"a": k[0], "b": k[1]}),
@@ -1463,11 +1588,20 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
 /// edge there too.
 fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
     let points = match cmd {
-        "sketch.constraint.collinear" | "sketch.constraint.equal" | "sketch.constraint.parallel" | "sketch.constraint.perpendicular" => false,
+        "sketch.constraint.collinear"
+        | "sketch.constraint.equal"
+        | "sketch.constraint.parallel"
+        | "sketch.constraint.perpendicular"
+        | "sketch.constraint.along_x"
+        | "sketch.constraint.along_y"
+        | "sketch.constraint.along_z"
+        | "sketch.constraint.along_axis" => false,
         "sketch.constraint.tangent" => true,
         _ => return hits,
     };
-    hits.into_iter().filter(|h| !matches!(h, Hit::Vertex { .. }) && (points || !matches!(h, Hit::SketchPoint { .. }))).collect()
+    hits.into_iter()
+        .filter(|h| !matches!(h, Hit::Vertex { .. }) && (points || !matches!(h, Hit::SketchPoint { .. } | Hit::SketchPoint3d { .. })))
+        .collect()
 }
 
 /// Take back a pending spline point before undo or Backspace reaches the sketch.
@@ -1915,7 +2049,15 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         for id in &t.picks {
             if let Some(ci) = ss.sketch.curve_index(id) {
                 highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
+            } else if let Some(w) = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi))
+                && w.fit.len() > 1
+            {
+                paint_sketch_path(&w.pts, 0, 0.0, painter, proj, curve_stroke);
             } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
+                highlight_point(painter, sp);
+            } else if let Some(sp) =
+                ss.sketch.point_operand(id).and_then(|wp| ss.sketch.wire_operand_world_at(&wp, &ss.plane)).and_then(|world| proj.to_screen(world))
+            {
                 highlight_point(painter, sp);
             } else if let Ok(v) = serde_json::from_str::<Value>(id) {
                 if let Some(axis) = v.get("axis").and_then(Value::as_str) {

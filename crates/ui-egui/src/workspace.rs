@@ -984,6 +984,11 @@ pub const SECTIONS: &[Section] = &[
             // Horizontal or Vertical alone, whichever way the line runs now: in the drop-down.
             "sketch.constraint.horizontal",
             "sketch.constraint.vertical",
+            // 3D sketch axis & plane constraints (shown only in active 3D sketches).
+            "sketch.constraint.along_x",
+            "sketch.constraint.along_y",
+            "sketch.constraint.along_z",
+            "sketch.constraint.on_plane",
             "sketch.construction",
             "sketch.constrainer",
             "sketch.group.make",

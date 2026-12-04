@@ -409,7 +409,9 @@ fn unconstrained_total(sketch: &solidcraft_engine::sketch::Sketch) -> usize {
                 && matches!(c.kind, solidcraft_engine::sketch::CurveKind::Circle { .. } | solidcraft_engine::sketch::CurveKind::Ellipse { .. })
         })
         .count();
-    coordinates.saturating_add(radii)
+    let wire_coordinates =
+        sketch.wires.iter().filter(|w| w.link.is_none() && !w.fit.is_empty()).map(|w| w.fit.len()).sum::<usize>().saturating_mul(3);
+    coordinates.saturating_add(radii).saturating_add(wire_coordinates)
 }
 
 fn constrained_fraction(remaining: usize, total: usize, solved: bool) -> f32 {
@@ -1826,5 +1828,42 @@ mod tests {
         let expected_x = t.space_12 - t.space_4;
         assert!(header.left() - options.left() >= expected_x - 0.5, "body left inset matches footer/dialog padding");
         assert!(header.top() - options.top() >= t.space_6 - 0.5, "body top inset gives breathing room below header");
+    }
+
+    #[test]
+    fn three_d_sketch_dof_meter_updates_as_constraints_are_added() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let sid = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+        h.settle();
+        assert!(h.widget("No geometry yet").is_some());
+
+        let w1 = h.app.run("sketch.line3d", json!({"points": [[0, 0, 10], [20, 4, 12]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        h.settle();
+        let st = h.app.session.world_state().unwrap();
+        let ss = st.sketch(sid).unwrap();
+        assert_eq!(unconstrained_total(&ss.sketch), 6);
+        assert_eq!(ss.report.shown_dof(), 6);
+        assert!(h.widget("6 degrees of freedom left").is_some());
+        assert_eq!(crate::scenario::count_of("sketch_palette:constrained_fraction"), Some(0.0));
+
+        h.app.run("sketch.constraint.along_x", json!({"line": w1})).unwrap();
+        h.app.run("sketch.constraint.fix", json!({"entities": [format!("{w1}.start")], "fixed": true})).unwrap();
+        h.settle();
+        let st = h.app.session.world_state().unwrap();
+        let ss = st.sketch(sid).unwrap();
+        assert_eq!(ss.report.shown_dof(), 1);
+        assert!(h.widget("1 degree of freedom left").is_some());
+        let frac = crate::scenario::count_of("sketch_palette:constrained_fraction").unwrap();
+        assert!((frac - (1.0 - 1.0 / 6.0)).abs() < 1e-4, "expected 5/6 constrained fraction, got {frac}");
+
+        h.app.run("sketch.constraint.fix", json!({"entities": [format!("{w1}.end")], "fixed": true})).unwrap();
+        h.settle();
+        let st = h.app.session.world_state().unwrap();
+        let ss = st.sketch(sid).unwrap();
+        assert_eq!(ss.report.shown_dof(), 0);
+        assert!(h.widget("Fully constrained").is_some());
+        assert_eq!(crate::scenario::count_of("sketch_palette:constrained_fraction"), Some(1.0));
     }
 }

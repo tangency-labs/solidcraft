@@ -1176,3 +1176,36 @@ fn face_dimension_identity_keeps_pick_coordinates_without_accepting_duplicate_pi
     assert!(matches!(&sk.wire_constraints[0].kind.model_plane().unwrap().source,
         crate::LinkSource::Face { at, .. } if *at == v(1.0,2.0,0.0)));
 }
+
+#[test]
+fn wire_constraint_names_and_point_ref_helpers() {
+    use solidcraft_kernel::api::record::Plane;
+
+    assert_eq!(WireConstraintKind::AlongAxis { line: "w1".into(), axis: Axis::X }.name(), "Along X");
+    assert_eq!(WireConstraintKind::AlongAxis { line: "w1".into(), axis: Axis::Y }.name(), "Along Y");
+    assert_eq!(WireConstraintKind::AlongAxis { line: "w1".into(), axis: Axis::Z }.name(), "Along Z");
+    let wp = WirePoint { wire: "w1".into(), index: 0 };
+    assert_eq!(WireConstraintKind::OnPlane { p: wp.clone(), plane: OriginPlane::Xy.into() }.name(), "On Plane");
+    assert_eq!(WireConstraintKind::ParallelToPlane { line: "w1".into(), plane: OriginPlane::Xy.into() }.name(), "Parallel");
+    assert_eq!(WireConstraintKind::Equal { a: "w1".into(), b: "w2".into(), arcs: false }.name(), "Equal");
+    assert_eq!(WireConstraintKind::Fix { p: wp, at: Vec3::ZERO, exprs: None }.name(), "Fix");
+
+    let mut sk = Sketch::new();
+    let w1 = sk.add_drawn_wire_in(&[v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)], WireSpace::World).unwrap();
+    let p1 = sk.add_drawn_wire_in(&[v(5.0, 6.0, 7.0)], WireSpace::World).unwrap();
+
+    let (resolved, canon) = sk.resolve_wire_point_ref(Some(3), &format!("3:{w1}:1")).expect("prefixed fit point");
+    assert_eq!(resolved, WirePoint { wire: w1.clone(), index: 1 });
+    assert_eq!(canon, format!("{w1}.1"));
+    assert_eq!(sk.wire_point_operand_ref(Some(3), &format!("3:{w1}:0")), Some(format!("{w1}.0")));
+    assert_eq!(sk.wire_point_operand_ref(Some(3), &format!("{w1}.end")), Some(format!("{w1}.end")));
+    assert_eq!(sk.wire_point_operand_ref(Some(3), &format!("3:{p1}:0")), Some(p1.clone()));
+    assert!(sk.resolve_wire_point_ref(Some(3), "99:w1:0").is_none(), "other sketch prefix must not resolve");
+    assert!(sk.wire_point_operand_ref(Some(3), "99:w1:0").is_none(), "other sketch prefix must not resolve");
+
+    let plane = Plane::new(v(1.0, 2.0, 3.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap();
+    assert_eq!(sk.wire_operand_world_at(&WirePoint { wire: w1.clone(), index: 1 }, &plane), Some(v(10.0, 0.0, 0.0)));
+    let (mid, dir) = sk.wire_curve_mid_world_at(&w1, &plane).expect("3D line midpoint");
+    assert!((mid - v(5.0, 0.0, 0.0)).len() < 1e-9);
+    assert!((dir.unwrap() - v(1.0, 0.0, 0.0)).len() < 1e-9);
+}

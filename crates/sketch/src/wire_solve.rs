@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::{Plane, Vec3};
 
 use crate::linalg::{self, Mat};
 use crate::model::{CEILING_CONSTRAINTS, Result, Sketch, SketchError, in_range3};
@@ -425,6 +425,34 @@ impl WireConstraintKind {
     /// Whether it can be solved now: a model plane it is held to has been resolved.
     fn resolved(&self) -> bool {
         self.plane().is_none_or(|p| p.frame().is_some())
+    }
+
+    /// Display name matching planar `ConstraintKind::name` where shared, plus 3D-specific kinds.
+    pub fn name(&self) -> &'static str {
+        match self {
+            WireConstraintKind::Coincident { .. } => "Coincident",
+            WireConstraintKind::PointOnLine { .. } => "Coincident",
+            WireConstraintKind::PointOnCurve { .. } => "Coincident",
+            WireConstraintKind::Fix { .. } => "Fix",
+            WireConstraintKind::AlongAxis { axis: Axis::X, .. } => "Along X",
+            WireConstraintKind::AlongAxis { axis: Axis::Y, .. } => "Along Y",
+            WireConstraintKind::AlongAxis { axis: Axis::Z, .. } => "Along Z",
+            WireConstraintKind::Distance { .. } => "Distance",
+            WireConstraintKind::AxisDistance { axis: Axis::X, .. } => "Distance X",
+            WireConstraintKind::AxisDistance { axis: Axis::Y, .. } => "Distance Y",
+            WireConstraintKind::AxisDistance { axis: Axis::Z, .. } => "Distance Z",
+            WireConstraintKind::Angle { .. } => "Angle",
+            WireConstraintKind::Radius { .. } => "Radius",
+            WireConstraintKind::Parallel { .. } => "Parallel",
+            WireConstraintKind::ParallelToPlane { .. } => "Parallel",
+            WireConstraintKind::Perpendicular { .. } => "Perpendicular",
+            WireConstraintKind::Collinear { .. } => "Collinear",
+            WireConstraintKind::Equal { .. } => "Equal",
+            WireConstraintKind::Tangent { .. } => "Tangent",
+            WireConstraintKind::OnPlane { .. } => "On Plane",
+            WireConstraintKind::PlaneDistance { .. } => "Plane Distance",
+            WireConstraintKind::PlaneAngle { .. } => "Plane Angle",
+        }
     }
 
     /// Whether it is a dimension (it has a value).
@@ -891,6 +919,97 @@ impl Sketch {
         self.drawn_wire(&p.wire).and_then(|w| w.fit.get(p.index)).copied()
     }
 
+    /// Resolve a UI `Sel::SketchPoint` or canonical wire-point reference to a drawn [`WirePoint`]
+    /// and its canonical command ref (`"<wire>.<index>"` or `"<wire>"` for a 1-point wire).
+    /// Accepts `"{sketch}:{wire}:{index}"` only when `active_sketch` matches (or is `None`),
+    /// after ruling out any planar point whose own custom id matches `r`.
+    pub fn resolve_wire_point_ref(&self, active_sketch: Option<u64>, r: &str) -> Option<(WirePoint, String)> {
+        if self.point_index(r).is_some() {
+            return None;
+        }
+        if let Some(p) = self.wire_point(r) {
+            return Some((p, r.to_string()));
+        }
+        let local = strip_sketch_wire_prefix(active_sketch, r)?;
+        let (wire, idx) = local.rsplit_once(':')?;
+        let dot_ref = format!("{wire}.{idx}");
+        let p = self.wire_point(&dot_ref)?;
+        let canonical = if self.drawn_wire(&p.wire).is_some_and(|w| w.fit.len() == 1) { p.wire.clone() } else { format!("{}.{}", p.wire, p.index) };
+        Some((p, canonical))
+    }
+
+    /// Resolve a 3D point operand from either canonical wire notation (`"<wire>.<idx>"`, `"<wire>.start"`,
+    /// `"<wire>.end"`, `"<wire>"`) or viewport selection encoding (`"{sketch}:{wire}:{idx}"`),
+    /// including 1-point included wires whose `"fit"` list is empty. Returns `None` for planar 2D points.
+    pub fn wire_point_operand_ref(&self, active_sketch: Option<u64>, r: &str) -> Option<String> {
+        if self.point_index(r).is_some() {
+            return None;
+        }
+        if let Some((_, canonical)) = self.resolve_wire_point_ref(active_sketch, r) {
+            return Some(canonical);
+        }
+        if self.linked_wire(r).is_some_and(|w| w.pts.len() == 1) {
+            return Some(r.to_string());
+        }
+        if let Some((id, role)) = r.rsplit_once('.')
+            && self.linked_wire(id).is_some()
+            && matches!(role, "start" | "end")
+        {
+            return Some(r.to_string());
+        }
+        let local = strip_sketch_wire_prefix(active_sketch, r)?;
+        let (wire, idx) = local.rsplit_once(':')?;
+        (idx == "0" && self.linked_wire(wire).is_some_and(|w| w.pts.len() == 1)).then(|| wire.to_string())
+    }
+
+    /// Where any 3D point operand (`"w1.0"`, `"w1"`, linked `"w2.start"`, or planar point id) is in world space.
+    pub fn wire_operand_world_at(&self, p: &WirePoint, plane: &Plane) -> Option<Vec3> {
+        if let Some(at) = self.operand(&Ids::of(self), p).map(|op| match op {
+            Op::Moving(v) | Op::Fixed(v) => v,
+        }) {
+            return Some(at);
+        }
+        if p.index == 0
+            && let Some(pos2) = self.point_index(&p.wire).and_then(|i| self.point(i))
+        {
+            return Some(plane.to_world(pos2));
+        }
+        self.wire_point_at(p)
+    }
+
+    /// World midpoint and unit direction of a 3D line/arc, linked 3D wire, or 2D sketch line.
+    pub fn wire_curve_mid_world_at(&self, id: &str, plane: &Plane) -> Option<(Vec3, Option<Vec3>)> {
+        if let Some(w) = self.wires.get(self.wire_index(id)?) {
+            let pts = if w.pts.len() >= 2 { &w.pts } else { &w.fit };
+            let total: f64 = pts.windows(2).map(|seg| seg[0].dist(seg[1])).sum();
+            let mut acc = 0.0;
+            for seg in pts.windows(2) {
+                let len = seg[0].dist(seg[1]);
+                if acc + len >= total * 0.5 && len > 0.0 {
+                    let t = (total * 0.5 - acc) / len;
+                    return Some((seg[0].lerp(seg[1], t), (seg[1] - seg[0]).normalized()));
+                }
+                acc += len;
+            }
+            return pts.first().map(|p| (*p, None));
+        }
+        let ci = self.curve_index(id)?;
+        let poly = self.polyline(ci);
+        let total: f64 = poly.windows(2).map(|seg| seg[0].dist(seg[1])).sum();
+        let mut acc = 0.0;
+        for seg in poly.windows(2) {
+            let len = seg[0].dist(seg[1]);
+            if acc + len >= total * 0.5 && len > 0.0 {
+                let t = (total * 0.5 - acc) / len;
+                let mid = plane.to_world(seg[0].lerp(seg[1], t));
+                let dir = (plane.to_world(seg[1]) - plane.to_world(seg[0])).normalized();
+                return Some((mid, dir));
+            }
+            acc += len;
+        }
+        poly.first().map(|p| (plane.to_world(*p), None))
+    }
+
     /// A point a 3D constraint may be held to (#10616), by reference: a drawn 3D point
     /// ([`Sketch::wire_point`]), the start or end of a 3D curve included from the model
     /// (`<curve>.start`, `.end`, or an included point's own id), or a 2D point of the sketch.
@@ -927,7 +1046,8 @@ impl Sketch {
         self.curve_operand(&Ids::of(self), id).is_some()
     }
 
-    fn is_drawn_arc(&self, id: &str) -> bool {
+    /// Whether `id` is a drawn 3D arc.
+    pub fn is_drawn_arc(&self, id: &str) -> bool {
         self.drawn_wire(id).is_some_and(|w| w.arc.is_some())
     }
 
@@ -2122,6 +2242,14 @@ fn group_rank(blocks: &[Block], n: usize, rows: usize, x: &[f64], work: &mut f64
         }
     }
     linalg::rank_counted(&j, 1e-8, work, WORK_BUDGET)
+}
+
+/// Strip an optional numeric `{sketch}:` prefix from a wire point reference, rejecting another sketch's points.
+pub fn strip_sketch_wire_prefix(active_sketch: Option<u64>, r: &str) -> Option<&str> {
+    let Some((owner, rest)) = r.split_once(':') else {
+        return Some(r);
+    };
+    if let Ok(owner_id) = owner.parse::<u64>() { active_sketch.is_none_or(|a| a == owner_id).then_some(rest) } else { Some(r) }
 }
 
 #[cfg(test)]
