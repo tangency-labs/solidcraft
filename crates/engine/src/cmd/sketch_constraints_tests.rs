@@ -4221,6 +4221,38 @@ fn a_suppressed_constraint_survives_save_and_open() {
     assert!(reopened.doc.param(&p1).is_some(), "its parameter is still in the table");
 }
 
+/// A hand-edited file can mark a driven dimension suppressed too, which no command makes (a
+/// driven dimension constrains nothing, so there is nothing to suppress). It opens as driven
+/// only: it is measured again, not left with the stale value the file gives it (#26053). The
+/// rectangle's side l1 is 40 mm long, so the measurement is 40, not the 99 the file says.
+#[test]
+fn a_driven_dimension_saved_suppressed_opens_driven_and_measured() {
+    let mut s = new_sketch();
+    let ((d1, _), _) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": d1, "driven": true}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    fn mark(v: &mut Value, id: &str) -> bool {
+        match v {
+            Value::Object(o) if o.get("id").and_then(Value::as_str) == Some(id) && o.get("driven") == Some(&Value::Bool(true)) => {
+                o.insert("suppressed".into(), Value::Bool(true));
+                o.insert("value".into(), json!(99.0));
+                true
+            }
+            Value::Object(o) => o.values_mut().any(|x| mark(x, id)),
+            Value::Array(a) => a.iter_mut().any(|x| mark(x, id)),
+            _ => false,
+        }
+    }
+    assert!(mark(&mut saved, &d1), "the driven dimension is in the file");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    reopened.refresh();
+    let state = reopened.model.state();
+    let back = state.sketch(s.active_sketch.unwrap()).unwrap();
+    let c = back.sketch.constraints.iter().find(|c| c.id == d1).unwrap();
+    assert!(c.driven && !c.suppressed, "{c:?}");
+    assert!((c.kind.value().unwrap() - 40.0).abs() < 1e-6, "{c:?}");
+}
+
 /// Unsuppressing a constraint that now conflicts is refused, naming the failing constraints, and
 /// the design is untouched.
 #[test]
@@ -4619,6 +4651,30 @@ fn a_suppressed_half_axis_does_not_steer_the_next_ellipse_dimension() {
     run(&mut s, "sketch.suppress", json!({"constraints": [id]}));
     let again = run(&mut s, "sketch.dimension", json!({"entities": [e], "text_at": [3, 16], "half_axes": true}));
     assert_eq!(again["axis"], json!("major"), "{again}");
+}
+
+/// A trim that ends a line on a point its cutter crosses holds that point on the cutter. A
+/// suppressed PointOnCurve there holds nothing, so the trim holds the point as if it were not
+/// there: the cut end drives on the cutter afterwards (#26053).
+#[test]
+fn a_trim_holds_its_cut_point_past_a_suppressed_point_on_curve() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -10], [10, 10]], "ids": ["l2"], "connect": false}));
+    run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "m"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": "l1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": "l2"}));
+    let sk = sketch(&s);
+    let (m, l2) = (sk.resolve_point("m").unwrap(), sk.curve_index("l2").unwrap());
+    let on_cutter = |c: &solidcraft_sketch::Constraint| c.kind == ConstraintKind::PointOnCurve { p: m, c: l2 };
+    let id = sk.constraints.iter().find(|c| on_cutter(c)).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+    run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [15, 0]}));
+    // The trim renumbers curves: look the cutter and the point up again.
+    let sk = sketch(&s);
+    let (m, l2) = (sk.resolve_point("m").unwrap(), sk.curve_index("l2").unwrap());
+    let held = sk.constraints.iter().any(|c| c.drives() && c.kind == ConstraintKind::PointOnCurve { p: m, c: l2 });
+    assert!(held, "{:?} {:?}", sk.curves.iter().map(|c| &c.id).collect::<Vec<_>>(), sk.constraints);
 }
 
 /// Unlinking a curve from an Equal group leaves a suppressed Equal alone and does not put a

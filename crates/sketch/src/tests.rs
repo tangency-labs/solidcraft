@@ -5462,6 +5462,80 @@ fn a_suppressed_fix_frees_its_point() {
     assert_eq!(sk.points[p].pos, v(3.0, 4.0));
 }
 
+/// The cursor move a drag falls back on reads a suppressed constraint as deleted (#26053): a line
+/// drawn at a slant with a suppressed Horizontal is free, so its end goes where the cursor is.
+/// With the Horizontal read, the line starts 3 mm off level (residual 3, far over the accepted
+/// one) and the move refused to start.
+#[test]
+fn a_cursor_move_ignores_a_suppressed_constraint() {
+    let mut sk = Sketch::new();
+    let l = sk.add_line(v(0.0, 0.0), v(10.0, 3.0), None, None, None).unwrap();
+    let h = sk.add_constraint(ConstraintKind::Horizontal { l }, None).unwrap();
+    let i = sk.constraints.iter().position(|c| c.id == h).unwrap();
+    sk.constraints[i].suppressed = true;
+    let CurveKind::Line { b, .. } = sk.curves[l].kind else { panic!() };
+    // Nothing drives the end, so the move reaches the cursor (2, 2) mm away, within one step.
+    let target = v(12.0, 5.0);
+    assert!(move_point_towards(&mut sk, b, target, 100.0, None, |_, _| true), "the move is refused");
+    assert!(sk.points[b].pos.dist(target) < 1e-6, "{:?}", sk.points[b].pos);
+    assert!(sk.constraints[i].suppressed);
+}
+
+/// The sense of two parallel lines counts as turned only while the Parallel drives (#26053): the
+/// second line reversed end for end turns the sense the Parallel holds, which a suppressed
+/// Parallel holds no longer.
+#[test]
+fn a_suppressed_parallel_has_no_sense_to_flip() {
+    let mut stored = Sketch::new();
+    let l = stored.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let m = stored.add_line(v(0.0, 5.0), v(10.0, 5.0), None, None, None).unwrap();
+    let id = stored.add_constraint(ConstraintKind::Parallel { a: l, b: m }, None).unwrap();
+    let CurveKind::Line { a, b } = stored.curves[m].kind else { panic!() };
+    let mut turned = stored.clone();
+    turned.points[a].pos = v(10.0, 5.0);
+    turned.points[b].pos = v(0.0, 5.0);
+    assert_eq!(flips_from_stored(&turned, &stored), vec![id.clone()], "a driving Parallel's sense turned");
+    let i = stored.constraints.iter().position(|c| c.id == id).unwrap();
+    stored.constraints[i].suppressed = true;
+    turned.constraints[i].suppressed = true;
+    assert!(flips_from_stored(&turned, &stored).is_empty(), "{:?}", flips_from_stored(&turned, &stored));
+}
+
+/// A first dimension scales a free drawing about its middle; a suppressed Coincident to the origin
+/// does not tie it there, and a suppressed length is no size that stops the scaling (#26053). The
+/// line runs 10 to 20 mm along x: its middle is x = 15, so doubled about it the ends go to
+/// 15 - 10 = 5 and 15 + 10 = 25 (about the origin they would go to 20 and 40).
+#[test]
+fn a_first_dimension_ignores_suppressed_constraints() {
+    let mut sk = Sketch::new();
+    let l = sk.add_line(v(10.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let CurveKind::Line { a, b } = sk.curves[l].kind else { panic!() };
+    sk.add_constraint(ConstraintKind::Coincident { p: a, q: 0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Length { l, value: 7.0 }, None).unwrap();
+    for c in &mut sk.constraints {
+        c.suppressed = true;
+    }
+    let first = ConstraintKind::Length { l, value: 20.0 };
+    let scaled = sk.scaled_for_first_dimension(2.0, &first, false).expect("a suppressed length is no size");
+    assert!(scaled.points[a].pos.dist(v(5.0, 0.0)) < 1e-12, "{:?}", scaled.points[a].pos);
+    assert!(scaled.points[b].pos.dist(v(25.0, 0.0)) < 1e-12, "{:?}", scaled.points[b].pos);
+}
+
+/// A double-click chain follows coincident ends only while the Coincident drives (#26053).
+#[test]
+fn a_chain_does_not_follow_a_suppressed_coincident() {
+    let mut sk = Sketch::new();
+    let l0 = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let l1 = sk.add_line(v(10.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let (CurveKind::Line { b: end, .. }, CurveKind::Line { a: start, .. }) = (sk.curves[l0].kind.clone(), sk.curves[l1].kind.clone()) else {
+        panic!()
+    };
+    sk.add_constraint(ConstraintKind::Coincident { p: end, q: start }, None).unwrap();
+    assert_eq!(sk.chain(l0), vec![l0, l1]);
+    sk.constraints[0].suppressed = true;
+    assert_eq!(sk.chain(l0), vec![l0]);
+}
+
 #[test]
 fn a_suppressed_conflicting_constraint_is_not_failing() {
     let (_, sk) = suppression_fixtures().into_iter().last().unwrap();

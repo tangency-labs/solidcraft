@@ -770,29 +770,125 @@ fn glyphs(s: &mut Session, p: &Value) -> Result<Value> {
     reply("sketch.glyphs", result)
 }
 
-/// Why constraint `c` of `sk` cannot be suppressed, if it cannot.
-fn cannot_suppress(sk: &Sketch, c: &solidcraft_sketch::Constraint, cmd: &str) -> Result<()> {
+/// Why `sketch.suppress` refuses a constraint (#26053), for a panel to show before the click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuppressRefusal {
+    /// A group holds it.
+    Held,
+    /// A driven dimension constrains nothing.
+    Driven,
+    /// It belongs to a pattern.
+    Pattern,
+    /// It belongs to an offset.
+    Offset,
+    /// It keeps an offset parallel to its source.
+    FollowsOffset,
+}
+
+/// Why constraint `c` of `sk` cannot be suppressed, if it cannot: the one check behind
+/// `sketch.suppress` and the Sketch Palette's Constraints section.
+pub fn suppress_refusal(sk: &Sketch, c: &solidcraft_sketch::Constraint) -> Option<SuppressRefusal> {
     use ConstraintKind::*;
-    super::sketch_group::refuse_held(sk, &c.id, cmd)?;
+    if sk.is_held(&c.id) {
+        return Some(SuppressRefusal::Held);
+    }
     if c.driven {
-        return Err(bad(cmd, format!("`{}` is a driven dimension: it constrains nothing, so there is nothing to suppress", c.id)));
+        return Some(SuppressRefusal::Driven);
     }
-    let follows_offset = match c.kind {
-        Parallel { a, b } => match (sk.curves.get(a), sk.curves.get(b)) {
-            (Some(x), Some(y)) => sk.offsets.iter().any(|o| {
-                (o.sources.iter().any(|(s, _)| *s == x.id) && o.owns_output(&y.id))
-                    || (o.sources.iter().any(|(s, _)| *s == y.id) && o.owns_output(&x.id))
-            }),
-            _ => false,
-        },
-        _ => false,
-    };
     match c.kind {
-        PatternPoint { .. } | PatternRadius { .. } => Err(bad(cmd, format!("`{}` belongs to a pattern: edit or delete the pattern instead", c.id))),
-        OffsetDistance { .. } => Err(bad(cmd, format!("`{}` belongs to an offset: edit or delete the offset instead", c.id))),
-        _ if follows_offset => Err(bad(cmd, format!("`{}` keeps an offset parallel to its source: edit or delete the offset instead", c.id))),
-        _ => Ok(()),
+        PatternPoint { .. } | PatternRadius { .. } => Some(SuppressRefusal::Pattern),
+        OffsetDistance { .. } => Some(SuppressRefusal::Offset),
+        Parallel { a, b } => {
+            let (x, y) = (sk.curves.get(a)?, sk.curves.get(b)?);
+            sk.offsets
+                .iter()
+                .any(|o| {
+                    (o.sources.iter().any(|(s, _)| *s == x.id) && o.owns_output(&y.id))
+                        || (o.sources.iter().any(|(s, _)| *s == y.id) && o.owns_output(&x.id))
+                })
+                .then_some(SuppressRefusal::FollowsOffset)
+        }
+        _ => None,
     }
+}
+
+/// Why constraint `c` of `sk` cannot be suppressed, if it cannot, as the command's error.
+fn cannot_suppress(sk: &Sketch, c: &solidcraft_sketch::Constraint, cmd: &str) -> Result<()> {
+    let id = &c.id;
+    match suppress_refusal(sk, c) {
+        None => Ok(()),
+        Some(SuppressRefusal::Held) => {
+            super::sketch_group::refuse_held(sk, id, cmd)?;
+            Err(bad(cmd, format!("`{id}` is held by a group: open the group with Edit Group Contents to change it")))
+        }
+        Some(SuppressRefusal::Driven) => {
+            Err(bad(cmd, format!("`{id}` is a driven dimension: it constrains nothing, so there is nothing to suppress")))
+        }
+        Some(SuppressRefusal::Pattern) => Err(bad(cmd, format!("`{id}` belongs to a pattern: edit or delete the pattern instead"))),
+        Some(SuppressRefusal::Offset) => Err(bad(cmd, format!("`{id}` belongs to an offset: edit or delete the offset instead"))),
+        Some(SuppressRefusal::FollowsOffset) => {
+            Err(bad(cmd, format!("`{id}` keeps an offset parallel to its source: edit or delete the offset instead")))
+        }
+    }
+}
+
+/// What the constraint list says about a constraint (#26053), in the order the solver's report
+/// decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstraintStatus {
+    Suppressed,
+    Held,
+    Failing,
+    Redundant,
+    Driven,
+    Ok,
+}
+
+impl ConstraintStatus {
+    /// The name `sketch.constraint_list` gives it.
+    pub fn name(self) -> &'static str {
+        match self {
+            ConstraintStatus::Suppressed => "suppressed",
+            ConstraintStatus::Held => "held",
+            ConstraintStatus::Failing => "failing",
+            ConstraintStatus::Redundant => "redundant",
+            ConstraintStatus::Driven => "driven",
+            ConstraintStatus::Ok => "ok",
+        }
+    }
+}
+
+/// The status of constraint `c` of the solved sketch `ss`.
+pub fn constraint_status(ss: &solidcraft_doc::SolvedSketch, c: &solidcraft_sketch::Constraint) -> ConstraintStatus {
+    if c.suppressed {
+        ConstraintStatus::Suppressed
+    } else if ss.sketch.is_held(&c.id) {
+        ConstraintStatus::Held
+    } else if ss.report.failing.contains(&c.id) {
+        ConstraintStatus::Failing
+    } else if ss.report.redundant.contains(&c.id) {
+        ConstraintStatus::Redundant
+    } else if c.driven {
+        ConstraintStatus::Driven
+    } else {
+        ConstraintStatus::Ok
+    }
+}
+
+/// The constraints of `sk` the constraint list shows for the curves and points (indices) given:
+/// those on a given curve, on a point of one, or on a given point; every constraint when both
+/// are empty.
+pub fn listed_constraints<'a>(sk: &'a Sketch, curves: &'a [usize], points: &'a [usize]) -> impl Iterator<Item = &'a solidcraft_sketch::Constraint> {
+    let filtered = !curves.is_empty() || !points.is_empty();
+    sk.constraints.iter().filter(move |c| {
+        if !filtered {
+            return true;
+        }
+        let (ps, cs) = c.kind.indices();
+        cs.iter().any(|k| curves.contains(k))
+            || ps.iter().any(|q| curves.iter().any(|k| sk.curves.get(*k).is_some_and(|cu| cu.kind.uses(*q))))
+            || ps.iter().any(|q| points.contains(q))
+    })
 }
 
 /// Suppress or unsuppress constraints: one solve, one undo step, all or nothing.
@@ -859,35 +955,13 @@ fn constraint_list(s: &mut Session, p: &Value) -> Result<Value> {
         curves.iter().map(|c| sk.curve_index(c).ok_or_else(|| bad(cmd, format!("no curve `{c}`")))).collect::<Result<_>>()?;
     let want_points: Vec<usize> =
         points.iter().map(|q| sk.resolve_point(q).ok_or_else(|| bad(cmd, format!("no point `{q}`")))).collect::<Result<_>>()?;
-    let filtered = !curves.is_empty() || !points.is_empty();
-    let rows: Vec<ConstraintRow> = sk
-        .constraints
-        .iter()
-        .filter_map(|c| {
+    let rows: Vec<ConstraintRow> = listed_constraints(sk, &want_curves, &want_points)
+        .map(|c| {
             let (ps, cs) = c.kind.indices();
-            if filtered {
-                let on_curve = cs.iter().any(|k| want_curves.contains(k))
-                    || ps.iter().any(|q| want_curves.iter().any(|k| sk.curves.get(*k).is_some_and(|cu| cu.kind.uses(*q))));
-                if !on_curve && !ps.iter().any(|q| want_points.contains(q)) {
-                    return None;
-                }
-            }
             let dimension = c.kind.is_dimension();
             let angle = c.kind.is_angle();
-            let status = if c.suppressed {
-                "suppressed"
-            } else if sk.is_held(&c.id) {
-                "held"
-            } else if ss.report.failing.contains(&c.id) {
-                "failing"
-            } else if ss.report.redundant.contains(&c.id) {
-                "redundant"
-            } else if c.driven {
-                "driven"
-            } else {
-                "ok"
-            };
-            Some(ConstraintRow {
+            let status = constraint_status(ss, c).name();
+            ConstraintRow {
                 id: c.id.clone(),
                 kind: c.kind.name().to_string(),
                 dimension,
@@ -899,7 +973,7 @@ fn constraint_list(s: &mut Session, p: &Value) -> Result<Value> {
                 status: status.to_string(),
                 curves: cs.iter().filter_map(|k| sk.curves.get(*k)).map(|cu| cu.id.clone()).collect(),
                 points: ps.iter().filter_map(|q| sk.points.get(*q)).map(|pt| pt.id.clone()).collect(),
-            })
+            }
         })
         .collect();
     reply(

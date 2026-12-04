@@ -724,7 +724,8 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 let ss = app.session.active_sketch.and_then(|sid| state.sketch(sid))?;
                 let point = ss.sketch.resolve_point(&id)?;
                 ss.sketch.constraints.iter().find_map(|c| match c.kind {
-                    solidcraft_engine::sketch::ConstraintKind::Midpoint { p, l } if !c.driven && p == point => {
+                    // A suppressed Midpoint is as if deleted (#26053).
+                    solidcraft_engine::sketch::ConstraintKind::Midpoint { p, l } if !c.driven && c.drives() && p == point => {
                         ss.sketch.curves.get(l).map(|c| format!("mid:{}", c.id))
                     }
                     _ => None,

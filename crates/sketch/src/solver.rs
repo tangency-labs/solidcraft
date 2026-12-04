@@ -258,7 +258,8 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
         })
         .collect();
     let mut slide = vec![false; n];
-    for c in &sk.constraints {
+    // A suppressed constraint is as if deleted (#26053): it neither slides nor weighs a point.
+    for c in sk.constraints.iter().filter(|c| c.drives()) {
         if let ConstraintKind::PointOnCurve { p, .. } | ConstraintKind::PointAlong { p, .. } | ConstraintKind::Midpoint { p, .. } = c.kind
             && let Some(Some(v)) = pvar.get(p)
         {
@@ -271,7 +272,7 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
     }
     let mut heavy = vec![false; n];
     // Mirror axes are expensive to move, so they stay put when the mirrored geometry is edited.
-    for c in &sk.constraints {
+    for c in sk.constraints.iter().filter(|c| c.drives()) {
         if let ConstraintKind::Symmetric { l, .. } | ConstraintKind::SymmetricLines { l, .. } = c.kind
             && let Some(CurveKind::Line { a, b }) = sk.curves.get(l).map(|cc| &cc.kind)
         {
@@ -2721,14 +2722,15 @@ pub fn keep_sides_at_zero(sk: &mut Sketch, before: &[Vec2]) {
     // distance between two of them is a distance along that axis, and has a side all the same.
     let aligned: Vec<(usize, usize, bool)> = constraints
         .iter()
-        .filter(|c| !c.driven)
+        .filter(|c| !c.driven && c.drives())
         .filter_map(|c| match c.kind {
             ConstraintKind::HorizontalPoints { p, q } => Some((p, q, true)),
             ConstraintKind::VerticalPoints { p, q } => Some((p, q, false)),
             _ => None,
         })
         .collect();
-    for c in constraints.iter_mut() {
+    // A suppressed distance is as if deleted (#26053): it keeps its points as they are.
+    for c in constraints.iter_mut().filter(|c| c.drives()) {
         if let ConstraintKind::Distance { p, q, value } = c.kind
             && value.abs() <= TOL
             && !c.driven
@@ -3134,7 +3136,10 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
     }
     let held = sk.held_mask();
     for (i, c) in sk.constraints.iter().enumerate() {
+        // A suppressed constraint is as if deleted (#26053); skipping it keeps `i` the index in
+        // `sk.constraints`, as for a driven one.
         if c.driven
+            || !c.drives()
             || matches!(c.kind, ConstraintKind::OffsetDistance { .. })
             || sk.follows_its_source(&c.kind)
             || held.as_ref().is_some_and(|h| h.get(i).copied().unwrap_or(false))

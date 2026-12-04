@@ -7,32 +7,14 @@ use egui::{Align, Color32, FontId, Sense, vec2};
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::SolvedSketch;
-use solidcraft_engine::sketch::{Constraint, ConstraintKind, Sketch};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
 use crate::ui_kit::BackingTooltipExt as _;
 
-/// What a row says about its constraint, in the order the solver's report decides it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Status {
-    Suppressed,
-    Held,
-    Failing,
-    Redundant,
-    Driven,
-    Ok,
-}
-
-/// Why a constraint cannot be suppressed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    Held,
-    Driven,
-    Pattern,
-    Offset,
-    FollowsOffset,
-}
+/// What a row says about its constraint, and why its toggle is refused: the engine's own
+/// answers, the ones `sketch.constraint_list` and `sketch.suppress` give.
+pub(crate) use solidcraft_engine::cmd::{ConstraintStatus as Status, SuppressRefusal as Refusal};
 
 /// One constraint as the list shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,8 +22,9 @@ pub(crate) struct Row {
     pub id: String,
     pub kind: &'static str,
     pub dimension: bool,
-    /// Millimetres, or degrees for an angle.
+    /// Millimetres, or degrees for an angle; shown in the design's units by [`value_text`].
     pub value: Option<f64>,
+    /// What `value` is in: "mm", or "°" for an angle.
     pub unit: Option<&'static str>,
     pub param: Option<String>,
     pub suppressed: bool,
@@ -66,63 +49,20 @@ pub(crate) enum Action {
     Menu { id: String, at: egui::Pos2 },
 }
 
-/// Why `c` cannot be suppressed, as `sketch.suppress` would refuse it.
-fn refusal(sk: &Sketch, c: &Constraint) -> Option<Refusal> {
-    use ConstraintKind::*;
-    if sk.is_held(&c.id) {
-        return Some(Refusal::Held);
-    }
-    if c.driven {
-        return Some(Refusal::Driven);
-    }
-    match c.kind {
-        PatternPoint { .. } | PatternRadius { .. } => Some(Refusal::Pattern),
-        OffsetDistance { .. } => Some(Refusal::Offset),
-        Parallel { a, b } => {
-            let (x, y) = (sk.curves.get(a)?, sk.curves.get(b)?);
-            sk.offsets
-                .iter()
-                .any(|o| {
-                    (o.sources.iter().any(|(s, _)| *s == x.id) && o.owns_output(&y.id))
-                        || (o.sources.iter().any(|(s, _)| *s == y.id) && o.owns_output(&x.id))
-                })
-                .then_some(Refusal::FollowsOffset)
-        }
-        _ => None,
-    }
-}
-
 /// The rows of a solved sketch, narrowed to `filter`: the constraints on a filtered curve, on a
 /// point of one, or on a filtered point (what `sketch.constraint_list` lists for them).
 pub(crate) fn rows(ss: &SolvedSketch, filter: &Filter) -> Vec<Row> {
     let sk = &ss.sketch;
     let want_curves: Vec<usize> = filter.curves.iter().filter_map(|c| sk.curve_index(c)).collect();
     let want_points: Vec<usize> = filter.points.iter().filter_map(|p| sk.resolve_point(p)).collect();
-    let filtered = !filter.curves.is_empty() || !filter.points.is_empty();
-    sk.constraints
-        .iter()
-        .filter_map(|c| {
+    // A filter whose curves and points are all gone lists nothing, not everything.
+    if want_curves.is_empty() && want_points.is_empty() && (!filter.curves.is_empty() || !filter.points.is_empty()) {
+        return Vec::new();
+    }
+    solidcraft_engine::cmd::listed_constraints(sk, &want_curves, &want_points)
+        .map(|c| {
             let (ps, cs) = c.kind.indices();
-            if filtered {
-                let on_curve = cs.iter().any(|k| want_curves.contains(k))
-                    || ps.iter().any(|q| want_curves.iter().any(|k| sk.curves.get(*k).is_some_and(|cu| cu.kind.uses(*q))));
-                if !on_curve && !ps.iter().any(|q| want_points.contains(q)) {
-                    return None;
-                }
-            }
-            let status = if c.suppressed {
-                Status::Suppressed
-            } else if sk.is_held(&c.id) {
-                Status::Held
-            } else if ss.report.failing.contains(&c.id) {
-                Status::Failing
-            } else if ss.report.redundant.contains(&c.id) {
-                Status::Redundant
-            } else if c.driven {
-                Status::Driven
-            } else {
-                Status::Ok
-            };
+            let status = solidcraft_engine::cmd::constraint_status(ss, c);
             let dimension = c.kind.is_dimension();
             let angle = c.kind.is_angle();
             let mut entities: Vec<String> =
@@ -130,7 +70,7 @@ pub(crate) fn rows(ss: &SolvedSketch, filter: &Filter) -> Vec<Row> {
             if entities.is_empty() {
                 entities = ps.iter().filter_map(|q| sk.points.get(*q)).map(|p| crate::select_other::point_label(sk, &p.id)).collect();
             }
-            Some(Row {
+            Row {
                 id: c.id.clone(),
                 kind: c.kind.name(),
                 dimension,
@@ -140,8 +80,8 @@ pub(crate) fn rows(ss: &SolvedSketch, filter: &Filter) -> Vec<Row> {
                 suppressed: c.suppressed,
                 status,
                 entities,
-                refusal: refusal(sk, c),
-            })
+                refusal: solidcraft_engine::cmd::suppress_refusal(sk, c),
+            }
         })
         .collect()
 }
@@ -174,9 +114,21 @@ struct State {
     scrolled: Option<String>,
 }
 
-fn format_number(v: f64) -> String {
-    let s = format!("{v:.3}");
-    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+/// A row's value as the canvas writes the dimension (`dim_view::label`): a length in the
+/// design's `units` with `decimals` places, an angle in degrees with `angle_decimals`, then its
+/// parameter.
+fn value_text(row: &Row, units: &str, decimals: u8, angle_decimals: u8) -> Option<String> {
+    let value = row.value?;
+    let mut text = if row.unit == Some("°") {
+        format!("{:.*}°", usize::from(angle_decimals.min(6)), value)
+    } else {
+        crate::prefs::format_length(value, units, decimals)
+    };
+    if let Some(param) = &row.param {
+        text.push_str(" = ");
+        text.push_str(param);
+    }
+    Some(text)
 }
 
 fn kind_label(kind: &str) -> String {
@@ -295,16 +247,7 @@ fn draw_row(ui: &mut egui::Ui, app: &SolveApp, row: &Row, selected: bool) -> Row
     if let Some(text) = status_text(row.status) {
         put_right(ui, &text, status_ink);
     }
-    if let Some(value) = row.value {
-        let mut text = format_number(value);
-        if let Some(unit) = row.unit {
-            text.push(' ');
-            text.push_str(unit);
-        }
-        if let Some(param) = &row.param {
-            text.push_str(" = ");
-            text.push_str(param);
-        }
+    if let Some(text) = value_text(row, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals) {
         let ink = if row.status == Status::Driven { crate::prefs::dimension_colour(&app.preferences, true) } else { t.form_ink };
         put_right(ui, &text, ink.gamma_multiply(fade));
     }

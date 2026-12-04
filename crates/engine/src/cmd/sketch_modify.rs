@@ -539,7 +539,7 @@ fn rebind_endpoint_tangencies(sk: &mut Sketch, ci: usize, pieces: &[usize], tang
 pub(super) fn boundary_points(sk: &Sketch, ci: usize) -> impl Iterator<Item = (usize, Vec2)> {
     sk.constraints.iter().filter_map(move |k| match k.kind {
         ConstraintKind::PointOnCurve { p, c } | ConstraintKind::PointAlong { p, c, .. } | ConstraintKind::Midpoint { p, l: c }
-            if c == ci && !k.driven =>
+            if c == ci && !k.driven && k.drives() =>
         {
             Some((p, sk.point(p)?))
         }
@@ -908,6 +908,7 @@ fn middle_implied(sk: &Sketch, m: usize, l: usize) -> bool {
 fn held_midpoints(sk: &Sketch, ci: usize) -> Vec<usize> {
     sk.constraints
         .iter()
+        .filter(|k| k.drives())
         .filter_map(|k| match k.kind {
             ConstraintKind::Midpoint { p, l } if l == ci => Some(p),
             _ => None,
@@ -917,7 +918,7 @@ fn held_midpoints(sk: &Sketch, ci: usize) -> Vec<usize> {
 
 /// A point a Midpoint constraint holds at `at`, on a line `on` accepts.
 fn held_middle(sk: &Sketch, at: Vec2, on: impl Fn(usize) -> bool) -> Option<usize> {
-    sk.constraints.iter().find_map(|k| match k.kind {
+    sk.constraints.iter().filter(|k| k.drives()).find_map(|k| match k.kind {
         ConstraintKind::Midpoint { p, l } if on(l) && sk.point(p).is_some_and(|q| q.dist(at) < TOL * 10.0) => Some(p),
         _ => None,
     })
@@ -935,7 +936,8 @@ fn hold_cut(sk: &mut Sketch, before: Option<&Sketch>, midpoints: &[usize], pi: u
         // endpoints independently addressable, as for any other endpoint crossing.
         && !sk.curves.get(cutter).and_then(|c| c.kind.ends()).is_some_and(|(a, b)| p == a || p == b)
     {
-        if !sk.constraints.iter().any(|k| !k.driven && k.kind == ConstraintKind::PointOnCurve { p, c: cutter }) {
+        // A suppressed one is as if deleted (#26053): `pin` then unsuppresses it (`add_c`).
+        if !sk.constraints.iter().any(|k| !k.driven && k.drives() && k.kind == ConstraintKind::PointOnCurve { p, c: cutter }) {
             pin(sk, p, cutter)?;
         }
         return Ok(Some(p));

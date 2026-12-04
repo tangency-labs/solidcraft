@@ -499,6 +499,56 @@ fn a_centre_rectangles_centre_held_on_the_origin_keeps_the_rectangle_when_dragge
     }
 }
 
+/// The centre rectangle above with the Midpoints that hold its centre on its diagonals suppressed
+/// drags as it does with them deleted (#26053): a suppressed Midpoint holds no point at the
+/// diagonal's middle, so a press there does not take the centre for the diagonal.
+#[test]
+fn a_press_on_a_diagonals_middle_ignores_a_suppressed_midpoint() {
+    let drag = |how: &str| {
+        let mut h = Harness::new();
+        run(&mut h, "sketch.create", json!({"plane": "XY"}));
+        run(&mut h, "sketch.rectangle.center", json!({"center": [3, 2], "corner": [13, 9]}));
+        run(&mut h, "sketch.constraint.coincident", json!({"a": "p5", "b": "origin"}));
+        let sid = h.app.session.active_sketch.expect("sketch mode");
+        let mids: Vec<String> = h
+            .app
+            .session
+            .doc
+            .sketch(sid)
+            .expect("the sketch")
+            .constraints
+            .iter()
+            .filter(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Midpoint { .. }))
+            .map(|c| c.id.clone())
+            .collect();
+        assert!(!mids.is_empty(), "the centre is held on a diagonal");
+        if how == "suppressed" {
+            run(&mut h, "sketch.suppress", json!({"constraints": mids, "suppressed": true}));
+        } else {
+            run(&mut h, "sketch.delete", json!({"entities": mids}));
+        }
+        run(&mut h, "sketch.options", json!({"snap": false, "show_dimensions": false, "show_constraints": false}));
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.distance = 150.0;
+        h.frames(3);
+        let a = screen(&mut h, 0.3, 0.2);
+        let b = screen(&mut h, 12.0, 8.0);
+        let mut path = vec![a];
+        path.extend(steps(a, b, 6));
+        press_and_move(&mut h, &path);
+        let grabbed = h.app.viewport.point_drag.as_ref().map(|(id, _, _, _, _)| id.clone());
+        h.frames(4);
+        release(&mut h, b);
+        let at: Vec<Vec2> = ["p1", "p2", "p3", "p4", "p5"].into_iter().map(|p| point(&h, p)).collect();
+        (grabbed, at)
+    };
+    let (deleted, suppressed) = (drag("deleted"), drag("suppressed"));
+    assert_eq!(suppressed.0, deleted.0, "the press grabbed something else");
+    for (s, d) in suppressed.1.iter().zip(&deleted.1) {
+        assert!(s.dist(*d) < 1e-6, "suppressed {:?}, deleted {:?}", suppressed.1, deleted.1);
+    }
+}
+
 /// A selected rectangle with a corner on the origin, dragged by its right side or its top,
 /// stretches as far as the pointer goes. The grab followed the average of the moving corners,
 /// one of which the origin held back, and each frame's catch-up took the side nearly twice as

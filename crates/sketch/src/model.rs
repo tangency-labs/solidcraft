@@ -1741,7 +1741,7 @@ impl Sketch {
                 }
             }
         }
-        for c in self.constraints.iter().filter(|c| !c.driven) {
+        for c in self.constraints.iter().filter(|c| !c.driven && c.drives()) {
             let (mut points, curves) = c.kind.indices();
             // An explicit endpoint or the length of the axis segment does give a size.
             if !axes.is_empty()
@@ -1809,7 +1809,7 @@ impl Sketch {
     fn tied_to_axes(&self) -> bool {
         let held_point = |i: usize| i == 0 || self.points.get(i).is_some_and(|p| p.link.is_some());
         let held_curve = |i: usize| self.curves.get(i).is_some_and(|c| c.link.is_some());
-        self.constraints.iter().filter(|c| !c.driven).any(|c| {
+        self.constraints.iter().filter(|c| !c.driven && c.drives()).any(|c| {
             let (points, curves) = c.kind.indices();
             points.into_iter().any(held_point) || curves.into_iter().any(held_curve)
         })
@@ -1860,7 +1860,7 @@ impl Sketch {
     /// pattern or pierce constraint, a pattern, a group of fixed scale, an offset or a 3D curve? Fixed and projected
     /// geometry is left to the callers, since a linked sketch axis gives no size.
     fn has_size(&self) -> bool {
-        let sizes = self.constraints.iter().any(|c| match c.kind {
+        let sizes = self.constraints.iter().filter(|c| c.drives()).any(|c| match c.kind {
             ConstraintKind::Fix { .. } | ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. } => true,
             // A pierce holds its point where another sketch's curve crosses this plane:
             // scaling the sketch would move it off the crossing.
@@ -2012,9 +2012,9 @@ impl Sketch {
         if ci >= self.curves.len() {
             return Vec::new();
         }
-        // Points made one by coincident constraints.
+        // Points made one by driving coincident constraints.
         let mut root: Vec<usize> = (0..self.points.len()).collect();
-        for c in &self.constraints {
+        for c in self.constraints.iter().filter(|c| c.drives()) {
             if let ConstraintKind::Coincident { p, q } = c.kind {
                 union(&mut root, p, q);
             }

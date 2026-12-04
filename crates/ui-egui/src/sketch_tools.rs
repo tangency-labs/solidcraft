@@ -1267,7 +1267,8 @@ pub fn refine_snap(
 }
 
 /// The constraints one glyph stands for. A point that is the midpoint of several lines (their
-/// midpoints meet) shows a single MidPoint glyph, the first constraint's, for all of them;
+/// midpoints meet) shows a single MidPoint glyph for all of them (the first driving one's, see
+/// `glyph_constraints`);
 /// any other constraint stands for itself.
 pub fn glyph_group(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> Vec<String> {
     use solidcraft_engine::sketch::ConstraintKind::Midpoint;
@@ -1277,6 +1278,12 @@ pub fn glyph_group(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> Vec<Stri
         }
         _ => vec![id.to_string()],
     }
+}
+
+/// Whether the glyph standing for `group` (see [`glyph_group`]) is drawn faded: only when every
+/// constraint it stands for is suppressed (#26053).
+pub fn glyph_faded(sk: &solidcraft_engine::sketch::Sketch, group: &[String]) -> bool {
+    !group.is_empty() && group.iter().all(|g| sk.constraints.iter().any(|c| &c.id == g && c.suppressed))
 }
 
 /// What deleting glyph `id` removes: the constraints it stands for, and, for one MidPoint glyph
@@ -2790,14 +2797,24 @@ fn sketch_span_px(ss: &solidcraft_engine::doc::SolvedSketch, proj: &Proj) -> f32
 /// The constraints that draw a glyph: no dimensions, one MidPoint glyph where lines' midpoints
 /// meet, and a pattern's constraints once, on its first instance.
 fn glyph_constraints(sk: &solidcraft_engine::sketch::Sketch) -> impl Iterator<Item = &solidcraft_engine::sketch::Constraint> {
-    let mut midpoints = std::collections::HashSet::new();
+    // The MidPoint glyph at each shared point stands for the first driving constraint there, or
+    // the first one when all are suppressed (#26053), so it is not drawn as a suppressed one's.
+    let mut midpoints: std::collections::HashMap<usize, &str> = std::collections::HashMap::new();
+    for c in sk.constraints.iter().filter(|c| !c.driven) {
+        if let solidcraft_engine::sketch::ConstraintKind::Midpoint { p, .. } = c.kind {
+            let first = midpoints.entry(p).or_insert(c.id.as_str());
+            if c.drives() && sk.constraints.iter().any(|k| k.id == *first && !k.drives()) {
+                *first = c.id.as_str();
+            }
+        }
+    }
     sk.constraints.iter().filter(move |c| {
         if c.kind.is_dimension() {
             return false;
         }
         if let solidcraft_engine::sketch::ConstraintKind::Midpoint { p, .. } = c.kind
             && !c.driven
-            && !midpoints.insert(p)
+            && midpoints.get(&p).is_some_and(|first| *first != c.id)
         {
             return false;
         }
@@ -3013,7 +3030,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         let Some(c) = ss.sketch.constraints.iter().find(|c| &c.id == id) else { continue };
         let group = glyph_group(&ss.sketch, id);
         // A suppressed constraint is left out of every solve: faded, never failing or redundant.
-        let suppressed = c.suppressed;
+        let suppressed = glyph_faded(&ss.sketch, &group);
         let failing = !suppressed && group.iter().any(|g| ss.report.failing.contains(g));
         // Redundant (already implied by the others, but holding): dimmed, not an error.
         let redundant = !failing && !suppressed && group.iter().all(|g| ss.report.redundant.contains(g));
@@ -3568,6 +3585,40 @@ mod glyph_zoom_tests {
         assert!(show(&[Sel::SketchConstraint { id: "second".into() }], None, ""), "explicitly selecting the second constraint reveals the group");
         assert!(show(&[Sel::SketchCurve { id: sk.curves[line2].id.clone(), sketch: None }], None, ""), "selecting the second line reveals the group");
         assert!(!show(&[Sel::SketchPoint { id: sk.points[other].id.clone() }], None, ""), "unrelated geometry does not reveal the group");
+    }
+
+    /// A shared MidPoint glyph stands for a driving constraint while one of its group drives,
+    /// so it fades only when every constraint it stands for is suppressed (#26053). With the
+    /// first of the two suppressed, the glyph is the second's.
+    #[test]
+    fn a_shared_midpoint_glyph_fades_only_when_all_are_suppressed() {
+        use solidcraft_engine::sketch::{Constraint, ConstraintKind, CurveKind, Sketch};
+        let mut sk = Sketch::new();
+        let a = sk.add_point(super::Vec2::new(0.0, 0.0), None).unwrap();
+        let b = sk.add_point(super::Vec2::new(10.0, 0.0), None).unwrap();
+        let c = sk.add_point(super::Vec2::new(5.0, -5.0), None).unwrap();
+        let d = sk.add_point(super::Vec2::new(5.0, 5.0), None).unwrap();
+        let mid = sk.add_point(super::Vec2::new(5.0, 0.0), None).unwrap();
+        let line1 = sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        let line2 = sk.add_curve(CurveKind::Line { a: c, b: d }, None).unwrap();
+        for (id, line) in [("first", line1), ("second", line2)] {
+            sk.constraints.push(Constraint {
+                id: id.into(),
+                kind: ConstraintKind::Midpoint { p: mid, l: line },
+                param: None,
+                driven: false,
+                driven_param: None,
+                suppressed: id == "first",
+                text: None,
+            });
+        }
+        let shown: Vec<&str> = super::glyph_constraints(&sk).map(|c| c.id.as_str()).collect();
+        assert_eq!(shown, ["second"], "the driving one stands for the group");
+        assert!(!super::glyph_faded(&sk, &super::glyph_group(&sk, "second")), "one drives, so the glyph is not faded");
+        sk.constraints[1].suppressed = true;
+        let shown: Vec<&str> = super::glyph_constraints(&sk).map(|c| c.id.as_str()).collect();
+        assert_eq!(shown, ["first"], "with none driving, the first stands for the group");
+        assert!(super::glyph_faded(&sk, &super::glyph_group(&sk, "first")), "all suppressed fades it");
     }
 
     #[test]

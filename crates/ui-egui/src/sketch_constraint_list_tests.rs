@@ -150,3 +150,27 @@ fn a_refused_kinds_toggle_is_disabled() {
     assert!(sketch(&h).constraints.iter().all(|c| !c.suppressed));
     assert_eq!(h.app.session.undo.len(), undo);
 }
+
+/// A row's value is written as the canvas writes the dimension: in the design's units with the
+/// Length decimals preference, an angle with the Angle decimals one (#26053). By hand: 40 mm is
+/// 40 / 25.4 = 1.574803... in, which an inch label keeps to four places as it has a fourth digit
+/// (1.5748 vs 1.5750), so "1.5748 in"; 40 mm with one place is "40.0 mm"; 30° with two places is
+/// "30.00°". The parameter follows after " = ".
+#[test]
+fn a_rows_value_follows_the_design_units_and_decimals() {
+    let row = |value: f64, angle: bool| Row {
+        id: "c1".into(),
+        kind: if angle { "AngularDimension" } else { "LinearDimension" },
+        dimension: true,
+        value: Some(value),
+        unit: Some(if angle { "°" } else { "mm" }),
+        param: Some("d1".into()),
+        suppressed: false,
+        status: Status::Ok,
+        entities: Vec::new(),
+        refusal: None,
+    };
+    assert_eq!(value_text(&row(40.0, false), "in", 2, 1).as_deref(), Some("1.5748 in = d1"));
+    assert_eq!(value_text(&row(40.0, false), "mm", 1, 1).as_deref(), Some("40.0 mm = d1"));
+    assert_eq!(value_text(&row(30.0, true), "in", 3, 2).as_deref(), Some("30.00° = d1"));
+}

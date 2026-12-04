@@ -1068,6 +1068,13 @@ fn finish_decode(
         {
             sketch.close_open_groups_as_saved();
         }
+        // A driven dimension constrains nothing, so no command suppresses one; a file that marks
+        // one suppressed too opens with it driven only, measured again (#26053).
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            for c in sketch.constraints.iter_mut().filter(|c| c.driven && c.suppressed) {
+                c.suppressed = false;
+            }
+        }
     }
     for feature in &mut d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
