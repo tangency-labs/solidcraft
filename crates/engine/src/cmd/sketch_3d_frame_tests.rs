@@ -1104,6 +1104,39 @@ fn a_parameter_change_that_breaks_the_3d_constraints_is_refused() {
     let _ = sketch;
 }
 
+/// #23774 follow-up: a 2D dimension of a 3D sketch that uses the sketch's named 3D driven
+/// dimension follows it in the same rebuild, also when that is the sketch's only named driven
+/// dimension.
+#[test]
+fn a_2d_dimension_follows_a_named_3d_driven_dimension_of_its_sketch() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create3d", json!({}))["sketch"].as_u64().unwrap();
+    let r = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [100, 0, 0], [100, 0, 60]]}));
+    let (a, b) = (r["curves"][0].as_str().unwrap().to_string(), r["curves"][1].as_str().unwrap().to_string());
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{a}.start")}));
+    run(&mut s, "sketch.constraint.along_axis", json!({"line": a, "axis": "x"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [a], "value": "rail = 120"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [format!("{a}.end"), format!("{b}.end")], "type": "distance_z", "value": 60}));
+    run(&mut s, "sketch.dimension", json!({"entities": [a, b], "value": "90 deg"}));
+    // The path's diagonal, a 3D driven dimension named `run3`: the sketch's only named one.
+    let driven = run(&mut s, "sketch.dimension", json!({"entities": [format!("{a}.start"), format!("{b}.end")], "driven": true, "name": "run3"}));
+    let diagonal = |rail: f64| (rail * rail + 60.0 * 60.0).sqrt();
+    assert!((driven["measured"].as_f64().unwrap() - diagonal(120.0)).abs() < 1e-6, "{driven}");
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 50], [20, 50]], "infer": false}));
+    let l = line["curve"].as_str().or_else(|| line["curves"][0].as_str()).unwrap().to_string();
+    let half = run(&mut s, "sketch.dimension", json!({"entities": [l], "value": "run3 / 2"}))["param"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let length = |s: &Session| {
+        let world = s.world_state().unwrap();
+        let sk = &world.sketch(sketch).unwrap().sketch;
+        sk.constraints.iter().find(|c| c.param.as_deref() == Some(half.as_str())).and_then(|c| c.kind.value()).unwrap()
+    };
+    assert!((length(&s) - diagonal(120.0) / 2.0).abs() < 1e-6, "{}", length(&s));
+    // A longer rail: the diagonal grows, and the 2D line follows in the same rebuild.
+    run(&mut s, "parameters.change", json!({"name": "rail", "expression": "150 mm"}));
+    assert!((length(&s) - diagonal(150.0) / 2.0).abs() < 1e-6, "{}", length(&s));
+}
+
 #[test]
 fn a_redundant_3d_dimension_can_be_placed_driven_and_toggled() {
     let mut s = Session::default();
