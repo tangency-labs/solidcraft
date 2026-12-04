@@ -315,11 +315,13 @@ fn former_pieces(named: &[Named], adjacent: &[(usize, usize)], centres: Option<&
     Some(qualify_at(then, adjacent, centres).faces.as_ref().clone())
 }
 
-/// Whether `face` came only from faces of tools the feature built whose roles are not known.
+/// Whether `face` was built by this feature without roles (either from an unnamed tool operand or
+/// directly from a profile/cap origin, such as a wrapped cylinder emboss).
 fn built_by_unnamed_tool(face: &FaceProv, operands: &[OperandNames]) -> bool {
     !face.origins.is_empty()
         && face.origins.iter().all(|origin| match *origin {
             FaceOrigin::Face { operand, face } => operands.get(operand).is_some_and(|op| op.is_unnamed_tool_face(face)),
+            FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => true,
             _ => false,
         })
 }
