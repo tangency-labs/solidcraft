@@ -323,7 +323,7 @@ impl LocaleNames for Locale {
         if solidcraft_engine::doc::profile_fallback_parts(text).is_some() {
             let mut out = String::new();
             let mut rest = text;
-            for _ in 0..16 {
+            loop {
                 let Some(note) = solidcraft_engine::doc::profile_fallback_parts(rest) else { break };
                 let sketch = self.given_name(note.sketch);
                 let sketch = if self.catalog().id.starts_with("en") { note.sketch } else { sketch.as_str() };
@@ -1084,6 +1084,17 @@ mod tests {
         assert!(translated.contains("`l1`"), "{translated}");
         assert!(translated.contains("`s2`"), "{translated}");
         assert!(!translated.contains("no profile of"), "an English note is left: {translated}");
+
+        // A shared note joined before a cut note must be translated too, not left in `before`.
+        let shared_before_cut = concat!(
+            "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves; ",
+            "the profile of Second bounded by `l2` is cut by another curve now; using the 3 pieces inside it (islands inside it stay holes)",
+        );
+        let translated = Locale::for_language("zh").diagnostic(shared_before_cut);
+        assert!(translated.contains("已不在其上"), "shared note untranslated: {translated}");
+        assert!(translated.contains("曲线"), "cut note untranslated: {translated}");
+        assert!(!translated.contains("no profile of"), "an English note is left: {translated}");
+        assert!(!translated.contains("is cut by another curve"), "an English note is left: {translated}");
 
         let single = concat!(
             "no profile of Quarter is bounded by exactly `s1`, `s2` any more ",

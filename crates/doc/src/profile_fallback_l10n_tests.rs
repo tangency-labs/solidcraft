@@ -106,6 +106,31 @@ fn profile_fallback_notes_keep_neighbouring_warnings_and_names_with_markers() {
     );
     assert_eq!(read_back(joined_shared_then_hairline).kind, ProfileFallbackKind::SharedCurves);
 
+    // A note before a cut note must be read first; otherwise the interface loop leaves it English.
+    let shared_before_cut = concat!(
+        "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves; ",
+        "the profile of Second bounded by `l2` is cut by another curve now; using the 3 pieces inside it (islands inside it stay holes)",
+    );
+    assert_eq!(read_back(shared_before_cut).kind, ProfileFallbackKind::SharedCurves);
+    assert_eq!(read_back(shared_before_cut).sketch, "First");
+
+    // A structural terminator after a sketch name that contains the wording is still found.
+    let more_in_name = concat!(
+        "no profile of Plate any more (draft) is bounded by exactly `l1` any more (`l1` no longer on it); ",
+        "using the profile that shares 1 of its 2 curves",
+    );
+    assert_eq!(read_back(more_in_name).sketch, "Plate any more (draft)");
+    assert_eq!(read_back(more_in_name).kind, ProfileFallbackKind::SharedCurves);
+
+    // CUT wording inside a sketch name must not hide the real shared-curves note after it.
+    let cut_in_name = concat!(
+        "no profile of Plate is cut by another curve now; using the draft is bounded by exactly `l1` any more (`l1` no longer on it); ",
+        "using the profile that shares 1 of its 2 curves",
+    );
+    let read = read_back(cut_in_name);
+    assert_eq!(read.kind, ProfileFallbackKind::SharedCurves);
+    assert_eq!(read.sketch, "Plate is cut by another curve now; using the draft");
+
     for other in [
         "no profile of Sketch1 is bounded by exactly curves any more",
         "no profile of Sketch1 is bounded by exactly `l1` any more (); using the profile that shares x of its 2 curves",

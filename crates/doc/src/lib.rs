@@ -549,10 +549,109 @@ fn profile_fallback_looks_sided(text: &str) -> bool {
     ["inside ", "outside ", "left of ", "right of ", "on both sides of "].iter().any(|prefix| text.starts_with(prefix)) && text.contains('`')
 }
 
-/// Start of a fallback note in `head`: the last marker that begins a note, either at the very
-/// start or just after the "; " that joins warnings. A marker inside a sketch name is not one.
-fn profile_fallback_note_start(head: &str, marker: &str) -> Option<usize> {
-    head.match_indices(marker).map(|(at, _)| at).filter(|&at| at == 0 || head[..at].ends_with("; ")).last()
+/// Read a cut / sided-cut note that starts at `start`. Every terminator is tried in order so a
+/// phrase inside a sketch name cannot steal the structural one.
+fn profile_fallback_cut_note(text: &str, start: usize) -> Option<ProfileFallbackText<'_>> {
+    const CUT: &str = " is cut by another curve now; using the ";
+    const PIECES: &str = " pieces inside it (";
+    const MARKER: &str = "the profile of ";
+    let body = start + MARKER.len();
+    for (rel, _) in text[body..].match_indices(CUT) {
+        let at = body + rel;
+        let between = &text[body..at];
+        let (kind, sketch, curves, sides) =
+            if let Some((sketch, curves)) = between.rsplit_once(" bounded by ").filter(|(_, curves)| curves.starts_with('`')) {
+                (ProfileFallbackKind::CutByCurve, sketch, curves, "")
+            } else if let Some((sketch, sides)) = between.rsplit_once(" that lies ").filter(|(_, sides)| profile_fallback_looks_sided(sides)) {
+                (ProfileFallbackKind::SidedCut, sketch, "", sides)
+            } else {
+                continue;
+            };
+        if sketch.is_empty() {
+            continue;
+        }
+        let Some((count, tail)) = text[at + CUT.len()..].split_once(PIECES) else { continue };
+        let Some(count) = profile_fallback_number(count) else { continue };
+        let Some(after) = tail.strip_prefix("islands inside it stay holes").and_then(|after| after.strip_prefix(')')) else { continue };
+        return Some(ProfileFallbackText {
+            kind,
+            before: &text[..start],
+            after,
+            sketch,
+            curves,
+            changes: "",
+            gone: "",
+            sides,
+            count,
+            shared: 0,
+            total: 0,
+        });
+    }
+    None
+}
+
+/// Read a shared / hairline / sided-shared note that starts at `start`. Terminators are tried in
+/// position order, so a ` any more (` inside a sketch name cannot hide the structural one.
+fn profile_fallback_no_profile_note(text: &str, start: usize) -> Option<ProfileFallbackText<'_>> {
+    const MORE: &str = " any more (";
+    const SIDED_MORE: &str = " any more; using the profile that lies the same way on ";
+    const HAIRLINE: &str = " no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves";
+    const SHARED: &str = "); using the profile that shares ";
+    const CUT: &str = " is cut by another curve now; using the ";
+    const MARKER: &str = "no profile of ";
+    let body = start + MARKER.len();
+
+    let mut ends: Vec<(usize, bool)> = Vec::new();
+    ends.extend(text[body..].match_indices(MORE).map(|(rel, _)| (body + rel, false)));
+    ends.extend(text[body..].match_indices(SIDED_MORE).map(|(rel, _)| (body + rel, true)));
+    ends.sort_unstable_by_key(|&(at, _)| at);
+
+    for (at, sided) in ends {
+        let between = &text[body..at];
+        if sided {
+            let Some((sketch, sides)) = between.rsplit_once(" lies ").filter(|(_, sides)| profile_fallback_looks_sided(sides)) else { continue };
+            if sketch.is_empty() {
+                continue;
+            }
+            let Some((shared, tail)) = text[at + SIDED_MORE.len()..].split_once(" of those ") else { continue };
+            let Some((total, after)) = tail.split_once(" curves") else { continue };
+            let (Some(shared), Some(total)) = (profile_fallback_number(shared), profile_fallback_number(total)) else { continue };
+            return Some(ProfileFallbackText {
+                kind: ProfileFallbackKind::SidedShared,
+                before: &text[..start],
+                after,
+                sketch,
+                curves: "",
+                changes: "",
+                gone: "",
+                sides,
+                count: 0,
+                shared,
+                total,
+            });
+        }
+        let Some((sketch, curves)) = between.rsplit_once(" is bounded by exactly ").filter(|(_, curves)| curves.starts_with('`')) else { continue };
+        if sketch.is_empty() {
+            continue;
+        }
+        let tail = &text[at + MORE.len()..];
+        let (kind, changes, gone, shared, total, after) = if let Some((gone, after)) = tail.split_once(HAIRLINE)
+            && !gone.contains(SHARED)
+            && !gone.contains(MARKER)
+            && !gone.contains(CUT)
+            && !gone.contains(SIDED_MORE)
+        {
+            (ProfileFallbackKind::Hairline, "", gone, 0, 0, after)
+        } else {
+            let Some((changes, tail)) = tail.split_once(SHARED) else { continue };
+            let Some((shared, tail)) = tail.split_once(" of its ") else { continue };
+            let Some((total, after)) = tail.split_once(" curves") else { continue };
+            let (Some(shared), Some(total)) = (profile_fallback_number(shared), profile_fallback_number(total)) else { continue };
+            (ProfileFallbackKind::SharedCurves, changes, "", shared, total, after)
+        };
+        return Some(ProfileFallbackText { kind, before: &text[..start], after, sketch, curves, changes, gone, sides: "", count: 0, shared, total });
+    }
+    None
 }
 
 /// The profile fallback notes a feature warns with, read back from their English wording so the
@@ -560,87 +659,24 @@ fn profile_fallback_note_start(head: &str, marker: &str) -> Option<usize> {
 /// given. A sketch name may itself contain the wording, so each note's start is the last matching
 /// marker before the phrase that identifies it; the text outside the note is returned untouched.
 pub fn profile_fallback_parts(text: &str) -> Option<ProfileFallbackText<'_>> {
-    const CUT: &str = " is cut by another curve now; using the ";
-    const PIECES: &str = " pieces inside it (";
-    const NO_PROFILE: &str = "no profile of ";
-    const MORE: &str = " any more (";
-    const HAIRLINE: &str = " no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves";
-    const SHARED: &str = "); using the profile that shares ";
-    const SIDED_MORE: &str = " any more; using the profile that lies the same way on ";
+    const START_CUT: &str = "the profile of ";
+    const START_NO_PROFILE: &str = "no profile of ";
 
-    if let Some(at) = text.find(CUT) {
-        let head = &text[..at];
-        let start = profile_fallback_note_start(head, "the profile of ")?;
-        let (before, between) = head.split_at(start);
-        let between = &between["the profile of ".len()..];
-        let tail = &text[at + CUT.len()..];
-        let (count, tail) = tail.split_once(PIECES)?;
-        let count = profile_fallback_number(count)?;
-        let after = tail.strip_prefix("islands inside it stay holes").and_then(|after| after.strip_prefix(')'))?;
-        let (kind, sketch, curves, sides) =
-            if let Some((sketch, curves)) = between.rsplit_once(" bounded by ").filter(|(_, curves)| curves.starts_with('`')) {
-                (ProfileFallbackKind::CutByCurve, sketch, curves, "")
-            } else if let Some((sketch, sides)) = between.rsplit_once(" that lies ").filter(|(_, sides)| profile_fallback_looks_sided(sides)) {
-                (ProfileFallbackKind::SidedCut, sketch, "", sides)
-            } else {
-                return None;
-            };
-        if sketch.is_empty() {
-            return None;
-        }
-        return Some(ProfileFallbackText { kind, before, after, sketch, curves, changes: "", gone: "", sides, count, shared: 0, total: 0 });
-    }
+    // Select by position, not by parser priority: a note joined before a cut note must be read
+    // first so that the interface loop can translate every note in its original order.
+    let cut_starts = text.match_indices(START_CUT).filter_map(|(at, _)| text[..at].strip_suffix("no profile of ").is_none().then_some(at));
+    let no_profile_starts = text.match_indices(START_NO_PROFILE).map(|(at, _)| at);
+    let mut starts: Vec<usize> = cut_starts.chain(no_profile_starts).filter(|&at| at == 0 || text[..at].ends_with("; ")).collect();
+    starts.sort_unstable();
 
-    if let Some(at) = text.find(MORE) {
-        let head = &text[..at];
-        let start = profile_fallback_note_start(head, NO_PROFILE)?;
-        let (before, between) = head.split_at(start);
-        let (sketch, curves) = between[NO_PROFILE.len()..].rsplit_once(" is bounded by exactly ").filter(|(_, curves)| curves.starts_with('`'))?;
-        if sketch.is_empty() || !curves.starts_with('`') {
-            return None;
+    for start in starts {
+        if text[start..].starts_with(START_CUT) {
+            if let Some(note) = profile_fallback_cut_note(text, start) {
+                return Some(note);
+            }
+        } else if let Some(note) = profile_fallback_no_profile_note(text, start) {
+            return Some(note);
         }
-        let tail = &text[at + MORE.len()..];
-        let (kind, changes, gone, shared, total, after) = if let Some((gone, after)) = tail.split_once(HAIRLINE)
-            && !gone.contains(SHARED)
-            && !gone.contains(NO_PROFILE)
-            && !gone.contains(CUT)
-            && !gone.contains(SIDED_MORE)
-        {
-            (ProfileFallbackKind::Hairline, "", gone, 0, 0, after)
-        } else {
-            let (changes, tail) = tail.split_once(SHARED)?;
-            let (shared, tail) = tail.split_once(" of its ")?;
-            let (total, after) = tail.split_once(" curves")?;
-            (ProfileFallbackKind::SharedCurves, changes, "", profile_fallback_number(shared)?, profile_fallback_number(total)?, after)
-        };
-        return Some(ProfileFallbackText { kind, before, after, sketch, curves, changes, gone, sides: "", count: 0, shared, total });
-    }
-
-    if let Some(at) = text.find(SIDED_MORE) {
-        let head = &text[..at];
-        let start = profile_fallback_note_start(head, NO_PROFILE)?;
-        let (before, between) = head.split_at(start);
-        let (sketch, sides) = between[NO_PROFILE.len()..].rsplit_once(" lies ").filter(|(_, sides)| profile_fallback_looks_sided(sides))?;
-        if sketch.is_empty() || !sides.contains('`') {
-            return None;
-        }
-        let tail = &text[at + SIDED_MORE.len()..];
-        let (shared, tail) = tail.split_once(" of those ")?;
-        let (total, after) = tail.split_once(" curves")?;
-        let (shared, total) = (profile_fallback_number(shared)?, profile_fallback_number(total)?);
-        return Some(ProfileFallbackText {
-            kind: ProfileFallbackKind::SidedShared,
-            before,
-            after,
-            sketch,
-            curves: "",
-            changes: "",
-            gone: "",
-            sides,
-            count: 0,
-            shared,
-            total,
-        });
     }
     None
 }
