@@ -10931,6 +10931,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             if crate::browser_canvas::click(app, &proj, p, add) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
+            } else if crate::pencil::tap_ends_chain(app, &proj, p) {
+                crate::tools::finish(app);
             } else if app.tool.is_some() {
                 crate::tools::on_click(app, &proj, p, mods.shift);
             } else if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {
@@ -14398,6 +14400,39 @@ mod tests {
         );
         h.frame_with(vec![button(true), touch(egui::TouchPhase::Start)]);
         h.frame_with(vec![button(false), egui::Event::PointerGone, touch(egui::TouchPhase::End)]);
+    }
+
+    /// In Pencil mode, a pen tap where nothing snaps ends the Line tool's open chain and keeps
+    /// what is drawn; a pen tap on a sketch point still draws to it, so an outline can close.
+    #[test]
+    fn a_pen_tap_where_nothing_snaps_ends_the_line_chain() {
+        let curves = |h: &crate::scenario::Harness| {
+            let id = h.app.session.active_sketch.unwrap();
+            h.app.session.world_state().unwrap().sketches.iter().find(|s| s.feature == id).map_or(0, |s| s.sketch.curves.len())
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pencil_mode = true;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.frames(3);
+        h.app.tool = crate::tools::Tool::for_command("sketch.line");
+        h.frames(2);
+        let [a, b, c, d, e] =
+            [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [-17.3, 23.9, 0.0], [0.0, -15.0, 0.0], [-20.0, -15.0, 0.0]].map(|w| screen(&mut h, w));
+        pen_tap(&mut h, a);
+        pen_tap(&mut h, b);
+        assert_eq!(curves(&h), 1);
+        pen_tap(&mut h, c);
+        h.frames(2);
+        assert_eq!(curves(&h), 1, "a tap where nothing snaps draws nothing");
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 0)), "it ends the chain, the tool stays");
+        // A new chain: its first segment still goes to an empty spot, then a tap on a point draws to it.
+        pen_tap(&mut h, d);
+        pen_tap(&mut h, e);
+        assert_eq!(curves(&h), 2, "nothing drawn yet: the tap draws the first segment");
+        pen_tap(&mut h, a);
+        assert_eq!(curves(&h), 3, "a tap on a sketch point draws to it");
     }
 
     /// Pencil mode: a finger tap in the view selects nothing (fingers move the view); with the
