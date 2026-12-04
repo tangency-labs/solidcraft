@@ -1,0 +1,64 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -258,6 +258,18 @@
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
+ }
+ 
++/// Explicit source identities for the two-panel caustic qualification.
++#[doc(hidden)]
++#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
++pub enum OpusAreaPanel { Left,Right }
++
++/// Experimental one-or-two-emitter ledger. Camera emitters remain disabled.
++#[doc(hidden)]
++pub fn opus_two_panel_fixture_host(components:Vec<(OpusAreaPanel,f64,Vec<f32>)>)->Result<ImageHost>{
++    let caustic=Some(caustic_receiver::Fixture::opus_two_panels(components)?);
++    let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
++}
+ /// Internal static-budget pilot using an independently measured, fixed sample map.
+ #[doc(hidden)]
+ pub fn opus_combined_adaptive_host(flux_watts: Vec<f32>,step:u32,yaw:i8,budget:Vec<u8>)->Result<ImageHost>{
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -159,6 +159,40 @@
+         Self::from_flux(flux_watts,Screen::OpusPairedY { geometry })
+     }
+ 
++    pub(super) fn opus_two_panels(
++        mut components: Vec<(super::OpusAreaPanel,f64,Vec<f32>)>
++    )->Result<Self>{
++        if components.is_empty() || components.len()>2 {
++            return Err(invalid("Opus panel ledger requires one or two received maps"));
++        }
++        components.sort_by_key(|s|s.0);
++        if components.windows(2).any(|s|s[0].0==s[1].0) {
++            return Err(invalid("duplicate Opus area emitter"));
++        }
++        let mut total_power=0.;
++        let mut target=vec![0.0f64;NX*NX];
++        for (panel,power,part) in &components {
++            if !power.is_finite() || !(0.0..=1.0).contains(power) || *power==0.0 || part.len()!=NX*NX{
++                return Err(invalid("Opus panel requires a bounded nonzero emitter power and exact map length"));
++            }
++            total_power+=power;
++            let expected=match panel {
++                super::OpusAreaPanel::Left => "ff5f1a95b83f1fd28d10eadbdf9602b5766dd14968706e1585c3cd0f81c058be",
++                super::OpusAreaPanel::Right => "d9865d4dc24f1dae16a4087e0011d6b2ca6bddd378eafeb17072b80291c0efb3",
++            };
++            let mut digest=Sha256::new();
++            for v in part { digest.update(v.to_le_bytes()); }
++            if format!("{:x}",digest.finalize())!=expected {
++                return Err(invalid("Opus panel flux is stale or does not match its emitter"));
++            }
++            for (dst,value) in target.iter_mut().zip(part) {*dst+=f64::from(*value)*power;}
++        }
++        if total_power>1.0 {return Err(invalid("Opus panel emitter budget exceeds 1 W"));}
++        Self::from_flux(target.into_iter().map(|x|x as f32).collect(),Screen::OpusPairedY{
++            geometry:"966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e",
++        })
++    }
++
+     pub(super) fn opus_adaptive(flux: Vec<f32>, step:u32, yaw:i8, budget:Vec<u8>) -> Result<Self> {
+         let expected=match step {
+             0 => "e85de54b99dc2e7f53a19a86739ff250920dda68b417161f8587fc2f15904ea2",

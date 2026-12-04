@@ -1,0 +1,249 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -114,6 +114,15 @@
+     }))
+ }
+ 
++/// Two strictly disjoint closed polished shells; native qualification only.
++#[doc(hidden)]
++pub fn disjoint_polished_glass_benchmark_host() -> Result<ImageHost> {
++    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor {
++        gpu, caustic: None, workload: Workload::DisjointPolishedGlass, layout: None,
++    }))
++}
++
+ /// Separate, exact-fixture host; do not register this in the application.
+ /// The experimental executor must still be explicitly requested per render.
+ #[doc(hidden)]
+@@ -173,6 +182,7 @@
+     Combined,
+     ExtendedAuthored,
+     LargePolishedGlass,
++    DisjointPolishedGlass,
+ }
+ 
+ impl Workload {
+@@ -183,7 +193,7 @@
+             Self::LargeAtlas => ATLAS_BENCHMARK_TRIANGLES,
+             Self::Combined => COMBINED_BENCHMARK_TRIANGLES,
+             Self::ExtendedAuthored => EXTENDED_AUTHORED_TRIANGLES,
+-            Self::LargePolishedGlass => 8192,
++            Self::LargePolishedGlass | Self::DisjointPolishedGlass => 8192,
+         }
+     }
+ 
+@@ -199,12 +209,16 @@
+         match self {
+             Self::ExtendedAuthored => textured::AtlasPolicy::ExtendedAuthored,
+             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
+-            Self::Standard | Self::LargeGeometry | Self::LargePolishedGlass => textured::AtlasPolicy::Standard,
+-        }
++            Self::Standard | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass => textured::AtlasPolicy::Standard,
++        }
++    }
++
++    fn enlarged_meshes(self) -> bool {
++        matches!(self, Self::LargePolishedGlass | Self::DisjointPolishedGlass)
+     }
+ 
+     fn maps_allowed(self) -> bool {
+-        !matches!(self, Self::LargeGeometry | Self::LargePolishedGlass)
++        !matches!(self, Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass)
+     }
+ }
+ 
+@@ -399,7 +413,7 @@
+         return Err(scene_error("Penumbra admits at most four certified optical bodies"));
+     }
+     let volumes = candidates.into_iter().map(|index| optical_volume(scene, index, request, o, workload)).collect::<Result<Vec<_>>>()?;
+-    if volumes.len() != 1 && volumes.iter().any(|v| v.mesh) {
++    if workload != Workload::DisjointPolishedGlass && volumes.len() != 1 && volumes.iter().any(|v| v.mesh) {
+         return Err(scene_error("Penumbra permits one general closed mesh without other optical volumes"));
+     }
+     Ok(volumes)
+@@ -427,7 +441,7 @@
+     }
+ 
+     let n = b.mesh.triangles.len();
+-    let mesh_cap = if workload == Workload::LargePolishedGlass { closed_mesh::LARGE_FACES } else { closed_mesh::MAX_FACES };
++    let mesh_cap = if workload.enlarged_meshes() { closed_mesh::LARGE_FACES } else { closed_mesh::MAX_FACES };
+     let mesh = (13..=mesh_cap).contains(&n);
+     if !mesh && !matches!(n, 8 | 12) {
+         return Err(scene_error("Penumbra glass requires a certified cuboid, triangular prism, or bounded closed mesh"));
+@@ -688,7 +702,7 @@
+     for v in [
+         glass.len() as u32,
+         u32::from(glass.iter().any(|g| g.indices[0] != g.indices[2])),
+-        glass.iter().find(|g| g.mesh).map_or(0, |g| (g.body + 1) as u32),
++        glass.iter().filter(|g| g.mesh).count() as u32,
+         0,
+     ] {
+         b.extend_from_slice(&v.to_le_bytes());
+@@ -696,7 +710,8 @@
+     for g in (0..OPTICAL_VOLUME_CAP).map(|k| glass.get(k)) {
+         vec4(&mut b, g.map_or([0.0; 3], |g| g.indices), g.map_or(0.0, |g| g.alpha));
+         vec4(&mut b, g.map_or([0.0; 3], |g| g.lo), g.map_or(0.0, |g| (g.body + 1) as f32));
+-        vec4(&mut b, g.map_or([0.0; 3], |g| g.hi), if g.is_some_and(|g| g.prism_planes.is_some()) { 1.0 } else { 0.0 });
++        let tag = g.map_or(0.0, |g| if g.mesh { -1.0 } else if g.prism_planes.is_some() { 1.0 } else { 0.0 });
++        vec4(&mut b, g.map_or([0.0; 3], |g| g.hi), tag);
+         let [r, g_ext, blue, ior] = g.map_or([0.0; 4], |g| g.attenuation_ior);
+         vec4(&mut b, [r, g_ext, blue], ior);
+         for [x, y, z, offset] in g.and_then(|g| g.prism_planes).unwrap_or([[0.0; 4]; 5]) {
+@@ -740,7 +755,7 @@
+                 Availability::Unavailable { reason: "experimental Render v2 device is unavailable".into() }
+             },
+             limits: RenderLimits {
+-                max_pixels: if self.workload.large_atlas() || self.workload==Workload::LargePolishedGlass { BENCHMARK_MAX_PIXELS } else { LIMITS.max_pixels },
++                max_pixels: if self.workload.large_atlas() || self.workload.enlarged_meshes() { BENCHMARK_MAX_PIXELS } else { LIMITS.max_pixels },
+                 max_scratch_bytes: self.memory_limit_bytes(),
+                 ..LIMITS
+             },
+@@ -791,16 +806,26 @@
+             return Err(JobError::new(ErrorCode::LimitExceeded,
+                 "Penumbra large-atlas benchmark requires opaque pinhole work at up to 131072 pixels, 48 samples, and 12 bounces"));
+         }
+-        if self.workload == Workload::LargePolishedGlass {
++        if self.workload.enlarged_meshes() {
+             if pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH
+                 || o.lens.is_some() || request.textures.is_some() || scene.meshes.len() > 16 {
+                 return Err(JobError::new(ErrorCode::LimitExceeded,
+                     "Penumbra large polished glass requires pinhole, no maps, at most 16 bodies, 131072 pixels, 48 samples, 12 bounces"));
+             }
+-            let mut media = scene.meshes.iter().filter(|b| b.transmission.is_some());
+-            if !media.next().is_some_and(|b| (closed_mesh::MAX_FACES+1..=closed_mesh::LARGE_FACES).contains(&b.mesh.triangles.len()))
+-                || media.next().is_some() {
+-                return Err(scene_error("Penumbra large polished glass requires exactly one optical body with 129..5120 triangles"));
++            let mut media = scene.meshes.iter().filter(|b| b.transmission.is_some()).map(|b| b.mesh.triangles.len());
++            if self.workload == Workload::LargePolishedGlass {
++                if !media.next().is_some_and(|n| (closed_mesh::MAX_FACES+1..=closed_mesh::LARGE_FACES).contains(&n))
++                    || media.next().is_some() {
++                    return Err(scene_error("Penumbra large polished glass requires exactly one optical body with 129..5120 triangles"));
++                }
++            } else {
++                let (Some(a), Some(b), None) = (media.next(), media.next(), media.next()) else {
++                    return Err(scene_error("Penumbra disjoint polished glass requires exactly two optical bodies"));
++                };
++                if ![a,b].into_iter().all(|n| (13..=closed_mesh::LARGE_FACES).contains(&n))
++                    || a.max(b) <= closed_mesh::MAX_FACES {
++                    return Err(scene_error("Penumbra disjoint polished glass requires two closed meshes of 13..5120 faces, including one large shell"));
++                }
+             }
+         }
+         // Binding-level caps and total admission answer different questions.
+@@ -812,6 +837,7 @@
+         let geometry_bytes = triangles * 164 + vertices * 48 + faces * 256;
+         let pixel_scratch_bytes = pixels * 240;
+         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
++            else if self.workload==Workload::DisjointPolishedGlass { 2 * closed_mesh::LARGE_PREPARATION_BYTES }
+             else if self.workload==Workload::LargePolishedGlass { closed_mesh::LARGE_PREPARATION_BYTES } else { 0 };
+         let texture_bytes = if let Some(maps)=request.textures.as_deref() {
+             if self.caustic.is_some() || !self.workload.maps_allowed() {
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -222,7 +222,7 @@
+ fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32) -> Hit {
+     var result=Hit(end,MISS,0u);
+     for (var slot=0u; slot<camera.optical_meta.x; slot++) {
+-        if u32(camera.optical[slot].lo.w)==camera.optical_meta.z {continue;}
++        if camera.optical[slot].hi.w<0.0 {continue;}
+         // With disjoint supports, an interior ray must first exit its own volume.
+         if medium>0.0 && camera.optical[slot].lo.w!=medium {continue;}
+         let hit=glass_boundary(o,d,result.distance,medium>0.0,slot);
+@@ -231,19 +231,23 @@
+             if any {return result;}
+         }
+     }
++    let mesh_scene=camera.optical_meta.z>0u;
+     var previous_plane=0.0;
+-    if camera.optical_meta.z>0u && excluded<arrayLength(&triangles) {
++    var previous_shell=0.0;
++    if mesh_scene && excluded<arrayLength(&triangles) {
+         let prev=triangles[excluded];
+-        if u32(prev.a.w)==camera.optical_meta.z {previous_plane=prev.brush.x;}
+-    }
+-    let near_shell=previous_plane>0.0;
+-    let mesh_scene=camera.optical_meta.z>0u;
+-    var best_is_shell=false;
++        if prev.glass.w>0.0 && prev.brush.x>0.0 {
++            previous_plane=prev.brush.x;
++            previous_shell=prev.a.w;
++        }
++    }
++    let near_shell=previous_shell>0.0;
++    var best_shell=0.0;
+     var best_orientation=false;
+     var stack: array<u32,32>; var count=1u;stack[0]=0u;
+     while count>0u {
+         count--; let node=nodes[stack[count]];
+-        let pad=select(0.0,4.8e-7*max(1.0,result.distance),best_is_shell);
++        let pad=select(0.0,4.8e-7*max(1.0,result.distance),best_shell>0.0);
+         if !box_hit(node,o,d,min(end,result.distance+pad),near_shell,mesh_scene) {continue;}
+         if node.count>0u {
+             for(var i=0u;i<node.count;i++) {
+@@ -254,18 +258,23 @@
+                 var take=false;
+                 var orientation=false;
+                 if shell {
+-                    if u32(t.a.w)!=camera.optical_meta.z || index==excluded || (near_shell && t.brush.x==previous_plane) {continue;}
++                    if t.brush.x<=0.0 || index==excluded || (medium>0.0 && medium!=t.a.w) {continue;}
++                    // Plane IDs are local to a shell. At an exit in air the
++                    // next hit can have the same plane number on another body.
++                    let same_previous=t.a.w==previous_shell;
++                    if same_previous && t.brush.x==previous_plane {continue;}
++                    let same_best=t.a.w==best_shell;
+                     // True grazing chords can be shorter than one F32 travel
+                     // distance ULP. Compare both contenders before trusting
+                     // BVH visitation order. This never repairs a lone wrong
+                     // crossing or overrides an opaque hit.
+                     let tie=4.8e-7*max(1.0,result.distance);
+-                    let limit=min(end,result.distance+select(0.0,tie,best_is_shell));
+-                    dist=shell_triangle_hit(t,o,d,limit,near_shell,medium>0.0);
++                    let limit=min(end,result.distance+select(0.0,tie,same_best));
++                    dist=shell_triangle_hit(t,o,d,limit,same_previous,medium>0.0);
+                     if dist>=limit {continue;}
+                     let side=dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),d);
+                     orientation=select((side<0.0),(side>0.0),medium>0.0);
+-                    let ambiguous=best_is_shell && abs(dist-result.distance)<=tie && orientation!=best_orientation;
++                    let ambiguous=same_best && abs(dist-result.distance)<=tie && orientation!=best_orientation;
+                     take=select(dist<result.distance,orientation,ambiguous);
+                 } else {
+                     // A ray leaving a planar primitive cannot visit that
+@@ -281,7 +290,7 @@
+                 if take {
+                     result=Hit(dist,index,0u);
+                     if any {return result;}
+-                    best_is_shell=shell;
++                    best_shell=select(0.0,t.a.w,shell);
+                     best_orientation=orientation;
+                 }
+             }
+@@ -609,6 +618,7 @@
+     var glass_face=0u;
+     var slot=0u;
+     var optics=vec4(0.0);
++    var mesh_boundary=false;
+     if analytic_hit {
+         let optical_hit=ray.state.y-GLASS_SIDE_BASE;
+         slot=optical_hit/6u;
+@@ -625,7 +635,10 @@
+         let t=triangles[ray.state.y];
+         glass=t.glass;
+         occurrence=t.a.w;
+-        if glass.w>0.0 {n0=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));}
++        if glass.w>0.0 {
++            n0=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
++            mesh_boundary=t.brush.x>0.0;
++        }
+     }
+     let primary_hit=ray.value.w==0.0;
+     if primary_hit {ray.o.w=occurrence;}
+@@ -674,7 +687,7 @@
+             var snapped=clamp(ray.hit.xyz,camera.optical[slot].lo.xyz,camera.optical[slot].hi.xyz);
+             snapped[glass_face/2u]=select(camera.optical[slot].lo[glass_face/2u],camera.optical[slot].hi[glass_face/2u],(glass_face&1u)!=0u);
+             ray.o=vec4(snapped,ray.o.w);
+-        } else if u32(occurrence)==camera.optical_meta.z && camera.optical_meta.z>0u {
++        } else if mesh_boundary {
+             // Snap the intersection onto the actual primitive and exclude that
+             // primitive for the next crossing. Do not lose absorption distance
+             // by nudging the origin an arbitrary amount through the glass.

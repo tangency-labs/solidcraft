@@ -1,0 +1,69 @@
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -685,6 +685,21 @@
+         self.gpu.ensure_available()
+     }
+     pub(super) fn pass(&mut self) -> Result<()> {
++        self.pass_batch(1)
++    }
++    pub(super) fn pass_batch(&mut self, count:u32) -> Result<()> {
++        if !(1..=4).contains(&count) {return Err("invalid wavefront batch size".into());}
++        let mut last=None;
++        for _ in 0..count {
++            let index=self.submit_pass();
++            if let Some(submission)=last.take() {
++                if index.is_err() {self.wait(submission)?;}
++            }
++            last=Some(index?);
++        }
++        self.wait(last.expect("nonzero checked batch"))
++    }
++    fn submit_pass(&mut self) -> Result<wgpu::SubmissionIndex> {
+         self.gpu.ensure_available()?;
+         let block_count = self.pixels.div_ceil(64);
+         let dispatch = |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline| {
+@@ -706,9 +721,9 @@
+             dispatch(&mut encoder, bind, &self.shadow);
+         }
+         dispatch(&mut encoder, &self.even, &self.sum);
+-        self.wait(queue.submit([encoder.finish()]))?;
+-        self.sample += 1;
+-        Ok(())
++        let index=queue.submit([encoder.finish()]);
++        self.sample+=1;
++        Ok(index)
+     }
+     pub(super) fn snapshot(&self) -> Result<Vec<[f32; 4]>> {
+         if self.sample == 0 {
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -1113,11 +1113,13 @@
+         let adaptive=self.caustic.as_ref().and_then(|f|f.adaptive());
+         let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive).map_err(device_error)?;
+         cancel.check()?;
+-        Ok(Box::new(Work { run: Some(run), request, options: o, cancel, exr: None, exr_bytes: None, png: None, checkpoint: None, preview: None }))
++        let batch=self.caustic.is_some() && std::env::var("PENUMBRA_FIXTURE_BATCH").as_deref()==Ok("4");
++        Ok(Box::new(Work { batch, run: Some(run), request, options: o, cancel, exr: None, exr_bytes: None, png: None, checkpoint: None, preview: None }))
+     }
+ }
+ 
+ struct Work {
++    batch:bool,
+     run: Option<Run>,
+     request: ImageRequest,
+     options: JobOptions,
+@@ -1176,7 +1178,13 @@
+         }
+         let run = self.run.as_mut().ok_or_else(|| device_error("experimental Render v2 has no work"))?;
+         if run.sample < self.options.samples {
+-            run.pass().map_err(device_error)?;
++            if self.batch {
++                let stop=[3,12,self.options.samples].into_iter()
++                    .filter(|&n|n>run.sample && n<=self.options.samples).min().expect("next sample endpoint");
++                run.pass_batch((stop-run.sample).min(4)).map_err(device_error)?;
++            }else{
++                run.pass().map_err(device_error)?;
++            }
+             self.cancel.check()?;
+             // Triplets keep all three hero lanes balanced. Readbacks are
+             // bounded to at most two non-final passes. The host prepays PNG

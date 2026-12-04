@@ -1,0 +1,16 @@
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -268,6 +268,13 @@
+                     let ambiguous=best_is_shell && abs(dist-result.distance)<=tie && orientation!=best_orientation;
+                     take=select(dist<result.distance,orientation,ambiguous);
+                 } else {
++                    // A ray leaving a planar primitive cannot visit that
++                    // same triangle again without an intervening bounce.
++                    // Reconstructing the hit from a distant F32 camera
++                    // can put its origin behind the source despite EPS.
++                    // Exclude only the previous triangle, never its body
++                    // or adjacent surfaces; primary/shadow pass MISS.
++                    if index==excluded {continue;}
+                     dist=triangle_hit(t,o,d,result.distance);
+                     take=dist<result.distance;
+                 }

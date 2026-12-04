@@ -1,0 +1,55 @@
+diff --git a/crates/ui-egui/src/render_workspace_penumbra.rs b/crates/ui-egui/src/render_workspace_penumbra.rs
+--- a/crates/ui-egui/src/render_workspace_penumbra.rs
++++ b/crates/ui-egui/src/render_workspace_penumbra.rs
+@@ -107,3 +107,51 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::scenario::Harness;
++
++    #[test]
++    fn studio_and_manual_are_one_shot_and_do_not_rewrite_the_legacy_request() {
++        let mut h = Harness::new();
++        let view = &mut h.app.render_workspace.view;
++        view.method = ImageMethod::GpuRaytrace;
++        view.draft.width = 700;
++        view.draft.height = 500;
++        view.samples = 51;
++        view.max_depth = 10;
++        let old = super::super::image_request(&h.app).unwrap();
++        let saved = h.app.session.doc.render.clone();
++        let studio = request(&h.app, false).unwrap();
++        let manual = request(&h.app, true).unwrap();
++        assert_eq!(studio["samples"], 144);
++        assert_eq!(studio["max_depth"], 8);
++        assert_eq!(manual["samples"], 51);
++        assert_eq!(manual["max_depth"], 10);
++        for params in [studio, manual] {
++            assert_eq!(params["experimental_executor"], "wavefront_v2");
++            assert_eq!(params["linear_exr"], true);
++            assert_eq!(params["settings"]["width"], 700);
++            assert_eq!(params["settings"]["height"], 500);
++            assert!(params["settings"]["job"].is_null());
++        }
++        assert_eq!(super::super::image_request(&h.app).unwrap(), old);
++        assert!(std::sync::Arc::ptr_eq(&saved, &h.app.session.doc.render));
++        assert!(matches!(h.app.render_workspace.penumbra_host, PathHost::NotStarted));
++    }
++
++    #[test]
++    fn unsupported_effect_intent_is_not_silently_removed() {
++        let mut h = Harness::new();
++        h.app.render_workspace.view.method = ImageMethod::GpuRaytrace;
++        h.app.render_workspace.view.studio.texture_filtering = true;
++        h.app.render_workspace.view.studio.denoise = true;
++        h.app.render_workspace.view.studio.denoise_diagnostics = true;
++        let proposed = request(&h.app, false).unwrap();
++        assert_eq!(proposed["texture_filtering"], true);
++        assert_eq!(proposed["denoise"], true);
++        assert_eq!(proposed["denoise_diagnostics"], true);
++    }
++}

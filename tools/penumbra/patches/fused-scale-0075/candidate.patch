@@ -1,0 +1,171 @@
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -351,6 +351,8 @@
+ }
+ 
+ pub(super) struct Device {
++    pub(super) fuse_bounces: bool,
++    pub(super) indirect_bounces: bool,
+     importance_lights: bool,
+     occlusion_hint: bool,
+     pub(super) benchmark_panels: Option<Box<[solidcraft_render::job::AreaLight]>>,
+@@ -408,7 +410,7 @@
+             lost.store(false, Ordering::Release);
+             log::warn!("experimental Render v2 device lost ({reason:?}): {message}");
+         });
+-        Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
++        Ok(Self { info: adapter.get_info(), device, queue, healthy, fuse_bounces:false, indirect_bounces:false, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
+     }
+     pub(super) fn supports_texture_storage(&self) -> bool {
+         self.device.limits().max_storage_buffers_per_shader_stage>=7
+@@ -530,15 +532,23 @@
+     even: wgpu::BindGroup,
+     odd: wgpu::BindGroup,
+     primary: wgpu::ComputePipeline,
+-    intersect: wgpu::ComputePipeline,
+-    shade: wgpu::ComputePipeline,
+-    shadow: wgpu::ComputePipeline,
++    bounce: BouncePlan,
++    indirect: Option<IndirectBounce>,
+     sum: wgpu::ComputePipeline,
+     depth: u32,
+     pixels: u32,
+     adaptive: Option<Arc<[u8]>>,
+     pub(super) sample: u32,
+ }
++struct IndirectBounce {
++    pipeline: wgpu::ComputePipeline,
++    args: wgpu::Buffer,
++    queues: [wgpu::BindGroup;2],
++}
++enum BouncePlan {
++    Split(Box<[wgpu::ComputePipeline;3]>),
++    Fused(wgpu::ComputePipeline),
++}
+ impl Run {
+     pub(super) fn new(
+         gpu: Arc<Device>,
+@@ -611,6 +621,22 @@
+             let new="    if camera.dims.w<24u {\n        incoming.ids[i]=i;\n        if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}\n    } else {\n        let offset=atomicAdd(&incoming.size,1u);\n        incoming.ids[offset]=i;\n    }";
+             std::borrow::Cow::Owned(s.replace(old,new))
+         }else{source};
++        let fused=gpu.fuse_bounces;
++        let source = if fused {
++            let mut s=source.into_owned();
++            for entry in ["intersect","shade","shadow"]{
++                let signature=format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>)");
++                let handler=format!("fn bounce_{entry}(id: vec3<u32>)");
++                if !s.contains(&signature){return Err("missing bounce fusion stage".into());}
++                s=s.replace(&signature,&handler);
++                let decoration=format!("@compute @workgroup_size(64)\n{handler}");
++                if !s.contains(&decoration){return Err("missing bounce fusion decoration".into());}
++                s=s.replace(&decoration,&handler);
++
++            }
++            s.push_str("\n@compute @workgroup_size(64)\nfn bounce(@builtin(global_invocation_id) id:vec3<u32>) { bounce_intersect(id); bounce_shade(id); bounce_shadow(id); }\n");
++            std::borrow::Cow::Owned(s)
++        }else{source};
+         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+         let module =
+             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
+@@ -668,14 +694,42 @@
+             })
+         };
+         let primary = pipe("primary");
+-        let intersect = pipe("intersect");
+-        let shade = pipe("shade");
+-        let shadow = pipe("shadow");
+         let sum = pipe("accumulate");
++        let indirect=if gpu.indirect_bounces {
++            let code=r#"
++@group(0) @binding(0) var<storage,read> incoming: array<u32>;
++@group(0) @binding(1) var<storage,read_write> groups: array<u32,3>;
++@compute @workgroup_size(1)
++fn bound() {
++    let count=incoming[0];
++    groups[0]=count/64u+select(0u,1u,count%64u!=0u);
++    groups[1]=1u;
++    groups[2]=1u;
++}
++"#;
++            let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{
++                label:Some("Penumbra live-ray group bounds"),source:wgpu::ShaderSource::Wgsl(code.into()),
++            });
++            let pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{
++                label:Some("Penumbra live-ray group bounds"), layout:None,module:&shader,entry_point:Some("bound"),
++                compilation_options:Default::default(),cache:None,
++            });
++            let args=empty("live-ray indirect arguments",12,B::STORAGE|B::INDIRECT);
++            let bind=pipeline.get_bind_group_layout(0);
++            let queues=[&q0,&q1].map(|q|device.create_bind_group(&wgpu::BindGroupDescriptor{
++                label:None,layout:&bind,entries:&[
++                    wgpu::BindGroupEntry{binding:0,resource:q.as_entire_binding()},
++                    wgpu::BindGroupEntry{binding:1,resource:args.as_entire_binding()},
++                ],
++            }));
++            Some(IndirectBounce{pipeline,args,queues})
++        }else{None};
++        let bounce=if fused {BouncePlan::Fused(pipe("bounce"))}
++            else {BouncePlan::Split(Box::new([pipe("intersect"),pipe("shade"),pipe("shadow")]))};
+         if let Some(error) = pollster::block_on(guard.pop()) {
+             return Err(error.into());
+         }
+-        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
++        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, bounce, indirect, sum, pixels, depth, adaptive, sample: 0 })
+     }
+     fn wait(&self, index: wgpu::SubmissionIndex) -> Result<()> {
+         if let Err(error) = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(30)) }) {
+@@ -701,9 +755,26 @@
+         for b in 0..self.depth {
+             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
+             encoder.clear_buffer(next, 0, Some(4));
+-            dispatch(&mut encoder, bind, &self.intersect);
+-            dispatch(&mut encoder, bind, &self.shade);
+-            dispatch(&mut encoder, bind, &self.shadow);
++            match (&self.bounce,&self.indirect) {
++                (BouncePlan::Fused(pipeline),Some(indirect))=>{
++                    if b==0 && (self.adaptive.is_none()||self.sample<24) {
++                        dispatch(&mut encoder,bind,pipeline);
++                    }else{
++                        {
++                            let mut p=encoder.begin_compute_pass(&Default::default());
++                            p.set_pipeline(&indirect.pipeline);
++                            p.set_bind_group(0,&indirect.queues[(b%2) as usize],&[]);
++                            p.dispatch_workgroups(1,1,1);
++                        }
++                        let mut p=encoder.begin_compute_pass(&Default::default());
++                        p.set_pipeline(pipeline);
++                        p.set_bind_group(0,bind,&[]);
++                        p.dispatch_workgroups_indirect(&indirect.args,0);
++                    }
++                }
++                (BouncePlan::Fused(pipeline),None)=>dispatch(&mut encoder,bind,pipeline),
++                (BouncePlan::Split(stages),_)=>for pipeline in stages.iter(){dispatch(&mut encoder,bind,pipeline);}
++            }
+         }
+         dispatch(&mut encoder, &self.even, &self.sum);
+         self.wait(queue.submit([encoder.finish()]))?;
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -96,6 +96,21 @@
+     Ok((host, layout))
+ }
+ 
++/// Isolated complete-bounce scheduling fixture, never registered with the app.
++#[doc(hidden)]
++pub fn bounce_benchmark_host(fused:bool,indirect:bool,panels:Option<Vec<solidcraft_render::job::AreaLight>>)->Result<ImageHost>{
++    let (mut gpu,workload)=if let Some(panels)=panels {
++        if panels.is_empty() || panels.len()>core::LIGHT_CAP {return Err(invalid("bounce fixture requires 1..16 panels"));}
++        for panel in &panels {panel.validate()?;}
++        (Device::open_panel_benchmark(panels.into_boxed_slice(),true,false).map_err(device_error)?,Workload::Standard)
++    }else{
++        (Device::open_normal().map_err(device_error)?,Workload::RoughClosedMesh)
++    };
++    if indirect && !fused {return Err(invalid("indirect fixture requires the fused bounce"));}
++    gpu.fuse_bounces=fused;
++    gpu.indirect_bounces=indirect;
++    ImageHost::with_executor(Arc::new(Executor{gpu:Arc::new(gpu),caustic:None,workload,layout:None}))
++}
+ /// Explicit large-geometry qualification host. The ordinary UI and default
+ /// renderer do not register or select it; images above the small triangle
+ /// limit retain a deliberately bounded workload while geometry is qualified.

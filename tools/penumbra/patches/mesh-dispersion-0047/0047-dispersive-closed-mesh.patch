@@ -1,0 +1,107 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -114,6 +114,15 @@
+     }))
+ }
+ 
++/// One certified closed mesh carrying polished C/d/F band dispersion.
++#[doc(hidden)]
++pub fn dispersive_closed_mesh_benchmark_host() -> Result<ImageHost> {
++    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor {
++        gpu, caustic: None, workload: Workload::DispersiveClosedMesh, layout: None,
++    }))
++}
++
+ /// Two strictly disjoint closed polished shells; native qualification only.
+ #[doc(hidden)]
+ pub fn disjoint_polished_glass_benchmark_host() -> Result<ImageHost> {
+@@ -215,6 +224,7 @@
+     Combined,
+     ExtendedAuthored,
+     LargePolishedGlass,
++    DispersiveClosedMesh,
+     DisjointPolishedGlass,
+     CompatibilityShadows,
+     MixedAuthoredGlass,
+@@ -229,7 +239,7 @@
+             Self::LargeAtlas => ATLAS_BENCHMARK_TRIANGLES,
+             Self::Combined => COMBINED_BENCHMARK_TRIANGLES,
+             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => EXTENDED_AUTHORED_TRIANGLES,
+-            Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows => 8192,
++            Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh => 8192,
+         }
+     }
+ 
+@@ -245,12 +255,12 @@
+         match self {
+             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => textured::AtlasPolicy::ExtendedAuthored,
+             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
+-            Self::Standard | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows => textured::AtlasPolicy::Standard,
++            Self::Standard | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh => textured::AtlasPolicy::Standard,
+         }
+     }
+ 
+     fn enlarged_meshes(self) -> bool {
+-        matches!(self, Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows)
++        matches!(self, Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh)
+     }
+ 
+     fn wide_glass(self) -> bool {
+@@ -278,7 +288,7 @@
+     }
+ 
+     fn maps_allowed(self) -> bool {
+-        !matches!(self, Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows)
++        !matches!(self, Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh)
+     }
+ }
+ 
+@@ -507,7 +517,7 @@
+     if !mesh && !matches!(n, 8 | 12) {
+         return Err(scene_error("Penumbra glass requires a certified cuboid, triangular prism, or bounded closed mesh"));
+     }
+-    if mesh && (model.roughness != 0.0 || indices[0] != indices[2]) {
++    if mesh && (model.roughness != 0.0 || (indices[0] != indices[2] && workload != Workload::DispersiveClosedMesh)) {
+         return Err(scene_error("Penumbra closed mesh currently requires polished nondispersive glass"));
+     }
+     if request.transparent_background
+@@ -902,6 +912,11 @@
+                     || a + b.unwrap_or(0) > 8192 {
+                     return Err(scene_error("Penumbra straight-shadow compatibility requires closed shells of 13..5120 faces and at most 8192 optical faces total"));
+                 }
++            } else if self.workload == Workload::DispersiveClosedMesh {
++                if !media.next().is_some_and(|n| (13..=closed_mesh::LARGE_FACES).contains(&n))
++                    || media.next().is_some() {
++                    return Err(scene_error("Penumbra dispersion qualification requires exactly one certified 13..5120 triangle optical mesh"));
++                }
+             } else if self.workload == Workload::LargePolishedGlass {
+                 if !media.next().is_some_and(|n| (closed_mesh::MAX_FACES+1..=closed_mesh::LARGE_FACES).contains(&n))
+                     || media.next().is_some() {
+@@ -927,7 +942,7 @@
+         let pixel_scratch_bytes = pixels * 240;
+         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
+             else if self.workload.disjoint_meshes() { 2 * closed_mesh::LARGE_PREPARATION_BYTES }
+-            else if self.workload==Workload::LargePolishedGlass { closed_mesh::LARGE_PREPARATION_BYTES } else { 0 };
++            else if matches!(self.workload, Workload::LargePolishedGlass | Workload::DispersiveClosedMesh) { closed_mesh::LARGE_PREPARATION_BYTES } else { 0 };
+         let texture_bytes = if let Some(maps)=request.textures.as_deref() {
+             if self.caustic.is_some() || !self.workload.maps_allowed() {
+                 return Err(invalid("Penumbra planar maps are only admitted on experimental hosts with planar-map storage"));
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -699,6 +699,15 @@
+         if glass.w>0.0 {
+             n0=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
+             mesh_boundary=t.brush.x>0.0;
++            if mesh_boundary && dispersive() {
++                // In the opt-in profile there is exactly one certified mesh.
++                // Its occurrence still has to match the supplied optical data.
++                for (var k=0u;k<camera.optical_meta.x;k++) {
++                    if camera.optical[k].lo.w==occurrence && camera.optical[k].hi.w<0.0 {
++                        optics=camera.optical[k].optics;
++                    }
++                }
++            }
+         }
+     }
+     let primary_hit=ray.value.w==0.0;

@@ -1,0 +1,195 @@
+--- a/crates/gpu/examples/penumbra_caustic_camera.rs
++++ b/crates/gpu/examples/penumbra_caustic_camera.rs
+@@ -4,6 +4,132 @@
+ use solidcraft_gpu::wavefront;
+ use solidcraft_render::{ProductScene,job::{CancelToken,ImageRequest,JobId,JobOptions,Phase,ImageHost}};
+ use std::{error::Error,fs,path::Path,time::Duration};
++use sha2::{Digest,Sha256};
++use std::io::{Read,Write};
++use serde_json::Value;
++
++type AnyResult<T> = Result<T,Box<dyn Error>>;
++const LIMIT:usize=88;
++fn file_hash(path:&Path)->AnyResult<String>{
++    let mut file=fs::File::open(path)?;
++    if !file.metadata()?.is_file(){return Err("spectral artifact must be a regular file".into());}
++    let mut buf=[0u8;32768];
++    let mut h=Sha256::new();
++    loop{
++        let n=file.read(&mut buf)?;
++        if n==0{break;}
++        h.update(&buf[..n]);
++    }
++    Ok(format!("{:x}",h.finalize()))
++}
++fn content_hash(data:&[u8])->String {format!("{:x}",Sha256::digest(data))}
++fn sync_dir(p:&Path)->AnyResult<()>{
++    fs::File::open(p)?.sync_all()?;
++    Ok(())
++}
++fn atomic(path:&Path,bytes:&[u8])->AnyResult<()>{
++    let dir=path.parent().ok_or("no output directory")?;
++    let leaf=path.file_name().and_then(|v|v.to_str()).ok_or("invalid output identity")?;
++    let tmp=dir.join(format!(".{leaf}.{}.pending",std::process::id()));
++    let mut f=fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
++    f.write_all(bytes)?;f.sync_all()?;drop(f);
++    fs::rename(tmp,path)?;
++    sync_dir(dir)
++}
++fn input_fingerprint(inp:&Path,design_hash:&str,quick:bool)->AnyResult<Value>{
++    let mut digest=Sha256::new();
++    for mode in ["fixed","bk7"]{
++      for w in (380..=780).step_by(10){
++          let name=format!("{mode}-{w}.f32");
++          let path=inp.join(&name);
++          if fs::metadata(&path)?.len()!=65536{return Err("spectral atlas has wrong size".into());}
++          digest.update(name.as_bytes());digest.update(file_hash(&path)?.as_bytes());
++      }
++    }
++    let binary=file_hash(&std::env::current_exe()?)?;
++    let engine=["SOLIDCRAFT_GPU","WGPU_BACKEND","WGPU_BACKEND_TYPE","DRI_PRIME","VK_DRIVER_FILES","LP_NUM_THREADS"]
++        .map(|name|(name,std::env::var(name).unwrap_or_default()));
++    Ok(json!({"schema":1,"kind":"focused-opus-spectral-0093","bands_nm":[380,780,10],
++       "jobs":LIMIT,"design":design_hash,"inputs_sha256":format!("{:x}",digest.finalize()),
++       "binary_sha256":binary,"quick":quick,"backend":engine}))
++}
++#[derive(Debug)]
++struct Ledger<'a>{out:&'a Path, plan_sha:String, _lock:fs::File,new_limit:usize,rendered:usize,reused:usize}
++impl<'a> Ledger<'a>{
++ fn open(out:&'a Path,plan:&Value)->AnyResult<Self>{
++    match fs::create_dir(out){
++        Ok(())=>if let Some(parent)=out.parent().filter(|p|!p.as_os_str().is_empty()){sync_dir(parent)?;},
++        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>(),
++        Err(e)=>return Err(e.into()),
++    }
++    if !fs::symlink_metadata(out)?.is_dir(){return Err("spectral output must be a local directory, not a symlink".into());}
++    let lock=fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(out.join(".batch.lock"))?;
++    lock.try_lock().map_err(|e|format!("spectral batch already has a writer: {e}"))?;
++    let plan_path=out.join("plan.json");
++    let bytes=serde_json::to_vec_pretty(plan)?;
++    match fs::read(&plan_path){
++        Ok(old) if old==bytes=>(),
++        Ok(_)=>return Err("resume refused: immutable spectral plan does not match".into()),
++        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
++           if fs::read_dir(out)?.filter_map(|x|x.ok()).any(|x|x.file_name()!=".batch.lock"){
++               return Err("untracked artifacts without an immutable spectral plan".into());
++           }
++           atomic(&plan_path,&bytes)?;
++        }
++        Err(e)=>return Err(e.into()),
++    }
++    let new_limit=match std::env::var("PENUMBRA_RESUME_NEW_LIMIT"){
++        Ok(value)=>value.parse::<usize>()?,
++        Err(std::env::VarError::NotPresent)=>usize::MAX,
++        Err(e)=>return Err(e.into()),
++    };
++    Ok(Self{out,plan_sha:content_hash(&bytes),_lock:lock,new_limit,rendered:0,reused:0})
++ }
++ fn marker(&self,key:&str)->std::path::PathBuf {self.out.join(format!("{key}.commit.json"))}
++ fn verify(&mut self,key:&str)->AnyResult<bool>{
++    let m=self.marker(key);
++    let bytes=match fs::read(m){
++        Ok(bytes)=>bytes,
++        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(false),
++        Err(e)=>return Err(e.into()),
++    };
++    let receipt:Value=serde_json::from_slice(&bytes)?;
++    if receipt["key"]!=key || receipt["plan_sha"]!=self.plan_sha{
++        return Err(format!("resume refused: receipt for {key} has a different identity").into());
++    }
++    for ext in ["exr","png"]{
++        let path=self.out.join(format!("{key}.{ext}"));
++        let hash=file_hash(&path).map_err(|_|format!("resume refused: committed {key}.{ext} is missing"))?;
++        if receipt[ext]!=hash{return Err(format!("resume refused: committed {key}.{ext} SHA mismatch").into());}
++    }
++    self.reused+=1;
++    Ok(true)
++ }
++ fn may_start(&self)->bool { self.rendered<self.new_limit&&!self.out.join("cancel.request").exists() }
++ fn commit(&mut self,key:&str,png:&[u8],exr:&[u8])->AnyResult<()>{
++    if !png.starts_with(b"\x89PNG\r\n\x1a\n") || !exr.starts_with(&[0x76,0x2f,0x31,0x01]){
++        return Err("renderer returned unexpected frame media".into());
++    }
++    let r=json!({"key":key,"plan_sha":self.plan_sha,"png":content_hash(png),"exr":content_hash(exr)});
++    // The marker is the only commit point. An interruption after either
++    // individual asset and before marker leaves that logical pass pending.
++    atomic(&self.out.join(format!("{key}.exr")),exr)?;
++    atomic(&self.out.join(format!("{key}.png")),png)?;
++    atomic(&self.marker(key),&serde_json::to_vec_pretty(&r)?)?;
++    self.rendered+=1;
++    Ok(())
++ }
++ fn report(&self,paused:bool)->AnyResult<()>{
++    let done=self.rendered+self.reused;
++    if !paused && done!=LIMIT{return Err("batch did not cover all planned renders".into());}
++    let status=json!({"phase":if paused{"paused"}else{"completed"},"checked_this_run":done,
++     "rendered_this_run":self.rendered,"reused_this_run":self.reused,"total":LIMIT});
++    atomic(&self.out.join("batch-progress.json"),&serde_json::to_vec_pretty(&status)?)?;
++    println!("{}",status);
++    Ok(())
++ }
++}
++
+ fn map(p:&Path)->Result<Vec<f32>,Box<dyn Error>> {
+     let bytes=fs::read(p)?;
+     if bytes.len()!=128*128*4 {return Err("wrong map size".into());}
+@@ -19,16 +145,17 @@
+     scene.execute("appearance.assign",&json!({"bodies":["Opus rotor directional receiver"],"color":"#ffffff","opacity":1}))?;
+     Ok(product_scene::extract(&scene)?)
+ }
+-fn render(h:&ImageHost,out:&Path,key:&str,i:u64,s:ProductScene,r:&ImageRequest,p:JobOptions)
+-    ->Result<(),Box<dyn Error>> {
++fn render(h:&ImageHost,ledger:&mut Ledger,key:&str,i:u64,s:ProductScene,r:&ImageRequest,p:JobOptions)
++    ->AnyResult<bool> {
++    if ledger.verify(key)?{return Ok(true);}
++    if !ledger.may_start(){return Ok(false);}
+     let prepared=h.prepare_submission(s,r.clone(),p,None,CancelToken::default())?;
+     let task=h.submit_prepared(JobId{session:50,serial:i,generation:1},1,prepared)?;
+     let st=task.wait_timeout(Duration::from_secs(60))?;
+     if st.progress.phase!=Phase::Completed{return Err(format!("{key} {:?}",st.error).into());}
+     let frame=task.frame()?.ok_or("no frame")?;
+-    fs::write(out.join(format!("{key}.png")),frame.png())?;
+-    fs::write(out.join(format!("{key}.exr")),frame.linear_exr().ok_or("no master")?)?;
+-    Ok(())
++    ledger.commit(key,frame.png(),frame.linear_exr().ok_or("no master")?)?;
++    Ok(true)
+ }
+ 
+ 
+@@ -50,9 +177,11 @@
+     let r=frame(true)?;let ortho=frame(false)?;
+     let p:JobOptions=serde_json::from_value(json!({"samples":48,"seed":37,"max_depth":12,"linear_exr":true,"exposure_ev":6.,
+         "lighting":{"environment":[0,0,0]}}))?;
+-    let inp=Path::new(&argv[2]); let out=Path::new(&argv[3]);fs::create_dir(out)?;
++    let inp=Path::new(&argv[2]); let out=Path::new(&argv[3]);
+     let quick=argv[4]=="quick";
+     if !quick && argv[4]!="all" {return Err("unknown evaluation profile".into());}
++    let plan=input_fingerprint(inp,&content_hash(&bytes),quick)?;
++    let mut ledger=Ledger::open(out,&plan)?;
+     let scene=make_receiver(0.)?;
+     let behind:ImageRequest=serde_json::from_value(json!({
+        "width":128,"height":128,"transparent_background":true,"background":[0,0,0],
+@@ -76,7 +205,7 @@
+            refuses+=3;
+         }
+         run+=1;
+-        render(&h,out,&format!("{label}-{w}-native"),run,s.clone(),&r,real)?;
++        if !render(&h,&mut ledger,&format!("{label}-{w}-native"),run,s.clone(),&r,real)? {return ledger.report(true);}
+         if [10,20,28].contains(&i){
+            let screen=batch.focused_host(b,mode,data,true)?;
+            assert!(screen.prepare_submission(make_receiver(0.0625)?,ortho.clone(),control,None,CancelToken::default()).err().unwrap().to_string().contains("receiver moved"));
+@@ -87,10 +216,10 @@
+            assert!(h.prepare_submission(s.clone(),r.clone(),add,None,CancelToken::default()).err().unwrap().to_string().contains("owns all lighting"));
+            refuses+=3;
+            run+=1;
+-           render(&screen,out,&format!("{label}-{w}-screen"),run,make_receiver(0.)?,&ortho,control)?;
++           if !render(&screen,&mut ledger,&format!("{label}-{w}-screen"),run,make_receiver(0.)?,&ortho,control)? {return ledger.report(true);}
+         }
+      }
+     }
+-    fs::write(out.join("proof.json"),serde_json::to_vec_pretty(&json!({"verified_malformed_cases":refuses,"renders":run,"full":!quick,"bands":41}))?)?;
+-    Ok(())
+-}
++    atomic(&out.join("proof.json"),&serde_json::to_vec_pretty(&json!({"verified_malformed_cases":refuses,"renders":run,"full":!quick,"bands":41}))?)?;
++    ledger.report(false)
++}

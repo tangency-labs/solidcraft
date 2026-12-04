@@ -1,0 +1,409 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -57,7 +57,7 @@
+     let gpu=Arc::new(Device::open_importance_lights().map_err(device_error)?);
+     let layout=Arc::new(LayoutCache::default());
+     ImageHost::with_executor(Arc::new(Executor {
+-        gpu, caustic: None, workload: Workload::Standard, layout: Some((layout,true)),
++        gpu, caustic: None, workload: Workload::Standard, brush: Vec::new(), layout: Some((layout,true)),
+     }))
+ }
+ 
+@@ -82,7 +82,7 @@
+     let gpu=Arc::new(Device::open_panel_benchmark(panels.into_boxed_slice(),weighted,occlusion_hint).map_err(device_error)?);
+     let layout=Arc::new(LayoutCache::default());
+     ImageHost::with_executor(Arc::new(Executor {
+-        gpu, caustic: None, workload: Workload::Standard, layout: Some((layout,true)),
++        gpu, caustic: None, workload: Workload::Standard, brush: Vec::new(), layout: Some((layout,true)),
+     }))
+ }
+ 
+@@ -92,7 +92,7 @@
+     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+     log::info!("experimental Render v2 adapter {} ({:?})", gpu.info.name, gpu.info.backend);
+     let layout = Arc::new(LayoutCache::default());
+-    let host = ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, workload: Workload::Standard, layout: Some((layout.clone(), reuse)) }))?;
++    let host = ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, workload: Workload::Standard, brush: Vec::new(), layout: Some((layout.clone(), reuse)) }))?;
+     Ok((host, layout))
+ }
+ 
+@@ -102,7 +102,7 @@
+ #[doc(hidden)]
+ pub fn large_geometry_benchmark_host() -> Result<ImageHost> {
+     let gpu = Arc::new(Device::open().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, workload: Workload::LargeGeometry, layout: None }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, workload: Workload::LargeGeometry, brush: Vec::new(), layout: None }))
+ }
+ 
+ /// Explicit benchmark for many authored opaque textures. This replaces a
+@@ -111,7 +111,7 @@
+ pub fn large_atlas_benchmark_host() -> Result<ImageHost> {
+     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor {
+-        gpu, caustic: None, workload: Workload::LargeAtlas, layout: None,
++        gpu, caustic: None, workload: Workload::LargeAtlas, brush: Vec::new(), layout: None,
+     }))
+ }
+ 
+@@ -123,7 +123,7 @@
+     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+     if !gpu.supports_texture_storage() { return Err(invalid("Penumbra combined benchmark requires seven compute storage buffers")); }
+     ImageHost::with_executor(Arc::new(Executor {
+-        gpu, caustic: None, workload: Workload::Combined, layout: None,
++        gpu, caustic: None, workload: Workload::Combined, brush: Vec::new(), layout: None,
+     }))
+ }
+ 
+@@ -136,7 +136,7 @@
+         return Err(invalid("Penumbra extended authored benchmark requires seven compute storage buffers"));
+     }
+     ImageHost::with_executor(Arc::new(Executor {
+-        gpu, caustic: None, workload: Workload::ExtendedAuthored, layout: None,
++        gpu, caustic: None, workload: Workload::ExtendedAuthored, brush: Vec::new(), layout: None,
+     }))
+ }
+ 
+@@ -145,7 +145,7 @@
+ pub fn large_polished_glass_benchmark_host() -> Result<ImageHost> {
+     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor {
+-        gpu, caustic: None, workload: Workload::LargePolishedGlass, layout: None,
++        gpu, caustic: None, workload: Workload::LargePolishedGlass, brush: Vec::new(), layout: None,
+     }))
+ }
+ 
+@@ -154,7 +154,7 @@
+ pub fn dispersive_closed_mesh_benchmark_host() -> Result<ImageHost> {
+     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor {
+-        gpu, caustic: None, workload: Workload::DispersiveClosedMesh, layout: None,
++        gpu, caustic: None, workload: Workload::DispersiveClosedMesh, brush: Vec::new(), layout: None,
+     }))
+ }
+ 
+@@ -163,7 +163,7 @@
+ pub fn rough_closed_mesh_benchmark_host() -> Result<ImageHost> {
+     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor {
+-        gpu, caustic: None, workload: Workload::RoughClosedMesh, layout: None,
++        gpu, caustic: None, workload: Workload::RoughClosedMesh, brush: Vec::new(), layout: None,
+     }))
+ }
+ 
+@@ -172,7 +172,7 @@
+ pub fn disjoint_polished_glass_benchmark_host() -> Result<ImageHost> {
+     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor {
+-        gpu, caustic: None, workload: Workload::DisjointPolishedGlass, layout: None,
++        gpu, caustic: None, workload: Workload::DisjointPolishedGlass, brush: Vec::new(), layout: None,
+     }))
+ }
+ 
+@@ -182,7 +182,7 @@
+ pub fn straight_shadow_compatibility_benchmark_host() -> Result<ImageHost> {
+     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor {
+-        gpu, caustic: None, workload: Workload::CompatibilityShadows, layout: None,
++        gpu, caustic: None, workload: Workload::CompatibilityShadows, brush: Vec::new(), layout: None,
+     }))
+ }
+ 
+@@ -205,7 +205,7 @@
+         return Err(invalid("Penumbra mixed authored benchmark requires seven compute storage buffers"));
+     }
+     ImageHost::with_executor(Arc::new(Executor {
+-        gpu, caustic: None, workload, layout: None,
++        gpu, caustic: None, workload, brush: Vec::new(), layout: None,
+     }))
+ }
+ 
+@@ -215,7 +215,7 @@
+ pub fn caustic_fixture_host(flux_watts: Vec<f32>) -> Result<ImageHost> {
+     let caustic = Some(caustic_receiver::Fixture::new(flux_watts)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, brush: Vec::new(), layout: None }))
+ }
+ 
+ /// Same exact Opus rotor reference receiver in its original CAD coordinates.
+@@ -225,7 +225,7 @@
+ pub fn opus_rotor_flux_receiver_host(flux_watts: Vec<f32>) -> Result<ImageHost> {
+     let caustic = Some(caustic_receiver::Fixture::opus_rotor(flux_watts)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, brush: Vec::new(), layout: None }))
+ }
+ 
+ /// Internal fixture only: combine the calibrated authored rotor and screen.
+@@ -239,7 +239,7 @@
+ pub fn opus_rotor_motion_flux_host(flux_watts: Vec<f32>, step: u32) -> Result<ImageHost> {
+     let caustic = Some(caustic_receiver::Fixture::opus_paired(flux_watts, step)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, brush: Vec::new(), layout: None }))
+ }
+ 
+ /// Internal fixture: a time-varying directional beam at authored Opus pose 12.
+@@ -247,7 +247,7 @@
+ pub fn opus_rotor_light_flux_host(flux_watts: Vec<f32>, yaw_deg: i8) -> Result<ImageHost> {
+     let caustic = Some(caustic_receiver::Fixture::opus_moving_light(flux_watts, yaw_deg)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, brush: Vec::new(), layout: None }))
+ }
+ 
+ /// Internal fixture: a synchronized authored rotor pose and bounded directional beam.
+@@ -255,7 +255,7 @@
+ pub fn opus_combined_flux_host(flux_watts: Vec<f32>, step: u32, yaw_deg: i8) -> Result<ImageHost> {
+     let caustic = Some(caustic_receiver::Fixture::opus_combined_motion(flux_watts, step, yaw_deg)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, brush: Vec::new(), layout: None }))
+ }
+ 
+ /// Internal static-budget pilot using an independently measured, fixed sample map.
+@@ -263,7 +263,7 @@
+ pub fn opus_combined_adaptive_host(flux_watts: Vec<f32>,step:u32,yaw:i8,budget:Vec<u8>)->Result<ImageHost>{
+     let caustic=Some(caustic_receiver::Fixture::opus_adaptive(flux_watts,step,yaw,budget)?);
+     let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,brush: Vec::new(), layout: None}))
+ }
+ 
+ /// Explicit capture for the experimental, pinhole matte pilot, not automatic
+@@ -385,11 +385,170 @@
+     }
+ }
+ 
++/// Experimental support for an authored, opaque, uncoated pure metal.
++/// A saved planar binding's U axis can feed this through exact CAD target
++/// resolution. No direction is inferred from names or colour textures.
++#[doc(hidden)]
++pub struct BrushedAppearance{
++    index:usize,
++    name:String,
++    axis:[f32;3],
++    across_alpha:f32,
++    turn_center: Option<[f64;3]>,
++}
++impl BrushedAppearance{
++ pub fn new(index:usize,name:String,world_axis:[f64;3],across_roughness:f64)->Result<Self>{
++    if name.is_empty() || name.len()>256 || world_axis.iter().any(|x|!x.is_finite())
++       || !(0.045..=1.0).contains(&across_roughness){
++        return Err(invalid("Penumbra brushed metal requires a finite axis and bounded cross-grain roughness"));
++    }
++    let n=world_axis.iter().map(|x|x*x).sum::<f64>().sqrt();
++    if !n.is_finite() || !(1e-9..=1e9).contains(&n){
++        return Err(invalid("Penumbra brush direction has zero or unbounded length"));
++    }
++    let axis=world_axis.map(|a|(a/n) as f32);
++    Ok(Self{index,name,axis,across_alpha:across_roughness.powi(2) as f32,turn_center:None})
++ }
++ /// Explicit local-to-world center and outward normal of a single planar
++ /// lathe cap. No vertex normal or UV-space direction is guessed.
++ pub fn turned(index:usize,name:String,center:[f64;3],normal:[f64;3],across_roughness:f64)->Result<Self>{
++    if center.iter().any(|x|!x.is_finite() || x.abs()>1e8){
++      return Err(invalid("Penumbra turned center must be finite and bounded"));
++    }
++    let mut b=Self::new(index,name,normal,across_roughness)?;
++    b.turn_center=Some(center);
++    Ok(b)
++ }
++ fn turn_cap_triangle(&self,verts:[V3;3],center:V3)->bool {
++    let n=cross(sub(verts[1],verts[0]),sub(verts[2],verts[0]));
++    let len=dot(n,n).sqrt();
++    len>1e-10 && dot(n,self.axis)/len>0.99999 &&
++      verts.iter().all(|v|dot(sub(*v,center),self.axis).abs()<2e-5)
++ }
++ fn validate_turned_cap(&self,coupon:&solidcraft_render::ProductMesh,center:[f64;3],origin:Vec3)->Result<()> {
++    let c=bounded(Vec3::new(center[0],center[1],center[2])-origin)?;
++    if coupon.mesh.tri_face.len()!=coupon.mesh.triangles.len() || coupon.mesh.triangles.len()>16384 {
++       return Err(scene_error("Penumbra turned cap needs complete bounded CAD face identity"));
++    }
++    let mut face=None;
++    let mut interior=false;
++    for (i,t) in coupon.mesh.triangles.iter().enumerate(){
++       let mut p=[[0.;3];3];
++       for (a,id) in p.iter_mut().zip(t){
++          *a=bounded(*coupon.mesh.positions.get(*id as usize).ok_or_else(||scene_error("invalid cap vertex"))?-origin)?;
++       }
++       if !self.turn_cap_triangle(p,c){continue;}
++       let id=coupon.mesh.tri_face[i];
++       if face.is_some_and(|last|last!=id){
++          return Err(scene_error("Penumbra turned center must address one unambiguous cap"));
++       }
++       face=Some(id);
++       if [0,1,2].into_iter().all(|j|dot(cross(sub(p[(j+1)%3],p[j]),sub(c,p[j])),self.axis)>=-1e-5){
++          interior=true;
++       }
++    }
++    let face=face.filter(|_|interior).ok_or_else(||scene_error("Penumbra turned center must lie in the authored planar cap"))?;
++    for (i,t) in coupon.mesh.triangles.iter().enumerate().filter(|(i,_)|coupon.mesh.tri_face[*i]==face){
++       let mut p=[[0.;3];3];
++       for (a,id) in p.iter_mut().zip(t){
++          *a=bounded(*coupon.mesh.positions.get(*id as usize).ok_or_else(||scene_error("invalid cap vertex"))?-origin)?;
++       }
++       if !self.turn_cap_triangle(p,c){
++          return Err(scene_error(format!("Penumbra turned cap face also owns non-cap triangle {i}")));
++       }
++    }
++    Ok(())
++ }
++
++ fn validate(&self,s:&ProductScene,r:&ImageRequest,o:JobOptions)->Result<()> {
++    let coupon=s.meshes.get(self.index).filter(|m|m.name==self.name)
++        .ok_or_else(||scene_error("Penumbra brush target is stale or no longer exact"))?;
++    if s.meshes.iter().filter(|m|m.name==self.name).count()!=1{
++       return Err(scene_error("Penumbra brush target is ambiguous"));
++    }
++    if r.textures.is_some() || o.metal_energy_compensation || s.has_transmission() {
++       return Err(invalid("Penumbra anisotropic fixture does not yet combine texture overrides, energy compensation or optics"));
++    }
++    if coupon.opacity!=1. || !coupon.faces.is_empty() || coupon.surface.is_none_or(|m|
++         m.metallic()!=1. || m.clear_coat().is_some() || m.has_flakes() || m.metal_energy_compensation()
++         || !(0.045..=1.0).contains(&m.roughness())){
++       return Err(scene_error("Penumbra brush requires uncoated pure metal without per-face overrides"));
++    }
++    if let Some(center)=self.turn_center{
++        self.validate_turned_cap(coupon,center,r.camera.target)?;
++    }
++    Ok(())
++ }
++ fn lower(&self,geometry:&mut [Triangle],origin:Vec3)->Result<()> {
++    let occ=u32::try_from(self.index+1).map_err(|_|scene_error("brush target exceeds occurrence range"))?;
++    let center=self.turn_center.map(|c|bounded(Vec3::new(c[0],c[1],c[2])-origin)).transpose()?;
++    let mut matched=false;
++    for t in geometry.iter_mut().filter(|t|t.occurrence==occ){
++       if let Some(c)=center {
++          if !self.turn_cap_triangle(t.vertices,c){continue;}
++          matched=true;
++          if self.across_alpha!=t.ggx_alpha{
++             t.brush=[c[0],c[1],c[2],-self.across_alpha];
++          }
++       } else {
++          matched=true;
++          if self.across_alpha!=t.ggx_alpha{
++             let [a,b,c]=self.axis;
++             t.brush=[a,b,c,self.across_alpha];
++          }
++       }
++    }
++    if !matched {return Err(scene_error("no triangles belong to the exact brush target"));}
++    Ok(())
++ }
++}
++
++/// Bounded brushed-conductor qualification. The existing renderer remains
++/// unchanged unless this experimental host receives an explicit intent.
++#[doc(hidden)]
++pub fn brushed_metal_host(brush:BrushedAppearance)->Result<ImageHost>{
++    brushed_metal_batch_host(vec![brush])
++}
++
++/// At most sixteen distinct reviewed opaque bodies. No implicit scene-wide
++/// defaults, precedence order, or double application from copied targets.
++#[doc(hidden)]
++pub fn brushed_metal_batch_host(items:Vec<BrushedAppearance>)->Result<ImageHost>{
++    if items.is_empty() || items.len()>16 {return Err(invalid("Penumbra brush batch requires 1..16 distinct body targets"));}
++    let mut ids=std::collections::BTreeSet::new();
++    let mut names=std::collections::BTreeSet::new();
++    for x in &items{
++        if !ids.insert(x.index) || !names.insert(&x.name){
++            return Err(invalid("Penumbra brush batch contains a duplicate occurrence"));
++        }
++    }
++    let gpu=Arc::new(Device::open().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic:None,workload:Workload::Standard,brush:items,layout:None}))
++}
++
++/// One exact opaque conductor finish assignment in a mixed image job.
++#[derive(Clone, Debug)]
++pub enum MachinedFinish {
++    Linear { direction: [f64;3], across_roughness:f64 },
++    Concentric { center:[f64;3], outward_normal:[f64;3], across_roughness:f64 },
++}
++
++#[doc(hidden)]
++pub fn machined_metal_host(items:Vec<(usize,String,MachinedFinish)>)->Result<ImageHost>{
++    if items.is_empty() || items.len()>16 {return Err(invalid("Penumbra machining batch requires 1..16 distinct body targets"));}
++    let assignments=items.into_iter().map(|(i,n,f)|match f{
++        MachinedFinish::Linear{direction,across_roughness}=>BrushedAppearance::new(i,n,direction,across_roughness),
++        MachinedFinish::Concentric{center,outward_normal,across_roughness}=>BrushedAppearance::turned(i,n,center,outward_normal,across_roughness),
++    }).collect::<Result<Vec<_>>>()?;
++    brushed_metal_batch_host(assignments)
++}
++
+ struct Executor {
+     gpu: Arc<Device>,
+     caustic: Option<caustic_receiver::Fixture>,
+     workload: Workload,
+     layout: Option<(Arc<LayoutCache>,bool)>,
++    brush: Vec<BrushedAppearance>,
+ }
+ 
+ fn check_request(request: &ImageRequest, o: JobOptions) -> Result<()> {
+@@ -962,6 +1121,7 @@
+             return Err(device_error("experimental Render v2 device is unavailable"));
+         }
+         check_request(request, o)?;
++        for brush in &self.brush { brush.validate(scene,request,o)?; }
+         if self.gpu.benchmark_panels.is_some() &&
+             (scene.has_transmission() || request.textures.is_some() || o.lens.is_some()) {
+             return Err(invalid("studio benchmark admits only bounded opaque pinhole scenes without maps"));
+@@ -1102,8 +1262,9 @@
+         let (studio, d, rgb) = benchmark_lighting(o, request.camera.target, &self.gpu)?;
+         let mut glass = optical_volumes(&scene, &request, o, self.workload)?;
+         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+-        let geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
++        let mut geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
+             &mut glass, &cancel, self.workload.recover_opaque_triangle())?;
++        for brush in &self.brush { brush.lower(&mut geometry,request.camera.target)?; }
+         let camera = camera(&request, o, &studio, d, rgb, &glass)?;
+         let texture_data=request.textures.as_deref().map(|maps|textured::pack(&self.gpu,maps,scene.meshes.len(),request.camera.target,&cancel,self.workload.atlas())).transpose()?;
+         drop(scene);
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -16,7 +16,7 @@
+ struct Triangle {
+     a: vec4<f32>, b: vec4<f32>, c: vec4<f32>,
+     color: vec4<f32>, // w is emitted radiance multiplier
+-    brush: vec4<f32>, // xyz world-space direction, w cross-axis roughness squared
++    brush: vec4<f32>, // positive w: direction, negative w: turned center; abs(w) is cross roughness squared
+     na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored opaque corners; na.w holds dielectric F0
+     glass: vec4<f32>, // if w>0: RGB extinction and IOR. Else xyz stores an opaque coat
+ };
+@@ -409,7 +409,7 @@
+ struct SurfaceFrame {
+     n: vec3<f32>, t: vec3<f32>, b: vec3<f32>, a: vec2<f32>,
+ }
+-fn make_ggx_frame(n:vec3<f32>,a:f32,brush:vec4<f32>)->SurfaceFrame {
++fn make_ggx_frame(n:vec3<f32>,a:f32,brush:vec4<f32>,hit:vec3<f32>)->SurfaceFrame {
+     let candidate = brush.xyz-n*dot(n,brush.xyz);
+     var tangent=normalize(cross(select(vec3<f32>(0,1,0),vec3<f32>(0,0,1),abs(n.z)<0.8),n));
+     var ay=a;
+@@ -417,6 +417,16 @@
+     if brush.w>0.0 && dot(candidate,candidate)>1e-8 {
+         tangent=normalize(candidate);
+         ay=brush.w;
++    } else if brush.w<0.0 {
++        // Camera-relative coordinates in millimetres. Fade anisotropy at
++        // the rotation axis, where no unique concentric direction exists.
++        let radial=hit-brush.xyz;
++        let edge=cross(n,radial);
++        let radius=length(edge);
++        if radius>0.00001 {
++            tangent=edge/radius;
++            ay=mix(a,-brush.w,smoothstep(0.05,0.25,radius));
++        }
+     }
+     return SurfaceFrame(n,tangent,cross(n,tangent),vec2(a,ay));
+ }
+@@ -1047,7 +1057,7 @@
+     if metallic==0.0 && !opaque_dielectric {ggx=0.0;}
+     let ms_blend=select(0.0,smoothstep(0.20,0.30,sqrt(ggx)),t.c.w>0.0);
+     var ggx_frame=SurfaceFrame(n,n,n,vec2<f32>(0));
+-    if ggx>0.0 {ggx_frame=make_ggx_frame(n,ggx,t.brush);}
++    if ggx>0.0 {ggx_frame=make_ggx_frame(n,ggx,t.brush,ray.hit.xyz);}
+     if ggx==0.0 {ray.weight=vec4(incoming_weight*albedo,1);}
+     let to_scene=ray.hit.xyz+ng*(4.0*EPS);
+     ray.o=vec4(to_scene,ray.o.w);

@@ -1,0 +1,105 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -256,6 +256,28 @@
+     let caustic = Some(caustic_receiver::Fixture::opus_combined_motion(flux_watts, step, yaw_deg)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++}
++
++/// Three independently calibrated physical spectral-line fixtures for Opus.
++#[doc(hidden)]
++#[derive(Clone,Copy,Debug,Eq,PartialEq)]
++pub enum OpusMonoLine{ Blue,Yellow,Red }
++impl OpusMonoLine {
++    pub fn wavelength_nm(self)->f64{
++        match self {Self::Blue=>486.1,Self::Yellow=>587.6,Self::Red=>656.3}
++    }
++    pub fn ior(self)->f64{
++        match self {Self::Blue=>1.5223786557708987,Self::Yellow=>1.5167984379050088,Self::Red=>1.5143214899520483}
++    }
++}
++
++/// Native monochromatic camera rays and photon atlas must agree on line.
++/// Per-wavelength EXR is grayscale transport, not a display colour.
++#[doc(hidden)]
++pub fn opus_mono_line_fixture_host(band:OpusMonoLine,left:Vec<f32>,right:Vec<f32>,receiver_only:bool)->Result<ImageHost>{
++    let caustic=Some(caustic_receiver::Fixture::opus_mono_line(band,left,right,receiver_only)?);
++    let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
+ }
+ 
+ /// Internal static-budget pilot using an independently measured, fixed sample map.
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -18,6 +18,7 @@
+ 
+ pub(super) struct Fixture {
+     flux_watts: Box<[f32]>,
++    camera_ior: f64,
+     screen: Screen,
+     adaptive: Option<(u32,std::sync::Arc<[u8]>)>,
+ }
+@@ -184,6 +185,35 @@
+ 
+     pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY { .. }) }
+ 
++    // Each run is a scalar physical wavelength. No CIE observer colour
++    // enters the path tracer, and geometry and detector match that line.
++    pub(super) fn opus_mono_line(band:super::OpusMonoLine,left:Vec<f32>,
++        right:Vec<f32>,receiver_only:bool)->Result<Self>{
++        use super::OpusMonoLine as W;
++        let expected=match band{
++            W::Blue=>["59f97899947acfc5846cf3993ca41b889b509bfea7a95dba805d66ddaeb33ae6","a98d902e8d66f1a5266e1a1767a0ea83d6fca7a7f4a824af7cb3af3a03d51df4"],
++            W::Yellow=>["08345bcf6dbc0661545757f944d93d27c7181ae26d6a6a7dded40d9051753648","d4683dda867b1a5116fe3b39762add99236e49728ec45ad76f2d19f68b54f82a"],
++            W::Red=>["40d10ed214aaf73a9983119a6fa4318ab3343672d4dc4a59066805844769bc8d","8295972ab9e4ed8030b0e475923ffdd3a80e36ab429681bde18761efd36d3bf6"],
++        };
++        for (i,plane) in [&left,&right].into_iter().enumerate(){
++            if plane.len()!=NX*NX || plane.iter().any(|v| !(0.0..=1.0).contains(v)) {
++                return Err(invalid("Opus spectral map needs finite flux at exact resolution"));
++            }
++            let mut digest=Sha256::new();
++            for v in plane{digest.update(v.to_le_bytes());}
++            if format!("{:x}",digest.finalize())!=expected[i]{
++                return Err(invalid("Opus spectral map does not match chosen line and emitter"));
++            }
++        }
++        let profile=if receiver_only{Screen::OpusRotorY}else{Screen::OpusPairedY{
++            geometry:"966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e",
++        }};
++        let flux=left.into_iter().zip(right).map(|(a,b)|(0.42*f64::from(a)+0.58*f64::from(b)) as f32).collect();
++        let mut f=Self::from_flux(flux,profile)?;
++        f.camera_ior=band.ior();
++        Ok(f)
++    }
++
+     fn from_flux(flux_watts: Vec<f32>, screen: Screen) -> Result<Self> {
+         if flux_watts.len() != NX * NX
+             || flux_watts.iter().any(|f| !f.is_finite() || !(0.0..=1.0).contains(f))
+@@ -191,7 +221,7 @@
+         {
+             return Err(invalid("optical fixture requires a 128×128 photon flux map bounded by 1 watt"));
+         }
+-        Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen, adaptive: None })
++        Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen, adaptive: None, camera_ior: 1.52 })
+     }
+ 
+     pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest, opts: JobOptions) -> Result<()> {
+@@ -215,7 +245,7 @@
+                 let t = solidcraft_render::transmission::Transmission::new(
+                     super::Vec3::new(0.0008, 0.0008, 0.0008), None).expect("constant valid transmission");
+                 let surface = solidcraft_viewport::surface::OpaqueSurface::new(
+-                    super::Vec3::new(0.,0.,0.), 0., 0.5, 1.52).expect("constant valid glass surface");
++                    super::Vec3::new(0.,0.,0.), 0., 0.5, self.camera_ior).expect("constant valid glass surface");
+                 if rotor.name != "Rotor - twelve facet convex glass" || rotor.opacity != 1.0
+                     || rotor.surface != Some(surface) || rotor.transmission != Some(t) || !rotor.faces.is_empty()
+                     || rotor.mesh.positions.len() != 360 || rotor.mesh.triangles.len() != 120
+@@ -240,6 +270,9 @@
+             (Screen::LegacyX | Screen::OpusRotorY, [receiver]) => receiver,
+             _ => return Err(scene_error("optical fixture does not admit these CAD bodies")),
+         };
++        if self.camera_ior!=1.52 && body.color!=[255;3] {
++            return Err(scene_error("Opus spectral receiver requires the calibrated white surface"));
++        }
+         if body.name != if opus {OPUS_NAME} else {NAME}
+             || body.opacity != 1.0
+             || body.surface.is_some()
