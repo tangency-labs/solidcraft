@@ -776,6 +776,14 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
                 .collect()
         })
         .collect();
+    // A break its chain's own curve does not need (a cut matching the sections made where nothing
+    // was drawn) is removed from that curve below; it takes no part in the sharing, which would
+    // move it off the point where it is removable and so keep it as a knot line (#25995).
+    let mut needed: Vec<Vec<bool>> = Vec::new();
+    for (c, b) in chains.iter().zip(&breaks) {
+        let own = bspline(c, b)?;
+        needed.push(b.iter().map(|u| own.knots.contains(u)).collect());
+    }
     let shortest = chains.iter().map(length).fold(f64::INFINITY, f64::min);
     let near = if shortest.is_finite() && shortest > 0.0 {
         ONE_DERIVATIVE.max(MIN_CONTROL_GAP * p as f64 / shortest)
@@ -792,6 +800,13 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
             .iter()
             .enumerate()
             .flat_map(|(s, b)| b.iter().enumerate().map(move |(i, u)| (*u, s, i)))
+            .filter(|(_, s, i)| {
+                needed
+                    .get(*s)
+                    .and_then(|n| n.get(*i))
+                    .copied()
+                    .unwrap_or(true)
+            })
             .collect();
         all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut changed = false;

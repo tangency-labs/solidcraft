@@ -50,8 +50,10 @@
 //! **Runs of one curve.** A loft's result depends on the curves as they were drawn, not on how a
 //! curve is stored: the segments of one drawn curve (a spline's spans) are one curve for the
 //! loft. [`match_loft_section_runs`] takes which segments come from one drawn curve, keeps the
-//! vertices inside such a run out of the pairing (they pair with nothing; where they land on
-//! another section only keeps the segments one for one, spread evenly), starts the pairing at the
+//! vertices inside such a run out of the pairing (they pair with no feature; where they land on
+//! another section only keeps the segments one for one, spread evenly, and between two pairs
+//! they pair among themselves, so a section keeps as many as the section with more, not the
+//! vertices of every section paired before it), starts the pairing at the
 //! first section with a feature, starts a section that is one smooth run at its point nearest the
 //! start of the section it is paired with, and gives the runs to [`runs`], which joins each into
 //! one curve at the speed its pieces meet with.
@@ -1904,6 +1906,21 @@ fn by_share(g: &Grid, events: &[(Place, Place)], pairs: &[usize]) -> Result<Vec<
         };
         let (la, lone_a) = shares(g.a.run(i0, i1)).ok_or_else(unpaired)?;
         let (lb, lone_b) = shares(g.b.run(j0, j1)).ok_or_else(unpaired)?;
+        // Lone vertices that are all inside runs of one curve pair with nothing that shows: they
+        // only keep the loops' segments one for one. Paired among themselves, each loop keeps as
+        // many as the loop with more has, not both loops' together: cut by every section paired
+        // before it, a section would otherwise gather every section's soft vertices (#25995).
+        let soft = |side: &Side, run: &[(usize, f64)]| {
+            run.iter()
+                .all(|&(k, _)| !side.hard.get(k).copied().unwrap_or(true))
+        };
+        if !lone_a.is_empty() && !lone_b.is_empty() && soft(&g.a, &lone_a) && soft(&g.b, &lone_b)
+        {
+            let a: Vec<usize> = lone_a.iter().map(|&(k, _)| k).collect();
+            let b: Vec<usize> = lone_b.iter().map(|&(k, _)| k).collect();
+            out.extend(soft_paired(&a, &b, i0, j0).ok_or_else(unpaired)?);
+            continue;
+        }
         let mut on_a = Cursor {
             side: &g.a,
             seg: i0,
@@ -1943,6 +1960,62 @@ fn by_share(g: &Grid, events: &[(Place, Place)], pairs: &[usize]) -> Result<Vec<
         }
     }
     Ok(out)
+}
+
+/// The soft lone vertices `a` and `b` of one strip between two pairs (`a` from after `a`'s vertex
+/// `i0`, `b` from after `b`'s vertex `j0`, both in order) as events: each vertex of the loop with
+/// fewer paired with one of the other's, spread evenly among them, and each vertex left lands on
+/// the other loop's segment after the vertex it last paired with (the strip's first, `i0` or
+/// `j0`, before any), the landings of one segment evenly apart. `None` only when a count
+/// overflows.
+fn soft_paired(a: &[usize], b: &[usize], i0: usize, j0: usize) -> Option<Vec<(Place, Place)>> {
+    let a_long = a.len() >= b.len();
+    let (long, short) = if a_long { (a, b) } else { (b, a) };
+    // Short vertex y pairs with long vertex (y + 1)(l + 1) / (s + 1) - 1: increasing by at least
+    // one from y to y + 1 (l >= s), from at least 0 to below l.
+    let (l, sh) = (long.len(), short.len());
+    let mut partner: Vec<usize> = Vec::new();
+    for y in 1..=sh {
+        let x = y.checked_mul(l.checked_add(1)?)?.checked_div(sh.checked_add(1)?)?;
+        partner.push(x.checked_sub(1)?);
+    }
+    // Each long vertex with the short vertex it pairs with, if any.
+    let mut slots: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut next = partner.iter().zip(short).peekable();
+    for (x, &k) in long.iter().enumerate() {
+        let with = next.next_if(|(&px, _)| px == x).map(|(_, &kb)| kb);
+        slots.push((k, with));
+    }
+    let mut out = Vec::new();
+    let mut seg = if a_long { j0 } else { i0 };
+    let mut lone: Vec<usize> = Vec::new();
+    let flush = |out: &mut Vec<(Place, Place)>, lone: &mut Vec<usize>, seg: usize| {
+        let count = lone.len() as f64 + 1.0;
+        for (r, k) in lone.drain(..).enumerate() {
+            let on = Place::On(seg, (r as f64 + 1.0) / count);
+            out.push(if a_long {
+                (Place::Vertex(k), on)
+            } else {
+                (on, Place::Vertex(k))
+            });
+        }
+    };
+    for (k, with) in slots {
+        match with {
+            Some(kb) => {
+                flush(&mut out, &mut lone, seg);
+                out.push(if a_long {
+                    (Place::Vertex(k), Place::Vertex(kb))
+                } else {
+                    (Place::Vertex(kb), Place::Vertex(k))
+                });
+                seg = kb;
+            }
+            None => lone.push(k),
+        }
+    }
+    flush(&mut out, &mut lone, seg);
+    Some(out)
 }
 
 /// How [`keep_in_order`] places the landings on one segment: from the side (0 for `a`, 1 for `b`),
@@ -2878,7 +2951,9 @@ fn started_by_share(l: &Traced, here: Vec2, other: &Traced, there: Vec2) -> Opti
 /// loft (see "Runs of one curve" in the module notes): `joins[s][i]` says that segment `i` of
 /// section `s` comes from the drawn curve of the segment before it (segment 0 from that of the
 /// last). A vertex where a segment joins the one before it without a corner is no feature: it
-/// pairs with no vertex of another section, and only cuts it, as a lone vertex does. Every other
+/// pairs with no feature of another section. Between two pairs, such vertices of both sections
+/// pair among themselves, spread evenly, and only those the other section has fewer of cut it,
+/// as a lone vertex does: a section keeps as many as the one with more (#25995). Every other
 /// vertex, and every cut a feature makes, pairs as before. A section that is one smooth run has
 /// no feature at all: the first such section keeps its own start, and each later one starts at
 /// its point nearest the start of the section before it, both seen from their centroids in the
@@ -3222,7 +3297,9 @@ fn match_runs(
         };
         let c = correspond(prev, fa, &l, w.frame, k, pair_starts)?;
         let prev_segs = prev.segs.clone();
-        for &q in &paired {
+        // A pairing that cuts nothing of the section before leaves every earlier one as it is.
+        let cuts_before = c.a_cuts.iter().any(|v| !v.is_empty());
+        for &q in paired.iter().filter(|_| cuts_before) {
             if let Some(r) = done.get_mut(q).and_then(Option::as_mut) {
                 // The cuts are the previous section's parameters: each earlier section is cut at
                 // the same shares of its own segments' lengths.
