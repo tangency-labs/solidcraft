@@ -890,6 +890,45 @@ fn dialog_layout_annotations_are_checked_at_load() {
     ] {
         assert!(refused(json!({}), json!({"x-solidcraft-help":url}), "x-solidcraft-help"), "{url}");
     }
+    let presets_entry = with(json!({}), json!({"x-solidcraft-presets":[10, 15, 20, 25.5, 30]})).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(
+        layout::presets(&presets_entry.input_schema["properties"]["width"], "width").unwrap(),
+        Some(layout::Presets::Number(vec![10.0, 15.0, 20.0, 25.5, 30.0]))
+    );
+    assert_eq!(layout::format_preset_number(10.0), "10");
+    assert_eq!(layout::format_preset_number(-0.0), "0");
+    assert_eq!(layout::format_preset_number(2.5), "2.5");
+    for bad in [
+        json!([]),
+        json!(15),
+        json!("10"),
+        json!(["10"]),
+        json!([10, null]),
+        json!([10, 10]),
+        json!([0, -0.0]),
+        json!((0..=layout::MAX_PRESETS).collect::<Vec<_>>()),
+    ] {
+        assert!(refused(json!({}), json!({"x-solidcraft-presets":bad}), "x-solidcraft-presets"), "{bad}");
+    }
+    let with_prop = |prop: Value| {
+        let mut value = manifest();
+        value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"field":prop}}}]);
+        parse(&value)
+    };
+    let int_entry = with_prop(json!({"type":"integer","x-solidcraft-presets":[2, 3, 4]})).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(layout::presets(&int_entry.input_schema["properties"]["field"], "field").unwrap(), Some(layout::Presets::Integer(vec![2, 3, 4])));
+    for bad_prop in [
+        json!({"type":"integer","x-solidcraft-presets":[2, 2.5]}),
+        json!({"type":"integer","x-solidcraft-presets":[2, 2]}),
+        json!({"type":"string","x-solidcraft-presets":[10, 20]}),
+        json!({"type":"boolean","x-solidcraft-presets":[1, 0]}),
+        json!({"type":"number","enum":[10, 20],"x-solidcraft-presets":[10, 20]}),
+    ] {
+        assert!(
+            matches!(with_prop(bad_prop.clone()), Err(HostError::InvalidManifest { field, .. }) if field.ends_with("x-solidcraft-presets")),
+            "{bad_prop}"
+        );
+    }
 }
 
 #[test]

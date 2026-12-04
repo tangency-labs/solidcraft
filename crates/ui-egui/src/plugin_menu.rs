@@ -202,10 +202,12 @@ pub(crate) struct Layout {
     pub(crate) unit: Option<String>,
     /// An `https` page the field's help link opens.
     pub(crate) help: Option<String>,
+    /// Quick-pick preset values for a `number` or `integer` field.
+    pub(crate) presets: Option<craft_plugin::layout::Presets>,
 }
 impl Layout {
     fn read(property: &Value, collapsible: bool) -> Self {
-        use craft_plugin::layout::{HELP, SECTION, UNIT_FROM, help_url};
+        use craft_plugin::layout::{HELP, PRESETS, SECTION, UNIT_FROM, help_url, presets};
         let text = |key: &str| property.get(key).and_then(Value::as_str).map(str::trim).map(str::to_owned);
         let section = text(SECTION);
         Self {
@@ -215,6 +217,7 @@ impl Layout {
             unit_from: property.get(UNIT_FROM).and_then(Value::as_str).map(str::to_owned),
             unit: ["unit", "x-unit", "units"].into_iter().find_map(|key| text(key).filter(|u| !u.is_empty())),
             help: text(HELP).filter(|url| help_url(url)),
+            presets: presets(property, PRESETS).ok().flatten(),
         }
     }
 }
@@ -353,8 +356,8 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
     }
     let choice = p.contains_key("enum") || p.contains_key("oneOf");
     let allowed: &[&str] = match (kind, choice) {
-        ("number", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"],
-        ("integer", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"],
+        ("number", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", craft_plugin::layout::PRESETS],
+        ("integer", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", craft_plugin::layout::PRESETS],
         ("boolean", false) => &[],
         // A list of values, or of `{"const": value, "title": shown}` options; not both.
         ("string", true) if p.contains_key("enum") != p.contains_key("oneOf") => &["enum", "oneOf", "minLength", "maxLength", "format"],

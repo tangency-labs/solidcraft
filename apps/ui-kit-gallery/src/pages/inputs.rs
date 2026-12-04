@@ -420,11 +420,12 @@ pub const CHIPS: Page = Page {
     id: "chips",
     title: "Chips and toggles",
     group: Group::Inputs,
-    items: &["choice_chip", "add_choice", "toggle_icon", "tool_choices", "ToolChoice"],
-    what: "Small selectable chips for a choice among named things (shots, presets), an icon that toggles a mode on and off, and a palette of tools.",
+    items: &["choice_chip", "add_choice", "preset_chips", "PresetChip", "toggle_icon", "tool_choices", "ToolChoice"],
+    what: "Small selectable chips for a choice among named things (shots, presets), quick-pick chips under a number field, an icon that toggles a mode on and off, and a palette of tools.",
     usage: r#"
 if ui_kit::choice_chip(ui, "shot1", "Shot 1", selected).clicked() { /* select */ }
 if ui_kit::add_choice(ui, "Add shot").clicked() { /* add */ }
+if let Some(i) = ui_kit::preset_chips(ui, "Finger gap", &chips) { /* apply values[i] */ }
 ui_kit::toggle_icon(ui, "Alignment", "Centre", &mut centred, "pattern_center");
 "#,
     dos: &["End a chip list with `add_choice` when the user can add more."],
@@ -442,6 +443,25 @@ ui_kit::toggle_icon(ui, "Alignment", "Centre", &mut centred, "pattern_center");
                     d.said("add");
                 }
             });
+        });
+        state(ui, "Quick-pick presets", |ui| {
+            let value_id = ui.make_persistent_id("gallery_preset_gap");
+            let mut gap = ui.data(|data| data.get_temp::<f64>(value_id)).unwrap_or(15.0);
+            ui_kit::row(ui, "Finger gap", |ui| ui_kit::number_field(ui, &mut gap, 0.0..=100.0, 1.0, " mm"));
+            let values = [10.0, 15.0, 20.0, 25.0, 30.0];
+            let labels = ["10", "15", "20", "25", "30"];
+            let targets = ["gallery:preset:10", "gallery:preset:15", "gallery:preset:20", "gallery:preset:25", "gallery:preset:30"];
+            let chips: Vec<_> = values
+                .iter()
+                .zip(labels)
+                .zip(targets)
+                .map(|((&v, label), target)| ui_kit::PresetChip { label, target, selected: (gap - v).abs() < 1e-9, enabled: true })
+                .collect();
+            if let Some(index) = ui_kit::preset_chips(ui, "Finger gap", &chips) {
+                gap = values[index];
+                d.said(format!("preset {} mm", labels[index]));
+            }
+            ui.data_mut(|data| data.insert_temp(value_id, gap));
         });
         state(ui, "Toggle icon", |ui| {
             ui_kit::toggle_icon(ui, "Alignment", "Centre", &mut d.checked, "pattern_center");

@@ -588,6 +588,58 @@ pub fn choice_chip(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::
     response
 }
 
+/// One quick-pick preset button under a numeric form row.
+pub struct PresetChip<'a> {
+    pub label: &'a str,
+    pub target: &'a str,
+    pub selected: bool,
+    pub enabled: bool,
+}
+
+/// Wrapping row of compact quick-pick chips aligned under the control column of the row labelled
+/// `aligned_to`. Highlights the chip matching the field's current value and returns the clicked
+/// index. Tokens: `control_fill, control_border, selected_bg, selected_ink, form_primary, form_ink,
+/// font_small, radius_xl, space_2/4/6/12/24; label-column tokens`.
+pub fn preset_chips(ui: &mut Ui, aligned_to: &str, items: &[PresetChip<'_>]) -> Option<usize> {
+    if items.is_empty() || super::settings_search::suppress_chrome(ui) {
+        return None;
+    }
+    let t = Tokens::get();
+    let height = t.space_24 - t.space_2;
+    let min_width = t.space_24 + t.space_4;
+    super::layout::below_row_control(ui, aligned_to, ui.available_width(), |ui| {
+        ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
+        ui.spacing_mut().button_padding = vec2(t.space_6, t.space_2);
+        let max_width = dimension(ui.max_rect().width());
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for (index, item) in items.iter().enumerate() {
+                let measure_font = crate::type_face::semibold(t.font_small);
+                let width = (ui.painter().layout_no_wrap(item.label.to_owned(), measure_font.clone(), t.form_ink).size().x + t.space_12)
+                    .max(min_width)
+                    .min(max_width);
+                let font = if item.selected { measure_font } else { egui::FontId::proportional(t.font_small) };
+                let button = egui::Button::selectable(
+                    item.selected,
+                    egui::RichText::new(item.label).font(font).color(if item.selected { t.selected_ink } else { t.form_ink }),
+                )
+                .fill(if item.selected { t.selected_bg } else { t.control_fill })
+                .stroke(egui::Stroke::new(1.0, if item.selected { t.form_primary } else { t.control_border }))
+                .corner_radius(t.radius_xl)
+                .min_size(vec2(width, height))
+                .truncate();
+                let response = ui.add_enabled(item.enabled, button);
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled() && item.enabled, item.selected, item.label));
+                solidcraft_ui_registry::publish_target(item.target, response.rect);
+                if response.clicked() {
+                    chosen = Some(index);
+                }
+            }
+        });
+        chosen
+    })
+}
+
 /// Package raster options: partial artwork stays in a dropdown; complete artwork gets a
 /// searchable grid. The host owns decoded textures and const values. Chrome uses control,
 /// hover, selected and typography tokens; the artwork itself is never tinted.

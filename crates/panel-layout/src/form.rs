@@ -267,6 +267,14 @@ pub struct Swatch {
     pub target: Option<String>,
 }
 
+/// One quick-pick preset chip beneath a numeric row.
+pub struct QuickPick<'a> {
+    pub label: &'a str,
+    pub target: &'a str,
+    pub selected: bool,
+    pub enabled: bool,
+}
+
 /// A viewport selection slot. The controller resolves references and handles returned intentions.
 pub struct GeometryPick<'a> {
     pub label: &'a str,
@@ -482,6 +490,12 @@ pub enum Accessory<'a> {
     BelowNote {
         label: &'a str,
         text: &'a str,
+    },
+    /// Compact quick-pick preset chips aligned under a numeric row's control column.
+    QuickPicks {
+        label: &'a str,
+        items: Vec<QuickPick<'a>>,
+        chosen: &'a mut Option<usize>,
     },
     Removable {
         label: &'a str,
@@ -821,6 +835,7 @@ pub fn validate(fields: &[Field<'_>]) -> Result<(), String> {
                 }
                 Element::Control(Control::MixedIcons { options, states, .. }) => same_length(field.id, options.len(), states.len(), "states")?,
                 Element::Control(Control::Actions { buttons }) => unique(buttons.iter().map(|button| button.0), field.id)?,
+                Element::Accessory(Accessory::QuickPicks { items, .. }) => unique(items.iter().map(|item| item.target), field.id)?,
                 _ => {}
             }
             if !field.children().is_empty() {
