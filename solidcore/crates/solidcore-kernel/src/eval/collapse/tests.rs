@@ -528,6 +528,51 @@ fn an_iso_line_piece_within_reach_of_a_point_is_certified() {
 }
 
 #[test]
+fn a_whole_spline_boundary_refuses_an_empty_active_span() {
+    let s = EvalSurface::nurbs(
+        [2, 1],
+        [vec![0.0; 6], vec![0.0, 0.0, 1.0, 1.0]],
+        [3, 2],
+        vec![[0.0, 0.0, 0.0, 1.0]; 6],
+    );
+    let result = iso_within(&s, [0.0, 0.0], 0, (0.0, 0.0), Vec3::ZERO, 0.0);
+    assert!(matches!(result, Err(EvalError::Invalid(_))), "{result:?}");
+}
+
+#[test]
+fn a_whole_spline_boundary_uses_only_the_active_span_of_unclamped_knots() {
+    // Restricting this quadratic to [0, 1] gives Bézier x controls [0, 0, 0.75].
+    let s = EvalSurface::nurbs(
+        [2, 1],
+        [vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0], vec![0.0, 0.0, 1.0, 1.0]],
+        [3, 2],
+        [0.0, 0.0, 1.5]
+            .into_iter()
+            .map(|x| [x, 0.0, 0.0, 1.0])
+            .chain([[0.0, 1.0, 0.0, 1.0]; 3])
+            .collect(),
+    );
+    assert!(iso_within(&s, [0.0, 0.0], 0, (0.0, 1.0), Vec3::ZERO, 1.0).unwrap());
+}
+
+#[test]
+fn a_whole_spline_boundary_with_nonzero_reach_is_not_certified_at_zero_reach() {
+    // The endpoint is 1e-200 from the centre, though its squared distance rounds to zero.
+    let s = EvalSurface::nurbs(
+        [1, 1],
+        [[0.0, 0.0, 1.0, 1.0]; 2].map(Vec::from),
+        [2, 2],
+        vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [1e-200, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+        ],
+    );
+    assert!(!iso_within(&s, [0.0, 0.0], 0, (0.0, 1.0), Vec3::ZERO, 0.0).unwrap());
+}
+
+#[test]
 fn a_whole_spline_boundary_refuses_invalid_knots_in_either_direction() {
     let clamped = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
     for bad in [

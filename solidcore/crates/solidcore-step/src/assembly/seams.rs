@@ -3325,6 +3325,27 @@ mod tests {
     }
 
     #[test]
+    fn a_rational_spline_rim_inside_pole_tolerance_can_have_controls_outside() {
+        // The middle control is 3r from the origin with weight 1/4. Its rational basis
+        // coefficient peaks at 1/5 at u = 1/2, so the entire rim stays within 3r/5.
+        let r = 1e-9;
+        let s = BSurface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: vec![
+                vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0]],
+                vec![[0.75 * r, 0.0, 0.0, 0.25], [-1.0, 0.0, 1.0, 1.0]],
+                vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0]],
+            ],
+        };
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        let eval = SurfaceEval::new(&s).unwrap();
+        let middle = eval.point([0.5, 0.0]).unwrap();
+        assert!((middle.x - 0.6 * r).abs() <= f64::EPSILON * r);
+        assert_eq!(spline_axis(&s, &eval).unwrap().unwrap().poles, [Some(origin), None]);
+    }
+
+    #[test]
     fn a_rational_spline_rim_with_unequal_weights_can_be_an_exact_pole() {
         // The entire lower rim is (1, 0, 0): its homogeneous rows are all (w, 0, 0, w).
         // The small weight changes neither that point nor the upper rim's weights.
