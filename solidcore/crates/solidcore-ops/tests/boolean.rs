@@ -7448,6 +7448,384 @@ fn countersinks_far_from_the_origin_bisect_as_few_trims_for_each_later_hole() {
     assert_eq!(plate.check(CheckLevel::All).unwrap().failures, 0);
 }
 
+/// How [`far_cuts`] moves its operands far from the origin (#22596).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FarWay {
+    /// As the boolean moves them itself: to the origin and back in its temporary scope.
+    Boolean,
+    /// As the boolean moved them before #22596: the operands to the origin and the result back
+    /// by the public rigid move (`transform_with_notifications`), which proves every trim on
+    /// both moves, around a boolean at the origin, which does not move them again.
+    ProvedMoves,
+}
+
+/// One edge of [`Bits`]: its tolerance, interval, curve and its uses' UV trims.
+type EdgeBits = (u64, [u64; 2], Option<u128>, Vec<Option<u128>>);
+
+/// The geometry of a kernel B-rep bit for bit, by entity: each vertex's point and tolerance;
+/// each edge's tolerance, interval, curve and its uses' UV trims; each face's surface (curves
+/// and surfaces by their content digests).
+#[derive(Default)]
+struct Bits {
+    vertices: std::collections::BTreeMap<String, ([u64; 3], u64)>,
+    edges: std::collections::BTreeMap<String, EdgeBits>,
+    faces: std::collections::BTreeMap<String, Option<u128>>,
+    /// Each vertex's point and each edge's end points, for [`far_cuts`]'s untouched check.
+    points: std::collections::BTreeMap<String, [f64; 3]>,
+    edge_ends: std::collections::BTreeMap<String, [String; 2]>,
+}
+
+fn bits_of(b: &solidcore::topology::Brep) -> Bits {
+    let mut out = Bits::default();
+    for (id, v) in b.vertices().iter() {
+        let p = v.point;
+        out.vertices.insert(
+            format!("{id:?}"),
+            (
+                [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()],
+                v.tolerance.to_bits(),
+            ),
+        );
+        out.points.insert(format!("{id:?}"), [p.x, p.y, p.z]);
+    }
+    for (id, e) in b.edges().iter() {
+        let trims = e
+            .edgeuses
+            .iter()
+            .map(|&eu| {
+                b.edgeuse(eu)
+                    .unwrap()
+                    .uv_trim_curve
+                    .as_ref()
+                    .and_then(solidcore::curve::curve::Curve::content_id)
+            })
+            .collect();
+        out.edges.insert(
+            format!("{id:?}"),
+            (
+                e.tolerance.to_bits(),
+                [e.interval.min().to_bits(), e.interval.max().to_bits()],
+                e.curve
+                    .as_ref()
+                    .and_then(solidcore::curve::curve::Curve::content_id),
+                trims,
+            ),
+        );
+        out.edge_ends.insert(
+            format!("{id:?}"),
+            [
+                format!("{:?}", e.vertices[0]),
+                format!("{:?}", e.vertices[1]),
+            ],
+        );
+    }
+    for (id, f) in b.faces().iter() {
+        out.faces.insert(
+            format!("{id:?}"),
+            f.surface
+                .as_ref()
+                .and_then(solidcore::surface::surface::Surface::content_id),
+        );
+    }
+    out
+}
+
+/// Of the entities in both `a` and `b`, how many are bit for bit the same, per kind (vertices,
+/// edges, faces).
+fn bits_kept(a: &Bits, b: &Bits) -> [usize; 3] {
+    fn kept<V: PartialEq>(
+        a: &std::collections::BTreeMap<String, V>,
+        b: &std::collections::BTreeMap<String, V>,
+    ) -> usize {
+        a.iter().filter(|(k, v)| b.get(*k) == Some(*v)).count()
+    }
+    [
+        kept(&a.vertices, &b.vertices),
+        kept(&a.edges, &b.edges),
+        kept(&a.faces, &b.faces),
+    ]
+}
+
+/// The run of [`far_cuts`]: the moved trims proved for each step's cuts, the B-rep's bits after
+/// each step, and the body after the last.
+struct FarRun {
+    proved: Vec<u64>,
+    bits: Vec<Bits>,
+    plate: Body,
+}
+
+/// `steps` cut one by one from `plate` (each step's tools in order) by `way`, with the kernel's
+/// memos off, so no bound is read back.
+fn far_cuts(plate: &Body, steps: &[Vec<Body>], way: FarWay) -> FarRun {
+    let mut k = solidcore::Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        memoize_curve_caches: false,
+        ..solidcore::Kernel::default()
+    };
+    let held = |k: &mut solidcore::Kernel, b: &Body| {
+        let record = b.to_record().unwrap().0;
+        solidcore_convert::brep::to_kernel(k, &record, true)
+            .unwrap()
+            .0
+    };
+    let mut brep = held(&mut k, plate);
+    let mut proved = Vec::new();
+    let mut bits = vec![bits_of(&brep)];
+    for step in steps {
+        k.work_counters.reset();
+        for tool in step {
+            let tool = held(&mut k, tool);
+            brep = match way {
+                FarWay::Boolean => {
+                    solidcore::boolean::api_brep::boolean_difference(&mut k, brep, tool).unwrap()
+                }
+                FarWay::ProvedMoves => {
+                    let mut tool = tool;
+                    let shift = solidcore::boolean::merge::p1::temporary_brep_transform(
+                        &k, &k, &brep, &tool,
+                    )
+                    .unwrap();
+                    let scope = shift
+                        .apply(&mut brep, &mut tool, |b, _, p, s, st| {
+                            solidcore::topology::brep::p5::transform_with_notifications(
+                                &mut k, b, p, s, st, None,
+                            )
+                        })
+                        .unwrap();
+                    let mut cut =
+                        solidcore::boolean::api_brep::boolean_difference(&mut k, brep, tool)
+                            .unwrap();
+                    scope
+                        .restore(Some(&mut cut), None, |b, _, p, s, st| {
+                            solidcore::topology::brep::p5::transform_with_notifications(
+                                &mut k, b, p, s, st, None,
+                            )
+                        })
+                        .unwrap();
+                    cut
+                }
+            };
+        }
+        proved.push(k.work_counters.moved_trims_proved());
+        bits.push(bits_of(&brep));
+    }
+    let (record, _) = solidcore_convert::brep::to_record(&mut k, &mut brep).unwrap();
+    FarRun {
+        proved,
+        bits,
+        plate: Body::from_record(&record, false).unwrap().0,
+    }
+}
+
+/// The plate's edges' tolerances, sorted, bit for bit.
+fn sorted_tolerances(run: &FarRun) -> Vec<f64> {
+    let mut t: Vec<f64> = run
+        .bits
+        .last()
+        .unwrap()
+        .edges
+        .values()
+        .map(|e| f64::from_bits(e.0))
+        .collect();
+    t.sort_by(f64::total_cmp);
+    t
+}
+
+/// The vertices and edges of `before` farther than `clear` (in x and y) from `at` that are still
+/// in `after` and not bit for bit the same there, as `(vertices, edges)`.
+fn untouched_changed(before: &Bits, after: &Bits, at: [f64; 2], clear: f64) -> (usize, usize) {
+    let away = |v: &String| {
+        before.points.get(v).is_some_and(|p| {
+            let (dx, dy) = (p[0] - at[0], p[1] - at[1]);
+            dx * dx + dy * dy > clear * clear
+        })
+    };
+    let vertices = before
+        .vertices
+        .iter()
+        .filter(|(v, bits)| away(v) && after.vertices.get(*v).is_some_and(|a| a != *bits))
+        .count();
+    let edges = before
+        .edges
+        .iter()
+        .filter(|(e, bits)| {
+            before.edge_ends[*e].iter().all(away) && after.edges.get(*e).is_some_and(|a| a != *bits)
+        })
+        .count();
+    (vertices, edges)
+}
+
+/// What [`far_cuts`] checks of a run far from the origin by the boolean (`far`), against the
+/// same cuts at the origin (`origin`, where nothing moves) and far from it as before #22596
+/// (`proved`), with `holes` the axis of each step's cuts in x and y relative to the plate and
+/// `clear` the radius past which each step's cuts change nothing:
+///
+/// - each step proves trims (`moved_trims_proved`), none at the origin; with `steady` (steps
+///   that each cut the same), no later step more than the first;
+/// - each step leaves the vertices and edges away from its cuts bit for bit as they were
+///   (point, tolerance, interval, curve, trims), and keeps as many vertices, edges and faces
+///   bit for bit as at the origin, where nothing moves;
+/// - the plate has the topology of the origin's and of the proved moves' plate, the same
+///   volume, checks valid, and its edges' tolerances are those the proved moves give, bit for
+///   bit (the moves the boolean no longer proves change no tolerance decision).
+fn far_from_the_origin_as_at_it(
+    far: &FarRun,
+    origin: &FarRun,
+    proved: &FarRun,
+    x0: f64,
+    holes: &[[f64; 2]],
+    clear: &[f64],
+    steady: bool,
+) {
+    assert!(origin.proved.iter().all(|&n| n == 0), "{:?}", origin.proved);
+    eprintln!(
+        "moved trims proved per step at x = {x0}: {:?}, before #22596 {:?}",
+        far.proved, proved.proved
+    );
+    assert!(far.proved.iter().all(|&n| n > 0), "{:?}", far.proved);
+    assert!(
+        !steady || far.proved.iter().all(|&n| n <= far.proved[0]),
+        "moved trims proved per step: {:?}",
+        far.proved
+    );
+    for (i, hole) in holes.iter().enumerate() {
+        let at = [x0 + hole[0], hole[1]];
+        let clear = clear[i];
+        let changed = untouched_changed(&far.bits[i], &far.bits[i + 1], at, clear);
+        let kept_far = bits_kept(&far.bits[i], &far.bits[i + 1]);
+        let kept_origin = bits_kept(&origin.bits[i], &origin.bits[i + 1]);
+        let kept_proved = bits_kept(&proved.bits[i], &proved.bits[i + 1]);
+        let changed_proved = untouched_changed(&proved.bits[i], &proved.bits[i + 1], at, clear);
+        eprintln!(
+            "step {i}: kept (vertices, edges, faces) far {kept_far:?}, at the origin \
+             {kept_origin:?}, before #22596 {kept_proved:?}; changed away from the cut far \
+             {changed:?}, before #22596 {changed_proved:?}"
+        );
+        assert_eq!(changed, (0, 0), "step {i}: changed away from its cut");
+        assert_eq!(kept_far, kept_origin, "step {i}: kept bit for bit");
+    }
+    let counts = |r: &FarRun| {
+        let b = r.bits.last().unwrap();
+        [b.vertices.len(), b.edges.len(), b.faces.len()]
+    };
+    assert_eq!(counts(far), counts(origin));
+    assert_eq!(counts(far), counts(proved));
+    assert!(
+        near(volume(&far.plate), volume(&proved.plate)),
+        "{} {}",
+        volume(&far.plate),
+        volume(&proved.plate)
+    );
+    assert!(
+        near(volume(&far.plate), volume(&origin.plate)),
+        "{} {}",
+        volume(&far.plate),
+        volume(&origin.plate)
+    );
+    for r in [far, origin, proved] {
+        assert_eq!(r.plate.solid_count().unwrap(), 1);
+        assert_eq!(r.plate.check(CheckLevel::All).unwrap().failures, 0);
+    }
+    let (t_far, t_proved) = (sorted_tolerances(far), sorted_tolerances(proved));
+    eprintln!(
+        "edge tolerances at x = {x0}: {t_far:?}, before #22596 {t_proved:?}, at the origin {:?}",
+        sorted_tolerances(origin)
+    );
+    assert_eq!(
+        t_far.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+        t_proved.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+        "edge tolerances far from the origin, and as the proved moves give them"
+    );
+}
+
+/// #22596: countersinks cut one by one into a plate far from the origin, with the kernel's
+/// memos off, so no bound is read back. Each boolean there moves both operands to the origin
+/// and back (the temporary shift), and each of the two moves proved every trim of the plate
+/// again (`cover_moved_trims`), the rims of every earlier hole too, and rounded them: each
+/// hole cost more than the one before. The move back now sets what the cut did not change back
+/// as it was, bit for bit, and proves only the trims of the edges the cut changed or made: a
+/// later hole's cuts prove no more trims than the first hole's (`moved_trims_proved`), the
+/// rims of the earlier holes stay bit for bit as they were, and the plate is the one the
+/// proved moves of before give, to its edges' tolerances ([`far_from_the_origin_as_at_it`]).
+/// At the origin no move runs, and none is proved. One countersink is the bore,
+/// `pi 3.5^2 9`, and the cone's flare past it, `50 pi / 3`
+/// (`countersinks_far_from_the_origin_bisect_as_few_trims_for_each_later_hole`).
+#[test]
+fn countersinks_far_from_the_origin_prove_only_the_trims_each_cut_makes() {
+    all_fixes();
+    let holes: Vec<[f64; 2]> = (0..6)
+        .map(|i| {
+            let x = 20.0 + 22.0 * f64::from(i);
+            [x, if i % 2 == 0 { 30.0 } else { 80.0 }]
+        })
+        .collect();
+    let run = |x0: f64, way: FarWay| {
+        let steps: Vec<Vec<Body>> = holes
+            .iter()
+            .map(|&[x, y]| {
+                vec![
+                    solidcore_ops::make_cylinder([x0 + x, y, -1.0], 3.5, 11.0).unwrap(),
+                    make_cone([x0 + x, y, 4.0], 0.5, 6.5, 6.0).unwrap(),
+                ]
+            })
+            .collect();
+        let plate = make_box([x0, 0.0, 0.0], [150.0, 110.0, 9.0]).unwrap();
+        far_cuts(&plate, &steps, way)
+    };
+    let x0 = 3600.0;
+    let far = run(x0, FarWay::Boolean);
+    let origin = run(0.0, FarWay::Boolean);
+    let proved = run(x0, FarWay::ProvedMoves);
+    far_from_the_origin_as_at_it(&far, &origin, &proved, x0, &holes, &[10.0; 6], true);
+
+    let hole = PI * 3.5 * 3.5 * 9.0 + 50.0 * PI / 3.0;
+    let want = 150.0 * 110.0 * 9.0 - 6.0 * hole;
+    assert!(
+        near(volume(&far.plate), want),
+        "{} {want}",
+        volume(&far.plate)
+    );
+}
+
+/// #22596: cuts far from the origin into a plate with a rounded corner, whose round's face
+/// (a blend's, which has no content digest) the move back cannot set back, so each move proves
+/// its trims as before: the move away too. The cuts graze what is there. A pocket; a block
+/// whose side stands `4e-6` past the pocket's wall (within the edge tolerance `1e-5`, so the
+/// boolean takes the two as one); a bore through the round; a countersink away from all of
+/// them. The run far from the origin keeps what each cut does not reach bit for bit, as at the
+/// origin (the proved moves of before rounded edges of the round far from each cut), and gives
+/// the plate the proved moves of before give, to the edges' tolerances bit for bit, and the
+/// origin's topology and volume ([`far_from_the_origin_as_at_it`]).
+#[test]
+fn cuts_grazing_a_rounded_plate_far_from_the_origin_decide_as_the_proved_moves() {
+    all_fixes();
+    // (each step's cut, relative to the plate's corner, and where it lies in x and y)
+    let cuts = |x0: f64| -> Vec<Vec<Body>> {
+        vec![
+            vec![make_box([x0 + 40.0, 30.0, 5.0], [40.0, 30.0, 10.0]).unwrap()],
+            vec![make_box([x0 + 80.0 + 4e-6, 35.0, 6.0], [20.0, 20.0, 10.0]).unwrap()],
+            vec![solidcore_ops::make_cylinder([x0 + 4.0, 4.0, -1.0], 2.5, 12.0).unwrap()],
+            vec![
+                solidcore_ops::make_cylinder([x0 + 120.0, 90.0, -1.0], 3.5, 11.0).unwrap(),
+                make_cone([x0 + 120.0, 90.0, 4.0], 0.5, 6.5, 6.0).unwrap(),
+            ],
+        ]
+    };
+    let holes = [[60.0, 45.0], [90.0, 45.0], [4.0, 4.0], [120.0, 90.0]];
+    let clear = [30.0, 25.0, 12.0, 10.0];
+    let run = |x0: f64, way: FarWay| {
+        let plate = make_box([x0, 0.0, 0.0], [150.0, 110.0, 9.0]).unwrap();
+        let edge = common::edge_at(&plate, [x0, 0.0, 4.5]);
+        blend(&plate, Blend::Round, &[edge], &[8.0], &[], Corners::Filled).unwrap();
+        far_cuts(&plate, &cuts(x0), way)
+    };
+    let x0 = 3600.0;
+    let far = run(x0, FarWay::Boolean);
+    let origin = run(0.0, FarWay::Boolean);
+    let proved = run(x0, FarWay::ProvedMoves);
+    far_from_the_origin_as_at_it(&far, &origin, &proved, x0, &holes, &clear, false);
+}
+
 /// The volume a round notch of radius `r` takes out of a torus of ring radius `ring` and tube
 /// radius `tube`: the notch's axis is parallel to the torus's and passes through its outer
 /// equator, and the notch is cut from the equator's plane to one side, deeper than the tube. At
