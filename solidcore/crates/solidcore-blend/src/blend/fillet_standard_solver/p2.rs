@@ -2721,7 +2721,7 @@ impl CircularCrossSectionFsg {
     /// Refines a circular skin at a collapsed end until its full fitting domain
     /// meets the radius tolerance about the traced centre line. Knot insertion
     /// leaves the input rails' geometry unchanged. A trial is installed only
-    /// after it passes the bound. An unproved skin returns a fit error.
+    /// after it passes the bound. If no refinement passes, keep the original fit.
     pub(crate) fn create_radius_checked_skin(
         &self,
         k: &Kernel,
@@ -2801,10 +2801,7 @@ impl CircularCrossSectionFsg {
             }
         }
         k.check_cancelled(FIT)?;
-        Err(SolidError::surface(
-            FIT,
-            crate::error::surface::SurfaceFailure::NetNotCertified,
-        ))
+        Ok(original)
     }
 }
 
@@ -4445,6 +4442,44 @@ mod tests {
             3,
             false,
         )
+    }
+
+    #[test]
+    fn a_collapsed_round_keeps_the_original_fit_when_no_radius_bound_passes() {
+        let k = Kernel::default();
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let tolerance = 4e-5;
+        let radius = 2.0;
+        let mut centre = line(p(0.0, 0.0, 0.0), p(0.0, 0.0, 1.0));
+        let mut left = line(p(1.0, 0.0, 0.0), p(1.0, 0.0, 1.0));
+        let mut right = line(p(1.0, 0.0, 0.0), p(0.0, 1.0, 1.0));
+        let mut original_centre = centre.copy();
+        let original = fsg
+            .create_surface(
+                &k,
+                tolerance,
+                FilletSolverType::ConstRadius,
+                &mut original_centre,
+                &mut left.copy(),
+                &mut right.copy(),
+            )
+            .unwrap();
+        assert!(!crate::blend::fillet_intersector::round_within_radius(
+            &k,
+            &original,
+            &original_centre,
+            radius,
+            tolerance
+        )
+        .unwrap());
+
+        let result = fsg
+            .create_radius_checked_skin(&k, tolerance, radius, &mut centre, [&mut left, &mut right])
+            .unwrap();
+        assert_eq!(result.gw_nurb().unwrap(), original.gw_nurb().unwrap());
     }
 
     /// A rolling-ball corner: z = 0 (normal +z, offset up) and y = 0 (normal -y,
