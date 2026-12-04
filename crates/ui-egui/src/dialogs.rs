@@ -6271,9 +6271,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives
     // the box goes to the form's value field, once the form has drawn one.
-    if d.focus && !crate::canvas::boxes_shown(ctx) && !value_fields.is_empty() && !d.awaits_required_pick() {
+    if d.focus && !crate::canvas::boxes_shown(ctx) && !value_fields.is_empty() {
         d.focus = false;
         d.restore_value_focus = true;
+    }
+    // A required pick still missing: neither a pick nor a click in the view (which asks for the
+    // field the click took the keyboard from) gives it to a value field yet (#25925).
+    if d.awaits_required_pick() {
+        d.restore_value_focus = false;
     }
     // The editor loses the keyboard while the click is still being handled, possibly in a later
     // pass of the same frame, so give it back once the pointer is idle again.
