@@ -6,6 +6,7 @@ use cad_values::{Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_break::BreakMap;
 use solidcraft_geom::drawing_view::ViewFrame;
+use solidcraft_math::ArcMap;
 use solidcraft_math::prelude::*;
 
 use crate::{Refused, Result};
