@@ -473,14 +473,6 @@ impl Query {
         let mut out = Vec::new();
         let mut untested = None;
         for (f, face) in self.record.faces.iter().enumerate() {
-            // An unsupported face elsewhere in the body cannot block this segment.
-            // Use the parameter net, not sampled edges or the untrimmed analytic surface.
-            if self
-                .face_box(f)
-                .is_some_and(|(lo, hi)| !ray_reaches_box(o, d, lo, hi, accept, reach))
-            {
-                continue;
-            }
             let Some(surface) = face.surface.as_ref() else {
                 untested = untested.or(Some(f));
                 continue;
@@ -512,27 +504,6 @@ impl Query {
         }
         out.sort_by(|x, y| x.0.total_cmp(&y.0));
         (out, untested)
-    }
-
-    /// A parameter net's convex hull encloses the face only when the face's domain
-    /// is contained in the net's domain. This remains useful when its exact surface
-    /// kind is unavailable: failure to intersect that kind is local to this box.
-    fn face_box(&self, f: usize) -> Option<(Vec3, Vec3)> {
-        let face = self.record.faces.get(f)?;
-        let net = self.surfaces.get(f)?.as_ref()?;
-        let within = net
-            .domain()
-            .range
-            .iter()
-            .zip(&face.domain)
-            .all(|(r, [lo, hi])| match r {
-                None => true,
-                Some((a, b)) => *lo >= *a && *hi <= *b,
-            });
-        if !within {
-            return None;
-        }
-        enclosing_box(face.parameters.as_ref()?)
     }
 
     /// Whether `uv` lies inside face `f`, decided on its pcurves themselves by the even–odd rule
@@ -1175,41 +1146,6 @@ mod tests {
     };
     use crate::eval::{Frame, Surface};
     use crate::math::{Vec2, Vec3};
-
-    #[test]
-    fn an_unreadable_face_only_affects_rays_that_reach_its_parameter_net() {
-        // The unknown patch is in [10,11] x [0,1] at z=1. It cannot block
-        // the wall segment at x=0, but must remain unknown at x=10.5.
-        let q = Query::new(Record {
-            edges: Vec::new(),
-            faces: vec![Face {
-                parameters: Some(Surface::Spline {
-                    u_knots: vec![0., 0., 1., 1.],
-                    v_knots: vec![0., 0., 1., 1.],
-                    points: vec![
-                        vec![[10., 0., 1.], [10., 1., 1.]],
-                        vec![[11., 0., 1.], [11., 1., 1.]],
-                    ],
-                }),
-                surface: None,
-                domain: [[0., 1.], [0., 1.]],
-                forward: Some(true),
-                loops: Vec::new(),
-            }],
-        });
-        assert_eq!(
-            q.ray_known(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.),
-            (Vec::new(), None)
-        );
-        assert_eq!(
-            q.ray_known(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 4.),
-            (Vec::new(), Some(0))
-        );
-        assert_eq!(
-            q.ray_known(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 0.5),
-            (Vec::new(), None)
-        );
-    }
 
     /// A ball patch lies on its sphere, so a ray meets it where it meets the sphere: from
     /// (−5, 2, 3) along x, the sphere of radius 2 about (1, 2, 3) is met 6 ∓ 2 along, at 4 and 8
