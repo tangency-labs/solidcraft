@@ -4100,11 +4100,13 @@ fn the_offset_refusals_are_typed() {
                 face: FaceId::from_index(3),
                 distance: -11.0,
                 largest: 10.0,
+                at: Some([1.0, 2.0, 3.0]),
             }),
             &none,
         ),
         Error::WallFolds {
-            largest: Some(10.0)
+            largest: Some(10.0),
+            at: Some([1.0, 2.0, 3.0]),
         }
     );
     assert_eq!(
@@ -4426,7 +4428,10 @@ fn an_unnamed_offset_refusal_keeps_the_kernels_words() {
     );
     assert_eq!(
         super::by_kind(solidcore::error::ErrorKind::OffsetFolds),
-        Some(Error::WallFolds { largest: None })
+        Some(Error::WallFolds {
+            largest: None,
+            at: None
+        })
     );
     assert_eq!(
         super::by_kind(solidcore::error::ErrorKind::OffsetEdgeVanishes),
@@ -4483,9 +4488,13 @@ fn a_kernel_offset_refusal_is_typed_for_a_caller_without_an_order() {
         super::refusal(&failed(OffsetFailure::Folds {
             face,
             distance: 2.0,
-            largest: 1.0
+            largest: 1.0,
+            at: None,
         })),
-        Some(Error::WallFolds { largest: Some(1.0) })
+        Some(Error::WallFolds {
+            largest: Some(1.0),
+            at: None
+        })
     );
     assert_eq!(super::refusal(&solidcore::SolidError::sm_err("x")), None);
     // `status` and `refusal` agree: `status` is the refusal, else the kernel's status
@@ -4496,6 +4505,7 @@ fn a_kernel_offset_refusal_is_typed_for_a_caller_without_an_order() {
             face,
             distance: 2.0,
             largest: 1.0,
+            at: None,
         }),
         failed(OffsetFailure::NotCertified {
             face,
@@ -7231,6 +7241,7 @@ fn typed_offset_refusals_keep_their_nested_kernel_cause() {
             face: solidcore::FaceId::from_index(2),
             distance: 2.0,
             largest: 1.0,
+            at: None,
         },
     )
     .caused_by(error)
@@ -7238,7 +7249,10 @@ fn typed_offset_refusals_keep_their_nested_kernel_cause() {
     let diagnostic = super::diagnostic(&error);
     assert_eq!(
         diagnostic.refusal,
-        Some(Error::WallFolds { largest: Some(1.0) })
+        Some(Error::WallFolds {
+            largest: Some(1.0),
+            at: None
+        })
     );
     assert_eq!(diagnostic.detail, error.to_string());
 }
@@ -7313,7 +7327,9 @@ fn shell_of_g2_corner_names_largest_wall() {
     }
     let (top, _) = top.expect("a top face at z = 10");
     match shell(&b, &order, &[top], -1.0) {
-        Err(Error::WallFolds { largest: Some(l) }) => {
+        Err(Error::WallFolds {
+            largest: Some(l), ..
+        }) => {
             assert!(
                 (l - 0.9674).abs() < 1e-3,
                 "largest wall {l}, expected 0.9674"

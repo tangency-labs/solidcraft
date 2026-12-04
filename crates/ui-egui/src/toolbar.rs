@@ -561,6 +561,8 @@ pub enum FileAction {
     Save,
     /// Save the active design under another name.
     SaveAs,
+    /// Save every open design that has unsaved changes and a writable file path.
+    SaveAll,
     /// Undo the active design's last command.
     Undo,
     /// Redo the active design's last undone command.
@@ -599,6 +601,7 @@ impl FileAction {
             Self::NewDrawing
                 | Self::Save
                 | Self::SaveAs
+                | Self::SaveAll
                 | Self::Revert
                 | Self::Undo
                 | Self::Redo
@@ -645,6 +648,7 @@ impl FileAction {
             }),
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
+            Self::SaveAll => save_all(app),
             Self::Undo => drop(app.run("edit.undo", json!({}))),
             Self::Redo => drop(app.run("edit.redo", json!({}))),
             Self::SaveJson => save_as_with_extension(app, "json"),
@@ -748,6 +752,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown));
     let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
+    rows.push(row("save_all", tr!(app, "cmd.file.save_all"), &key("file.save_all"), "save", shown));
     rows.push(row("revert", tr!(app, "ui.revert_to_saved"), "", "open", shown && app.session.path.is_some()));
     // Package writes a new file on disk; the browser build has no folder to write it in.
     if !cfg!(target_arch = "wasm32") {
@@ -939,6 +944,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "save" => FileAction::Save.run(app),
         "save_as" => FileAction::SaveAs.run(app),
         "package" => crate::dialogs_package::open(app),
+        "save_all" => FileAction::SaveAll.run(app),
         "revert" => FileAction::Revert.run(app),
         "save_json" => FileAction::SaveJson.run(app),
         "file.verify" => FileAction::VerifySignature.run(app),
@@ -1019,6 +1025,11 @@ pub fn save(app: &mut SolveApp) {
     } else {
         crate::save_job::start(app, "file.save", provenance_params(app));
     }
+}
+
+/// Save every open tab that is dirty and already has a writable file path.
+pub fn save_all(app: &mut SolveApp) {
+    crate::save_job::start_all(app);
 }
 
 pub(crate) fn save_as(app: &mut SolveApp) {
@@ -2508,7 +2519,9 @@ fn assistant_button(app: &mut SolveApp, ui: &mut egui::Ui, at: Rect) {
     let mark = crate::agent_chat::assistant_mark(app);
     let tip = crate::agent_chat::assistant_tip(app, mark);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &tip));
-    let state = assistant_state(app);
+    // Built once for the mark and the card.
+    let overview = crate::agent_chat::tab_status::assistant_overview(app);
+    let state = crate::agent_chat::overview::entry_state_of(app, &overview);
     app_bar::paint_item(
         ui,
         at,
@@ -2517,21 +2530,18 @@ fn assistant_button(app: &mut SolveApp, ui: &mut egui::Ui, at: Rect) {
         app_bar::item_opacity(ui.ctx(), "assistant"),
         "assistant",
     );
-    if resp.backing_on_hover_text(tip).clicked() && !customizing {
+    // The overview card replaces the tooltip while it is shown.
+    let ctx = ui.ctx().clone();
+    let card = crate::agent_chat::overview::show(app, &ctx, at, &resp, customizing, &overview);
+    let clicked = if card { resp.clicked() } else { resp.backing_on_hover_text(tip).clicked() };
+    if clicked && !customizing {
         crate::agent_chat::toggle(app);
     }
 }
 
+/// The button's mark: the shown design's own, or what the other designs' Assistants add to it.
 pub(crate) fn assistant_state(app: &SolveApp) -> crate::ui_kit::AssistantEntryState {
-    use crate::agent_chat::AssistantMark;
-    match crate::agent_chat::assistant_mark(app) {
-        AssistantMark::Quiet => crate::ui_kit::AssistantEntryState::Quiet,
-        AssistantMark::Ready => crate::ui_kit::AssistantEntryState::Ready,
-        AssistantMark::Busy => crate::ui_kit::AssistantEntryState::Busy,
-        AssistantMark::NeedsAuth | AssistantMark::NoDesign => crate::ui_kit::AssistantEntryState::NeedsAuth,
-        AssistantMark::Stopped => crate::ui_kit::AssistantEntryState::Stopped,
-        AssistantMark::Waiting(count) => crate::ui_kit::AssistantEntryState::Waiting(count),
-    }
+    crate::agent_chat::overview::entry_state(app)
 }
 
 /// Command `c` as a menu row: its label, shortcut, check mark and hover text.
@@ -3739,6 +3749,7 @@ mod header_report_tests {
         h.app.home.open = true;
         assert!(!FileAction::Save.enabled(&h.app));
         assert!(!FileAction::SaveAs.enabled(&h.app));
+        assert!(!FileAction::SaveAll.enabled(&h.app));
         assert!(FileAction::New.enabled(&h.app));
         assert!(FileAction::Open.enabled(&h.app));
         assert!(FileAction::Settings.enabled(&h.app));
@@ -4007,6 +4018,7 @@ mod header_report_tests {
             FileAction::Command("file.insert_step"),
             FileAction::Save,
             FileAction::SaveAs,
+            FileAction::SaveAll,
             FileAction::SaveJson,
             FileAction::ExportMesh("stl"),
             FileAction::Export("step"),
@@ -4121,7 +4133,7 @@ mod header_report_tests {
         // Ctrl elsewhere — through the shared chord label, not a literal.
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        let want = [("new", "Ctrl+N"), ("open", "Ctrl+O"), ("save", "Ctrl+S"), ("save_as", "Ctrl+Shift+S")];
+        let want = [("new", "Ctrl+N"), ("open", "Ctrl+O"), ("save", "Ctrl+S"), ("save_as", "Ctrl+Shift+S"), ("save_all", "Ctrl+Alt+S")];
         for (id, chord) in want {
             let row = file_rows(&h.app).into_iter().find(|item| item.id == id).expect("the File menu has the row");
             assert_eq!(row.shortcut, crate::ui_kit::chord_label(chord), "the {id} row names its key for the platform");
@@ -4369,6 +4381,40 @@ mod header_report_tests {
         h.frames(3);
         h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
         assert!(h.widget("Save As…").is_some(), "the File menu has a Save As row");
+    }
+
+    /// Ctrl+Alt+S saves all dirty open tabs with a writable path without switching tabs or opening
+    /// Save As, and the File menu shows Save All with its shortcut.
+    #[test]
+    fn ctrl_alt_s_saves_all_open_tabs_without_switching_tabs() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.pick_save = Some(Box::new(|_, _| panic!("Ctrl+Alt+S must not open a Save As picker")));
+        let first_path = h.dir.join("first.solidcraft");
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        h.app.run("file.save_as", json!({"path":first_path})).unwrap();
+        h.app.run("solid.box", json!({"length":5,"width":6,"height":7})).unwrap();
+        assert!(h.app.session.is_dirty());
+
+        crate::documents::new_design(&mut h.app);
+        let second_path = h.dir.join("second.solidcraft");
+        h.app.run("solid.box", json!({"length":8,"width":9,"height":10})).unwrap();
+        h.app.run("file.save_as", json!({"path":second_path})).unwrap();
+        h.app.run("solid.box", json!({"length":11,"width":12,"height":13})).unwrap();
+        let active_uid = h.app.session.uid;
+
+        h.frames(3);
+        h.step(&json!({"key":"S","cmd":true,"alt":true})).unwrap();
+        h.frames(3);
+        h.settle();
+
+        assert_eq!(h.app.session.uid, active_uid, "Ctrl+Alt+S must preserve the active tab");
+        assert!(!h.app.session.is_dirty(), "active tab must be clean after Ctrl+Alt+S");
+        assert!(h.app.docs.background().all(|s| !s.is_dirty()), "saved background tab must be clean after Ctrl+Alt+S");
+        let spec = solidcraft_engine::find_command("file.save_all").expect("file.save_all is a command");
+        assert_eq!(spec.shortcut, Some("Ctrl+Alt+S"), "the File menu shows the shortcut of Save All");
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
+        assert!(h.widget("Save All").is_some(), "the File menu has a Save All row");
     }
 
     fn captured_frame(h: &mut crate::scenario::Harness) {
