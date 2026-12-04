@@ -1197,6 +1197,7 @@ fn inspect_lists_each_sheets_views_in_order() {
         settings: Default::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -1339,6 +1340,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         settings: scale(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -1354,6 +1356,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         })]);
@@ -1375,6 +1378,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         settings: scale(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };

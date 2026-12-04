@@ -84,6 +84,7 @@ fn front_and_top_of(mut s: Session) -> (Session, u64, [u64; 2]) {
             centre_marks: None,
             label: None,
             rotation: 0.0,
+            breaks: None,
         })]);
         id
     };
@@ -984,6 +985,8 @@ fn a_view_the_sheet_refuses_names_the_line() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        plane_box: None,
+        unbroken: None,
         frame: None,
         owners: Some(Arc::new(owners)),
         why: None,
@@ -1445,6 +1448,7 @@ fn two_assembled_one_apart() -> (Session, u64, [u64; 3], u64) {
             centre_marks: None,
             label: None,
             rotation: 0.0,
+            breaks: None,
         })]);
         id
     };
@@ -2051,6 +2055,7 @@ fn each_dimension_on_a_sheet_takes_its_own_views_answer() {
             centre_marks: None,
             label: None,
             rotation: 0.0,
+            breaks: None,
         })]);
     }
     d.validate().unwrap();
@@ -2176,6 +2181,7 @@ fn a_held_deferred_drawing_exports_the_same_from_a_scratch_copy() {
         centre_marks: None,
         label: None,
         rotation: 0.0,
+        breaks: None,
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -2415,6 +2421,8 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            plane_box: None,
+            unbroken: None,
             frame: None,
             owners: None,
             why: None,
@@ -2802,6 +2810,8 @@ fn a_views_box_is_what_it_draws() {
             status: Status::Drawn,
             stats: None,
             boundary: Some(boundary),
+            plane_box: None,
+            unbroken: None,
             frame: None,
             owners: None,
             why: None,
@@ -3052,6 +3062,8 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            plane_box: None,
+            unbroken: None,
             frame: None,
             owners: None,
             why: None,
@@ -3393,6 +3405,8 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        plane_box: None,
+        unbroken: None,
         frame: Some(ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
         owners: None,
         why: None,
@@ -3445,6 +3459,8 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        plane_box: None,
+        unbroken: None,
         frame: Some(frame),
         owners: None,
         why: None,
@@ -6577,6 +6593,8 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        plane_box: None,
+        unbroken: None,
         frame: Some(frame),
         owners: None,
         why: None,
@@ -6748,6 +6766,8 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        plane_box: None,
+        unbroken: None,
         frame: None,
         owners: None,
         why: None,
@@ -8114,6 +8134,7 @@ fn an_uncut_section_view_draws_no_picture() {
         label: None,
         centre_marks: None,
         rotation: 0.0,
+        breaks: None,
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -8932,6 +8953,8 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            plane_box: None,
+            unbroken: None,
             frame: None,
             owners: None,
             why: None,
@@ -8979,4 +9002,90 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
         })
         .sum();
     assert_eq!(view_segs_big, 2);
+}
+
+fn set_scene_break(s: &mut Session, view: u64, definition: Option<solidcraft_doc::drawing::view::ViewBreaks>) {
+    s.edit_drawing("test", |d| {
+        let record = d.views.iter_mut().find(|record| record.id == view).unwrap();
+        Arc::make_mut(record).breaks = definition;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn scene_break(start: f64, end: f64) -> solidcraft_doc::drawing::view::ViewBreaks {
+    solidcraft_doc::drawing::view::ViewBreaks {
+        line_angle: -std::f64::consts::FRAC_PI_2,
+        shortening_axis: [1.0, 0.0],
+        bands: vec![solidcraft_geom::drawing_break::Band { start, end, gap_mm: 5.0 }],
+    }
+}
+
+/// A 100 mm front view at 1:2 loses 40 model mm and retains a 5 paper mm gap:
+/// 50 - 20 + 5 = 35 mm on the sheet. The independently projected top view stays 50 mm wide.
+#[test]
+fn a_saved_break_shortens_the_real_scene_and_svg_without_changing_other_views() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let before = built(&s, sheet);
+    let top_before = before.scene.groups.iter().find(|group| group.object == top && group.kind == ObjectKind::View).unwrap().clone();
+    set_scene_break(&mut s, front, Some(scene_break(30.0, 70.0)));
+    let drawing = s.drawing("test").unwrap().clone();
+    validate_broken_view(&s, &drawing, front).unwrap();
+    let drawn = built(&s, sheet);
+    assert!(drawn.views.iter().all(|view| view.status == Status::Drawn));
+    let group = drawn.scene.groups.iter().find(|group| group.object == front && group.kind == ObjectKind::View).unwrap();
+    let (low, high, _) = reach(group);
+    assert!((low - Vec2::new(125.0, 145.0)).len() < 1e-8, "{low:?}");
+    assert!((high - Vec2::new(160.0, 155.0)).len() < 1e-8, "{high:?}");
+    assert_eq!(drawn.scene.groups.iter().find(|group| group.object == top && group.kind == ObjectKind::View).unwrap(), &top_before);
+    let (written, _) = solidcraft_io::paper::paper_svg(&drawn.scene.prepare().unwrap(), &NoPictures, DEFAULT_DPI).unwrap();
+    let answer = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1", "format": "svg"}));
+    assert_eq!(answer["svg"].as_str().unwrap(), String::from_utf8(written).unwrap());
+    let shown = settled(&mut s, sheet);
+    assert_eq!(bytes(&shown.scene), bytes(&drawn.scene));
+    let left = line_at(&mut s, sheet, Vec2::new(135.0, 145.0), 0.1).unwrap().unwrap();
+    let right = line_at(&mut s, sheet, Vec2::new(155.0, 145.0), 0.1).unwrap().unwrap();
+    assert_eq!(left.source, right.source, "retained fragments keep their model edge identity");
+    assert_eq!(left.body, right.body);
+    assert!(line_at(&mut s, sheet, Vec2::new(142.5, 145.0), 0.1).unwrap().is_none());
+}
+
+#[test]
+fn changing_and_clearing_breaks_invalidates_only_the_affected_view_cache() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let before = settled(&mut s, sheet);
+    let projections = s.drawing_scenes.projections;
+    set_scene_break(&mut s, front, Some(scene_break(30.0, 70.0)));
+    let waiting = extract(&mut s, sheet).unwrap();
+    assert!(waiting.stale.contains(&front) && !waiting.stale.contains(&top));
+    let broken = settled(&mut s, sheet);
+    assert_eq!(s.drawing_scenes.projections, projections + 1);
+    assert_eq!(bytes(&broken.scene), bytes(&built(&s, sheet).scene));
+    set_scene_break(&mut s, front, Some(scene_break(35.0, 65.0)));
+    let changed = settled(&mut s, sheet);
+    assert_eq!(s.drawing_scenes.projections, projections + 2);
+    assert_ne!(bytes(&changed.scene), bytes(&broken.scene));
+    set_scene_break(&mut s, front, None);
+    let restored = settled(&mut s, sheet);
+    assert_eq!(s.drawing_scenes.projections, projections + 3);
+    assert_eq!(bytes(&restored.scene), bytes(&before.scene));
+}
+
+#[test]
+fn a_broken_curve_is_refused_before_saving_and_a_band_outside_the_profile_is_refused() {
+    let (mut s, _, [front, _]) = front_and_top();
+    let mut candidate = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == front).unwrap()).breaks = Some(scene_break(130.0, 170.0));
+    let why = validate_broken_view(&s, &candidate, front).unwrap_err().to_string();
+    assert!(why.contains("each break line must cross"), "{why}");
+    with_the_model(&mut s, |s| {
+        run(s, "solid.cylinder", json!({"diameter": 20, "height": 20, "base": [140, 0, 0], "operation": "new", "body_name": "Round"}));
+    });
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [250, 150]}));
+    let top = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let mut candidate = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == top).unwrap()).breaks = Some(scene_break(30.0, 70.0));
+    let why = validate_broken_view(&s, &candidate, top).unwrap_err().to_string();
+    assert!(why.contains("curved edge"), "{why}");
+    assert!(s.drawing("test").unwrap().view(top).unwrap().breaks.is_none());
 }

@@ -595,6 +595,47 @@ pub fn cached_view_boundary(s: &Session, drawing: u64, view: u64) -> Option<Aabb
     cache.views.get(&view)?.drawn.boundary
 }
 
+struct BreakFrame {
+    centre: Vec2,
+    frame: ViewFrame,
+    bounds: Aabb2,
+    map: Option<solidcraft_geom::drawing_break::BreakMap>,
+}
+
+/// Read the coordinate frame already used to paint a base view, without reprojecting its model.
+fn break_frame(s: &Session, drawing: u64, sheet: u64, id: u64) -> Option<BreakFrame> {
+    let d = s.drawing(CMD).ok()?;
+    let view = d.view(id)?;
+    let cache = &s.drawing_scenes;
+    if d.id != drawing || cache.drawing != Some(drawing) || view.sheet != sheet || !matches!(view.kind, ViewKind::Base { .. }) {
+        return None;
+    }
+    let found = cache.views.get(&id)?;
+    if found.drawn.status != Status::Drawn || found.view.breaks != view.breaks || view.rotation != 0.0 {
+        return None;
+    }
+    let frame = found.drawn.frame?;
+    Some(BreakFrame { centre: d.view_centre(id).ok()?, frame, bounds: found.drawn.plane_box?, map: view.break_map(frame.scale()).ok()? })
+}
+
+/// Original plane coordinate of a break line picked on this sheet. A gap has no pick.
+pub fn break_pick(s: &Session, drawing: u64, sheet: u64, view: u64, point_mm: Vec2, angle_rad: f64) -> Option<f64> {
+    let BreakFrame { centre, frame, map, .. } = break_frame(s, drawing, sheet, view)?;
+    let point = solidcraft_feature_drawing::view_break::model_point(&frame, map.as_ref(), point_mm - centre).ok()??;
+    let coordinate = solidcraft_feature_drawing::view_break::cut_coordinate(angle_rad, point);
+    coordinate.is_finite().then_some(coordinate)
+}
+
+/// Displayed portions of a pending cut line, clipped to its original view and existing breaks.
+pub fn break_marker(s: &Session, drawing: u64, sheet: u64, view: u64, angle_rad: f64, coordinate: f64) -> Vec<[Vec2; 2]> {
+    let Some(BreakFrame { centre, frame, bounds, map }) = break_frame(s, drawing, sheet, view) else { return Vec::new() };
+    solidcraft_feature_drawing::view_break::marker(&frame, map.as_ref(), bounds, angle_rad, coordinate)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|[a, b]| [a + centre, b + centre])
+        .collect()
+}
+
 /// Sheet `sheet` of `drawing`, one of `s`'s design's drawings, drawn at once: its border, then each
 /// of its views by id. A view with nothing to measure, or one that can't be drawn, is left out and
 /// says why; the sheet is refused only when it can't be drawn at all. This writes nothing to the
@@ -971,6 +1012,10 @@ struct Drawn {
     stats: Option<Stats>,
     /// Its boundary, centred on the view as its lines are.
     boundary: Option<Aabb2>,
+    /// The original model-plane box, before a saved break shortens its display.
+    plane_box: Option<Aabb2>,
+    /// Original solid strokes kept only for broken views, bounded by cut_to_breaks.
+    unbroken: Option<Arc<Group>>,
     /// The frame its lines were drawn through, for its dimensions.
     frame: Option<ViewFrame>,
     /// What drew each item of `group`, for [`line_at`].
@@ -1126,6 +1171,8 @@ fn draw(
         status,
         stats: None,
         boundary,
+        plane_box: None,
+        unbroken: None,
         frame: None,
         owners: None,
         why: why.clone(),
@@ -1133,6 +1180,9 @@ fn draw(
         chord_mm: None,
     };
     let styles = Styles::from(&view.view);
+    if view.breaks.is_some() && (styles.display != VisualStyle::Visible || styles.reference != VisualStyle::Visible) {
+        return none(Status::Failed("not supported yet: broken views draw visible solid edges only".into()));
+    }
     let not_drawable = crate::drawing_view::not_cut_yet(view).or_else(|| crate::drawing_view::not_detailed_yet(view));
     if let Some(why) = not_drawable.or_else(|| crate::drawing_view::not_drawable_apart(view)) {
         return none(Status::Failed(why.into()));
@@ -1179,12 +1229,31 @@ fn draw(
             group.items.extend(outlines);
             // A detail view's lines are cut to its window, each line on its own, so each part keeps
             // the line's owner.
-            let (mut group, drew) = match view.detail {
+            let (group, drew) = match view.detail {
                 Some(region) => match cut_to_window(&group, &drew, &crate::drawing_view::detail_window(&region, &frame)) {
                     Ok(cut) => cut,
                     Err(e) => return none(Status::Failed(e)),
                 },
                 None => (group, drew),
+            };
+            let mut unbroken = None;
+            let (mut group, drew, boundary) = if let Some(definition) = &view.breaks {
+                let map = match definition.map(view.scale.value) {
+                    Ok(map) => map,
+                    Err(e) => return none(Status::Failed(e.to_string())),
+                };
+                let (shortened, drew) = match cut_to_breaks(&group, &drew, &frame, &map, view.line_group.value) {
+                    Ok(cut) => cut,
+                    Err(why) => return none(Status::Failed(why)),
+                };
+                let boundary = match solidcraft_feature_drawing::view_break::boundary(&frame, &map, rect) {
+                    Ok(boundary) => Some(boundary),
+                    Err(e) => return none(Status::Failed(e.to_string())),
+                };
+                unbroken = Some(Arc::new(group));
+                (shortened, drew, boundary)
+            } else {
+                (group, drew, boundary)
             };
             // The pictures, then the hatching, go under the strokes, so the owners start with one empty
             // entry for each.
@@ -1227,6 +1296,8 @@ fn draw(
                 status: Status::Drawn,
                 stats: Some(lines.stats),
                 boundary,
+                plane_box: Some(around),
+                unbroken,
                 frame: Some(frame),
                 owners,
                 why: says,
@@ -1391,6 +1462,89 @@ fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::
     Ok((Group { items, ..group.clone() }, owners))
 }
 
+/// Shorten a group's straight strokes, preserving each fragment's source index.
+fn cut_to_breaks(
+    group: &Group,
+    drew: &[Option<usize>],
+    frame: &ViewFrame,
+    map: &solidcraft_geom::drawing_break::BreakMap,
+    line_group: LineGroup,
+) -> std::result::Result<(Group, Vec<Option<usize>>), String> {
+    use solidcraft_feature_drawing::view_break;
+    const MAX_SEGMENTS: usize = 20_000;
+    let mut items = Vec::new();
+    let mut owners = Vec::new();
+    let mut retained = Vec::new();
+    let mut source_segments = 0usize;
+    for (at, item) in group.items.iter().enumerate() {
+        let Item::Stroke { path, width_mm, pattern: None, .. } = item else {
+            return Err("not supported yet: a broken view must contain only solid straight strokes".into());
+        };
+        source_segments = source_segments.saturating_add(path.len());
+        if source_segments > MAX_SEGMENTS {
+            return Err("a broken view has more than 20,000 source segments".into());
+        }
+        for seg in path {
+            let Seg2::Line { a, b } = seg else {
+                return Err("not supported yet: a broken view contains a curved edge".into());
+            };
+            for [a, b] in view_break::line(frame, map, *a, *b).map_err(|e| e.to_string())? {
+                if retained.len() == MAX_SEGMENTS {
+                    return Err("a broken view has more than 20,000 retained segments".into());
+                }
+                retained.push([a, b]);
+                items.push(Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: *width_mm, pattern: None });
+                owners.push(drew.get(at).copied().flatten());
+            }
+        }
+    }
+    if retained.is_empty() {
+        return Err("the breaks remove the whole view".into());
+    }
+    for marker in view_break::end_markers(frame, map, &retained).map_err(|e| e.to_string())? {
+        items.push(Item::Stroke { path: view_break::zigzag(marker), closed: false, width_mm: LineKind::Visible.width_mm(line_group), pattern: None });
+        owners.push(None);
+    }
+    Ok((Group { object: group.object, kind: group.kind, items }, owners))
+}
+
+/// Validate the actual candidate projection before saving a view's break.
+/// Source updates are checked again by the normal scene renderer.
+pub fn validate_broken_view(s: &Session, candidate: &Drawing, id: u64) -> Result<()> {
+    const COMMAND: &str = "drawing.view.break";
+    let view = drawn_view(s, candidate, id).map_err(|e| bad(COMMAND, e.to_string()))?;
+    let Some(definition) = &view.breaks else { return Ok(()) };
+    let map = definition.map(view.scale.value).map_err(|e| bad(COMMAND, e.to_string()))?;
+    let mut sessions = ViewSessions::new(s);
+    let choice = sessions.choice(&view);
+    // Normal interactive clicks reuse the provider's source projection. Comparing the complete
+    // original choices and world-state pointer prevents a stale model or visibility edit reusing it.
+    if choice.is_placed()
+        && s.pending_moves.is_empty()
+        && s.drawing_scenes.drawing == Some(candidate.id)
+        && let Some(entry) = s.drawing_scenes.views.get(&id)
+    {
+        let mut source = view.clone();
+        source.view.breaks = entry.view.breaks.clone();
+        let current = s.cached_world_state().is_some_and(|state| s.drawing_scenes.fresh(id, &state, &source));
+        let original = if entry.view.breaks.is_some() { entry.drawn.unbroken.as_ref() } else { entry.drawn.group.as_ref() };
+        if current
+            && entry.drawn.status == Status::Drawn
+            && let (Some(original), Some(frame)) = (original, entry.drawn.frame.as_ref())
+        {
+            return cut_to_breaks(original, &[], frame, &map, view.line_group.value).map(|_| ()).map_err(|why| bad(COMMAND, why));
+        }
+    }
+    // Programmatic calls need no open sheet. With no current provider entry, project once; the
+    // normal renderer repeats these checks after every later source edit.
+    let (from, failing) = sessions.drawing(&choice).map_err(|why| bad(COMMAND, why.to_string()))?;
+    let shown = crate::drawing_view::shown(from);
+    let drawn = draw(from, failing, &shown, &mut PreparedBodies::default(), id, &view);
+    match drawn.status {
+        Status::Drawn => Ok(()),
+        status => Err(bad(COMMAND, status.reason().unwrap_or_else(|| "the broken view has no drawable source".into()))),
+    }
+}
 /// A section view's hatching as paper items: each filled body's cut faces painted solid, then each
 /// other body's hatch lines, thin, each its own stroke.
 fn hatch_items(hatched: &[crate::drawing_view::BodyHatch], group: LineGroup) -> Vec<Item> {
@@ -1406,8 +1560,19 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
     let flat = crate::drawing_view::flat(s, of, view.rotation, CMD);
     let placing = crate::drawing_view::flat_measured(&flat);
     let boundary = crate::drawing_view::placed(view, placing, Vec2::ZERO, CMD).ok().map(|placed| placed.boundary);
-    let none =
-        |status| Drawn { group: None, status, stats: None, boundary, frame: None, owners: None, why: None, hatches: Vec::new(), chord_mm: None };
+    let none = |status| Drawn {
+        group: None,
+        status,
+        stats: None,
+        boundary,
+        plane_box: None,
+        unbroken: None,
+        frame: None,
+        owners: None,
+        why: None,
+        hatches: Vec::new(),
+        chord_mm: None,
+    };
     if let Some(why) = crate::drawing_view::not_drawable_flat(view) {
         return none(Status::Failed(why.into()));
     }
@@ -1428,6 +1593,8 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
         status: Status::Drawn,
         stats: None,
         boundary,
+        plane_box: None,
+        unbroken: None,
         frame: Some(frame),
         owners: None,
         why: None,
@@ -1488,9 +1655,10 @@ fn draw_dimensions(
             // On a view that draws none of the model's edges, it has no place to draw.
             let placed = !d.view(record.view).is_some_and(|view| crate::drawing_view::no_model_edges(view).is_some());
             let rotation = view_turn(d, record.view);
-            let paper = frame(record.view)
-                .filter(|_| placed)
-                .and_then(|(frame, lines)| crate::drawing_dimension_paper::paper_group(record, resolved, &frame, rotation, lines, &lettering));
+            let paper = frame(record.view).filter(|_| placed).and_then(|(frame, lines)| {
+                let breaks = d.view(record.view)?.break_map(frame.scale()).ok()?;
+                crate::drawing_dimension_paper::paper_group(record, resolved, &frame, rotation, breaks.as_ref(), lines, &lettering)
+            });
             let drawn = |group, fonts, why, pending, layout| DrawnDimension {
                 dimension: record.id,
                 view: record.view,

@@ -1,12 +1,14 @@
-//! Read-only W36 geometry preview, independent of the pending persistent view/session APIs.
+//! Preview view breaks on supplied lines or save them on an open drawing's view.
 use serde_json::Value;
+use solidcraft_doc::drawing::view::ViewBreaks;
+use solidcraft_doc::ids;
 use solidcraft_geom::drawing_break::{Band, BreakMap, MAX_BREAKS};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_kernel::api::record::Vec2;
 
 use super::CommandSpec;
 use crate::params::bad;
-use crate::schema::drawing_break::{BreakBand, PreviewParams, PreviewResult};
+use crate::schema::drawing_break::{BreakBand, PreviewParams, PreviewResult, ViewBreakParams, ViewBreakResult};
 use crate::schema::{TypedContract, output_schema_for, run_checked_as};
 use crate::{Result, Session};
 
@@ -14,6 +16,8 @@ const ID: &str = "drawing.break.preview";
 const CONTRACT: TypedContract<PreviewParams> = TypedContract::new();
 const MAX_LINES: usize = 2000;
 const MAX_PIECES: usize = 20_000;
+const SAVE: &str = "drawing.view.break";
+const SAVE_CONTRACT: TypedContract<ViewBreakParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(ID, "Preview View Breaks", run)
@@ -23,7 +27,55 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .params("angle_rad: cut-line angle; shortening_axis?: [x,y] (default [1,0], normalized independently of the cut); scale: paper:model; breaks: [{start,end,gap_mm}] along the cut normal in original view-plane mm, gaps in paper mm along the shortening axis; lines?: [[[x,y],[x,y]]]; paper_points?: [[x,y]] → clipped straight lines, normal-coordinate paper gaps and inverse picks (null inside gaps); read-only preview, no drawing objects"),
+    CommandSpec::new(SAVE, "Break View", save)
+        .begins_edit()
+        .in_drawing()
+        .doc_only()
+        .at("DRAWING LAYOUT", "VIEWS")
+        .icon("drawing_view_break")
+        .contract(&SAVE_CONTRACT)
+        .output(output_schema_for::<ViewBreakResult>)
+        .params("view, angle_rad, shortening_axis?: [x,y], breaks: [{start,end,gap_mm}] → {view,count,shortening_mm}. Replace the view's parallel breaks in one undo step. Coordinates along the cut normal are in model mm. Gaps are in paper mm. Pass an empty list to clear the breaks."),
 ];
+
+fn save(s: &mut Session, value: &Value) -> Result<Value> {
+    if value.get("breaks").and_then(Value::as_array).is_some_and(|bands| bands.len() > MAX_BREAKS) {
+        return Err(bad(SAVE, "a view can have at most 64 breaks"));
+    }
+    run_checked_as(s, value, SAVE, set_breaks)
+}
+
+fn set_breaks(s: &mut Session, value: &Value) -> Result<Value> {
+    let request: ViewBreakParams = crate::schema::read(SAVE, value)?;
+    let id = request.view.0;
+    let definition = ViewBreaks {
+        line_angle: request.angle_rad,
+        shortening_axis: request.shortening_axis,
+        bands: request.breaks.into_iter().map(|b| Band { start: b.start, end: b.end, gap_mm: b.gap_mm }).collect(),
+    };
+    let count = definition.bands.len();
+    let drawing = s.drawing(SAVE)?;
+    let at = drawing.view_index(id).ok_or_else(|| bad(SAVE, format!("the drawing has no view {}", ids::encode(id))))?;
+    let scale = drawing.resolve_view(id).map_err(|e| bad(SAVE, e.to_string()))?.scale.value;
+    let breaks = (count > 0).then_some(definition);
+    let mut candidate = (**drawing).clone();
+    let view = candidate.views.get_mut(at).ok_or_else(|| bad(SAVE, "the view is missing"))?;
+    let view = std::sync::Arc::make_mut(view);
+    let changed = view.breaks != breaks;
+    view.breaks = breaks;
+    let shortening_mm = view.break_map(scale).map_err(|e| bad(SAVE, e.to_string()))?.map_or(0.0, |map| map.shortening_mm());
+    if changed {
+        if count > 0 {
+            candidate.validate().map_err(|e| bad(SAVE, e.to_string()))?;
+            crate::drawing_scene::validate_broken_view(s, &candidate, id)?;
+        }
+        s.edit_drawing(SAVE, |drawing| {
+            *drawing = candidate;
+            Ok(())
+        })?;
+    }
+    serde_json::to_value(ViewBreakResult { view: ids::encode(id), count, shortening_mm }).map_err(|e| bad(SAVE, e.to_string()))
+}
 
 fn run(session: &mut Session, value: &Value) -> Result<Value> {
     // Refuse oversized arrays before the typed parse clones any input.

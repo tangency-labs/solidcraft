@@ -1,6 +1,65 @@
 use solidcraft_derive::json;
 
 #[test]
+fn a_saved_break_can_be_inspected_cleared_and_undone() {
+    let mut s = crate::Session::default();
+    s.execute("solid.box", &json!({"length":200,"width":20,"height":10,"body_name":"Rail"})).unwrap();
+    s.execute("drawing.create", &json!({})).unwrap();
+    let base = s.execute("drawing.view.base", &json!({"sheet":"Sheet 1","view":"front","scale":"1:2"})).unwrap();
+    let angle = -std::f64::consts::FRAC_PI_2;
+    let view = &base["view"];
+    let inspect = json!({"view":view});
+    let dimension = s
+        .execute(
+            "drawing.dimension.add",
+            &json!({
+                "view":view,"kind":{"linear":{"a":[0,0,0],"b":[200,0,0],"direction":"horizontal"}}
+            }),
+        )
+        .unwrap();
+    let set = json!({"view":view,"angle_rad":angle,"breaks":[{"start":60.0,"end":140.0,"gap_mm":5.0}]});
+    let before = s.drawing("test").unwrap().clone();
+    let export = json!({"sheet":"Sheet 1","format":"svg"});
+    let original_svg = s.execute("drawing.export", &export).unwrap()["svg"].as_str().unwrap().to_owned();
+    let steps = s.undo.len();
+    let result = s.execute(super::SAVE, &set).unwrap();
+    assert_eq!(result["shortening_mm"], 35.0);
+    assert_eq!(s.undo.len(), steps + 1);
+    let saved = s.drawing("test").unwrap().clone();
+    let read = s.execute("drawing.view.inspect", &inspect).unwrap();
+    assert_eq!(read["breaks"]["breaks"], set["breaks"]);
+    assert_eq!(read["breaks"]["shortening_axis"], json!([1.0, 0.0]));
+    let measured = s.execute("drawing.dimension.inspect", &json!({"dimension":dimension["dimension"]})).unwrap();
+    assert_eq!(measured["value"], 200.0);
+    assert_eq!(measured["text"], "200.00");
+    let arrows = measured["layout"]["arrows"].as_array().unwrap();
+    assert_eq!(arrows.len(), 2);
+    let width = (arrows[0]["tip"][0].as_f64().unwrap() - arrows[1]["tip"][0].as_f64().unwrap()).abs();
+    assert!((width - 65.0).abs() < 1e-8, "200 mm at 1:2 less 35 mm of shortening: {measured}");
+    let shortened_svg = s.execute("drawing.export", &export).unwrap()["svg"].as_str().unwrap().to_owned();
+    assert_ne!(original_svg, shortened_svg);
+    s.execute(super::SAVE, &set).unwrap();
+    assert_eq!(s.undo.len(), steps + 1, "reapplying unchanged breaks keeps the undo history");
+    let invalid = json!({"view":view,"angle_rad":angle,"breaks":[{"start":60,"end":60,"gap_mm":5}]});
+    assert!(s.execute(super::SAVE, &invalid).is_err());
+    let oversized = json!({"view":view,"angle_rad":angle,"breaks": vec![json!({"start":60,"end":140,"gap_mm":5});65]});
+    for mode in [crate::schema::ParamCheck::Off, crate::schema::ParamCheck::Warn, crate::schema::ParamCheck::Strict] {
+        s.param_check = mode;
+        assert!(s.execute(super::SAVE, &oversized).is_err());
+    }
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(s.drawing("test").unwrap(), &saved);
+    s.execute(super::SAVE, &json!({"view":view,"angle_rad":angle,"breaks":[]})).unwrap();
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert_eq!(s.execute("drawing.export", &export).unwrap()["svg"], original_svg);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.drawing("test").unwrap(), &saved);
+    assert_eq!(s.execute("drawing.export", &export).unwrap()["svg"], shortened_svg);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.drawing("test").unwrap(), &before);
+}
+
+#[test]
 fn break_preview_is_read_only_and_reports_empty_gap_picks() {
     let mut s = crate::Session::new(Default::default());
     let before = serde_json::to_value(&s.doc).unwrap();
