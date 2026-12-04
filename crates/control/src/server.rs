@@ -126,7 +126,8 @@ impl Hub {
     }
 
     /// [`Hub::listen`], and a [`Stop`] that closes the listener and the connections it accepted
-    /// (a channel turned off in the app's settings). Dropping the [`Stop`] leaves it serving.
+    /// (a channel turned off in the app's settings). Dropping the [`Stop`] leaves it serving. An
+    /// error when the listener is not on loopback or the thread that accepts cannot be started.
     pub fn listen_stoppable(
         self: &Arc<Self>,
         listener: TcpListener,
@@ -143,15 +144,19 @@ impl Hub {
         let shared = Arc::new(Accepted::default());
         let (closed_tx, closed) = channel::<()>();
         let stop = Stop { addr, shared: Arc::clone(&shared), closed };
-        std::thread::spawn(move || {
-            // Dropped when this thread ends, after `accept` has dropped the listener: `Stop::stop`
-            // waits for that.
-            let _closed = closed_tx;
-            let connections = Arc::clone(&shared);
-            accept(listener, open, MAX_CONNECTIONS, max_line, REFUSAL_DRAIN, &shared, move |stream| {
-                hub.serve_inner(stream, &token, requests.clone(), patient, Some(Arc::clone(&connections)))
-            });
-        });
+        // A thread the operating system refuses (its thread limit is reached) is an error here, not
+        // a panic: the app notes that the channel did not start and its settings show it off.
+        std::thread::Builder::new()
+            .spawn(move || {
+                // Dropped when this thread ends, after `accept` has dropped the listener: `Stop::stop`
+                // waits for that.
+                let _closed = closed_tx;
+                let connections = Arc::clone(&shared);
+                accept(listener, open, MAX_CONNECTIONS, max_line, REFUSAL_DRAIN, &shared, &spawn_thread, move |stream| {
+                    hub.serve_inner(stream, &token, requests.clone(), patient, Some(Arc::clone(&connections)))
+                });
+            })
+            .map(drop)?;
         Ok(stop)
     }
 }
@@ -200,13 +205,24 @@ impl Stop {
     }
 }
 
+/// Starts the thread that serves one connection: `Err` when the operating system gives us none,
+/// its thread limit reached. A parameter of [`accept`] so a test can take the threads away.
+type SpawnThread = dyn Fn(Box<dyn FnOnce() + Send + 'static>) -> Result<(), std::io::Error>;
+
+/// Starts that thread for the app.
+fn spawn_thread(thread: Box<dyn FnOnce() + Send + 'static>) -> Result<(), std::io::Error> {
+    std::thread::Builder::new().spawn(thread).map(drop)
+}
+
 /// Serve each connection of `listener` on a thread of its own, at most `max` at once (`open`
 /// counts them). One past that is refused here, on the accepting thread, as [`refuse`] does, so the
 /// client reads why instead of a reset (#10967): it has usually sent its request already. A thread
 /// for each refusal is what the limit is there to prevent; a refusal holds up the next connection
-/// for at most `drain` ([`REFUSAL_DRAIN`] when serving). A [`Stop`] ends it through `shared`: the
-/// connections it accepted are listed there so stopping closes them too, and the listener is
-/// dropped before it returns.
+/// for at most `drain` ([`REFUSAL_DRAIN`] when serving). `spawn` starts the thread that serves one
+/// connection, and a connection it cannot start is refused the same way: the operating system
+/// refusing a thread is a reason to close one connection, not to end the app (#26214). A [`Stop`]
+/// ends it through `shared`: the connections it accepted are listed there so stopping closes them
+/// too, and the listener is dropped before it returns.
 fn accept(
     listener: TcpListener,
     open: Arc<AtomicUsize>,
@@ -214,6 +230,7 @@ fn accept(
     max_line: usize,
     drain: Duration,
     shared: &Arc<Accepted>,
+    spawn: &SpawnThread,
     handle: impl Fn(TcpStream) + Clone + Send + 'static,
 ) {
     for stream in listener.incoming().flatten() {
@@ -222,27 +239,43 @@ fn accept(
         }
         if open.fetch_add(1, Ordering::Relaxed) >= max {
             open.fetch_sub(1, Ordering::Relaxed);
-            if let Ok(socket) = stream.try_clone() {
-                let mut out = stream;
-                let mut reader = BufReader::new(ClientInput { socket, deadline: None, stopped: None });
-                refuse(&mut out, &mut reader, &json!({"ok": false, "error": TOO_MANY_CONNECTIONS}), max_line, drain);
-            }
+            // A second handle only buys the read of what it already sent; the refusal goes either
+            // way (#10967).
+            let mut out = stream;
+            let mut reader = out.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
+            refuse(&mut out, reader.as_mut(), &json!({"ok": false, "error": TOO_MANY_CONNECTIONS}), max_line, drain);
             continue;
         }
         let id = shared.next.fetch_add(1, Ordering::Relaxed);
-        if let Ok(copy) = stream.try_clone() {
+        // The socket the connection is served on moves into its thread, so a copy is kept here: one
+        // with no thread still has to answer the client, and `Stop` still has a socket to close.
+        let held = stream.try_clone().ok();
+        if let Some(copy) = held.as_ref().and_then(|copy| copy.try_clone().ok()) {
             shared.lock().push((id, copy));
         }
         // Stopped while this one was being accepted: it is closed with the rest.
         if shared.stopped.load(Ordering::SeqCst) {
             shared.close_all();
         }
-        let (handle, open, shared) = (handle.clone(), Arc::clone(&open), Arc::clone(shared));
-        std::thread::spawn(move || {
+        let (handle, serving_open, serving_shared) = (handle.clone(), Arc::clone(&open), Arc::clone(shared));
+        if spawn(Box::new(move || {
             handle(stream);
-            open.fetch_sub(1, Ordering::Relaxed);
-            shared.lock().retain(|(i, _)| *i != id);
-        });
+            serving_open.fetch_sub(1, Ordering::Relaxed);
+            serving_shared.lock().retain(|(i, _)| *i != id);
+        }))
+        .is_ok()
+        {
+            continue;
+        }
+        // No thread for it: its seat among `max` goes back to someone else, and the client reads
+        // why instead of a reset (#26214). The socket it was accepted on is still here, so the
+        // refusal goes out even with no second handle to read what it sent.
+        open.fetch_sub(1, Ordering::Relaxed);
+        shared.lock().retain(|(i, _)| *i != id);
+        if let Some(mut out) = held {
+            let mut reader = out.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
+            refuse(&mut out, reader.as_mut(), &json!({"ok": false, "error": NO_THREAD}), max_line, drain);
+        }
     }
     // Before the caller's `Stop` hears the thread end, so the port is free by then (#14752).
     drop(listener);
@@ -250,6 +283,9 @@ fn accept(
 
 /// Connections served at once, so a flood must not be able to spawn threads without end.
 pub const MAX_CONNECTIONS: usize = 16;
+/// The error a connection is refused with when the operating system gives no thread to serve it,
+/// unrun, so the client reads why and sends the call again later rather than a reset (#26214).
+const NO_THREAD: &str = "no thread to serve this connection: try again";
 /// How long a refused connection's request is read before it is closed (see [`refuse`]).
 const REFUSAL_DRAIN: Duration = Duration::from_millis(500);
 /// Lines that are not JSON before the connection is closed, so garbage cannot loop forever.
@@ -343,13 +379,16 @@ fn unauthorized(docs: &str) -> Value {
 /// already sent read and dropped (for `drain` at most, and at most a request's length, `max_line`,
 /// which a connection refused before reading anything may have on its way). Closing a socket with
 /// unread input resets the connection, and a reset can reach the client before it has read the
-/// refusal.
-fn refuse(out: &mut TcpStream, reader: &mut BufReader<ClientInput>, reply: &Value, max_line: usize, drain: Duration) {
+/// refusal. Reading needs a second handle of the socket: `reader` is `None` when there is none,
+/// and the refusal still goes out before the connection ends.
+fn refuse(out: &mut TcpStream, reader: Option<&mut BufReader<ClientInput>>, reply: &Value, max_line: usize, drain: Duration) {
     use std::io::Read;
     let _ = send(out, reply);
     let _ = out.shutdown(std::net::Shutdown::Write);
-    reader.get_mut().deadline = Some(Instant::now() + drain);
-    let _ = std::io::copy(&mut reader.by_ref().take((max_line as u64).saturating_add(1)), &mut std::io::sink());
+    if let Some(reader) = reader {
+        reader.get_mut().deadline = Some(Instant::now() + drain);
+        let _ = std::io::copy(&mut reader.by_ref().take((max_line as u64).saturating_add(1)), &mut std::io::sink());
+    }
 }
 
 /// What a client sends. Until it shows the token, all of its reads share one deadline, so neither
@@ -929,7 +968,7 @@ impl Hub {
                         authenticated = true;
                     }
                     _ => {
-                        refuse(&mut out, &mut reader, &unauthorized(self.protocol.docs()), self.max_line, REFUSAL_DRAIN);
+                        refuse(&mut out, Some(&mut reader), &unauthorized(self.protocol.docs()), self.max_line, REFUSAL_DRAIN);
                         break;
                     }
                 }
@@ -1194,6 +1233,7 @@ mod tests {
                 MAX_LINE,
                 Duration::from_secs(30),
                 &Arc::new(Accepted::default()),
+                &spawn_thread,
                 |mut s: TcpStream| {
                     let _ = std::io::copy(&mut s, &mut std::io::sink());
                 },
@@ -1215,6 +1255,45 @@ mod tests {
         BufReader::new(late.try_clone().unwrap()).read_line(&mut line).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"ok": false, "error": "too many connections"}));
         assert_eq!(late.read(&mut [0u8; 1]).unwrap(), 0, "closed, not reset");
+    }
+
+    /// #26214: a connection the operating system has no thread for is refused the way one past the
+    /// limit is, and the seat it took goes back. Its panic ("failed to spawn thread: ... WouldBlock")
+    /// took the whole app down.
+    #[test]
+    fn a_connection_without_a_thread_reads_why_and_its_seat_goes_back() {
+        use std::io::Read;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let open = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&open);
+        std::thread::spawn(move || {
+            accept(
+                listener,
+                counting,
+                MAX_CONNECTIONS,
+                MAX_LINE,
+                REFUSAL_DRAIN,
+                &Arc::new(Accepted::default()),
+                // No thread for any connection, as once the operating system's thread limit is
+                // reached. The listener keeps accepting meanwhile: a later call may get a thread.
+                &|_| Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "failed to spawn thread")),
+                |mut s: TcpStream| {
+                    let _ = std::io::copy(&mut s, &mut std::io::sink());
+                },
+            )
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // Its request is on its way, as in the report's case: closed with that request unread, the
+        // client reads a reset instead of the refusal (os error 10054 on Windows).
+        let request = json!({"id": 1, "method": "control.running", "token": "0123456789abcdef0123456789abcdef"});
+        client.write_all(format!("{request}\n").as_bytes()).unwrap();
+        let mut line = String::new();
+        BufReader::new(client.try_clone().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["error"], NO_THREAD, "why, and unrun");
+        assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0, "closed, not reset");
+        assert_eq!(open.load(Ordering::Relaxed), 0, "the seat it took is given back to the next connection");
     }
 
     /// A connection that doesn't show the token in time is closed without a word, however it fills
