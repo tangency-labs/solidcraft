@@ -303,6 +303,33 @@ cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --classify
 cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --opaque-contact-reference
 ```
 
+### Native ideal-absorber contact control
+
+A hidden fixture now evaluates exactly one ideal black aligned closed solid
+inside a closed glass box, or on one exact inset shared face. It certifies the
+retained boxes, their orientation and their enclosure or opposed support
+before dispatch. The first marked opaque interface terminates with zero
+outgoing light, with the incident glass attenuation accounted for. A certified
+bonded exit is evaluated at the same packed analytic plane, so it does not
+create a lens-to-air event. Other opaque hits inside a medium still fail;
+crossing solids, small uncertified gaps, nonblack materials, and finite-light
+variants are deliberately not admitted.
+
+The actual Radeon and software Vulkan results at 256 × 184 and 48 spp retain
+exact per-backend coverage relative to the glass-only reference. No RGB
+channel increased from adding a passive black absorber, and affected-pixel
+masks match across backends. Maximum difference in the absorption delta was
+below 0.0000004 per channel. Both capture orders and the no-absorber control
+matched exactly; 60 previous optical exports, including the combined 29
+original glass bodies, retained their previous bytes. The paired boxes are
+synthetic. This does not resolve the original/material contacts, implement
+the opaque BRDF in glass, or render all of Opus.
+
+![Native ideal absorber comparison, not an Opus render](gallery/optical-contact-absorber-native.png)
+
+[Aggregate native evidence](../../tools/penumbra/evidence/optical-contact-absorber-native.json).
+Run `cargo run -p solidcraft-gpu --example penumbra_absorbing_contact -- NEW_OUTPUT_DIRECTORY`.
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

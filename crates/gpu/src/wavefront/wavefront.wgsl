@@ -208,6 +208,29 @@ fn triangle_hit(t: Triangle,o: vec3<f32>,d: vec3<f32>,end: f32) -> f32 {
     return select(end,dist,dist>EPS && dist<end);
 }
 struct Hit { distance: f32, index:u32, error:u32 };
+const IDEAL_ABSORBER: u32 = 0xfffffffdu;
+fn inside_absorber_entry(slot:u32,o:vec3<f32>,d:vec3<f32>,exit:f32)->Hit {
+    let lo=camera.optical[slot].planes[0];
+    let hi=camera.optical[slot].planes[1].xyz;
+    let miss=Hit(exit,MISS,0u);
+    if camera.optical[slot].hi.w!=0.0 || lo.w!=1.0 {return miss;}
+    var near=-FAR;
+    var far=FAR;
+    for (var k=0u;k<3u;k++) {
+        if abs(d[k])<1.0e-12 {
+            if o[k]<=lo[k] || o[k]>=hi[k] {return miss;}
+        } else {
+            let a=(lo[k]-o[k])/d[k];
+            let b=(hi[k]-o[k])/d[k];
+            near=max(near,min(a,b));
+            far=min(far,max(a,b));
+        }
+    }
+    // A certified bonded backing shares identical packed plane coordinates,
+    // so the repeated slab arithmetic gives the same distance at the tie.
+    if near>=0.0 && near<far && near<=exit {return Hit(near,IDEAL_ABSORBER,0u);}
+    return miss;
+}
 // Convex slab clipping for an explicit, certified five-plane prism.
 fn prism_boundary(o:vec3<f32>,d:vec3<f32>,end:f32,inside:bool,slot:u32)->Hit {
     let miss=Hit(end,MISS,0u);
@@ -311,6 +334,10 @@ fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, 
         let hit=glass_boundary(o,d,result.distance,medium>0.0,slot);
         if hit.index!=MISS {
             result=hit;
+            if medium>0.0 {
+                let absorber=inside_absorber_entry(slot,o,d,result.distance);
+                if absorber.index==IDEAL_ABSORBER {result=absorber;}
+            }
             if any {return result;}
         }
     }
@@ -366,7 +393,7 @@ fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, 
                     // can put its origin behind the source despite EPS.
                     // Exclude only the previous triangle, never its body
                     // or adjacent surfaces; primary visibility passes MISS.
-                    if index==excluded {continue;}
+                    if index==excluded || (medium>0.0 && t.color.w<0.0) {continue;}
                     dist=triangle_hit(t,o,d,result.distance);
                     take=dist<result.distance;
                 }
@@ -915,6 +942,14 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
                 ray.value=vec4(ray.value.xyz+ray.weight.xyz*camera.environment.xyz,ray.value.w);
             }
         }
+        rays[i]=ray;return;
+    }
+    if ray.state.y==IDEAL_ABSORBER {
+        if ray.medium.w==0.0 || ray.value.w==0.0 {ray.state.w|=16u;}
+        // This typed BRDF returns no reflected or emitted energy. Only the
+        // certified first opaque event terminates; other interior hits
+        // still fail closed below. No fictitious glass-to-air bounce.
+        ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w),ray.weight.w);
         rays[i]=ray;return;
     }
     let analytic_hit=ray.state.y>=GLASS_SIDE_BASE;
