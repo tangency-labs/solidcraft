@@ -805,6 +805,10 @@ mod smlib {
                 typed(Why::Collapses { distance: -2.0, radius: 1.5 }),
                 "a face's offset collapses onto a line or point, as the face curves with a radius of 1.5 mm",
             ),
+            (
+                typed(Why::SeamIncidence { face: Some(2), ends: 1, rims: 1 }),
+                "the kernel refuses the offset: the offset of face 2 loses its surface's seam, which meets the face's boundary at 1 end on 1 rim",
+            ),
         ];
         for (failure, why) in cases {
             let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
@@ -883,6 +887,41 @@ mod smlib {
         assert!(e.contains("shell: a wall of 3 mm does not fit: an edge of the wall closes to nothing"), "{e}");
         assert!(!e.contains("curves") && !e.contains("do not close into a solid"), "{e}");
         assert!(e.contains("a wall of 1.5 mm builds"), "{e}");
+    }
+
+    /// The crest above refused in a fast run that the evaluation runs again certified: the
+    /// refusal is dropped for the certified run's, so no thinner wall is tried for it (each is a
+    /// whole shell); it is the kernel's own refusal, with the same failure code. Run certified,
+    /// or fast with no certified run after it, the hint is tried and named as before.
+    #[test]
+    fn a_fast_shell_refusal_run_again_certified_tries_no_thinner_wall() {
+        use crate::rigor::{Rigor, with_certified_retry, with_rigor};
+        use solidcore_record::profile::Seg2;
+        let top = 399f64.sqrt();
+        let start = top.atan2(1.0);
+        let section = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+                Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(1.0, 10.0) },
+                Seg2::Arc { center: Vec2::new(0.0, 10.0 - top), radius: 20.0, start, sweep: std::f64::consts::PI - 2.0 * start },
+                Seg2::Line { a: Vec2::new(-1.0, 10.0), b: Vec2::new(-10.0, 0.0) },
+            ],
+        };
+        let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
+        let hinted = offset_backend::shell(&b, &[], 3.0).unwrap_err();
+        let hinted_code = crate::failure::code_for(&hinted);
+        let bare = with_rigor(Rigor::Fast, || with_certified_retry(|| offset_backend::shell(&b, &[], 3.0))).unwrap_err();
+        let e = bare.to_string();
+        assert!(!e.contains("builds") && !e.contains("does not fit"), "{e}");
+        assert!(hinted_code.is_some(), "{hinted}");
+        assert_eq!(crate::failure::code_for(&bare), hinted_code, "{e}");
+        for e in [
+            with_rigor(Rigor::Certified, || with_certified_retry(|| offset_backend::shell(&b, &[], 3.0))).unwrap_err().to_string(),
+            with_rigor(Rigor::Fast, || offset_backend::shell(&b, &[], 3.0)).unwrap_err().to_string(),
+        ] {
+            assert!(e.contains("shell: a wall of 3 mm does not fit: an edge of the wall closes to nothing"), "{e}");
+            assert!(e.contains("a wall of 1.5 mm builds"), "{e}");
+        }
     }
 
     /// A tube of outer radius 1 shelled open at the top by 2 mm cannot fit; whatever wall the

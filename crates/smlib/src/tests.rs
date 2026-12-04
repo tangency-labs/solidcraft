@@ -198,6 +198,7 @@ const ANSWERING: &[&str] = &[
     "untrim_face",
     "extend_sheet",
     "face_points",
+    "face_points_of",
     "trim_by_dropped_curves",
     "stitch",
     "stitch_uncovered",
@@ -364,6 +365,8 @@ fn every_entry_point_answers() {
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("face_points", a.face_points());
+    says("face_points_of", a.face_points_of(&[0]));
+    assert!(matches!(a.face_points_of(&[usize::MAX]), Err(crate::Error::Argument)));
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));

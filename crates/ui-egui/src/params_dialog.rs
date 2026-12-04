@@ -104,6 +104,9 @@ pub struct ParamsDialog {
     pub checks: u32,
     /// Each section band starts open and remembers its state while the dialog is open.
     bands: std::collections::HashMap<String, bool>,
+    /// Closed from outside the window (its ribbon button clicked again): the next frame closes it
+    /// as its close button does.
+    closing: bool,
 }
 
 impl ParamsDialog {
@@ -437,6 +440,20 @@ pub fn open(app: &mut SolveApp) {
     app.params = Some(dialog);
 }
 
+/// Whether the window is open and not about to close.
+pub(crate) fn is_open(app: &SolveApp) -> bool {
+    app.params.as_ref().is_some_and(|d| !d.closing)
+}
+
+/// Close the window as its close button does, from outside it (its ribbon button or key pressed
+/// again): held edits go, what was applied live stays. The window closes as it draws next, where
+/// the grids it leaves are forgotten.
+pub(crate) fn close(app: &mut SolveApp) {
+    if let Some(d) = app.params.as_mut() {
+        d.closing = true;
+    }
+}
+
 /// Cancel before drawing the editors: egui has already blurred the focused TextEdit on Esc,
 /// and drawing it would apply its pending value through `lost_focus`.
 pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
@@ -577,7 +594,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Held edits (#9279) and any active uncommitted cell edit (#25551) are committed by OK (and
     // held edits by Apply); Cancel, the close button and Escape drop them. Cancel and Escape also
     // put back what was applied live (#15377); the close button keeps it, as closing the window
-    // the usual way never loses an edit.
+    // the usual way never loses an edit. Its ribbon button clicked again (`close`) closes it as
+    // the close button does.
     let (closed, action) = outcome;
     let deferred_settled = d.close_after_apply && d.applying.is_empty() && app.computing_since().is_none() && app.deferred_queue.is_empty();
     if deferred_settled {
@@ -586,7 +604,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let commit_action = if action == ui_kit::Action::None && deferred_settled && d.error.is_none() { ui_kit::Action::Ok } else { action };
     let applied = commit_pending(app, &mut d, &all, live_choice, commit_action);
     let cancelled = action == ui_kit::Action::Cancel && revert_applied(app, &mut d);
-    let close = closed || cancelled || (commit_action == ui_kit::Action::Ok && applied);
+    let close = closed || d.closing || cancelled || (commit_action == ui_kit::Action::Ok && applied);
     // Each cell owns fresh Enter from raw events. The panel itself must not submit on
     // Enter in the filter or with unrelated focus (the legacy editor left those alone), but
     // the filter, rename and comment fields still see Enter first to give up focus.
@@ -2769,6 +2787,29 @@ mod tests {
         h.step(&json!({"click":{"handle":"params:close"}})).unwrap();
         assert!(h.app.params.is_none());
         assert_eq!(expression(&h, "w"), "40 mm", "the close button only closes, keeping live edits");
+    }
+
+    /// Parameters' ribbon button clicked again closes the window as its close button does: a
+    /// held edit goes, what was applied live stays (nothing is put back as by Cancel).
+    #[test]
+    fn its_ribbon_button_clicked_again_closes_parameters_as_the_close_button_does() {
+        let mut h = held_dialog();
+        assert!(crate::toolbar::shows_pressed(&h.app, "parameters.change"), "lit while open");
+        hold(&mut h, "w", "30 mm");
+        h.step(&json!({"click":{"handle":"button:parameters.change"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.params.is_none(), "the second click closes the window");
+        assert!(!crate::toolbar::shows_pressed(&h.app, "parameters.change"));
+        assert_eq!(expression(&h, "w"), "10 mm", "the held edit is dropped");
+
+        let mut h = live_dialog();
+        let undo = h.app.session.undo.len();
+        hold(&mut h, "w", "40 mm");
+        h.step(&json!({"click":{"handle":"button:parameters.change"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.params.is_none());
+        assert_eq!(expression(&h, "w"), "40 mm", "the live edit stays");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "nothing is put back");
     }
 
     #[test]
