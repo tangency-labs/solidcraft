@@ -158,3 +158,55 @@ fn unproved_or_invalid_curves_never_enter_a_break_map() {
         assert!(arc(&frame, &map, &Seg2::Arc { center, radius, start, sweep }).is_err());
     }
 }
+
+/// The rectangle occupies x=0..200, y=0..20. A cut at x=0 or x=200 leaves just
+/// its exterior vertical edge on that side, with zero retained width and area.
+#[test]
+fn exterior_edges_do_not_count_as_retained_sides_of_a_break() {
+    let frame = frame();
+    let corners = [Vec2::ZERO, Vec2::new(200.0, 0.0), Vec2::new(200.0, 20.0), Vec2::new(0.0, 20.0)];
+    for (start, end) in [(0.0, 100.0), (100.0, 200.0)] {
+        let map = BreakMap::new(-std::f64::consts::FRAC_PI_2, Vec2::X, frame.scale(), &[Band { start, end, gap_mm: 5.0 }]).unwrap();
+        let mut parts = Vec::new();
+        for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+            parts.extend(line(&frame, &map, frame.paper_map().apply(a), frame.paper_map().apply(b)).unwrap());
+        }
+        // Open-interval clipping does retain the exterior edge. Its two endpoints
+        // must not be mistaken for two transverse profile crossings.
+        assert!(parts.iter().any(|[a, b]| (a.x - b.x).abs() < 1e-8 && (a.y - b.y).abs() > 19.0));
+        let why = end_markers(&frame, &map, &parts).unwrap_err();
+        assert!(why.to_string().contains("each break line must cross"), "{start}..{end}: {why}");
+    }
+}
+
+/// Two internal cuts leave three pieces with widths 30, 60 and 30 mm. Every
+/// boundary has genuine material beside it, and holes at both ends stay exact.
+#[test]
+fn several_breaks_keep_each_positive_width_piece_and_opposite_end_holes() {
+    let frame = frame();
+    let map = BreakMap::new(
+        -std::f64::consts::FRAC_PI_2,
+        Vec2::X,
+        frame.scale(),
+        &[Band { start: 30.0, end: 70.0, gap_mm: 5.0 }, Band { start: 130.0, end: 170.0, gap_mm: 5.0 }],
+    )
+    .unwrap();
+    let corners = [Vec2::ZERO, Vec2::new(200.0, 0.0), Vec2::new(200.0, 20.0), Vec2::new(0.0, 20.0)];
+    let mut parts = Vec::new();
+    for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+        parts.extend(line(&frame, &map, frame.paper_map().apply(a), frame.paper_map().apply(b)).unwrap());
+    }
+    let markers = end_markers(&frame, &map, &parts).unwrap();
+    assert_eq!(markers.len(), 4);
+    for (marker, x) in markers.iter().zip([-60.0, -55.0, 5.0, 10.0]) {
+        near(marker[0], Vec2::new(x, 10.0));
+        near(marker[1], Vec2::new(x, 30.0));
+    }
+    for x in [15.0, 185.0] {
+        let hole = frame.seg_to_paper(&Seg2::Arc { center: Vec2::new(x, 10.0), radius: 3.0, start: 0.0, sweep: std::f64::consts::TAU });
+        let retained = arc(&frame, &map, &hole).unwrap().unwrap();
+        let Seg2::Arc { center, radius, .. } = retained else { panic!("expected a retained circle") };
+        near(center, paper_point(&frame, &map, frame.paper_map().apply(Vec2::new(x, 10.0))).unwrap().unwrap());
+        assert_eq!(radius, 3.0);
+    }
+}

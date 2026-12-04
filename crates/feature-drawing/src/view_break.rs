@@ -154,24 +154,37 @@ pub fn marker(frame: &ViewFrame, map: Option<&BreakMap>, original_plane_box: Aab
 }
 
 /// Break boundaries crossing retained strokes. Both ends of every band must meet
-/// the profile, so a band outside the part cannot silently move the whole view.
+/// the profile and continue into the retained side. A surviving exterior edge alone
+/// has no retained area and cannot stand in for a crossing.
 pub fn end_markers(frame: &ViewFrame, map: &BreakMap, parts: &[[Vec2; 2]]) -> Result<Vec<[Vec2; 2]>> {
     let normal = map.normal();
     let tangent = normal.perp();
     let by = shift(frame);
     let mut markers = Vec::new();
     for gap in map.paper_gaps() {
-        for coordinate in gap {
+        for (side, coordinate) in gap.into_iter().enumerate() {
             let mut crossings = Vec::<f64>::with_capacity(2);
-            for p in parts.iter().flatten() {
-                let local = *p - by;
-                if (local.dot(normal) - coordinate).abs() <= 1e-7 {
-                    let along = local.dot(tangent);
-                    if crossings.iter().all(|other| (along - other).abs() > 1e-9) {
-                        if crossings.len() == 2 {
-                            return Err(refused("not supported yet: a break line crosses more than two profile boundaries"));
+            for &[a, b] in parts {
+                for (p, other) in [(a, b), (b, a)] {
+                    let local = p - by;
+                    if (local.dot(normal) - coordinate).abs() <= 1e-7 {
+                        // Clipping keeps a band's boundary itself. Count an endpoint only when
+                        // its incident stroke continues into the appropriate retained half-plane:
+                        // a segment lying along an exterior cut encloses no retained material.
+                        let other = other - by;
+                        let reach = (other - local).dot(normal);
+                        let tolerance = 32.0 * f64::EPSILON * (local.length() + other.length()).max(1.0);
+                        let continues = if side == 0 { reach < -tolerance } else { reach > tolerance };
+                        if !continues {
+                            continue;
                         }
-                        crossings.push(along);
+                        let along = local.dot(tangent);
+                        if crossings.iter().all(|other| (along - other).abs() > 1e-9) {
+                            if crossings.len() == 2 {
+                                return Err(refused("not supported yet: a break line crosses more than two profile boundaries"));
+                            }
+                            crossings.push(along);
+                        }
                     }
                 }
             }
