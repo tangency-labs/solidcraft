@@ -370,6 +370,10 @@ SKILL.md has the workflow, its reference.md the command shapes and this version'
 each stage compare `measure` with them. Prefer one `batch` over many small calls. Saving, opening or exporting files waits for the user's approval in \
 the chat, and each message allows a limited number of changes. Don't use shell tools and don't write files: work through the SolidCraft \
 tools. Read a file or folder with your own read tools only when the user attached it by path; to read another, ask the user to attach it. \
+For a simple Hole whose placement is uncertain, or if the user asks to review it before applying, use execute with command `assistant.review_hole` \
+and params {target: exact body name, position: [x,y,z] on its face, diameter, depth?}. All numbers are in millimetres; omit depth for through all. \
+Call it on its own. It waits for the person to review the cut in the model or cancel. The result of an applied review is the actual Hole result; \
+do not drill it again or bypass a cancellation. Use the normal `solid.hole` for fully specified edits without review. \
 On a drawing, make section views and their section lines with `drawing.view.section`, and dimensions with \
 `drawing.dimension.add` or `drawing.dimension.from_model`, never with free sketch lines or text notes: those do not move with their \
 view, cannot be selected as section lines or dimensions, and do not update the model. If a drawing object has no command, say so \
@@ -796,12 +800,17 @@ pub enum Incoming {
         session: String,
         options: Vec<ConfigOption>,
     },
+    /// Token and context-window usage reported by the agent (`usage_update`).
+    Usage {
+        session: String,
+        usage: super::backend::Usage,
+    },
     /// A request we don't serve (file system, terminal, …): answer "method not found".
     Unsupported {
         rpc: Value,
         method: String,
     },
-    /// Anything else (mode and command lists, usage): nothing to show.
+    /// Anything else (mode and command lists): nothing to show.
     Ignored,
 }
 
@@ -938,8 +947,26 @@ fn update(u: &Value, session: &str) -> Incoming {
                 })
                 .unwrap_or_default(),
         },
+        Some("usage_update") => match usage_update(u) {
+            Some(usage) => Incoming::Usage { session: session.into(), usage },
+            None => Incoming::Ignored,
+        },
         _ => Incoming::Ignored,
     }
+}
+
+fn usage_u64(v: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_u64))
+}
+
+fn usage_update(u: &Value) -> Option<super::backend::Usage> {
+    let nested = u.get("usage");
+    let pick = |keys: &[&str]| usage_u64(u, keys).or_else(|| nested.and_then(|n| usage_u64(n, keys)));
+    let input_tokens = pick(&["inputTokens", "input_tokens", "promptTokens", "prompt_tokens", "used"]);
+    let output_tokens = pick(&["outputTokens", "output_tokens", "completionTokens", "completion_tokens"]);
+    let context_window = pick(&["contextWindow", "context_window", "size", "maxTokens", "max_tokens"]);
+    let usage = super::backend::Usage { input_tokens, output_tokens, context_window };
+    (!usage.is_empty()).then_some(usage)
 }
 
 /// The answer to a permission request: the option picked, or `None` for "cancelled".
@@ -1206,7 +1233,8 @@ mod tests {
 
     #[test]
     fn absolute_path_preserves_absolute_paths() {
-        let path = std::path::PathBuf::from("/tmp/solidcraft/control");
+        // `/tmp/...` has no drive letter, so Windows reads it as relative.
+        let path = std::env::temp_dir().join("solidcraft").join("control");
         assert_eq!(absolute_path(path.clone()), Some(path));
     }
 
@@ -1386,6 +1414,36 @@ mod tests {
         assert_eq!(config_options(&json!({})), ConfigParse::Absent);
         assert_eq!(config_options(&json!({"configOptions":null})), ConfigParse::Invalid);
         assert_eq!(config_options(&json!({"configOptions":[{"type":"select","id":"broken"}]})), ConfigParse::Invalid);
+    }
+
+    #[test]
+    fn usage_updates_parse_context_and_token_counts() {
+        let std_acp = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":12400,"size":200000}}}"#;
+        assert_eq!(
+            parse(std_acp),
+            Some(Incoming::Usage {
+                session: "s1".into(),
+                usage: super::super::backend::Usage { input_tokens: Some(12_400), output_tokens: None, context_window: Some(200_000) },
+            })
+        );
+        let detailed = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s2","update":{"sessionUpdate":"usage_update","inputTokens":3500,"outputTokens":420,"contextWindow":128000}}}"#;
+        assert_eq!(
+            parse(detailed),
+            Some(Incoming::Usage {
+                session: "s2".into(),
+                usage: super::super::backend::Usage { input_tokens: Some(3_500), output_tokens: Some(420), context_window: Some(128_000) },
+            })
+        );
+        let nested = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s3","update":{"sessionUpdate":"usage_update","usage":{"prompt_tokens":900,"completion_tokens":150},"max_tokens":64000}}}"#;
+        assert_eq!(
+            parse(nested),
+            Some(Incoming::Usage {
+                session: "s3".into(),
+                usage: super::super::backend::Usage { input_tokens: Some(900), output_tokens: Some(150), context_window: Some(64_000) },
+            })
+        );
+        let empty = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update"}}}"#;
+        assert_eq!(parse(empty), Some(Incoming::Ignored));
     }
 
     /// In a session for the adapter the chat recognises, Claude Code's read tools are on and ask

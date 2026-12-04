@@ -492,7 +492,7 @@ fn a_note_saved_before_alignments_has_its_own_choice_in_the_notes_panel() {
         }
         let widget = crate::scenario::rect_of("dialog:widget:Alignment")?.center();
         click(h, widget);
-        solidcraft_ui_registry::handle_at(&format!("dialog:Alignment:{}", solidcraft_ui_text::tr(key)))
+        solidcraft_ui_registry::handle_at(&format!("dialog:Alignment:{}", solidcraft_ui_text::tr_by_id(key)))
     };
     let ok = |h: &mut Harness| {
         let at = crate::scenario::rect_of("dialog:button::OK").expect("OK is drawn").center();
@@ -1094,12 +1094,11 @@ fn dimension_tool_dimensions_a_holes_diameter() {
     assert_eq!(read["text"], "Ø12.00", "{read}");
 }
 
-/// #21034: the curve where two corner fillets meet is neither a line nor a face-on circle, and the
-/// engine measures neither a length nor a size for it. The tool says so and picks nothing, rather
-/// than sending a length the engine refuses. A 30×20×10 box, 1:1 front view centred at (140, 180):
-/// the curve's point (0.586, 0.586, 9.414) is on paper at (125.586, 184.414).
-#[test]
-fn dimension_tool_refuses_a_curve_it_cannot_dimension_with_a_reason() {
+/// A 30×20×10 box whose front and left top edges are filleted 2 mm, so that the fillets meet at
+/// the front left corner, in a 1:1 front view centred at (140, 180), with the drawing workspace
+/// open; and its sheet. The view puts model (x, z) on paper at (125 + x, 175 + z). Where the
+/// fillets meet, the curve's point (0.586, 0.586, 9.414) is on paper at (125.586, 184.414).
+fn fillets_meeting_at_a_corner() -> (Harness, String) {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.call("ui.resize", json!({"width": 1400, "height": 900}));
@@ -1110,12 +1109,118 @@ fn dimension_tool_refuses_a_curve_it_cannot_dimension_with_a_reason() {
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     settle(&mut h);
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    (h, sheet)
+}
+
+/// #25975: the curve where two corner fillets meet is a spline in the model, drawn as many short
+/// lines. Seen along the left fillet's axis, as the front view sees it, those lines lie on that
+/// fillet's circle, centre (2, 8) in the model and (127, 183) on paper. The tool picks the curve
+/// as round, and places the radius the engine measures for it. In the model the curve is no
+/// circle, so it has no centre to measure from: the box's bottom edge, on paper at y = 175, is
+/// refused as a second pick, with the reason, and the first pick stays.
+#[test]
+fn dimension_tool_dimensions_the_radius_where_two_fillets_meet() {
+    let (mut h, sheet) = fillets_meeting_at_a_corner();
     let line = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [125.586, 184.414], "band_mm": 0.3})).unwrap();
     assert_eq!(line["line"]["source"]["kind"], "edge", "{line}");
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
     h.frames(4);
-    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 125.586, 184.414);
+    use crate::drawing_workspace::dimension::{Shape, picked_shapes};
+    let picked = picked_shapes(&h.app);
+    assert!(matches!(picked[..], [Shape::Round(c)] if c.dist(Vec2::new(127.0, 183.0)) < 1e-3), "{picked:?}");
+    click_paper(&mut h, 140.0, 175.0);
+    assert_eq!(picked_shapes(&h.app), picked, "the bottom edge is not taken");
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert!(status.contains("make no dimension together"), "{status}");
+    click_paper(&mut h, 115.0, 195.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
+    assert_eq!(read["text"], "R2.00", "{read}");
+}
+
+/// #22308's edge, picked with the tool: where a countersink meets its bore, the kernel holds the
+/// edge as a spline too, in two halves, drawn from above as short lines on the bore's circle. The
+/// tool picks the half under the click as round, about the hole's centre, and places the radius
+/// the engine measures for that arc. The edge is a circle in the model too, so its centre also
+/// measures to another edge: 15 to the box's left edge. A 60×40×10 box with a Ø4.5 hole
+/// countersunk Ø9 at (15, 20), in a 1:1 top view centred at (140, 180): the hole's centre is on
+/// paper at (125, 180), the points 45° and 225° round its Ø4.5 circle at (126.591, 181.591) and
+/// (123.409, 178.409), and the box's left edge at x = 110.
+#[test]
+fn dimension_tool_dimensions_where_a_countersink_meets_its_bore() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Box"})).unwrap();
+    let hole = json!({"position": [15, 20, 10], "diameter": 4.5, "type": "countersink", "cs_diameter": 9, "cs_angle": 90});
+    h.app.run("solid.hole", hole).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [140, 180]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 126.591, 181.591);
+    use crate::drawing_workspace::dimension::{Shape, picked_shapes};
+    let picked = picked_shapes(&h.app);
+    assert!(matches!(picked[..], [Shape::Round(c)] if c.dist(Vec2::new(125.0, 180.0)) < 1e-3), "{picked:?}");
+    click_paper(&mut h, 135.0, 190.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
+    assert_eq!(read["text"], "R2.25", "{read}");
+
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 123.409, 178.409);
+    click_paper(&mut h, 110.0, 170.0);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Round(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 118.0, 210.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["linear"].is_object(), "{read}");
+    assert!((number(&read["value"]) - 15.0).abs() < 1e-6, "{read}");
+}
+
+/// #21034: in an isometric view the same curve is no circle on paper, and the engine measures
+/// neither a length nor a size for it. The tool says so and picks nothing, rather than sending a
+/// dimension the engine refuses. The curve is found there as the stroke drawn for the edge the
+/// front view draws at (125.586, 184.414).
+#[test]
+fn dimension_tool_refuses_a_curve_it_cannot_dimension_with_a_reason() {
+    let (mut h, sheet) = fillets_meeting_at_a_corner();
+    let line = |h: &mut Harness, p: Vec2| h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [p.x, p.y], "band_mm": 0.01})).unwrap();
+    let source = line(&mut h, Vec2::new(125.586, 184.414))["line"]["source"].clone();
+    assert_eq!(source["kind"], "edge", "{source}");
+    let iso = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:1", "position_mm": [300, 180]})).unwrap()["view"]
+        .clone();
+    settle(&mut h);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let shown = solidcraft_engine::drawing_scene::as_shown(&mut h.app.session, &drawing, drawing.sheets[0].id).unwrap();
+    let middles: Vec<Vec2> = shown
+        .scene
+        .groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .filter_map(|item| match item {
+            Item::Stroke { path, .. } => match path.get(path.len() / 2) {
+                Some(Seg2::Line { a, .. }) => Some(*a),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let at = middles
+        .into_iter()
+        .find(|p| {
+            let hit = line(&mut h, *p);
+            hit["line"]["view"] == iso && hit["line"]["source"] == source
+        })
+        .expect("the isometric view draws the curve");
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    click_paper(&mut h, at.x as f32, at.y as f32);
     use crate::drawing_workspace::dimension::picked_shapes;
     assert!(picked_shapes(&h.app).is_empty(), "{:?}", picked_shapes(&h.app));
     let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
@@ -1195,7 +1300,7 @@ fn dimension_tool_refuses_an_outline_and_an_edge_saying_why() {
     click_paper(&mut h, 115.0, 180.0);
     assert!(matches!(picked_shapes(&h.app)[..], [Shape::Straight(_)]), "only the outline stays picked: {:?}", picked_shapes(&h.app));
     let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
-    assert_eq!(status, solidcraft_ui_text::tr("ui.drawing_dimension_tool.measures_nothing"));
+    assert_eq!(status, tr!("ui.drawing_dimension_tool.measures_nothing"));
     click_paper(&mut h, 100.0, 180.0);
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before + 1, "the outline alone still places its Ø");
 }
@@ -1311,7 +1416,7 @@ fn dimension_tool_enter_without_a_dimension_changes_nothing() {
     // a screen reader or Tab hands it over. Tab alone reached no button in this harness.
     h.ctx.enable_accesskit();
     h.frames(2);
-    let cancel = h.app.tr("ui.cancel").to_owned();
+    let cancel = tr!(h.app, "ui.cancel").to_owned();
     let tree = h.output.accesskit_update.as_ref().expect("an accessibility tree");
     let node = tree
         .nodes
@@ -1943,10 +2048,7 @@ fn navigation_cancels_a_view_move_before_release() {
             h.frames(2);
             assert!(h.ctx.input(|input| input.pointer.primary_down()));
             let offset = at.paper(preview) - at.paper(from);
-            let label = solidcraft_ui_text::format(
-                "ui.drawing_view_selection.offset",
-                &[("x", &format!("{:+.1}", offset.x)), ("y", &format!("{:+.1}", offset.y))],
-            );
+            let label = tr!("ui.drawing_view_selection.offset", x = &format!("{:+.1}", offset.x), y = &format!("{:+.1}", offset.y));
             assert!(texts(&h.shapes).contains(&label), "a view-move preview is painted");
             assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc.clone(), undo));
             h.app.run("view.tool", json!({"tool": tool})).unwrap();

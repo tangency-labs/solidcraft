@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use solidcore_record::Vec3;
 
 use super::CommandSpec;
-use crate::params::bad;
+use crate::params::{bad, string_list};
 use crate::schema::view_pick::{ViewPickParams, ViewPickResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -26,10 +26,11 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("view.pick", "Pick by R
     .output(output_schema_for::<ViewPickResult>)
     .params(
         "rays: [{origin: [x,y,z], dir: [x,y,z]}] (at most 1024); all?: bool (every body and point cloud each ray meets, nearest first); \
+         bodies?: [names] (only these of the shown bodies; default every shown body; a name that is no body is refused; [] meets no body; the running app takes it too); \
          clouds?: bool (pick visible point-cloud points too; default: only when cloud_radius or point_px is given), \
          cloud_radius?: mm (default 1.0, 0 disables point-cloud picks on rays) → frame: \"rays\", \
          hits: one per ray, null where it meets nothing, else for a body {pixel (the ray, echoed as the app echoes it), body, face, point, normal, depth} with edge or vertex (record index) where \
-         the ray passes through one and occurrence, occurrence_name, component for a placed part's body, or for a point cloud {pixel, body: null, face: null, cloud, cloud_name, point_index, point, depth, distance_mm}; warnings?: [string] (bodies skipped when ray casting fails on them); decided on exact geometry, the same \
+         the ray passes through one and occurrence, occurrence_name, component for a placed part's body, or for a point cloud {pixel, body: null, face: null, cloud, cloud_name, point_index, point, depth, distance_mm}; warnings?: [string] (bodies skipped when ray casting fails on them; without all, a body behind a ray's nearest hit is not tried, so its failure does not warn); decided on exact geometry, the same \
          answer headless as with the app. pixels, frame, width, height, edges, edge_px, point_px, include_ghosted: answered only by the running app",
     )];
 
@@ -69,28 +70,52 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let st = s.world_state()?;
+    // `bodies`: only these of the shown bodies, as `inspect.clearance` names them (a name or a
+    // list of names; one that is no body is refused). Absent or `null`: every shown body; an
+    // empty list names none, so the rays meet no body.
+    let only: Option<BTreeSet<String>> = if p.get("bodies").is_none_or(Value::is_null) {
+        None
+    } else {
+        let names = string_list(ID, p, "bodies")?;
+        if let Some(n) = names.iter().find(|n| st.body(n).is_none()) {
+            return Err(bad(ID, super::no_body(n, st.bodies.iter().map(|b| b.name.as_str()))));
+        }
+        Some(names.into_iter().collect())
+    };
     let occ = occurrence_map(s);
     let comps = component_names(s);
     let names: BTreeMap<u64, &str> = s.doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
-    let shown: Vec<_> = st.bodies.iter().filter(|b| s.body_visible(&b.name)).collect();
+    let shown: Vec<_> = st
+        .bodies
+        .iter()
+        .filter(|b| only.as_ref().is_none_or(|o| o.contains(&b.name)))
+        .filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
+        .collect();
     let clouds: Vec<_> = if clouds_on && cloud_radius > 0.0 { crate::view::shown_point_clouds(s).collect() } else { Vec::new() };
     let cloud_indexes: Vec<Option<solidcraft_geom::PointCloudIndex>> =
         clouds.iter().map(|c| (inputs.len() > 1 && c.len() > 512).then(|| solidcraft_geom::PointCloudIndex::new(c.points.values()))).collect();
+    // Every ray against every shown body at once, in the kernel (#24499): bodies a ray cannot meet
+    // left out by their exact boxes, a body's rays fired together, bodies side by side. When only
+    // the nearest body counts (no `all`, and no section deciding which body hides a cloud point
+    // by what it keeps), the bodies behind a ray's nearest hit are not fired at: the nearest
+    // hit, and the first body at its depth, stay those of every body.
+    let nearest = !all && (clouds.is_empty() || s.section.is_empty());
+    let bodies: Vec<&solidcraft_kernel::Body> = shown.iter().map(|b| &b.body).collect();
+    let fired = solidcraft_kernel::fire_rays_at(&bodies, &inputs.iter().map(|&(_, o, d)| (o, d)).collect::<Vec<_>>(), nearest);
     let mut warned: BTreeSet<&str> = BTreeSet::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut hits = Vec::with_capacity(inputs.len());
-    for (raw, o, d) in inputs {
+    for ((raw, o, d), answers) in inputs.into_iter().zip(fired) {
         let mut found: Vec<Value> = Vec::new();
         let mut depths: Vec<f64> = Vec::new();
         // What hides a cloud point: the nearest body crossing the section keeps. A crossing the
         // section cuts away shows nothing, so it hides nothing.
         let mut cover: Option<f64> = None;
-        for b in &shown {
-            if !b.body.ray_meets_exact_bounds(o, d) {
-                continue;
-            }
-            let hit = match b.body.fire_ray(o, d) {
-                Ok(hit) => hit,
+        // The bodies the ray meets (or that failed), in the shown bodies' order.
+        for answer in answers {
+            let Some(b) = shown.get(answer.body) else { continue };
+            let h = match answer.hit {
+                Ok(h) => h,
                 Err(e) => {
                     if warned.insert(b.name.as_str()) {
                         warnings.push(format!("body {}: {e}", b.name));
@@ -98,7 +123,6 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 }
             };
-            let Some(h) = hit else { continue };
             let mut j = json!({
                 "pixel": raw,
                 "body": b.name,
@@ -128,7 +152,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                 let shown_from = if s.section.is_empty() {
                     Some(h.depth)
                 } else {
-                    match kept_material_from(&b.body, o, d, h.depth, &s.section) {
+                    match kept_material_from(&b.body, o, d, h.depth, &s.section_cuts()) {
                         Ok(t) => t,
                         Err(e) => {
                             if warned.insert(b.name.as_str()) {
@@ -150,7 +174,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
         // The nearest cloud point no kept body stands in front of.
         let mut front_cloud: Option<(f64, Value)> = None;
         for (c, index) in clouds.iter().zip(&cloud_indexes) {
-            let Some(h) = crate::point_cloud_pick::pick_cloud_ray(c, index.as_ref(), o, d, cloud_radius, 0.0, max_depth, &s.section) else {
+            let Some(h) = crate::point_cloud_pick::pick_cloud_ray(c, index.as_ref(), o, d, cloud_radius, 0.0, max_depth, &s.section_cuts()) else {
                 continue;
             };
             let j = json!({
@@ -300,7 +324,7 @@ fn component_names(s: &Session) -> BTreeMap<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use crate::Session;
@@ -588,7 +612,7 @@ mod tests {
 
     /// Build a body at `[0..10, 0..10, 15..25]` whose portable B-rep record is structurally valid
     /// but refused by `solidcore-ops`, so `Body::fire_ray` surfaces that conversion refusal.
-    fn body_without_solidcore_form() -> solidcraft_kernel::Body {
+    pub(crate) fn body_without_solidcore_form() -> solidcraft_kernel::Body {
         use solidcore_record::Vec3;
 
         let base = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 10.0, 25.0)).unwrap();
@@ -697,5 +721,133 @@ mod tests {
         assert_eq!(r["hits"][2]["body"], "Box", "ray starting inside box must still hit exit face: {r}");
         let parsed: ViewPickResult = serde_json::from_value(r).expect("result matches schema");
         assert!(parsed.warnings.is_empty());
+    }
+
+    /// Three 10 mm boxes stacked up z (Low z 0..10, Mid 20..30, High 40..50), one beside them
+    /// (Side, x 30..40), and Tall (z 5..30, overlapping Low and Mid) whose top is Mid's: each its
+    /// own body.
+    fn stacked(s: &mut Session) {
+        for (name, corner, height) in
+            [("Low", [0, 0, 0], 10), ("Mid", [0, 0, 20], 10), ("High", [0, 0, 40], 10), ("Side", [30, 0, 0], 10), ("Tall", [0, 0, 5], 25)]
+        {
+            run(s, "solid.box", json!({"length": 10, "width": 10, "height": height, "corner": corner, "operation": "new", "body_name": name}));
+        }
+    }
+
+    /// The rays of the tests below: down and up through the stack and beside it, and across it.
+    fn grid() -> Vec<Value> {
+        let mut rays = Vec::new();
+        for x in [2.5, 7.5, 35.0, 50.0] {
+            for y in [2.5, 7.5] {
+                rays.push(json!({"origin": [x, y, 100], "dir": [0, 0, -2]}));
+                rays.push(json!({"origin": [x, y, -100], "dir": [0, 0, 1]}));
+            }
+        }
+        rays.push(json!({"origin": [-50, 5, 3], "dir": [1, 0, 0]}));
+        rays.push(json!({"origin": [-50, 5, 22], "dir": [1, 0, 0]}));
+        rays
+    }
+
+    /// #24499: `bodies` picks among the named bodies only, a name or a list of names, `null` as
+    /// left out; `[]` meets no body; a name that is no body, or an entry that is no name, is
+    /// refused.
+    #[test]
+    fn bodies_picks_only_the_named_bodies_and_refuses_an_unknown_one() {
+        let mut s = Session::default();
+        stacked(&mut s);
+        let ray = json!({"origin": [5, 5, 100], "dir": [0, 0, -1]});
+        let hit = |s: &mut Session, bodies: Value| {
+            let r = run(s, "view.pick", json!({"rays": [ray], "bodies": bodies}));
+            (r["hits"][0]["body"].clone(), r["hits"][0]["depth"].as_f64().unwrap_or(f64::NAN))
+        };
+        let (body, depth) = hit(&mut s, Value::Null);
+        assert!(body == "High" && (depth - 50.0).abs() < 1e-9, "{body} {depth}");
+        let (body, depth) = hit(&mut s, json!(["Low", "Mid"]));
+        assert!(body == "Mid" && (depth - 70.0).abs() < 1e-9, "{body} {depth}");
+        let (body, depth) = hit(&mut s, json!("Low"));
+        assert!(body == "Low" && (depth - 90.0).abs() < 1e-9, "{body} {depth}");
+        let r = run(&mut s, "view.pick", json!({"rays": [ray], "bodies": ["Low", "Mid"], "all": true}));
+        let list: Vec<&Value> = r["hits"][0].as_array().map(|l| l.iter().map(|h| &h["body"]).collect()).unwrap_or_default();
+        assert_eq!(list, [&json!("Mid"), &json!("Low")], "{r}");
+        assert_eq!(run(&mut s, "view.pick", json!({"rays": [ray], "bodies": []}))["hits"][0], Value::Null);
+        assert_eq!(run(&mut s, "view.pick", json!({"rays": [ray], "bodies": [], "all": true}))["hits"][0], json!([]));
+        assert_eq!(run(&mut s, "view.pick", json!({"rays": [ray], "bodies": ["Side"]}))["hits"][0], Value::Null);
+        let refused = |s: &mut Session, bodies: Value| {
+            s.execute("view.pick", &json!({"rays": [ray], "bodies": bodies})).err().map(|e| e.to_string()).unwrap_or_default()
+        };
+        assert!(refused(&mut s, json!(["Low", "Nope"])).contains("no body `Nope`"));
+        assert!(refused(&mut s, json!(["Low", 1])).contains("`bodies` must list names"));
+        assert!(refused(&mut s, json!(5)).contains("`bodies` must be a list of names"));
+    }
+
+    /// #24499: the rays of one call are fired together and side by side; each answer is the one
+    /// the ray gets alone, in order, with and without `all`, and the same call answers the same
+    /// again.
+    #[test]
+    fn rays_together_answer_as_each_ray_alone() {
+        let mut s = Session::default();
+        stacked(&mut s);
+        let rays = grid();
+        for all in [false, true] {
+            let together = run(&mut s, "view.pick", json!({"rays": rays, "all": all}));
+            assert!(together.get("warnings").is_none(), "{together}");
+            assert_eq!(together["hits"].as_array().map(Vec::len), Some(rays.len()), "{together}");
+            for (i, ray) in rays.iter().enumerate() {
+                let alone = run(&mut s, "view.pick", json!({"rays": [ray], "all": all}));
+                assert_eq!(together["hits"][i], alone["hits"][0], "all: {all}, ray {i} {ray}");
+            }
+            assert_eq!(run(&mut s, "view.pick", json!({"rays": rays, "all": all})), together, "all: {all}");
+        }
+        // Some rays meet bodies and some meet none.
+        let r = run(&mut s, "view.pick", json!({"rays": rays}));
+        let hits = r["hits"].as_array().cloned().unwrap_or_default();
+        assert!(hits.iter().any(Value::is_null) && hits.iter().any(|h| h["body"].is_string()), "{r}");
+    }
+
+    /// #24499: the nearest hit is the first of every body's hits, each body's hit is the one it
+    /// gives picked alone (`bodies`), and at a tie (Mid's and Tall's tops) the first body shown
+    /// answers, as when every body was fired at.
+    #[test]
+    fn the_nearest_hit_is_the_first_of_every_bodys_hits() {
+        let mut s = Session::default();
+        stacked(&mut s);
+        let names: Vec<String> = s.world_state().map(|w| w.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default();
+        assert_eq!(names.len(), 5, "{names:?}");
+        for ray in grid() {
+            let every = run(&mut s, "view.pick", json!({"rays": [ray], "all": true}))["hits"][0].clone();
+            let nearest = run(&mut s, "view.pick", json!({"rays": [ray]}))["hits"][0].clone();
+            let mut brute: Vec<Value> = names
+                .iter()
+                .map(|n| run(&mut s, "view.pick", json!({"rays": [ray], "bodies": [n]}))["hits"][0].clone())
+                .filter(|h| !h.is_null())
+                .collect();
+            // Stable: bodies at one depth stay in the order shown, as `all` lists them.
+            brute.sort_by(|a, b| a["depth"].as_f64().unwrap_or(f64::NAN).total_cmp(&b["depth"].as_f64().unwrap_or(f64::NAN)));
+            assert_eq!(every, Value::Array(brute.clone()), "{ray}");
+            assert_eq!(nearest, brute.first().cloned().unwrap_or(Value::Null), "{ray}");
+        }
+        // Straight down from between High and Mid: Mid's and Tall's tops at one depth, then Low's.
+        let r = run(&mut s, "view.pick", json!({"rays": [{"origin": [2.5, 2.5, 35], "dir": [0, 0, -1]}], "all": true}));
+        let bodies: Vec<&Value> = r["hits"][0].as_array().map(|l| l.iter().map(|h| &h["body"]).collect()).unwrap_or_default();
+        assert_eq!(bodies.len(), 3, "{r}");
+        assert!((r["hits"][0][0]["depth"].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
+    }
+
+    /// #24499: nothing of a pick is kept past an edit: a body made taller is met higher up.
+    #[test]
+    fn a_pick_after_an_edit_meets_the_edited_body() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "name": "Block", "body_name": "Block"}));
+        let ray = json!({"origin": [5, 5, 100], "dir": [0, 0, -1]});
+        let depth = |s: &mut Session| {
+            let r = run(s, "view.pick", json!({"rays": [ray, ray], "bodies": ["Block"]}));
+            assert_eq!(r["hits"][0], r["hits"][1], "{r}");
+            r["hits"][0]["depth"].as_f64().unwrap_or(f64::NAN)
+        };
+        assert!((depth(&mut s) - 90.0).abs() < 1e-9);
+        run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": 30}}));
+        assert!((depth(&mut s) - 70.0).abs() < 1e-9);
+        run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": 5}}));
+        assert!((depth(&mut s) - 95.0).abs() < 1e-9);
     }
 }

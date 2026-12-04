@@ -99,6 +99,37 @@ fn view_back(v: k::View) -> View {
     }
 }
 
+/// A coplanar strip in which a straight silhouette is suppressed.
+#[derive(Clone)]
+pub struct SilhouetteClip(k::SilhouetteClip);
+
+impl SilhouetteClip {
+    /// The strip spans from `start` to `end` along its base and across sorted disjoint
+    /// `heights` along `up`. The two directions must be perpendicular.
+    #[must_use]
+    pub fn new(
+        start: Vec3,
+        end: Vec3,
+        up: Vec3,
+        heights: Vec<[f64; 2]>,
+        tolerance: f64,
+    ) -> Option<Self> {
+        k::SilhouetteClip::new(vec3(start), vec3(end), vec3(up), heights, tolerance).map(Self)
+    }
+
+    /// Keep the parts of a line's sorted, disjoint parameter ranges that fall outside the
+    /// strip. Parameters run from 0 at `a` to 1 at `b`, with all ranges inside [0, 1].
+    #[must_use]
+    pub fn remaining(&self, a: Vec3, b: Vec3, ranges: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+        self.0.remaining(vec3(a), vec3(b), ranges)
+    }
+}
+
+/// Apply the clips before tracing and resolving coincident hidden lines.
+pub fn clip_silhouettes(prepared: &mut Prepared, clips: &[SilhouetteClip]) {
+    prepared.clip_silhouettes(clips.iter().map(|clip| clip.0.clone()));
+}
+
 /// One placed body: `world = rotation * local + translation`, rotation columns given.
 #[derive(Clone, Copy, Debug)]
 pub struct Placement {
@@ -301,6 +332,20 @@ pub fn prepare_cancellable(
 ) -> Result<Prepared, HlrError> {
     crate::record_check::validate(b).map_err(|_| HlrError::Invalid("portable B-rep"))?;
     k::prepare_cancellable(&kernel_body(b, cancel)?, opts, cancel)
+}
+
+/// [`prepare_cancellable`], or `None` for a freeform face `opts` leaves out
+/// ([`k::prepare_unless_freeform`]).
+///
+/// # Errors
+/// As [`prepare_cancellable`].
+pub fn prepare_unless_freeform(
+    b: &Brep,
+    opts: &Options,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<Prepared>, HlrError> {
+    crate::record_check::validate(b).map_err(|_| HlrError::Invalid("portable B-rep"))?;
+    k::prepare_unless_freeform(&kernel_body(b, cancel)?, opts, cancel)
 }
 
 /// The hidden-line drawing of the scene `scene` of the bodies `defs` in `view`, on the calling

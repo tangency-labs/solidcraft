@@ -1,4 +1,4 @@
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::*;
 use crate::drawing::dimension::{DimensionKind, ModelEdge, ModelFace, ModelPoint, Silhouette};
@@ -16,6 +16,7 @@ fn design() -> Document {
             height: "10".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         };
         assert_eq!(doc.add_feature(kind, None).unwrap(), i + 1);
     }
@@ -32,7 +33,14 @@ fn face(name: &str) -> ModelFace {
 }
 
 fn corner(edges: &[&str]) -> ModelPoint {
-    ModelPoint { body: "Body1".into(), origin_feature: 1, edges: edges.iter().map(|e| e.to_string()).collect(), centre: false, path: Vec::new() }
+    ModelPoint {
+        body: "Body1".into(),
+        origin_feature: 1,
+        edges: edges.iter().map(|e| e.to_string()).collect(),
+        centre: false,
+        end_of_first: None,
+        path: Vec::new(),
+    }
 }
 
 /// The feature an edge, a face or a corner by these names covers.

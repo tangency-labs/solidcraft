@@ -66,7 +66,7 @@ pub(super) fn command(app: &mut SolveApp, ctx: &egui::Context, id: &'static str,
         // The worker owns this permit. Editor cancellation may discard its
         // receiver, but cannot release capacity or trigger another scratch copy.
         let Some(permit) = permit(app) else {
-            app.set_status(app.tr("forms.prototype.command_worker_busy").to_owned(), true);
+            app.set_status(tr!(app, "forms.prototype.command_worker_busy").to_owned(), true);
             return;
         };
         let revision = form.revision;
@@ -139,7 +139,7 @@ pub(super) fn tick(app: &mut SolveApp) {
         .is_some_and(|f| f.revision == pending.revision && f.cage == pending.cage && f.editing_feature == pending.feature);
     app.forms_prototype.pending = None;
     if !current {
-        app.set_status(app.tr("forms.prototype.changed_during_fit").to_owned(), true);
+        app.set_status(tr!(app, "forms.prototype.changed_during_fit").to_owned(), true);
         return;
     }
     let result = result.and_then(|prepared| app.session.accept_commands(prepared).map_err(|e| e.to_string()));
@@ -209,7 +209,7 @@ mod tests {
             assert!(app.forms_prototype.pending.is_none());
             assert_eq!(
                 app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)),
-                Some((app.tr("forms.prototype.command_worker_busy"), true))
+                Some((tr!(app, "forms.prototype.command_worker_busy"), true))
             );
             assert_eq!(solidcraft_engine::recovery::capture_bytes(&app.session).unwrap(), before);
             assert_eq!(app.forms_prototype.elements, elements);
