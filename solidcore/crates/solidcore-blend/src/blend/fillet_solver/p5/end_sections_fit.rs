@@ -543,7 +543,8 @@ fn fold_factors_beyond(
 impl FilletSolver {
     /// The fork's `SmFilletSolver::EndSectionsFitTheirFaces` (tangency-labs/smlib
     /// `a307480`): whether the fillet's end section at each Nx1 end lies on the end
-    /// face (`false` when it runs off it).
+    /// face (`false` when it runs off it). A convex planar end that runs past a
+    /// second blend's corner also returns that vertex and the common rail face.
     ///
     /// At a vertex of three edges where only this edge is filleted (an Nx1 corner) the
     /// fillet ends on the third face E, the end face: its end section is where the
@@ -571,8 +572,9 @@ impl FilletSolver {
         target: &mut Brep,
         fillets: &mut FilletBrep,
         context: &mut impl RailClassificationContext,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<(VertexId, FaceId)>)> {
         let mut fit = true;
+        let mut past_corner = None;
         let fil_eu = solver.solver().edgeuse(0)?.ok_or_else(|| {
             SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
         })?;
@@ -588,7 +590,7 @@ impl FilletSolver {
         // the fillet as it does any other (not the fork's, whose `IsConcaveEdge` fails there,
         // and the fillet with it).
         if !edge_bounds_material(target, fil_edge)? {
-            return Ok(true);
+            return Ok((true, None));
         }
         let concave = is_concave_edge(k, target, fil_edge)?;
         let approx_tol = solver.solver().this_approx_tol_3d();
@@ -833,6 +835,12 @@ impl FilletSolver {
                                         tangency_tol,
                                     )? {
                                         fit = false;
+                                        if end_normal.is_some()
+                                            && convex_off_face
+                                            && context.corner_of_vertex(far)?.is_some()
+                                        {
+                                            past_corner = Some((far, face));
+                                        }
                                         break;
                                     }
                                 }
@@ -957,6 +965,6 @@ impl FilletSolver {
                 }
             }
         }
-        Ok(fit)
+        Ok((fit, past_corner))
     }
 }

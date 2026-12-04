@@ -7275,10 +7275,12 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
     fn geometry_end_sections_fit(
         &mut self,
         k: &mut Kernel,
-        solver: FilletObject,
+        object: FilletObject,
         executive: &FilletExecutive<FilletObject>,
-    ) -> Result<bool> {
-        let FilletObject::Solver(id) = solver else {
+    ) -> Result<(bool, Option<FilletObject>)> {
+        use crate::topology::{edge, vertex};
+
+        let FilletObject::Solver(id) = object else {
             return Err(invalid("object is not a solver"));
         };
         let solver = self
@@ -7290,13 +7292,31 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             corners: &mut self.corners,
             executive,
         };
-        FilletSolver::end_sections_fit_their_faces_with_ops(
+        let (fit, past_corner) = FilletSolver::end_sections_fit_their_faces_with_ops(
             live_solver_ops(solver),
             k,
             self.target,
             &mut self.pseudo,
             &mut context,
-        )
+        )?;
+        let Some((at, support)) = past_corner.filter(|_| executive.overflow_first) else {
+            return Ok((fit, None));
+        };
+        let incident = vertex::edges(self.target, at, None)?;
+        let mut partner = None;
+        for &other in executive.solvers.iter().filter(|&&other| other != object) {
+            let candidate = self.geometry_edge(other)?;
+            let FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e)) = candidate else {
+                continue;
+            };
+            if incident.contains(&e)
+                && edge::faces(self.target, e, None)?.contains(&support)
+                && partner.replace(candidate).is_some()
+            {
+                return Ok((fit, None));
+            }
+        }
+        Ok((fit, partner))
     }
     fn geometry_blend_adds_material(
         &mut self,

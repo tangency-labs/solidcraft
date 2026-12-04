@@ -175,8 +175,9 @@ fn check_pair_at_the_step(r: f64, expected_counts: [usize; 3]) {
     let v = volume(&b);
     assert!((v - want).abs() <= 1e-9 * want, "r {r}: {v} against {want}");
     assert_eq!(b.counts().unwrap(), expected_counts);
+    // The record pairs the material and exterior uses of the same shell.
+    assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
     let brep = b.kernel();
-    assert_eq!(brep.shells().len(), 1);
     let rounds = brep
         .faces()
         .ids()
