@@ -340,11 +340,6 @@ pub(crate) fn section(ui: &mut egui::Ui, app: &SolveApp) -> Option<Action> {
     st.filter = next_filter(&st.filter, &app.session.selection);
 
     let total = ss.sketch.constraints.len();
-    // A sketch with no constraints has nothing to list; the section stays out of the palette
-    // (and out of its height) until the first one is made.
-    if total == 0 {
-        return None;
-    }
     let hidden = ss.sketch.constraints.iter().filter(|c| c.suppressed).count();
     let count = match (total, hidden) {
         (1, 0) => tr!("sketch.constraint_list.count_one").to_string(),
@@ -353,9 +348,10 @@ pub(crate) fn section(ui: &mut egui::Ui, app: &SolveApp) -> Option<Action> {
         (n, h) => tr!("sketch.constraint_list.count_suppressed", count = &n.to_string(), suppressed = &h.to_string()).to_string(),
     };
     let mut action = None;
-    crate::ui_kit::section_count(ui, "constraints", tr!("sketch.constraint_list.title"), false, Some(total), |ui| {
-        // The header badge is only the number, so the title stays whole at the palette's default
-        // width; the wording ("6 constraints, 1 suppressed") sits on its own line below it.
+    crate::ui_kit::editor_section(ui, "constraints", tr!("sketch.constraint_list.title"), false, |ui| {
+        // The dense heading carries only the title, so it stays whole at the palette's default
+        // width and the section adds as little height as a folded one can; the wording
+        // ("6 constraints, 1 suppressed") sits on the first line of the open section.
         ui.label(egui::RichText::new(count.as_str()).color(Tokens::get().form_dim));
         if crate::ui_kit::checkbox_row(ui, "constraint_list_selected_only", tr!("sketch.constraint_list.selected_only"), st.only) {
             st.only = !st.only;
