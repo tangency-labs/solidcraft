@@ -5375,6 +5375,12 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         self.ops.radius_parameter(point)
     }
 
+    fn rail_base_surface(&self, rail: usize) -> Option<&Surface> {
+        offset_surface(&*self.ops, rail)
+            .ok()
+            .map(OffsetSurface::base_surface)
+    }
+
     /// `GetSurface(rail)->Evaluate1stDerivatives(uv, TRUE, TRUE, ..)` on the solver's
     /// own offset surface (a base extension the evaluation makes is kept, as
     /// upstream's `const` evaluators store it), as `ComputeSurfaceValues` evaluates it.

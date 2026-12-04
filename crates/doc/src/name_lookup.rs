@@ -2357,6 +2357,29 @@ pub(crate) fn body_has_face_named(b: &ModelBody, name: &str) -> bool {
     body_has_exact_face_named(b, name) || unique_resuffixed_on_body(&naming::names(b), name).is_some()
 }
 
+/// Whether a stored face name `name` targets only the specific split/fold piece(s) in `named`
+/// (not every piece sharing the face stem): either `name` itself carries a piece role
+/// (`names_split_piece`), or `name` is a legacy linked-piece synonym on a face whose current name
+/// carries a piece role (for assemblies saved before linked split/fold piece roles kept their
+/// prefix).
+pub fn is_split_piece_match(b: &ModelBody, name: &str, named: &[usize]) -> bool {
+    if crate::history_names::names_split_piece(name) {
+        return true;
+    }
+    if named.is_empty() {
+        return false;
+    }
+    let (core, _) = crate::history_names::instance_suffix(name);
+    if crate::piece_names::piece_parts(core).is_none() {
+        return false;
+    }
+    let names = naming::names(b);
+    named.iter().all(|&i| {
+        names.faces.get(i).is_some_and(|live| crate::history_names::names_split_piece(live))
+            && names.info.get(i).is_some_and(|info| info.synonyms.iter().any(|s| s == name))
+    })
+}
+
 /// The faces of a body that are the stored name's face or pieces of it (by stem). A name saved
 /// before format 14 has none.
 pub fn faces_with_stem(b: &ModelBody, name: &str) -> Vec<usize> {
