@@ -1723,10 +1723,11 @@ for each segment (up to the 4 million segments allowed). The three views of the 
 
 Most of the rest is meshing the bodies, 4.5 to 5.2 s, once for the views that follow. On the design
 of 104 bodies above, its four standard views take as long as before (3 runs each, alternating:
-2.09 to 2.67 s on main 3c0f5c97f2, 2.04 to 2.30 s with the change), and the sheet it exports as SVG
+2.21 to 2.50 s on main 3c0f5c97f2, 2.01 to 2.33 s with the change), and the sheet it exports as SVG
 draws the same lines: each straight line of it covers the same length in both, to 0.001 mm. A line
 two bodies' edges both lie on can be drawn by the other body's edge, in more pieces, because where
 lines lie on each other the mesh projection gave a stretch to the body with the nearest piece,
-hidden ones included.
+hidden ones included. For the same reason a view without hidden lines reports fewer
+`covered_pieces`: a hidden piece under a visible one no longer counts.
 
 Apple M2 Max, `profiling` builds, display on.
