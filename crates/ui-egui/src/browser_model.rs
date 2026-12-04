@@ -19,6 +19,10 @@ use crate::ui_kit::Status;
 thread_local! {
     /// How often a model looked through the design's history for [`Places`] (the tests count it).
     pub(super) static PLACES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A gate the next placement-naming worker started from this thread waits on before it walks:
+    /// a test holds it to see the frame return while the walk is still running, then opens it.
+    pub(super) static BODY_PATHS_GATE: std::cell::RefCell<Option<std::sync::mpsc::Receiver<()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Placements and bodies a design may hold and still have its placements named in the frame
@@ -305,7 +309,13 @@ impl Model {
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = ctx.cloned();
             let (worker_doc, worker_state) = (doc.clone(), state.clone());
+            #[cfg(test)]
+            let gate = BODY_PATHS_GATE.with(|gate| gate.borrow_mut().take());
             let spawned = std::thread::Builder::new().name("browser-body-paths".into()).spawn(move || {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.recv();
+                }
                 let paths = Arc::new(solidcraft_engine::occurrences::body_paths(&worker_doc, &worker_state));
                 if tx.send(paths).is_ok()
                     && let Some(ctx) = ctx

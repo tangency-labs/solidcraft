@@ -829,6 +829,113 @@ fn a_set_edit_is_counted_before_any_target_is_looked_up() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// A hole whose rims are two half circles each, with no seam edge in the file
+/// (`tests/step-regressions/block_hole_two_half_arc_rims.step`, and `..._reversed.step`, whose top
+/// rim runs the other way round so that both its halves start at x = 25). Import gives the wall a
+/// seam at x = 35, so the rim vertex there has three edges; the one at x = 25 has only its two half
+/// circles, which meet at both vertices, so their names alone find two corners. Picked as a point,
+/// the vertex at 25 is saved with which end of its first edge it is, whichever way the edges run,
+/// and both read as they are: 25 and 35 from the block's left side. A corner that its edges find
+/// alone (the vertex at 35, the block's corner) saves no end.
+#[test]
+fn a_corner_where_two_half_circles_meet_at_both_ends_reads_the_end_picked() {
+    let files = [
+        ("forward", include_str!("../../../../tests/step-regressions/block_hole_two_half_arc_rims.step")),
+        ("reversed", include_str!("../../../../tests/step-regressions/block_hole_two_half_arc_rims_reversed.step")),
+    ];
+    for (which, text) in files {
+        let dir = std::env::temp_dir().join(format!("solidcraft-half-arcs-{which}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = dir.join("block.step");
+        std::fs::write(&step, text).unwrap();
+        let mut s = Session::default();
+        let ins = run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
+        let import = ins["feature"].as_u64().unwrap();
+        s.model.result(import).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut s, view) = drawn_from_the_front(s);
+        let set = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [[25, 20, 20], [35, 20, 20]], "direction": "horizontal"}}));
+        let texts: Vec<&str> = set["members"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str()).collect();
+        assert_eq!((set["status"].as_str(), texts), (Some("ok"), vec!["25.00", "35.00"]), "{which}: {set}");
+        let ordinate = &set["record"]["kind"]["ordinate"];
+        let (near, far) = (&ordinate["targets"][0], &ordinate["targets"][1]);
+        let edges = |t: &Value| t["edges"].as_array().map_or(0, Vec::len);
+        let end = near["end_of_first"].as_str();
+        assert_eq!(edges(near), 2, "{which}: {set}");
+        assert!(matches!(end, Some("start" | "end")), "{which}: {set}");
+        assert_eq!((edges(far), far.get("end_of_first")), (3, None), "{which}: {set}");
+        assert!(ordinate["origin"].get("end_of_first").is_none(), "{which}: {set}");
+        let again = run(&mut s, INSPECT, json!({"dimension": set["dimension"]}));
+        assert_eq!(again["status"].as_str(), Some("ok"), "{which}: {again}");
+    }
+}
+
+/// A block whose top-back-right vertex is written 0.0005 mm off the corner (40, 30, 20) on each axis
+/// (`tests/step-regressions/block_vertex_off_its_edges.step`): each of its three edges then ends
+/// 0.0005 mm from the corner along a different axis. A corner picked at any of those exact ends, or
+/// at the corner itself, is the vertex they all use, and reads its distance from the block's left
+/// side: 40, to within the vertex's offset. A point nowhere near a vertex is still refused.
+#[test]
+fn a_corner_is_found_at_any_exact_end_of_its_edges_when_the_vertex_sits_off_them() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-vertex-off-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step = dir.join("block.step");
+    std::fs::write(&step, include_str!("../../../../tests/step-regressions/block_vertex_off_its_edges.step")).unwrap();
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
+    let import = ins["feature"].as_u64().unwrap();
+    s.model.result(import).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut s, view) = drawn_from_the_front(s);
+    for at in [[40.0005, 30.0, 20.0], [40.0, 30.0005, 20.0], [40.0, 30.0, 20.0005], [40.0, 30.0, 20.0]] {
+        let set = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [at], "direction": "horizontal"}}));
+        assert_eq!(set["status"].as_str(), Some("ok"), "{at:?}: {set}");
+        let value = set["members"][0]["value"].as_f64().unwrap();
+        assert!((value - 40.0).abs() <= 1e-3, "{at:?} reads {value}: {set}");
+        assert_eq!(set["record"]["kind"]["ordinate"]["targets"][0]["edges"].as_array().map(Vec::len), Some(3), "{at:?}: {set}");
+    }
+    let nowhere = refused(
+        &mut s,
+        json!({"view": ids::encode(view), "kind": {"ordinate": {"origin": [0, 0, 20], "targets": [[40.01, 30.0, 20.0]], "direction": "horizontal"}}}),
+    );
+    assert!(nowhere.contains("no corner at"), "{nowhere}");
+}
+
+/// The same imported block, with a separate 8 x 9 x 7 box whose corner sits 0.0005 mm beyond the
+/// block's displaced vertex, inside that vertex's tolerance but not at any exact end of the
+/// block's edges. The box's own corner is at the point picked, so the box is picked there, and a
+/// length between its two front corners reads its 8 mm; the block's corner still reads 40.
+#[test]
+fn an_exact_corner_of_another_body_inside_an_imported_vertex_tolerance_is_that_bodys() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-vertex-near-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step = dir.join("block.step");
+    std::fs::write(&step, include_str!("../../../../tests/step-regressions/block_vertex_off_its_edges.step")).unwrap();
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
+    let import = ins["feature"].as_u64().unwrap();
+    s.model.result(import).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = [40.001, 30.0005, 20.0005];
+    {
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        let near = (0..body.vertex_count())
+            .filter_map(|v| Some((body.vertex_point(v)?.dist(Vec3::from(p)), body.vertex_tolerance(v)?)))
+            .find(|(d, _)| *d < 1e-3)
+            .unwrap();
+        assert!(near.0 < near.1, "the box's corner should lie inside the vertex's tolerance: {near:?}");
+    }
+    run(&mut s, "solid.box", json!({"length": 8, "width": 9, "height": 7, "corner": p, "operation": "new", "body_name": "Nearby"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let length = add(&mut s, view, json!({"linear": {"a": p, "b": [48.001, 30.0005, 20.0005], "direction": "horizontal"}}));
+    reads(&length, 8.0, "8.00");
+    assert_eq!(length["record"]["kind"]["linear"]["a"]["body"].as_str(), Some("Nearby"), "{length}");
+    let block = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [[40.0, 30.0, 20.0]], "direction": "horizontal"}}));
+    let value = block["members"][0]["value"].as_f64().unwrap();
+    assert!((value - 40.0).abs() <= 1e-3, "the block's corner reads {value}: {block}");
+}
+
 /// An ordinate set from the box's bottom front corner to the box's top corner over it and holes at
 /// x = 10, 30 and 60 (z = 15), read horizontally: 0, 10, 30 and 60, in target order, its value the
 /// farthest, below the box as a chain from the origin to its last target would be. A target in line with its origin reads 0, as the origin shows. It follows a model
@@ -1896,8 +2003,14 @@ fn an_edge_whose_name_is_past_512_bytes_is_dimensioned_and_found_again_after_reo
 #[test]
 fn each_slot_reaches_its_own_reference() {
     let edge = |name: &str| ModelEdge { body: "Box".into(), origin_feature: 1, name: format!("edge {name}"), path: Vec::new() };
-    let point =
-        |name: &str| ModelPoint { body: "Box".into(), origin_feature: 1, edges: vec![format!("corner {name}")], centre: false, path: Vec::new() };
+    let point = |name: &str| ModelPoint {
+        body: "Box".into(),
+        origin_feature: 1,
+        edges: vec![format!("corner {name}")],
+        centre: false,
+        end_of_first: None,
+        path: Vec::new(),
+    };
     let face = |name: &str| ModelFace { body: "Box".into(), origin_feature: 1, name: format!("face {name}"), path: Vec::new() };
     let side = |name: &str| Silhouette { face: face(name), side: solidcraft_doc::drawing::measure::SilhouetteSide::Far };
     let (direction, reading) = (LinearDirection::Aligned, Reading::Projected);

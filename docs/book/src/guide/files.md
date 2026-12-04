@@ -262,6 +262,21 @@ Closed meshes can be rebuilt as solids with the `mesh.convert` command (command 
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and
 cylindrical faces, any other closed mesh as the faceted solid its triangles describe.
 
+Its **Method** list chooses how the faces are found. **Standard**, the default, is the rule above.
+**Reconstruct** (`method: "reconstruct"`) paints the mesh into faces and fits each one a plane,
+cylinder, cone, sphere or torus, then rebuilds the solid on those surfaces, meeting along their
+intersections. A fitted face holds its vertices within the tolerance (kept between 1e-5 and 1e-2
+of the mesh's diagonal). A face whose fit is only doubtful is kept too: its vertices may lie up to
+1e-3 of the diagonal from its surface, or twice the tolerance when that is more. A face stays the
+mesh's planar facets when no primitive holds it, or when its neighbours' surfaces do not meet
+near the mesh; the feature's warning counts the facets of both kinds. It rebuilds one closed
+body; a mesh of several separate bodies is refused. The painting and fitting come from
+[untessellator-rs](https://github.com/romanjumper/untessellator-rs) (`crates/feature-mesh-fit/src/untessellator`).
+
+**Repair mesh first** (`repair: true`) repairs the mesh, without moving it, before either method
+runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
+the repair cannot close is refused, naming the edges left.
+
 To convert a standalone STL file without adding it to the open design, use
 `file.stl_to_step` with `input` and `output` paths. It imports the STL into a temporary design,
 converts each mesh body using the same rules as `mesh.convert`, then writes a STEP solid.
@@ -475,7 +490,8 @@ With `{part_number}_rev{revision}`, a design with part number RV-102 and revisio
 `Bracket-Base.stl`. Characters that file names cannot hold (`/ \ : * ? " < > |`) become `_`. A
 name that Windows keeps for a device, such as `CON` or `NUL`, gets a `_` in front. A long name is
 cut to 200 characters and 240 bytes, so it fits with its extension. Left empty, File → Export
-offers the design's name, and Save As Mesh and a body's Export… offer the body's name. The control
+offers the design's name, and Save As Mesh and a body's Export… offer the body's name; when what
+is exported is exactly the bodies of one browser group, they offer the group's name. The control
 channel sets it with `ui.prefs {"export_name": "{design}-{body}"}`.
 
 **Preferences → Design → Send to Slicer file name** names the file that **Send to Slicer** writes,
