@@ -165,6 +165,15 @@ pub fn authored_large_glass_benchmark_host() -> Result<ImageHost> {
     }))
 }
 
+/// One closed polished shell at a bounded wider placement; qualification only.
+#[doc(hidden)]
+pub fn extended_optical_placement_benchmark_host() -> Result<ImageHost> {
+    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    ImageHost::with_executor(Arc::new(Executor {
+        gpu, caustic: None, workload: Workload::ExtendedOpticalPlacement, brush: Vec::new(), layout: None,
+    }))
+}
+
 /// One certified closed mesh carrying polished C/d/F band dispersion.
 #[doc(hidden)]
 pub fn dispersive_closed_mesh_benchmark_host() -> Result<ImageHost> {
@@ -349,6 +358,7 @@ enum Workload {
     DisjointPolishedGlass,
     ManyPolishedOptics,
     AuthoredLargeOpticalMesh,
+    ExtendedOpticalPlacement,
     CompatibilityShadows,
     MixedAuthoredGlass,
     MixedAuthoredQuality,
@@ -359,7 +369,7 @@ impl Workload {
         match self {
             Self::Standard => LIMIT_TRIANGLES,
             Self::ManyPolishedOptics => 8192,
-            Self::AuthoredLargeOpticalMesh => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
+            Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
             Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
             Self::LargeAtlas => ATLAS_BENCHMARK_TRIANGLES,
             Self::Combined => COMBINED_BENCHMARK_TRIANGLES,
@@ -380,7 +390,7 @@ impl Workload {
         match self {
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => textured::AtlasPolicy::ExtendedAuthored,
             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
-            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
+            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
         }
     }
 
@@ -786,6 +796,7 @@ struct OpticalVolume {
     mesh: bool,
     straight_shadow: bool,
     authored_large: bool,
+    extended_placement: bool,
 }
 // Keep in lockstep with the WGSL uniform array and six reserved hit IDs per slot.
 const NORMAL_OPTICAL_VOLUME_CAP: usize = 4;
@@ -839,7 +850,8 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
 
     let n = b.mesh.triangles.len();
     let authored_large = workload == Workload::AuthoredLargeOpticalMesh;
-    let mesh_cap = if authored_large { closed_mesh::AUDIT_MAX_FACES }
+    let extended_placement = workload == Workload::ExtendedOpticalPlacement;
+    let mesh_cap = if authored_large || extended_placement { closed_mesh::AUDIT_MAX_FACES }
         else if workload.wide_glass() { closed_mesh::LARGE_FACES } else { closed_mesh::MAX_FACES };
     let mesh = (13..=mesh_cap).contains(&n);
     if !mesh && !matches!(n, 8 | 12) {
@@ -850,16 +862,16 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         return Err(scene_error("Penumbra closed mesh currently requires polished nondispersive glass"));
     }
     if request.transparent_background
-        || request.camera.fov <= 0.0
+        || (request.camera.fov <= 0.0 && !extended_placement)
         || o.lens.is_some()
         || o.max_depth < 3
         || dielectric.thin_wall_thickness_mm().is_some()
-        || (dielectric.shadow_transmission() && (!matches!(workload,Workload::CompatibilityShadows | Workload::ManyPolishedOptics | Workload::AuthoredLargeOpticalMesh) || !mesh))
+        || (dielectric.shadow_transmission() && (!matches!(workload,Workload::CompatibilityShadows | Workload::ManyPolishedOptics | Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement) || !mesh))
         || dielectric.subsurface().is_some()
         || b.faces.iter().any(|f| f.transmission != Some(dielectric) || f.surface.is_none_or(|fs| !valid_surface(fs) || fs.dielectric_ior() != ior))
     {
         return Err(scene_error(
-            "Penumbra glass requires a certified boundary, pinhole perspective, 3+ bounces and opaque output; no volume scattering or straight transparent shadows",
+            "Penumbra glass requires a certified boundary, supported camera, 3+ bounces and opaque output; no volume scattering or unqualified straight transparent shadows",
         ));
     }
     let bounds = b.mesh.bounds();
@@ -896,6 +908,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         mesh,
         straight_shadow: dielectric.shadow_transmission(),
         authored_large,
+        extended_placement,
     })
 }
 /// A rare F32 cross product can become zero by subtracting two long
@@ -1018,7 +1031,9 @@ fn lower_scene_profile(
         if let Some(glass) = glass_here {
             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
             if glass.mesh {
-                let plane_ids = if glass.authored_large {
+                let plane_ids = if glass.extended_placement {
+                    closed_mesh::certify_extended_placement(&vertices,glass.eye,glass.lo,glass.hi,cancel)?
+                } else if glass.authored_large {
                     closed_mesh::certify_authored_large_mesh(&vertices,glass.eye,glass.lo,glass.hi,cancel)?
                 } else if vertices.len() > closed_mesh::MAX_FACES {
                     closed_mesh::certify_large(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
@@ -1115,6 +1130,21 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
     };
     Ok((Studio { environment: s.environment.map(|v| v as f32), lights, glossy_direct_mis: true }, direction, rgb))
 }
+/// The packed orthographic origin rectangle, including every subpixel and
+/// tile, must be wholly on the eye side of the packed closed-shell AABB.
+fn ortho_origins_outside(eye: V3, right: V3, up: V3, back: V3, lo: V3, hi: V3) -> bool {
+    let (eye, right, up, back, lo, hi) = (eye.map(f64::from), right.map(f64::from), up.map(f64::from),
+        back.map(f64::from), lo.map(f64::from), hi.map(f64::from));
+    let forward_support: f64 = (0..3).map(|i| back[i] * if back[i] >= 0.0 { hi[i] } else { lo[i] }).sum();
+    let dot = |a: [f64; 3]| (0..3).map(|i| a[i] * back[i]).sum::<f64>();
+    let nearest_origin = dot(eye) - dot(right).abs() - dot(up).abs();
+    // Bound Float32 pixel offsets and additions conservatively, in mm along
+    // the packed viewing direction. An uncertain origin plane must refuse.
+    let magnitude: f64 = (0..3).map(|i| back[i].abs() * (eye[i].abs() + right[i].abs() + up[i].abs()
+        + hi[i].abs().max(lo[i].abs()))).sum();
+    nearest_origin - forward_support > 0.01_f64.max(128.0 * f64::from(f32::EPSILON) * magnitude)
+}
+
 fn camera(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_rgb: V3, glass: &[OpticalVolume]) -> Result<Vec<u8>> {
     camera_window(request, o, studio, sun, sun_rgb, glass, [request.width, request.height, 0, 0])
 }
@@ -1141,11 +1171,19 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
     if !(0.00001..=10_000.0).contains(&half_vertical) || !(0.00001..=10_000.0).contains(&half_horizontal) {
         return Err(invalid("camera projection outside experimental Render v2 limits"));
     }
+    let eye = bounded(c.eye() - c.target)?;
+    let right = vec(right * half_horizontal);
+    let up = vec(up * half_vertical);
+    let back = vec(back);
+    if c.fov <= 0.0 && glass.iter().any(|g| !g.extended_placement
+        || !ortho_origins_outside(eye, right, up, back, g.lo, g.hi)) {
+        return Err(scene_error("Penumbra cannot certify all orthographic ray origins outside the optical shell"));
+    }
     let mut b = Vec::new();
-    vec4(&mut b, bounded(c.eye() - c.target)?, if c.fov > 0.0 { 1.0 } else { 0.0 });
-    vec4(&mut b, vec(right * half_horizontal), 1.0); // fixed Sobol for this registered producer
-    vec4(&mut b, vec(up * half_vertical), o.lens.map_or(0.0, |l| l.focus_distance_mm as f32));
-    vec4(&mut b, vec(back), studio.lights.len() as f32);
+    vec4(&mut b, eye, if c.fov > 0.0 { 1.0 } else { 0.0 });
+    vec4(&mut b, right, 1.0); // fixed Sobol for this registered producer
+    vec4(&mut b, up, o.lens.map_or(0.0, |l| l.focus_distance_mm as f32));
+    vec4(&mut b, back, studio.lights.len() as f32);
     vec4(&mut b, sun, 0.0);
     vec4(&mut b, sun_rgb, o.lens.map_or(0.0, |l| l.aperture_radius_mm as f32));
     vec4(&mut b, studio.environment, 1.0); // scene-linear premultiplied master, display owns backplate
@@ -1299,16 +1337,17 @@ impl ImageExecutor for Executor {
             return Err(JobError::new(ErrorCode::LimitExceeded,
                 "Penumbra optical-array fixture requires at most 64 total bodies, 131072 pixels, 48 samples, 12 bounces and no maps or HDRI"));
         }
-        if self.workload == Workload::AuthoredLargeOpticalMesh {
+        if matches!(self.workload, Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement) {
             if pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH
                 || scene.meshes.len() > 8 || request.textures.is_some() || request.environment.is_some() || o.aging.active() {
                 return Err(JobError::new(ErrorCode::LimitExceeded,
                     "Penumbra authored-scale shell fixture needs at most eight bodies, 131072 pixels, 48 samples, 12 bounces, no maps, HDRI or aging"));
             }
             let mut volumes=scene.meshes.iter().filter(|b|b.transmission.is_some());
-            if !volumes.next().is_some_and(|b|(closed_mesh::LARGE_FACES+1..=closed_mesh::AUDIT_MAX_FACES).contains(&b.mesh.triangles.len()))
+            let min_faces = if self.workload == Workload::ExtendedOpticalPlacement { 13 } else { closed_mesh::LARGE_FACES + 1 };
+            if !volumes.next().is_some_and(|b|(min_faces..=closed_mesh::AUDIT_MAX_FACES).contains(&b.mesh.triangles.len()))
                 || volumes.next().is_some() {
-                return Err(scene_error("Penumbra authored-scale shell fixture requires exactly one 5121..100000 triangle optical body"));
+                return Err(scene_error(format!("Penumbra authored-scale shell fixture requires exactly one {min_faces}..100000 triangle optical body")));
             }
         }
         if self.workload.enlarged_meshes() {
@@ -1356,7 +1395,7 @@ impl ImageExecutor for Executor {
         let pixel_scratch_bytes = pixels * 240;
         let adaptive_bytes=if self.caustic.as_ref().and_then(|f| f.adaptive()).is_some() {pixels*5} else {0};
         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
-            else if self.workload == Workload::AuthoredLargeOpticalMesh { 128 << 20 }
+            else if matches!(self.workload, Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement) { 128 << 20 }
             else if self.workload == Workload::ManyPolishedOptics { 2 * closed_mesh::LARGE_PREPARATION_BYTES + (8 << 20) }
             else if self.workload.disjoint_meshes() { 2 * closed_mesh::LARGE_PREPARATION_BYTES }
             else if matches!(self.workload, Workload::LargePolishedGlass | Workload::DispersiveClosedMesh | Workload::RoughClosedMesh) { closed_mesh::LARGE_PREPARATION_BYTES } else { 0 };
@@ -1518,6 +1557,19 @@ impl ImageWork for Work {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn orthographic_optical_origin_guard_rejects_an_overlapping_plane() {
+        let lo=[-4.0,-512.0,-4.0];
+        let hi=[4.0,-480.0,4.0];
+        let r=[22.0,0.0,0.0];
+        let u=[0.0,0.0,22.0];
+        let b=[0.0,-1.0,0.0];
+        assert!(super::ortho_origins_outside([0.0,-600.0,0.0],r,u,b,lo,hi));
+        assert!(!super::ortho_origins_outside([0.0,-510.0,0.0],r,u,b,lo,hi));
+        assert!(!super::ortho_origins_outside([0.0,-512.005,0.0],r,u,b,lo,hi));
+        assert!(!super::ortho_origins_outside([0.0,-514.0,0.0],[22.0,10.0,0.0],u,b,lo,hi));
+    }
+
     use super::*;
     use solidcraft_geom::{Aabb3, Mesh};
     use solidcraft_render::{FaceAppearance, ProductMesh};

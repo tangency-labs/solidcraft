@@ -210,6 +210,36 @@ python tools/penumbra/prepare_opus_optical_audit.py ORIGINAL.sc INVENTORY.json S
 cargo run -p solidcraft-gpu --example penumbra_retained_clearance_audit -- NEW_PRIVATE_DIRECTORY
 ```
 
+### Native orthographic optical placement
+
+A hidden single-shell host now admits retained points within ±512 mm, including
+the original Opus orthographic camera, without changing the existing hosts.
+The host checks that the entire packed origin rectangle lies on the eye side
+of the retained shell, with a conservative Float32 margin. Shell topology,
+contact, and plane identifiers are still exact. The fallback uses independent
+dyadic scales for the three coordinate axes and explicit integer bounds;
+this preserves coplanarity without coordinate snapping.
+
+On both Radeon and Vulkan software, 29 isolated original bodies prepared,
+including all 17 valid bodies beyond the former ±256 mm limit. The two
+dense shells that did not fit the previous common lattice now fit exactly.
+The one crossed source shell remains refused. Two original shells were
+actually rendered at the saved camera and placement (5,880 and 89,600
+triangles), each alone with diagnostic lighting. The 89,600-triangle arm had
+previously only rendered in a recentered witness. The new outputs have
+pixel-identical alpha across backends; the largest absolute linear RGB
+difference is below 0.0001. Fifty-two archived controls remained bit exact.
+These figures do not qualify the combined full scene or its true lighting.
+
+![Native isolated Opus shells seen from the original orthographic camera](gallery/opus-optical-placement-native.png)
+
+[Aggregate native evidence](../../tools/penumbra/evidence/opus-optical-placement-native.json).
+Use the private `--full-retained` outputs documented above, then:
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_optical_placement -- PRIVATE_RETAINED SAVED_SHOT.json NEW_OUT
+```
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.
