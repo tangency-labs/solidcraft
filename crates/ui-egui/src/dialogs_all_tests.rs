@@ -1704,11 +1704,19 @@ fn pipe_type_governs_the_command_and_keeps_the_inactive_wall_draft() {
 form_case!(stock, "solid.bounding_solid", ["Margin"]);
 form_case!(frame_plate, "frame.plate", ["Shape", "Width", "Height", "Thickness", "Offset", "Bolt Pattern"]);
 form_case!(frame_member, "frame.member", ["All Lines", "Anchor", "Angle", "Mirror", "Name"]);
-form_case!(
-    thread,
-    "solid.thread",
-    ["thread.series", "Size", "Designation", "Hand", "thread.interleaved_grooves", "Extent", "Offset", "Chamfer", "End"]
-);
+#[test]
+fn thread() {
+    for modeled in [false, true] {
+        let mut labels = vec!["thread.series", "Size", "Designation", "Hand", "thread.interleaved_grooves", "Extent", "Offset", "Chamfer"];
+        if modeled {
+            labels.push("End");
+        }
+        let absent: &[&str] = if modeled { &["Fade Length"] } else { &["End", "Fade Length"] };
+        check_form_with("solid.thread", &labels, absent, |d| {
+            d.extra.insert("modeled".into(), json!(modeled));
+        });
+    }
+}
 form_case!(primitive_box, "solid.box", ["ui.length", "ui.width", "ui.height", "Operation"]);
 form_case!(cylinder, "solid.cylinder", ["Size", "ui.diameter", "ui.height", "Operation"]);
 form_case!(sphere, "solid.sphere", ["Size", "ui.diameter", "Operation"]);
