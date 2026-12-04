@@ -29,7 +29,8 @@ fn render_saved_broken_view_on_sheet() {
     h.app.ui.tab = "DRAWING LAYOUT".into();
     let result = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"front","scale":"1:1","position_mm":[210,145]})).unwrap();
     let view = &result["view"];
-    h.app.run("drawing.dimension.add", json!({"view":view,"kind":{"linear":{"a":[0,0,0],"b":[200,0,0],"direction":"horizontal"}}})).unwrap();
+    let dimension =
+        h.app.run("drawing.dimension.add", json!({"view":view,"kind":{"linear":{"a":[0,0,0],"b":[200,0,0],"direction":"horizontal"}}})).unwrap();
     h.ctx = egui::Context::default();
     solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
     let mut textures = HashMap::new();
@@ -57,6 +58,17 @@ fn render_saved_broken_view_on_sheet() {
     h.app.start("drawing.view.break");
     capture(&mut h, "sheet-break-tool.png", full);
     capture(&mut h, "sheet-break-tool-small.png", egui::vec2(960.0, 640.0));
+
+    let design = dir.join("broken-rail.sc");
+    let drawing = solidcraft_engine::doc::ids::encode(h.app.session.open_drawing.unwrap());
+    h.app.run("file.save_as", json!({"path":design})).unwrap();
+    let mut reopened = Harness::new();
+    reopened.app.run("doc.open", json!({"path":design})).unwrap();
+    reopened.app.run("drawing.open", json!({"drawing":drawing})).unwrap();
+    let measurement = reopened.app.run("drawing.dimension.inspect", json!({"dimension":dimension["dimension"]})).unwrap();
+    assert_eq!(measurement["value"], 200.0);
+    let restored = reopened.app.run("drawing.view.inspect", json!({"view":view})).unwrap();
+    assert_eq!(restored["breaks"]["breaks"].as_array().unwrap().len(), 1);
 }
 
 #[test]
