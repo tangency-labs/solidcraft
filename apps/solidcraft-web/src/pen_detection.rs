@@ -1,6 +1,7 @@
 //! Opt-in WebHID descriptor discovery. No device is opened and no reports are read or written.
 use serde::Deserialize;
 use solidcraft_ui_egui::pen_detection::Capabilities;
+use std::collections::BTreeMap;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -12,12 +13,13 @@ struct Collection {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 struct Report {
+    report_id: u8,
     items: Vec<Item>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(default, rename_all = "camelCase")]
 struct Item {
     is_constant: bool,
@@ -57,19 +59,35 @@ fn descriptor(text: &str) -> Option<Capabilities> {
         let pen = match (collection.usage_page, collection.usage) {
             // Touchscreen, touchpad, puck and finger collections are not pen capabilities,
             // even when nested under a shared digitizer collection.
-            (0x0D, 0x04 | 0x05 | 0x21 | 0x22) => false,
+            (0x0D, 0x04 | 0x05 | 0x21 | 0x22) | (0xFF00..=0xFFFF, _) => false,
             (0x0D, 0x01 | 0x02 | 0x20) => true,
             _ => parent_pen,
         };
         if pen {
-            for item in collection.input_reports.iter().flat_map(|r| &r.items) {
-                caps.barrel |= item.has(0x44);
-                caps.secondary_barrel |= item.has(0x5A);
-                caps.eraser |= item.has(0x45);
-                caps.invert |= item.has(0x3C);
-                caps.in_range |= item.has(0x32);
-                caps.pressure |= item.has(0x30);
-                found |= caps != Capabilities::default();
+            // Ancestor reports include child items. Subtract each immediate child's
+            // multiset so identical fields declared here still count once per occurrence.
+            let mut child_items = BTreeMap::<(u8, &Item), usize>::new();
+            for report in collection.children.iter().flat_map(|child| &child.input_reports) {
+                for item in &report.items {
+                    *child_items.entry((report.report_id, item)).or_default() += 1;
+                }
+            }
+            for report in &collection.input_reports {
+                for item in &report.items {
+                    if let Some(copies) = child_items.get_mut(&(report.report_id, item))
+                        && *copies > 0
+                    {
+                        *copies -= 1;
+                        continue;
+                    }
+                    caps.barrel |= item.has(0x44);
+                    caps.secondary_barrel |= item.has(0x5A);
+                    caps.eraser |= item.has(0x45);
+                    caps.invert |= item.has(0x3C);
+                    caps.in_range |= item.has(0x32);
+                    caps.pressure |= item.has(0x30);
+                    found |= caps != Capabilities::default();
+                }
             }
         }
         pending.extend(collection.children.iter().map(|c| (c, pen)));
@@ -160,9 +178,16 @@ mod tests {
 
     #[test]
     fn shared_digitizer_does_not_assign_finger_or_puck_axes_to_a_pen() {
-        let caps = descriptor(r#"[{"usagePage":13,"usage":1,"children":[{"usagePage":13,"usage":34,"inputReports":[{"items":[{"usages":[852016]}]}]},{"usagePage":13,"usage":33,"inputReports":[{"items":[{"usages":[852018]}]}]},{"usagePage":13,"usage":32,"inputReports":[{"items":[{"usages":[852036]}]}]}]}]"#).unwrap();
+        // WebHID repeats each child's items in the ancestor's reports.
+        let caps = descriptor(r#"[{"usagePage":13,"usage":1,"inputReports":[{"reportId":7,"items":[{"usages":[852016]},{"usages":[852018]},{"usages":[852028]},{"usages":[852036]}]}],"children":[{"usagePage":13,"usage":34,"inputReports":[{"reportId":7,"items":[{"usages":[852016]}]}]},{"usagePage":13,"usage":33,"inputReports":[{"reportId":7,"items":[{"usages":[852018]}]}]},{"usagePage":65280,"usage":1,"inputReports":[{"reportId":7,"items":[{"usages":[852028]}]}]},{"usagePage":13,"usage":32,"inputReports":[{"reportId":7,"items":[{"usages":[852036]}]}]}]}]"#).unwrap();
         assert_eq!(caps, Capabilities { barrel: true, ..Default::default() });
         assert_eq!(descriptor(r#"[{"usagePage":13,"usage":33,"inputReports":[{"items":[{"usages":[852018]}]}]}]"#), None);
+    }
+
+    #[test]
+    fn subtracting_child_copies_preserves_identical_direct_pen_fields() {
+        let caps = descriptor(r#"[{"usagePage":13,"usage":2,"inputReports":[{"reportId":7,"items":[{"usages":[852016]},{"usages":[852016]},{"usages":[852036]}]}],"children":[{"usagePage":13,"usage":34,"inputReports":[{"reportId":7,"items":[{"usages":[852016]}]}]},{"usagePage":13,"usage":32,"inputReports":[{"reportId":7,"items":[{"usages":[852036]}]}]}]}]"#).unwrap();
+        assert_eq!(caps, Capabilities { barrel: true, pressure: true, ..Default::default() });
     }
 
     #[test]
