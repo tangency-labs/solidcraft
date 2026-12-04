@@ -1273,12 +1273,12 @@ crates/ui-egui/src/move_preview.rs:MovePreview::compute normalized,triangles
 crates/ui-egui/src/move_preview.rs:draw triangles
 crates/ui-egui/src/move_preview.rs:drawn_points triangles
 crates/ui-egui/src/move_preview.rs:ghost triangles
+crates/ui-egui/src/navigation.rs:apply_orbit_with_pivot hypot
 crates/ui-egui/src/navigation.rs:device atan2,dot
 crates/ui-egui/src/navigation.rs:kept_view_middle distance
 crates/ui-egui/src/navigation.rs:navigator_home_centre distance
-crates/ui-egui/src/navigation.rs:orbit_drag_styled dot
-crates/ui-egui/src/navigation.rs:orbit_styled hypot
 crates/ui-egui/src/navigation.rs:snap_directions normalized
+crates/ui-egui/src/navigation.rs:snap_orbit_with_pivot dot
 crates/ui-egui/src/navigation.rs:snapped_axis_camera dot
 crates/ui-egui/src/navigation.rs:snapped_quarter_roll dot
 crates/ui-egui/src/navigation.rs:view_middle distance,dot
