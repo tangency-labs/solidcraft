@@ -59,6 +59,7 @@ mod drawing_hardware_callout;
 mod drawing_image;
 mod drawing_model_dimensions;
 mod drawing_note;
+mod drawing_object;
 mod drawing_revision;
 mod drawing_scene;
 mod drawing_sheet;
@@ -860,6 +861,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_image::COMMANDS.iter());
     v.extend(drawing_hardware_callout::COMMANDS.iter());
     v.extend(drawing_note::COMMANDS.iter());
+    v.extend(drawing_object::COMMANDS.iter());
     v.extend(drawing_symbol::COMMANDS.iter());
     v.extend(drawing_dimension::COMMANDS.iter());
     v.extend(drawing_model_dimensions::COMMANDS.iter());
