@@ -301,24 +301,84 @@ pub(crate) fn verdict(what: &str, findings: &[Finding], accepted: &BTreeMap<Stri
         md += &table;
     }
     if !unaccepted.is_empty() {
-        md += "\n**To see it on your machine**, with this branch checked out:\n\n```sh\n";
-        for f in &unaccepted {
-            let _ = writeln!(md, "{}", reproduce(&f.case));
-        }
-        md += "```\n";
+        md += &explain(&unaccepted);
     }
-    if !pass {
+    if !stale.is_empty() {
         let _ = write!(
             md,
-            "\nA case fails when this change makes it more than {SLOWDOWN_FACTOR}× and {SLOWDOWN_MIN_S} s slower (the fastest of {} runs on each build, on one machine), \
-             makes {WORK_FACTOR}× and {WORK_MIN} more calls into the kernel, opens its mesh, or makes its mesh or its faces {DENSER_FACTOR}× as many. \
-             The message says where the time or the calls went. If the slowdown is worth its price, add `<case> <why>` to {ACCEPTED} \
-             and ask a maintainer: they decide, with the `slowdown-accepted` label (PR checks); \
-             see tests/kernel-cases/README.md, \"The speed and quality gate\".\n",
-            CONFIRM_RUNS + 1
+            "\n**Why this fails.** {ACCEPTED} accepts a slowdown for a case this change does not make slower or worse. \
+             **What to do:** remove that line. The list holds only the slowdowns a change needs, so each line keeps saying why its case got slower.\n"
         );
     }
     (md, pass)
+}
+
+/// What a failure means, in words for someone who does not know the gate: one line per kind of
+/// failure among `failing`, by the start of its message.
+const MEANINGS: [(&str, &str); 6] = [
+    (
+        "slower",
+        "**slower**: the case takes more than {SLOWDOWN_FACTOR}× as long as on main (and {SLOWDOWN_MIN_S} s more). The message names the kernel functions that took the extra time.",
+    ),
+    (
+        "more kernel calls",
+        "**more kernel calls**: the case makes the kernel do more than {WORK_FACTOR}× the work it does on main. These are counted, not timed, so the number is exact on any machine; the message names the functions called more often.",
+    ),
+    (
+        "mesh no longer closed",
+        "**mesh no longer closed**: the result now has holes (edges with one face, or more than two). That is a worse result, not a slower one: it cannot be 3D printed or measured as a solid.",
+    ),
+    ("body", "**no longer meshes**: a body of the result can no longer be turned into triangles, so it cannot be shown or exported."),
+    (
+        "mesh denser",
+        "**mesh denser**: the result has more than {DENSER_FACTOR}× the triangles it has on main: heavier to show, export and print, with nothing gained.",
+    ),
+    (
+        "more faces",
+        "**more faces**: the solid has more than {FACES_FACTOR}× the faces it has on main: usually a face split that should not happen, which makes every later step slower.",
+    ),
+];
+
+/// The help under a failing verdict: why it fails, what each kind of failure means, and what to do,
+/// step by step, with the commands for these cases.
+fn explain(failing: &[&Finding]) -> String {
+    let n = failing.len();
+    let mut md = format!(
+        "\n**Why this fails.** This change makes {} dramatically slower or worse than on main. \
+         Each case is a small model that CI builds with your branch and with main, on the same machine, \
+         and a slowdown was measured {CONFIRM_RUNS} more times on each, so it is not a slow or busy runner. \
+         Main should not get dramatically slower or worse unless someone decides it is worth it: such a change \
+         reached main before and took weeks to find (#25995).\n\n**What it means:**\n\n",
+        if n == 1 { "1 case".to_string() } else { format!("{n} cases") }
+    );
+    for (start, meaning) in MEANINGS {
+        if failing.iter().any(|f| f.fails.iter().any(|m| m.starts_with(start) || (start == "body" && m.contains("no longer mesh")))) {
+            let meaning = meaning
+                .replace("{SLOWDOWN_FACTOR}", &SLOWDOWN_FACTOR.to_string())
+                .replace("{SLOWDOWN_MIN_S}", &SLOWDOWN_MIN_S.to_string())
+                .replace("{WORK_FACTOR}", &WORK_FACTOR.to_string())
+                .replace("{DENSER_FACTOR}", &DENSER_FACTOR.to_string())
+                .replace("{FACES_FACTOR}", &FACES_FACTOR.to_string());
+            let _ = writeln!(md, "- {meaning}");
+        }
+    }
+    md += "\n**What to do:**\n\n1. See it on your machine, with this branch checked out:\n\n   ```sh\n";
+    for f in failing {
+        for line in reproduce(&f.case).lines() {
+            let _ = writeln!(md, "   {line}");
+        }
+    }
+    let _ = write!(
+        md,
+        "   ```\n\n\
+         2. Look in the functions the message names, fix the cause and push: the check runs again. Re-running CI without a change \
+         gives the same result, as each failure is already confirmed.\n\
+         3. If the slowdown is the point of your change (an exact result where an approximate one was, a model that used to be refused), \
+         add `<case> <why>` to `{ACCEPTED}` and say why in the pull request. That line is a request: a maintainer decides, \
+         and adds the `slowdown-accepted` label if they agree. Nothing else is needed from you.\n\n\
+         More: tests/kernel-cases/README.md, \"The speed and quality gate\".\n"
+    );
+    md
 }
 
 /// The gate over a run: `results` are this build's, in the order of `list`. Runs every case on
@@ -603,7 +663,9 @@ pub(crate) fn annotations(findings: &[Finding], accepted: &BTreeMap<String, Stri
         .map(|f| {
             // A property (the title) also escapes the colon and the comma that end it.
             let title = escape(&format!("Speed and quality gate: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
-            format!("::error title={title}::{}", escape(&f.fails.join("; ")))
+            let help = "This change makes the case dramatically slower or worse than on main (confirmed by repeated runs). \
+                        The job summary says what it means and what to do: fix it, or ask a maintainer to accept it.";
+            format!("::error title={title}::{}", escape(&format!("{}. {help}", f.fails.join("; "))))
         })
         .collect()
 }
@@ -978,11 +1040,11 @@ echo 'RESULT'
         assert!(area.contains("kernel-cases tests/kernel-cases/fillets/1894-corner"), "{area}");
         let slow = Finding { case: "fillets/1894-corner".into(), fails: vec!["slower: 3.00 s vs 1.00 s (3.0×)".into()], ..Finding::default() };
         let (md, _) = verdict("fillets", std::slice::from_ref(&slow), &BTreeMap::new(), 1);
-        assert!(md.contains("**To see it on your machine**"), "{md}");
+        assert!(md.contains("1. See it on your machine"), "{md}");
         assert!(md.contains("cargo xtask perf --area fillets"), "{md}");
         // An accepted failure needs no looking into.
         let ok = BTreeMap::from([("fillets/1894-corner".to_string(), "why".to_string())]);
-        assert!(!verdict("fillets", std::slice::from_ref(&slow), &ok, 1).0.contains("To see it"));
+        assert!(!verdict("fillets", std::slice::from_ref(&slow), &ok, 1).0.contains("See it on your machine"));
     }
 
     /// Each failure not accepted is one GitHub annotation line, its text escaped as GitHub needs.
@@ -991,11 +1053,61 @@ echo 'RESULT'
         let slow = Finding { case: "a/x,y".into(), fails: vec!["slower: 3 s".into(), "100% more\ncalls".into()], ..Finding::default() };
         let quiet = Finding { case: "a/z".into(), warns: vec!["slower".into()], ..Finding::default() };
         let lines = annotations(&[slow, quiet], &BTreeMap::new());
-        assert_eq!(lines, ["::error title=Speed and quality gate%3A a/x%2Cy::slower: 3 s; 100%25 more%0Acalls"]);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("::error title=Speed and quality gate%3A a/x%2Cy::slower: 3 s; 100%25 more%0Acalls. This change makes"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("ask a maintainer to accept it"), "{}", lines[0]);
         assert!(!lines[0].contains('\n'));
         let ok = BTreeMap::from([("a/x,y".to_string(), "why".to_string())]);
         let slow = Finding { case: "a/x,y".into(), fails: vec!["slower".into()], ..Finding::default() };
         assert!(annotations(&[slow], &ok).is_empty());
+    }
+
+    /// A failing verdict tells someone who does not know the gate why it fails, what their kind of
+    /// failure means (and only theirs), and what to do, with the commands for their cases.
+    #[test]
+    fn a_failure_explains_itself_to_the_author() {
+        let slow = Finding { case: "ladder/04-x/012-loft".into(), fails: vec!["slower: 3.00 s vs 1.00 s (3.0×)".into()], ..Finding::default() };
+        let (md, pass) = verdict("the ladder", std::slice::from_ref(&slow), &BTreeMap::new(), 9);
+        assert!(!pass);
+        for part in [
+            "**Why this fails.** This change makes 1 case dramatically",
+            "not a slow or busy runner",
+            "**What it means:**",
+            "**slower**: the case takes more than 2× as long",
+            "**What to do:**",
+            "cargo xtask perf --ladder",
+            "a maintainer decides",
+            "`slowdown-accepted` label",
+        ] {
+            assert!(md.contains(part), "{part} missing from:\n{md}");
+        }
+        // Only the kinds this run has, in their own words.
+        assert!(!md.contains("**mesh no longer closed**") && !md.contains("**more faces**"), "{md}");
+        let open = Finding {
+            case: "fillets/a".into(),
+            fails: vec!["mesh no longer closed: 4 open, 0 over-shared edges (base: none)".into(), "1 body(ies) no longer mesh".into()],
+            ..Finding::default()
+        };
+        let (md, _) = verdict("fillets", &[slow, open], &BTreeMap::new(), 9);
+        assert!(md.contains("2 cases dramatically"), "{md}");
+        assert!(md.contains("**mesh no longer closed**: the result now has holes") && md.contains("**no longer meshes**"), "{md}");
+        assert!(md.contains("cargo xtask perf --area fillets") && md.contains("cargo xtask perf --ladder"), "{md}");
+        // No placeholder is left unfilled in any meaning.
+        for (_, m) in MEANINGS {
+            let filled = explain(&[&Finding { case: "a/b".into(), fails: vec![m.to_string()], ..Finding::default() }]);
+            assert!(!filled.contains("{SLOW") && !filled.contains("_FACTOR}"), "{filled}");
+        }
+        // A needless acceptance says what to do too, and nothing about slowdowns.
+        let ok = BTreeMap::from([("a/b".to_string(), "why".to_string())]);
+        let (md, pass) = verdict("a", &[], &ok, 1);
+        assert!(!pass && md.contains("**What to do:** remove that line") && !md.contains("**What it means:**"), "{md}");
+        // A pass says nothing more than its count.
+        let (md, pass) = verdict("a", &[], &BTreeMap::new(), 3);
+        assert!(pass && !md.contains("Why"), "{md}");
     }
 
     #[test]
