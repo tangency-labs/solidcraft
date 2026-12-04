@@ -84,7 +84,7 @@ fn a_cut_sphere_notched_beside_its_seam_names_how_the_seam_meets_its_boundary() 
         let before = volume(&b);
         let e = shell(&b, &o, &[flat], -1.6).unwrap_err().to_string();
         assert!(
-            e.contains("loses its seam") && e.contains("at 1 end on 1 rim:"),
+            e.contains("loses its surface's seam") && e.contains("at 1 end on 1 rim:"),
             "{deg}: {e}"
         );
         assert!(rel(volume(&b), before) < 1e-12, "{deg}");
