@@ -562,11 +562,11 @@ impl Workload {
     }
 
     fn exact_mesh_separation(self) -> bool {
-        matches!(self, Self::ManyPolishedOptics | Self::CombinedOpticalPlacement)
+        matches!(self, Self::ManyPolishedOptics | Self::CombinedOpticalPlacement | Self::TiledFinal)
     }
 
     fn disjoint_meshes(self) -> bool {
-        matches!(self, Self::DisjointPolishedGlass | Self::ManyPolishedOptics | Self::CombinedOpticalPlacement | Self::CompatibilityShadows | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality)
+        matches!(self, Self::DisjointPolishedGlass | Self::ManyPolishedOptics | Self::CombinedOpticalPlacement | Self::CompatibilityShadows | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality | Self::TiledFinal)
     }
 
     fn recover_opaque_triangle(self) -> bool {
@@ -968,24 +968,27 @@ struct OpticalVolume {
 }
 // Keep in lockstep with the WGSL uniform array and six reserved hit IDs per slot.
 const NORMAL_OPTICAL_VOLUME_CAP: usize = 4;
-const OPTICAL_VOLUME_CAP: usize = 32;
+const LEGACY_OPTICAL_ARRAY_CAP: usize = 32;
+const OPTICAL_VOLUME_CAP: usize = 50;
 // Each slot gets six IDs in the analytic-hit range, below the emitter and miss IDs.
-const _: () = assert!(0xffff_ff00_u32 + 6 * OPTICAL_VOLUME_CAP as u32 <= 0xffff_fff0_u32);
+const _: () = assert!(OPTICAL_VOLUME_CAP <= 64 && 0xffff_fe00_u32 + 6 * OPTICAL_VOLUME_CAP as u32 <= 0xffff_fff0_u32);
 fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<Vec<OpticalVolume>> {
     if !scene.has_transmission() {
         return Ok(Vec::new());
     }
-    let capacity = if workload.exact_mesh_separation() { OPTICAL_VOLUME_CAP } else { NORMAL_OPTICAL_VOLUME_CAP };
+    let capacity = if workload == Workload::TiledFinal { OPTICAL_VOLUME_CAP }
+        else if workload.exact_mesh_separation() { LEGACY_OPTICAL_ARRAY_CAP }
+        else { NORMAL_OPTICAL_VOLUME_CAP };
     let candidates: Vec<_> = scene.meshes.iter().enumerate().filter(|(_, b)| b.transmission.is_some())
         .map(|(index, _)| index).take(capacity + 1).collect();
     if candidates.is_empty() || scene.meshes.iter().any(|b| b.transmission.is_none() && b.faces.iter().any(|f| f.transmission.is_some())) {
         return Err(scene_error("Penumbra glass requires whole-body optics"));
     }
     if candidates.len() > capacity {
-        return Err(scene_error(if capacity == NORMAL_OPTICAL_VOLUME_CAP {
-            "Penumbra admits at most four certified optical bodies"
-        } else {
-            "Penumbra optical-array fixture admits at most 32 certified optical bodies"
+        return Err(scene_error(match capacity {
+            NORMAL_OPTICAL_VOLUME_CAP => "Penumbra admits at most four certified optical bodies",
+            LEGACY_OPTICAL_ARRAY_CAP => "Penumbra optical-array fixture admits at most 32 certified optical bodies",
+            _ => "Penumbra tiled final admits at most 50 certified optical bodies",
         }));
     }
     let volumes = candidates.into_iter().map(|index| optical_volume(scene, index, request, o, workload)).collect::<Result<Vec<_>>>()?;
@@ -1018,7 +1021,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
 
     let n = b.mesh.triangles.len();
     let authored_large = workload == Workload::AuthoredLargeOpticalMesh;
-    let extended_placement = matches!(workload, Workload::ExtendedOpticalPlacement | Workload::CombinedOpticalPlacement);
+    let extended_placement = matches!(workload, Workload::ExtendedOpticalPlacement | Workload::CombinedOpticalPlacement | Workload::TiledFinal);
     let mesh_cap = if authored_large || extended_placement { closed_mesh::AUDIT_MAX_FACES }
         else if workload.wide_glass() { closed_mesh::LARGE_FACES } else { closed_mesh::MAX_FACES };
     let mesh = (13..=mesh_cap).contains(&n);
@@ -1035,7 +1038,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         || o.lens.is_some()
         || o.max_depth < 3
         || dielectric.thin_wall_thickness_mm().is_some()
-        || (dielectric.shadow_transmission() && !finite_slab && (!matches!(workload,Workload::CompatibilityShadows | Workload::ManyPolishedOptics | Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement | Workload::CombinedOpticalPlacement) || !mesh))
+        || (dielectric.shadow_transmission() && !finite_slab && (!matches!(workload,Workload::CompatibilityShadows | Workload::ManyPolishedOptics | Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement | Workload::CombinedOpticalPlacement | Workload::TiledFinal) || !mesh))
         || dielectric.subsurface().is_some()
         || b.faces.iter().any(|f| f.transmission != Some(dielectric) || f.surface.is_none_or(|fs| !valid_surface(fs) || fs.dielectric_ior() != ior))
     {
@@ -1474,13 +1477,17 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
     for v in [request.width, request.height, o.seed, 0] {
         b.extend_from_slice(&v.to_le_bytes());
     }
+    let mut shadow_slots=[0u32;2];
+    for (slot,g) in glass.iter().enumerate() {
+        if g.straight_shadow {shadow_slots[slot/32] |= 1u32 << (slot%32);}
+    }
     for v in [
         glass.len() as u32,
         u32::from(glass.iter().any(|g| g.indices[0] != g.indices[2]))
             | (u32::from(glass.iter().any(|g| g.mesh && g.alpha > 0.0)) << 1)
             | (u32::from(glass.iter().any(|g| g.finite_slab)) << 2),
         glass.iter().filter(|g| g.mesh).count() as u32,
-        glass.iter().enumerate().fold(0u32, |mask, (k, g)| mask | (u32::from(g.straight_shadow) << k)),
+        shadow_slots[0],
     ] {
         b.extend_from_slice(&v.to_le_bytes());
     }
@@ -1524,6 +1531,7 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
     for value in film { b.extend_from_slice(&value.to_le_bytes()); }
     let aging = if o.aging.active() { o.aging.gpu_layers([c.target.x,c.target.y,c.target.z])? } else { [[0.0;20]; solidcraft_render::job::aging::MAX_AGING_LAYERS] };
     for value in aging.into_iter().flatten() { b.extend_from_slice(&value.to_le_bytes()); }
+    for value in [shadow_slots[1],0,0,0] { b.extend_from_slice(&value.to_le_bytes()); }
     Ok(b)
 }
 
@@ -1770,7 +1778,7 @@ impl ImageExecutor for Executor {
         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
             else if matches!(self.workload, Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement) { 128 << 20 }
             else if self.workload == Workload::ManyPolishedOptics { 2 * closed_mesh::LARGE_PREPARATION_BYTES + (8 << 20) }
-            else if self.workload == Workload::CombinedOpticalPlacement {
+            else if self.workload == Workload::CombinedOpticalPlacement || (self.workload == Workload::TiledFinal && scene.has_transmission()) {
                 // Topology certificate is sequential; charge the per-shell
                 // bound and the retained-pair copies including Vec growth.
                 (128 << 20) + triangles * 144 + (16 << 20)

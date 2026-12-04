@@ -10,10 +10,11 @@ struct Camera {
     eye: vec4<f32>, right: vec4<f32>, up: vec4<f32>, back: vec4<f32>,
     sun: vec4<f32>, sun_rgb: vec4<f32>, environment: vec4<f32>,
     dims: vec4<u32>, // width, height, seed, ordinal
-    optical_meta: vec4<u32>, // count, dispersion, number of mesh shells, straight-shadow slot mask
-    optical: array<OpticalVolume, 32>,
+    optical_meta: vec4<u32>, // count, dispersion, number of mesh shells, low straight-shadow slot mask
+    optical: array<OpticalVolume, 50>,
     film_window: vec4<u32>, // full sampled width/height, tile x/y
     aging: array<vec4<f32>,40>,
+    optical_upper: vec4<u32>, // high straight-shadow slots; remaining reserved
 
 };
 const HDR_ENABLED: bool = false;
@@ -54,7 +55,7 @@ struct Queue { size: atomic<u32>, ids: array<u32> };
 // PENUMBRA_TEXTURE_BINDING
 const MISS: u32 = 0xffffffffu;
 const EMITTER: u32 = 0xfffffffeu;
-const GLASS_SIDE_BASE: u32 = 0xffffff00u;
+const GLASS_SIDE_BASE: u32 = 0xfffffe00u;
 const EPS: f32 = 1e-5;
 const PI: f32 = 3.141592653589793;
 const FAR: f32 = 1e30;
@@ -1529,20 +1530,21 @@ fn straight_shadow_visibility(origin:vec3<f32>, d:vec3<f32>, limit:f32, source:u
     var excluded=source;
     // The branch is nonphysical by design: fixed ray, external-angle
     // reciprocal interface Fresnel, unshifted Beer chords, no extra RNG.
-    for (var cross_index=0u; cross_index<=64u; cross_index++) {
+    for (var cross_index=0u; cross_index<=100u; cross_index++) {
         let h=trace(o,d,remaining,false,medium,excluded,vec3(0.0));
         if h.error!=0u {return ShadowVisibility(vec3<f32>(0.0),h.error);}
         if h.index==MISS {
             if medium!=0.0 {return blocked;}
             return ShadowVisibility(result,0u);
         }
-        if cross_index==64u || h.index>=arrayLength(&triangles) {return blocked;}
+        if cross_index==100u || h.index>=arrayLength(&triangles) {return blocked;}
         let t=triangles[h.index];
         if t.glass.w<1.0 || t.brush.x<=0.0 {return blocked;}
         var marked=false;
         for(var slot=0u;slot<camera.optical_meta.x;slot++) {
             if camera.optical[slot].lo.w==t.a.w {
-                marked=(camera.optical_meta.w & (1u<<slot))!=0u;
+                let word=select(camera.optical_meta.w,camera.optical_upper.x,slot>=32u);
+                marked=(word & (1u<<(slot%32u)))!=0u;
             }
         }
         if !marked {return blocked;}
@@ -1577,7 +1579,7 @@ fn shadow(@builtin(global_invocation_id) id: vec3<u32>) {
     // Only opaque shade schedules a shadow ray. The same source
     // triangle cannot occlude its outward segment, but any other
     // triangle (even on the same captured body) still can.
-    if camera.optical_meta.w!=0u {
+    if (camera.optical_meta.w|camera.optical_upper.x)!=0u {
         let visibility=straight_shadow_visibility(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,ray.state.y);
         ray.state.w|=visibility.error;
         ray.value=vec4(ray.value.xyz+ray.shadow.xyz*visibility.transmission,ray.value.w);

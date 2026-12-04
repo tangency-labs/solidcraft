@@ -176,6 +176,9 @@ fn prepare_run(
         cancel,
         executor.workload.recover_opaque_triangle(),
     )?;
+    if executor.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
+        retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
+    }
     let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
     let textures = request
         .textures
@@ -343,7 +346,7 @@ impl ImageExecutor for TiledExecutor {
             &self.base.gpu,
         )?;
         let mut glass = optical_volumes(scene, &tile, options, self.base.workload)?;
-        let _ = lower_scene_profile(
+        let geometry = lower_scene_profile(
             scene,
             request.camera.target,
             limits.triangles as usize,
@@ -352,6 +355,9 @@ impl ImageExecutor for TiledExecutor {
             cancel,
             false,
         )?;
+        if self.base.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
+            retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
+        }
         let _ = core::pack_lights(Some(&studio)).map_err(device_error)?;
         let [fw, fh] = plan.sampled_size();
         let _ = camera_window(&tile, options, &studio, sun, rgb, &glass, [fw, fh, 0, 0])?;

@@ -677,6 +677,35 @@ Opus render or changed the source design.
 
 ![Native synthetic tiled scene, without and with atlas bindings](gallery/tiled-large-scene-atlas.png)
 
+### Fifty certified optical bodies in the tiled final host
+
+The tiled final route now admits up to 50 certified disjoint optical bodies.
+The native analytic event IDs use a separately bounded range, and two
+unsigned shadow-mask words cover slots on either side of index 32.
+The standard four-body and legacy 32-body qualification hosts keep
+their existing admission limits. The tiled path certifies mesh topology,
+out-of-volume camera origins and retained clearance during both
+preparation and execution. Interpenetration and finite straight-shadow
+transport are still refused.
+
+On Radeon and software Vulkan, eight native frames per backend exercised
+all 50 analytic glass bodies, the optical return from body 50 at IOR
+1.52, and directional shadow transmission with only body 50 enabled.
+The shadow result was unchanged when reordering moved the marked body
+from the upper mask to the lower mask. The calibrated transmission and
+shadow controls agreed with independent Beer-law ratios, and the 51-body,
+overlapping-body and finite-shadow cases refused. Existing 32-body and
+tiled PNG/EXRs were byte-identical across the same backend.
+
+The original 511-body Opus Master cleared the former four-optical-body
+count gate on both devices. Its next real refusal is an opaque triangle
+rejected during camera-relative geometry capture. No original Opus
+render was started, and no part was modified or omitted.
+
+[Native optical capacity and exact-Opus preflight evidence](../../tools/penumbra/evidence/tiled-fifty-optical-bodies.json).
+
+![Native synthetic optical capacity and body 50 tint and shadow](gallery/tiled-fifty-optical-bodies.png)
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.
