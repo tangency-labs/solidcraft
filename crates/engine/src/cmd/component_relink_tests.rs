@@ -1940,6 +1940,70 @@ fn linked_configurations_reject_invalid_or_deleted_rows_without_retargeting() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A configured part written again by the same steps keeps its links (#24267): the rows get the
+/// identities they had, so Update Links follows the rebuilt file and its changed values.
+#[test]
+fn linked_configurations_follow_a_source_rebuilt_by_the_same_steps() {
+    let dir = folder("configuration-rebuilt");
+    let file = dir.join("family.sc");
+    let (source, _, long) = configured_part(&file);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": "Long"}));
+    let component = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    let identity = s.doc.links[&component].configuration_identity;
+    assert_eq!(identity, source.doc.configs.row_identity(long));
+    assert!(identity.is_some());
+    assert_variant_length(&mut s, occurrence, 30.0);
+
+    // The same steps again, in a new session, over the same file.
+    let (mut rebuilt, _, long_again) = configured_part(&file);
+    assert_eq!(long_again, long);
+    assert_eq!(rebuilt.doc.configs.row_identity(long), identity);
+    run(&mut s, "component.update_links", json!({"component": component}));
+    assert_variant_length(&mut s, occurrence, 30.0);
+
+    // And the link follows a value the rebuilt design changes afterwards.
+    run(&mut rebuilt, "config.row", json!({"name": "Long", "values": {"L": "42 mm"}}));
+    run(&mut rebuilt, "file.save", json!({"path": file}));
+    run(&mut s, "component.update_links", json!({"component": component}));
+    assert_variant_length(&mut s, occurrence, 42.0);
+    assert_eq!(s.doc.links[&component].configuration_identity, identity);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A row undone and made again under the same name lands on the same id and gets the same
+/// identity, as it does when the design is built again by the same steps (#24267): Update Links
+/// follows it and its values.
+#[test]
+fn linked_configurations_follow_a_row_made_again_under_the_same_name_after_undo() {
+    let dir = folder("configuration-undo-same-name");
+    let file = dir.join("family.sc");
+    let (mut source, _, _) = configured_part(&file);
+    run(&mut source, "config.row", json!({"name": "Extra", "values": {"L": "35 mm"}}));
+    let row = source.doc.configs.rows.iter().find(|r| r.name == "Extra").unwrap().id;
+    run(&mut source, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": row}));
+    let component = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    let identity = s.doc.links[&component].configuration_identity;
+    assert!(identity.is_some());
+    assert_variant_length(&mut s, occurrence, 35.0);
+
+    run(&mut source, "edit.undo", json!({}));
+    assert!(source.doc.configs.rows.iter().all(|r| r.name != "Extra"));
+    run(&mut source, "config.row", json!({"name": "Extra", "values": {"L": "40 mm"}}));
+    let again = source.doc.configs.rows.iter().find(|r| r.name == "Extra").unwrap().id;
+    assert_eq!(again, row, "the source counter rewound with undo");
+    assert_eq!(source.doc.configs.row_identity(row), identity);
+    run(&mut source, "file.save", json!({"path": file}));
+    run(&mut s, "component.update_links", json!({"component": component}));
+    assert_variant_length(&mut s, occurrence, 40.0);
+    assert_eq!(s.doc.links[&component].configuration_identity, identity);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
     for legacy in [false, true] {
@@ -1978,9 +2042,11 @@ fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
         assert_ne!(fresh_component, component, "a replacement row must not reuse the stale definition");
         let before = s.doc.clone();
         let undo = s.undo.len();
-        for (command, params) in
-            [("component.update_links", json!({"component": component})), ("component.relink", json!({"component": component, "path": file}))]
-        {
+        for (command, params) in [
+            ("component.update_links", json!({"component": component})),
+            ("component.relink", json!({"component": component, "path": file})),
+            ("component.relink", json!({"component": component, "path": file, "parameters": {"L": "35 mm"}})),
+        ] {
             let error = s.execute(command, &params).unwrap_err().to_string();
             assert!(error.contains("replaced"), "{error}");
             assert_eq!(s.doc, before);

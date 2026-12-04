@@ -86,11 +86,21 @@ const MODES: [(&str, &str); 3] =
     [("inscribed", "sketch.polygon.inscribed_mode"), ("circumscribed", "sketch.polygon.circumscribed_mode"), ("edge", "sketch.polygon.edge_mode")];
 
 impl Editor {
-    pub(crate) fn rows(&mut self, ui: &mut egui::Ui, doc: &Document) -> bool {
-        ui_kit::choice_row(ui, "sketch.polygon.mode", "polygon_mode", &mut self.mode, &MODES.map(|(_, label)| label));
-        let enter = self.settings.rows(ui, doc, false);
-        ui_kit::text(ui, crate::tr!("sketch.polygon.edit_warning"), ui_kit::Text::Note("polygon_edit_warning"));
-        enter
+    pub(crate) fn rows(&mut self, host: &mut impl crate::dialogs::tool_body::ToolBody, doc: &Document) -> bool {
+        use crate::dialogs::tool_body::render;
+        use crate::tool_form::{Control, Field};
+        let eval = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
+        let modes = MODES.map(|(_, label)| label);
+        let range = SketchPolygon::MIN_SIDES as i64..=SketchPolygon::MAX_SIDES as i64;
+        render(
+            host,
+            [
+                Field::choice("polygon_mode", "sketch.polygon.mode", &mut self.mode, &modes),
+                Field::control("polygon_sides", Control::Count { label: SIDES, value: &mut self.settings.sides, range, evaluate: &eval }),
+                Field::expr("polygon_rotation", ROTATION, &mut self.settings.rotation, ""),
+                Field::hint("polygon_edit_warning", crate::tr!("sketch.polygon.edit_warning")),
+            ],
+        )
     }
 
     pub(crate) fn params(&self, app: &SolveApp) -> Result<Value, String> {

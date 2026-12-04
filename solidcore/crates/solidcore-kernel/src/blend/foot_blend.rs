@@ -170,7 +170,9 @@ pub struct FootStation {
     pub root: Point3,
     /// The leader's unit tangent there, the station plane's normal.
     pub tangent: Vec3,
-    /// The feet on support 1 and support 2.
+    /// The feet on support 1 and support 2: solved to rounding, except a foot taken at the
+    /// edge of its support's domain (`rim_foot`), which is the support's point there, within
+    /// twice `FOOT_ROOT_GAP` (a micrometre) of the foot its equations name.
     pub feet: [Point3; 2],
     /// Each foot's parameters on its support.
     pub uv: [Point2; 2],
@@ -295,7 +297,7 @@ impl FootBlend {
 
     /// Whether the joint is a straight edge between two planes, as the planar bead's frame
     /// reads it ([`FootBlend::of_edge`]): there the planar bead is built, exact
-    /// (`solidcraft_features_weld::weld_bead::bead_body`).
+    /// (`solidcore_blend::blend::weld_bead::bead_body`).
     #[must_use]
     pub fn is_planar(&self) -> bool {
         self.planar.is_some()
@@ -310,10 +312,10 @@ impl FootBlend {
     /// The foot blend of `edge` of `target`: its curve as its B-spline form, and its two
     /// supports, the faces of `pair` in its order (support 1 first) or, where none is given,
     /// the edge's two faces, each read on its edge use toward the other face
-    /// (`solidcraft_features_weld::weld_bead::bead_pair`: on a sheet as on a solid, the blend lies in the
+    /// (`solidcore_blend::blend::weld_bead::bead_pair`: on a sheet as on a solid, the blend lies in the
     /// angle under 180 degrees between them), with its side read from that use's direction
     /// into the face at the middle of the edge. `target` is only read
-    /// (`solidcraft_features_weld::weld_bead::read_edge_use`: no surface cache is built on it and no copy
+    /// (`solidcore_blend::blend::weld_bead::read_edge_use`: no surface cache is built on it and no copy
     /// of it is made).
     ///
     /// # Errors
@@ -782,10 +784,24 @@ impl FootBlend {
             match newton(k, surface, root, tangent, b, z, uv, tol)? {
                 Newton::Found(p, w) => return Ok(Ok((p, w, root_uv))),
                 Newton::WrongSide | Newton::Singular => miss = Some(MissKind::NoToe),
-                // stopped on the edge of the support's domain: the support ends within the leg
+                // stopped on the edge of the support's domain: the support ends within the leg,
+                // unless the foot lies past that edge by no more than the root is off the
+                // support ([`rim_foot`])
                 Newton::NotConverged { uv, .. }
                     if on_rim(&domain, periods_of(k, surface, &domain)?, uv) =>
                 {
+                    let edge = RimEdge {
+                        domain: &domain,
+                        root,
+                        root_uv,
+                        tangent,
+                        b,
+                        z,
+                        tol,
+                    };
+                    if let Some((p, w)) = rim_foot(k, surface, &edge, uv)? {
+                        return Ok(Ok((p, w, root_uv)));
+                    }
                     miss = Some(MissKind::NoToe);
                 }
                 Newton::NotConverged { residual, step, .. } => {
@@ -907,6 +923,25 @@ impl FootBlend {
         match newton(k, surface, root, tangent, b, z, start, tol)? {
             Newton::Found(p, w) if ivl_gap(held, p) <= 1e-8 * size => Ok(Ok((p, w, root_uv))),
             Newton::Found(..) | Newton::WrongSide | Newton::Singular => Ok(Err(off)),
+            // stopped on the edge of the support's domain, the foot past it by no more than
+            // the root is off the support ([`rim_foot`]), and within the proof's box
+            Newton::NotConverged { uv, .. }
+                if on_rim(&domain, periods_of(k, surface, &domain)?, uv) =>
+            {
+                let edge = RimEdge {
+                    domain: &domain,
+                    root,
+                    root_uv,
+                    tangent,
+                    b,
+                    z,
+                    tol,
+                };
+                match rim_foot(k, surface, &edge, uv)? {
+                    Some((p, w)) if ivl_gap(held, p) <= 1e-8 * size => Ok(Ok((p, w, root_uv))),
+                    _ => Ok(Err(off)),
+                }
+            }
             Newton::NotConverged { residual, step, .. } => Ok(Err(MissKind::NotConverged {
                 residual,
                 step,
@@ -3178,6 +3213,91 @@ fn newton(
 /// (Newton converges quadratically, so that costs a step or two); this tolerance sets how
 /// many stations the face between them needs, which is where the time goes.
 pub const WELD_FIT_TOLERANCE: f64 = 0.01;
+
+/// How far a foot blend's root may lie off a support and still have a foot taken at the edge
+/// of the support's domain ([`rim_foot`]): a micrometre, far below what a weld is made or
+/// measured to and far above the rounding a part's edge keeps on its faces when the part is
+/// moved. Chosen, not derived.
+const FOOT_ROOT_GAP: f64 = 1e-6;
+
+/// What [`rim_foot`] reads of a foot's solve: the support's domain, the root (and its
+/// parameters on the support), the station's tangent, the direction into the face, the leg
+/// and the solve's tolerance.
+struct RimEdge<'a> {
+    domain: &'a Extent2d,
+    root: Point3,
+    root_uv: Point2,
+    tangent: Vec3,
+    b: Vec3,
+    z: f64,
+    tol: f64,
+}
+
+/// The foot at `uv`, where a solve stopped on the edge of the support's domain, where the
+/// foot lies past that edge by no more than the root lies off the support: a part moved or
+/// made in other coordinates holds its edge on its faces to its rounding, not exactly, so the
+/// root at an end of the edge can lie past the face's end by that much, and its foot with it.
+///
+/// The point returned is the support's point at `uv` held to the domain. It is not judged by
+/// how nearly it meets the foot's equations but by how far it is from the foot they name:
+/// their Newton correction from that point, as a length on the support (`|S_u su + S_v sv|`),
+/// is that distance to first order, the remainder of the order of its square over the leg.
+/// The point is the foot only where the root is off the support by at most
+/// [`FOOT_ROOT_GAP`], that correction is at most twice the root's gap plus the solve's
+/// tolerance (the gap moves the foot by as much; the factor is the margin for the two not
+/// being parallel), and the point lies on the face's side. So a foot taken here is within
+/// `2 FOOT_ROOT_GAP + tol` of the equations' foot, a bound a caller can rely on
+/// ([`FootStation::feet`]); a foot further past the edge is no toe, as before. Inside the
+/// domain the feet stay solved to rounding: this reads only the edge.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn rim_foot(
+    k: &Kernel,
+    surface: &Surface,
+    edge: &RimEdge<'_>,
+    uv: Point2,
+) -> Result<Option<(Point3, Point2)>> {
+    let Some(on) = surface
+        .evaluate(k, edge.root_uv, 0, 0, EvaluateFlags::default())?
+        .first()
+        .and_then(|r| r.first())
+        .copied()
+    else {
+        return Ok(None);
+    };
+    let gap = on.distance(edge.root);
+    if gap.is_nan() || gap > FOOT_ROOT_GAP {
+        return Ok(None);
+    }
+    let (lo, hi) = (edge.domain.min(), edge.domain.max());
+    let uv = Point2::new(uv.x.max(lo.x).min(hi.x), uv.y.max(lo.y).min(hi.y));
+    let d = surface.evaluate(k, uv, 1, 1, EvaluateFlags::default())?;
+    let (Some(&p), Some(&du), Some(&dv)) = (
+        d.first().and_then(|r| r.first()),
+        d.get(1).and_then(|r| r.first()),
+        d.first().and_then(|r| r.get(1)),
+    ) else {
+        return Ok(None);
+    };
+    // the equations and their Newton step at the point, as [`newton`] takes it
+    let w = p - edge.root;
+    let f1 = w.dot(edge.tangent);
+    let f2 = w.dot(w) - edge.z * edge.z;
+    let (a11, a12) = (du.dot(edge.tangent), dv.dot(edge.tangent));
+    let (a21, a22) = (2.0 * w.dot(du), 2.0 * w.dot(dv));
+    let det = a11 * a22 - a12 * a21;
+    if det.abs() <= f64::EPSILON * (a11.abs() + a12.abs()) * (a21.abs() + a22.abs()) {
+        return Ok(None);
+    }
+    let su = (f1 * a22 - f2 * a12) / det;
+    let sv = (a11 * f2 - a21 * f1) / det;
+    // how far the point is from the foot the equations name
+    let off = (du * su + dv * sv).length();
+    let near = off.is_finite() && off <= 2.0 * gap + edge.tol;
+    Ok((near && w.dot(edge.b) > 0.0).then_some((p, uv)))
+}
 
 /// How far from the root [`FootBlend::of_faces`] steps along a side to read whether the face
 /// holds it: the bead's fit tolerance, the least the bead is made to, and a thousand times a
