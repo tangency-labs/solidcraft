@@ -2,8 +2,10 @@
 resolver = "3"
 members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 # Third-party code kept with local fixes (vendor/), and the vendored SolidCore kernel (solidcore/);
-# neither is linted as ours. See CONTRIBUTING.md, "How the code is laid out".
-exclude = ["solidcore", "vendor"]
+# neither is linted as ours. See CONTRIBUTING.md, "How the code is laid out". The scx kernel's
+# adapter (crates/kernel-scx) is a workspace of its own, so its git dependency is never fetched
+# by a build of this one.
+exclude = ["solidcore", "vendor", "crates/kernel-scx"]
 
 [workspace.package]
 version = "0.55.0"

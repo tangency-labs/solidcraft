@@ -22,6 +22,7 @@ later.
 |---|---|---|---|---|---|---|
 | solidcore | `crates/kernel` (`Solidcore`) | SolidCraft | always on | all (`OpKind::ALL`) | the reference | the reference |
 | Open CASCADE (OCCT) 8.0.1, experiment | `crates/kernel` (`backend/occt.rs`), over `vendor/occt-capi` | SolidCraft (experiment) | `backend-occt` | box, cylinder, sphere, torus, extrude (not tapered) and revolve of sketch profiles, boolean, fillet (constant radii, mitred turns, the Fillet feature's too), equal chamfer, shell, thicken, offset faces, draft, loft (two sections, or a section to a point; no rails), split of a body by a plane (one piece each side), trim of a sheet by a plane | fails: 179 of 185 corpus designs (solidcore 182) | fails: 2 of 30 cases looser (at most 2.2e-13), 0 wrong |
+| scx at `8bff8c22166e`, to try | `crates/kernel-scx` (`ScxKernel`, a `HeldKernel`), a workspace of its own | scx's maintainers (brett19) | `kernel-scx`, in `crates/kernel-scx` only | box, cylinder, sphere, torus, extrude and revolve of lines, arcs and cubic Béziers, boolean, fillet (constant, one radius per edge), equal chamfer, shell, thicken (one side), offset faces | not run | not run |
 
 The Open CASCADE row is an experiment that checks the interface fits a second kernel; no build we
 ship routes anything to it. OCCT is LGPL-2.1 with the Open CASCADE exception: it lives in
@@ -122,6 +123,51 @@ bodies.
 
 So the interface took a second kernel without changes to the trait, and the gaps are in what the
 adapter carries back: history, construction sources and apart solids.
+
+### scx, pinned 2026-12-04
+
+scx (https://github.com/tangency-labs/scx, Apache-2.0) is a layered Rust B-rep kernel that began
+as a copy of solidcore. `crates/kernel-scx` holds it behind the interface as a `HeldKernel`: the
+bodies it makes stay scx `Brep`s, answered through `HeldBody` (box, counts, topology, triangles,
+mass, scx's own check, the model cache's stored form), and cross to solidcore's record as an exact
+body that the router assembles (`HeldBody::export_exact`). It depends on scx's crates directly,
+whatever layer each is, by a git dependency pinned to one commit.
+
+It is a workspace of its own, left out of the main one. Cargo resolves every dependency of a
+workspace member, optional or not, so a `kernel-scx` feature in the main workspace would make every
+build, CI job and offline packaging build fetch scx even with the feature off. Build and choose it
+like this:
+
+```sh
+cd crates/kernel-scx
+cargo build --profile ci --features kernel-scx
+SOLIDCRAFT_KERNEL=scx target/ci/solidcraft-cli-scx run replay.json --in design.sc
+```
+
+The binary lands in `crates/kernel-scx/target` unless `CARGO_TARGET_DIR` says otherwise. Without `SOLIDCRAFT_KERNEL=scx` it is
+`solidcraft-cli`, with solidcore running everything. With it, the router asks scx first for each
+operation it maps. What scx refuses, or what the adapter does not map, the router runs on solidcore,
+and the CLI counts each fallback when the run ends. The adapter never calls solidcore itself.
+
+| Operation | scx crate | In this adapter |
+|---|---|---|
+| box, cylinder, sphere, torus | `scx-make` | yes |
+| extrude (blind, between) | `scx-make` | lines, arcs, circles, cubic Béziers; conics and degree-4+ Béziers refused; one region's material; sides as drawn, no history |
+| revolve (partial, full) | `scx-make` | as extrude |
+| boolean (union, cut, intersect) | `scx-boolean` | yes, on two scx bodies |
+| fillet, constant radius | `scx-blend` | yes, picks resolved by scx's exact closest edge; mitred and auto turns; swept turns refused |
+| fillet, one radius per edge | `scx-blend` | yes |
+| chamfer, equal | `scx-blend` | yes |
+| shell, offset faces | `scx-offset` | yes |
+| thicken | `scx-offset` | one side; both sides refused |
+| tessellation, mass properties, check | `scx-tess`, `scx-mass`, `scx-check` | yes, on scx's own form |
+| topology, model cache | `scx-brep`, `scx-record` | yes |
+| exchange into the record | `scx-curve`, `scx-nurbs`, `scx-nurbs-surface`, `scx-surface` | planes, cylinders, cones, spheres, tori and NURBS as themselves; scx's procedural faces as their NURBS form; parabola and hyperbola edges and solids with cavities refused |
+| tapered extrude, draft, move face, sweep, loft, split, trim, unequal chamfer, setbacks | `scx-taper`, `scx-local`, `scx-make`, `scx-boolean`, `scx-blend` | refused by name (not mapped yet) |
+| STEP import and export | `scx-step` | not routed: SolidCraft's STEP stays solidcore's (design §2) |
+
+No history comes back yet, so construction sources and names come from geometry alone. The naming
+and accuracy gates have not been run on it.
 
 ### Cache compatibility
 

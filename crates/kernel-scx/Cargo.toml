@@ -1,0 +1,86 @@
+# scx (https://github.com/tangency-labs/scx) behind SolidCraft's kernel interface: an adapter
+# for trying the kernel, never part of a build we ship (docs/kernel-support.md, "scx").
+#
+# This crate is a workspace of its own, left out of the main one (the root Cargo.toml's
+# `exclude`). Cargo resolves every dependency of every workspace member, optional or not, so an
+# optional git dependency in the main workspace would make every build, CI job and packager's
+# offline build fetch scx. Here it costs nothing unless someone builds this directory:
+#
+#     cd crates/kernel-scx && cargo build --profile ci --features kernel-scx
+#     SOLIDCRAFT_KERNEL=scx target/ci/solidcraft-cli-scx run replay.json --in design.sc
+[workspace]
+resolver = "3"
+
+[package]
+name = "solidcraft-kernel-scx"
+description = "The scx kernel behind SolidCraft's kernel interface (kernel-api): an adapter to try scx, opt-in only"
+version = "0.55.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+# The CLI with the scx kernel compiled in (`solidcraft-cli-scx`); without it, the adapter library only.
+kernel-scx = ["dep:solidcraft-cli", "dep:solidcraft-engine"]
+
+[[bin]]
+name = "solidcraft-cli-scx"
+path = "src/bin/solidcraft-cli-scx.rs"
+required-features = ["kernel-scx"]
+
+[dependencies]
+# The kernel interface, and nothing else of SolidCraft's in the library.
+solidcraft-kernel-api = { path = "../kernel-api" }
+# The composition root of `solidcraft-cli-scx` only.
+solidcraft-cli = { path = "../../apps/solidcraft-cli", optional = true }
+solidcraft-engine = { path = "../engine", optional = true }
+# scx, pinned to one commit of its main branch (2026-12-04, "04: rule FM4"). Moving the pin is
+# a change of its own, with the support table in docs/kernel-support.md measured again.
+scx-num = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-brep = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-surface = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-planar = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-make = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-boolean = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-blend = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-offset = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-tess = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-mass = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-bodyq = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-curve = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-nurbs = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-nurbs-surface = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-check = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+scx-record = { git = "https://github.com/tangency-labs/scx", rev = "8bff8c22166ec73641c0785903f4551a10fbd272" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+# The main workspace's build profiles, which a workspace of its own does not inherit.
+[profile.dev]
+opt-level = 1
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.ci]
+inherits = "dev"
+opt-level = 1
+debug = 0
+debug-assertions = false
+overflow-checks = true
+incremental = false
+
+[profile.ci.package."*"]
+opt-level = 2
+
+[profile.profiling]
+inherits = "release"
+lto = false
+debug = 0

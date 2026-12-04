@@ -231,7 +231,6 @@ fn is_cli_name(program: &std::ffi::OsStr) -> bool {
     std::path::Path::new(program).file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("solidcraft-cli"))
 }
 
-/// Runs the command this process's arguments name, as `solidcraft-cli` does.
 /// The kernels besides solidcore this binary is built with, for `SOLIDCRAFT_KERNEL` to choose
 /// from: the composition root's list (`docs/design/kernel-layer.md` §3, "Only the composition root
 /// names a kernel"), for the window and the CLI alike. None in the builds we ship; the probe
@@ -248,7 +247,16 @@ pub fn compiled_kernels() -> Vec<std::sync::Arc<dyn solidcraft_engine::kernel::a
 /// Registers the kernel `SOLIDCRAFT_KERNEL` names, of [`compiled_kernels`]: the one place a
 /// binary picks its kernel. Called once at start by the window and the CLI.
 pub fn install_kernel() -> Option<&'static str> {
-    solidcraft_engine::kernel::held_kernel::install(compiled_kernels())
+    install_kernel_with(Vec::new())
+}
+
+/// [`install_kernel`], with `extra` kernels beside [`compiled_kernels`]: for a composition root
+/// outside this workspace that builds its own kernel's adapter in (`crates/kernel-scx`, whose
+/// `solidcraft-cli-scx` is this CLI with the scx kernel). `SOLIDCRAFT_KERNEL` still chooses.
+pub fn install_kernel_with(extra: Vec<std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>>) -> Option<&'static str> {
+    let mut kernels = compiled_kernels();
+    kernels.extend(extra);
+    solidcraft_engine::kernel::held_kernel::install(kernels)
 }
 
 /// After a run with another kernel registered: every fallback to solidcore it made, and the
@@ -264,7 +272,14 @@ fn report_kernel(kernel: &str) {
     solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
 }
 
+/// Runs the command this process's arguments name, as `solidcraft-cli` does.
 pub fn run() -> ExitCode {
+    run_with_kernels(Vec::new())
+}
+
+/// [`run`], with `extra` kernels beside [`compiled_kernels`] for `SOLIDCRAFT_KERNEL` to choose
+/// from ([`install_kernel_with`]).
+pub fn run_with_kernels(extra: Vec<std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>>) -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
     // binary serves both the window and the CLI.
@@ -279,7 +294,7 @@ pub fn run() -> ExitCode {
     if args.first().map(String::as_str) != Some("kernel-cases") {
         solidcraft_engine::kernel::rigor::follow_designs();
     }
-    let kernel = install_kernel();
+    let kernel = install_kernel_with(extra);
     // Designs that hold STEP files open from the converted imports this build kept (the rig's
     // cases read every file themselves).
     if args.first().map(String::as_str) != Some("kernel-cases") {
