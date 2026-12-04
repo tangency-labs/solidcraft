@@ -404,6 +404,8 @@ test('checkSlowdown: the author asks, a maintainer decides with the label', asyn
   assert.match(f.failures[0], /ladder\/04-x\/012-loft — 3x exact fit/);
   assert.match(f.failures[0], /`slowdown-accepted` label/);
   assert.match(f.failures[0], /cargo xtask perf/);
+  // The author learns the block lifts on its own: the label, or a fix that drops the line.
+  assert.match(f.failures[0], /stops blocking your pull request as soon as a maintainer adds the label, or as soon as you push a fix/);
   // The label, added by a maintainer, is the decision: the check re-runs on `labeled` and passes.
   f = fakes({ ...pr, labels: [{ name: pc.SLOWDOWN_LABEL }] }, { files });
   assert.equal((await pc.checkSlowdown(f)).accepted, true);

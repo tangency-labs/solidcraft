@@ -463,6 +463,9 @@ fn explain(failing: &[&Finding]) -> String {
          3. If the slowdown is the point of your change (an exact result where an approximate one was, a model that used to be refused), \
          add `<case> <limit> <why>` to `{ACCEPTED}` (the limit is how many times as slow it may get, like `3x`) and say why in the pull request. That line is a request: a maintainer decides, \
          and adds the `slowdown-accepted` label if they agree. Nothing else is needed from you.\n\n\
+         **When this check stops blocking your pull request.** Nobody has to unblock it by hand. Either you push code that no longer makes \
+         the case dramatically slower or worse, and the check passes on that push (remove any line you added for the case). Or a maintainer \
+         accepts the slowdown: with your line in the list and their `slowdown-accepted` label on the PR, the check passes.\n\n\
          More: tests/kernel-cases/README.md, \"The speed and quality gate\".\n"
     );
     md
@@ -1181,6 +1184,9 @@ echo 'RESULT'
             "cargo xtask perf --ladder",
             "a maintainer decides",
             "`slowdown-accepted` label",
+            // The author learns the block lifts on its own: a push that fixes it, or a maintainer's acceptance.
+            "**When this check stops blocking your pull request.** Nobody has to unblock it by hand.",
+            "the check passes on that push",
         ] {
             assert!(md.contains(part), "{part} missing from:\n{md}");
         }

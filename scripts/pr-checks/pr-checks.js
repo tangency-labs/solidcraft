@@ -298,7 +298,9 @@ const SLOWDOWN_HELP =
   `A maintainer decides whether main takes a dramatic slowdown or a worse output: they add the ` +
   `\`${SLOWDOWN_LABEL}\` label when the reason is worth the price, and this check passes. If it is not ` +
   'meant, find the cause instead: `cargo xtask perf` shows it on your machine, and the speed and quality ' +
-  'gate\'s message names where the time or the calls went (tests/kernel-cases/README.md, "The speed and quality gate").';
+  'gate\'s message names where the time or the calls went (tests/kernel-cases/README.md, "The speed and quality gate"). ' +
+  'This check stops blocking your pull request as soon as a maintainer adds the label, or as soon as you push a fix ' +
+  'that no longer slows the case down and remove the line again: nobody has to unblock it by hand.';
 
 async function checkSlowdown({ github, context, core }) {
   const pull = context.payload.pull_request;
