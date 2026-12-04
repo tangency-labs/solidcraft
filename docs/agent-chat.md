@@ -625,6 +625,20 @@ agents](plugins.md#plugins-as-tools-for-agents)). A call to one always waits for
 time. So does opening a file with an importer plugin (`file.import`, or `doc.open` of a file an
 installed importer opens), alone or in a batch. The plugin opens none of its own dialogs.
 
+Two of the agent's own modes change what SolidCraft's tools may do:
+
+- **Plan mode.** While the agent plans (Claude Code's or OpenCode's **Plan**, in the panel's
+  header), nothing in the design changes. A modelling command, a file action or a Hole review is
+  refused, whatever the setting above and even after **Always allow**, and the chat says why; so
+  is a change that was waiting for **Allow** when the agent started planning. The agent can still
+  read the design, measure it and take pictures of it. Only an answer to the plan's question
+  while its message is in progress approves it.
+- **Yes, manually approve edits.** When you approve a plan with this answer, every change to the
+  design waits for **Allow** or **Deny**, as with **Ask every time**; a command you allowed with
+  **Always allow** still runs. That lasts until the agent's mode changes again (you pick another
+  mode, or it plans again) or **New chat**. Approved with another yes (auto-accept edits, auto
+  mode), changes follow the setting above.
+
 These settings cover SolidCraft's tools. A coding agent's own tools (its shell, its file edits)
 follow the agent's own mode, which you pick in the panel's header. When an agent asks before
 using one of the chat's own SolidCraft tools and names it exactly as the Claude adapter does

@@ -529,15 +529,21 @@ fn strips_jogged_alike_between_two_plates_close_their_rings_and_are_recognized()
 
 /// A collar modelled as a plain solid, as #11903's B_SOLID: a 200 x 150 plate 2 thick with a
 /// 100 x 80 opening, and a wall 2 thick and 22 high standing on each edge of the opening, on the
-/// plate's side, the walls closed where they meet at its corners, every bend sharp. Laid flat in
-/// the opening, the walls run into each other at its corners: it is refused, naming the corner,
-/// as Convert refuses it, and the body is left as it was. Read from the plate's outside face (the
-/// opening there 100 x 80, its edges at the bends' sharps), each bend's zone runs from 3 (the
-/// outside setback, R + T) short of its sharp for 2.953 (the allowance), wholly on the plate's
-/// side of the opening's edge: before, no wall counted as laid out in the opening, and it built
-/// in pieces (8 shells, 54049 mm³) with no warning.
+/// plate's side, the walls closed where they meet at its corners, every bend sharp. Read from the
+/// plate's outside face (the opening there 100 x 80, its edges at the bends' sharps; the rule T 2,
+/// R 1, K 0.44, its gap the default, T), each bend's zone runs from 3 (the outside setback, R + T)
+/// short of its sharp for 2.953 (the allowance, BA = (π/2)(R + K T)), wholly on the plate's side
+/// of the opening's edge. Laid flat in the opening, the walls would run into each other at its
+/// corners: each corner is cut on its diagonal, as Convert cuts a ring of walls. A wall lies no
+/// further out laid flat than unfolded about its sharp (BA − 2 (R + T) < 0), so the slit is the
+/// gap wide and each bend ends a = 2 / √2 = √2 from its corner: 100 − 2 √2 = 97.171573 and
+/// 80 − 2 √2 = 77.171573 long. Each wall's end is cut at 45° from there up its 22, giving up
+/// 8 T (22 a + 22² / 2) = 4369.803 mm³, as the note says. One shell; laid flat, (π/2) T² (½ − K)
+/// of the bends' length less, 131.451635 mm³; it folds back as it was. Before, it was refused
+/// ("run into each other when laid flat"), and earlier still built in pieces (8 shells, 54049 mm³)
+/// with no warning.
 #[test]
-fn a_collar_closed_at_its_corners_is_refused_not_built_in_pieces() {
+fn a_collar_closed_at_its_corners_is_recognized_with_its_corners_cut_on_the_diagonal() {
     let mut s = Session::default();
     let rule = json!({"name": "Collar", "thickness": "2 mm", "bend_radius": "1 mm", "k_factor": 0.44, "active": true});
     run(&mut s, "sheet.manage_rules", rule);
@@ -550,11 +556,25 @@ fn a_collar_closed_at_its_corners_is_refused_not_built_in_pieces() {
     let solid = 200.0 * 150.0 * 2.0 - 100.0 * 80.0 * 2.0 + (104.0 * 84.0 - 100.0 * 80.0) * 20.0;
     assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
     let bends = json!([[0, -40, 0], [0, 40, 0], [-50, 0, 0], [50, 0, 0]]);
-    let e = s.execute("sheet.recognize", &json!({"body": "Part", "face": [-80, 0, 0], "bends": bends, "rule": "Collar"})).unwrap_err().to_string();
-    assert!(e.contains("two flanges that meet at a corner of a hole run into each other when laid flat"), "{e}");
-    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
+    let r = run(&mut s, "sheet.recognize", json!({"body": "Part", "face": [-80, 0, 0], "bends": bends, "rule": "Collar"}));
+    let note = r["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("4 corners where walls round an opening meet") && note.contains("4369.803 mm³ less"), "{r}");
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
+    let folded = volume(&mut s);
+    let f = flat(&mut s);
+    let num = |b: &Value, k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+    let made = f["bends"].as_array().cloned().unwrap_or_default();
+    assert!(made.iter().all(|b| (num(b, "angle_deg") - 90.0).abs() < 1e-6 && (num(b, "radius") - 1.0).abs() < 1e-9), "{made:?}");
+    let mut lengths: Vec<f64> = made.iter().map(|b| num(b, "length")).collect();
+    lengths.sort_by(f64::total_cmp);
+    let want = [77.171572875254, 77.171572875254, 97.171572875254, 97.171572875254];
+    assert!(lengths.len() == 4 && lengths.iter().zip(want).all(|(l, w)| (l - w).abs() < 1e-6), "{lengths:?}");
+    run(&mut s, "sheet.unfold", json!({}));
+    let laid = volume(&mut s);
+    assert!((folded - laid - 131.451635014).abs() < 1e-6, "folded {folded}, flat {laid}");
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((volume(&mut s) - folded).abs() < 1e-6, "{} vs {folded}", volume(&mut s));
 }
 
 /// STEP text of a solid with flat faces, each given as its outward normal and its corners in

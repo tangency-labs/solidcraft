@@ -2429,7 +2429,9 @@ fn a_filled_voronoi_grid_keeps_a_rim_inside_a_corner_that_turns_away_and_round_a
     let field = [l, hole];
     for corner_radius in [0.0, 1.0] {
         let plan = run(&field, &CellGridSpec { corner_radius, ..voronoi(2, 0.7, Clip::Snap) });
-        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        // Cells the rim cuts small are rounded under the radius, and the plan says so (#25863).
+        let tight = |w: &String| corner_radius > 0.0 && w.contains("under the corner radius");
+        assert!(plan.warnings.iter().all(tight), "{:?}", plan.warnings);
         assert!(plan.partial > 0 && plan.whole > 0);
         let mut least = f64::INFINITY;
         for cell in &plan.cells {
@@ -3242,4 +3244,18 @@ fn a_snap_inset_is_refused_with_voronoi_cells() {
     assert!(e.contains("snap inset"), "{e}");
     // An inset of 0 is no inset.
     assert!(plan(&field, &voronoi(5, 0.6, Clip::Snap)).is_ok());
+}
+
+/// #25863: in a cell that also meets a freely trimmed field edge, only the corners off that edge
+/// are counted.
+#[test]
+fn a_voronoi_cell_trimmed_freely_at_the_field_is_not_warned_of_for_a_snapped_keepout() {
+    // A 10 mm strip: the cells that meet the keep-out in its middle meet the strip's edges too.
+    let hole = Loop2 { segs: vec![Seg2::Arc { center: v(20.0, 5.0), radius: 3.0, start: 0.0, sweep: std::f64::consts::TAU }] };
+    let field = [rect(0.0, 0.0, 40.0, 10.0), hole];
+    let spec = CellGridSpec { corner_radius: 1.0, keepout_clip: Some(Clip::Snap), ..voronoi(0, 0.5, Clip::Free) };
+    let plan = run(&field, &spec);
+    // 16 sharp corners in all, 6 of them on the freely trimmed field edges. Of the 10 counted, 4 are
+    // at cells that meet the keep-out alone and 6 on the snapped side of mixed cells.
+    assert!(plan.warnings.iter().any(|w| w.starts_with("10 corners are sharp")), "{:?}", plan.warnings);
 }

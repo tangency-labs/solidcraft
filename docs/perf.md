@@ -1345,7 +1345,8 @@ features whose inputs and targets stay strictly inside their own component: boxe
 (without reference edges), spheres, tori and cones (new-body and component-local join/cut/intersect),
 embedded STEP/mesh imports, sketches on explicit local planes without links or 3D wires,
 extrudes (without To/From Object or picked placements), revolves (without To Object or external
-axes), sweeps and lofts over own sketches/bodies, fillets, chamfers, shells, drafts (on local
+axes), sweeps and lofts over own sketches/bodies, pipes (along an own sketch or an own body's edges),
+coils (numeric or own-sketch axis; own section sketch), construction planes on local planes, fillets, chamfers, shells, drafts (on local
 neutral planes), holes (without To Object or reference edges), threads (faces, target bodies and
 the bodies they mark or cut all their own; Up To a local plane), patterns and mirrors (without
 component patterns, picked placements, external axes or foreign sources), moves (without model
@@ -1361,6 +1362,10 @@ The borrowed-document `evaluate` invalidates the retained proof. A saved model e
 shared-input proof on its first ordinary refresh; this does not change saved model formats.
 Renaming results and adopting solved sketches also invalidate it: result labels and
 fingerprints can change while the geometry state stays identical.
+
+`placement_local_feature` matches every feature kind by name, with no catch-all: a new kind does not
+compile until it is given a rule or listed as not classified. Kinds not classified yet are listed
+together, so adding one means checking all of its inputs and moving it to its own arm with a test.
 
 Every non-placement document field and every feature field is compared explicitly. Immutable
 import arrays/text are accepted by retained Arc identity; replacing an allocation conservatively
@@ -1558,3 +1563,24 @@ mesh the bodies drawn from their mesh at the new chord and project them.
 
 The sheets exported as SVG at 1:4, 1:2 and 1:5 after the changes have the same paths from both
 builds.
+
+## A command that reads a drawn sheet draws nothing again (2026-12-03, #25781)
+
+`drawing.export`, `drawing.print`, `drawing.scene` and `drawing.scene.hit` read a sheet by building
+it: every view was drawn again, although the window had just drawn the same views from the same
+model and kept them. On the design above, each export of the sheet the window showed took 5 s. The
+build now takes a view from the provider cache when the cache holds it as it draws now (the same
+model state, or one that shows the same, and the same view settings), and draws only the others.
+A view's job draws as the build does, so the lines are the same.
+
+The sheet with four views, drawn in the window, then read by command (Apple M2 Max, `profiling`
+builds, 2 rounds of each build in turn):
+
+| | Before | After |
+|---|---:|---:|
+| `drawing.export` to SVG (6 runs) | 5.0 s (5.0 to 5.4) | 0.05 s (0.03 to 0.06) |
+| `drawing.export` to PDF (2 runs) | 5.0 s | 0.05 s |
+| `drawing.scene` (2 runs) | 5.0 s (4.9 to 5.1) | 0.05 s |
+
+The SVG has the same paths from both builds (object ids left out, as each run makes new ones). A
+sheet no window has drawn is built as before.
