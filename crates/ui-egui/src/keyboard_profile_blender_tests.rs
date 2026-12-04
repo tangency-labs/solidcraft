@@ -51,6 +51,6 @@ fn blender_profile_leaves_typed_sizes_alone() {
     h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();
     let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-    let longest = sketch.points.iter().map(|p| p.pos.x.hypot(p.pos.y)).fold(0.0, f64::max);
-    assert!((longest - 50.0).abs() < 1e-6, "a 50 mm line, not {longest}");
+    let typed: Vec<f64> = sketch.constraints.iter().filter_map(|c| c.kind.value()).collect();
+    assert_eq!(typed, [50.0], "the typed digits set the line's length");
 }
