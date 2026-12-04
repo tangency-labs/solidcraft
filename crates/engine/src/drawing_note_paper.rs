@@ -15,6 +15,7 @@ use solidcore_record::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::note::{Note, Resolved};
+use solidcraft_feature_drawing::leader;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::HAlign;
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -46,7 +47,7 @@ pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, letterin
         };
         let points = leader_points(*tip, &drawn);
         // Its arrowhead points at its tip from the next point, as the arrowhead is placed.
-        layout.arrows.extend(points.get(1).and_then(|next| (*tip - *next).normalized()).map(|dir| (*tip, dir)));
+        layout.arrows.extend(points.get(1).and_then(|next| leader::arrow_direction(*tip, *next)).map(|dir| (*tip, dir)));
         layout.lines.push((LineRole::Leader, points));
         items.extend(drawn);
     }
