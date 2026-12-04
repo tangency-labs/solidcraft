@@ -657,6 +657,30 @@ mod tests {
         assert!(s.model.results.iter().any(|r| r.name == "Plate" && r.error.is_some()));
     }
 
+    /// Structural delete preparation must not close the sketch before its curves go.
+    #[test]
+    fn a_sketch_delete_mixed_with_a_feature_keeps_both_deletions() {
+        let mut s = Session::default();
+        let spare = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.finish", json!({}));
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        let curve = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}))["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let items = json!([{"type": "sketch_curve", "id": curve}, {"type": "feature", "id": spare}]);
+        let before = s.doc.clone();
+        run(&mut s, "selection.delete", json!({"items": items, "dry_run": true}));
+        assert_eq!(*s.doc, *before, "checking leaves both items intact");
+        let deleted = run(&mut s, "selection.delete", json!({"items": items}));
+        assert_eq!(deleted["skipped"], json!([]), "{deleted}");
+        assert!(s.doc.feature(spare).is_none());
+        assert!(s.doc.sketch(sk).unwrap().curve_index(&curve).is_none());
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.feature(spare).is_some());
+        assert!(s.doc.sketch(sk).unwrap().curve_index(&curve).is_some());
+    }
+
     /// A geometry-changing sketch delete must not evaluate the later extrusion and cuts,
     /// even with a cache too small to keep states. Count kept results, not elapsed time.
     #[test]

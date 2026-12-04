@@ -151,6 +151,17 @@ impl Session {
                 .get("items")
                 .and_then(Value::as_array)
                 .map(|items| items.iter().filter_map(|item| serde_json::from_value::<crate::Sel>(item.clone()).ok()).collect::<Vec<_>>());
+            // A mixed delete must consume the active sketch entities before its nested
+            // structural commands finish the edit. Finishing here would make the delete
+            // handler skip those entities as geometry outside an open sketch.
+            if self.active_sketch.is_some()
+                && selected.as_deref().unwrap_or(&self.selection).iter().any(|item| {
+                    matches!(item, crate::Sel::SketchCurve { .. } | crate::Sel::SketchPoint { .. } | crate::Sel::SketchConstraint { .. })
+                        || matches!(item, crate::Sel::Profile { sketch, .. } if Some(*sketch) == self.active_sketch)
+                })
+            {
+                return false;
+            }
             return selected.as_deref().unwrap_or(&self.selection).iter().any(|item| {
                 matches!(item, crate::Sel::Body { .. } | crate::Sel::Feature { .. } | crate::Sel::Occurrence { .. } | crate::Sel::Drawing { .. })
             });
