@@ -75,7 +75,7 @@ pub(crate) fn plate() -> Drawing {
         origin_feature: 1,
         edges: edges.map(String::from).to_vec(),
         centre: false,
-        end_of_first: false,
+        end_of_first: None,
         path: Vec::new(),
     };
     let edge = |name: &str| ModelEdge { body: "Plate".into(), origin_feature: 1, name: name.into(), path: vec![3, 7] };
