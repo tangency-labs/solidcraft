@@ -14,6 +14,48 @@ Penumbra now accepts bounded mixed rectangles, point lights and spotlights. Poin
 
 Hardware and software Vulkan also verify the independent distance and cone references. The 20 mm versus 40 mm center control yields about 3.986×, near the ideal 4× once area sampled across the center crop. Below the minimum distance and outside the spot cone, the relevant pixels are exactly black. The original source-light data, raw captures and the Opus project are not redistributed. Explicit light radiance is preserved; this change adds neither sun-disk transport nor general transparent shadows.
 
+## Shell-by-shell audit of the original optical geometry
+
+A separate native CPU diagnostic now checks up to 100,000 retained triangles
+per closed boundary, without changing production render admission. On the
+original archive, it matched all 30 stable optical targets and all 192,198
+triangle counts to the native inventory without changing the source. It read
+the original hashed blobs and tested their own local frame after centering
+and conversion to retained Float32. No curve was retessellated.
+
+**29 of 30 shells passed** topology, contact and exact plane enumeration, for
+192,148 triangles. The largest shell (89,600 triangles, 89,600 exact planes)
+passed with a 14.7 MiB contact index and 918,978 exact pair tests, not the
+approximately four billion exhaustive pairs. The exact lattice was too wide
+for four shells; a capped robust equality fallback enumerated their planes.
+A synthetic 65,536-triangle tetrahedron independently retained the analytical
+volume and four plane classes.
+
+The only local refusal was a 50-triangle body. A separate exhaustive search
+using the original archive Float64 coordinates, with no camera translation
+or Float32 conversion, found a non-topological contact. Two individual
+candidate pairs were then confirmed in both coordinate representations.
+This finding cannot be dismissed as Float32 conversion alone. Do not repair
+or substitute geometry silently or weaken the contact guard.
+
+The archive’s stored occurrence transforms do not reconstruct the complete
+current solved placement. Local certificates are intentionally **not**
+claims about shell separation or nested media, camera-relative Float32
+quantization, transparent shadows, native slot/memory limits, or a full Opus
+render. The next geometry gate requires exact solved placements followed by
+inter-body contact and ordered-media tests.
+
+[Aggregate audit evidence](../../tools/penumbra/evidence/opus-optical-shell-audit.json)
+
+```sh
+python tools/penumbra/prepare_opus_optical_audit.py ORIGINAL.sc INVENTORY.json SAVED_SHOT.json NEW_PRIVATE_DIRECTORY
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --synthetic
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- NEW_PRIVATE_DIRECTORY
+# Optional exact source witness: --witness PRIVATE_SHELL.tri64
+```
+
+Staged mesh payloads and private stable targets are not part of this PR.
+
 ## Acceptance checklist
 
 1. **Keep the real shot whole.** Use the exact original stable-target inventory and saved appearance records. Capture hashes and an immutable CAD/shot receipt, and compare before and after the render. Do not substitute opaque surfaces, trivialize the transparent shadow model, lower geometry without explicit accounting, or replace scanned assets with generic colors.

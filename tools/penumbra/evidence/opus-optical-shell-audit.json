@@ -1,0 +1,31 @@
+{
+  "scope": "body-local optical shell audit, no solved placement and no render admission",
+  "original_shells": 30,
+  "original_triangles": 192198,
+  "topology_contact_and_exact_plane_pass": 29,
+  "certified_local_triangles": 192148,
+  "robust_plane_fallback_count": 4,
+  "largest_shell": {
+    "triangles": 89600,
+    "exact_planes": 89600,
+    "contact_index_bytes": 15450616,
+    "index_visits": 17490250,
+    "exact_pair_tests": 918978,
+    "cpu_milliseconds": 549
+  },
+  "retained_triangle_count_in_refusal": 50,
+  "archive_F64_pair_witnesses_confirmed": 2,
+  "retained_F32_pair_witnesses_confirmed": 2,
+  "synthetic": {
+    "triangles": 65536,
+    "volume_mm3": 85.33333333333333,
+    "exact_planes": 4,
+    "contact_index_bytes": 8389112,
+    "index_visits": 6472688,
+    "exact_pair_tests": 519642
+  },
+  "closed_mesh_unit_tests_passed": 11,
+  "original_inputs_unchanged": true,
+  "production_limits_unchanged": true,
+  "render_launched": false
+}

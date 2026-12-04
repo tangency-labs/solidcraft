@@ -1,6 +1,7 @@
 //! Opt-in Render v2 image executor. Not registered by any app or used as a fallback.
 mod caustic_receiver;
 mod closed_mesh;
+pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod core;
 mod film;
 mod hdr_environment;
