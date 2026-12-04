@@ -5429,7 +5429,7 @@ pub fn fillet_two_distances(
             sizes: &sizes,
             along: &along,
         };
-        let pass = together(&picked, section, Turn::Mitre, &[], contract);
+        let pass = together(&picked, section, Turn::Mitre, &[], &[], contract);
         if let Err(e) = pass_or_refuse(k, b, pass)? {
             return Ok(Err(e));
         }
