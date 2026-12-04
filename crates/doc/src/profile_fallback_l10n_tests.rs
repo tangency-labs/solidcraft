@@ -1,0 +1,72 @@
+//! Reading profile fallback notes back from a feature's warning text: the engine keeps the
+//! English wording for scripts and for tests, and the interface translates it by these parts.
+
+#[test]
+fn all_five_profile_fallback_notes_read_back_with_their_parts() {
+    let cut = concat!(
+        "the profile of Sketch1 bounded by `l1`, `a2` is cut by another curve now; ",
+        "using the 3 pieces inside it (islands inside it stay holes)",
+    );
+    let read = profile_fallback_parts(cut).unwrap();
+    assert_eq!(read.kind, ProfileFallbackKind::CutByCurve);
+    assert_eq!((read.before, read.after), ("", ""));
+    assert_eq!((read.sketch, read.curves, read.count), ("Sketch1", "`l1`, `a2`", 3));
+
+    let shared = concat!(
+        "no profile of Sketch6 is bounded by exactly `l3`, `l9`, `a1`, `l6`, `a2`, `l7` any more ",
+        "(`a1`, `a2` no longer on it, `l4` new); using the profile that shares 4 of its 6 curves",
+    );
+    let read = profile_fallback_parts(shared).unwrap();
+    assert_eq!(read.kind, ProfileFallbackKind::SharedCurves);
+    assert_eq!(read.sketch, "Sketch6");
+    assert_eq!(read.curves, "`l3`, `l9`, `a1`, `l6`, `a2`, `l7`");
+    assert_eq!(read.changes, "`a1`, `a2` no longer on it, `l4` new");
+    assert_eq!((read.shared, read.total), (4, 6));
+
+    let hairline = concat!(
+        "no profile of Quarter is bounded by exactly `s1`, `s2` any more ",
+        "(`s2` no longer on it, a hairline piece the profile search now leaves out); ",
+        "using the profile with the rest of its curves",
+    );
+    let read = profile_fallback_parts(hairline).unwrap();
+    assert_eq!(read.kind, ProfileFallbackKind::Hairline);
+    assert_eq!(read.gone, "`s2`");
+    assert_eq!((read.sketch, read.curves), ("Quarter", "`s1`, `s2`"));
+
+    let sided_cut = concat!(
+        "the profile of Bowl that lies inside `l1`, outside `a2` is cut by another curve now; ",
+        "using the 7 pieces inside it (islands inside it stay holes)",
+    );
+    let read = profile_fallback_parts(sided_cut).unwrap();
+    assert_eq!(read.kind, ProfileFallbackKind::SidedCut);
+    assert_eq!((read.sketch, read.sides, read.count), ("Bowl", "inside `l1`, outside `a2`", 7));
+
+    let sided_shared = concat!(
+        "no profile of Bowl lies right of `l1` any more; ",
+        "using the profile that lies the same way on 2 of those 3 curves",
+    );
+    let read = profile_fallback_parts(sided_shared).unwrap();
+    assert_eq!(read.kind, ProfileFallbackKind::SidedShared);
+    assert_eq!((read.sketch, read.sides, read.shared, read.total), ("Bowl", "right of `l1`", 2, 3));
+}
+
+#[test]
+fn profile_fallback_notes_keep_neighbouring_warnings_and_names_with_markers() {
+    let joined = concat!(
+        "an earlier warning; no profile of Sketch: cut is bounded by exactly `l1` any more ",
+        "(`l1` no longer on it); using the profile that shares 1 of its 2 curves; a later warning",
+    );
+    let read = profile_fallback_parts(joined).unwrap();
+    assert_eq!(read.before, "an earlier warning; ");
+    assert_eq!(read.after, "; a later warning");
+    assert_eq!(read.sketch, "Sketch: cut");
+
+    for other in [
+        "no profile of Sketch1 is bounded by exactly curves any more",
+        "no profile of Sketch1 is bounded by exactly `l1` any more (); using the profile that shares x of its 2 curves",
+        "the profile of Sketch1 bounded by `l1` is cut by another curve now; using the n pieces inside it (islands inside it stay holes)",
+        "some other warning",
+    ] {
+        assert!(profile_fallback_parts(other).is_none(), "{other}");
+    }
+}

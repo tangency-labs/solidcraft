@@ -498,6 +498,143 @@ pub fn lost_projection_parts(text: &str) -> Option<LostProjectionsText<'_>> {
     Some(LostProjectionsText { feature: rest.get(..at)?, count: 1, listed: rest.get(at + 2..)?, more: 0 })
 }
 
+/// Which of the profile fallback notes a text holds ([`profile_fallback_parts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileFallbackKind {
+    /// A loop of curves now cuts the picked region; its pieces are taken.
+    CutByCurve,
+    /// The closest loop by shared curves is taken, with a list of what changed.
+    SharedCurves,
+    /// A hairline piece the profile search no longer routes through was left out.
+    Hairline,
+    /// A sided pick whose region was cut; its pieces are taken.
+    SidedCut,
+    /// A sided pick whose closest loop by shared curves is taken.
+    SidedShared,
+}
+
+/// A profile fallback note read back from a feature's warning text, with the untouched text
+/// before and after it (several notes from one evaluation are joined with `"; "`). `None` for
+/// any other message. The curve ids are returned exactly as written, so a translation can keep
+/// them while translating the wording around them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileFallbackText<'a> {
+    pub kind: ProfileFallbackKind,
+    pub before: &'a str,
+    pub after: &'a str,
+    pub sketch: &'a str,
+    /// Backtick-quoted curve ids the saved loop named.
+    pub curves: &'a str,
+    /// The `no longer on it` / `new` changes of [`ProfileFallbackKind::SharedCurves`].
+    pub changes: &'a str,
+    /// The curves left out by [`ProfileFallbackKind::Hairline`].
+    pub gone: &'a str,
+    /// The saved sides (`inside \`l1\`, outside \`l2\``) of a sided fallback.
+    pub sides: &'a str,
+    pub count: usize,
+    pub shared: usize,
+    pub total: usize,
+}
+
+fn profile_fallback_number(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// The profile fallback notes a feature warns with, read back from their English wording so the
+/// interface can say the same thing in its own language while keeping curve ids and names as
+/// given. A sketch name may itself contain the wording, so each note's start is the last matching
+/// marker before the phrase that identifies it; the text outside the note is returned untouched.
+pub fn profile_fallback_parts(text: &str) -> Option<ProfileFallbackText<'_>> {
+    const CUT: &str = " is cut by another curve now; using the ";
+    const PIECES: &str = " pieces inside it (";
+    const NO_PROFILE: &str = "no profile of ";
+    const MORE: &str = " any more (";
+    const HAIRLINE: &str = " no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves";
+    const SHARED: &str = "); using the profile that shares ";
+    const SIDED_MORE: &str = " any more; using the profile that lies the same way on ";
+
+    if let Some(at) = text.find(CUT) {
+        let head = &text[..at];
+        let start = head.rfind("the profile of ")?;
+        let (before, between) = head.split_at(start);
+        let between = &between["the profile of ".len()..];
+        let tail = &text[at + CUT.len()..];
+        let (count, tail) = tail.split_once(PIECES)?;
+        let count = profile_fallback_number(count)?;
+        let after = tail
+            .strip_prefix("islands inside it stay holes")
+            .and_then(|after| after.strip_prefix(')'))?;
+        let (kind, sketch, curves, sides) = if let Some((sketch, curves)) = between.split_once(" bounded by ") {
+            if !curves.starts_with('`') {
+                return None;
+            }
+            (ProfileFallbackKind::CutByCurve, sketch, curves, "")
+        } else if let Some((sketch, sides)) = between.split_once(" that lies ") {
+            if !sides.contains('`') {
+                return None;
+            }
+            (ProfileFallbackKind::SidedCut, sketch, "", sides)
+        } else {
+            return None;
+        };
+        if sketch.is_empty() {
+            return None;
+        }
+        return Some(ProfileFallbackText { kind, before, after, sketch, curves, changes: "", gone: "", sides, count, shared: 0, total: 0 });
+    }
+
+    if let Some(at) = text.find(MORE) {
+        let head = &text[..at];
+        let start = head.rfind(NO_PROFILE)?;
+        let (before, between) = head.split_at(start);
+        let (sketch, curves) = between[NO_PROFILE.len()..].split_once(" is bounded by exactly ")?;
+        if sketch.is_empty() || !curves.starts_with('`') {
+            return None;
+        }
+        let tail = &text[at + MORE.len()..];
+        let (kind, changes, gone, shared, total, after) = if let Some((gone, after)) = tail.split_once(HAIRLINE) {
+            (ProfileFallbackKind::Hairline, "", gone, 0, 0, after)
+        } else {
+            let (changes, tail) = tail.split_once(SHARED)?;
+            let (shared, tail) = tail.split_once(" of its ")?;
+            let (total, after) = tail.split_once(" curves")?;
+            (ProfileFallbackKind::SharedCurves, changes, "", profile_fallback_number(shared)?, profile_fallback_number(total)?, after)
+        };
+        return Some(ProfileFallbackText { kind, before, after, sketch, curves, changes, gone, sides: "", count: 0, shared, total });
+    }
+
+    if let Some(at) = text.find(SIDED_MORE) {
+        let head = &text[..at];
+        let start = head.rfind(NO_PROFILE)?;
+        let (before, between) = head.split_at(start);
+        let (sketch, sides) = between[NO_PROFILE.len()..].split_once(" lies ")?;
+        if sketch.is_empty() || !sides.contains('`') {
+            return None;
+        }
+        let tail = &text[at + SIDED_MORE.len()..];
+        let (shared, tail) = tail.split_once(" of those ")?;
+        let (total, after) = tail.split_once(" curves")?;
+        let (shared, total) = (profile_fallback_number(shared)?, profile_fallback_number(total)?);
+        return Some(ProfileFallbackText {
+            kind: ProfileFallbackKind::SidedShared,
+            before,
+            after,
+            sketch,
+            curves: "",
+            changes: "",
+            gone: "",
+            sides,
+            count: 0,
+            shared,
+            total,
+        });
+    }
+    None
+}
+
 pub type Result<T> = std::result::Result<T, DocError>;
 
 #[cfg(test)]
@@ -510,6 +647,8 @@ mod feature_walk_tests;
 mod named_projection_tests;
 #[cfg(test)]
 mod old_cap_anchor_tests;
+#[cfg(test)]
+mod profile_fallback_l10n_tests;
 #[cfg(test)]
 mod saved_text_font_tests;
 #[cfg(test)]
