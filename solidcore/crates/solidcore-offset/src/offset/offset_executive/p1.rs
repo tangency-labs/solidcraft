@@ -2590,6 +2590,29 @@ impl OffsetExecutive {
                                     }
                                 }
                             }
+                            // (not upstream, solidcraft#26414) at an end of this smooth
+                            // seam where no vertex face is built, the offset meets the
+                            // faces of the other edges there only at that end
+                            let start = edge::vertex(original, edge_id)?;
+                            let end = edge::other_vertex(original, edge_id, start)?;
+                            for v in [start, end].into_iter().flatten() {
+                                if self.vertex_to_faces.second(v).is_some() {
+                                    continue;
+                                }
+                                for other in vertex::edges(original, v, None)? {
+                                    if other == edge_id {
+                                        continue;
+                                    }
+                                    for edge_face in self.edge_to_faces.seconds(other) {
+                                        relate_surface_pair(
+                                            result,
+                                            &mut no_ssi,
+                                            offset_face,
+                                            edge_face,
+                                        )?;
+                                    }
+                                }
+                            }
                         }
                     }
                 }

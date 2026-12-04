@@ -3557,6 +3557,88 @@ fn a_plate_thickens_and_offsets() {
 /// the twelve edges and an eighth of the ball at each of the eight corners: 26 faces, 48 edges
 /// (each moved face's 4 and each cylinder's 2 ends), 24 vertices (each corner's three). A sheet
 /// and the capi's bad distances are arguments, refused with the body as it came in.
+/// The perimeter of the ellipse of half-axes `a >= b`: `2 pi (a^2 - sum 2^(n-1) c_n^2) / M`
+/// over the arithmetic-geometric mean's steps from `a`, `b`, `c_0^2 = a^2 - b^2`, `M` their
+/// common limit (a circle: `2 pi a`).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn ellipse_perimeter(a: f64, b: f64) -> f64 {
+    let (mut x, mut y) = (a, b);
+    let (mut sum, mut power) = (0.5 * (a * a - b * b), 1.0);
+    for _ in 0..40 {
+        let c = 0.5 * (x - y);
+        (x, y) = (0.5 * (x + y), (x * y).sqrt());
+        sum += power * c * c;
+        power *= 2.0;
+    }
+    2.0 * PI * (a * a - sum) / x
+}
+
+/// The cylinder of height 10 on the ellipse of half-axes `a` and `b` in four exact rational
+/// quarters, so its wall is four faces meeting along four smooth seams.
+fn elliptic_cylinder(a: f64, b: f64) -> Body {
+    let ends = [[a, 0.0], [0.0, b], [-a, 0.0], [0.0, -b]];
+    let profile: Vec<_> = (0..4)
+        .map(|i| {
+            let (p, q) = (ends[i], ends[(i + 1) % 4]);
+            crate::sweep::Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [p[0], p[1], 0.0, 1.0],
+                    [
+                        p[0] + q[0],
+                        p[1] + q[1],
+                        0.0,
+                        std::f64::consts::FRAC_1_SQRT_2,
+                    ],
+                    [q[0], q[1], 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }
+        })
+        .collect();
+    crate::sweep::extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        crate::sweep::DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// solidcraft#26414: a quarter wall's offset and the round of the next quarter's rim meet
+/// only at the end of the smooth seam between the quarters, where no corner face is built,
+/// so the merge does not intersect them: 16 pairs fewer for the ellipse and for the circle
+/// (they found no curve, at about 66 ms each on the ellipse). The grown body is the
+/// cylinder's parallel body, by Steiner's formula with area `A`, perimeter `P`, height `h`:
+/// `h (A + P d + pi d^2) + 2 (A d + P pi d^2 / 4 + 2 pi d^3 / 3)`, met to the body's
+/// tolerance over its area (the ellipse's offset walls are fitted to it).
+#[test]
+fn a_rounded_offset_of_an_elliptic_cylinder_skips_the_faces_meeting_at_its_seam_ends() {
+    all_fixes();
+    let (h, d) = (10.0, 1.0);
+    for (a, b, pairs) in [(10.0, 2.0, 18), (2.0, 2.0, 22)] {
+        let body = elliptic_cylinder(a, b);
+        let (r, n) = session::counted(solidcore::kernel::WorkCounters::face_intersections, || {
+            offset_solid(&body, d, true)
+        });
+        r.unwrap();
+        assert_eq!(n, pairs, "{a} {b}");
+        assert!(body.is_manifold_solid().unwrap());
+        assert_eq!(body.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let (area, p) = (PI * a * b, ellipse_perimeter(a, b));
+        let want = h * (area + p * d + PI * d * d)
+            + 2.0 * (area * d + p * PI * d * d / 4.0 + 2.0 * PI * d * d * d / 3.0);
+        let bound = body.tolerance().unwrap() * body.area(1e-8).unwrap();
+        assert!(
+            (volume(&body) - want).abs() < bound,
+            "{a} {b}: {} {want} {bound}",
+            volume(&body)
+        );
+    }
+}
+
 #[test]
 fn a_block_offsets_as_a_solid_sharp_or_rounded() {
     all_fixes();
