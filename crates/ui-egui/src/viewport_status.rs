@@ -141,7 +141,9 @@ pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem
     let command = solidcraft_engine::find_command(&effect.command)?;
     let setting = match effect.setting {
         StatusSetting::Zebra { stripes } => tr!("ui.viewport_status_stripes", count = &stripes.to_string()),
-        StatusSetting::Draft { pull, angle_deg } => format!("{} · {angle_deg}°", direction(pull)),
+        StatusSetting::Draft { pull, angle_deg } | StatusSetting::Overhang { direction: pull, angle_deg, .. } => {
+            format!("{} · {angle_deg}°", direction(pull))
+        }
         StatusSetting::Environment => String::new(),
         StatusSetting::Accessibility { direction: from } => tr!("ui.viewport_status_from", direction = &direction(from)),
         StatusSetting::Curvature { radius_mm } => format!("R {}", crate::prefs::show_mm(app, radius_mm, 1)),
