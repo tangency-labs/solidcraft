@@ -3349,9 +3349,9 @@ fn pen_and_finger_taps_finish_move_only_on_empty_canvas() {
             *x = "10 mm".into();
         }
         h.frames(4);
-        let rect = h.app.viewport.rect.unwrap();
+        let drawable = h.app.viewport.layout.as_ref().unwrap().drawable;
         let pos = if empty {
-            rect.left_top() + egui::vec2(40.0, 100.0)
+            drawable.left_top() + egui::vec2(40.0, 80.0)
         } else {
             let [x, y] = h.at(&json!({"world":[15,10,20]})).unwrap();
             egui::pos2(x as f32, y as f32)
