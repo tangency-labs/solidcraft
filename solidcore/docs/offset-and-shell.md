@@ -146,7 +146,11 @@ than 1e-9 beside it, and a later cut across the seam puts its vertex on the edge
 edge of a face given its net (its UV trim curve an iso line) gets the net's iso curve along the
 seam, exactly, where that curve runs between the edge's own vertices within its tolerance
 (`seams_onto_iso_curves`, `p1.rs`). The seam lifted from the implicit offset lay up to 8.5e-7 off
-the net's seam line on a thickened closed loft.
+the net's seam line on a thickened closed loft. Where such a seam ends at a closed planar rim
+(the shelled box with a lofted tunnel), the rim's vertex lies that far beside the net's seam too,
+so it moves onto the seam first, when certified bounds keep it within τ_v / 2 of its old point,
+of the rim curve's ends and of the cap plane, and the new seam within the edge's tolerance of the
+old one (`closed_rims_on_seam`, #17608).
 
 ## 4. Folds, collapses and the largest wall
 
