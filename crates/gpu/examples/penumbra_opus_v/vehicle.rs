@@ -220,7 +220,27 @@ fn guard(m: &mut Part, a: Road, b: Road, sign: f64, width: f64) {
         m.quad([at(a, y, -1.7), at(b, y, -1.7), at(b, y, 5.), at(a, y, 5.)]);
     }
 }
-fn track(v: &Value) -> R<(Vec<ProductMesh>, Aabb3)> {
+fn track_chunk(parts: &mut Vec<ProductMesh>, chunk: Option<usize>, bins: [&mut Part; 4]) -> R<()> {
+    for (bin, (label, color, roughness, metallic)) in bins.into_iter().zip([
+        ("Road blackened steel", [57, 64, 76], 0.44, 1.),
+        ("Safety rails copper", [217, 104, 57], 0.34, 1.),
+        ("Lane markers ivory", [222, 204, 158], 0.60, 0.),
+        ("Rail support struts", [66, 92, 115], 0.42, 1.),
+    ]) {
+        let part = std::mem::take(bin);
+        if part.0.triangles.is_empty() {
+            continue;
+        }
+        let name = chunk.map_or_else(
+            || label.to_string(),
+            |i| format!("{label} | interval {i:02}"),
+        );
+        parts.push(part.finish(&name, color, roughness, metallic)?);
+    }
+    Ok(())
+}
+
+fn track(v: &Value, support_floor: Option<f64>) -> R<(Vec<ProductMesh>, Aabb3)> {
     let data = roadway(v)?;
     let width = v["track_width_mm"]
         .as_f64()
@@ -230,14 +250,30 @@ fn track(v: &Value) -> R<(Vec<ProductMesh>, Aabb3)> {
     let mut rails = Part::default();
     let mut lines = Part::default();
     let mut truss = Part::default();
-    let floor = data.iter().map(|p| p.p.z).fold(f64::INFINITY, f64::min) - 50.;
+    let floor = support_floor
+        .unwrap_or_else(|| data.iter().map(|p| p.p.z).fold(f64::INFINITY, f64::min) - 50.);
+    // The exported body starts just above the physical stage so its
+    // stanchions neither protrude through it nor become coincident.
+    if !floor.is_finite() {
+        return Err("invalid support floor".into());
+    }
     let fixed = Basis {
         x: Vec3::X,
         y: Vec3::Y,
         z: Vec3::Z,
     };
     let mut bounds = Aabb3::EMPTY;
+    let mut parts = Vec::new();
+    let split = support_floor.is_some();
+    const CHUNK_POINTS: usize = 18;
     for i in 0..data.len() {
+        if split && i != 0 && i % CHUNK_POINTS == 0 {
+            track_chunk(
+                &mut parts,
+                Some(i / CHUNK_POINTS - 1),
+                [&mut road, &mut rails, &mut lines, &mut truss],
+            )?;
+        }
         let a = data[i];
         let b = data[(i + 1) % data.len()];
         if !(a.grounded && b.grounded) {
@@ -258,7 +294,10 @@ fn track(v: &Value) -> R<(Vec<ProductMesh>, Aabb3)> {
         if i % 7 < 3 {
             ribbon(&mut lines, a, b, -1.1, 1.1, 0.10);
         }
-        if i % 14 == 0 && a.z.z > 0.72 && a.p.z - floor > 24. {
+        if i % 14 == 0
+            && a.z.z > 0.72
+            && a.p.z - floor > if support_floor.is_some() { 12. } else { 24. }
+        {
             let top = at(a, 0., -3.);
             let foot = Vec3::new(top.x, top.y, floor);
             truss.beam(foot, top, 4., 7)?;
@@ -268,12 +307,11 @@ fn track(v: &Value) -> R<(Vec<ProductMesh>, Aabb3)> {
             truss.box_at(foot + Vec3::Z * 1.6, fixed, 13., 18., 3.2);
         }
     }
-    let parts = vec![
-        road.finish("Road blackened steel", [57, 64, 76], 0.44, 1.)?,
-        rails.finish("Safety rails copper", [217, 104, 57], 0.34, 1.)?,
-        lines.finish("Lane markers ivory", [222, 204, 158], 0.60, 0.)?,
-        truss.finish("Rail support struts", [66, 92, 115], 0.42, 1.)?,
-    ];
+    track_chunk(
+        &mut parts,
+        split.then_some((data.len() - 1) / CHUNK_POINTS),
+        [&mut road, &mut rails, &mut lines, &mut truss],
+    )?;
     for p in &parts {
         bounds = bounds.union(&p.mesh.bounds());
     }
@@ -480,7 +518,17 @@ fn car(v: &Value, index: usize) -> R<(Vec<ProductMesh>, Vec3, Basis)> {
     ))
 }
 pub fn station(v: &Value, index: usize, overview: bool, backdrop: bool) -> R<Stage> {
-    let (mut parts, bounds) = track(v)?;
+    station_on_floor(v, index, overview, backdrop, None)
+}
+
+pub fn station_on_floor(
+    v: &Value,
+    index: usize,
+    overview: bool,
+    backdrop: bool,
+    floor: Option<f64>,
+) -> R<Stage> {
+    let (mut parts, bounds) = track(v, floor)?;
     let (car, p, f) = car(v, index)?;
     parts.extend(car);
     let center = (bounds.min + bounds.max) * 0.5;
