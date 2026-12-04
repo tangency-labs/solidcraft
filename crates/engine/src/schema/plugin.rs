@@ -410,6 +410,10 @@ pub struct InstallResult {
     /// Read-only entries automatically called after design changes, covered by package approval.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<craft_plugin::Listener>,
+    /// Pages declared by the plugin (`page@0.1`), shown during permission review: each is drawn by
+    /// the app in a workspace, and its pick entry is a command in `entry_points`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<craft_plugin::page::PageSpec>,
     /// For an importer: the file extensions it opens, lowercase, without the dot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opens: Vec<String>,

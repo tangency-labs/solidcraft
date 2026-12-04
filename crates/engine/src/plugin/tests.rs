@@ -1402,9 +1402,9 @@ mod native {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    struct Fixture(std::path::PathBuf);
+    pub(super) struct Fixture(pub(super) std::path::PathBuf);
     impl Fixture {
-        fn new(code: &str) -> Self {
+        pub(super) fn new(code: &str) -> Self {
             let root =
                 solidcraft_io::vfs::temp_dir().join(format!("solidcraft-plugin-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             let dir = root.join("sample");
@@ -1413,14 +1413,14 @@ mod native {
             std::fs::write(dir.join("plugin.wasm"), component(code)).unwrap();
             Self(root)
         }
-        fn path(&self) -> String {
+        pub(super) fn path(&self) -> String {
             self.0.join("sample").to_string_lossy().into_owned()
         }
-        fn run(&self, s: &mut Session) -> crate::Result<Value> {
+        pub(super) fn run(&self, s: &mut Session) -> crate::Result<Value> {
             let approval = s.execute("plugin.inspect", &json!({"path":self.path()}))?["approval"].clone();
             s.execute("plugin.run", &json!({"path":self.path(),"approval":approval,"entry":"make","params":{}}))
         }
-        fn install(&self, s: &mut Session, approve: Value) -> String {
+        pub(super) fn install(&self, s: &mut Session, approve: Value) -> String {
             let bytes = solidcraft_io::safe_zip::write(&[
                 ("plugin.json", &std::fs::read(self.0.join("sample/plugin.json")).unwrap()),
                 ("plugin.wasm", &std::fs::read(self.0.join("sample/plugin.wasm")).unwrap()),
@@ -2185,7 +2185,7 @@ mod native {
         workspace_fixture_running(command, args, "call $box")
     }
     /// The same plugin, whose entry runs `code` in place of its one command call.
-    fn workspace_fixture_running(command: &str, args: &str, code: &str) -> Fixture {
+    pub(super) fn workspace_fixture_running(command: &str, args: &str, code: &str) -> Fixture {
         let fixture = Fixture::new("call $box");
         let mut manifest = workspace_manifest();
         manifest["runtime"]["commands"] = json!([command]);
@@ -6625,6 +6625,29 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A dry run lists the pages a plugin declares, so the review can name them before approval; a
+    /// plugin without pages lists none.
+    #[test]
+    fn a_dry_run_lists_the_pages_a_plugin_declares() {
+        let (mut s, root) = session("pages-review");
+        let mut m = workspace_manifest();
+        m["capabilities"] = json!(["commands@0.2", "ui@0.1", "page@0.1"]);
+        m["runtime"]["commands"] = json!(["page.set_layer"]);
+        m["runtime"]["pages"] = json!([{"id":"plan","workspace":"manufacture","on_select":"make"}]);
+        let path = put(&root, "pages.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"x")]));
+        let dry = s.execute("plugin.install", &json!({"path":path,"dry_run":true})).unwrap();
+        assert_eq!(dry["pages"], json!([{"id":"plan","workspace":"manufacture","on_select":"make"}]), "{dry}");
+        assert_eq!(dry["workspaces"][0]["name"], "Manufacture");
+        assert!(!root.join("plugins").exists());
+        m["runtime"].as_object_mut().unwrap().remove("pages");
+        m["runtime"]["commands"] = json!([]);
+        m["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+        let plain = put(&root, "plain.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"x")]));
+        let dry = s.execute("plugin.install", &json!({"path":plain,"dry_run":true})).unwrap();
+        assert!(dry.get("pages").is_none(), "{dry}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn install_checks_the_host_version_before_unknown_metadata_and_writes_nothing() {
         let (mut s, root) = session("minimum-host-version");
@@ -7379,6 +7402,724 @@ fn storage_total_counts_metadata_creation_growth_and_shrinkage_before_mutation()
     // A shrinking metadata record can pay for a growing payload.
     caller.name = "Gears".into();
     storage::put(&mut s, &caller, "blobs/tool.bin", Some(&[2])).unwrap();
+}
+
+/// The 2D pages of plugin workspaces (`page.*`, capability `page@0.1`): view state a plugin's own
+/// runs, hooks and listeners draw, which nothing saves and no undo step holds.
+mod page {
+    use super::*;
+    use crate::plugin::page::StoredLayer;
+    use craft_plugin::page::{CircleItem, Item, PolylineItem, SetLayer};
+
+    /// The workspace manifest with page `plan` on its workspace `manufacture`, picked through `make`.
+    fn page_manifest(id: &str) -> Value {
+        let mut m = workspace_manifest();
+        m["id"] = json!(id);
+        m["capabilities"] = json!(["commands@0.2", "ui@0.1", "page@0.1"]);
+        m["runtime"]["commands"] = json!(["page.set_layer", "page.remove_layer", "page.show_layer", "page.layers"]);
+        m["runtime"]["pages"] = json!([{"id":"plan","workspace":"manufacture","on_select":"make"}]);
+        m
+    }
+    fn page_package(id: &str) -> Package {
+        let manifest = parse_manifest(page_manifest(id).to_string().as_bytes(), id).unwrap();
+        Package { requested_limits: None, manifest, approval: format!("{id}-approved"), component: Vec::new() }
+    }
+    /// A session with the page plugins `ids` registered, as `sync_panels` registers installed ones.
+    fn page_session(ids: &[&str]) -> Session {
+        let mut session = Session::default();
+        for id in ids {
+            panels::register_package(&mut session, &page_package(id)).unwrap();
+        }
+        session
+    }
+    /// A host running a command of plugin `id`, as `plugin.run` sets one up.
+    fn page_host(mut session: Session, id: &str) -> SolidCraftHost {
+        session.plugin_state.ui_caller = Some(id.into());
+        SolidCraftHost {
+            user_data: None,
+            session,
+            input_folders: Vec::new(),
+            transaction: None,
+            sketch_exits: Vec::new(),
+            view: None,
+            groups: BTreeSet::new(),
+            file_folders: Vec::new(),
+            file_read_folders: Vec::new(),
+            evaluation: None,
+            forms: Vec::new(),
+            form_source: None,
+            messages: Vec::new(),
+            usage: None,
+        }
+    }
+    fn square(id: &str, x: f64, y: f64) -> Value {
+        json!({"id":id,"kind":"polygon","outline":[x, y, x + 10.0, y, x + 10.0, y + 10.0, x, y + 10.0]})
+    }
+    fn layer<'a>(s: &'a Session, plugin: &str, name: &str) -> Option<&'a StoredLayer> {
+        s.plugin_state.panels.get(plugin)?.pages.get("plan")?.layers.get(name).map(|layer| layer.as_ref())
+    }
+    fn ids(layer: &StoredLayer) -> Vec<&str> {
+        layer.items.iter().map(|item| item.item.id()).collect()
+    }
+    /// Set a layer as the running plugin `plugin` would.
+    fn set(s: &mut Session, plugin: &str, request: Value) -> crate::Result<Value> {
+        s.plugin_state.ui_caller = Some(plugin.into());
+        let result = s.execute("page.set_layer", &request);
+        s.plugin_state.ui_caller = None;
+        result
+    }
+    fn polyline(id: String, points: Vec<f64>) -> Item {
+        Item::Polyline(PolylineItem { id, role: None, label: None, width_mm: None, style: None, points, closed: None })
+    }
+    fn dot(id: String) -> Item {
+        Item::Circle(CircleItem { id, role: None, label: None, width_mm: None, style: None, center: [0.0, 0.0], radius: 1.0, fill: Some(true) })
+    }
+    fn request(name: &str, append: bool, items: Vec<Item>) -> SetLayer {
+        SetLayer { page: "plan".into(), name: name.into(), role: None, z: None, visible: None, pickable: None, append: append.then_some(true), items }
+    }
+    fn limit_of(error: &EngineError) -> String {
+        match error.host_error() {
+            Some(HostError::LimitExceeded { limit }) => limit.clone(),
+            other => panic!("expected a limit, got {other:?}: {error}"),
+        }
+    }
+
+    #[test]
+    fn a_plugin_run_sets_appends_shows_and_removes_its_page_layers() {
+        let mut host = page_host(page_session(&["sample"]), "sample");
+        host.begin_transaction().unwrap();
+        let rooms = json!({"page":"plan","name":"rooms","role":"series-1","z":2,"items":[square("kitchen", 0.0, 0.0), square("bath", 20.0, 0.0)]});
+        assert_eq!(host.run_command("page.set_layer", &rooms).unwrap(), json!({"page":"plan","name":"rooms","items":2,"points":8,"generation":1}));
+        let lamp = json!({"id":"lamp","kind":"circle","center":[5, 5],"radius":1,"label":"Lamp"});
+        let added = host.run_command("page.set_layer", &json!({"page":"plan","name":"rooms","append":true,"items":[lamp]})).unwrap();
+        assert_eq!(added, json!({"page":"plan","name":"rooms","items":3,"points":9,"generation":2}), "an appended item adds to the layer");
+        let wall = json!({"id":"north","kind":"polyline","points":[0, 10, 30, 10],"width_mm":2});
+        host.run_command("page.set_layer", &json!({"page":"plan","name":"walls","z":-1,"items":[wall]})).unwrap();
+        let shown = host.run_command("page.show_layer", &json!({"page":"plan","name":"walls","visible":false})).unwrap();
+        assert_eq!(shown, json!({"page":"plan","name":"walls","visible":false}));
+        assert!(layer(&host.session, "sample", "rooms").is_none(), "the run's own copy holds its layers until it ends");
+        host.commit_transaction().unwrap();
+
+        let listed = host.session.execute("page.layers", &json!({"plugin":"sample"})).unwrap();
+        assert_eq!(
+            listed,
+            json!({"pages":[{"plugin":"sample","page":"plan","workspace":"manufacture","shown":false,"bounds_mm":[0.0, 0.0, 30.0, 10.0],"points":11,"layers":[
+                {"name":"walls","role":null,"z":-1,"visible":false,"pickable":true,"items":1,"points":2,"bounds_mm":[0.0, 10.0, 30.0, 10.0],"generation":3},
+                {"name":"rooms","role":"series-1","z":2,"visible":true,"pickable":true,"items":3,"points":9,"bounds_mm":[0.0, 0.0, 30.0, 10.0],"generation":2}
+            ]}]}),
+            "layers in paint order; a hidden layer keeps its generation and leaves the page's box"
+        );
+        let first = host.session.execute("page.layers", &json!({"plugin":"sample","layer":"rooms","items":true,"limit":2})).unwrap();
+        let page = &first["pages"][0];
+        assert_eq!(page["layers"].as_array().unwrap().len(), 1, "only the asked layer");
+        assert_eq!(
+            page["list"],
+            json!([{"id":"kitchen","kind":"polygon","bounds_mm":[0.0, 0.0, 10.0, 10.0]},{"id":"bath","kind":"polygon","bounds_mm":[20.0, 0.0, 30.0, 10.0]}])
+        );
+        assert_eq!(page["more"], json!(true));
+        let rest = host.session.execute("page.layers", &json!({"plugin":"sample","layer":"rooms","items":true,"limit":2,"after":"bath"})).unwrap();
+        assert_eq!(rest["pages"][0]["list"], json!([{"id":"lamp","kind":"circle","label":"Lamp","bounds_mm":[4.0, 4.0, 6.0, 6.0]}]));
+        assert_eq!(rest["pages"][0].get("more"), None, "nothing follows the last item");
+        for (params, reason) in [
+            (json!({"plugin":"sample","items":true}), "name it in `layer`"),
+            (json!({"plugin":"sample","after":"bath"}), "ask with `items: true`"),
+            (json!({"plugin":"sample","layer":"rooms","items":true,"after":"cellar"}), "has no item \"cellar\""),
+            (json!({"plugin":"sample","layer":"rooms","items":true,"limit":10001}), "`limit` must be 1 to 10000"),
+            (json!({"plugin":"sample","layer":"doors"}), "has a layer \"doors\""),
+        ] {
+            let error = host.session.execute("page.layers", &params).unwrap_err();
+            assert!(error.to_string().contains(reason), "{params}: {error}");
+        }
+
+        host.begin_transaction().unwrap();
+        assert_eq!(host.run_command("page.remove_layer", &json!({"page":"plan","name":"walls"})).unwrap()["removed"], json!(true));
+        assert_eq!(host.run_command("page.remove_layer", &json!({"page":"plan","name":"walls"})).unwrap()["removed"], json!(false));
+        let error = host.run_command("page.show_layer", &json!({"page":"plan","name":"walls","visible":true})).unwrap_err();
+        assert!(error.to_string().contains("has no layer \"walls\""), "{error}");
+        let error = host.run_command("page.set_layer", &json!({"page":"plan","name":"doors","append":true,"items":[]})).unwrap_err();
+        assert!(error.to_string().contains("no layer \"doors\" to add items to"), "{error}");
+        let again = json!({"page":"plan","name":"rooms","append":true,"items":[square("bath", 0.0, 0.0)]});
+        let error = host.run_command("page.set_layer", &again).unwrap_err();
+        assert!(error.to_string().contains("item \"bath\" is already in layer \"rooms\""), "{error}");
+        host.commit_transaction().unwrap();
+        let rooms = layer(&host.session, "sample", "rooms").unwrap();
+        assert_eq!((ids(rooms), rooms.generation), (vec!["kitchen", "bath", "lamp"], 2), "refused calls leave the layer as it was");
+        assert!(layer(&host.session, "sample", "walls").is_none());
+    }
+
+    #[test]
+    fn page_items_are_boxed_by_their_extent() {
+        let mut s = page_session(&["sample"]);
+        let items = json!([
+            {"id":"quarter","kind":"arc","center":[0, 0],"radius":10,"start_deg":45,"sweep_deg":90},
+            {"id":"back","kind":"arc","center":[0, 0],"radius":10,"start_deg":360,"sweep_deg":-90},
+            {"id":"ring","kind":"circle","center":[1, 2],"radius":3,"width_mm":1},
+            {"id":"court","kind":"polygon","outline":[0, 0, 9, 0, 9, 9],"holes":[[1, 1, 2, 1, 2, 2]],"fill":false,"width_mm":0.5}
+        ]);
+        set(&mut s, "sample", json!({"page":"plan","name":"shapes","items":items})).unwrap();
+        let shapes = layer(&s, "sample", "shapes").unwrap();
+        let near = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+        let half = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let cases = [
+            ("quarter", [-half, half, half, 10.0], 0.125),
+            ("back", [0.0, -10.0, 10.0, 0.0], 0.125),
+            ("ring", [-2.0, -1.0, 4.0, 5.0], 0.5),
+            ("court", [0.0, 0.0, 9.0, 9.0], 0.25),
+        ];
+        assert_eq!(shapes.items.len(), cases.len());
+        for ((id, bounds, grow), item) in cases.into_iter().zip(shapes.items.iter()) {
+            assert_eq!(item.item.id(), id);
+            assert!(near(item.bounds, bounds), "{id}: {:?}", item.bounds);
+            let reach = [bounds[0] - grow, bounds[1] - grow, bounds[2] + grow, bounds[3] + grow];
+            assert!(near(item.reach, reach), "{id}: a stroke reaches half its width further: {:?}", item.reach);
+        }
+    }
+
+    #[test]
+    fn a_layers_grid_finds_the_items_near_a_point() {
+        let mut s = page_session(&["sample"]);
+        let mut items: Vec<Value> = (0..10)
+            .flat_map(|i| (0..10).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                let (x, y) = (f64::from(i) * 10.0, f64::from(j) * 10.0);
+                json!({"id":format!("s-{i}-{j}"),"kind":"polygon","outline":[x, y, x + 5.0, y, x + 5.0, y + 5.0, x, y + 5.0]})
+            })
+            .collect();
+        items.push(json!({"id":"rule","kind":"polyline","points":[0, -1, 100, -1]}));
+        set(&mut s, "sample", json!({"page":"plan","name":"tiles","items":items})).unwrap();
+        let tiles = layer(&s, "sample", "tiles").unwrap();
+        let found = |point: [f64; 2], band: f64| tiles.near(point, band).into_iter().map(|index| tiles.items[index].item.id()).collect::<Vec<_>>();
+        assert_eq!(found([52.0, 52.0], 0.5), vec!["s-5-5"]);
+        assert_eq!(found([57.0, 52.0], 0.5), Vec::<&str>::new(), "between two tiles");
+        assert_eq!(found([57.5, 52.0], 2.6), vec!["s-5-5", "s-6-5"], "a wider band reaches both");
+        assert_eq!(found([40.0, -1.0], 0.5), vec!["rule"], "a long item is found wherever it runs");
+        assert_eq!(found([500.0, 500.0], 0.5), Vec::<&str>::new());
+        assert_eq!(found([f64::NAN, 0.0], 0.5), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn page_writes_outside_a_plugin_run_are_refused_and_reads_need_the_plugin_named() {
+        let mut s = page_session(&["sample"]);
+        for (cmd, params) in [
+            ("page.set_layer", json!({"page":"plan","name":"rooms","items":[]})),
+            ("page.remove_layer", json!({"page":"plan","name":"rooms"})),
+            ("page.show_layer", json!({"page":"plan","name":"rooms","visible":false})),
+        ] {
+            let error = s.execute(cmd, &params).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains("only from a plugin's own run")),
+                "{cmd}: {error}"
+            );
+        }
+        for (params, reason) in [
+            (json!({}), "`plugin` is required outside a plugin's run"),
+            (json!({"plugin":"Not An Id"}), "`plugin` must be a plugin id"),
+            (json!({"plugin":"sample","page":"elevation"}), "has no page \"elevation\""),
+        ] {
+            let error = s.execute("page.layers", &params).unwrap_err();
+            assert!(error.to_string().contains(reason), "{params}: {error}");
+        }
+        let listed = s.execute("page.layers", &json!({"plugin":"sample"})).unwrap();
+        assert_eq!(listed["pages"][0]["layers"], json!([]), "a declared page is listed before anything is drawn on it");
+        assert_eq!(listed["pages"][0]["bounds_mm"], json!(null));
+        assert_eq!(s.execute("page.layers", &json!({"plugin":"missing"})).unwrap(), json!({"pages":[]}));
+        s.plugin_state.shown_page = Some(("sample".into(), "plan".into()));
+        assert_eq!(s.execute("page.layers", &json!({"plugin":"sample"})).unwrap()["pages"][0]["shown"], json!(true));
+        s.disabled_plugins.insert("sample".into());
+        assert_eq!(s.execute("page.layers", &json!({"plugin":"sample"})).unwrap(), json!({"pages":[]}), "a plugin turned off shows no page");
+    }
+
+    #[test]
+    fn page_commands_in_a_manifest_need_the_page_capability() {
+        let mut m = page_manifest("sample");
+        m["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+        m["runtime"]["pages"] = json!([]);
+        for command in ["page.set_layer", "page.layers"] {
+            m["runtime"]["commands"] = json!([command]);
+            let error = parse_manifest(m.to_string().as_bytes(), "sample").unwrap_err();
+            assert!(error.to_string().contains(&format!("`{command}` needs the page capability: add \"page@0.1\"")), "{error}");
+        }
+        m["capabilities"] = json!(["commands@0.2", "ui@0.1", "page@0.1"]);
+        assert!(parse_manifest(m.to_string().as_bytes(), "sample").is_ok());
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_run_leaves_the_page_as_it_was() {
+        let mut host = page_host(page_session(&["sample"]), "sample");
+        host.begin_transaction().unwrap();
+        host.run_command("page.set_layer", &json!({"page":"plan","name":"rooms","items":[square("hall", 0.0, 0.0)]})).unwrap();
+        host.commit_transaction().unwrap();
+        let before = host.session.plugin_state.panels.clone();
+        host.begin_transaction().unwrap();
+        host.run_command("page.set_layer", &json!({"page":"plan","name":"rooms","items":[square("kitchen", 0.0, 0.0)]})).unwrap();
+        host.run_command("page.set_layer", &json!({"page":"plan","name":"walls","items":[]})).unwrap();
+        host.rollback_transaction().unwrap();
+        assert_eq!(host.session.plugin_state.panels, before, "a failed run takes nothing");
+
+        let mut session = host.session;
+        let command = crate::cmd::CommandSpec::new("plugin.run", "Run Plugin", |session, _| {
+            session.plugin_state.ui_caller = Some("sample".into());
+            let items = vec![polyline("kitchen".into(), vec![0.0, 0.0, 1.0, 1.0])];
+            crate::plugin::page::set_layer(session, &request("walls", false, items))?;
+            let rooms = crate::schema::plugin_page::PageRemoveLayerParams { page: "plan".into(), name: "rooms".into() };
+            crate::plugin::page::remove_layer(session, &rooms)?;
+            solidcraft_doc::progress::current().unwrap().cancel();
+            Ok(json!({}))
+        })
+        .icon("play");
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        let result = solidcraft_doc::progress::watch(progress, || session.execute_spec(&command, &json!({})));
+        assert!(matches!(result, Err(EngineError::Cancelled(_))), "{result:?}");
+        assert_eq!(session.plugin_state.panels, before, "a cancelled run takes nothing");
+        assert_eq!(ids(layer(&session, "sample", "rooms").unwrap()), vec!["hall"]);
+    }
+
+    #[test]
+    fn a_plugin_reaches_only_its_own_pages() {
+        let mut host = page_host(page_session(&["sample", "other"]), "sample");
+        host.begin_transaction().unwrap();
+        host.run_command("page.set_layer", &json!({"page":"plan","name":"rooms","items":[square("kitchen", 0.0, 0.0)]})).unwrap();
+        let error = host.run_command("page.set_layer", &json!({"page":"elevation","name":"rooms","items":[]})).unwrap_err();
+        assert!(error.to_string().contains("not a page of this plugin: \"elevation\""), "{error}");
+        let error = host.run_command("page.layers", &json!({"plugin":"other"})).unwrap_err();
+        assert!(error.to_string().contains("a plugin reads only its own pages, not those of \"other\""), "{error}");
+        let own = host.run_command("page.layers", &json!({})).unwrap();
+        assert_eq!(own["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(own["pages"][0]["plugin"], json!("sample"), "inside a run, its own pages without naming itself");
+        host.commit_transaction().unwrap();
+        assert!(layer(&host.session, "sample", "rooms").is_some());
+        assert!(layer(&host.session, "other", "rooms").is_none(), "the other plugin's page of the same id is untouched");
+
+        let mut s = host.session;
+        s.plugin_state.ui_caller = Some("unpaged".into());
+        let error = s.execute("page.set_layer", &json!({"page":"plan","name":"rooms","items":[]})).unwrap_err();
+        assert!(error.to_string().contains("not a page of this plugin"), "a plugin without pages draws none: {error}");
+        s.plugin_state.ui_caller = None;
+        assert_eq!(s.execute("page.layers", &json!({"plugin":"other"})).unwrap()["pages"][0]["layers"], json!([]), "outside a run, any plugin's");
+    }
+
+    #[test]
+    fn page_limits_stop_at_64_layers_and_4194304_points_with_a_typed_error() {
+        use crate::plugin::page::set_layer;
+        let mut s = page_session(&["sample"]);
+        s.plugin_state.ui_caller = Some("sample".into());
+        for n in 0..64 {
+            set_layer(&mut s, &request(&format!("layer-{n}"), false, vec![])).unwrap();
+        }
+        let error = set_layer(&mut s, &request("layer-64", false, vec![])).unwrap_err();
+        assert_eq!(limit_of(&error), "layers per page: page \"plan\" asks for 65, at most 64");
+        set_layer(&mut s, &request("layer-0", false, vec![dot("a".into())])).unwrap();
+
+        let mut s = page_session(&["sample"]);
+        s.plugin_state.ui_caller = Some("sample".into());
+        let full: Vec<f64> = vec![0.0; 2 * craft_plugin::page::MAX_POINTS_PER_ITEM];
+        let big = |count: usize| (0..count).map(|n| polyline(format!("line-{n}"), full.clone())).collect::<Vec<_>>();
+        assert_eq!(set_layer(&mut s, &request("lines", false, big(64))).unwrap().points, 4_194_304, "64 items of 65,536 points fill the page");
+        let error = set_layer(&mut s, &request("more", false, vec![polyline("tick".into(), vec![0.0; 4])])).unwrap_err();
+        assert_eq!(limit_of(&error), "points per page: page \"plan\" asks for 4194306, at most 4194304");
+        let error = set_layer(&mut s, &request("lines", true, vec![dot("dot".into())])).unwrap_err();
+        assert_eq!(limit_of(&error), "points per page: page \"plan\" asks for 4194305, at most 4194304");
+        let lines = layer(&s, "sample", "lines").unwrap();
+        assert_eq!((lines.items.len(), lines.generation), (64, 1), "a refused call draws nothing halfway");
+        assert!(layer(&s, "sample", "more").is_none());
+        let mut replacing = big(63);
+        replacing.push(dot("dot".into()));
+        let set = set_layer(&mut s, &request("lines", false, replacing)).unwrap();
+        assert_eq!(set.points, 4_194_304 - 65_536 + 1, "a replaced layer's own points are not counted twice");
+
+        let mut s = page_session(&["sample"]);
+        s.plugin_state.ui_caller = Some("sample".into());
+        let dots = (0..craft_plugin::page::MAX_ITEMS_PER_LAYER).map(|n| dot(format!("d{n}"))).collect();
+        assert_eq!(set_layer(&mut s, &request("dots", false, dots)).unwrap().items, 100_000);
+        let error = set_layer(&mut s, &request("dots", true, vec![dot("one-more".into())])).unwrap_err();
+        assert_eq!(limit_of(&error), "items per layer: layer \"dots\" asks for 100001, at most 100000");
+    }
+
+    #[test]
+    fn page_layers_are_view_state_never_saved_nor_undone_and_close_with_the_design() {
+        let mut s = page_session(&["sample"]);
+        s.execute("solid.box", &json!({"length":1,"width":2,"height":3})).unwrap();
+        let history = (s.undo.len(), s.redo.len());
+        set(&mut s, "sample", json!({"page":"plan","name":"rooms","items":[square("kitchen", 0.0, 0.0)]})).unwrap();
+        assert_eq!((s.undo.len(), s.redo.len()), history, "drawing on a page is no undo step");
+        let saved = s.doc.to_json();
+        assert!(!saved.contains("kitchen") && !saved.contains("rooms"), "nothing of the page is in the design");
+        let back = solidcraft_io::read_design(&solidcraft_io::write_design(&s.doc).unwrap()).unwrap();
+        assert!(!back.to_json().contains("kitchen"));
+        assert!(Session::new(back).plugin_state.panels.is_empty(), "a design read back brings no page");
+        let generation = layer(&s, "sample", "rooms").unwrap().generation;
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(layer(&s, "sample", "rooms").unwrap().generation, generation, "undo leaves the page as it is");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(layer(&s, "sample", "rooms").unwrap().generation, generation);
+        assert!(Session::default().plugin_state.panels.is_empty(), "a new session has no page");
+        s.replace_design(Session::default());
+        assert!(s.plugin_state.panels["sample"].pages["plan"].layers.is_empty(), "the page belongs to the design that closed");
+        let next = set(&mut s, "sample", json!({"page":"plan","name":"rooms","items":[]})).unwrap();
+        assert!(next["generation"].as_u64().unwrap() > generation, "a later layer never takes an earlier one's generation");
+    }
+
+    #[test]
+    fn page_text_uses_the_built_in_font_and_refuses_a_character_it_lacks_by_name() {
+        let mut s = page_session(&["sample"]);
+        let text = |id: &str, text: &str, align: &str, baseline: &str| json!({"id":id,"kind":"text","at":[100, 50],"text":text,"height_mm":10,"align":align,"baseline":baseline});
+        let items =
+            json!([text("left", "Kitchen", "left", "baseline"), text("centre", "Bath", "center", "top"), text("under", "Hall", "right", "bottom")]);
+        set(&mut s, "sample", json!({"page":"plan","name":"labels","items":items})).unwrap();
+        let labels = layer(&s, "sample", "labels").unwrap();
+        for item in labels.items.iter() {
+            let laid = item.text.as_ref().unwrap();
+            assert!(!laid.runs.is_empty(), "{}", item.item.id());
+            assert_eq!(laid.fonts.iter().map(|font| font.family.as_str()).collect::<Vec<_>>(), vec![solidcraft_sketch::DEFAULT_FONT_FAMILY]);
+        }
+        let [left, centre, under] = [0, 1, 2].map(|index| labels.items[index].bounds);
+        assert!((left[0] - 100.0).abs() < 1.0 && left[2] > 130.0, "a left aligned text starts at its anchor: {left:?}");
+        assert!(left[1] < 50.0 && left[1] > 45.0 && left[3] > 60.0 && left[3] < 65.0, "its baseline runs through it: {left:?}");
+        assert!(((centre[0] + centre[2]) / 2.0 - 100.0).abs() < 1.0, "a centred text is centred on it: {centre:?}");
+        assert!(centre[3] > 50.0 && centre[3] < 55.0 && centre[1] < 40.0, "its capitals' tops are at it: {centre:?}");
+        assert!((under[2] - 100.0).abs() < 1.0 && (under[1] - 50.0).abs() < 0.5, "a right aligned text ends at it, its descent on it: {under:?}");
+
+        let lacking = json!({"page":"plan","name":"labels","items":[text("kitchen", "Küche 中 台", "left", "baseline")]});
+        let error = set(&mut s, "sample", lacking).unwrap_err();
+        assert!(
+            matches!(error.host_error(), Some(HostError::InvalidInput { field, reason })
+                if field == "items.0.text" && reason == "item \"kitchen\": the built-in font has no glyph for '中' (U+4E2D), '台' (U+53F0)"),
+            "{error}"
+        );
+        assert_eq!(layer(&s, "sample", "labels").unwrap().items.len(), 3, "the refused text changed nothing");
+        let long = |count: usize| json!({"page":"plan","name":"long","items":[text("long", &"x".repeat(count), "left", "baseline")]});
+        set(&mut s, "sample", long(solidcraft_sketch::MAX_TEXT_CHARS)).unwrap();
+        let error = set(&mut s, "sample", long(solidcraft_sketch::MAX_TEXT_CHARS + 1)).unwrap_err();
+        assert_eq!(limit_of(&error), "text: item \"long\" asks for 1001 characters, at most 1000 characters");
+        let far = json!({"page":"plan","name":"long","items":[{"id":"far","kind":"text","at":[0, 0],"text":"x".repeat(1000),"height_mm":1000}]});
+        let error = set(&mut s, "sample", far).unwrap_err();
+        assert!(
+            matches!(error.host_error(), Some(HostError::InvalidInput { field, reason }) if field == "items.0.text" && reason.starts_with("item \"far\": can't be drawn: ")),
+            "a text further along its line than paper reaches is refused by name: {error}"
+        );
+    }
+
+    #[test]
+    fn page_hit_finds_the_topmost_visible_pickable_item_within_the_band() {
+        use crate::plugin::page::{PageHit, hit};
+        let mut s = page_session(&["sample"]);
+        let doors = json!([
+            {"id":"swing","kind":"arc","center":[0, 0],"radius":10,"start_deg":0,"sweep_deg":90},
+            {"id":"wall","kind":"polyline","points":[0, 50, 100, 50],"width_mm":2}
+        ]);
+        let court =
+            json!({"id":"court","kind":"polygon","outline":[100, 0, 140, 0, 140, 40, 100, 40],"holes":[[110, 10, 130, 10, 130, 30, 110, 30]]});
+        let everything = |id: &str| json!({"id":id,"kind":"polygon","outline":[-1000, -1000, 1000, -1000, 1000, 1000, -1000, 1000]});
+        for layer in [
+            json!({"page":"plan","name":"doors","items":doors}),
+            json!({"page":"plan","name":"rooms","items":[court, square("mat", 100.0, 0.0)]}),
+            json!({"page":"plan","name":"top","z":2,"items":[{"id":"lamp","kind":"circle","center":[102, 35],"radius":3,"fill":true}]}),
+            json!({"page":"plan","name":"hidden","z":5,"visible":false,"items":[everything("veil")]}),
+            json!({"page":"plan","name":"fixed","z":6,"pickable":false,"items":[everything("glass")]}),
+        ] {
+            set(&mut s, "sample", layer).unwrap();
+        }
+        let at = |s: &Session, x: f64, y: f64, band: f64| {
+            hit(s, "sample", "plan", [x, y], band).unwrap().map(|PageHit { layer, item }| format!("{layer}/{item}"))
+        };
+        let on_arc = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        assert_eq!(at(&s, on_arc, on_arc, 0.1).as_deref(), Some("doors/swing"), "on an arc's line");
+        assert_eq!(at(&s, 7.2, 7.2, 0.1).as_deref(), Some("doors/swing"), "0.18 mm off it: within the band and half the line");
+        assert_eq!(at(&s, 7.4, 7.4, 0.1), None, "0.47 mm off it");
+        assert_eq!(at(&s, 5.0, 5.0, 0.1), None, "inside the arc's box, off its line: the exact item decides");
+        assert_eq!(at(&s, 50.0, 50.9, 0.1).as_deref(), Some("doors/wall"), "a wide line is hit across its width");
+        assert_eq!(at(&s, 50.0, 51.2, 0.1), None);
+        assert_eq!(at(&s, 120.0, 20.0, 0.1), None, "inside the polygon's hole");
+        assert_eq!(at(&s, 105.0, 20.0, 0.1).as_deref(), Some("rooms/court"), "inside its filled part");
+        assert_eq!(at(&s, 99.5, 20.0, 0.1), None, "half a millimetre outside its outline");
+        assert_eq!(at(&s, 99.5, 20.0, 0.6).as_deref(), Some("rooms/court"), "within the band of its edge");
+        assert_eq!(at(&s, 102.0, 2.0, 0.1).as_deref(), Some("rooms/mat"), "of two overlapping items, the one sent later");
+        assert_eq!(at(&s, 102.0, 35.0, 0.1).as_deref(), Some("top/lamp"), "a layer of a higher z is over the others");
+        assert_eq!(at(&s, 500.0, 500.0, 0.1), None, "a hidden layer and an unpickable one are not hit");
+        assert_eq!(at(&s, f64::NAN, 0.0, 0.1), None);
+        assert_eq!(at(&s, 105.0, 20.0, -1.0), None);
+        let error = hit(&s, "sample", "elevation", [0.0, 0.0], 0.1).unwrap_err();
+        assert!(error.to_string().contains("has no page \"elevation\""), "{error}");
+
+        s.plugin_state.ui_caller = Some("sample".into());
+        s.execute("page.show_layer", &json!({"page":"plan","name":"hidden","visible":true})).unwrap();
+        s.plugin_state.ui_caller = None;
+        assert_eq!(at(&s, 500.0, 500.0, 0.1).as_deref(), Some("hidden/veil"), "shown again, it is hit, under the unpickable one");
+        s.disabled_plugins.insert("sample".into());
+        assert!(hit(&s, "sample", "plan", [105.0, 20.0], 0.1).is_err(), "a plugin turned off has no page");
+    }
+
+    #[test]
+    fn page_layers_turn_into_paper_scenes_one_group_per_item_by_colour() {
+        use crate::plugin::page::{Placement, layer_scenes, paper_items};
+        use solidcraft_geom::paper::{Dashes, Item as Paper};
+        let mut s = page_session(&["sample"]);
+        let items = json!([
+            {"id":"dashed","kind":"polyline","points":[0, 0, 10, 0],"width_mm":0.5,"style":"dashed"},
+            {"id":"dotted","kind":"polygon","outline":[0, 0, 10, 0, 10, 10],"fill":false,"width_mm":0.5,"style":"dotted"},
+            {"id":"alarm","kind":"circle","center":[5, 5],"radius":2,"role":"danger"},
+            {"id":"spot","kind":"polyline","points":[3, 3, 3, 3, 3, 3]},
+            {"id":"fine","kind":"polyline","points":[0, 0, 100000, 0],"width_mm":0.000001,"style":"dotted"},
+            {"id":"name","kind":"text","at":[0, 20],"text":"Hall","height_mm":5},
+            {"id":"flat","kind":"polygon","outline":[1, 1, 1, 1, 1, 1]}
+        ]);
+        set(&mut s, "sample", json!({"page":"plan","name":"marks","role":"series-1","items":items})).unwrap();
+        let marks = layer(&s, "sample", "marks").unwrap();
+        let scenes = layer_scenes(marks);
+        let shape = |scene: &crate::plugin::page::LayerScene| (scene.role, scene.scene.groups.iter().map(|group| group.object).collect::<Vec<_>>());
+        use craft_plugin::ui::ColorRole::{Danger, Series1};
+        assert_eq!(
+            scenes.iter().map(shape).collect::<Vec<_>>(),
+            vec![(Some(Series1), vec![0, 1]), (Some(Danger), vec![2]), (Some(Series1), vec![3, 4, 5, 6])],
+            "a new scene where the colour changes; each item one group, its place in the layer"
+        );
+        for scene in &scenes {
+            scene.scene.prepare().unwrap();
+        }
+        let pattern = |index: usize| match paper_items(&marks.items[index], Placement::PAGE).first() {
+            Some(Paper::Stroke { pattern, .. }) => pattern.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(pattern(0), Some(Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 }), "a dash of 6 widths and a gap of 3");
+        assert_eq!(pattern(1), Some(Dashes { lengths_mm: vec![0.5, 0.5], phase_mm: 0.0 }), "a dot every 2 widths");
+        assert_eq!(pattern(4), None, "a line that would need more dashes than paper takes is solid");
+        assert!(matches!(paper_items(&marks.items[3], Placement::PAGE).as_slice(), [Paper::Fill { .. }]), "a line of no length is a dot");
+        assert!(paper_items(&marks.items[6], Placement::PAGE).is_empty(), "a filled polygon that encloses nothing draws nothing");
+        assert_eq!(scenes[2].scene.fonts.len(), 1, "the text's font is in its scene");
+
+        set(&mut s, "sample", json!({"page":"plan","name":"dots","items":[]})).unwrap();
+        s.plugin_state.ui_caller = Some("sample".into());
+        let dots = (0..25_001).map(|n| dot(format!("d{n}"))).collect();
+        crate::plugin::page::set_layer(&mut s, &request("dots", false, dots)).unwrap();
+        let scenes = layer_scenes(layer(&s, "sample", "dots").unwrap());
+        assert_eq!(scenes.iter().map(|scene| scene.scene.groups.len()).collect::<Vec<_>>(), vec![25_000, 1], "4 records a dot: 100,000 a scene");
+        for scene in &scenes {
+            scene.scene.prepare().unwrap();
+        }
+        let lines: Vec<f64> = vec![0.0; 2 * craft_plugin::page::MAX_POINTS_PER_ITEM];
+        crate::plugin::page::set_layer(&mut s, &request("still", false, vec![polyline("still".into(), lines)])).unwrap();
+        let scenes = layer_scenes(layer(&s, "sample", "still").unwrap());
+        scenes[0].scene.prepare().unwrap();
+    }
+
+    #[test]
+    fn page_picture_writes_the_visible_layers_as_svg_and_png() {
+        let mut s = page_session(&["sample"]);
+        let shapes = json!([square("square", 0.0, 0.0), {"id":"ring","kind":"circle","center":[30, 5],"radius":5,"width_mm":0.5}]);
+        set(&mut s, "sample", json!({"page":"plan","name":"shapes","items":shapes})).unwrap();
+        let far = json!({"id":"far","kind":"polyline","points":[0, 500, 900, 500]});
+        set(&mut s, "sample", json!({"page":"plan","name":"notes","visible":false,"items":[far]})).unwrap();
+        let svg = s.execute("page.picture", &json!({"plugin":"sample","page":"plan"})).unwrap();
+        // The square and the ring, 0.25 mm outside it, framed with 5 mm: 45.25 by 20.5 mm.
+        assert_eq!(
+            (&svg["format"], &svg["size_mm"], &svg["scale"], &svg["layers"]),
+            (&json!("svg"), &json!([45.25, 20.5]), &json!(1.0), &json!(["shapes"])),
+            "the hidden layer is not pictured"
+        );
+        let text = svg["svg"].as_str().unwrap();
+        assert_eq!(svg["bytes"], json!(text.len()));
+        assert!(text.contains(r#"width="45.25mm" height="20.5mm" viewBox="0 0 45.25 20.5""#), "{text}");
+        assert!(
+            text.contains(r##"<path fill="#000" stroke="none" fill-rule="evenodd" d="M5 15.25L15 15.25L15 5.25L5 5.25Z"/>"##),
+            "the square: {text}"
+        );
+        assert!(
+            text.contains(r#"<path stroke-width="0.5" d="M40 10.25A5 5 0 0 0 35 5.25A5 5 0 0 0 30 10.25A5 5 0 0 0 35 15.25A5 5 0 0 0 40 10.25Z"/>"#),
+            "the ring: {text}"
+        );
+
+        let named = s.execute("page.picture", &json!({"plugin":"sample","page":"plan","layers":["notes"]})).unwrap();
+        assert_eq!((&named["layers"], &named["size_mm"]), (&json!(["notes"]), &json!([910.25, 10.25])), "a named layer is pictured, shown or not");
+
+        let root = solidcraft_io::vfs::temp_dir().join(format!("sc-page-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("plan.png").to_string_lossy().into_owned();
+        let png = s.execute("page.picture", &json!({"plugin":"sample","page":"plan","format":"png","path":path,"dpi":254})).unwrap();
+        // 10 pixels a millimetre: 45.25 by 20.5 mm is 453 by 205 pixels.
+        assert_eq!((&png["pixels"], &png["path"], png.get("svg")), (&json!([453, 205]), &json!(path), None));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(png["bytes"], json!(bytes.len()));
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(
+            (&bytes[16..20], &bytes[20..24], bytes[25]),
+            (&453u32.to_be_bytes()[..], &205u32.to_be_bytes()[..], 0),
+            "greyscale, its size from dpi and the box"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+
+        set(&mut s, "sample", json!({"page":"plan","name":"long","items":[{"id":"road","kind":"polyline","points":[0, 0, 20000, 0]}]})).unwrap();
+        let wide = s.execute("page.picture", &json!({"plugin":"sample","page":"plan","layers":["long"]})).unwrap();
+        let scale = wide["scale"].as_f64().unwrap();
+        assert!((scale - 4990.0 / 20000.25).abs() < 1e-12, "a page over 5,000 mm a side is drawn smaller to fit: {wide}");
+        assert!((wide["size_mm"][0].as_f64().unwrap() - 5000.0).abs() < 1e-9, "{wide}");
+        assert_eq!(crate::plugin::command_group("page.picture"), Some("file"), "a plugin needs the file group to write a picture");
+        assert_eq!(crate::plugin::command_group("page.layers"), None);
+    }
+
+    /// A picture has one ink: a fill that something painted later reaches into is pictured as its
+    /// outline, so what lies on it shows; a fill nothing lies on stays filled.
+    #[test]
+    fn page_picture_draws_a_fill_with_something_on_it_as_its_outline() {
+        let mut s = page_session(&["sample"]);
+        set(&mut s, "sample", json!({"page":"plan","name":"rooms","items":[square("hall", 0.0, 0.0), square("yard", 50.0, 0.0)]})).unwrap();
+        let line = json!({"id":"door","kind":"polyline","points":[2, 5, 8, 5]});
+        set(&mut s, "sample", json!({"page":"plan","name":"doors","z":1,"items":[line]})).unwrap();
+        let svg = s.execute("page.picture", &json!({"plugin":"sample","page":"plan"})).unwrap();
+        let text = svg["svg"].as_str().unwrap();
+        // 60 by 10 mm framed with 5 mm: the hall's corners at x 5 to 15, the yard's at 55 to 65.
+        assert_eq!(svg["size_mm"], json!([70.0, 20.0]), "{svg}");
+        assert!(text.contains(r#"<path stroke-width="0.25" d="M5 15L15 15L15 5L5 5Z"/>"#), "the hall, under the door, as its outline: {text}");
+        assert!(
+            !text.contains(r#"d="M5 15L15 15L15 5L5 5Z" fill"#) && !text.contains(r##"fill="#000" stroke="none" fill-rule="evenodd" d="M5 15"##),
+            "{text}"
+        );
+        assert!(
+            text.contains(r##"<path fill="#000" stroke="none" fill-rule="evenodd" d="M55 15L65 15L65 5L55 5Z"/>"##),
+            "the yard stays filled: {text}"
+        );
+        assert!(text.contains(r#"<path stroke-width="0.25" d="M7 10L13 10"/>"#), "the door is drawn over the hall: {text}");
+
+        // Pictured without the doors, the hall has nothing on it and is filled again.
+        let rooms = s.execute("page.picture", &json!({"plugin":"sample","page":"plan","layers":["rooms"]})).unwrap();
+        let text = rooms["svg"].as_str().unwrap();
+        assert_eq!(text.matches(r##"fill="#000" stroke="none" fill-rule="evenodd""##).count(), 2, "{text}");
+    }
+
+    #[test]
+    fn page_picture_refuses_what_it_cannot_draw_and_stops_at_100000_records() {
+        let mut s = page_session(&["sample"]);
+        let picture = |s: &mut Session, params: Value| s.execute("page.picture", &params);
+        let error = picture(&mut s, json!({"plugin":"sample","page":"plan"})).unwrap_err();
+        assert!(error.to_string().contains("has nothing to picture"), "{error}");
+        set(&mut s, "sample", json!({"page":"plan","name":"rooms","items":[square("hall", 0.0, 0.0)]})).unwrap();
+        for (params, reason) in [
+            (json!({"page":"plan"}), "`plugin` is required outside a plugin's run"),
+            (json!({"plugin":"sample","page":"elevation"}), "has no page \"elevation\""),
+            (json!({"plugin":"sample","page":"plan","format":"png"}), "a PNG is written to a file: give `path`"),
+            (json!({"plugin":"sample","page":"plan","dpi":300}), "`dpi` is for png only"),
+            (json!({"plugin":"sample","page":"plan","format":"png","path":"plan.png","dpi":24}), "`dpi` must be 25 to 2400, not 24"),
+            (json!({"plugin":"sample","page":"plan","format":"png","path":"plan.png","dpi":2401}), "`dpi` must be 25 to 2400, not 2401"),
+            (json!({"plugin":"sample","page":"plan","path":"plan.png"}), "`path` must be a .svg file"),
+            (json!({"plugin":"sample","page":"plan","layers":["doors"]}), "has no layer \"doors\""),
+        ] {
+            let error = picture(&mut s, params.clone()).unwrap_err();
+            assert!(error.to_string().contains(reason), "{params}: {error}");
+        }
+        let root = solidcraft_io::vfs::temp_dir().join(format!("sc-page-picture-dpi-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // A square of 10 mm with its margin is 20 mm a side: 19.7 pixels at 25 dpi, 1889.8 at 2400.
+        for (dpi, side) in [(25, 20), (2400, 1890)] {
+            let path = root.join(format!("plan-{dpi}.png")).to_string_lossy().into_owned();
+            let png = picture(&mut s, json!({"plugin":"sample","page":"plan","format":"png","path":path,"dpi":dpi})).unwrap();
+            assert_eq!(png["pixels"], json!([side, side]), "{dpi} dpi");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        s.plugin_state.ui_caller = Some("sample".into());
+        let dots = (0..25_000).map(|n| dot(format!("d{n}"))).collect();
+        crate::plugin::page::set_layer(&mut s, &request("rooms", false, dots)).unwrap();
+        s.plugin_state.ui_caller = None;
+        let full = picture(&mut s, json!({"plugin":"sample","page":"plan"})).unwrap();
+        assert_eq!(full["layers"], json!(["rooms"]), "25,000 dots of 4 records each are 100,000 records, the most a picture takes");
+        s.plugin_state.ui_caller = Some("sample".into());
+        crate::plugin::page::set_layer(&mut s, &request("rooms", true, vec![dot("one-more".into())])).unwrap();
+        crate::plugin::page::set_layer(&mut s, &request("walls", false, vec![polyline("north".into(), vec![0.0, 0.0, 1.0, 0.0])])).unwrap();
+        s.plugin_state.ui_caller = None;
+        let error = picture(&mut s, json!({"plugin":"sample","page":"plan"})).unwrap_err();
+        assert_eq!(
+            limit_of(&error),
+            "paper records: page \"plan\" asks for 100007, at most 100000; picture fewer layers (\"rooms\" 100004, \"walls\" 3)"
+        );
+        let walls = picture(&mut s, json!({"plugin":"sample","page":"plan","layers":["walls"]})).unwrap();
+        assert_eq!(walls["layers"], json!(["walls"]), "fewer layers fit");
+    }
+
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    mod runs {
+        use super::*;
+        use crate::plugin::tests::native::{Fixture, workspace_fixture_running};
+
+        /// A page plugin whose `make` entry sends `args` to `page.set_layer`, then runs `code`.
+        fn page_fixture(args: &str, code: &str) -> Fixture {
+            let f = workspace_fixture_running("page.set_layer", args, code);
+            let path = f.0.join("sample/plugin.json");
+            let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "page@0.1"]);
+            manifest["runtime"]["pages"] = json!([{"id":"plan","workspace":"manufacture","on_select":"make"}]);
+            // Within the default ceilings, so `plugin.run` runs it as well as a hook does.
+            manifest["runtime"]["limits"] = json!({"fuel":10_000_000,"memory_mib":2,"deadline_ms":5000});
+            std::fs::write(path, manifest.to_string()).unwrap();
+            f
+        }
+        const KITCHEN: &str = r#"{"page":"plan","name":"rooms","items":[{"id":"kitchen","kind":"circle","center":[0,0],"radius":5}]}"#;
+
+        #[test]
+        fn a_plugin_entry_draws_through_commands_run_and_a_trapped_one_draws_nothing() {
+            let f = page_fixture(KITCHEN, "call $box");
+            let mut s = Session::default();
+            f.run(&mut s).unwrap();
+            assert_eq!(ids(layer(&s, "sample", "rooms").unwrap()), vec!["kitchen"]);
+
+            let trapped = page_fixture(KITCHEN, "call $box unreachable");
+            let mut s = Session::default();
+            panels::register_package(&mut s, &read_package(&trapped.path()).unwrap()).unwrap();
+            set(&mut s, "sample", json!({"page":"plan","name":"rooms","items":[square("hall", 0.0, 0.0)]})).unwrap();
+            let before = s.plugin_state.panels.clone();
+            assert!(trapped.run(&mut s).is_err());
+            assert_eq!(s.plugin_state.panels, before, "the trapped run's layer is thrown away");
+            assert_eq!(ids(layer(&s, "sample", "rooms").unwrap()), vec!["hall"]);
+        }
+
+        #[test]
+        fn a_workspace_hook_and_a_design_listener_redraw_their_page() {
+            let f = page_fixture(KITCHEN, "call $box");
+            let package = read_package(&f.path()).unwrap();
+            let approval = package.approval.clone();
+            let mut session = Session::default();
+            session.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some(approval.clone()), ..Default::default() });
+            panels::register_package(&mut session, &package).unwrap();
+            let (_, updates) = run_workspace_hook(&mut session, package, "manufacture", true).unwrap();
+            assert!(updates.pages.contains_key("plan") && !updates.is_empty(), "the hook drew on its page");
+            assert!(layer(&session, "sample", "rooms").is_none(), "nothing is adopted until the window asks");
+            // Meanwhile a run draws the same layer in the live session, taking the same generation.
+            set(&mut session, "sample", json!({"page":"plan","name":"rooms","items":[square("hall", 0.0, 0.0)]})).unwrap();
+            let meanwhile = layer(&session, "sample", "rooms").unwrap().generation;
+            let mut stale = updates.clone();
+            stale.approval = "other".into();
+            adopt_panel_updates(&mut session, stale);
+            assert_eq!(ids(layer(&session, "sample", "rooms").unwrap()), vec!["hall"], "another approval's page is not adopted");
+            adopt_panel_updates(&mut session, updates);
+            let rooms = layer(&session, "sample", "rooms").unwrap();
+            assert_eq!(ids(rooms), vec!["kitchen"]);
+            assert!(rooms.generation > meanwhile, "the hook's layer never passes for the one drawn meanwhile");
+
+            let listener = page_fixture(KITCHEN, "call $box");
+            let path = listener.0.join("sample/plugin.json");
+            let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["capabilities"] = json!(["commands@0.2", "design@0.1", "ui@0.1", "page@0.1"]);
+            manifest["runtime"]["listeners"] = json!([{"entry":"make","on":["design.changed"]}]);
+            std::fs::write(path, manifest.to_string()).unwrap();
+            let mut session = Session::default();
+            listener.install(&mut session, json!({}));
+            sync_panels(&mut session);
+            session.plugin_state.listener_open_plugins = Some(BTreeSet::from(["sample".into()]));
+            session.execute("solid.box", &json!({"length":1,"width":2,"height":3})).unwrap();
+            let token = session.design_token();
+            design_changed(&mut session, Some(token));
+            assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+            assert_eq!(ids(layer(&session, "sample", "rooms").unwrap()), vec!["kitchen"], "the listener redrew its page");
+        }
+
+        #[test]
+        fn a_commands_0_1_plugin_still_runs_beside_a_page_plugin() {
+            let mut s = page_session(&["paged"]);
+            set(&mut s, "paged", json!({"page":"plan","name":"rooms","items":[square("hall", 0.0, 0.0)]})).unwrap();
+            let f = Fixture::new("call $box");
+            f.run(&mut s).unwrap();
+            assert_eq!(s.doc.features.len(), 1, "the commands@0.1 plugin made its box");
+            assert_eq!(ids(layer(&s, "paged", "rooms").unwrap()), vec!["hall"], "and the page plugin's page is as it was");
+        }
+    }
 }
 
 /// The grant store the desktop app, the command line and headless MCP share.

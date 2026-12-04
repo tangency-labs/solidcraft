@@ -443,6 +443,75 @@ pub fn arc_pieces(center: Vec2, radius: f64, start: f64, sweep: f64) -> impl Ite
     })
 }
 
+/// The line pieces between points in turn, each from one point to the next that differs from it,
+/// and back to the first when `closed`: a repeated point would make a piece of no length, which
+/// [`Scene::validate`] refuses.
+fn lines(points: impl IntoIterator<Item = Vec2>, closed: bool) -> Vec<Seg2> {
+    let mut pieces: Vec<Seg2> = Vec::new();
+    let mut first: Option<Vec2> = None;
+    let mut last: Option<Vec2> = None;
+    for point in points {
+        match last {
+            None => first = Some(point),
+            Some(at) if at == point => continue,
+            Some(at) => pieces.push(Seg2::Line { a: at, b: point }),
+        }
+        last = Some(point);
+    }
+    if let (true, Some(a), Some(b)) = (closed, last, first)
+        && a != b
+    {
+        pieces.push(Seg2::Line { a, b });
+    }
+    pieces
+}
+
+impl Item {
+    /// A stroke `width_mm` wide through `points` in turn, one line piece between each two that
+    /// differ, and with `closed` back to the first. `None` when they hold fewer than two different
+    /// points, so no line runs between them.
+    pub fn polyline(points: impl IntoIterator<Item = Vec2>, closed: bool, width_mm: f64, pattern: Option<Dashes>) -> Option<Item> {
+        let path = lines(points, closed);
+        (!path.is_empty()).then_some(Item::Stroke { path, closed, width_mm, pattern })
+    }
+
+    /// A stroke `width_mm` wide along the arc of `sweep` radians from `start` round `center`,
+    /// anticlockwise when `sweep` is above 0. A whole turn is closed.
+    pub fn arc(center: Vec2, radius: f64, start: f64, sweep: f64, width_mm: f64, pattern: Option<Dashes>) -> Item {
+        let closed = sweep.abs() >= std::f64::consts::TAU;
+        Item::Stroke { path: vec![Seg2::Arc { center, radius, start, sweep }], closed, width_mm, pattern }
+    }
+
+    /// A fill of the polygons through each of `loops` in turn, each closed back to its first point,
+    /// painted even-odd, so a loop inside another is a hole. A loop of fewer than two different
+    /// points encloses nothing and is left out; `None` when no loop is left.
+    pub fn polygons<L: IntoIterator<Item = Vec2>>(loops: impl IntoIterator<Item = L>) -> Option<Item> {
+        let mut region = Region2::default();
+        for points in loops {
+            let pieces = lines(points, true);
+            if pieces.is_empty() {
+                continue;
+            }
+            if region.outer.segs.is_empty() {
+                region.outer.segs = pieces;
+            } else {
+                region.holes.push(Default::default());
+                if let Some(hole) = region.holes.last_mut() {
+                    hole.segs = pieces;
+                }
+            }
+        }
+        (!region.outer.segs.is_empty()).then_some(Item::Fill { region })
+    }
+
+    /// A fill of the disc of `radius` round `center`.
+    pub fn disc(center: Vec2, radius: f64) -> Item {
+        let mut region = Region2::default();
+        region.outer.segs.push(Seg2::Arc { center, radius, start: 0.0, sweep: std::f64::consts::TAU });
+        Item::Fill { region }
+    }
+}
+
 impl Scene {
     /// A scene of `groups` on a sheet `size_mm`, with no text yet.
     pub fn new(size_mm: Vec2, groups: Vec<Group>) -> Scene {

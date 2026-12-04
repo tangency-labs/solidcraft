@@ -10,6 +10,8 @@ pub struct PanelPackage {
     pub visible: BTreeMap<String, bool>,
     /// Explicit guest visibility requests; user docking and closing stays in the workspace layout.
     pub visibility_revision: BTreeMap<String, u64>,
+    /// The 2D pages the plugin's workspaces show, by page id: view state, never saved.
+    pub pages: BTreeMap<String, page::Page>,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +44,7 @@ pub(super) fn register_package(session: &mut Session, package: &Package) -> Resu
             data: declarations.panels.iter().map(|panel| (panel.id.clone(), ui::PanelData::default())).collect(),
             visible: declarations.panels.iter().map(|panel| (panel.id.clone(), panel.initially_visible)).collect(),
             visibility_revision: declarations.panels.iter().map(|panel| (panel.id.clone(), 0)).collect(),
+            pages: runtime.pages.iter().map(|spec| (spec.id.clone(), page::Page::new(spec))).collect(),
         },
     );
     Ok(())

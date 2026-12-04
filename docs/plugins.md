@@ -643,8 +643,179 @@ A queued hook is dropped if its design is no longer active when it would start. 
 remain in Messages after leaving the workspace. A result from an earlier design does not replace
 the current design's status.
 
-This is the workspace portion of [RFC 0015](rfcs/0015-plugin-ui-workspaces.md). Design-changed
-listeners and viewport overlays remain follow-up work.
+This is the workspace portion of [RFC 0015](rfcs/0015-plugin-ui-workspaces.md). A plugin can
+also keep a [2D page](#plugin-pages) for a workspace. Viewport overlays remain follow-up work.
+
+## Plugin pages
+
+A plugin can keep a 2D page for one of its workspaces: layers of lines, arcs, circles, filled areas
+and text that the plugin sends as data. SolidCraft keeps the layers, checks them against fixed
+limits, lists them and writes them as a picture. The plugin sends no pixels and no drawing code.
+The capability is `page@0.1`.
+
+A page is a panel plugin's own view state. It needs `ui@0.1` and a workspace, and it is declared
+beside `runtime.ui`, in `runtime.pages` of `plugin.json`. The component's `ui-provider.describe`
+does not list it, so the two declarations of a workspace stay equal:
+
+```json
+{
+  "capabilities": ["commands@0.2", "ui@0.1", "page@0.1"],
+  "min_host_version": "<the first release with page@0.1>",
+  "runtime": {
+    "commands": ["page.set_layer"],
+    "entries": [{"name": "pick", "effect": "read", "input_schema": {"type": "object"}}],
+    "pages": [{"id": "plan", "workspace": "plan", "on_select": "pick"}]
+  }
+}
+```
+
+- `id`: the page's id, 1 to 64 lowercase letters, digits and dashes, unique among the plugin's pages.
+- `workspace`: the id of a workspace in `runtime.ui.workspaces`. A plugin has at most two pages,
+  one per workspace, and a workspace shows at most one.
+- `on_select`: optional, the name of a declared `command` entry (either effect) that runs when the
+  person picks an item or clears the pick.
+
+`page@0.1` and `ui@0.1` must be in `capabilities`, not in `optional_capabilities`, and a `page.*`
+id in `runtime.commands` needs `page@0.1`. A plugin with a
+[live screen](#live-screens-on-a-face) declares no pages: it has no panels, so no workspace to show
+one in. A host without the capability refuses the manifest before any plugin code runs. It checks
+`min_host_version` first and then the capabilities, before the other fields, so its message names
+the release or the capability: "needs page 0.1, which this version of SolidCraft does not have;
+update SolidCraft or the plugin". Set `min_host_version` to the first release that has `page@0.1`,
+as [Versions](#versions) asks.
+
+### Page commands
+
+| Command | Who may call it | Input | Reply |
+|---|---|---|---|
+| `page.set_layer` | a plugin's own run | `page`, `name`, `role?`, `z?`, `visible?`, `pickable?`, `append?`, `items` | `page`, `name`, `items`, `points`, `generation` |
+| `page.remove_layer` | a plugin's own run | `page`, `name` | `page`, `name`, `removed` |
+| `page.show_layer` | a plugin's own run | `page`, `name`, `visible` | `page`, `name`, `visible` |
+| `page.layers` | anyone; in a run only the plugin's own pages | `plugin?`, `page?`, `layer?`, `items?`, `after?`, `limit?` | `pages`: for each, `plugin`, `page`, `workspace`, `shown`, `bounds_mm`, `points`, `layers` and, with `items`, `list` and `more` |
+| `page.picture` | anyone; a plugin needs the `file` command group | `plugin?`, `page`, `layers?`, `format?`, `path?`, `dpi?` | `plugin`, `page`, `format`, `bytes`, `size_mm`, `scale`, `layers`, `path?`, `svg?`, `pixels?` |
+
+The three writers work only from a plugin's own run (an entry, a ribbon button, a panel action,
+the page's `on_select`, `plugin.run`, MCP, the workspace's `on_enter` hook or a design listener),
+and only on a page the caller declares; anything else is refused with `permission_denied`. They
+change no design and leave no undo step, so a `read` entry, a hook or a listener may call them. A
+call is one host call of the run's budget and carries at most 1 MiB of JSON. The page is taken with
+the run's result, as panel data is, so a failed or cancelled run changes nothing. Each call is
+checked whole before anything changes: a refusal leaves the page as it was.
+
+One call replaces one layer. `append: true` adds items to the layer that exists, in the same run or
+a later one; every field but `page`, `name` and `items` is then left out. For example:
+
+```json
+{"command": "page.set_layer", "params": {
+  "page": "plan", "name": "rooms", "role": "series-1", "z": 0,
+  "items": [
+    {"id": "kitchen", "kind": "polygon", "outline": [0, 0, 3000, 0, 3000, 2500, 0, 2500], "label": "Kitchen"},
+    {"id": "kitchen-name", "kind": "text", "at": [1500, 1250], "text": "Kitchen", "height_mm": 150, "align": "center", "baseline": "middle"}
+  ]
+}}
+```
+
+`page.layers` lists pages and layers with counts, boxes, visibility and generations. With `layer`
+and `items: true` it lists that layer's items (`id`, `kind`, `label`, `bounds_mm`) in the order
+sent, at most `limit` of them (default 1,000, at most 10,000); `more: true` and the last id as
+`after` continue the list. Outside a run `plugin` is required. It runs no plugin code.
+
+`page.picture` draws the visible layers, or the named ones, in paint order, framed to their boxes
+with a 5 mm margin. It returns the SVG text when no `path` is given; a PNG needs a `path` and is
+greyscale, because a picture has one ink (`dpi` 25 to 2,400). A page larger than 5,000 mm a side,
+margin included, is drawn smaller to fit, and `scale` is the picture millimetres for each page
+millimetre (1 when it fits). A page that needs more than 100,000 paper records is refused with the
+count and the layers, so the caller can picture fewer. One ink would let a fill hide what lies on
+it, so a fill that an item painted after it reaches into is pictured as its outline, a 0.25 mm line;
+a fill with nothing on it stays filled.
+
+### Layers and items
+
+Values are millimetres, x to the right and y up; angles are degrees, anticlockwise. A layer has a
+`name` (an id, unique on the page), an optional `role` (the colour of its items unless an item sets
+its own), `z` (-1000 to 1000, default 0: layers are painted by `z`, then by name, and items in the
+order sent), `visible` and `pickable` (both default true; a hidden layer is not drawn, picked or
+pictured) and 0 to 100,000 `items`.
+
+Every item has an `id` (unique in its layer), a `kind`, an optional `role` and an optional
+`label`. Stroked kinds also take `width_mm` (above 0, at most 10, default 0.25) and `style`
+(`solid`, `dashed` or `dotted`).
+
+| Kind | Fields |
+|---|---|
+| `polyline` | `points: [x0, y0, x1, y1, ...]` (2 to 65,536 points), `closed?` (default false) |
+| `arc` | `center: [x, y]`, `radius`, `start_deg`, `sweep_deg` (not 0, at most 360 either way) |
+| `circle` | `center`, `radius`, `fill?` (default false) |
+| `polygon` | `outline: [x, y, ...]` (3 or more points), `holes?: [[x, y, ...], ...]`, `fill?` (default true; with `fill: false` each loop is drawn as a closed line) |
+| `text` | `at: [x, y]`, `text` (1 to 4,000 bytes, one line), `height_mm` (cap height, 0.01 to 1,000), `angle_deg?`, `align?` (`left`, `center`, `right`), `baseline?` (`baseline`, `top`, `middle`, `bottom`) |
+
+A line is a `polyline` of two points and a filled area is a `polygon`; neither has a kind of its
+own. Holes are even-odd: a hole is a hole whichever way its loop runs. Colours are the plugin colour
+roles and nothing else: none (the page's ink, the theme's text colour), `accent`, `ok`, `warn`,
+`danger`, `dim` and `series-1` to `series-8`.
+
+How the host draws a few things, so a plugin can plan for them:
+
+- A dashed line is 6 line widths of dash and 3 of gap; a dotted line has a dot every 2 widths. A
+  line that would need more than 1,000,000 dashes is drawn solid.
+- Text is laid out once, in `page.set_layer`, in the built-in font. No installed font is searched,
+  so a page looks the same on every machine. A character the font lacks refuses the item by name,
+  and so does a text whose glyphs would reach past 100,000 mm.
+
+### Page limits
+
+Each is checked before anything is stored. A refusal is `limit_exceeded` naming the limit, the
+value asked for and the layer or item.
+
+| Limit | Value |
+|---|---|
+| Pages per plugin | 2 |
+| Layers per page | 64 |
+| Items per layer | 100,000 |
+| Points per page, all layers | 4,194,304 (a point is a coordinate pair; an arc, a circle and a text count one each) |
+| Points per item (a polygon counts its holes) | 65,536 |
+| Holes per polygon | 65,536 |
+| Coordinates and radii | finite, at most 100,000 mm either way |
+| Line width | above 0, at most 10 mm |
+| Text | 1 to 4,000 bytes; cap height 0.01 to 1,000 mm |
+| Label | printable, at most 240 characters |
+| `z` | -1000 to 1000 |
+| One call | 1 MiB of JSON; use `append` for a larger layer |
+
+Hooks and listeners may draw too, within their own budgets: a workspace hook gets one second and
+1,000,000 fuel, a design listener 100 ms and 1,000,000 fuel.
+
+### The pick entry
+
+A pick runs the page's `on_select` entry as `<plugin>.<on_select>`, an ordinary command, with the
+plugin's approval, as a panel action runs. Its params name the page, the picked layer and item, and
+the point:
+
+```json
+{"page": "plan", "layer": "rooms", "item": "kitchen", "point": [1210.5, 980.0]}
+```
+
+`layer` and `item` are `null` when the pick was cleared. After Esc, `point` is left out, so the
+entry's `input_schema` must not require it; a click on empty space sends `layer` and `item` as
+`null` with a `point`. A script or MCP client can send the same params to the same entry, so it can
+do what a click does. The entry stays out of the Plugins menu, as panel entries do.
+
+### How long a page lives
+
+Layers are view state of the open design's session, never part of the design: they are not saved,
+have no undo step, and nothing of a page reaches the design file. Another design tab has its own
+layers. Undo and redo leave the layers as they are, so a plugin that wants them to follow the
+design redraws from a design listener. The layers are gone when the design closes, and when the
+plugin is turned off, removed or updated.
+
+The install review lists each page ("Shows a page in the Floor Plan workspace.") and, with
+`on_select`, the entry a pick runs. A dry run of `plugin.install` lists `pages` as it lists
+`workspaces`.
+
+### Pages for scripts and agents
+
+With `page.layers` and `page.picture`, a test or an agent can read what a page holds without a
+window.
 
 ## Integration APIs
 
@@ -1274,7 +1445,8 @@ a plain message such as "needs commands 0.3; update SolidCraft or the plugin". `
 adds file-format slots: importers and exporters; `evaluate@0.2` lets an importer check its result,
 `dialog@0.1` supplies bounded field patches and file-aware form updates, `storage@0.1` keeps data
 in a design, `user-storage@0.1` keeps per-user settings for command plugins and importers
-(below), and `ui@0.1` adds host-drawn docked panels. `viewport` arrives later as its own
+(below), and `ui@0.1` adds host-drawn docked panels. `page@0.1` adds a 2D page that a workspace of such a plugin
+shows (see [Plugin pages](#plugin-pages)). `viewport` arrives later as its own
 versioned interface. While a version is 0.x, a minor version may break the one before it.
 
 Starting with SolidCraft 0.45.0, manifests may also declare:

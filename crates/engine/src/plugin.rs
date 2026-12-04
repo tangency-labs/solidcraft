@@ -119,6 +119,9 @@ pub struct AppState {
     pub packages: BTreeMap<String, String>,
     /// Transient, host-drawn panel state. Never serialised into a design.
     pub panels: BTreeMap<String, PanelPackage>,
+    /// The plugin page the window shows now, as the plugin's id and the page's: set by the window,
+    /// read by `page.layers`. Never design data.
+    pub shown_page: Option<(String, String)>,
     /// Namespace of the component currently updating panel data.
     pub ui_caller: Option<String>,
     pub grants: BTreeMap<String, Grants>,
@@ -366,9 +369,13 @@ fn validate_manifest(manifest: Manifest) -> Result<Manifest> {
             export::refuse_unreadable(runtime)?;
         }
         let storage = manifest.granted_capabilities().iter().any(|capability| capability.starts_with("storage@"));
+        let pages = manifest.granted_capabilities().iter().any(|capability| capability.starts_with("page@"));
         for command in &runtime.commands {
             if command.starts_with("storage.") && !storage {
                 return Err(refuse("runtime.commands", format!("`{command}` needs the storage capability: add \"storage@0.1\" to capabilities")));
+            }
+            if command.starts_with("page.") && !pages {
+                return Err(refuse("runtime.commands", format!("`{command}` needs the page capability: add \"page@0.1\" to capabilities")));
             }
             if catalog_command(command).is_none() {
                 return Err(refuse(
@@ -406,6 +413,7 @@ const FILE_COMMANDS: &[&str] = &[
     "inspect.where_used",
     "motion.export",
     "motion.export_animation",
+    "page.picture",
     "parameters.export",
     "parameters.import",
     "parts.insert",
@@ -817,11 +825,13 @@ pub struct PanelUpdates {
     pub data: BTreeMap<String, ui::PanelData>,
     /// Panels the hook asked to show or hide.
     pub visible: BTreeMap<String, bool>,
+    /// Pages the hook drew on, as it left them.
+    pub pages: BTreeMap<String, page::PageUpdate>,
 }
 
 impl PanelUpdates {
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty() && self.visible.is_empty()
+        self.data.is_empty() && self.visible.is_empty() && self.pages.is_empty()
     }
 }
 
@@ -899,6 +909,11 @@ pub fn run_workspace_hook(
                     updates.visible.insert(id.clone(), after.visible.get(id).copied().unwrap_or(true));
                 }
             }
+            for (id, page) in &after.pages {
+                if let Some(update) = page::PageUpdate::of(before.as_ref().and_then(|b| b.pages.get(id)), page) {
+                    updates.pages.insert(id.clone(), update);
+                }
+            }
         }
         // A hook is observational: it adopts no form, sketch exit or camera move.
         let mut result = result;
@@ -912,7 +927,7 @@ pub fn run_workspace_hook(
 }
 
 /// Apply the panel changes a workspace hook made, to the live session. Only the plugin's own
-/// panels change, and only when the package is the one the hook ran against.
+/// panels and pages change, and only when the package is the one the hook ran against.
 pub fn adopt_panel_updates(session: &mut Session, updates: PanelUpdates) {
     let Some(package) = session.plugin_state.panels.get_mut(&updates.plugin).filter(|package| package.approval == updates.approval) else { return };
     for (id, data) in updates.data {
@@ -924,6 +939,11 @@ pub fn adopt_panel_updates(session: &mut Session, updates: PanelUpdates) {
         if let Some(revision) = package.visibility_revision.get_mut(&id) {
             *revision = revision.saturating_add(1);
             package.visible.insert(id, visible);
+        }
+    }
+    for (id, update) in updates.pages {
+        if let Some(page) = package.pages.get_mut(&id) {
+            page.adopt(update);
         }
     }
 }
@@ -1067,6 +1087,7 @@ pub mod install;
 pub mod messages;
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
+pub mod page;
 mod panels;
 pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
 pub mod storage;
