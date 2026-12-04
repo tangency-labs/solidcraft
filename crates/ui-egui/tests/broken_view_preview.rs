@@ -21,8 +21,8 @@ fn render_saved_broken_view_on_sheet() {
     h.app.preferences.workspace_follows_view = false;
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length":200,"width":12,"height":24,"body_name":"Rail"})).unwrap();
-    for x in [18, 170] {
-        h.app.run("solid.box", json!({"length":12,"width":16,"height":10,"corner":[x,-2,7],"operation":"cut","targets":["Rail"]})).unwrap();
+    for x in [24, 94, 176] {
+        h.app.run("solid.cylinder", json!({"radius":5,"height":16,"base":[x,-2,12],"axis":"Y","operation":"cut","targets":["Rail"]})).unwrap();
     }
     solidcraft_ui_egui::workspace::enter(&mut h.app, "drawing").unwrap();
     h.app.run("drawing.create", json!({})).unwrap();

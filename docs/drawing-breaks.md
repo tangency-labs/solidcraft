@@ -145,9 +145,11 @@ parsing in every parameter-check mode: 64 bands, 2,000 segments, 2,000 picks and
 
 ## Supported views
 
-Use an unrotated base view with visible straight edges and parallel cuts.
+Use an unrotated base view with visible edges and parallel cuts. Circular
+edges on a retained end, such as a hole in a rail, keep their original radius.
+A hole entirely inside the removed span disappears from the drawing.
 Linear dimensions between points and straight-edge length dimensions can
-span a break when their anchors lie on retained geometry. Curved profiles,
-shading and mixed-angle cuts need further work. Each cut must meet exactly two
-distinct profile boundaries. A cut through separated pieces or across a hole
-is refused so the break marker cannot bridge empty paper.
+span a break when their anchors lie on retained geometry. Each cut must meet
+exactly two distinct straight profile boundaries. A cut through separated
+pieces or through a circular edge is refused. Other curves, hidden or shaded
+styles and mixed-angle cuts need further work.
