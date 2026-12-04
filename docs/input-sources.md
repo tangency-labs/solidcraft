@@ -56,7 +56,8 @@ compatibility events and scrolling, without a pen button list. See the
 [Pointer Events interface](https://www.w3.org/TR/pointerevents4/).
 
 Preferences offers **Detect my pen** when the host exposes WebHID. It asks the user to choose a
-digitizer (`usagePage=0x0D`), then reads WebHID's parsed descriptor collections. It never calls
+digitizer (`usagePage=0x0D`), then reads WebHID's parsed descriptor collections from every
+returned interface. A touch interface can be listed before the pen interface on the same device. It never calls
 `open`, receives input reports, sends reports, or uses vendor/product IDs. Input report usages
 Barrel Switch (0x44), Secondary Barrel Switch (0x5A), Eraser (0x45), Invert (0x3C), In Range
 (0x32), and Tip Pressure (0x30) describe capabilities before a button is pressed. Padding, finger and puck collections do not count as pen capabilities. A digitizer descriptor can describe several compatible pens;

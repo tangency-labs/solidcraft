@@ -8107,8 +8107,7 @@ mod tests {
     /// The desktop app reads no pens yet, so its Pen & Touch card says so instead of asking for
     /// a pen touch that could never arrive; once a pen has been heard, the card shows it.
     /// The readout shows the pen's raw button bits, a 0.5 pressure as maybe a stand-in, and the
-    /// fingers down; until a pen touches with an eraser, the card says how the eraser button
-    /// shows up.
+    /// fingers down. Discovery instructions stay visible after an eraser report.
     #[test]
     fn pen_readout_shows_what_the_pen_reports() {
         use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};

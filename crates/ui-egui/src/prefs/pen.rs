@@ -79,7 +79,9 @@ fn detection(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     ui_kit::row(ui, "", |ui| {
         ui.add_enabled_ui(!app.pen_detector.pending(), |ui| {
-            if ui_kit::button(ui, tr!(app, "ui.pen_detect"), ui_kit::Button::Normal).clicked() {
+            let response = ui_kit::button(ui, tr!(app, "ui.pen_detect"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("prefs:pen_detect", response.rect);
+            if response.clicked() {
                 app.pen_detector.start();
             }
         });
@@ -206,7 +208,7 @@ fn pen_job_picker(
 ) -> Option<Option<crate::pen_buttons::PenJob>> {
     // A pen's only side button is a right-click until another job is set: "as reported" would be
     // the same choice under another name, so it isn't offered.
-    let has_default = crate::pen_buttons::only_side_button(app.pointers.pen_caps()) == Some(button);
+    let has_default = crate::pen_buttons::only_side_button(app.pointers.observed_pen_caps()) == Some(button);
     let (jobs, entries) = pen_job_entries(app, has_default);
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_pen_button_filter", button));
@@ -398,6 +400,7 @@ mod tests {
         assert!(caps.pen && caps.barrel && caps.side && caps.eraser);
         assert!(!caps.hover, "in-range support is not proof of hover");
         assert_eq!(app.pointers.pen_reading(), None);
+        assert!(!crate::pen_offer::offerable(&app), "descriptor discovery does not count as the first pen input");
         assert!(!app.pen_detector.pending());
     }
 

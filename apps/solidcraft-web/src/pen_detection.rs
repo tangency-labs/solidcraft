@@ -77,6 +77,28 @@ fn descriptor(text: &str) -> Option<Capabilities> {
     found.then_some(caps)
 }
 
+/// The chooser can return several interfaces for one physical device.
+fn interface_descriptors(texts: impl IntoIterator<Item = String>) -> Option<Capabilities> {
+    let mut caps: Option<Capabilities> = None;
+    let mut bytes = 0usize;
+    for (index, text) in texts.into_iter().enumerate() {
+        bytes = bytes.checked_add(text.len())?;
+        if index >= 1024 || bytes > 262_144 {
+            return None;
+        }
+        if let Some(found) = descriptor(&text) {
+            let caps = caps.get_or_insert_default();
+            caps.barrel |= found.barrel;
+            caps.secondary_barrel |= found.secondary_barrel;
+            caps.eraser |= found.eraser;
+            caps.invert |= found.invert;
+            caps.in_range |= found.in_range;
+            caps.pressure |= found.pressure;
+        }
+    }
+    caps
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn install(app: &mut solidcraft_ui_egui::SolveApp, window: &web_sys::Window, ctx: &egui::Context) {
     use solidcraft_ui_egui::pen_detection::Reply;
@@ -108,12 +130,12 @@ pub fn install(app: &mut solidcraft_ui_egui::SolveApp, window: &web_sys::Window,
                     if devices.length() == 0 {
                         Reply::Cancelled
                     } else {
-                        let device = devices.get(0);
-                        let caps = js_sys::Reflect::get(&device, &"collections".into())
-                            .ok()
-                            .and_then(|c| js_sys::JSON::stringify(&c).ok())
-                            .and_then(|s| s.as_string())
-                            .and_then(|s| descriptor(&s));
+                        let caps = interface_descriptors(devices.iter().filter_map(|device| {
+                            js_sys::Reflect::get(&device, &"collections".into())
+                                .ok()
+                                .and_then(|c| js_sys::JSON::stringify(&c).ok())
+                                .and_then(|s| s.as_string())
+                        }));
                         caps.map_or(Reply::Unavailable, Reply::Found)
                     }
                 }
@@ -141,6 +163,20 @@ mod tests {
         let caps = descriptor(r#"[{"usagePage":13,"usage":1,"children":[{"usagePage":13,"usage":34,"inputReports":[{"items":[{"usages":[852016]}]}]},{"usagePage":13,"usage":33,"inputReports":[{"items":[{"usages":[852018]}]}]},{"usagePage":13,"usage":32,"inputReports":[{"items":[{"usages":[852036]}]}]}]}]"#).unwrap();
         assert_eq!(caps, Capabilities { barrel: true, ..Default::default() });
         assert_eq!(descriptor(r#"[{"usagePage":13,"usage":33,"inputReports":[{"items":[{"usages":[852018]}]}]}]"#), None);
+    }
+
+    #[test]
+    fn all_selected_interfaces_contribute_pen_capabilities_with_one_size_budget() {
+        let touch = r#"[{"usagePage":13,"usage":4,"inputReports":[{"items":[{"usages":[852016]}]}]}]"#;
+        let barrel = r#"[{"usagePage":13,"usage":2,"inputReports":[{"items":[{"usages":[852036]}]}]}]"#;
+        let secondary = r#"[{"usagePage":13,"usage":2,"inputReports":[{"items":[{"usages":[852058,852037]}]}]}]"#;
+        assert_eq!(descriptor(touch), None, "the first interface alone has no pen capabilities");
+        assert_eq!(
+            interface_descriptors([touch.to_owned(), barrel.to_owned(), secondary.to_owned()]),
+            Some(Capabilities { barrel: true, secondary_barrel: true, eraser: true, ..Default::default() })
+        );
+        assert_eq!(interface_descriptors([barrel.to_owned(), " ".repeat(262_144)]), None);
+        assert_eq!(interface_descriptors(std::iter::once(barrel.to_owned()).chain(std::iter::repeat_n("[]".to_owned(), 1024))), None);
     }
 
     #[test]

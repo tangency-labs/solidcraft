@@ -267,6 +267,8 @@ pub struct Pointers {
     frame: PointerFrame,
     /// Features reported by pens or their selected digitizer since the app started.
     pen_caps: PenCaps,
+    /// Capabilities confirmed by pointer input, kept separate from a shared digitizer descriptor.
+    observed_pen_caps: PenCaps,
     /// The latest pen or eraser event, as the platform reported it, for Preferences' readout.
     pen_reading: Option<PenReading>,
 }
@@ -374,6 +376,11 @@ impl Pointers {
         self.pen_caps
     }
 
+    /// Capabilities confirmed by pointer input, for automatic input jobs.
+    pub fn observed_pen_caps(&self) -> PenCaps {
+        self.observed_pen_caps
+    }
+
     /// Add descriptor capabilities without inventing a pointer event or a hover reading.
     pub fn note_pen_descriptor(&mut self, caps: crate::pen_detection::Capabilities) {
         self.pen_caps.pen = true;
@@ -404,6 +411,7 @@ impl Pointers {
         let mut pen_seen = false;
         for e in &frame.events {
             self.pen_caps.note(e);
+            self.observed_pen_caps.note(e);
             if e.is_pen() {
                 self.pen_reading = Some(PenReading { source: e.source, phase: e.phase, buttons: e.buttons, sample: e.sample });
             }
