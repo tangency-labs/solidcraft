@@ -807,6 +807,17 @@ agent's command. A new one goes on top; one that ends fades out.
 - **For translators:** an operation is work under way, not a feature's *operation* (join, cut,
   intersect).
 
+### Overhang Analysis
+
+A view that highlights the parts of downward-facing surfaces that are steeper than a chosen
+angle from vertical before 3D printing.
+
+- **In SolidCraft:** Inspect › Check › Overhang; `inspect.overhang` takes the build direction as
+  `direction` and the angle limit as `angle`. The build plate is at the lowest point along
+  the build direction. Contact with that plate is excluded.
+- **For translators:** the tilt of a surface relative to the direction in which the printed part
+  grows. A vertical wall is at 0° and a horizontal underside is at 90°.
+
 ### part number
 
 A design property that holds the identifier an organisation gives a design.
