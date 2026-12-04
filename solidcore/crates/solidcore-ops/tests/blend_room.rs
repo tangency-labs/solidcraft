@@ -10,6 +10,7 @@ mod common;
 mod solidcraft_fixes;
 
 use solidcore::curve::curve::Curve;
+use solidcore::math::det;
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::sweep::api_brep::create_taper_extrude;
 use solidcore::Vec3;
@@ -280,8 +281,9 @@ fn a_round_whose_end_rail_stops_short_of_its_face_cuts_the_rising_round() {
             .map(|i| {
                 let x = lo + (f64::from(i) + 0.5) * step;
                 let t = r - (x - x0);
-                let d = r - (r * r - t * t).max(0.0).sqrt();
-                let h = 2.0 - (4.0 - (x + 10.0).powi(2)).max(0.0).sqrt();
+                let d = r - det::sqrt((r * r - t * t).max(0.0));
+                let u = x + 10.0;
+                let h = 2.0 - det::sqrt((4.0 - u * u).max(0.0));
                 d * h * step
             })
             .sum::<f64>()
