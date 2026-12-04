@@ -104,12 +104,13 @@ impl SolveApp {
         self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(name, extensions)), Box::new(complete));
     }
 
-    /// Ask for a program (a slicer). Without a host dialog, the answer is a cancel.
-    pub(crate) fn pick_program(&mut self, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
+    /// Ask for a program (a slicer, dictation's speech-to-text server), with `title` on the
+    /// dialog. Without a host dialog, the answer is a cancel.
+    pub(crate) fn pick_program(&mut self, title: &str, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
         if self.file_picker_busy() {
             return;
         }
-        self.begin_picker(|services| services.pick_program.as_ref().map(|pick| pick()), Box::new(complete));
+        self.begin_picker(|services| services.pick_program.as_ref().map(|pick| pick(title)), Box::new(complete));
     }
 
     /// Ask for files, several at once (the agent chat's files): the types `extensions` names listed
