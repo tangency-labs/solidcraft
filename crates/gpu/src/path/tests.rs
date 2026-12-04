@@ -19,6 +19,13 @@ fn executor() -> Option<Executor> {
     eprintln!("gpu-path tests on {} ({:?}, {:?})", adapter.get_info().name, adapter.get_info().device_type, adapter.get_info().backend);
     Some(Executor::new(device, queue).unwrap())
 }
+/// An executor that rebases geometry on `camera.target`, the historical origin, for the exact
+/// oracles that hand-write shader inputs in that frame. Production rebases on the scene centre.
+fn camera_origin_executor() -> Option<Executor> {
+    let executor = executor()?;
+    executor.context.rebase_on_camera_target.store(true, Ordering::Relaxed);
+    Some(executor)
+}
 fn request(size: u32) -> ImageRequest {
     let mut camera = Camera { distance: 4.0, ..Default::default() };
     camera.set_view(StandardView::Top);
@@ -1566,7 +1573,7 @@ fn guided_photons_preserve_parallel_point_spot_and_area_power_at_a_translated_ap
         AreaLight, AreaLights, CausticOptions, DirectionalLightOptions, DirectionalLights, PunctualLightOptions, PunctualLights, SpotConeOptions,
         StudioLighting,
     };
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     if executor.context.device.limits().max_storage_buffers_per_shader_stage < 7 {
         return;
     }
@@ -1802,7 +1809,7 @@ fn environment_photon_caustics_preserve_sun_and_analytic_rectangle_visibility() 
 #[test]
 fn photon_subsurface_flight_precedes_a_closer_analytic_emitter() {
     use solidcraft_render::job::{AreaLight, AreaLights, CausticOptions, PunctualLightOptions, PunctualLights, SpotConeOptions, StudioLighting};
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     if executor.context.device.limits().max_storage_buffers_per_shader_stage < 7 {
         return;
     }
@@ -3256,7 +3263,7 @@ fn flake_reference(context: &Arc<Context>, task: &mut Task, entry: &str, params:
 #[test]
 fn gpu_paint_flake_lookup_matches_the_f64_flake_oracle_away_from_the_camera_target() {
     use solidcraft_viewport::flakes::FlakeLayer;
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let flakes = FlakeLayer::new(0.6, 0.05, 0.9, 0.7, Vec3::new(0.9, 0.7, 0.4), 1.0, 0.2).unwrap();
     let surface = OpaqueSurface::new(Vec3::new(0.1, 0.2, 0.5), 0.0, 0.5, 1.5).unwrap().with_flakes(flakes);
@@ -3892,7 +3899,7 @@ fn gpu_shadow_sheets_solids_endpoints_and_invalid_crossings_match_oracles() {
 
 #[test]
 fn gpu_shadow_interface_walk_is_bounded_and_stacked_sheet_pdf_matches() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     for count in [2_u32, 64, 65] {
         let mut scene = glass_slab(true);
         let base = scene.meshes[0].mesh.clone();
@@ -4657,7 +4664,7 @@ fn gpu_secondary_closed_corner_exits_are_not_skipped() {
 
 #[test]
 fn gpu_triangle_bound_away_rejects_rounded_behind_origin_hit() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("positive triangle oracle"),
@@ -4718,7 +4725,7 @@ fn gpu_triangle_bound_away_rejects_rounded_behind_origin_hit() {
 
 #[test]
 fn gpu_oblique_coplanar_grazing_reflection_does_not_rehit() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("coplanar boundary oracle"),
@@ -4804,7 +4811,7 @@ fn gpu_shadow_endpoint_near_interfaces_uses_true_distance() {
 
 #[test]
 fn gpu_long_ray_thin_corner_orders_entry_before_exit() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let origin = Vec3::new(f64::from(f32::from_bits(0x43ad5626)), f64::from(f32::from_bits(0x44737912)), f64::from(f32::from_bits(0xc2dd2710)));
     let direction = Vec3::new(f64::from(f32::from_bits(0xbe341340)), f64::from(f32::from_bits(0xbf762fdb)), f64::from(f32::from_bits(0x3e577470)));
     // Captured stored-f32 tank side entry and top exit. Independent f64 plane
@@ -4816,7 +4823,7 @@ fn gpu_long_ray_thin_corner_orders_entry_before_exit() {
 
 #[test]
 fn gpu_camera_ray_sharp_rim_tie_orders_entry_before_exit() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let origin = Vec3::new(f64::from(f32::from_bits(0xc409ad54)), f64::from(f32::from_bits(0xc45c5451)), f64::from(f32::from_bits(0x44160000)));
     let direction = Vec3::new(f64::from(f32::from_bits(0x3eac85fe)), f64::from(f32::from_bits(0x3f3d52db)), f64::from(f32::from_bits(0xbf152b54)));
     // Captured 64-spp coffee camera ray across the bin rim. Exact ray
@@ -4829,7 +4836,7 @@ fn gpu_camera_ray_sharp_rim_tie_orders_entry_before_exit() {
 
 #[test]
 fn gpu_exact_rim_tie_prefers_entry_from_outside() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     // The ray crosses the shared rim edge itself: both faces report the same
     // exact depth, so only the medium-state tie preference can order them.
     let top = [Vec3::new(0., 0., 0.), Vec3::new(0.5, -1., 0.), Vec3::new(1., 0., 0.)];
@@ -4909,7 +4916,7 @@ fn assert_entry_before_exit(context: &Arc<Context>, origin: Vec3, direction: Vec
 }
 #[test]
 fn gpu_far_rib_reentry_near_an_edge_is_not_lost_between_paths() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context
         .device
@@ -4972,7 +4979,7 @@ fn gpu_far_rib_reentry_near_an_edge_is_not_lost_between_paths() {
 }
 #[test]
 fn gpu_entry_at_a_shared_edge_does_not_reenter_the_adjacent_face() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context
         .device
@@ -5036,7 +5043,7 @@ fn gpu_entry_at_a_shared_edge_does_not_reenter_the_adjacent_face() {
 }
 #[test]
 fn gpu_long_ray_near_corner_refraction_keeps_real_exit() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("refracted corner oracle"),
@@ -5143,7 +5150,7 @@ fn gpu_long_ray_near_corner_refraction_keeps_real_exit() {
 }
 #[test]
 fn gpu_rib_total_internal_reflection_retains_origin_residual() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context
         .device
@@ -8600,6 +8607,74 @@ fn gpu_camera_restart_reuses_prepared_scene_textures_and_environment() {
     assert!(task.scene_cache_hit && task.resident_uploads.0 == 0 && task.resident_uploads.1 == 0 && task.resident_uploads.2 > 0);
     let task = job(&relit);
     assert_eq!(task.resident_uploads, (0, 0, 0));
+}
+
+/// Rebasing on the scene centre instead of `camera.target` only changes the f32 rounding of the
+/// uploaded positions. Same scene, camera and seed rendered both ways must agree to rounding noise.
+#[test]
+fn scene_centre_and_camera_target_rebases_render_the_same_image_to_rounding_noise() {
+    use solidcraft_render::job::{PunctualLightOptions, PunctualLights, StudioLighting};
+    use solidcraft_render::lighting::environment::EnvironmentSource;
+    let Some(executor) = executor() else { return };
+    let lighting = StudioLighting {
+        punctual_lights: PunctualLights::new(&[PunctualLightOptions {
+            position_mm: [2.0, -3.0, 4.0],
+            color: [1.0; 3],
+            intensity: 30.0,
+            reference_distance_mm: 1.0,
+            minimum_distance_mm: 0.001,
+            cone: None,
+        }])
+        .unwrap(),
+        ..Default::default()
+    };
+    let mut image = request(48);
+    image.camera.target = Vec3::new(0.7, -0.3, 0.2);
+    image.camera.distance = 5.0;
+    image.camera.fov = 0.7;
+    image.camera.yaw = 0.6;
+    image.camera.pitch = 0.4;
+    let options = JobOptions { samples: 16, max_depth: 3, seed: 11, ..Default::default() };
+    let with_lights = JobOptions { lighting: Some(lighting), ..options };
+    let mut environment = image.clone();
+    environment.environment = Some(Arc::new(EnvironmentSource::hdr(restart_hdr(64, 32), 0.3, 1.0, true).unwrap()));
+    environment.textures = Some(restart_textures(256));
+    let mut ortho = image.clone();
+    ortho.camera.target = Vec3::new(3.0, 0.0, 0.5);
+    ortho.camera.fov = 0.0;
+    ortho.camera.distance = 3.0;
+    let cases = [
+        ("studio sphere", sphere(white()), image.clone(), options),
+        ("punctual sphere", sphere(white()), image, with_lights),
+        ("HDRI and texture", sphere(white()), environment, options),
+        ("orthographic rough glass", rough_shadow_overlap_scene(true), ortho, with_lights),
+    ];
+    let render = |scene: &ProductScene, image: &ImageRequest, options: JobOptions, camera_origin: bool| {
+        executor.context.rebase_on_camera_target.store(camera_origin, Ordering::Relaxed);
+        let mut task = Task::new(executor.context.clone(), scene.clone(), image.clone(), options, CancelToken::default()).unwrap();
+        for _ in 0..options.samples {
+            task.complete_sample().unwrap();
+        }
+        (task.origin, task.read_linear().unwrap())
+    };
+    for (name, scene, image, options) in cases {
+        let (centre, new) = render(&scene, &image, options, false);
+        let (target, old) = render(&scene, &image, options, true);
+        assert_ne!(centre, target, "{name}: the two policies must rebase on different points");
+        assert_eq!(target, image.camera.target);
+        let (mut max_diff, mut squared, mut peak) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (a, b) in new.iter().flatten().zip(old.iter().flatten()) {
+            let diff = f64::from(*a - *b).abs();
+            max_diff = max_diff.max(diff);
+            squared += diff * diff;
+            peak = peak.max(f64::from(a.abs()));
+        }
+        let mse = squared / (new.len() * 4) as f64;
+        let psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (peak * peak / mse).log10() };
+        eprintln!("rebase delta {name}: max abs diff {max_diff:e}, PSNR {psnr:.1} dB");
+        assert!(max_diff < 1e-4, "{name}: max abs difference {max_diff}");
+        assert!(psnr > 100.0, "{name}: PSNR {psnr} dB");
+    }
 }
 
 #[test]

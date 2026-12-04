@@ -244,6 +244,9 @@ struct Context {
     resource_cache: Arc<std::sync::Mutex<ResourceCache>>,
     // Digests and vertex boxes of the meshes seen by this device, keyed by `Arc<Mesh>` identity.
     mesh_memo: scene::MeshMemo,
+    // Test-only: these oracles build rays or points by hand in the camera.target frame.
+    #[cfg(test)]
+    rebase_on_camera_target: AtomicBool,
     layout: wgpu::BindGroupLayout,
     // Device-level warm start of the work quanta (see `dispatch::Warm`).
     warm: dispatch::Warm,
@@ -315,6 +318,10 @@ impl Context {
     /// The origin geometry is uploaded relative to (see `scene::rebase_origin`) and the key of the
     /// scene prepared around it.
     fn identify(&self, scene: &ProductScene, camera_target: Vec3, nested_media: bool, cancel: &CancelToken) -> Result<(Vec3, scene::PreparedKey)> {
+        #[cfg(test)]
+        if self.rebase_on_camera_target.load(Ordering::Relaxed) {
+            return Ok((camera_target, scene::PreparedKey::with_memo(scene, camera_target, nested_media, cancel, &self.mesh_memo)?));
+        }
         scene::PreparedKey::identify(scene, camera_target, nested_media, cancel, &self.mesh_memo)
     }
     fn lookup_textures(&self, key: &[u8; 32]) -> Option<wgpu::Buffer> {
@@ -639,6 +646,8 @@ impl Executor {
             warm,
             resource_cache,
             mesh_memo: scene::MeshMemo::default(),
+            #[cfg(test)]
+            rebase_on_camera_target: AtomicBool::new(false),
             scene_pipelines: std::array::from_fn(|_| std::sync::OnceLock::new()),
             clamped_pipelines: std::array::from_fn(|_| std::sync::OnceLock::new()),
         });

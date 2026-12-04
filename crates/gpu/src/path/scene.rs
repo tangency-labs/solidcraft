@@ -375,7 +375,7 @@ impl PreparedKey {
         Self::with_memo(scene, origin, nested_media, cancel, &MeshMemo::default())
     }
 
-    fn with_memo(scene: &ProductScene, origin: Vec3, nested_media: bool, cancel: &CancelToken, memo: &MeshMemo) -> Result<Self> {
+    pub(super) fn with_memo(scene: &ProductScene, origin: Vec3, nested_media: bool, cancel: &CancelToken, memo: &MeshMemo) -> Result<Self> {
         cancel.check()?;
         let mut hasher = Sha256::new();
         hasher.update((scene.meshes.len() as u64).to_le_bytes());
