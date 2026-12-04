@@ -4696,7 +4696,7 @@ pub fn tangent_chain(
 /// [`Error::Argument`] for no edges, `along` not one per edge, an index past its list or an
 /// edge repeated, a distance not finite, positive and at most [`MAX_SIZE`], or an angle not
 /// strictly between 0 and pi; the kernel's refusals ([`Error::Status`] for a face that is not
-/// the edge's, faces that make no wedge or distances that fold on it,
+/// the edge's or faces that make no wedge,
 /// [`Error::ChamferAngleTooLarge`] for an angle past the wedge's room); [`Error::TooLarge`],
 /// [`Error::NoRoom`] and [`Error::NoEffect`] as for [`blend`]; those of the result contract
 /// ([`Contract::Closed`]).
