@@ -829,6 +829,37 @@ fn a_set_edit_is_counted_before_any_target_is_looked_up() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// A block whose top-back-right vertex is written 0.0005 mm off the corner (40, 30, 20) on each axis
+/// (`tests/step-regressions/block_vertex_off_its_edges.step`): each of its three edges then ends
+/// 0.0005 mm from the corner along a different axis. A corner picked at any of those exact ends, or
+/// at the corner itself, is the vertex they all use, and reads its distance from the block's left
+/// side: 40, to within the vertex's offset. A point nowhere near a vertex is still refused.
+#[test]
+fn a_corner_is_found_at_any_exact_end_of_its_edges_when_the_vertex_sits_off_them() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-vertex-off-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step = dir.join("block.step");
+    std::fs::write(&step, include_str!("../../../../tests/step-regressions/block_vertex_off_its_edges.step")).unwrap();
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
+    let import = ins["feature"].as_u64().unwrap();
+    s.model.result(import).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut s, view) = drawn_from_the_front(s);
+    for at in [[40.0005, 30.0, 20.0], [40.0, 30.0005, 20.0], [40.0, 30.0, 20.0005], [40.0, 30.0, 20.0]] {
+        let set = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [at], "direction": "horizontal"}}));
+        assert_eq!(set["status"].as_str(), Some("ok"), "{at:?}: {set}");
+        let value = set["members"][0]["value"].as_f64().unwrap();
+        assert!((value - 40.0).abs() <= 1e-3, "{at:?} reads {value}: {set}");
+        assert_eq!(set["record"]["kind"]["ordinate"]["targets"][0]["edges"].as_array().map(Vec::len), Some(3), "{at:?}: {set}");
+    }
+    let nowhere = refused(
+        &mut s,
+        json!({"view": ids::encode(view), "kind": {"ordinate": {"origin": [0, 0, 20], "targets": [[40.01, 30.0, 20.0]], "direction": "horizontal"}}}),
+    );
+    assert!(nowhere.contains("no corner at"), "{nowhere}");
+}
+
 /// An ordinate set from the box's bottom front corner to the box's top corner over it and holes at
 /// x = 10, 30 and 60 (z = 15), read horizontally: 0, 10, 30 and 60, in target order, its value the
 /// farthest, below the box as a chain from the origin to its last target would be. A target in line with its origin reads 0, as the origin shows. It follows a model
