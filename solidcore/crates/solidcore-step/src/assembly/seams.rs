@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::kernel::{CurveEval, Starts, SurfaceEval};
+use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::nurbs::math::gamma;
 use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
@@ -498,13 +499,20 @@ impl Assembly<'_> {
         Ok(turned)
     }
 
-    /// Give every face that winds around its surface without a seam one. Returns how many
-    /// seams were added.
-    pub(crate) fn add_seams(&mut self) -> R<usize> {
+    /// Give every face that winds around its surface without a seam one. A face whose winding
+    /// loops bound several disjoint bands (or bands and pole caps) on the same periodic surface
+    /// is split into one face per band in `self.faces` and `shells` before each piece gets its
+    /// seam. Returns `(seams_added, faces_split)`.
+    pub(crate) fn add_seams(&mut self, shells: &mut [Vec<(u32, bool)>]) -> R<(usize, usize)> {
         let mut added = 0;
+        let mut split_faces = 0;
         let mut splits = 0;
-        for fi in 0..self.faces.len() {
-            let Some(face) = self.faces.get(fi) else { continue };
+        let mut fi = 0;
+        while fi < self.faces.len() {
+            let Some(face) = self.faces.get(fi) else {
+                fi += 1;
+                continue;
+            };
             let surface = face.surface.clone();
             let natural = super::natural_periods(&surface);
             let eval = SurfaceEval::new(&surface).map_err(|e| e.to_string())?;
@@ -512,6 +520,7 @@ impl Assembly<'_> {
             let dom = eval.domain().period;
             let periods = [(natural[0], dom[0]), (natural[1], dom[1])].map(|(n, p)| if n { Some(TAU) } else { p });
             if periods.iter().all(Option::is_none) {
+                fi += 1;
                 continue;
             }
             let with_face = |why| format!("face #{}: {why}", face.origin);
@@ -522,6 +531,7 @@ impl Assembly<'_> {
             // On a torus a face may wind round its tube instead, and on a spline closed in v it
             // can only wind that way: its loops turn in v, not u. Counted as turns about the frame.
             let mut tube = false;
+            let mut axis_turns = false;
             for (li, l) in face.loops.iter().enumerate() {
                 let Bound::Edges(es) = l else { continue };
                 let mut w = self.winding(&eval, es, periods, &poles)?;
@@ -549,6 +559,8 @@ impl Assembly<'_> {
                 if v_turns && w[0] == 0 && w[1].abs() == 1 {
                     tube = true;
                     w = [w[1], 0];
+                } else if w[0].abs() == 1 && w[1] == 0 {
+                    axis_turns = true;
                 }
                 if w[1] != 0 || w[0].abs() > 1 {
                     return Err(format!("face #{}: {}", face.origin, unsupported("a loop winding around a surface more than once or in v")));
@@ -566,9 +578,13 @@ impl Assembly<'_> {
                 }
             }
             if up.is_empty() && down.is_empty() {
+                fi += 1;
                 continue;
             }
             let step = face.origin;
+            if tube && axis_turns {
+                return Err(format!("face #{step}: {}", unsupported("a face with several loops around its axis")));
+            }
             let found = match found {
                 Some(ax) if tube && matches!(ax.kind, Kind::Torus { .. }) => Some(Axis { kind: Kind::TorusTube, ..ax }),
                 f => f,
@@ -576,6 +592,20 @@ impl Assembly<'_> {
             let Some(ax) = found else {
                 return Err(format!("face #{step}: {}", unsupported("a face winding around a surface with no seam frame")));
             };
+            if let ([a, b], []) | ([], [a, b]) = (up.as_slice(), down.as_slice())
+                && let Some([lower, upper]) = self.cone_band_rims(face, &ax, [*a, *b])
+            {
+                // The whole bounds each wind once. Between their disjoint height ranges the
+                // interior is above the lower rim and below the upper rim.
+                let reverse = if up.is_empty() { lower } else { upper };
+                let Some(Bound::Edges(rim)) = self.faces.get_mut(fi).and_then(|f| f.loops.get_mut(reverse)) else {
+                    return Err("loop reference".into());
+                };
+                super::reverse(rim);
+                self.inner_loops_turned += 1;
+                up = vec![lower];
+                down = vec![upper];
+            }
             // The face lies to the left of its loops in (u, v): above a loop running +u, and on
             // the side of lower u of a loop running +v.
             let (left_of_up, left_of_down) = if ax.kind.winds_in() == 1 { (ax.poles[0], ax.poles[1]) } else { (ax.poles[1], ax.poles[0]) };
@@ -583,11 +613,362 @@ impl Assembly<'_> {
                 ([l], []) => self.pole_seam(fi, *l, &ax, left_of_up, &eval)?,
                 ([], [l]) => self.pole_seam(fi, *l, &ax, left_of_down, &eval)?,
                 ([a], [b]) => self.band_seam(fi, *a, *b, &ax, &eval, &mut splits)?,
-                _ => return Err(format!("face #{step}: {}", unsupported("a face with several loops around its axis"))),
+                _ => {
+                    self.split_multi_band(fi, &up, &down, &ax, periods, &eval, shells)?;
+                    split_faces += 1;
+                    // Re-process `fi` (now a single band or cap); the newly pushed faces are visited later.
+                    continue;
+                }
             }
             added += 1;
+            fi += 1;
         }
-        Ok(added)
+        Ok((added, split_faces))
+    }
+
+    /// Identify the lower and upper rims of one conical band. The winding walk has already
+    /// counted one turn over each complete bound. Only order the rims when their axial ranges
+    /// are disjoint, accounting for the whole span of every constituent edge and its tolerance.
+    fn cone_band_rims(&self, face: &super::FaceB, ax: &Axis, [a, b]: [usize; 2]) -> Option<[usize; 2]> {
+        if !matches!(face.surface, BSurface::Cone { .. }) || face.loops.len() != 2 {
+            return None;
+        }
+        let height = |i| {
+            let Bound::Edges(edges) = face.loops.get(i)? else { return None };
+            let mut height: Option<Ivl> = None;
+            for &(edge, _) in edges {
+                let edge = self.edges.get(edge as usize)?;
+                let range = crate::kernel::curve_axis_range(&edge.curve, edge.interval, ax.origin, ax.z)?;
+                let reach = self.tol.max(edge.tolerance).max(edge.pcurve_tolerance);
+                let range = range + Ivl::new(-reach, reach);
+                if !range.is_finite() {
+                    return None;
+                }
+                height = Some(height.map_or(range, |h| h.hull(range)));
+            }
+            height
+        };
+        let (a_height, b_height) = (height(a)?, height(b)?);
+        if a_height.hi < b_height.lo {
+            Some([a, b])
+        } else if b_height.hi < a_height.lo {
+            Some([b, a])
+        } else {
+            None
+        }
+    }
+
+    /// Split face `fi`, whose loops wind around its periodic surface more than once (e.g. both
+    /// lands of a grooved shaft written as one cylinder face with four full-turn circle loops),
+    /// into one face per disjoint band or pole cap. Each winding loop is measured in the
+    /// across-seam parameter (`v` when loops wind in `u`, `u` when they wind in `v`), sorted, and
+    /// paired with the loop bounding the same band on the face's interior side; non-winding loops
+    /// (cutouts, pole vertex loops) are assigned to the unique piece whose parameter range
+    /// strictly contains them. Overlapping, mis-ordered, unpaired, or ambiguous layouts are
+    /// refused.
+    fn split_multi_band(
+        &mut self,
+        fi: usize,
+        up: &[usize],
+        down: &[usize],
+        ax: &Axis,
+        periods: [Option<f64>; 2],
+        eval: &SurfaceEval,
+        shells: &mut [Vec<(u32, bool)>],
+    ) -> R<()> {
+        let face = self.faces.get(fi).ok_or("face reference")?;
+        let step = face.origin;
+        let refuse = || format!("face #{step}: {}", unsupported("a face with several loops around its axis"));
+        let d = ax.kind.winds_in();
+        let across = 1 - d;
+        let period_across = periods.get(across).copied().flatten();
+        let poles: Vec<Vec3> = ax.poles.iter().flatten().copied().collect();
+
+        struct WindingLoop {
+            li: usize,
+            /// +1 when the face lies toward higher `across`, −1 when toward lower `across`.
+            side: i8,
+            lo: f64,
+            hi: f64,
+        }
+        struct BandPiece {
+            winding: Vec<usize>,
+            lo: f64,
+            hi: f64,
+            other: Vec<usize>,
+        }
+
+        let mut is_winding = vec![false; face.loops.len()];
+        let mut wloops = Vec::new();
+        let (up_side, down_side): (i8, i8) = if d == 0 { (1, -1) } else { (-1, 1) };
+        for (list, side) in [(up, up_side), (down, down_side)] {
+            for &li in list {
+                let bound = face.loops.get(li).ok_or("loop reference")?;
+                let Some([lo, hi]) = self.loop_across_range(bound, ax, across, periods, eval, &poles)? else {
+                    return Err(refuse());
+                };
+                if let Some(slot) = is_winding.get_mut(li) {
+                    *slot = true;
+                }
+                wloops.push(WindingLoop { li, side, lo, hi });
+            }
+        }
+        wloops.sort_by(|a, b| a.lo.total_cmp(&b.lo).then(a.hi.total_cmp(&b.hi)).then(a.li.cmp(&b.li)));
+
+        let mut pieces: Vec<BandPiece> = Vec::new();
+        if let Some(per) = period_across {
+            let n = wloops.len();
+            if n < 4 || !n.is_multiple_of(2) {
+                return Err(refuse());
+            }
+            for w in wloops.windows(2) {
+                if let [a, b] = w
+                    && !(a.hi < b.lo)
+                {
+                    return Err(refuse());
+                }
+            }
+            let (Some(first), Some(last)) = (wloops.first(), wloops.last()) else {
+                return Err(refuse());
+            };
+            if !(last.hi < first.lo + per) {
+                return Err(refuse());
+            }
+            // Each positive-side rim starts a band whose other rim is its next neighbour.
+            // The final rim's neighbour is the first rim lifted by one period.
+            for (a, b) in wloops.iter().zip(wloops.iter().cycle().skip(1)) {
+                if a.side != -b.side {
+                    return Err(refuse());
+                }
+                if a.side == 1 {
+                    let band_hi = if b.lo < a.lo { b.hi + per } else { b.hi };
+                    pieces.push(BandPiece { winding: vec![a.li, b.li], lo: a.lo, hi: band_hi, other: Vec::new() });
+                }
+            }
+        } else {
+            for w in wloops.windows(2) {
+                if let [a, b] = w
+                    && !(a.hi < b.lo)
+                {
+                    return Err(refuse());
+                }
+            }
+            let mut i = 0;
+            if let Some(first) = wloops.first()
+                && first.side == -1
+            {
+                if ax.poles[0].is_none() {
+                    return Err(refuse());
+                }
+                pieces.push(BandPiece { winding: vec![first.li], lo: f64::NEG_INFINITY, hi: first.hi, other: Vec::new() });
+                i = 1;
+            }
+            while let Some(a) = wloops.get(i) {
+                if a.side != 1 {
+                    return Err(refuse());
+                }
+                if let Some(b) = wloops.get(i + 1) {
+                    if b.side != -1 {
+                        return Err(refuse());
+                    }
+                    pieces.push(BandPiece { winding: vec![a.li, b.li], lo: a.lo, hi: b.hi, other: Vec::new() });
+                    i += 2;
+                } else {
+                    if ax.poles[1].is_none() {
+                        return Err(refuse());
+                    }
+                    pieces.push(BandPiece { winding: vec![a.li], lo: a.lo, hi: f64::INFINITY, other: Vec::new() });
+                    i += 1;
+                }
+            }
+        }
+
+        if pieces.len() < 2 {
+            return Err(refuse());
+        }
+
+        // Assign each non-winding loop (inner hole or pole vertex) to the unique piece containing it.
+        for (li, bound) in face.loops.iter().enumerate() {
+            if is_winding.get(li).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some([h_lo, h_hi]) = self.loop_across_range(bound, ax, across, periods, eval, &poles)? else {
+                return Err(refuse());
+            };
+            let mut matched: Option<usize> = None;
+            for (pi, piece) in pieces.iter().enumerate() {
+                let inside = if h_lo == f64::NEG_INFINITY && h_hi == f64::NEG_INFINITY {
+                    piece.lo == f64::NEG_INFINITY
+                } else if h_lo == f64::INFINITY && h_hi == f64::INFINITY {
+                    piece.hi == f64::INFINITY
+                } else if let Some(per) = period_across {
+                    (piece.lo < h_lo && h_hi < piece.hi) || (piece.lo < h_lo + per && h_hi + per < piece.hi)
+                } else {
+                    piece.lo < h_lo && h_hi < piece.hi
+                };
+                if inside {
+                    if matched.is_some() {
+                        return Err(refuse());
+                    }
+                    matched = Some(pi);
+                }
+            }
+            let Some(pi) = matched else {
+                return Err(refuse());
+            };
+            if let Some(piece) = pieces.get_mut(pi) {
+                piece.other.push(li);
+            }
+        }
+
+        let (origin, surface, forward, orig_loops) = (face.origin, face.surface.clone(), face.forward, face.loops.clone());
+        let mut built: Vec<super::FaceB> = Vec::new();
+        for piece in pieces {
+            let mut loops = Vec::new();
+            for &li in piece.winding.iter().chain(&piece.other) {
+                loops.push(orig_loops.get(li).cloned().ok_or("loop reference")?);
+            }
+            built.push(super::FaceB { origin, surface: surface.clone(), loops, outer: Some(0), forward, extent: None, given: None });
+        }
+        let mut iter = built.into_iter();
+        let Some(first_face) = iter.next() else {
+            return Err(refuse());
+        };
+        if let Some(slot) = self.faces.get_mut(fi) {
+            *slot = first_face;
+        }
+        let mut new_faces: Vec<u32> = Vec::new();
+        for extra in iter {
+            let nf = index(self.faces.len())?;
+            self.faces.push(extra);
+            new_faces.push(nf);
+        }
+        let target = index(fi)?;
+        for shell in shells.iter_mut() {
+            if !shell.iter().any(|&(f, _)| f == target) {
+                continue;
+            }
+            let mut out = Vec::new();
+            for &(f, fwd) in shell.iter() {
+                out.push((f, fwd));
+                if f == target {
+                    for &nf in &new_faces {
+                        out.push((nf, fwd));
+                    }
+                }
+            }
+            *shell = out;
+        }
+        Ok(())
+    }
+
+    /// The `[lo, hi]` range of `bound` in the surface's across-seam parameter `across` (`1` for
+    /// loops winding in `u`, `0` for loops winding in `v`). For a periodic `across` parameter
+    /// (`periods[across] = Some(p)`), samples are unwrapped along the loop and shifted so `lo`
+    /// lies in `[0, p)` (returning `None` if the loop spans a full period or more). A vertex loop
+    /// at `ax.poles[0]` returns `(-∞, -∞)` and one at `ax.poles[1]` returns `(+∞, +∞)`.
+    fn loop_across_range(
+        &self,
+        bound: &Bound,
+        ax: &Axis,
+        across: usize,
+        periods: [Option<f64>; 2],
+        eval: &SurfaceEval,
+        poles: &[Vec3],
+    ) -> R<Option<[f64; 2]>> {
+        let period_across = periods.get(across).copied().flatten();
+        match bound {
+            Bound::Vertex(v) => {
+                let x = self.vertices.get(*v as usize).ok_or("vertex reference")?;
+                let p = Vec3::from(x.point);
+                let reach = self.tol.max(x.tolerance);
+                if period_across.is_none() {
+                    if ax.poles[0].is_some_and(|q| p.dist(q) <= reach) {
+                        return Ok(Some([f64::NEG_INFINITY, f64::NEG_INFINITY]));
+                    }
+                    if ax.poles[1].is_some_and(|q| p.dist(q) <= reach) {
+                        return Ok(Some([f64::INFINITY, f64::INFINITY]));
+                    }
+                }
+                let Some(q) = eval.project(p, None, f64::INFINITY) else { return Ok(None) };
+                let Some(&val) = q.get(across) else { return Ok(None) };
+                if !val.is_finite() {
+                    return Ok(None);
+                }
+                let val = period_across.map_or(val, |per| val.rem_euclid(per));
+                Ok(Some([val, val]))
+            }
+            Bound::Edges(es) => {
+                if es.is_empty() {
+                    return Ok(None);
+                }
+                let starts = Starts::default();
+                let mut last: Option<[f64; 2]> = None;
+                let mut last_across: Option<f64> = None;
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                let step_size = |a: [f64; 2], b: [f64; 2]| -> f64 {
+                    let mut best = 0.0f64;
+                    for ((&x, &y), per) in a.iter().zip(b.iter()).zip(periods) {
+                        let d = match per {
+                            Some(p) => (wrap_by(y - x, p) / p).abs(),
+                            None => (y - x).abs(),
+                        };
+                        best = best.max(d);
+                    }
+                    best
+                };
+                for &(e, forward) in es {
+                    let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                    let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+                    let [a, b] = edge.interval;
+                    let reach = self.tol.max(edge.tolerance);
+                    for k in 0..=SAMPLES {
+                        let s = k as f64 / SAMPLES as f64;
+                        let t = if forward { a + (b - a) * s } else { b - (b - a) * s };
+                        let p = c.point(t).ok_or("edge point")?;
+                        if poles.iter().any(|q| p.dist(*q) <= reach) {
+                            continue;
+                        }
+                        let off = |q: Option<[f64; 2]>| q.and_then(|q| eval.point(q).map(|pt| (q, pt.dist(p))));
+                        let candidates: Vec<([f64; 2], f64)> =
+                            [off(eval.project(p, last, f64::INFINITY)), off(eval.project_with(&starts, p, None, f64::INFINITY))]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                        let within = candidates.iter().filter(|c| c.1 <= reach);
+                        let pick = match last {
+                            Some(l) => within.min_by(|x, y| step_size(l, x.0).total_cmp(&step_size(l, y.0))),
+                            None => within.min_by(|x, y| x.1.total_cmp(&y.1)),
+                        }
+                        .or_else(|| candidates.iter().min_by(|x, y| x.1.total_cmp(&y.1)));
+                        let Some(&(q, _)) = pick else { return Ok(None) };
+                        let Some(&raw) = q.get(across) else { return Ok(None) };
+                        if !raw.is_finite() {
+                            return Ok(None);
+                        }
+                        let val = match period_across {
+                            Some(per) => last_across.map_or_else(|| raw.rem_euclid(per), |prev| prev + wrap_by(raw - prev, per)),
+                            None => raw,
+                        };
+                        lo = lo.min(val);
+                        hi = hi.max(val);
+                        last = Some(q);
+                        last_across = Some(val);
+                    }
+                }
+                if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+                    return Ok(None);
+                }
+                if let Some(per) = period_across {
+                    if !(hi - lo < per) {
+                        return Ok(None);
+                    }
+                    let lo_mod = lo.rem_euclid(per);
+                    return Ok(Some([lo_mod, lo_mod + (hi - lo)]));
+                }
+                Ok(Some([lo, hi]))
+            }
+        }
     }
 
     /// Split every edge that passes through a pole of a face it bounds (a sphere's, a revolved
