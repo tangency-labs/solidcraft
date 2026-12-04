@@ -426,16 +426,17 @@ impl Pointers {
                     && (event.source == Source::Touch || (event.button == Some(0) && event.buttons == 1)))
                     .then(|| event.clone());
                 active.push((event.source, event.id));
-            } else if let Some(start) = &self.tool_tap {
-                let same = start.id == event.id && start.source == event.source;
+            } else if let Some(start) = &self.tool_tap
+                && start.id == event.id
+                && start.source == event.source
+            {
                 let moved = event.sample.pos.distance(start.sample.pos) > PEN_CLICK_DIST
                     || event.coalesced.iter().any(|s| s.pos.distance(start.sample.pos) > PEN_CLICK_DIST);
                 let elapsed = event.sample.time - start.sample.time;
-                if same && event.phase == Phase::Up && event.on_canvas && !moved && (0.0..=0.4).contains(&elapsed) && event.buttons == 0 {
+                if event.phase == Phase::Up && event.on_canvas && !moved && (0.0..=0.4).contains(&elapsed) && event.buttons == 0 {
                     self.tool_tap_release = Some((start.sample.pos, event.sample.pos));
                 }
-                if !same
-                    || !event.on_canvas
+                if !event.on_canvas
                     || moved
                     || elapsed > 0.4
                     || event.buttons & !1 != 0
@@ -667,7 +668,24 @@ mod tests {
                     matches!(source, Source::Pen | Source::Touch) && duration < 0.4 && excursion == 0.0 && !second && !lost
                 );
                 pointers.begin_frame(PointerFrame::default(), &[]);
-                assert!(!pointers.tool_tap().is_some_and(|(_, pos)| pos == at), "a release lasts one frame");
+                assert!(pointers.tool_tap().is_none(), "a release lasts one frame");
+            }
+        }
+    }
+
+    #[test]
+    fn tool_taps_ignore_another_pointers_hover() {
+        for source in [Source::Pen, Source::Touch] {
+            for hover in [Source::Mouse, Source::Pen, Source::Touch] {
+                let mut pointers = Pointers::default();
+                let mut down = pen(1, Phase::Down, P, 1, true);
+                down.source = source;
+                pointers.begin_frame(frame(vec![down]), &[]);
+                pointers.begin_frame(frame(vec![PointerEvent::new(hover, 2, Phase::Move, P, 0.0)]), &[]);
+                let mut up = pen(1, Phase::Up, P, 0, true);
+                up.source = source;
+                pointers.begin_frame(frame(vec![up]), &[]);
+                assert_eq!(pointers.tool_tap(), Some((P, P)), "{source:?} with {hover:?} hovering");
             }
         }
     }
