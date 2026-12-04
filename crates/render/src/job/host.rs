@@ -1639,10 +1639,10 @@ impl Running {
         if let Some(samples_per_pixel) = preview_samples {
             let target_samples = self.checkpoint_target;
             let frame_sequence = self.next_preview_sequence;
-            let expected = Some(self.next_checkpoint_pass);
+            let expected = self.next_checkpoint_pass;
             // The interactive viewport publishes at a time-based cadence and skips passes;
             // every other job publishes each complete pass exactly once, in order.
-            let in_sequence = if self.live_preview { samples_per_pixel >= expected.unwrap_or(u32::MAX) } else { expected == Some(samples_per_pixel) };
+            let in_sequence = if self.live_preview { samples_per_pixel >= expected } else { samples_per_pixel == expected };
             if !in_sequence || samples_per_pixel >= target_samples || self.task.is_none() {
                 return Err(JobError::new(ErrorCode::Internal, "invalid progressive checkpoint sequence"));
             }

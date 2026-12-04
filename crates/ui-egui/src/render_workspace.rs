@@ -2504,7 +2504,7 @@ fn raw_render_image(rgba: &[u8], width: u32, height: u32, budget: RenderLimits, 
     if display_size == (width, height) {
         let size = [width as usize, height as usize];
         // An opaque image needs no premultiplication: the common case copies the bytes.
-        return Ok(if rgba.chunks_exact(4).all(|pixel| pixel[3] == 255) {
+        return Ok(if rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255) {
             egui::ColorImage::from_rgba_premultiplied(size, rgba)
         } else {
             egui::ColorImage::from_rgba_unmultiplied(size, rgba)
