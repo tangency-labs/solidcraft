@@ -1759,3 +1759,112 @@ fn a_finger_hold_box_released_outside_the_view_cancels() {
     assert!(h.app.session.selection.is_empty(), "an outside release must not select the enclosed lines");
     assert!(h.app.viewport.boxsel.is_none());
 }
+
+#[test]
+fn held_box_chips_route_through_the_toolbar_filters() {
+    use super::AreaFilter;
+    use crate::selection::{BODIES, EDGES, FACES, PROFILES};
+    let (mut h, _) = two_lines();
+    assert_eq!(super::area_accept(&h.app), None, "mouse boxes keep their established routing");
+    h.app.viewport.select_other.area_chips = true;
+    h.app.ui.pick_off = vec!["edges".into()];
+    assert_eq!(super::area_accept(&h.app), Some(FACES), "inherit the current toolbar filter");
+    h.app.ui.pick_off = vec!["faces".into()];
+    assert_eq!(super::area_accept(&h.app), Some(EDGES));
+    for (filter, mask) in [(AreaFilter::All, BODIES | PROFILES), (AreaFilter::Bodies, BODIES), (AreaFilter::Faces, FACES), (AreaFilter::Edges, EDGES)]
+    {
+        filter.apply(&mut h.app);
+        assert_eq!(super::area_accept(&h.app), Some(mask));
+        assert_eq!(crate::selection_mode::picks(&h.app).whole(), filter == AreaFilter::Bodies);
+    }
+    h.app.viewport.select_other.area_chips = false;
+    assert_eq!(super::area_accept(&h.app), None);
+}
+
+#[test]
+fn a_second_finger_changes_a_held_box_filter_without_ending_the_drag() {
+    for pen in [false, true] {
+        let (mut h, _, _) = two_lines_apart();
+        h.app.preferences.touchscreen_navigation = true;
+        h.app.preferences.pencil_mode = pen;
+        let (from, to) = around_both_lines(&mut h);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let touch = |id, phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None };
+        let pointer_input = |source, id, phase, pos| {
+            let mut input = crate::input_sources::PointerFrame::default();
+            let mut event = crate::input_sources::PointerEvent::new(source, id, phase, pos, 0.0);
+            event.button = Some(0);
+            event.buttons = if phase == crate::input_sources::Phase::Up { 0 } else { 1 };
+            input.push(event);
+            input
+        };
+        let cam = h.app.cam;
+        let mut down = vec![egui::Event::PointerMoved(from), button(from, true)];
+        if !pen {
+            down.push(touch(1, egui::TouchPhase::Start, from));
+        }
+        if pen {
+            h.frame_with_input(down, pointer_input(crate::input_sources::Source::Pen, 1, crate::input_sources::Phase::Down, from));
+        } else {
+            h.frame_with(down);
+        }
+        h.frames(45);
+        h.frame_with(vec![egui::Event::PointerMoved(to)]);
+        h.frames(2);
+        assert!(h.app.viewport.boxsel.is_some());
+        let at = crate::scenario::handle_at("area_filter:Edges").expect("held box's chips");
+        h.frame_with_input(
+            vec![touch(2, egui::TouchPhase::Start, at)],
+            pointer_input(crate::input_sources::Source::Touch, 2, crate::input_sources::Phase::Down, at),
+        );
+        let next = to + egui::vec2(4.0, 4.0);
+        let mut moving = vec![egui::Event::PointerMoved(next), touch(2, egui::TouchPhase::End, at)];
+        if !pen {
+            moving.push(touch(1, egui::TouchPhase::Move, next));
+        }
+        h.frame_with_input(moving, pointer_input(crate::input_sources::Source::Touch, 2, crate::input_sources::Phase::Up, at));
+        assert!(h.app.viewport.boxsel.is_some(), "the first contact is still dragging");
+        assert_eq!(super::area_accept(&h.app), Some(crate::selection::EDGES));
+        assert_eq!(h.app.cam, cam);
+        let mut up = vec![button(next, false), egui::Event::PointerGone];
+        if !pen {
+            up.push(touch(1, egui::TouchPhase::End, next));
+        }
+        if pen {
+            h.frame_with_input(up, pointer_input(crate::input_sources::Source::Pen, 1, crate::input_sources::Phase::Up, next));
+        } else {
+            h.frame_with(up);
+        }
+        h.frames(2);
+        assert!(h.app.viewport.boxsel.is_none());
+        assert!(h.app.viewport.select_other.chip_rects.is_empty());
+        assert!(h.app.session.selection.is_empty(), "Edges excludes sketch geometry on release");
+    }
+}
+
+#[test]
+fn cancelled_chip_contacts_and_contacts_outside_chips_leave_the_filter_alone() {
+    let (mut h, _) = two_lines();
+    let at = egui::pos2(100.0, 100.0);
+    h.app.viewport.select_other.area_chips = true;
+    h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Edges, egui::Rect::from_center_size(at, egui::vec2(60.0, 44.0)))];
+    let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase, pos, force: None };
+    for end in [egui::TouchPhase::Cancel, egui::TouchPhase::End] {
+        let first_move = egui::Event::PointerMoved(egui::pos2(400.0, 400.0));
+        let mut raw = egui::RawInput { events: vec![touch(egui::TouchPhase::Start, at), first_move.clone()], ..Default::default() };
+        super::area_chip_input(&mut h.app, &mut raw);
+        assert_eq!(raw.events, vec![first_move], "the first contact keeps moving");
+        raw.events = vec![touch(end, if end == egui::TouchPhase::End { at + egui::vec2(80.0, 0.0) } else { at })];
+        super::area_chip_input(&mut h.app, &mut raw);
+        assert!(h.app.ui.pick_off.is_empty());
+    }
+    let mut raw = egui::RawInput { events: vec![touch(egui::TouchPhase::Start, at)], ..Default::default() };
+    super::area_chip_input(&mut h.app, &mut raw);
+    raw.events = vec![touch(egui::TouchPhase::Move, at + egui::vec2(30.0, 0.0)), touch(egui::TouchPhase::End, at)];
+    super::area_chip_input(&mut h.app, &mut raw);
+    assert!(h.app.ui.pick_off.is_empty(), "a drag back to its start is not a tap");
+    let outside = touch(egui::TouchPhase::Start, at + egui::vec2(100.0, 0.0));
+    let mut raw = egui::RawInput { events: vec![outside.clone()], ..Default::default() };
+    super::area_chip_input(&mut h.app, &mut raw);
+    assert_eq!(raw.events, vec![outside]);
+}
