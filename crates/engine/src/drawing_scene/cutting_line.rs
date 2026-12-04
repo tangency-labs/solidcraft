@@ -9,6 +9,7 @@ use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{Group, Item};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Seg2, Vec2};
+use solidcraft_kernel::points::unit_direction;
 
 use crate::drawing_dimension_paper::ARROW;
 
@@ -41,8 +42,10 @@ pub(super) fn items(points: &[Vec2], arrows: ArrowSide, group: LineGroup, letter
         }
     }
     // The arrows look across the end segments, to the left or right of the way the line is walked.
+    // The kernel makes the way unit (apps compute no vector maths of their own).
     let across = |from: Vec2, to: Vec2| {
-        let left = (to - from).normalized()?.perp();
+        let [x, y, _] = unit_direction([to.x - from.x, to.y - from.y, 0.0])?;
+        let left = Vec2::new(x, y).perp();
         Some(if arrows == ArrowSide::Left { left } else { -left })
     };
     for (end, way) in [(a, across(a, b)?), (d, across(c, d)?)] {
