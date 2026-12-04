@@ -3397,6 +3397,11 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
                     *key = format!("fillet.control.{i}");
                 }
             }
+            solidcraft_doc::FilletStyle::TwoDistance { .. } => {
+                if let Some((key, _)) = keys.get_mut(1) {
+                    *key = "fillet.distance2".into();
+                }
+            }
             solidcraft_doc::FilletStyle::Constant | solidcraft_doc::FilletStyle::Chord | solidcraft_doc::FilletStyle::Curvature => {}
         }
     }

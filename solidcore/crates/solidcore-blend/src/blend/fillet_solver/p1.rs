@@ -203,7 +203,7 @@ fn as_sm_err(e: SolidError, op: &'static str) -> SolidError {
 /// processing status of a solver and of fillet geometries, vertices and edges.
 pub use crate::blend::fillet_geom::p1::FilStatus;
 
-/// `SmFilletSurfaceGeneratorType`; discriminants are the upstream values.
+/// `SmFilletSurfaceGeneratorType`; the original kinds keep their upstream values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FilletSurfaceGeneratorType {
     /// `SM_FSG_UNKNOWN`.
@@ -214,6 +214,8 @@ pub enum FilletSurfaceGeneratorType {
     Circular = 2,
     /// `SM_FSG_BLEND_CURVE`.
     BlendCurve = 3,
+    /// A tangent conic between two independently offset rails.
+    Conic = 4,
 }
 
 /// A fillet surface generator (`SmFilletSurfaceGenerator` and its derived classes):
@@ -225,6 +227,8 @@ pub enum FilletSurfaceGenerator {
     /// `SmLinearCrossSectionFSG`: a ruled surface (the generator has no members:
     /// [`LinearCrossSectionFsg`] of `blend.fillet_standard_solver_p1`).
     Linear,
+    /// A tangent conic between two independently offset rails.
+    Conic,
     /// `SmCircularCrossSectionFSG` (its members and `CreateSurfaceFromCurves`:
     /// [`CircularCrossSectionFsg`] of `blend.fillet_standard_solver_p1`).
     Circular(CircularCrossSectionFsg),
@@ -271,7 +275,7 @@ impl FilletSurfaceGenerator {
     pub const fn meets_its_faces_tangentially(&self) -> bool {
         match self {
             Self::Circular(g) => !g.mirror,
-            Self::GnSection(_) => true,
+            Self::GnSection(_) | Self::Conic => true,
             Self::Base | Self::Linear | Self::EiffelTower => false,
         }
     }
@@ -282,6 +286,7 @@ impl FilletSurfaceGenerator {
         match self {
             Self::Base | Self::EiffelTower => FilletSurfaceGeneratorType::Unknown,
             Self::Linear => FilletSurfaceGeneratorType::Linear,
+            Self::Conic => FilletSurfaceGeneratorType::Conic,
             Self::Circular(_) => FilletSurfaceGeneratorType::Circular,
             Self::GnSection(_) => FilletSurfaceGeneratorType::BlendCurve,
         }
@@ -343,6 +348,10 @@ impl FilletSurfaceGenerator {
                 crate::blend::fillet_custom_solver::EiffelTowerCrossSectionFsg::new()
                     .create_surface(k, approx_tol_3d, rail1, rail2, points)
             }
+            Self::Conic => Err(SolidError::Unsupported {
+                operation: "two-distance fillet",
+                reason: "the selected edge does not admit an exact conic blend",
+            }),
             // the ruled surface between the rails (SER)
             Self::Linear => LinearCrossSectionFsg.create_surface(rail1, rail2),
             Self::Circular(g) => g.create_surface(

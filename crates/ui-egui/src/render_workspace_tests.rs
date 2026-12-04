@@ -13516,6 +13516,10 @@ fn native_control_does_not_synchronously_hide_render_preparation_inside_engine_b
         assert_eq!(reply["ok"], false, "{method}: {reply}");
         assert_eq!(reply["param_check"], "strict");
         assert!(reply["error"].as_str().unwrap().contains("individual engine.execute"));
+        // #23754: the refusal also has to carry the marker that says nothing ran. Without it the
+        // MCP server's batch reports "it may have run", for a step that never reached the render
+        // host, and tells the caller to inspect the design for a change that cannot have happened.
+        assert!(reply["error"].as_str().unwrap().starts_with(solidcraft_control::NOT_RUN), "{method}: {reply}");
     }
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);

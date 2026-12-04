@@ -1262,7 +1262,7 @@ mod native {
             }
         };
         let result = (|| -> Result<Option<Value>, String> {
-            let scope = crate::control::request_scope(app, &req.params)?.or_else(solidcraft_engine::io::vfs::current_scope);
+            let scope = crate::control::request_scope_for_control(&app.session, &req)?.or_else(solidcraft_engine::io::vfs::current_scope);
             let level = echo.unwrap_or(app.session.param_check);
             let warnings: Vec<_> = solidcraft_engine::schema::issues("render.cancel", &params).into_iter().map(|i| i.message).collect();
             if level == ParamCheck::Strict
@@ -1322,11 +1322,19 @@ mod native {
                         return None;
                     }
                 };
-                if let Err(error) = crate::control::request_scope(app, &req.params) {
+                if let Err(error) = crate::control::request_scope_for_control(&app.session, &req) {
                     let _ = req.reply.send(json!({"ok":false,"error":error}));
                     return None;
                 }
-                let mut value = json!({"ok":false,"error":"native render preparation must be sent as an individual engine.execute request"});
+                // `not run:` is how an app reply says it ran nothing for the request, and a caller
+                // that reads it must not report the call as one that may have run
+                // (solidcraft_control::NOT_RUN, #23754). Without it the MCP server answered "it may
+                // have run: inspect the design before sending it again" for a batch whose render
+                // step never reached the render host at all, and whose design is unchanged.
+                let mut value = json!({
+                    "ok": false,
+                    "error": format!("{} native render preparation must be sent as an individual engine.execute request", solidcraft_control::NOT_RUN)
+                });
                 if let Some(level) = echo {
                     value["param_check"] = json!(level.name());
                 }
@@ -1363,7 +1371,7 @@ mod native {
                 return None;
             }
         };
-        let scope = match crate::control::request_scope(app, &req.params) {
+        let scope = match crate::control::request_scope_for_control(&app.session, &req) {
             Ok(scope) => scope.or_else(solidcraft_engine::io::vfs::current_scope),
             Err(error) => {
                 let _ = req.reply.send(json!({"ok":false,"error":error}));

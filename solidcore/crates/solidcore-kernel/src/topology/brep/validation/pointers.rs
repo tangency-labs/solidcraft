@@ -1362,7 +1362,7 @@ fn surface_clears(
 /// [`Curve::certified_bounding_box`]; a curve with no such box (a curve on a surface, whose
 /// approximation's gap is sampled, or a curve whose only box would be the base class's sampled
 /// one) proves nothing, so it counts as reaching.
-fn curve_clears(
+pub(crate) fn curve_clears(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
