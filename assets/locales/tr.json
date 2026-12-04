@@ -1933,7 +1933,6 @@
   "dialog.dimension_step_up": "{step} artır",
   "dialog.edit_title": "{title} düzenleniyor",
   "dialog.hole_held_off_its_line": "Referans kenarı, bu deliği seçilen noktadan önce yüzeyden ayrılan bir doğru üzerinde tutuyor. Doğrunun yüzeyi kestiği yeri seçin veya deliği serbestçe taşımak için kenarı kaldırın.",
-  "dialog.no_shown_body": "Değiştirilecek görünür gövde yok: bir gövdeyi gösterin ya da Yeni gövde seçin",
   "dialog.pattern_sketch_not_object": "Gövdeleri veya özellikleri seçin: eskiz bunlardan hiçbiri değildir. Eğrilerini eskizin kendi Dizi veya Aynala komutuyla tekrarlayın ya da önce ekstrüzyon yapın.",
   "dialog.primitive_point_tip": "X, Y ve Z değerlerini dolduran bir nokta: buraya tıklayın, ardından modelin bir köşesine, kenarına veya yüzeyine, bir eskiz noktasına ya da orijine tıklayın.",
   "dialog.reference_edge_tip": "Aşağıdaki mesafenin kendisinden ölçüleceği, seçilen yüzeyin düz bir kenarı: buraya tıklayın, ardından kenara tıklayın.",

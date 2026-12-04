@@ -416,7 +416,7 @@ pub(crate) fn rows(
             let mut dir = usize::from(*symmetric);
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
-            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS)]);
+            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS).reveals(&[crate::dialogs::targets::TARGETS])]);
         }
         Surf::Extend { distance, to_object } => {
             let mut extent = usize::from(*to_object);

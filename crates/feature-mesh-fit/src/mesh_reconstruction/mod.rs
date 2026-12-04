@@ -253,6 +253,7 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
             );
         }
     }
+    remove_fins(&mut kept);
     resolve_slivers(&mut kept, &slivers)?;
     let mut used: Vec<Option<u32>> = vec![None; positions.len()];
     let mut kept_positions = Vec::new();
@@ -278,6 +279,36 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
     // before testing manifoldness and orient a closed shell outward.
     parts::orient(&mut mesh);
     Ok(mesh)
+}
+
+/// Remove fins: two triangles on the same three corners that run opposite ways. Their signed
+/// areas and volumes cancel, so the pair bounds nothing and adds no surface to the solid; it
+/// only puts four triangles on an edge. A triangle given twice the same way is not a fin and
+/// stays, for the closed-mesh check to refuse.
+fn remove_fins(kept: &mut Vec<[u32; 3]>) {
+    let mut ways = BTreeMap::<[u32; 3], (Vec<usize>, Vec<usize>)>::new();
+    for (i, &[a, b, c]) in kept.iter().enumerate() {
+        let mut corners = [a, b, c];
+        corners.sort_unstable();
+        // The corners run in ascending cyclic order exactly when two of the three steps rise.
+        let rising = usize::from(a < b) + usize::from(b < c) + usize::from(c < a);
+        let entry = ways.entry(corners).or_default();
+        if rising == 2 {
+            entry.0.push(i);
+        } else {
+            entry.1.push(i);
+        }
+    }
+    let mut fin = vec![false; kept.len()];
+    for (forward, backward) in ways.values() {
+        for i in forward.iter().zip(backward).flat_map(|(&f, &b)| [f, b]) {
+            if let Some(slot) = fin.get_mut(i) {
+                *slot = true;
+            }
+        }
+    }
+    let mut fin = fin.into_iter();
+    kept.retain(|_| !fin.next().unwrap_or(false));
 }
 
 /// Resolve the source's collinear slivers without inventing surface or losing edge subdivisions.
