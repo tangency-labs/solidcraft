@@ -3317,4 +3317,24 @@ mod tests {
             assert_eq!(spline_axis(&s, &eval).unwrap().poles, [pole, None]);
         }
     }
+
+    #[test]
+    fn a_rational_spline_rim_with_unequal_weights_can_be_an_exact_pole() {
+        // The entire lower rim is (1, 0, 0): its homogeneous rows are all (w, 0, 0, w).
+        // The small weight changes neither that point nor the upper rim's weights.
+        let w = 2.0_f64.powi(-30);
+        let s = BSurface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: vec![
+                vec![[1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 1.0, 1.0]],
+                vec![[w, 0.0, 0.0, w], [1.0, 1.0, 1.0, 1.0]],
+                vec![[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]],
+                vec![[1.0, 0.0, 0.0, 1.0], [1.0, -1.0, 1.0, 1.0]],
+                vec![[1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 1.0, 1.0]],
+            ],
+        };
+        let eval = SurfaceEval::new(&s).unwrap();
+        assert_eq!(spline_axis(&s, &eval).unwrap().poles, [Some(Vec3::new(1.0, 0.0, 0.0)), None]);
+    }
 }
