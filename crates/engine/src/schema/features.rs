@@ -113,12 +113,12 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     /// The sketch to extrude, by id or name. Default: the active sketch, else the last one.
-    /// Ignored when `face` is given.
+    /// Must be omitted when `face` is given.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to extrude. Default: all of them. Ignored when `face` is
-    /// given; not allowed with `thin`.
+    /// Which of the sketch's profiles to extrude. Default: all of them.
+    /// Must be omitted when `face` is given. Not allowed with `thin`.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -127,7 +127,8 @@ pub struct ExtrudeParams {
     /// whole drawn profile. The dialogs send `true`: they highlight the regions they pick.
     #[serde(default)]
     pub exact_regions: Option<bool>,
-    /// A point on a planar body face to extrude instead of a sketch profile.
+    /// A point on a planar body face to extrude instead of a sketch profile. When `face` is given,
+    /// omit `sketch` and `profiles`.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "Point3")]
     pub face: Option<Point3>,
