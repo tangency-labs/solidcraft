@@ -651,7 +651,7 @@ mod tests {
             .at(solidcore::EntityRef::Face(solidcore::topology::FaceId::from_index(2)))
             .into_error();
         assert!(matches!(status(at), Error::Status(1007)));
-        let folds = offset(OffsetFailure::Folds { face: solidcore::topology::FaceId::from_index(1), distance: 2.0, largest: 1.0 });
+        let folds = offset(OffsetFailure::Folds { face: solidcore::topology::FaceId::from_index(1), distance: 2.0, largest: 1.0, at: None });
         assert!(!matches!(status(folds), Error::Status(_)));
     }
 
@@ -680,7 +680,10 @@ mod tests {
         );
         assert_eq!(status(offset(OffsetFailure::SeamOpened { face })), refused(OffsetRefusal::SeamOpened));
         // A fold is the offset module's own error (`Error::WallFolds`), never ops' general refusal.
-        assert!(!matches!(status(offset(OffsetFailure::Folds { face, distance: 2.0, largest: 1.0 })), Error::Refused(_) | Error::Status(_)));
+        assert!(!matches!(
+            status(offset(OffsetFailure::Folds { face, distance: 2.0, largest: 1.0, at: None })),
+            Error::Refused(_) | Error::Status(_)
+        ));
     }
 
     /// A blend routine's failure passes on as the status it replaced, as the `Upstream` it

@@ -324,12 +324,13 @@ fn refuse_singular_or_folding_offset(
     };
     match regularity {
         Regularity::Regular => Ok(()),
-        Regularity::Folds { largest } => Err(Failure::new(
+        Regularity::Folds { largest, at } => Err(Failure::new(
             operation,
             OffsetFailure::Folds {
                 face,
                 distance,
                 largest,
+                at,
             },
         )
         .into_error()),
