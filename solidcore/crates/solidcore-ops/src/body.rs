@@ -869,13 +869,6 @@ impl Body {
         }
     }
 
-    /// Rebuild a construction in the same canonical order as a saved body
-    /// before combining pieces whose caps or seams coincide.
-    pub(crate) fn through_record(&self) -> Result<Body> {
-        let (record, _) = self.to_record()?;
-        Self::from_record(&record, true).map(|(body, _)| body)
-    }
-
     /// [`Body::from_record`] of a record whose uses `bare` (each `(face, loop, position)`,
     /// sorted) carry no pcurve of their own: the kernel makes their trims, as it makes every trim
     /// it needs (`to_kernel_with_bare_uses`).

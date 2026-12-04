@@ -6344,6 +6344,7 @@ dependencies = [
  "solidcraft-feature-plastic",
  "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
+ "solidcraft-feature-threads",
  "solidcraft-feature-weld",
  "solidcraft-format",
  "solidcraft-geom",
@@ -6568,6 +6569,17 @@ dependencies = [
  "serde_json",
  "solidcore-record",
  "solidcraft-kernel",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-threads"
+version = "0.54.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-kernel",
+ "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]

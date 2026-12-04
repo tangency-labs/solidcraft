@@ -2882,38 +2882,6 @@ pub fn skin_with_ends(
         .map(|r| Ok(r.brep))
 }
 
-/// A capped skin through corresponding section curves, optionally continued from the first
-/// section to an apex. The sections keep their caller-supplied curve order.
-///
-/// # Errors
-/// [`Error::Argument`] when the sections are not aligned or exceed the curve limit, the degree
-/// is not 2 or 3, or the apex is refused. Otherwise the loft, cap or union's error.
-pub fn loft_aligned(sections: &[Vec<Curve>], degree: u32, apex: Option<[f64; 3]>) -> Result<Body> {
-    let first = sections.first().ok_or(Error::Argument)?;
-    let count = first.len();
-    if !(2..=3).contains(&degree)
-        || sections.len() <= degree as usize
-        || count == 0
-        || sections.len().saturating_mul(count) > MAX_CURVES
-        || sections.iter().any(|section| section.len() != count)
-        || apex.is_some_and(|p| !coord_ok(&p))
-    {
-        return Err(Error::Argument);
-    }
-    // These sections form an intermediate tool. Both `loft` and `loft_to_point`
-    // run under the closed contract without a separate outward proof.
-    let body = loft(sections, degree, true)?;
-    match apex {
-        None => Ok(body),
-        Some(apex) => crate::boolean::boolean(
-            body.through_record()?,
-            loft_to_point(first, apex)?.through_record()?,
-            crate::boolean::BooleanOp::Union,
-        )?
-        .ok_or(Error::Empty),
-    }
-}
-
 /// How near its section's plane (mm) an apex lies in it, for [`apex_above`]: a distance, the
 /// same `1e-9` [`loft_to_point`] proves an apex off a section of unit size by (there a ratio of
 /// the section's size, at least 1).

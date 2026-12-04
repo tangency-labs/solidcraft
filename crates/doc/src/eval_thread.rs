@@ -348,7 +348,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             .filter_map(|(i, b)| {
                 #[cfg(test)]
                 super::cost_tests::count(|c| c.cylinder_search += 1);
-                let exact = || kernel::thread_face_at(&b.body, p);
+                let exact = || solidcraft_feature_threads::thread_face_at(&b.body, p);
                 if ask.point == ThreadPoint::Follow {
                     return exact().map(|(dist, face)| (dist, i, face.axis, Some(face)));
                 }
@@ -377,7 +377,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         let face = face
             .filter(|_| direct.is_none() && !cyl.internal)
             .ok_or_else(|| DocError::Invalid("following a screw point requires the outside cylindrical face of its shank".into()))?;
-        let (side, small, slope) = kernel::thread_point(&mb.body, face, ask.from)?;
+        let (side, small, slope) = solidcraft_feature_threads::thread_point(&mb.body, face, ask.from).map_err(thread_error)?;
         Some(ConeThread { wide: if side == 0 { cyl.start } else { cyl.end }, small, slope, point_depth: Some(ask.point_depth) })
     } else {
         direct.map(|face| {
@@ -1351,6 +1351,13 @@ fn groove_tool(
     Ok(tool)
 }
 
+fn thread_error(error: solidcraft_feature_threads::ThreadError) -> DocError {
+    match error {
+        solidcraft_feature_threads::ThreadError::Kernel(k) => DocError::Kernel(k),
+        other => DocError::Invalid(other.to_string()),
+    }
+}
+
 fn conical_groove_tools(
     t: &ThreadInfo,
     groove: &ThreadGroove,
@@ -1361,7 +1368,7 @@ fn conical_groove_tools(
     ease: [f64; 2],
     continuous_flanks: bool,
 ) -> Result<Vec<Body>> {
-    use kernel::point_thread::{ConicalThread, Shank, ShankEnd, ThreadHand as Hand};
+    use solidcraft_feature_threads::{ConicalThread, Shank, ShankEnd, ThreadHand as Hand};
 
     let mut flanks = [groove.flank_lo, groove.flank_hi];
     if steep == SteepFlank::Start {
@@ -1382,7 +1389,7 @@ fn conical_groove_tools(
             fade: point_depth == ThreadPointDepth::Fade,
         }
     });
-    Ok(kernel::point_thread::grooves(
+    solidcraft_feature_threads::grooves(
         &ConicalThread {
             axis_point: t.axis_point.into(),
             axis: (*t.axis).into(),
@@ -1404,7 +1411,8 @@ fn conical_groove_tools(
             shank,
         },
         continuous_flanks,
-    )?)
+    )
+    .map_err(thread_error)
 }
 
 /// Separate external grooves on one body can share its cut and its final validity check.

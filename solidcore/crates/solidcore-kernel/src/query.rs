@@ -47,7 +47,6 @@ pub mod seam_bound;
 pub mod section_corners;
 pub mod tangent_edge;
 pub mod tess;
-pub mod thread_face;
 pub mod vertex_meet;
 
 pub use face_surface::{

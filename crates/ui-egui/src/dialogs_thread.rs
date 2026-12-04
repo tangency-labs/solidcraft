@@ -1506,7 +1506,7 @@ impl Side {
 }
 
 /// Whether the first face picked is a hole's (the material outside its cylinder or cone), and its
-/// diameter, found as the Thread command finds its face and side (`kernel::thread_face_at` when
+/// diameter, found as the Thread command finds its face and side (`feature_threads::thread_face_at` when
 /// modelled, else `kernel::cylinder_face_at`), so the Class row offers what the command takes; none
 /// for no pick or a face that is not round.
 fn picked_face(s: &Session, picks: &[Sel], modeled: bool) -> Option<(bool, f64)> {
@@ -1514,7 +1514,7 @@ fn picked_face(s: &Session, picks: &[Sel], modeled: bool) -> Option<(bool, f64)>
     let world = crate::open_meshing::session_world(s);
     let body = &world.body(body)?.body;
     if modeled {
-        solidcraft_engine::kernel::thread_face_at(body, *point).map(|(_, face)| (face.axis.internal, 2.0 * face.axis.radius))
+        solidcraft_engine::doc::feature_threads::thread_face_at(body, *point).map(|(_, face)| (face.axis.internal, 2.0 * face.axis.radius))
     } else {
         solidcraft_engine::kernel::cylinder_face_at(body, *point).map(|c| (c.internal, 2.0 * c.radius))
     }
@@ -1621,7 +1621,7 @@ pub(crate) fn selected_have_points(s: &Session, picks: &[Sel]) -> bool {
     let world = crate::open_meshing::session_world(s);
     picks.iter().all(|pick| {
         let Sel::Face { body, index, point } = pick else { return false };
-        *index != usize::MAX && world.body(body).is_some_and(|target| solidcraft_engine::doc::kernel::has_thread_point(&target.body, *point))
+        *index != usize::MAX && world.body(body).is_some_and(|target| solidcraft_engine::doc::feature_threads::has_thread_point(&target.body, *point))
     })
 }
 

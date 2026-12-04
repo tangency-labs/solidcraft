@@ -35,6 +35,7 @@ solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline" }
 solidcraft-feature-weld = { path = "crates/feature-weld" }
 solidcraft-feature-plastic = { path = "crates/feature-plastic" }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
+solidcraft-feature-threads = { path = "crates/feature-threads" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
@@ -325,6 +326,8 @@ opt-level = 3
 [profile.web-release.package.solidcraft-feature-plastic]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-shaft-spline]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-threads]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-weld]
 opt-level = 3
