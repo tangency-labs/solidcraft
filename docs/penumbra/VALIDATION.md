@@ -29,3 +29,15 @@ The native source was developed against upstream `0cd36f5a03a9a826bc1e9e6dffa4e7
 Three independent 8 mm square PLA-style CAD coupons use the same material and lighting; only the embedded tangent-space normal map or its orientation changes. The test reopens the saved designs after removing the original PNG from its import location. The Radeon lane used 64 spp, and the software Vulkan lane used 12 spp at 256 × 256. At 0.025 mm/px in the central crop, the renderer recovered 0.20 mm along each axis and 0.40 mm along X. In each backend all unmapped controls were identical and alpha was unchanged. Three wrong-output controls (missing map, wrong pitch, wrong rotation) were rejected from the rendered EXRs.
 
 This is normal-only shading on a planar sidewall, not displaced geometry, sub-surface behavior, or a full print-material library. The reference derives pitch from the image, independently of the CAD setup label. [Machine-readable results](../../tools/penumbra/evidence/fdm-native-controls.json) and [gallery example](gallery/fdm-native-scale.jpg).
+
+
+## Native molded plastic, rubber, and paint checkpoints
+
+On each Vulkan backend, 129 native frames sweep incident angle at a fixed view; seven editable CAD coupons share the same geometry and a black substrate to isolate the reflected lobes. Plastic and rubber controls vary only roughness within each pair. A clearcoat is bound to the exact saved paint target as a separate layer. A separate colored studio pass confirms the saved look: its PNG and raw EXR are byte-identical after reopening.
+
+- **Molded dielectric:** 23.49° matte versus 5.81° satin full width at half maximum.
+- **Rubber surrogate:** 33.08° matte versus 6.24° smooth; the matte peak is 4.22% of the smooth control.
+- **Paint:** the clearcoat increases the center-to-shoulder ratio by 30.19× on the black-substrate calibration. The shoulder itself rises only 6.48%; global brightening does not pass.
+- Each uncoated lobe matches a separately evaluated double-precision GGX scalar reference to less than `3e-7` relative L2 in this fixture. Both backends reject three wrong-finish controls.
+
+These are deliberately chosen bounded model presets, not measured optical constants for all real formulations; pigment, flakes and microstructure still require dedicated validation. See [the image and angular curves](gallery/polymer-finish-lobes.jpg), [the numeric report](../../tools/penumbra/evidence/polymer-native-controls.json), and [how to run it](../../tools/penumbra/README.md).

@@ -43,3 +43,14 @@ python3 tools/penumbra/checks/check_fdm_native.py ./fdm-radeon ./fdm-software --
 ```
 
 The CAD preparation command uses an existing `solidcraft-cli` that supports embedded surfaces; use `--solidcraft-cli PATH` to choose it. The renderer command invokes the experimental native example, not the installed app’s default render engine. Output directories must be new.
+
+
+## Reproduce the polymer finish calibration
+
+```sh
+SOLIDCRAFT_GPU=hardware cargo run -p solidcraft-gpu --example penumbra_polymer_finishes -- ./polymer-radeon
+SOLIDCRAFT_GPU=software cargo run -p solidcraft-gpu --example penumbra_polymer_finishes -- ./polymer-software
+python3 tools/penumbra/checks/check_polymer_native.py ./polymer-radeon ./polymer-software
+```
+
+The example authors and reopens its own editable coupons and executes 129 angle captures and two colored studio passes per backend. The test compares linear images to a scalar oracle and runs negative controls. The generated calibration and studio scene require new output paths.
