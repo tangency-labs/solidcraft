@@ -836,6 +836,14 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     // What a request does is an agent's action in usage statistics (`usage_stats`).
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
+    // Opted in (`SOLIDCRAFT_AGENT_BACKGROUND_CHECKS=1`), an agent's request runs as the
+    // window's own commands do: it settles the checks that have ended and does not wait for the
+    // rest, so it can answer before the SMLib checks of its last features end (a check that then
+    // refuses a feature fails it as it does for a command from the window).
+    if agent_background_checks() {
+        app.session.settle_feature_checks(false);
+        return crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), |app| handle_request(app, ctx, req));
+    }
     // An agent's request reads and answers with every feature checked, as a script's does: the
     // checks the window left running end first, and its own evaluations wait for theirs.
     let background = app.session.background_checks();
@@ -852,6 +860,18 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     app.docs.app_only_caller = app_only;
     app.session.set_background_checks(background);
     out
+}
+
+/// Whether agents' requests leave feature checks running as the window's commands do
+/// (`SOLIDCRAFT_AGENT_BACKGROUND_CHECKS=1`): off by default, so a reply has every feature checked.
+fn agent_background_checks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on(std::env::var("SOLIDCRAFT_AGENT_BACKGROUND_CHECKS").ok().as_deref()))
+}
+
+/// An environment switch is on when set to `1`, `true`, `yes` or `on` (in any case).
+fn env_switch_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 /// Save commands sent to a browser answer after the same host write as the toolbar.
@@ -4830,6 +4850,17 @@ pub(crate) mod tests {
         assert!(v["result"].get("failed").is_none(), "{v}");
         assert!(frames <= 2, "a batch of 80 steps took {frames} frames");
         assert_eq!(inspect(&mut h)["sketches"].as_array().map(Vec::len), Some(40));
+    }
+
+    /// `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` is off unless set to a yes.
+    #[test]
+    fn agent_background_checks_are_opt_in() {
+        for v in [None, Some(""), Some("0"), Some("no"), Some("off")] {
+            assert!(!super::env_switch_on(v), "{v:?}");
+        }
+        for v in ["1", "true", "YES", " on "] {
+            assert!(super::env_switch_on(Some(v)), "{v}");
+        }
     }
 
     /// #12629: each step of `engine.script` gets what the window does after the command, as the
