@@ -997,6 +997,11 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     let pv = &mut app.preview;
     pv.set_source(source, revision);
     pv.poll(key, stream_key);
+    // The Join is in: a tool still building for these inputs (the window's operation turned to
+    // Join as the check came in) is not waited for, the joined body being ready to show.
+    if joined.is_some() && pv.running_tool && pv.running.as_ref().is_some_and(|(k, _)| *k != key) && pv.detached.len() < DETACHED {
+        pv.detach();
+    }
     insert_preview_bounds(app);
     crate::dialogs_assembly::update_alignment_order(app);
     let pv = &mut app.preview;
