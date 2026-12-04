@@ -8874,7 +8874,7 @@ fn simplify_view_group_compacts_dense_polylines_within_chord() {
         let d = compact_arc
             .iter()
             .map(|seg| match *seg {
-                Seg2::Line { a, b } => point_to_segment_dist(p, a, b),
+                Seg2::Line { a, b } => polyline_thin::point_to_segment_dist([p.x, p.y], [a.x, a.y], [b.x, b.y]),
                 _ => f64::INFINITY,
             })
             .fold(f64::INFINITY, f64::min);

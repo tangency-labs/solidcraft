@@ -88,6 +88,7 @@ use solidcraft_doc::drawing::view::{FlatOf, ResolvedView, View, ViewKind, ViewPl
 use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
 use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
+use solidcraft_feature_drawing::polyline_thin;
 use solidcraft_geom::cell::{Part, Projection};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame, is_paper_coordinate};
@@ -1297,78 +1298,12 @@ fn simplify_stroke_path(path: &[Seg2], tol: f64) -> Vec<Seg2> {
     out
 }
 
-/// Iterative Ramer-Douglas-Peucker simplification of a polyline `pts` within `tol` mm.
-/// Always keeps exact first and last points; closed loops split at their farthest vertex so they
-/// never collapse to a single point.
+/// Iterative Ramer-Douglas-Peucker simplification of a polyline `pts` within `tol` mm
+/// ([`polyline_thin::kept`]): keeps the exact first and last points, and a closed loop never
+/// collapses to a single point.
 fn simplify_line_run(pts: &[Vec2], tol: f64) -> Vec<Vec2> {
-    if pts.len() <= 2 {
-        return pts.to_vec();
-    }
-    let last = pts.len() - 1;
-    let mut keep = vec![false; pts.len()];
-    if let Some(slot) = keep.first_mut() {
-        *slot = true;
-    }
-    if let Some(slot) = keep.get_mut(last) {
-        *slot = true;
-    }
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    // If start and end meet (a closed loop), split at the farthest vertex first so both halves
-    // simplify cleanly and a tiny loop keeps at least two non-degenerate segments.
-    let closed_loop = pts.first().zip(pts.get(last)).is_some_and(|(a, b)| a.dist(*b) <= solidcraft_geom::EPS);
-    if closed_loop && pts.len() >= 4 {
-        let Some(&start) = pts.first() else { return pts.to_vec() };
-        let mut best_i = 1usize;
-        let mut best_d = -1.0f64;
-        for (i, &p) in pts.iter().enumerate().take(last).skip(1) {
-            let d = start.dist(p);
-            if d > best_d {
-                best_d = d;
-                best_i = i;
-            }
-        }
-        if let Some(slot) = keep.get_mut(best_i) {
-            *slot = true;
-        }
-        stack.push((0, best_i));
-        stack.push((best_i, last));
-    } else {
-        stack.push((0, last));
-    }
-    while let Some((lo, hi)) = stack.pop() {
-        if hi <= lo + 1 {
-            continue;
-        }
-        let (Some(&a), Some(&b)) = (pts.get(lo), pts.get(hi)) else { continue };
-        let mut best_i = lo;
-        let mut best_d = -1.0f64;
-        for (i, &p) in pts.iter().enumerate().take(hi).skip(lo + 1) {
-            let d = point_to_segment_dist(p, a, b);
-            if d > best_d {
-                best_d = d;
-                best_i = i;
-            }
-        }
-        if best_d > tol && best_i > lo && best_i < hi {
-            if let Some(slot) = keep.get_mut(best_i) {
-                *slot = true;
-            }
-            stack.push((lo, best_i));
-            stack.push((best_i, hi));
-        }
-    }
-    pts.iter().zip(keep).filter_map(|(&p, k)| k.then_some(p)).collect()
-}
-
-/// Perpendicular distance from `p` to the finite segment `a..b`.
-fn point_to_segment_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let ab = b - a;
-    let len2 = ab.len2();
-    if len2 <= 0.0 {
-        return p.dist(a);
-    }
-    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
-    p.dist(a + ab * t)
+    let flat: Vec<[f64; 2]> = pts.iter().map(|p| [p.x, p.y]).collect();
+    polyline_thin::kept(&flat, tol, solidcraft_geom::EPS).into_iter().filter_map(|i| pts.get(i).copied()).collect()
 }
 
 /// A wall on the cutting plane can merge with the surrounding cut face. Draw its lost
