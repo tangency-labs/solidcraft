@@ -1,0 +1,1020 @@
+//! A concave chamfer that fills past a wall's rim: for an application that builds a chamfer
+//! whose leg along the wall would stand proud of the outside surface past the rim (a groove's
+//! floor edges chamfered wider than the groove is deep), clipped there
+//! (tangency-labs/solidcraft#2695).
+//!
+//! Not upstream (solidcore's). The chamfer is what the kernel would build on the walls carried
+//! on past the rim, less what then stands outside the outside surface: the outside surface
+//! grows over the groove up to the chamfer, the walls the chamfer covers are gone, and no new
+//! face appears. A chamfer that removes material is not this: its overflow past a rim is the
+//! cliff overflow, built as if the faces went on (the owner's ruling of 2026-10-30, d7).
+//!
+//! [`plan`] decides where the construction applies and measures it. The edges are concave and
+//! share one face, the floor, a plane or a cylinder holding the material that faces out up the
+//! direction; every face beside the floor's boundary (the walls, the chamfered edges' and the
+//! others') is ruled along one direction ([`FillPastRim::direction`]: a plane holding it, a
+//! cylinder about it), as the walls of an extruded cut are; the faces the chamfered edges'
+//! walls meet across their rims lie on one outside surface, a plane or a cylinder with the
+//! material inside, that the walls rise out through. The application then:
+//!
+//! 1. builds the groove's column: the floor's outline seen along the direction
+//!    ([`FillPastRim::profile`], each boundary edge's wall's trace in a plane square to the
+//!    direction: a line on a plane wall's own plane, an arc on a cylinder wall's own circle)
+//!    extruded along the direction across the box ([`FillPastRim::levels`]). Its sides are the
+//!    walls' own surfaces;
+//! 2. fills the groove (the column within the outside surface, [`FillPastRim::inside`]), joins
+//!    on the box ([`FillPastRim::bounds`], cut back to each plane the floor meets past the
+//!    chain's ends, [`FillPastRim::ends`]) less what lies inside the outside surface, and cuts
+//!    the groove again: the column less what lies below the floor ([`FillPastRim::below`]).
+//!    Each wall is then one face from the floor up past its rim, on its own surface (a wall
+//!    joined on at the rim instead need not merge with the part's own wall into one face, the
+//!    part's rim edge being looser than the faces);
+//! 3. chamfers the edges on that body: the walls go on past where the chamfer reaches, and it
+//!    builds as on unbounded walls;
+//! 4. keeps, of what the chamfer adds, what lies inside the outside surface, and joins it to
+//!    the body.
+//!
+//! The walls' ruling, the floor and the outside surface are read from the surfaces' kinds,
+//! exact, and compared at [`SQUARE`]; the profile's ends are the floor's vertices seen along
+//! the direction, put on the walls' traces.
+
+use crate::blend::chamfer_side::outward;
+use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::math::det;
+use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+use crate::topology::{edge, vertex, EdgeId, FaceId};
+use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
+
+const OP: &str = "blend::fill_past_rim::plan";
+
+/// How far from 0 the cosine between two directions may be for them to be square to each
+/// other (a wall's normal and the walls' direction), or from 1 for them to be parallel (two
+/// axes); and, times the body's size, how far apart two surfaces' data may be for them to be
+/// one surface.
+pub const SQUARE: f64 = 1e-9;
+
+/// The least cosine between the walls' direction and the outside surface's outward normal
+/// where the walls rise out through it, and between the direction and the way down a wall at
+/// its rim: a wall leans at most 60 degrees from square to the outside surface.
+pub const RISE: f64 = 0.5;
+
+/// The solid inside the outside surface, within the bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Bound {
+    /// What lies behind a plane: the prism of the square `outline` in the plane's frame
+    /// (`origin`, `x`, `y`, with `x` × `y` the plane's outward normal) from `from` to `to`
+    /// along that normal.
+    Prism {
+        /// A point of the plane, the frame's origin.
+        origin: Point3,
+        /// The frame's first unit direction, in the plane.
+        x: Vec3,
+        /// The frame's second unit direction, in the plane.
+        y: Vec3,
+        /// The square, in (`x`, `y`) from `origin`.
+        outline: [[f64; 2]; 4],
+        /// Where the prism starts along the outward normal (behind the plane).
+        from: f64,
+        /// Where it ends: the plane.
+        to: f64,
+    },
+    /// What lies within a cylinder: from `base` along the unit `axis`, `height` long.
+    Cylinder {
+        /// The centre of its start.
+        base: Point3,
+        /// Its unit axis.
+        axis: Vec3,
+        /// Its radius.
+        radius: f64,
+        /// Its length along the axis.
+        height: f64,
+    },
+}
+
+/// A piece of the groove's profile, in the profile's frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Piece {
+    /// The line from `a` to `b`.
+    Line {
+        /// Its start.
+        a: [f64; 2],
+        /// Its end.
+        b: [f64; 2],
+    },
+    /// The arc about `center` from the angle `start`, sweeping `sweep` radians
+    /// (counter-clockwise where positive).
+    Arc {
+        /// Its centre.
+        center: [f64; 2],
+        /// Its radius.
+        radius: f64,
+        /// Its start angle.
+        start: f64,
+        /// Its signed sweep.
+        sweep: f64,
+    },
+}
+
+impl Piece {
+    fn ends(&self) -> ([f64; 2], [f64; 2]) {
+        match *self {
+            Self::Line { a, b } => (a, b),
+            Self::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => {
+                let at = |t: f64| {
+                    [
+                        center[0] + radius * det::cos(t),
+                        center[1] + radius * det::sin(t),
+                    ]
+                };
+                (at(start), at(start + sweep))
+            }
+        }
+    }
+
+    fn reversed(&self) -> Self {
+        match *self {
+            Self::Line { a, b } => Self::Line { a: b, b: a },
+            Self::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => Self::Arc {
+                center,
+                radius,
+                start: start + sweep,
+                sweep: -sweep,
+            },
+        }
+    }
+
+    /// Twice its share of the loop's signed area (Green's theorem: the integral of
+    /// `x dy - y dx` along it).
+    fn twice_area(&self) -> f64 {
+        match *self {
+            Self::Line { a, b } => a[0] * b[1] - a[1] * b[0],
+            Self::Arc {
+                center: [cx, cy],
+                radius: r,
+                start,
+                sweep,
+            } => {
+                let end = start + sweep;
+                r * r * sweep + cx * r * (det::sin(end) - det::sin(start))
+                    - cy * r * (det::cos(end) - det::cos(start))
+            }
+        }
+    }
+}
+
+/// Where a concave chamfer fills past its walls' rims, and the solids that carry the walls on
+/// and clip what the chamfer adds (the module's steps).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FillPastRim {
+    /// The face the edges share.
+    pub floor: FaceId,
+    /// The chamfered edges' other faces, in the edges' order without repeats.
+    pub walls: Vec<FaceId>,
+    /// The faces the walls meet across their rims, on the outside surface.
+    pub outside: Vec<FaceId>,
+    /// The unit direction the walls are ruled along, out through the outside surface.
+    pub direction: Vec3,
+    /// The profile's frame, square to the direction: its origin and unit `x` and `y`, with
+    /// `x` × `y` the direction.
+    pub frame: [Vec3; 3],
+    /// The floor's outline seen along the direction, in the frame: the outer loop
+    /// counter-clockwise first, then the holes clockwise.
+    pub profile: Vec<Vec<Piece>>,
+    /// The column's extent along the direction from the frame's origin, across the box.
+    pub levels: [f64; 2],
+    /// The box: the edges' box grown each way by four times the reach, and a margin.
+    pub bounds: [Point3; 2],
+    /// What lies inside the outside surface, within the bounds.
+    pub inside: Bound,
+    /// What lies below the floor's surface, within the bounds: the column less this is the
+    /// groove, cut again in one piece so that each wall is one face from the floor up.
+    pub below: Bound,
+    /// What lies behind each plane the floor meets past the chain's ends (a slot's end on the
+    /// part's end face): the box is cut back to these, so nothing is carried on past the part
+    /// there. Only planes that hold the whole chain behind them.
+    pub ends: Vec<Bound>,
+}
+
+fn invalid(why: &'static str) -> SolidError {
+    SolidError::invalid_input(OP, why)
+}
+
+/// The outside surface: a plane with its outward normal, or a cylinder holding the material.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Outside {
+    Plane {
+        origin: Point3,
+        normal: Vec3,
+    },
+    Cylinder {
+        origin: Point3,
+        axis: Vec3,
+        radius: f64,
+    },
+}
+
+impl Outside {
+    /// Of a face's surface, the material side read from the face's outward normal `n` at a
+    /// point `p` of it. `None` for another kind of surface, or a cylinder with the material
+    /// outside it (a bore's wall).
+    fn of(implicit: Implicit, p: Point3, n: Vec3) -> Option<Self> {
+        match implicit {
+            Implicit::Plane { origin, normal } => Some(Self::Plane {
+                origin,
+                normal: if normal.dot(n) < 0.0 {
+                    normal * -1.0
+                } else {
+                    normal
+                },
+            }),
+            Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            } if tan_angle == 0.0 && radius > 0.0 => {
+                let v = p - origin;
+                let radial = v - axis * v.dot(axis);
+                (radial.dot(n) > 0.0).then_some(Self::Cylinder {
+                    origin,
+                    axis,
+                    radius,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The outward normal at `p`.
+    fn normal(&self, p: Point3) -> Option<Vec3> {
+        match *self {
+            Self::Plane { normal, .. } => Some(normal),
+            Self::Cylinder { origin, axis, .. } => {
+                let v = p - origin;
+                (v - axis * v.dot(axis)).unitize().ok()
+            }
+        }
+    }
+
+    /// How far `p` lies inside the surface (negative outside).
+    fn depth(&self, p: Point3) -> f64 {
+        match *self {
+            Self::Plane { origin, normal } => (origin - p).dot(normal),
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+            } => {
+                let v = p - origin;
+                radius - (v - axis * v.dot(axis)).length()
+            }
+        }
+    }
+
+    /// Whether `other` is the same surface, within `tol`.
+    fn same(&self, other: &Self, tol: f64) -> bool {
+        match (*self, *other) {
+            (
+                Self::Plane { origin, normal },
+                Self::Plane {
+                    origin: o,
+                    normal: n,
+                },
+            ) => normal.dot(n) > 1.0 - SQUARE && (o - origin).dot(normal).abs() <= tol,
+            (
+                Self::Cylinder {
+                    origin,
+                    axis,
+                    radius,
+                },
+                Self::Cylinder {
+                    origin: o,
+                    axis: a,
+                    radius: r,
+                },
+            ) => {
+                let v = o - origin;
+                axis.cross(a).length() <= SQUARE
+                    && (v - axis * v.dot(axis)).length() <= tol
+                    && (radius - r).abs() <= tol
+            }
+            _ => false,
+        }
+    }
+
+    /// The solid inside the surface within the box `[lo, hi]` of diagonal `diag`: a prism or a
+    /// cylinder reaching past the box every way.
+    fn bound(&self, lo: Point3, hi: Point3, diag: f64) -> Result<Bound> {
+        let centre = (lo + hi) * 0.5;
+        match *self {
+            Self::Plane { origin, normal } => {
+                let x = any_square_to(normal)?;
+                let y = normal.cross(x);
+                let at = centre - normal * (centre - origin).dot(normal);
+                let s = diag;
+                Ok(Bound::Prism {
+                    origin: at,
+                    x,
+                    y,
+                    outline: [[-s, -s], [s, -s], [s, s], [-s, s]],
+                    from: -2.0 * diag,
+                    to: 0.0,
+                })
+            }
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+            } => {
+                let h = (centre - origin).dot(axis);
+                Ok(Bound::Cylinder {
+                    base: origin + axis * (h - diag),
+                    axis,
+                    radius,
+                    height: 2.0 * diag,
+                })
+            }
+        }
+    }
+}
+
+/// A unit direction square to the unit `n`: the coordinate axis `n` leans along least, less
+/// its part along `n`.
+fn any_square_to(n: Vec3) -> Result<Vec3> {
+    let pick = if n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs() {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else if n.y.abs() <= n.z.abs() {
+        Vec3::new(0.0, 1.0, 0.0)
+    } else {
+        Vec3::new(0.0, 0.0, 1.0)
+    };
+    (pick - n * pick.dot(n)).unitize()
+}
+
+/// How a face is ruled: a plane's unit normal (a direction it holds is square to it) or a
+/// cylinder's unit axis and radius, with a point of the axis.
+#[derive(Debug, Clone, Copy)]
+enum Ruling {
+    /// A plane through `origin` with unit `normal`.
+    Plane { normal: Vec3, origin: Point3 },
+    Axis {
+        origin: Point3,
+        axis: Vec3,
+        radius: f64,
+    },
+}
+
+impl Ruling {
+    fn holds(&self, d: Vec3) -> bool {
+        match *self {
+            Self::Plane { normal, .. } => normal.dot(d).abs() <= SQUARE,
+            Self::Axis { axis, .. } => axis.cross(d).length() <= SQUARE,
+        }
+    }
+}
+
+fn ruling(b: &Brep, f: FaceId) -> Result<Option<Ruling>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    Ok(match AnalyticSupport::of(surface).map(|s| s.implicit()) {
+        Some(Implicit::Plane { origin, normal }) => Some(Ruling::Plane { normal, origin }),
+        Some(Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        }) if tan_angle == 0.0 && radius > 0.0 => Some(Ruling::Axis {
+            origin,
+            axis,
+            radius,
+        }),
+        _ => None,
+    })
+}
+
+/// The direction the walls are ruled along: a cylinder wall's axis; else the line two planar
+/// walls share; else, all walls parallel planes, the way up the first wall square to its edge
+/// (`up`). Every wall holds it ([`SQUARE`]). `None` where no direction does.
+fn walls_direction(rulings: &[Ruling], up: Vec3) -> Option<Vec3> {
+    let mut found = rulings.iter().find_map(|r| match *r {
+        Ruling::Axis { axis, .. } => Some(axis),
+        Ruling::Plane { .. } => None,
+    });
+    if found.is_none() {
+        let normals: Vec<Vec3> = rulings
+            .iter()
+            .filter_map(|r| match *r {
+                Ruling::Plane { normal, .. } => Some(normal),
+                Ruling::Axis { .. } => None,
+            })
+            .collect();
+        let first = *normals.first()?;
+        // two planes that are not parallel share one line; parallel ones, the way up the wall
+        found = match normals
+            .iter()
+            .map(|n| first.cross(*n))
+            .find(|c| c.length() > SQUARE.sqrt())
+        {
+            Some(line) => line.unitize().ok(),
+            None => (up - first * up.dot(first)).unitize().ok(),
+        };
+    }
+    let d = found?.unitize().ok()?;
+    rulings.iter().all(|r| r.holds(d)).then_some(d)
+}
+
+/// The profile's frame square to `d` through `origin`: (origin, x, y) with `x` × `y` = `d`.
+fn frame_square_to(origin: Point3, d: Vec3) -> Result<[Vec3; 3]> {
+    let x = any_square_to(d)?;
+    Ok([origin, x, d.cross(x)])
+}
+
+/// `p` seen along the frame's normal, in the frame.
+fn seen(frame: &[Vec3; 3], p: Point3) -> [f64; 2] {
+    let v = p - frame[0];
+    [v.dot(frame[1]), v.dot(frame[2])]
+}
+
+/// The piece of the profile the floor's edge `e` gives, beside the face ruled as `wall`: a
+/// line for a plane, an arc for a cylinder, between the edge's ends seen along the frame's
+/// normal and through its middle. `None` where it does not project to one (an arc's ends off
+/// its circle).
+fn piece(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    floor: FaceId,
+    wall: Ruling,
+    frame: &[Vec3; 3],
+    tol: f64,
+) -> Result<Option<(Piece, f64)>> {
+    let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+        return Ok(None);
+    };
+    let (a, z) = (
+        seen(frame, vertex::point(b, s)?),
+        seen(frame, vertex::point(b, t)?),
+    );
+    let Some(u) = edge::edgeuse_of_face(b, e, Some(floor))? else {
+        return Ok(None);
+    };
+    let middle = evaluate_binormal(
+        k,
+        b,
+        u,
+        b.edge(e)?.interval.evaluate(0.5),
+        false,
+        &BinormalOptions::default(),
+    )?
+    .point;
+    let m = seen(frame, middle);
+    // the edge's points lie on its wall within the edge's and its vertices' tolerances
+    let allow = tol
+        .max(edge::tolerance(b, e)?)
+        .max(vertex::tolerance(b, s)?)
+        .max(vertex::tolerance(b, t)?);
+    match wall {
+        Ruling::Plane { normal, origin } => {
+            // the line the wall's own plane leaves on the profile, so the column's side is the
+            // wall carried on (a line through the vertices is off it by their tolerance, and the
+            // two do not merge into one face)
+            let n = [normal.dot(frame[1]), normal.dot(frame[2])];
+            let length = det::hypot(n[0], n[1]);
+            if s == t || length <= SQUARE {
+                return Ok(None);
+            }
+            let n = [n[0] / length, n[1] / length];
+            let o = seen(frame, origin);
+            let level = n[0] * o[0] + n[1] * o[1];
+            let past = |p: [f64; 2]| n[0] * p[0] + n[1] * p[1] - level;
+            if past(a).abs() > allow || past(z).abs() > allow || past(m).abs() > allow {
+                return Ok(None);
+            }
+            let on = |p: [f64; 2]| {
+                let h = past(p);
+                [p[0] - h * n[0], p[1] - h * n[1]]
+            };
+            Ok(Some((Piece::Line { a: on(a), b: on(z) }, allow)))
+        }
+        Ruling::Axis { origin, radius, .. } => {
+            let c = seen(frame, origin);
+            let angle = |p: [f64; 2]| det::atan2(p[1] - c[1], p[0] - c[0]);
+            let off = |p: [f64; 2]| (det::hypot(p[0] - c[0], p[1] - c[1]) - radius).abs() > allow;
+            if off(a) || off(z) || off(m) {
+                return Ok(None);
+            }
+            let tau = 2.0 * crate::math::PI;
+            let ccw = |from: f64, to: f64| (to - from).rem_euclid(tau);
+            let (a0, am, a1) = (angle(a), angle(m), angle(z));
+            let sweep = if s == t {
+                // a whole circle: its sense is the loop's, set by the area later
+                tau
+            } else if ccw(a0, am) <= ccw(a0, a1) {
+                ccw(a0, a1)
+            } else {
+                ccw(a0, a1) - tau
+            };
+            Ok(Some((
+                Piece::Arc {
+                    center: c,
+                    radius,
+                    start: a0,
+                    sweep,
+                },
+                allow,
+            )))
+        }
+    }
+}
+
+/// The floor's loops seen along the frame's normal, each chained end to end (a piece turned
+/// round where its start is not the last one's end), the outer one (the largest) first and
+/// counter-clockwise, the holes clockwise. `None` where a loop does not close within `tol`, a
+/// face beside the floor's boundary is not ruled along the direction, or the outer loop is not
+/// the largest.
+fn floor_profile(
+    k: &Kernel,
+    b: &mut Brep,
+    floor: FaceId,
+    frame: &[Vec3; 3],
+    tol: f64,
+) -> Result<Option<Vec<Vec<Piece>>>> {
+    let d = frame[1].cross(frame[2]);
+    // each loop's pieces as its edges give them, and the largest allowance among them
+    let mut found: Vec<Vec<Piece>> = Vec::new();
+    let mut fit = tol;
+    for lp in crate::topology::face::p2::loops(b, floor, false, None)? {
+        let mut pieces: Vec<Piece> = Vec::new();
+        for e in crate::topology::face::p4::edges(b, floor, None, true, Some(&[lp]))? {
+            let beside = edge::faces(b, e, None)?;
+            let Some(&w) = beside.iter().find(|f| **f != floor) else {
+                return Ok(None);
+            };
+            let Some(r) = ruling(b, w)? else {
+                return Ok(None);
+            };
+            if !r.holds(d) {
+                return Ok(None);
+            }
+            let Some((p, allow)) = piece(k, b, e, floor, r, frame, tol)? else {
+                return Ok(None);
+            };
+            fit = fit.max(allow);
+            pieces.push(p);
+        }
+        found.push(pieces);
+    }
+    // chained end to end within twice the largest allowance (two ends' tolerances apart)
+    let reach = 2.0 * fit;
+    let near = |p: [f64; 2], q: [f64; 2]| det::hypot(p[0] - q[0], p[1] - q[1]) <= reach;
+    let mut loops: Vec<(f64, Vec<Piece>)> = Vec::new();
+    for given in found {
+        let mut pieces: Vec<Piece> = Vec::new();
+        for mut p in given {
+            if let Some(last) = pieces.last() {
+                let end = last.ends().1;
+                if !near(p.ends().0, end) {
+                    if near(p.ends().1, end) {
+                        p = p.reversed();
+                    } else if pieces.len() == 1 && near(p.ends().0, last.ends().0) {
+                        // the first piece ran the other way
+                        if let Some(first) = pieces.first_mut() {
+                            *first = first.reversed();
+                        }
+                    } else if pieces.len() == 1 && near(p.ends().1, last.ends().0) {
+                        if let Some(first) = pieces.first_mut() {
+                            *first = first.reversed();
+                        }
+                        p = p.reversed();
+                    } else {
+                        return Ok(None);
+                    }
+                }
+            }
+            pieces.push(p);
+        }
+        let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
+            continue;
+        };
+        if !near(first.ends().0, last.ends().1) {
+            return Ok(None);
+        }
+        let area: f64 = 0.5 * pieces.iter().map(Piece::twice_area).sum::<f64>();
+        loops.push((area, pieces));
+    }
+    let Some((outer, outer_loop)) = loops
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.0.abs().total_cmp(&b.0.abs()))
+    else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(loops.len());
+    let oriented = |(area, pieces): &(f64, Vec<Piece>), ccw: bool| -> Vec<Piece> {
+        if (*area > 0.0) == ccw {
+            pieces.clone()
+        } else {
+            pieces.iter().rev().map(Piece::reversed).collect()
+        }
+    };
+    out.push(oriented(outer_loop, true));
+    for (i, l) in loops.iter().enumerate() {
+        if i != outer {
+            out.push(oriented(l, false));
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Where a concave chamfer of the edges `edges`, reaching `reach` from them, fills past its
+/// walls' rims, with `floor` the face the edges share. `None` where the construction does not
+/// apply (the module docs).
+#[allow(clippy::too_many_lines)]
+fn plan_with_floor(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    floor: FaceId,
+    reach: f64,
+    tol: f64,
+    size: f64,
+) -> Result<Option<FillPastRim>> {
+    let opts = BinormalOptions::default();
+    // each edge's wall, the way up it at the edge's middle, and the edge's points
+    let mut walls: Vec<FaceId> = Vec::new();
+    let mut ups = Vec::new();
+    let mut points = Vec::new();
+    let mut floor_side: Option<(Point3, Vec3)> = None;
+    for &e in edges {
+        let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
+            return Ok(None);
+        };
+        let Some(u1) = eu1::radial(b, u0)? else {
+            return Ok(None);
+        };
+        let interval = b.edge(e)?.interval;
+        let (f0, _) = outward(k, b, u0, interval.evaluate(0.5))?;
+        let (floor_use, wall_use) = if f0 == floor { (u0, u1) } else { (u1, u0) };
+        if floor_side.is_none() {
+            let (_, n) = outward(k, b, floor_use, interval.evaluate(0.5))?;
+            let p = evaluate_binormal(k, b, floor_use, interval.evaluate(0.5), false, &opts)?.point;
+            floor_side = Some((p, n));
+        }
+        let (wall, _) = outward(k, b, wall_use, interval.evaluate(0.5))?;
+        if wall == floor {
+            return Ok(None);
+        }
+        if !walls.contains(&wall) {
+            walls.push(wall);
+        }
+        ups.push(evaluate_binormal(k, b, wall_use, interval.evaluate(0.5), false, &opts)?.binormal);
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            points
+                .push(evaluate_binormal(k, b, wall_use, interval.evaluate(t), false, &opts)?.point);
+        }
+    }
+    let mut rulings = Vec::with_capacity(walls.len());
+    for &w in &walls {
+        match ruling(b, w)? {
+            Some(r) => rulings.push(r),
+            None => return Ok(None),
+        }
+    }
+    let Some(&up) = ups.first() else {
+        return Ok(None);
+    };
+    let Some(mut direction) = walls_direction(&rulings, up) else {
+        return Ok(None);
+    };
+    if direction.dot(up) < 0.0 {
+        direction *= -1.0;
+    }
+    // the walls go up the direction from each edge
+    if ups.iter().any(|u| u.dot(direction) < RISE) {
+        return Ok(None);
+    }
+    // the faces the walls meet across their rims (the walls' edges where the way down the
+    // wall is down the direction), and the outside surface they lie on
+    let mut outside: Vec<FaceId> = Vec::new();
+    let mut surface: Option<Outside> = None;
+    for &w in &walls {
+        for e in crate::topology::face::p4::edges(b, w, None, false, None)? {
+            if edges.contains(&e) {
+                continue;
+            }
+            let Some(uw) = edge::edgeuse_of_face(b, e, Some(w))? else {
+                continue;
+            };
+            let t = b.edge(e)?.interval.evaluate(0.5);
+            let into_wall = evaluate_binormal(k, b, uw, t, false, &opts)?.binormal;
+            if into_wall.dot(direction) > -RISE {
+                continue;
+            }
+            let beside = edge::faces(b, e, None)?;
+            let Some(&o) = beside.iter().find(|f| **f != w) else {
+                return Ok(None);
+            };
+            if o == floor || walls.contains(&o) {
+                return Ok(None);
+            }
+            let Some(uo) = edge::edgeuse_of_face(b, e, Some(o))? else {
+                return Ok(None);
+            };
+            let (_, n) = outward(k, b, uo, t)?;
+            let p = evaluate_binormal(k, b, uo, t, false, &opts)?.point;
+            let Some(s) = b.face(o)?.surface.as_ref() else {
+                return Ok(None);
+            };
+            let Some(here) = AnalyticSupport::of(s).and_then(|a| Outside::of(a.implicit(), p, n))
+            else {
+                return Ok(None);
+            };
+            match surface {
+                Some(ref known) if !known.same(&here, tol) => return Ok(None),
+                Some(_) => {}
+                None => surface = Some(here),
+            }
+            match here.normal(p) {
+                Some(out) if out.dot(direction) >= RISE => {}
+                _ => return Ok(None),
+            }
+            if !outside.contains(&o) {
+                outside.push(o);
+            }
+        }
+    }
+    let Some(surface) = surface else {
+        return Ok(None);
+    };
+    // the floor's surface, a plane or a cylinder holding the material, its way out up the
+    // direction at every edge
+    let Some((p, n)) = floor_side else {
+        return Ok(None);
+    };
+    let Some(floor_surface) = b
+        .face(floor)?
+        .surface
+        .as_ref()
+        .and_then(AnalyticSupport::of)
+        .and_then(|a| Outside::of(a.implicit(), p, n))
+    else {
+        return Ok(None);
+    };
+    if points.iter().any(|q| {
+        floor_surface
+            .normal(*q)
+            .is_none_or(|m| m.dot(direction) < RISE)
+    }) {
+        return Ok(None);
+    }
+    // the planes the floor meets that are not walls, holding every edge behind them
+    let mut ends: Vec<Outside> = Vec::new();
+    for e in crate::topology::face::p4::edges(b, floor, None, false, None)? {
+        if edges.contains(&e) {
+            continue;
+        }
+        let Some(&o) = edge::faces(b, e, None)?.iter().find(|f| **f != floor) else {
+            continue;
+        };
+        if walls.contains(&o) {
+            continue;
+        }
+        let Some(uo) = edge::edgeuse_of_face(b, e, Some(o))? else {
+            continue;
+        };
+        let t = b.edge(e)?.interval.evaluate(0.5);
+        let (_, n) = outward(k, b, uo, t)?;
+        let p = evaluate_binormal(k, b, uo, t, false, &opts)?.point;
+        let plane = b
+            .face(o)?
+            .surface
+            .as_ref()
+            .and_then(AnalyticSupport::of)
+            .and_then(|a| Outside::of(a.implicit(), p, n));
+        if let Some(end @ Outside::Plane { .. }) = plane {
+            if points.iter().all(|q| end.depth(*q) >= -1e3 * tol)
+                && !ends.iter().any(|x| x.same(&end, tol))
+            {
+                ends.push(end);
+            }
+        }
+    }
+    // every edge lies below the outside surface
+    if points.iter().any(|p| surface.depth(*p) <= 1e3 * tol) {
+        return Ok(None);
+    }
+    // the box: the edges' box grown by four times the reach and a margin
+    let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in &points {
+        lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    let grow = 4.0 * reach + size * 1e-3;
+    let pad = Vec3::new(grow, grow, grow);
+    let (lo, hi) = (lo - pad, hi + pad);
+    let diag = (hi - lo).length();
+    let Some(&origin) = points.first() else {
+        return Ok(None);
+    };
+    let frame = frame_square_to(origin, direction)?;
+    let Some(profile) = floor_profile(k, b, floor, &frame, tol)? else {
+        return Ok(None);
+    };
+    // the column across the box: the box's corners' levels along the direction
+    let mut levels = [f64::INFINITY, f64::NEG_INFINITY];
+    for i in 0..8 {
+        let c = Point3::new(
+            if i & 1 == 0 { lo.x } else { hi.x },
+            if i & 2 == 0 { lo.y } else { hi.y },
+            if i & 4 == 0 { lo.z } else { hi.z },
+        );
+        let l = (c - origin).dot(direction);
+        levels = [levels[0].min(l), levels[1].max(l)];
+    }
+    let margin = size * 1e-3 + reach;
+    Ok(Some(FillPastRim {
+        floor,
+        walls,
+        outside,
+        direction,
+        frame,
+        profile,
+        levels: [levels[0] - margin, levels[1] + margin],
+        bounds: [lo, hi],
+        inside: surface.bound(lo, hi, diag)?,
+        below: floor_surface.bound(lo, hi, diag)?,
+        ends: ends
+            .iter()
+            .map(|e| e.bound(lo, hi, diag))
+            .collect::<Result<_>>()?,
+    }))
+}
+
+/// Where a concave chamfer of the chain `edges`, reaching `reach` from them (its larger
+/// distance), fills past its walls' rims, and the solids that build it (the module docs).
+/// `None` where the construction does not apply: an edge not concave or not between two
+/// faces; no face, or two, that every edge has (a lone edge whose two faces both qualify is
+/// taken only where one of them gives a plan); a face beside the floor's boundary that is not a
+/// plane or a cylinder ruled along the walls' direction; faces across the walls' rims not on
+/// one plane or one cylinder holding the material, or a wall that leans more than 60 degrees
+/// from square to it ([`RISE`]); an edge not below it; a floor that is not a plane or a
+/// cylinder holding the material, facing out up the direction within [`RISE`] at every edge.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for no edges or a reach that is not finite and positive; the
+/// evaluators' and the topology queries' errors.
+pub fn plan(k: &Kernel, b: &mut Brep, edges: &[EdgeId], reach: f64) -> Result<Option<FillPastRim>> {
+    if edges.is_empty() {
+        return Err(invalid("there is an edge"));
+    }
+    if !(reach.is_finite() && reach > 0.0) {
+        return Err(invalid("the reach is finite and positive"));
+    }
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(None);
+    }
+    let tol = (size * SQUARE).max(1e-9);
+    // the faces every edge has
+    let mut common: Option<Vec<FaceId>> = None;
+    for &e in edges {
+        if !is_concave_edge(k, b, e)? {
+            return Ok(None);
+        }
+        let faces = edge::faces(b, e, None)?;
+        let [f0, f1] = faces.as_slice() else {
+            return Ok(None);
+        };
+        if f0 == f1 {
+            return Ok(None);
+        }
+        common = Some(match common {
+            None => faces,
+            Some(c) => c.into_iter().filter(|f| faces.contains(f)).collect(),
+        });
+    }
+    match common.unwrap_or_default().as_slice() {
+        [floor] => plan_with_floor(k, b, edges, *floor, reach, tol, size),
+        [a, c] => {
+            let first = plan_with_floor(k, b, edges, *a, reach, tol, size)?;
+            let second = plan_with_floor(k, b, edges, *c, reach, tol, size)?;
+            Ok(match (first, second) {
+                (Some(p), None) | (None, Some(p)) => Some(p),
+                _ => None,
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_walls_direction_is_their_common_line() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let o = Vec3::new(0.0, 0.0, 0.0);
+        let flat = |normal| Ruling::Plane { normal, origin: o };
+        let about = |axis| Ruling::Axis {
+            origin: o,
+            axis,
+            radius: 1.0,
+        };
+        // two planar walls, normals x and y: the walls hold z
+        let d = walls_direction(&[flat(x), flat(y)], z).unwrap();
+        assert!(d.cross(z).length() < 1e-15);
+        // a cylinder about z and a plane of normal x
+        let d = walls_direction(&[about(z), flat(x)], z).unwrap();
+        assert!(d.cross(z).length() < 1e-15);
+        // parallel planes: up the wall
+        let d = walls_direction(&[flat(y), flat(y * -1.0)], z).unwrap();
+        assert!(d.cross(z).length() < 1e-15);
+        // a cylinder about z and a plane of normal z: no common line
+        assert!(walls_direction(&[about(z), flat(z)], x).is_none());
+        // cylinders about x and about z
+        assert!(walls_direction(&[about(x), about(z)], x).is_none());
+    }
+
+    #[test]
+    fn a_cylinder_outside_surface_holds_the_material_inside() {
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let cyl = Implicit::Cone {
+            origin,
+            axis,
+            radius: 10.0,
+            tan_angle: 0.0,
+        };
+        let p = Vec3::new(10.0, 0.0, 3.0);
+        let out = Outside::of(cyl, p, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+        assert!((out.depth(Vec3::new(9.5, 0.0, 0.0)) - 0.5).abs() < 1e-15);
+        assert!((out.depth(Vec3::new(0.0, 10.25, 7.0)) + 0.25).abs() < 1e-15);
+        // a bore: the material outside the cylinder
+        assert!(Outside::of(cyl, p, Vec3::new(-1.0, 0.0, 0.0)).is_none());
+        // a plane's outward normal is the face's
+        let plane = Implicit::Plane {
+            origin,
+            normal: axis,
+        };
+        let down = Outside::of(plane, origin, axis * -1.0).unwrap();
+        assert!((down.depth(Vec3::new(0.0, 0.0, 2.0)) - 2.0).abs() < 1e-15);
+    }
+
+    /// A stadium (two lines 20 long, two half circles r 6), its pieces' signed areas summing to
+    /// 20 · 12 + 36 pi counter-clockwise, and the negative of that turned round.
+    #[test]
+    fn a_loop_s_area_is_the_sum_of_its_pieces() {
+        use crate::math::PI;
+        let pieces = [
+            Piece::Line {
+                a: [20.0, 9.0],
+                b: [40.0, 9.0],
+            },
+            Piece::Arc {
+                center: [40.0, 15.0],
+                radius: 6.0,
+                start: -PI / 2.0,
+                sweep: PI,
+            },
+            Piece::Line {
+                a: [40.0, 21.0],
+                b: [20.0, 21.0],
+            },
+            Piece::Arc {
+                center: [20.0, 15.0],
+                radius: 6.0,
+                start: PI / 2.0,
+                sweep: PI,
+            },
+        ];
+        let area: f64 = 0.5 * pieces.iter().map(Piece::twice_area).sum::<f64>();
+        let want = 240.0 + 36.0 * PI;
+        assert!((area - want).abs() < 1e-11, "{area} vs {want}");
+        let back: f64 = 0.5
+            * pieces
+                .iter()
+                .map(|p| p.reversed().twice_area())
+                .sum::<f64>();
+        assert!((back + want).abs() < 1e-11);
+    }
+}
