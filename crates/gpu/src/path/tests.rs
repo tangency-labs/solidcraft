@@ -396,8 +396,10 @@ fn optical_hard_light_specialization_ignores_identity_models_and_refuses_nonfini
     assert_eq!(glass_tile_bytes(&identity, &request(1024)), 0);
     let rough = rough_glass_fixture(false, 0.4, Vec3::ZERO, 0.0);
     assert_eq!(glass_tile_bytes(&rough, &request(1)), 128);
-    assert_eq!(glass_tile_bytes(&rough, &request(128)), 128 * u64::from(dispatch::MAX_PATHS));
-    assert_eq!(glass_tile_bytes(&rough, &request(1024)), 128 * u64::from(dispatch::MAX_PATHS));
+    assert_eq!(glass_tile_bytes(&rough, &request(128)), 128 * 128 * 128);
+    assert_eq!(glass_tile_bytes(&rough, &request(1024)), 128 * u64::from(dispatch::MAX_OPTICAL_TILE_PATHS));
+    // The optical scratch never follows the (much larger) ordinary tile ceiling.
+    const { assert!(dispatch::MAX_OPTICAL_TILE_PATHS < dispatch::MAX_PATHS) };
     assert!(needs_glass_lighting(&rough_glass_fixture(false, 0.4, Vec3::ZERO, 0.0)));
     assert!(needs_glass_lighting(&rough_glass_fixture(false, 0.0, Vec3::ZERO, 0.5)));
     let representable = rough_glass_fixture(false, 1e-9, Vec3::ZERO, 0.0);
@@ -597,6 +599,8 @@ fn rough_optical_two_phase_tiles_preserve_adaptive_strata_and_converged_film() {
     let scratch = glass_tile_bytes(&scene, &image);
     let mut task = Task::new(executor.context, scene, image, options, CancelToken::default()).unwrap();
     assert_eq!(task.accumulation.size(), pixels * 48 + scratch);
+    // Start cold: a warm quantum would cover this 323-pixel image in one tile.
+    task.dispatch_budget = dispatch::Budget::default();
     let mut offset_seen = false;
     while task.sample < 32 {
         task.dispatch().unwrap();
@@ -6603,13 +6607,18 @@ fn failed_resource_creation_unwinds_gpu_error_scopes() {
 }
 
 #[test]
-fn actual_first_gpu_quantum_is_small_and_cancellation_retains_no_completed_image() {
+fn actual_first_gpu_quantum_follows_the_device_warm_start_and_cancellation_retains_no_completed_image() {
     let Some(executor) = executor() else { return };
     let token = CancelToken::default();
+    // A device that was never measured starts small; a discrete GPU starts at its warm estimate.
+    let expected = executor.context.warm.budget(dispatch::Kind::Path, dispatch::MAX_PATHS).count(u32::MAX);
+    let discrete = executor.context.device.adapter_info().device_type == wgpu::DeviceType::DiscreteGpu;
+    assert_eq!(expected, if discrete { 65_536 } else { dispatch::MIN_PATHS });
     let mut task = Task::new(executor.context.clone(), sphere(white()), request(64), JobOptions::default(), token.clone()).unwrap();
     task.dispatch().unwrap();
-    assert_eq!(task.offset, dispatch::MIN_PATHS);
-    assert_eq!(task.sample, 0);
+    // A quantum covering the whole 64x64 image completes the pass and wraps the offset.
+    let (sample, offset) = if expected >= 64 * 64 { (1, 0) } else { (0, expected) };
+    assert_eq!((task.sample, task.offset), (sample, offset));
     token.cancel();
     assert_eq!(task.step(4096).err().unwrap().code, ErrorCode::Cancelled);
     assert!(task.png.is_none());
@@ -8198,7 +8207,7 @@ fn image_page_capacity_prepays_optical_and_adaptive_planes_and_rejects_only_infe
     let mut limits = wgpu::Limits::downlevel_defaults();
     limits.max_storage_buffer_binding_size = 128 << 20;
     limits.max_buffer_size = 256 << 20;
-    let optical = u64::from(dispatch::MAX_PATHS) * 128;
+    let optical = u64::from(dispatch::MAX_OPTICAL_TILE_PATHS) * 128;
     let layout = image_pages::Layout::new(15360, 8640, options, optical, &limits).unwrap();
     assert_eq!(layout.planes, 3);
     assert_eq!(layout.buffer_bytes(layout.max_core_pixels()).unwrap(), u64::from(layout.max_core_pixels()) * 48 + optical);
@@ -8415,4 +8424,27 @@ fn gpu_scene_preparation_cache_reuses_buffers_and_preserves_bit_identical_output
     // Explicit eviction clears the single-entry cache cleanly.
     executor.context.clear_scene_cache();
     assert!(executor.context.scene_cache.lock().unwrap().is_empty());
+}
+
+#[test]
+fn quantum_size_never_changes_the_film_or_the_filtered_image() {
+    let Some(executor) = executor() else { return };
+    let mut image = request(1);
+    image.width = 96;
+    image.height = 70;
+    let options = JobOptions { samples: 3, max_depth: 3, seed: 77, denoise: true, ..Default::default() };
+    let render = |budget: dispatch::Budget| {
+        let mut task = Task::new(executor.context.clone(), sphere(white()), image.clone(), options, CancelToken::default()).unwrap();
+        task.dispatch_budget = budget;
+        while task.sample < options.samples {
+            task.dispatch().unwrap();
+        }
+        let raw = task.read_linear().unwrap();
+        let filtered = task.denoiser.as_ref().unwrap().read_filtered(&task, false).unwrap();
+        (raw, filtered)
+    };
+    // 64-path tiles (the denoise kernels still follow their own device estimate) against one tile.
+    let small = render(dispatch::Budget::default());
+    let whole = render(dispatch::Budget::starting_at(dispatch::MAX_PATHS, dispatch::MAX_PATHS));
+    assert!(small == whole, "tile size changed the image");
 }

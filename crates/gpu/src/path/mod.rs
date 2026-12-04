@@ -234,6 +234,8 @@ struct Context {
     // Single-entry immutable geometry + BVH preparation cache, evicted on mismatch, error, or device loss.
     scene_cache: Arc<std::sync::Mutex<scene::PreparedSceneCache<PreparedScene>>>,
     layout: wgpu::BindGroupLayout,
+    // Device-level warm start of the work quanta (see `dispatch::Warm`).
+    warm: dispatch::Warm,
 }
 impl Context {
     fn clear_scene_cache(&self) {
@@ -431,6 +433,12 @@ impl Executor {
         checked(scopes)?;
         drop(compiling);
         warm_up(&device, &queue, &pipeline, &placeholder_bind(&device, &layout, 7)?, &healthy)?;
+        let warm = dispatch::Warm::new(
+            device.adapter_info().device_type == wgpu::DeviceType::DiscreteGpu,
+            &device.limits(),
+            PATH_WORKGROUP_SIZE,
+            denoise::WORKGROUP_SIZE,
+        );
         let context = Arc::new(Context {
             healthy,
             device,
@@ -444,6 +452,7 @@ impl Executor {
             clamped_glass: std::sync::OnceLock::new(),
             clamped_photon_glass: std::sync::OnceLock::new(),
             scene_cache,
+            warm,
             scene_pipelines: std::array::from_fn(|_| std::sync::OnceLock::new()),
             clamped_pipelines: std::array::from_fn(|_| std::sync::OnceLock::new()),
         });
@@ -474,8 +483,14 @@ struct GlassPipelines {
 
 // One request and camera value per path in the largest admitted tile, reusing
 // the accumulation binding. No extra image plane or storage binding is needed.
+// `Task::dispatch` never submits a larger tile while the optical resolve is active,
+// whatever `dispatch::MAX_PATHS` allows for ordinary tiles.
 fn glass_tile_bytes(scene: &ProductScene, request: &ImageRequest) -> u64 {
-    if needs_glass_lighting(scene) { (u64::from(request.width) * u64::from(request.height)).min(u64::from(dispatch::MAX_PATHS)) * 128 } else { 0 }
+    if needs_glass_lighting(scene) {
+        (u64::from(request.width) * u64::from(request.height)).min(u64::from(dispatch::MAX_OPTICAL_TILE_PATHS)) * 128
+    } else {
+        0
+    }
 }
 
 fn glass_pipeline(context: &Context, layout: &wgpu::BindGroupLayout, caustics: bool, clamp: bool, cancel: &CancelToken) -> Result<GlassPipelines> {
@@ -1061,6 +1076,8 @@ fn validate_punctual_origin(options: JobOptions, origin: Vec3) -> Result<()> {
 
 struct Task {
     dispatch_budget: dispatch::Budget,
+    // One reusable `PARAMETER_BYTES` image of the shader parameters (no allocation per tile).
+    parameter_scratch: std::cell::RefCell<Vec<u8>>,
     context: Arc<Context>,
     request: ImageRequest,
     output_request: ImageRequest,
@@ -1329,8 +1346,12 @@ impl Task {
             };
             cancel.check()?;
         }
+        let dispatch_budget =
+            context.warm.budget(dispatch::Kind::Path, if optical_resolve.is_some() { dispatch::MAX_OPTICAL_TILE_PATHS } else { dispatch::MAX_PATHS });
+        let parameter_scratch = std::cell::RefCell::new(scene::reserved(PARAMETER_BYTES)?);
         Ok(Self {
-            dispatch_budget: Default::default(),
+            dispatch_budget,
+            parameter_scratch,
             #[cfg(test)]
             opaque_scene,
             #[cfg(test)]
@@ -1383,7 +1404,28 @@ impl Task {
     }
     fn parameters(&self, count: u32) -> Result<Vec<u8>> {
         let mut bytes = scene::reserved(PARAMETER_BYTES)?;
-        if bytes.capacity() != PARAMETER_BYTES {
+        self.parameters_into(&mut bytes, count)?;
+        Ok(bytes)
+    }
+    /// Encode the shader parameters into the task's reusable buffer, let `patch` adjust the
+    /// words a particular kernel owns, and store the result in the path uniform. Ordered
+    /// with the next submission, like any `write_buffer`.
+    fn write_parameters(&self, count: u32, patch: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
+        let mut bytes = self.parameter_scratch.try_borrow_mut().map_err(|_| gpu("GPU parameter scratch is already in use"))?;
+        self.parameters_into(&mut bytes, count)?;
+        patch(&mut bytes)?;
+        self.context.queue.write_buffer(&self.uniform, 0, &bytes);
+        Ok(())
+    }
+    fn parameters_into(&self, output: &mut Vec<u8>, count: u32) -> Result<()> {
+        let mut bytes = std::mem::take(output);
+        let result = self.encode_parameters(&mut bytes, count);
+        *output = bytes;
+        result
+    }
+    fn encode_parameters(&self, bytes: &mut Vec<u8>, count: u32) -> Result<()> {
+        bytes.clear();
+        if bytes.capacity() < PARAMETER_BYTES {
             return Err(JobError::new(ErrorCode::LimitExceeded, "GPU parameter upload exceeds its prepaid capacity"));
         }
         for x in [
@@ -1402,27 +1444,27 @@ impl Task {
         let (right, up, back) = camera.basis();
         let perspective = camera.fov > 0.0;
         let eye = back * (camera.distance * if perspective { 1.0 } else { 4.0 });
-        scene::vector(&mut bytes, eye, if perspective { 1.0 } else { 0.0 });
+        scene::vector(bytes, eye, if perspective { 1.0 } else { 0.0 });
         scene::vector(
-            &mut bytes,
+            bytes,
             right * camera.half_height() * (f64::from(self.request.width) / f64::from(self.request.height)),
             self.options.lens.map_or(0.0, |l| l.aperture_radius_mm as f32),
         );
-        scene::vector(&mut bytes, up * camera.half_height(), self.options.lens.map_or(0.0, |l| l.focus_distance_mm as f32));
-        scene::vector(&mut bytes, back, camera.distance as f32);
+        scene::vector(bytes, up * camera.half_height(), self.options.lens.map_or(0.0, |l| l.focus_distance_mm as f32));
+        scene::vector(bytes, back, camera.distance as f32);
         scene::vector(
-            &mut bytes,
+            bytes,
             Vec3::new(f64::from(self.epsilon), f64::from(self.environment), f64::from(self.studio)),
             f32::from(u8::from(self.options.nested_media)),
         );
         let lighting = self.options.lighting.unwrap_or_default();
         scene::vector(
-            &mut bytes,
+            bytes,
             Vec3::new(lighting.environment[0], lighting.environment[1], lighting.environment[2]),
             if self.options.lighting.is_some() || self.request.environment.is_some() { 1.0 } else { 0.0 },
         );
         scene::vector(
-            &mut bytes,
+            bytes,
             Vec3::new(
                 lighting.directional_lights.iter().count() as f64,
                 lighting.punctual_lights.iter().count() as f64,
@@ -1432,22 +1474,22 @@ impl Task {
         );
         for light in lighting.area_lights.iter() {
             let vector = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-            scene::vector(&mut bytes, vector(light.center) - camera.target, light.area() as f32);
-            scene::vector(&mut bytes, vector(light.u), 0.0);
-            scene::vector(&mut bytes, vector(light.v), 0.0);
-            scene::vector(&mut bytes, vector(light.radiance), 0.0);
+            scene::vector(bytes, vector(light.center) - camera.target, light.area() as f32);
+            scene::vector(bytes, vector(light.u), 0.0);
+            scene::vector(bytes, vector(light.v), 0.0);
+            scene::vector(bytes, vector(light.radiance), 0.0);
         }
         bytes.resize(400, 0);
         if let Some(source) = &self.request.environment {
             let info = source.info();
-            scene::vector(&mut bytes, Vec3::new(info.rotation_rad.cos(), info.rotation_rad.sin(), info.intensity), 1.0);
+            scene::vector(bytes, Vec3::new(info.rotation_rad.cos(), info.rotation_rad.sin(), info.intensity), 1.0);
         } else {
-            scene::vector(&mut bytes, Vec3::ZERO, 0.0);
+            scene::vector(bytes, Vec3::ZERO, 0.0);
         }
         if let Some(sun) = lighting.sun {
-            scene::vector(&mut bytes, sun.direction(), sun.angular_radius_rad.cos() as f32);
+            scene::vector(bytes, sun.direction(), sun.angular_radius_rad.cos() as f32);
             let [r, g, b] = sun.radiance;
-            scene::vector(&mut bytes, Vec3::new(r, g, b), (1.0 / sun.solid_angle()) as f32);
+            scene::vector(bytes, Vec3::new(r, g, b), (1.0 / sun.solid_angle()) as f32);
         } else {
             bytes.resize(448, 0);
         }
@@ -1483,9 +1525,9 @@ impl Task {
             let [x, y, z] = light.direction;
             let scale = x.abs().max(y.abs()).max(z.abs());
             let direction = Vec3::new(x / scale, y / scale, z / scale);
-            scene::vector(&mut bytes, direction / direction.len(), light.intensity as f32);
+            scene::vector(bytes, direction / direction.len(), light.intensity as f32);
             let [r, g, b] = light.color;
-            scene::vector(&mut bytes, Vec3::new(r, g, b), 0.0);
+            scene::vector(bytes, Vec3::new(r, g, b), 0.0);
         }
         bytes.resize(PARAMETER_BYTES - PUNCTUAL_PARAMETER_BYTES as usize - 32, 0);
         for light in lighting.punctual_lights.iter() {
@@ -1507,7 +1549,7 @@ impl Task {
         for value in [page.start, page.pixels, clamp, 0] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-        Ok(bytes)
+        Ok(())
     }
     fn current_page(&self) -> Result<&image_pages::FilmPage> {
         let index = self.offset / self.page_layout.max_core_pixels();
@@ -1547,10 +1589,17 @@ impl Task {
             .checked_add(page.pixels)
             .and_then(|end| end.checked_sub(self.offset))
             .ok_or_else(|| gpu("GPU image page work range overflow"))?;
-        let count = self.dispatch_budget.count(remaining);
+        // Optical hard lights keep per-path scratch for the tile in the film binding
+        // (`glass_tile_bytes`): that tile is admitted at MAX_OPTICAL_TILE_PATHS, never MAX_PATHS.
+        let tile_limit = if self.optical_resolve.is_some() { dispatch::MAX_OPTICAL_TILE_PATHS } else { dispatch::MAX_PATHS };
+        let count = self.dispatch_budget.count(remaining).min(tile_limit).min(self.context.warm.max(dispatch::Kind::Path));
         let context = &self.context;
-        let scopes = scopes(&context.device);
-        context.queue.write_buffer(&self.uniform, 0, &self.parameters(count)?);
+        self.write_parameters(count, |_| Ok(()))?;
+        // Resources and pipelines are fixed for the job, so any validation failure of a
+        // dispatch shows on the first tile of a pass. Later tiles skip the error scopes
+        // (three pushes and pops each); an uncaptured error still retires the executor,
+        // which `wait` reports.
+        let scopes = (self.offset == 0).then(|| scopes(&context.device));
         let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path tile") });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path tile"), timestamp_writes: None });
@@ -1565,9 +1614,12 @@ impl Task {
             pass.dispatch_workgroups(count.div_ceil(PATH_WORKGROUP_SIZE), 1, 1);
         }
         let submission = context.queue.submit([encoder.finish()]);
-        checked(scopes)?;
+        if let Some(scopes) = scopes {
+            checked(scopes)?;
+        }
         context.wait(submission, TIMEOUT)?;
         self.dispatch_budget.observe(count, dispatch_started.elapsed());
+        context.warm.remember(dispatch::Kind::Path, &self.dispatch_budget);
         self.cancel.check()?;
         self.offset += count;
         if self.offset == pixels {
