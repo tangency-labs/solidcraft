@@ -3084,6 +3084,17 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     true
 }
 
+/// The Sketch Palette's Done button: what Esc does, repeated until the tool is down, so one press keeps what
+/// was drawn (a Line chain, a spline) and leaves the tool, where Esc takes two in the Line tool.
+pub(crate) fn finish_tool(app: &mut SolveApp) {
+    // Bounded: a tool that keeps itself after Esc must not hang the frame.
+    for _ in 0..4 {
+        if app.tool.is_none() || !cancel_unfinished(app) {
+            break;
+        }
+    }
+}
+
 /// Global keyboard shortcuts (when no text field has focus).
 pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));
