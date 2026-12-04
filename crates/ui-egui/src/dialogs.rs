@@ -6518,6 +6518,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // The edges picked for the feature just applied belong to it: a Tangent Chain toggle must
         // not bring them back into the next one.
         d.picked_edges.clear();
+        // The name typed went to the feature just applied (#18668).
+        d.extra.remove("feature_edit_name");
         d.active = 0;
         d.error = None;
         d.refused = None;
@@ -8343,7 +8345,7 @@ fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String
     match d.editing {
         None => {
             if suggested.as_deref() != Some(name.as_str()) {
-                if !extrude && app.session.doc.features.iter().any(|f| f.name == name) {
+                if !extrude && app.session.doc.features.iter().any(|f| solidcraft_engine::doc::same_feature_name(&f.name, &name)) {
                     return Err(format!("another feature is called `{name}`"));
                 }
                 d.extra.insert("name".into(), json!(name));
@@ -10092,8 +10094,15 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             }
             return Ok(groups
                 .into_iter()
-                .map(|(body, pts)| {
+                .enumerate()
+                .map(|(i, (body, pts))| {
                     let mut p = params.clone();
+                    // One name is for one feature: of several made at once, the first takes it.
+                    if i > 0
+                        && let Some(map) = p.as_object_mut()
+                    {
+                        map.remove("name");
+                    }
                     p["edges"] = Value::Array(pts.into_iter().map(pt).collect());
                     p["body"] = json!(body);
                     (cmd.to_string(), p)
