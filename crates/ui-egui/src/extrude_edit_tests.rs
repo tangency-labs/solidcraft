@@ -2324,14 +2324,9 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
     let top = json!({"faces": [[20, 15, 20]]});
     let edge = json!({"edges": [[20, 0, 20]]});
     let body = json!({"bodies": ["Body1"]});
-    for (command, pick) in [
-        ("solid.fillet", &edge),
-        ("solid.chamfer", &edge),
-        ("solid.shell", &top),
-        ("solid.offset_face", &top),
-        ("solid.hole", &top),
-        ("solid.mirror", &body),
-    ] {
+    for (command, pick) in
+        [("solid.fillet", &edge), ("solid.chamfer", &edge), ("solid.shell", &top), ("solid.offset_face", &top), ("solid.mirror", &body)]
+    {
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
         h.app.run("select.set", pick.clone()).unwrap();
@@ -2342,7 +2337,7 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
             h.app.session.selection = vec![sel.expect("an edge there")];
         }
         // The face tools take the top of the box.
-        if matches!(command, "solid.shell" | "solid.offset_face" | "solid.hole") {
+        if matches!(command, "solid.shell" | "solid.offset_face") {
             h.frames(2);
             let sel = crate::dialogs::face_sel(&h.app.session, [20.0, 15.0, 20.0].into());
             h.app.session.selection = vec![sel.expect("the top face")];
@@ -2373,14 +2368,14 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
 
 /// #18668: a name another feature has is refused as the feature is made, and nothing is made.
 #[test]
-fn a_taken_name_is_refused_for_a_new_hole() {
+fn a_taken_name_is_refused_for_a_new_shell() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
     // Names that differ only in case are the same name.
     let taken = h.app.session.doc.features[0].name.to_lowercase();
-    h.app.start("solid.hole");
+    h.app.start("solid.shell");
     h.frames(4);
-    let d = h.app.dialog.as_mut().expect("the hole window");
+    let d = h.app.dialog.as_mut().expect("the shell window");
     d.extra.insert("feature_edit_name".into(), json!(taken));
     let said = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
     assert!(said.starts_with("another feature is called"), "{said}");

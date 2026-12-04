@@ -5181,7 +5181,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     }
     // A taken name typed for a new or edited feature (an Extrude's here, #18668) is refused by `apply_commands` before any preview runs (#18668), so
     // it is said here; its other refusals (a missing profile) keep their own way of showing.
-    if (matches!(d.kind, Kind::Extrude { .. }) || d.editing.is_none() && dense::names_when_new(&d.kind))
+    if (matches!(d.kind, Kind::Extrude { .. }) || dense::names_when_new(d))
         && d.previews()
         && let Err(error) = apply_commands(app, d)
         && error.starts_with("another feature is called")
@@ -8297,7 +8297,7 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
 fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String>, String> {
     let extrude = matches!(d.kind, Kind::Extrude { .. });
     let key = if extrude { "name" } else { "feature_edit_name" };
-    if !extrude && d.editing.is_none() && !dense::names_when_new(&d.kind) {
+    if !extrude && d.editing.is_none() && !dense::names_when_new(d) {
         return Ok(None);
     }
     let name = d.extra.remove(key).and_then(|v| v.as_str().map(|n| n.trim().to_string())).unwrap_or_default();
@@ -9783,10 +9783,6 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                             params["targets"] = json!([]);
                         }
                     }
-                }
-                // The Name row (#18668): of several features made at once, the first takes it.
-                if let Some(name) = d.extra.get("name").filter(|_| out.is_empty()) {
-                    params["name"] = name.clone();
                 }
                 out.push(("solid.hole".to_string(), params));
             }

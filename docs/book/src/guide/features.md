@@ -45,8 +45,8 @@ dialog opens. Type 20 and press Enter. Everything after it (shell, fillet, hole 
 rebuilds on the taller block. The Extrude window's **Name** row (the first one) shows what the
 feature is called, the name it will get while you make it: type another to name it yourself, or
 change it when editing (the rename is a step of its own to undo; a name another feature has is
-refused). Left blank it keeps the default name. The Fillet, Chamfer, Shell, Offset Face, Hole
-and Mirror windows have a **Name** row while you make the feature too: leave it empty for the
+refused). Left blank it keeps the default name. The Fillet, Chamfer, Shell, Offset Face and
+Mirror windows have a **Name** row while you make the feature too: leave it empty for the
 default. Editing, every feature window has one, and Right-click › Rename (F2) on the timeline
 does the same.
 
