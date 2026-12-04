@@ -1554,7 +1554,7 @@ fn evidence_inactive_sketch_and_rectangle_reference_feedback() {
                 paint(&mut gpu, &mut h, vec![egui::Event::PointerMoved(pointer)]);
                 if state == "rectangle-reference-snap" {
                     assert!(
-                        matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::Vertex { point, .. }) if point.dist(Vec3::new(x,-2.0,0.0)) < 1e-9),
+                        matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::Vertex { point, .. }) if point.distance(Vec3::new(x,-2.0,0.0)) < 1e-9),
                         "the capture follows the actual MID vertex: {:?}",
                         h.app.viewport.hover
                     );
@@ -1636,13 +1636,13 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
     h.step(&json!({"move":[x,y]})).unwrap();
     h.frames(2);
     assert!(
-        matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::Vertex { point, .. }) if point.dist(Vec3::new(0.0,-10.0,0.0)) < 1e-9),
+        matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::Vertex { point, .. }) if point.distance(Vec3::new(0.0,-10.0,0.0)) < 1e-9),
         "the inference has a vertex hover, not an ordinary sketch curve: {:?}",
         h.app.viewport.hover
     );
     assert!(crate::sketch_tools::current_snap_labels().contains(&"Mid"), "the actual selected inference is MID");
     let actual = h.app.tool.as_ref().unwrap().hover.as_ref().unwrap().0;
-    assert!(actual.dist(solidcore_record::Vec2::new(0.0, -10.0)) < 1e-9, "the actual Rectangle point follows the reference middle");
+    assert!(actual.distance(solidcore_record::Vec2::new(0.0, -10.0)) < 1e-9, "the actual Rectangle point follows the reference middle");
     fn ring_at(shapes: &[egui::epaint::ClippedShape], at: egui::Pos2, colour: egui::Color32) -> bool {
         fn walk(shape: &egui::Shape, at: egui::Pos2, colour: egui::Color32) -> bool {
             match shape {
