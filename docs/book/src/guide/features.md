@@ -89,11 +89,22 @@ face), **New Body** when it would be a separate piece, and **Cut** when it goes 
 (Extrude) or lies inside one (Revolve and the Box, Cylinder, Sphere and Torus). The window finds
 out by running the Join on a copy of the design in the background, so its choice is what OK
 makes; it changes only when that check is in, and OK waits for it. An operation you pick stays,
-and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a New Body. Only
-shown bodies take part: with some bodies hidden, the feature names the shown ones as its targets,
-so a hidden body is never joined or cut, and showing it again later changes nothing.
+and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a New Body.
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
+
+**Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
+Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
+those. In Extrude, Revolve, Sweep and Loft it starts with the body the profile is sketched on (or
+whose face it uses) as soon as you pick it, for all three operations. A profile on no body, and
+the other features, leave it empty. Until you pick or remove a body there, the box follows your
+other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
+body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect
+intersects every body, removing any the feature misses, each time the model rebuilds, even hidden
+bodies. Clearing the box (its **×**) chooses that. Editing a feature shows the bodies it stored,
+or All when it stored none. Emboss has no Target Bodies: with some bodies hidden, it names the
+shown ones as its targets, so a hidden body is never embossed, and showing it again later changes
+nothing.
 
 A Join you pick whose material touches none of its target bodies still joins it, to the first
 one as a separate piece, and the feature's warning says so: "`Body1` is now in 2 separate
@@ -137,6 +148,16 @@ existing picks. With the setting off, picks only add profiles.
 **To Object** and **From Object** also take a point that isn't on the model: hover a sketch line
 or an edge and click one of the points that light up, its ends or its middle (a hole's centre
 too), the way Move's points are picked. So an extrude can end where two sketch lines meet.
+
+A Join **To Object** joins the body it runs to only when that body is one of its **Target
+Bodies**. Picking the To Object puts that body in the box, so you can see it. Take it out of the
+box and it stays a separate body that only sets where the extrusion ends, as long as another body
+is still in the box: an empty box is All, which joins every body the extrusion touches, the To
+body too. A hidden body is not put
+in. With **Two Sides**, each side whose extent is To Object puts its own body in the box, and
+each can be taken out on its own. A Join To Object saved by an earlier release joins the bodies it
+runs to whatever its targets say, and keeps doing so until you edit it in the Extrude window,
+which shows those bodies in **Target Bodies** too.
 
 Scripts and MCP can end an extrusion at a construction plane or point, or start it there:
 `to: {plane: "Target"}` (or just the plane's name) and `to: {construct_point: "P1"}`, and the

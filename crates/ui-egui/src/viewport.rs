@@ -88,6 +88,8 @@ pub(crate) struct ViewScenes {
     ss_view: (u64, f64),
     slot: SceneSlot,
     key: u64,
+    key_base: u64,
+    published: std::sync::Mutex<Option<PublishedBlocks>>,
     lod: std::sync::Mutex<crate::display_lod::Lod>,
     lod_view: u64,
     lod_rest: CameraRest,
@@ -109,6 +111,9 @@ pub(crate) struct ViewScenes {
     moving_key: u64,
     body_tris: std::sync::Mutex<std::collections::HashMap<String, crate::gpu::BlockTris>>,
     body_lines: std::sync::Mutex<std::collections::HashMap<String, (u64, std::ops::Range<u32>)>>,
+    edge_placements:
+        std::sync::Mutex<std::collections::HashMap<String, (std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat)>>,
+    instanced_at: std::sync::Mutex<std::sync::Arc<std::collections::HashMap<String, (u32, u32)>>>,
     origin_hidden: std::sync::Mutex<Option<OriginHiddenCache>>,
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
 }
@@ -146,6 +151,8 @@ impl ViewScenes {
         std::mem::swap(&mut self.ss_view, &mut vp.ss_view);
         std::mem::swap(&mut self.slot, &mut vp.slot);
         std::mem::swap(&mut self.key, &mut vp.key);
+        std::mem::swap(&mut self.key_base, &mut vp.key_base);
+        std::mem::swap(&mut self.published, &mut vp.published);
         std::mem::swap(&mut self.lod, &mut vp.lod);
         std::mem::swap(&mut self.lod_view, &mut vp.lod_view);
         std::mem::swap(&mut self.lod_rest, &mut vp.lod_rest);
@@ -167,6 +174,8 @@ impl ViewScenes {
         std::mem::swap(&mut self.moving_key, &mut vp.moving_key);
         std::mem::swap(&mut self.body_tris, &mut vp.body_tris);
         std::mem::swap(&mut self.body_lines, &mut vp.body_lines);
+        std::mem::swap(&mut self.edge_placements, &mut vp.edge_placements);
+        std::mem::swap(&mut self.instanced_at, &mut vp.instanced_at);
         std::mem::swap(&mut self.origin_hidden, &mut vp.origin_hidden);
         std::mem::swap(&mut self.origin_hidden_postponed, &mut vp.origin_hidden_postponed);
     }
@@ -1196,9 +1205,13 @@ fn in_view(proj: &Proj, b: &solidcraft_engine::geom::Aabb3) -> bool {
 }
 
 fn scene_key(app: &SolveApp) -> u64 {
+    scene_key_with_lod(scene_key_base(app), lod_generation(app))
+}
+
+fn scene_key_with_lod(base: u64, lod: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    scene_key_base(app).hash(&mut h);
-    lod_generation(app).hash(&mut h);
+    base.hash(&mut h);
+    lod.hash(&mut h);
     h.finish()
 }
 
@@ -1206,23 +1219,31 @@ fn scene_key(app: &SolveApp) -> u64 {
 /// it was. A scene published for no other change than the refinement's generation patches the
 /// blocks whose bodies' edges changed ([`patch_edge_steps`]) instead of building itself again.
 fn scene_key_base(app: &SolveApp) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     // Not the session revision: selection and view-only commands bump it without changing the
     // model. The document identity catches edits, including appearance-only ones (whose world
     // state may be the same Arc).
-    (std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize).hash(&mut h);
+    let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize;
+    let world = std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize;
+    scene_key_for(app, doc, world, base_scene_key(app))
+}
+
+fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    doc.hash(&mut h);
     app.session.colored_components.hash(&mut h);
-    (std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize).hash(&mut h);
-    base_scene_key(app).hash(&mut h);
-    // Not the levels of detail: those made since are filled into the scene built
-    // ([`publish_levels`]), each rebuild of a large scene costing a frame.
+    world.hash(&mut h);
+    view.hash(&mut h);
     h.finish()
 }
 
 /// Everything the model scene shows but the world, the session's revision and the display
 /// refinement (a drag drawn as a layer keeps the refinement it began with).
 fn base_scene_key(app: &SolveApp) -> u64 {
+    base_scene_key_with_names(app, None)
+}
+
+fn base_scene_key_with_names(app: &SolveApp, previous_names: Option<&std::collections::BTreeMap<&str, &str>>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.ui.visual_style.hash(&mut h);
     app.preferences.vertex_markers.hash(&mut h);
@@ -1238,9 +1259,21 @@ fn base_scene_key(app: &SolveApp) -> u64 {
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);
     }
     app.cam.up.hash(&mut h);
-    app.session.visibility.hidden_bodies.hash(&mut h);
     // What an Isolate hid may be drawn see-through or as edges.
-    (app.preferences.isolate_others, app.session.visibility.before_isolate.as_ref().map(|b| &b.shown_bodies)).hash(&mut h);
+    let hidden = &app.session.visibility.hidden_bodies;
+    let isolated = app.session.visibility.before_isolate.as_ref().map(|b| &b.shown_bodies);
+    if let Some(previous) = previous_names {
+        let name_before = |name: &str| previous.get(name).copied();
+        hidden.iter().map(|name| name_before(name).unwrap_or(name)).collect::<Vec<_>>().hash(&mut h);
+        (
+            app.preferences.isolate_others,
+            isolated.map(|names| names.iter().map(|name| name_before(name).unwrap_or(name)).collect::<std::collections::BTreeSet<_>>()),
+        )
+            .hash(&mut h);
+    } else {
+        hidden.hash(&mut h);
+        (app.preferences.isolate_others, isolated).hash(&mut h);
+    }
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
@@ -3075,6 +3108,103 @@ fn publish_model_scene(app: &mut SolveApp, key: u64) {
     app.viewport.lods_seen = lods;
     app.viewport.scenes_built += 1;
     app.viewport.lod_patch = None;
+}
+
+/// A name-only edit can keep the published scene when the view, placement and drawing inputs
+/// agree. Rekey the names used by highlighting, edge refinement and rigid motion.
+fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
+    let change = app.session.body_name_change()?;
+    let from = app.viewport.scene_world.as_ref()?;
+    if std::sync::Arc::ptr_eq(&from.doc, &app.session.doc)
+        || !drag_layer::free_for_preview(app)
+        || app.session.active_sketch.is_some()
+        || app.dialog.is_some()
+        || !app.preview.effective_replaced().is_empty()
+        || crate::dialogs_motion::preview_doc(app).is_some()
+    {
+        return None;
+    }
+    let world = crate::open_meshing::shown_world(app);
+    let (before, before_world) = change.previous_scene_inputs(&world)?;
+    if !std::sync::Arc::ptr_eq(&before, &from.doc) || before_world.as_ptr() != std::sync::Arc::as_ptr(&from.world) {
+        return None;
+    }
+    let names = &change.placed_names;
+    let previous_names = names.iter().map(|(old, new)| (new.as_str(), old.as_str())).collect();
+    let base_before = scene_key_for(
+        app,
+        std::sync::Arc::as_ptr(&before) as usize,
+        before_world.as_ptr() as usize,
+        base_scene_key_with_names(app, Some(&previous_names)),
+    );
+    let lod = lod_generation(app);
+    let after = &app.session.doc;
+    // A group can still hold the name of a body that has gone. Taking that name can make the
+    // renamed body enter or leave a hidden group without changing the list of hidden folders.
+    let hidden_group_can_change = !app.session.visibility.hidden_folders.is_empty()
+        && [(&before.browser_groups, &change.new), (&after.browser_groups, &change.old)]
+            .into_iter()
+            .any(|(groups, name)| groups.iter().any(|g| g.component == change.component && g.folder == "bodies" && g.has_item(name)));
+    if app.viewport.key_base != base_before
+        || app.viewport.key != scene_key_with_lod(base_before, lod)
+        || hidden_group_can_change
+        || before.appearances.bodies.get(&change.old) != after.appearances.bodies.get(&change.new)
+        || before.resolved_body_material(&change.old) != after.resolved_body_material(&change.new)
+        || before.appearances.faces.iter().chain(&after.appearances.faces).any(|face| face.body == change.old || face.body == change.new)
+        || names.iter().any(|(old, new)| {
+            old.starts_with('\0') || new.starts_with('\0') || before.edgeless_bodies.contains(old) != after.edgeless_bodies.contains(new)
+        })
+    {
+        return None;
+    }
+    {
+        let mut published = app.viewport.published.try_lock().ok()?;
+        let published = published.as_mut()?;
+        let mut blocks = app.viewport.blocks.try_lock().ok()?;
+        let mut tris = app.viewport.body_tris.try_lock().ok()?;
+        let mut lines = app.viewport.body_lines.try_lock().ok()?;
+        let mut edges = app.viewport.edge_placements.try_lock().ok()?;
+        let mut palette = app.viewport.palette.try_lock().ok()?;
+        let mut instances = app.viewport.instanced_at.try_lock().ok()?;
+        let mut last = app.viewport.last_scene.try_lock().ok()?;
+        let mut slot = app.viewport.slot.try_lock().ok()?;
+        let scene = last.as_mut()?;
+        for (old, new) in names {
+            rename_key(&mut tris, old, new);
+            rename_key(&mut lines, old, new);
+            rename_key(&mut edges, old, new);
+            palette.rename_body(old, new);
+        }
+        for draw in published.blocks.iter_mut().flatten() {
+            if let Some(new) = names.get(&draw.name) {
+                draw.name.clone_from(new);
+            }
+        }
+        for range in blocks.values_mut().flat_map(|block| &mut block.ranges) {
+            if let Some(new) = names.get(&range.name) {
+                range.name.clone_from(new);
+            }
+        }
+        if names.keys().any(|old| scene.instance_rows.contains_key(old)) {
+            let rows = std::sync::Arc::make_mut(&mut scene.instance_rows);
+            for (old, new) in names {
+                rename_key(rows, old, new);
+            }
+            *instances = scene.instance_rows.clone();
+            *slot = Some(scene.clone());
+        }
+    }
+    app.viewport.key_base = scene_key_base(app);
+    app.viewport.key = scene_key_with_lod(app.viewport.key_base, lod);
+    app.viewport.hl_key = 0;
+    drag_layer::whole_scene_built(app);
+    Some(())
+}
+
+fn rename_key<T>(map: &mut std::collections::HashMap<String, T>, old: &str, new: &str) {
+    if let Some(value) = map.remove(old) {
+        map.insert(new.to_owned(), value);
+    }
 }
 
 /// Publish a scene whose blocks only the display refinement changed: the bodies whose edge step
@@ -7583,7 +7713,7 @@ fn mesh_tris(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, col: [u8; 4],
 }
 
 /// Each vertex (position, normal) of the triangles of `m` whose face `takes` accepts.
-fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) -> bool, mut vertex: impl FnMut([f32; 3], [f32; 3])) {
+pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) -> bool, mut vertex: impl FnMut([f32; 3], [f32; 3])) {
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         if !takes(*f) {
             continue;
@@ -9887,6 +10017,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
     let CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode } =
         input;
+    // A drag that began on the canvas keeps following the pointer over a panel inside the view
+    // (#25872): `hover` stops at the panel, and hover, picking and highlights keep it. Anywhere
+    // else (the flat pattern, cards, dialogs, outside the view) the drag reads `hover` as before.
+    let pointer = ui.input(|i| i.pointer.interact_pos()).filter(|p| p.is_finite());
+    let over_panel = !flat && pointer.is_some_and(|p| rect.contains(p) && crate::shell::over_panel(app, p));
+    let canvas_drag = resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary);
+    let drag_at = hover.or_else(|| pointer.filter(|_| over_panel && canvas_drag));
     app.viewport.layer = Some(ui.layer_id());
     app.viewport.axes = Some(axes);
     app.viewport.physical_scale = ui.ctx().pixels_per_point();
@@ -10119,6 +10256,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::frame_watch::step(app, "viewport before the model");
     // A drag drawn as a layer keeps the refinements it began with.
     if !layered {
+        let _ = follow_body_rename(app);
         update_refinement(app, ui.ctx(), &proj);
     }
     // Levels of detail being made: keep frames coming to draw them when they are.
@@ -10788,19 +10926,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if crate::sketch3d::dragging()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             crate::sketch3d::drag_to(app, &proj, p);
         }
         if crate::sketch_text_handles::dragging(app)
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             crate::sketch_text_handles::drag_to(app, &proj, p, mods.shift);
         }
         if crate::dim_view::dragging()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(q) = hover.and_then(|p| on_plane(app, p))
+            && let Some(q) = drag_at.and_then(|p| on_plane(app, p))
         {
             crate::dim_view::drag_to(app, q);
         }
@@ -10862,14 +11000,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if let Some((id, depth, grab, offset, mirrored)) = app.viewport.point_drag.clone()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(mut q) = hover.and_then(|p| on_plane(app, p))
+            && let Some(mut q) = drag_at.and_then(|p| on_plane(app, p))
         {
             q = if mirrored { offset - q } else { q + offset };
             let from = grab.map_or(q, |point| if mirrored { offset - point } else { point + offset });
             let with = dragged_with(app, &id);
             let q_raw = q;
             // Snap the dragged point (or the line's ends / curve tangency) near the cursor.
-            let (snap, snap_mm_px) = {
+            // Over a panel the geometry under the pointer is hidden: nothing snaps there, and no
+            // snap found earlier is kept for the release.
+            let (snap, snap_mm_px) = if hover.is_none() {
+                crate::drag_snap::clear();
+                (None, 0.0)
+            } else {
                 let st = crate::open_meshing::shown_world(app);
                 let found = crate::sketch_view::active_sketch(app).and_then(|s| st.sketch(s)).and_then(|ss| {
                     let sk = &ss.sketch;
@@ -10997,12 +11140,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if crate::plane_resize::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             crate::plane_resize::drag_to(&proj, p, mods.shift);
         }
         if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary))
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             if crate::joint_handles::active(app) {
                 // Captured handle motion is handled below, including the release frame.
@@ -11035,7 +11178,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // Pulling a face or profile extrudes it; the release applies.
     if resp.dragged_by(egui::PointerButton::Primary)
-        && let Some(p) = hover
+        && let Some(p) = drag_at
     {
         crate::drag_extrude::to(app, &proj, p);
     }
@@ -11075,7 +11218,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         let origin = ui.input(|i| i.pointer.press_origin());
         if resp.dragged_by(egui::PointerButton::Primary)
-            && let (Some(a), Some(b)) = (origin, hover)
+            && let (Some(a), Some(b)) = (origin, drag_at)
             && rect.contains(a)
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
@@ -11089,8 +11232,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
         // A shell card disables its underlying widgets. The release still ends a
-        // rubber band even when egui no longer sends drag_stopped to the viewport.
-        if !primary_down && !inside {
+        // rubber band even when egui no longer sends drag_stopped to the viewport;
+        // a release over a panel inside the view applies it.
+        if !primary_down && !inside && !(over_panel && resp.drag_stopped()) {
             app.viewport.boxsel = None;
         }
         if resp.drag_stopped()
@@ -14045,16 +14189,16 @@ mod tests {
         }
         // The touch start can arrive in a later frame than the pen's pointer down.
         h.frame_with_input(vec![button(start, true), touch(egui::TouchPhase::Start, start)], source);
-        let mut kept = h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+        let mut kept = h.last_raw_events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count();
         let mut at = start;
         for _ in 0..12 {
             at += egui::vec2(8.0, 3.0);
             h.frame_with_input(vec![egui::Event::PointerMoved(at), touch(egui::TouchPhase::Move, at)], stream(Phase::Move, at));
-            kept += h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+            kept += h.last_raw_events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count();
         }
         h.frame_with_input(vec![button(at, false)], stream(Phase::Up, at));
         h.frame_with_input(vec![button(at, false), egui::Event::PointerGone, touch(egui::TouchPhase::End, at)], PointerFrame::default());
-        kept += h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+        kept += h.last_raw_events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count();
         h.frames(10);
         assert_eq!(h.app.cam, before, "named {named}, Pencil mode {pencil}: the pen never moves the view");
         assert_eq!(kept, 0, "named {named}, Pencil mode {pencil}: no pen touch reaches navigation");
@@ -14128,11 +14272,9 @@ mod tests {
                 vec![button(old, false), egui::Event::PointerGone, touch(end, old), button(start, true), touch(egui::TouchPhase::Start, start)],
                 PointerFrame::default(),
             );
-            h.ctx.input(|i| {
-                assert!(i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } if *pos == start)));
-                assert!(i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, pos, .. } if *pos == start)));
-                assert!(!i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { phase, .. } if *phase == end)));
-            });
+            assert!(h.last_raw_events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } if *pos == start)));
+            assert!(h.last_raw_events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, pos, .. } if *pos == start)));
+            assert!(!h.last_raw_events.iter().any(|e| matches!(e, egui::Event::Touch { phase, .. } if *phase == end)));
             let before = h.app.cam;
             let mut at = start;
             for _ in 0..12 {
