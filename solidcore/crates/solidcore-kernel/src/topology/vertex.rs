@@ -3682,14 +3682,17 @@ mod tests {
             );
             // the box's own line spans only the edge; the planes' intersection line runs on
             // past it, as a boolean's intersection edge does: the edge takes that line,
-            // through the same two points over [0, 1]
+            // through the same two points over [0, 1] of its domain [-2, 3]
             {
                 let rec = b.edge(on_x).unwrap();
                 let c = rec.curve.as_ref().unwrap();
                 let [p0, p1] = [rec.interval.min(), rec.interval.max()]
                     .map(|t| c.evaluate_point(&k, t).unwrap());
+                let mut line = Line::from_points(p0, p1, 3);
+                line.set_analytic_domain(Extent1d::from_min_max(-2.0, 3.0));
+                assert_eq!(line.natural_interval(), Extent1d::from_min_max(-2.0, 3.0));
                 let rec = b.edge_mut(on_x).unwrap();
-                rec.curve = Some(Curve::from(Line::from_points(p0, p1, 3)));
+                rec.curve = Some(Curve::from(line));
                 rec.interval = Extent1d::from_min_max(0.0, 1.0);
             }
             b.vertex_mut(corner).unwrap().point = to;
