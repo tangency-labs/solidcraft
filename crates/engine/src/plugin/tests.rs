@@ -274,7 +274,14 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
                 json!({"plugin":"sample","grant":"fuel","approve":tools::APPROVE}),
             ),
         ] {
-            let failure = PluginFailure { requested_limits: None, plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
+            let failure = PluginFailure {
+                requested_limits: None,
+                fixed_budget: false,
+                plugin: "Sample".into(),
+                file: file.map(String::from),
+                exporting: false,
+                error,
+            };
             let original = failure.text();
             let explained = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure))).to_string();
             assert!(explained.starts_with(&original), "{explained}");
@@ -287,7 +294,14 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
             let unchanged = explain_named(&session, &manifest, "make", error.clone().into());
             assert!(matches!(&unchanged, EngineError::Plugin(actual) if actual == &error));
             assert!(structured_tool_error(&unchanged.to_string()).is_none());
-            let failure = PluginFailure { requested_limits: None, plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
+            let failure = PluginFailure {
+                requested_limits: None,
+                fixed_budget: false,
+                plugin: "Sample".into(),
+                file: file.map(String::from),
+                exporting: false,
+                error,
+            };
             let original = failure.text();
             let unchanged = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure)));
             assert!(matches!(unchanged, EngineError::PluginFailed(_)));
@@ -1323,6 +1337,7 @@ fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
     for allowed in [1, 50, 5000] {
         let failure = PluginFailure {
             requested_limits: None,
+            fixed_budget: false,
             plugin: "Sample".into(),
             file: None,
             exporting: false,
@@ -1342,6 +1357,7 @@ fn limit_stop_advice_identifies_the_budget_that_must_change() {
         for requested in [50, 100, 150] {
             let failure = PluginFailure {
                 requested_limits: Some(json!({(limit): requested})),
+                fixed_budget: false,
                 plugin: "Sample".into(),
                 file: None,
                 exporting: false,
@@ -1360,6 +1376,7 @@ fn limit_stop_advice_identifies_the_budget_that_must_change() {
 fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     let failure = |file: &str, reason: &str| PluginFailure {
         requested_limits: None,
+        fixed_budget: false,
         plugin: "Sample".into(),
         file: Some(file.into()),
         exporting: false,
@@ -1418,6 +1435,7 @@ mod native {
             let package = read_package(&fixture.path()).unwrap();
             let failure = PluginFailure {
                 requested_limits: package.requested_limits,
+                fixed_budget: false,
                 plugin: "Sample".into(),
                 file: None,
                 exporting: false,
@@ -2182,6 +2200,81 @@ mod native {
             assert_eq!(session.camera, camera);
             assert_eq!(session.design_token(), token);
         }
+    }
+
+    #[test]
+    fn a_fixed_budget_entry_that_runs_out_of_fuel_does_not_advise_the_preference() {
+        // A listener and a workspace hook each have a fuel budget of 1,000,000 that no preference or
+        // install approval raises, so the message must not send the user to Max plugin fuel.
+        let fixed = |text: &str, what: &str| {
+            assert!(text.contains("1,000,000"), "{what}: {text}");
+            assert!(text.contains("fixed budget"), "{what}: {text}");
+            assert!(!text.contains("Preferences"), "{what}: {text}");
+            assert!(!text.contains("Max plugin fuel"), "{what}: {text}");
+            assert!(!text.contains("when you install it"), "{what}: {text}");
+        };
+        let f = workspace_fixture_running("document.inspect", "{}", "(loop $forever br $forever)");
+        let mut session = Session::default();
+        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+        fixed(&error.to_string(), "workspace hook");
+
+        let f = Fixture::new("(loop $forever br $forever)");
+        let mut m = manifest();
+        m["capabilities"] = json!(["commands@0.2", "design@0.1"]);
+        m["runtime"]["commands"] = json!([]);
+        m["runtime"]["limits"] = json!({"fuel":200_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
+        m["runtime"]["entries"] = json!([{"name":"refresh","effect":"read","input_schema":{"type":"object"}}]);
+        m["runtime"]["listeners"] = json!([{"entry":"refresh","on":["design.changed"]}]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let mut s = Session::default();
+        f.install(&mut s, json!({}));
+        let token = s.design_token();
+        design_changed(&mut s, Some(token));
+        fixed(&s.plugin_state.listener_failures["sample"], "listener");
+    }
+
+    /// The fuel a workspace hook's stop names depends on what bound its budget: the preference, the
+    /// manifest's own request, or the 1,000,000 cap that neither of them raises.
+    fn workspace_hook_fuel_stop(max_fuel: Option<u64>, request: Option<u64>) -> (crate::EngineError, String) {
+        let f = workspace_fixture_running("document.inspect", "{}", "(loop $forever br $forever)");
+        if let Some(request) = request {
+            let path = f.0.join("sample/plugin.json");
+            let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            m["runtime"]["limits"]["fuel"] = json!(request);
+            std::fs::write(path, m.to_string()).unwrap();
+        }
+        let mut session = Session::default();
+        if let Some(max_fuel) = max_fuel {
+            session.plugin_limits.max_fuel = max_fuel;
+        }
+        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+        let text = error.to_string();
+        (error, text)
+    }
+
+    #[test]
+    fn a_hook_stopped_by_a_lowered_preference_still_advises_raising_it() {
+        let (_, text) = workspace_hook_fuel_stop(Some(500_000), None);
+        assert!(text.contains("all 500,000 fuel"), "{text}");
+        assert!(text.contains("Max plugin fuel"), "{text}");
+        assert!(!text.contains("fixed budget"), "{text}");
+    }
+
+    #[test]
+    fn a_hook_stopped_by_a_small_manifest_request_advises_raising_the_request() {
+        let (_, text) = workspace_hook_fuel_stop(None, Some(200_000));
+        assert!(text.contains("all 200,000 fuel"), "{text}");
+        assert!(text.contains("raise runtime.limits"), "{text}");
+        assert!(!text.contains("fixed budget"), "{text}");
+    }
+
+    #[test]
+    fn a_fixed_budget_fuel_stop_stays_a_plugin_failure() {
+        // Callers and the usage counter tell plugin failures apart by the variant and its host error.
+        let (error, text) = workspace_hook_fuel_stop(None, None);
+        assert!(text.contains("fixed budget"), "{text}");
+        assert!(matches!(error, crate::EngineError::PluginFailed(_)), "{error:?}");
+        assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, allowed: 1_000_000 }) if limit == "fuel"), "{error:?}");
     }
 
     #[test]
@@ -4646,6 +4739,37 @@ mod importers {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn insert_part_routes_an_importer_plugin_file_to_its_importer() {
+        let (mut s, root) = installed("insert-part-linked", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &design());
+        let direct = s.execute("component.insert_design", &json!({"path": file})).unwrap();
+        let params = json!({"path": file, "format": "smp.convert", "options": {}, "name": "Part", "translate": [1, 2, 3]});
+        assert!(crate::cmd::runs_plugin_importer(&s, "file.insert_step", &params));
+        let part = s.execute("file.insert_step", &params).unwrap();
+        assert_eq!(part["bodies"].as_array().map(Vec::len), Some(1));
+        assert_eq!(part["bodies"].as_array().map(Vec::len), direct["bodies"].as_array().map(Vec::len));
+        let component = part["component"].as_u64().unwrap();
+        assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().format, "smp.convert");
+        for extra in [json!({"body_index": 0}), json!({"up": "z"}), json!({"link": false})] {
+            let mut params = json!({"path": file});
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let error = s.execute("file.insert_step", &params).unwrap_err().to_string();
+            assert!(error.contains("importer files"), "{error}");
+        }
+        let error = s.execute("file.insert_step", &json!({"path": root.join("unknown.unclaimed")})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn insert_part_without_an_importer_explains_how_to_install_one() {
+        let mut s = Session::default();
+        let error = s.execute("file.insert_step", &json!({"path": "part.unclaimed"})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        assert!(error.contains("Workshop") && error.contains("Insert Part or Insert Design"), "{error}");
+    }
+
     /// A design's file bytes with a box of the given size: what the fixture hands back.
     fn sized_design(length: f64) -> Vec<u8> {
         let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
@@ -6932,7 +7056,8 @@ fn user_storage_stale_commits_conflict_without_losing_keys_and_can_be_retried() 
         let error = second.commit_transaction().unwrap_err();
         assert_eq!(error, HostError::UserStorageConflict { plugin: "gears".into() });
         assert_eq!(serde_json::to_value(&error).unwrap(), json!({"kind":"user_storage_conflict", "plugin":"gears"}));
-        let message = PluginFailure { requested_limits: None, plugin: "Gears".into(), file: None, exporting: false, error }.text();
+        let message =
+            PluginFailure { requested_limits: None, fixed_budget: false, plugin: "Gears".into(), file: None, exporting: false, error }.text();
         assert!(message.starts_with("Gears:"), "{message}");
         assert!(message.contains("Retry the plugin run"), "{message}");
         assert!(std::sync::Arc::ptr_eq(&original, &second.session.doc));

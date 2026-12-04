@@ -5368,7 +5368,7 @@ fn chords_only_near_each_other_still_meet_their_crossings() {
         track(&view, &line, [0., 1.], 0.),
     ];
     assert!(sag > 4.9 && ((a + out).dist(a) - 1.).abs() < 1e-12);
-    assert_eq!(crossings(&mut tracks, &ctx).unwrap(), 2);
+    assert_eq!(crossings(&mut tracks, &ctx).unwrap().0, 2);
     assert!(
         tracks.iter().all(|t| t.splits.len() == 2),
         "{:?}",
@@ -6871,4 +6871,262 @@ fn placement_grid_matches_linear_scan_on_many_body_scene() {
     }
     let drawing = hidden_lines(&defs, &scene, &view, &opts, &never).unwrap();
     assert!(!drawing.lines.is_empty());
+}
+
+/// A crowded cell of the crossing grid finds its pairs through a finer grid of its own
+/// (SolidCraft #25781): small circles cut into hundreds of chords, some crossing others and some
+/// crossed by long lines, far more chords to a cell than `CROWDED`. The finer grid finds the
+/// crossings that testing every pair of every cell finds, to the bit and in the same order, with
+/// a small part of the tests.
+#[test]
+fn a_crowded_cell_finds_what_testing_every_pair_finds() {
+    let def = prepare(&cuboid([0.; 3], [1.; 3]), &Options::default()).unwrap();
+    let scene = [identity(0, [0.; 3])];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let defs = [def];
+    let ctx = context(&defs, &scene, &view, &Options::default(), &never).unwrap();
+    let tau = std::f64::consts::TAU;
+    let (r, chords) = (0.3, 400usize);
+    // Two circles to a place, the second 0.2 across from the first, so they cross twice.
+    let mut curves: Vec<C3> = (0..36)
+        .flat_map(|k| {
+            let at = Vec3::new((k % 6) as f64 * 10., (k / 6) as f64 * 10., 0.);
+            [at, at + Vec3::new(0.2, 0.05, 0.)]
+        })
+        .map(|o| C3::Arc {
+            o,
+            x: Vec3::new(1., 0., 0.),
+            y: Vec3::new(0., 1., 0.),
+            r: [r, r],
+            range: [0., tau],
+        })
+        .collect();
+    // A line through each row of circles, off their centres.
+    curves.extend((0..6).map(|row| C3::Line {
+        a: Vec3::new(-5., row as f64 * 10. + 0.11, 0.),
+        b: Vec3::new(55., row as f64 * 10. + 0.17, 0.),
+    }));
+    let sag = r * (1. - det::cos(0.5 * tau / chords as f64));
+    let tracks = || -> Vec<Track> {
+        curves
+            .iter()
+            .map(|curve| {
+                let (n, range, sag) = match curve {
+                    C3::Line { .. } => (1, [0., 1.], 0.),
+                    _ => (chords, [0., tau], sag),
+                };
+                Track {
+                    placement: 0,
+                    curve,
+                    range,
+                    source: Source::Edge {
+                        edge: 0,
+                        tangent: false,
+                    },
+                    acc: CurveAccuracy::Analytic,
+                    own: Vec::new(),
+                    bound: 0.,
+                    own_eps: 1e-6,
+                    samples: (0..=n)
+                        .map(|k| range[0] + (range[1] - range[0]) * k as f64 / n as f64)
+                        .map(|t| (t, view.screen(curve.at(t))))
+                        .collect(),
+                    sags: vec![sag; n],
+                    splits: Vec::new(),
+                }
+            })
+            .collect()
+    };
+    let (mut fine, mut every) = (tracks(), tracks());
+    let (found, tests) = crossings_past(&mut fine, &ctx, CROWDED).unwrap();
+    let (found_every, tests_every) = crossings_past(&mut every, &ctx, usize::MAX).unwrap();
+    // Each pair of circles crosses twice and each line crosses the twelve circles of its row
+    // twice: 216 places, some of them at a chord's end and so met by both chords there.
+    assert!(
+        found >= 216 && found == found_every,
+        "{found} {found_every}"
+    );
+    let splits = |tracks: &[Track]| -> Vec<Vec<u64>> {
+        tracks
+            .iter()
+            .map(|t| t.splits.iter().map(|s| s.to_bits()).collect())
+            .collect()
+    };
+    assert_eq!(splits(&fine), splits(&every));
+    assert!(tests * 5 < tests_every, "{tests} of {tests_every}");
+}
+
+/// Chords too long for a crowded cell's finer grid leave it out (SolidCraft #26049): 200 lines
+/// lying on each other across most of one cell would each cover most of its finer cells, so the
+/// cell tests every pair, as it always did, and finds the same. The finer grid's room is bounded
+/// by the chords it holds.
+#[test]
+fn chords_long_for_the_finer_grid_are_tested_as_before() {
+    let def = prepare(&cuboid([0.; 3], [1.; 3]), &Options::default()).unwrap();
+    let scene = [identity(0, [0.; 3])];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let defs = [def];
+    let ctx = context(&defs, &scene, &view, &Options::default(), &never).unwrap();
+    // One line sets the scene's extent, so the others all lie in the grid's first cell.
+    let mut curves = vec![C3::Line {
+        a: Vec3::ZERO,
+        b: Vec3::new(20., 20., 0.),
+    }];
+    curves.extend((0..200).map(|_| C3::Line {
+        a: Vec3::new(0.1, 0.1, 0.),
+        b: Vec3::new(0.9, 0.9, 0.),
+    }));
+    let tracks = || -> Vec<Track> {
+        curves
+            .iter()
+            .map(|curve| Track {
+                placement: 0,
+                curve,
+                range: [0., 1.],
+                source: Source::Edge {
+                    edge: 0,
+                    tangent: false,
+                },
+                acc: CurveAccuracy::Analytic,
+                own: Vec::new(),
+                bound: 0.,
+                own_eps: 1e-6,
+                samples: vec![
+                    (0., view.screen(curve.at(0.))),
+                    (1., view.screen(curve.at(1.))),
+                ],
+                sags: vec![0.],
+                splits: Vec::new(),
+            })
+            .collect()
+    };
+    let (mut fine, mut every) = (tracks(), tracks());
+    let found = crossings_past(&mut fine, &ctx, CROWDED).unwrap();
+    assert_eq!(found, crossings_past(&mut every, &ctx, usize::MAX).unwrap());
+    // Every pair of the 201 lines, once.
+    assert_eq!(found.1, 201 * 200 / 2);
+    let splits = |tracks: &[Track]| -> Vec<Vec<u64>> {
+        tracks
+            .iter()
+            .map(|t| t.splits.iter().map(|s| s.to_bits()).collect())
+            .collect()
+    };
+    assert_eq!(splits(&fine), splits(&every));
+}
+
+/// What the crossing search tests on shapes that crowd its grid (SolidCraft #25781): a plate of
+/// 256 holes seen from the top, where each hole's two rims lie on each other, and 64 pins seen
+/// from the side, eight behind each other. Before a crowded cell had a grid of its own these
+/// tested 8,180,260 and 15,077,952 pairs of chords, for the same crossings.
+#[test]
+fn small_curved_features_do_not_test_every_pair_of_their_chords() {
+    let top = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let side = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    let plate = [prepare(&holed_plate(16, 10., 3., 2.), &Options::default()).unwrap()];
+    let d = hidden_lines(
+        &plate,
+        &[identity(0, [0.; 3])],
+        &top,
+        &Options::default(),
+        &never,
+    )
+    .unwrap();
+    assert_eq!(d.stats.crossings, 1056);
+    assert!(
+        d.stats.crossing_tests < 5_500_000,
+        "{}",
+        d.stats.crossing_tests
+    );
+    let pin = [prepare(&cylinder(1.5, 12.), &Options::default()).unwrap()];
+    let pins: Vec<Placement> = (0..64)
+        .map(|k| identity(0, [(k % 8) as f64 * 10., (k / 8) as f64 * 10., 0.]))
+        .collect();
+    let d = hidden_lines(&pin, &pins, &side, &Options::default(), &never).unwrap();
+    assert_eq!(d.stats.crossings, 5888);
+    assert!(
+        d.stats.crossing_tests < 4_500_000,
+        "{}",
+        d.stats.crossing_tests
+    );
+}
+
+/// A survey, not a check: what the crossing search does on shapes built to crowd its grid, as
+/// counts (bodies, curves, pairs of chords tested, crossings found, pieces) and times. Run it when
+/// changing the search:
+/// `cargo test --release -p solidcore-kernel --lib survey_of_shapes -- --ignored --nocapture`.
+/// The blocks are the control: straight edges, where the tests stay near the crossings.
+#[test]
+#[ignore = "a survey that prints counts, not a check"]
+fn survey_of_shapes_that_crowd_the_crossing_grid() {
+    let iso = View::new(Vec3::new(-1., -1., -1.), Vec3::new(0., 0., 1.)).unwrap();
+    let top = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let side = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    let skew = View::new(Vec3::new(-0.3, 1., -0.2), Vec3::new(0., 0., 1.)).unwrap();
+    let run = |name: &str, defs: &[Prepared], scene: &[Placement], view: &View| {
+        let started = std::time::Instant::now();
+        match hidden_lines(defs, scene, view, &Options::default(), &never) {
+            Ok(d) => println!(
+                "SURVEY {name}: bodies {} tracks {} crossing_tests {} crossings {} pieces {} crossing_ms {:.0} total_ms {:.0}",
+                scene.len(), d.stats.tracks, d.stats.crossing_tests, d.stats.crossings, d.stats.pieces, d.stats.phase_ms[1], started.elapsed().as_secs_f64() * 1000.
+            ),
+            Err(e) => println!("SURVEY {name}: {e}"),
+        }
+    };
+    let grid = |n: usize, pitch: f64| -> Vec<Placement> {
+        (0..n * n)
+            .map(|k| identity(0, [(k % n) as f64 * pitch, (k / n) as f64 * pitch, 0.]))
+            .collect()
+    };
+    for n in [8usize, 16, 32, 64] {
+        let plate = [prepare(&holed_plate(n, 10., 3., 2.), &Options::default()).unwrap()];
+        run(
+            &format!("perforated plate {n}x{n}, top"),
+            &plate,
+            &[identity(0, [0.; 3])],
+            &top,
+        );
+        run(
+            &format!("perforated plate {n}x{n}, iso"),
+            &plate,
+            &[identity(0, [0.; 3])],
+            &iso,
+        );
+    }
+    for n in [8usize, 16, 32] {
+        let pin = [prepare(&cylinder(1.5, 12.), &Options::default()).unwrap()];
+        run(&format!("pins {n}x{n}, iso"), &pin, &grid(n, 10.), &iso);
+        run(&format!("pins {n}x{n}, side"), &pin, &grid(n, 10.), &side);
+        run(&format!("pins {n}x{n}, skew"), &pin, &grid(n, 10.), &skew);
+        let ball = [prepare(&sphere(2.), &Options::default()).unwrap()];
+        run(&format!("balls {n}x{n}, skew"), &ball, &grid(n, 10.), &skew);
+        let block = [prepare(&cuboid([0.; 3], [4., 4., 4.]), &Options::default()).unwrap()];
+        run(
+            &format!("blocks {n}x{n}, skew (lines only)"),
+            &block,
+            &grid(n, 10.),
+            &skew,
+        );
+    }
+    for n in [50usize, 200, 800] {
+        let ring = [prepare(&torus(10., 0.4), &Options::default()).unwrap()];
+        let stack: Vec<Placement> = (0..n)
+            .map(|k| identity(0, [0., 0., k as f64 * 1.0]))
+            .collect();
+        run(
+            &format!("stack of {n} rings, along the axis"),
+            &ring,
+            &stack,
+            &top,
+        );
+        run(&format!("stack of {n} rings, side"), &ring, &stack, &side);
+        run(&format!("stack of {n} rings, skew"), &ring, &stack, &skew);
+        let washer = [prepare(&cylinder(6., 0.5), &Options::default()).unwrap()];
+        run(
+            &format!("stack of {n} discs, along the axis"),
+            &washer,
+            &stack,
+            &top,
+        );
+        run(&format!("stack of {n} discs, skew"), &washer, &stack, &skew);
+    }
 }
