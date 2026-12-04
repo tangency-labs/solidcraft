@@ -1821,6 +1821,40 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     } else {
         orbit_camera_styled(app, dx, dy, free_style);
     }
+    let pivot = if around_cursor {
+        match app.preferences.orbit_around {
+            crate::prefs::OrbitAround::Origin => Some(Vec3::ZERO),
+            _ => app.viewport.orbit_pivot,
+        }
+    } else {
+        None
+    };
+    snap_orbit_with_pivot(app, displayed, previous_free, snap, free_style, pivot);
+}
+
+/// Orbit drag for the custom Navigation Cube: rotates about `Origin` when configured, otherwise
+/// about the model's visible center (`kept_view_middle`) so the object turns in place (#26176).
+pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, snap: bool) {
+    let free_style = app.preferences.free_orbit;
+    let displayed = app.cam;
+    let previous_free = app.viewport.orbit_free.take();
+    if let Some(free) = previous_free {
+        app.cam = free;
+    }
+    let (pivot, kept) = match app.preferences.orbit_around {
+        crate::prefs::OrbitAround::Origin => (Some(Vec3::ZERO), (Some(Vec3::ZERO), None)),
+        crate::prefs::OrbitAround::ViewCentre | crate::prefs::OrbitAround::Cursor => {
+            let (p, chosen_at) = kept_view_middle(app, rect, app.viewport.orbit_pivot_at.map(|s| (app.viewport.orbit_pivot, s)));
+            (p, (p, chosen_at))
+        }
+    };
+    (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
+    app.viewport.orbit_mark = orbit_mark(app, pivot);
+    apply_orbit_with_pivot(app, rect, dx, dy, pivot, free_style);
+    snap_orbit_with_pivot(app, displayed, previous_free, snap, free_style, pivot);
+}
+
+fn snap_orbit_with_pivot(app: &mut SolveApp, displayed: Camera, previous_free: Option<Camera>, snap: bool, free_style: bool, pivot: Option<Vec3>) {
     let free = app.cam;
     app.viewport.orbit_free = Some(free);
     if !snap {
@@ -1841,16 +1875,6 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     if free_style {
         target = snapped_quarter_roll(target, free);
     }
-    // The cursor, origin and view-centre pivots stay still. The axis gizmo uses the origin when selected;
-    // otherwise it orbits about the camera target, see `axis_view`.
-    let pivot = if around_cursor {
-        match app.preferences.orbit_around {
-            crate::prefs::OrbitAround::Origin => Some(Vec3::ZERO),
-            _ => app.viewport.orbit_pivot,
-        }
-    } else {
-        None
-    };
     app.cam = target;
     if let Some(p) = pivot {
         app.cam.place(p, displayed.frame_coords(p));
@@ -1902,6 +1926,10 @@ fn orbit_styled(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, press: O
     let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), press.unwrap_or(rect.center()));
     (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
     app.viewport.orbit_mark = orbit_mark(app, pivot);
+    apply_orbit_with_pivot(app, rect, dx, dy, pivot, free_style);
+}
+
+fn apply_orbit_with_pivot(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, pivot: Option<Vec3>, free_style: bool) {
     if free_style {
         app.viewport.orbit_from = None;
         match pivot {

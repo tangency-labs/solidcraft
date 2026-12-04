@@ -5,7 +5,23 @@ use crate::icons::navigation::{arrow, curved_arrow};
 pub(super) const SIZE: f32 = 112.0;
 // Paint and picking use the same original coordinate space, scaled as a group.
 pub(super) const DESIGN_SIZE: f32 = 164.0;
-pub(super) fn navigate(app: &mut SolveApp, action: Option<&str>, dir: Option<Vec3>) {
+/// Orbit pivot for the custom Navigation Cube: the world origin when Orbit around is Origin,
+/// else the model's visible center (`view_middle`) or bounding-box center so turns don't wobble
+/// around an off-center layout framing target (#26176).
+pub(super) fn custom_pivot(app: &SolveApp) -> Option<Vec3> {
+    if app.preferences.orbit_around == crate::prefs::OrbitAround::Origin {
+        return Some(Vec3::ZERO);
+    }
+    if let Some(rect) = app.viewport.rect
+        && let Some(p) = crate::navigation::view_middle(app, rect)
+    {
+        return Some(p);
+    }
+    let bounds = crate::viewport::view_bounds(app);
+    (!bounds.is_empty() && bounds.min.is_finite() && bounds.max.is_finite()).then(|| bounds.center())
+}
+
+pub(super) fn navigate(app: &mut SolveApp, action: Option<&str>, dir: Option<Vec3>, pivot: Option<Vec3>) {
     // Same as arrow-key steps (#8912): turn from where a glide in flight is going, so rapid
     // clicks add full turns instead of restarting from a mid-animation camera.
     let from = app.cam_anim.map_or(app.cam, |a| a.to);
@@ -19,6 +35,8 @@ pub(super) fn navigate(app: &mut SolveApp, action: Option<&str>, dir: Option<Vec
     // Preferences › Navigation: a view chosen on the navigator also frames the whole model (#10091).
     if app.preferences.navigator_fit {
         params["fit"] = json!(true);
+    } else if let Some(p) = pivot {
+        params["pivot"] = json!([p.x, p.y, p.z]);
     }
     let _ = app.run("view.navigate", params);
 }
@@ -35,7 +53,7 @@ fn control(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect, action: &str, to
             // that; a `view.navigate` turn only knows the iso view, so the custom navigator's Home
             // button ignored a Home view the person had set (#25913).
             "home" => app.animate_view("home"),
-            _ => navigate(app, Some(action), None),
+            _ => navigate(app, Some(action), None, custom_pivot(app)),
         }
     }
     // The control takes the right-click from the viewport under it: open the gizmo's menu.

@@ -205,7 +205,7 @@ CommandSpec::new("view.navigate", "Navigate View", crate::checked!("view.navigat
     .doc_only()
     .contract(&NAVIGATE_CONTRACT)
     .output(output_schema_for::<NavigateResult>)
-    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|home|fit, degrees?: 0..180 (how far left|right|up|down turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z], factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
+    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|home|fit, degrees?: 0..180 (how far left|right|up|down turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
 CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.normal_to", normal_to))
         .icon("camera")
         .noundo()
@@ -672,6 +672,9 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
         return continuous(cam, p);
     }
     let mut fit = framed;
+    let pivot = p.get("pivot").map(|_| req_vec3(cmd, p, "pivot")).transpose()?;
+    let keep = pivot.map(|pt| (pt, cam.frame_coords(pt)));
+    let mut is_turn = true;
     if let Some(value) = p.get("direction") {
         let dir = direction3(value)
             .filter(|v| v.is_finite() && v.len() <= 2.0)
@@ -731,10 +734,17 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             Some("home") => {
                 cam.set_view(StandardView::Iso);
                 fit = true;
+                is_turn = false;
             }
-            Some("fit") => fit = true,
+            Some("fit") => {
+                fit = true;
+                is_turn = false;
+            }
             _ => return Err(bad(cmd, "unknown navigation action")),
         }
+    }
+    if is_turn && let Some((pt, coords)) = keep {
+        cam.place(pt, coords);
     }
     typed_reply(cmd, NavigateResult { camera: cam, fit, continuous: None, param_warnings: Vec::new() })
 }
@@ -1373,6 +1383,33 @@ mod tests {
                 assert!(s.undo.is_empty());
             }
         }
+    }
+
+    /// #26176: passing `pivot` to a turn action or `direction` keeps that pivot at the same
+    /// camera-frame coordinates (and screen pixel) instead of orbiting around an off-center target.
+    #[test]
+    fn turns_and_directions_preserve_pivot_in_camera_frame() {
+        let mut s = Session::default();
+        let pivot = Vec3::new(20.0, 10.0, 5.0);
+        // Simulate Home after panel framing: target is offset from the model center.
+        let cam = Camera { yaw: 0.785, pitch: 0.615, target: Vec3::new(15.0, 6.4, 6.4), distance: 60.0, fov: 0.6, ..Default::default() };
+        let coords = cam.frame_coords(pivot);
+        for params in [
+            json!({"camera": cam, "action": "left", "pivot": pivot}),
+            json!({"camera": cam, "action": "up", "pivot": pivot}),
+            json!({"camera": cam, "action": "left", "degrees": 15.0, "pivot": pivot}),
+            json!({"camera": cam, "action": "clockwise", "pivot": pivot}),
+            json!({"camera": cam, "action": "turn_around", "pivot": pivot}),
+            json!({"camera": cam, "direction": [0, 1, 0], "pivot": pivot}),
+        ] {
+            let res = s.execute("view.navigate", &params).unwrap();
+            let to: Camera = serde_json::from_value(res["camera"].clone()).unwrap();
+            assert!(to.frame_coords(pivot).dist(coords) < 1e-8, "{params}: {:?} vs {:?}", to.frame_coords(pivot), coords);
+            let (ax, ay, _) = cam.to_screen(pivot, 800.0, 600.0, 200.0).unwrap();
+            let (bx, by, _) = to.to_screen(pivot, 800.0, 600.0, 200.0).unwrap();
+            assert!((ax - bx).abs() < 1e-6 && (ay - by).abs() < 1e-6, "{params}: ({ax},{ay}) -> ({bx},{by})");
+        }
+        assert!(s.execute("view.navigate", &json!({"camera": cam, "action": "left", "pivot": [1, 2]})).is_err());
     }
 
     #[test]

@@ -333,7 +333,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     }
     crate::scenario::publish_rect("axis_view:outer", outer);
     let (c, radius, scale) = disc(app, rect);
-    let orbiting = axis_view_orbit(app, ui, rect);
+    let orbiting = axis_view_orbit(app, ui, rect, true);
     let active = orbiting || ui.rect_contains_pointer(outer);
     let t = Tokens::get().navigator(active);
     crate::scenario::publish_count("navigator:active", f64::from(u8::from(active)));
@@ -416,7 +416,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
         if ui.input(|i| i.pointer.primary_clicked())
             && let Some(normal) = shape.face_normal(tri)
         {
-            navigator_controls::navigate(app, None, Some(app.cam.to_frame(normal)));
+            navigator_controls::navigate(app, None, Some(app.cam.to_frame(normal)), navigator_controls::custom_pivot(app));
         }
     }
     if shown.arrows {
@@ -627,5 +627,74 @@ mod tests {
         h.frames(2);
         assert!(crate::scenario::handle_at("axis_view:z").is_some());
         assert_eq!(crate::scenario::count_of("body_gizmo:faces"), None);
+    }
+
+    /// #26176: Home leaves `cam.target` offset from the model center so the model sits in the free
+    /// viewport beside the Browser. Clicking the custom Navigation Cube's arrows, roll arrows, and
+    /// faces must pivot around the model's center (keeping it steady on screen) rather than the
+    /// off-center camera target.
+    #[test]
+    fn custom_navigator_turns_and_face_clicks_orbit_around_model_center_without_wobble() {
+        let mut h = boxed();
+        h.app.ui.show_browser = true;
+        h.settle();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        let rect = h.app.viewport.rect.unwrap();
+        let center = crate::viewport::view_bounds(&h.app).center();
+        assert!(h.app.cam.target.dist(center) > 1.0, "Home offsets cam.target from box center");
+        let screen_pos = |h: &crate::scenario::Harness, p: Vec3| crate::viewport::projection(&h.app, rect).to_screen(p).unwrap();
+        let before = screen_pos(&h, center);
+
+        for control_id in ["navigator:control:left", "navigator:control:left", "navigator:control:up", "navigator:control:clockwise"] {
+            let p = crate::scenario::handle_at(control_id).unwrap();
+            h.call("ui.click", json!({"x": p.x, "y": p.y}));
+            h.frames(2);
+            let after = screen_pos(&h, center);
+            assert!(after.distance(before) < 1.0, "{control_id}: center drifted from {before:?} to {after:?}");
+        }
+
+        // Clicking a face on the custom cube also pivots around the model's center.
+        let face_pt = (0..6_u32).find_map(|f| crate::scenario::handle_at(&format!("body_gizmo:face:{f}")));
+        let face_pt = face_pt.expect("a visible face on the custom cube");
+        h.call("ui.click", json!({"x": face_pt.x, "y": face_pt.y}));
+        h.frames(2);
+        let after_face = screen_pos(&h, center);
+        assert!(after_face.distance(before) < 1.0, "face click drifted from {before:?} to {after_face:?}");
+    }
+
+    /// #26176: Dragging on the custom Navigation Cube orbits around the model's center by default
+    /// (and around the origin when `Orbit around` is `Origin`), keeping the pivot fixed on screen.
+    #[test]
+    fn custom_navigator_drag_orbits_around_model_center_and_respects_origin() {
+        let mut h = boxed();
+        h.app.ui.show_browser = true;
+        h.settle();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        let rect = h.app.viewport.rect.unwrap();
+        let center = crate::viewport::view_bounds(&h.app).center();
+        let screen_pos = |h: &crate::scenario::Harness, p: Vec3| crate::viewport::projection(&h.app, rect).to_screen(p).unwrap();
+        let before = screen_pos(&h, center);
+        let c = crate::scenario::rect_of("axis_view:outer").unwrap().center();
+        let cam_before = h.app.cam;
+        h.call("ui.drag", json!({"x0": c.x, "y0": c.y, "x1": c.x + 36.0, "y1": c.y + 18.0, "steps": 8}));
+        assert!(h.app.cam.back().dist(cam_before.back()) > 1e-2, "drag orbited the view");
+        let after = screen_pos(&h, center);
+        assert!(after.distance(before) < 1.0, "drag drifted center from {before:?} to {after:?}");
+
+        // With Orbit around = Origin, both dragging and arrow clicks keep the origin still.
+        h.app.preferences.orbit_around = crate::prefs::OrbitAround::Origin;
+        let origin_before = screen_pos(&h, Vec3::ZERO);
+        h.call("ui.drag", json!({"x0": c.x, "y0": c.y, "x1": c.x - 30.0, "y1": c.y + 12.0, "steps": 8}));
+        let origin_after = screen_pos(&h, Vec3::ZERO);
+        assert!(origin_after.distance(origin_before) < 1.0, "origin drifted on drag: {origin_before:?} -> {origin_after:?}");
+        let left = crate::scenario::handle_at("navigator:control:left").unwrap();
+        h.call("ui.click", json!({"x": left.x, "y": left.y}));
+        h.frames(2);
+        let origin_after_arrow = screen_pos(&h, Vec3::ZERO);
+        assert!(origin_after_arrow.distance(origin_before) < 1.0, "origin drifted on arrow: {origin_before:?} -> {origin_after_arrow:?}");
     }
 }
