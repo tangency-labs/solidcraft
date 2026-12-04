@@ -13,5 +13,14 @@
   },
   "ko": {
     "prefs.units_of_new_designs_note": "열린 디자인도 이 단위로 바뀝니다. 새 디자인은 이 단위로 시작합니다."
+  },
+  "ar": {
+    "prefs.units_of_new_designs_note": "يغيّر التصميم المفتوح أيضًا. تبدأ التصاميم الجديدة بهذه الوحدة."
+  },
+  "he": {
+    "prefs.units_of_new_designs_note": "משנה גם את התכן הפתוח. תכן חדש מתחיל ביחידה זו."
+  },
+  "vi": {
+    "prefs.units_of_new_designs_note": "Cũng đổi đơn vị của thiết kế đang mở. Thiết kế mới bắt đầu với đơn vị này."
   }
 }
