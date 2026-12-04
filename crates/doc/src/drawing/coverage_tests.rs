@@ -33,7 +33,14 @@ fn face(name: &str) -> ModelFace {
 }
 
 fn corner(edges: &[&str]) -> ModelPoint {
-    ModelPoint { body: "Body1".into(), origin_feature: 1, edges: edges.iter().map(|e| e.to_string()).collect(), centre: false, path: Vec::new() }
+    ModelPoint {
+        body: "Body1".into(),
+        origin_feature: 1,
+        edges: edges.iter().map(|e| e.to_string()).collect(),
+        centre: false,
+        end_of_first: false,
+        path: Vec::new(),
+    }
 }
 
 /// The feature an edge, a face or a corner by these names covers.

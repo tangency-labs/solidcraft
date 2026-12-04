@@ -1160,7 +1160,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 secondary_boxes.push(SecondaryCanvasBox {
                     field: SecondaryCanvasField::PatternSpacing2,
                     ids: (egui::Id::unique("sc_canvas_area_spacing2"), egui::Id::unique("sc_canvas_value_spacing2")),
-                    label: "Spacing 2",
+                    label: "ui.pattern_pitch_2",
                     at: (ts.map_or(bs + vec2(30.0, 82.0), |ts| ts + vec2(14.0, -30.0)), egui::Align2::LEFT_TOP),
                     select_all: *spacing2 != before,
                 });
@@ -1685,9 +1685,10 @@ pub(crate) fn boxes_shown(ctx: &egui::Context) -> bool {
 
 /// Whether the command's value box takes the keyboard this frame: as the window opens, and after
 /// a pick. Without boxes in the view, it is left for the command window's value field (#9479).
-/// Only the window that shows the command has value boxes (see [`ToolWindow`]).
+/// Only the window that shows the command has value boxes (see [`ToolWindow`]). A required pick
+/// still missing keeps the keyboard from every value box (#25925).
 fn take_focus(ctx: &egui::Context, d: &mut Dialog) -> bool {
-    boxes_shown(ctx) && TOOL_WINDOW.get() && std::mem::take(&mut d.focus)
+    boxes_shown(ctx) && TOOL_WINDOW.get() && !d.awaits_required_pick() && std::mem::take(&mut d.focus)
 }
 
 thread_local! {

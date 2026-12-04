@@ -1101,8 +1101,28 @@ pub(crate) fn export(app: &mut SolveApp, ext: &str) {
     match ext {
         // MJCF is saved as the usual `.xml`, which alone does not name the format.
         "mjcf" => export_as(app, "xml", Some("mjcf")),
+        "sdf" => export_sdf_folder(app),
         _ => export_as(app, ext, None),
     }
+}
+
+/// SDF: a Gazebo model is a folder, so the dialog offers the model's name with no `.sdf` ending,
+/// and the name given is the folder made, with `model.sdf`, `model.config`, `meshes/` and
+/// `textures/` in it. The format is named, as the path has no extension to name it.
+fn export_sdf_folder(app: &mut SolveApp) {
+    let body = crate::export_name::first_body(app);
+    let name = crate::export_name::offered(app, body.as_deref(), &app.session.doc.name);
+    app.pick_save(&name, &[], move |app, path| {
+        let Some(path) = path else { return };
+        // A refused export says why on the status line (`run` reports nothing by itself).
+        match app.run("file.export", json!({"path": path, "format": "sdf"})) {
+            Ok(result) => {
+                let folder = result.get("path").and_then(Value::as_str).map_or_else(|| path.clone(), str::to_string);
+                exported(app, &folder, &result);
+            }
+            Err(e) => app.set_status(e, true),
+        }
+    });
 }
 
 /// Each format's own export command, started from its key, command search or the File menu,
@@ -1165,8 +1185,10 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
-        if let Ok(result) = app.run("file.export", params) {
-            exported(app, &path, &result);
+        // A refused export says why on the status line (`run` reports nothing by itself).
+        match app.run("file.export", params) {
+            Ok(result) => exported(app, &path, &result),
+            Err(e) => app.set_status(e, true),
         }
     });
 }
@@ -3185,11 +3207,6 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
         return;
     }
-    // A quick chord can press and release all modifiers in one frame. Dispatch each key
-    // with its own modifiers, not the final frame state (an unbound Ctrl+Shift+A is not A).
-    // AltGr+T on Windows is Ctrl+Alt+T, not T (#23867).
-    let keys: Vec<_> =
-        ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).map(|c| (c.key, c.repeat, c.modifiers)).collect());
     // A theme pasted on the Interface page is a theme, not copied components (#8226).
     crate::prefs::take_theme_paste(app, ctx);
     // Home hides the design: only New, Open and Preferences work there.
@@ -3201,14 +3218,27 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app);
     let shown = design_shown(app) && !drawing;
     let drawing_history = drawing && design_shown(app) && app.session.open_drawing.is_some();
-    if shown {
-        crate::edit_clipboard::handle(app, ctx);
+    let clipboard_resets = if shown {
+        crate::edit_clipboard::handle(app, ctx)
     } else {
         crate::edit_clipboard::flush(app, ctx);
-    }
+        Vec::new()
+    };
+    let mut next_reset = 0usize;
+    // A quick chord can press and release all modifiers in one frame. Dispatch each key
+    // with its own modifiers, not the final frame state (an unbound Ctrl+Shift+A is not A).
+    // AltGr+T on Windows is Ctrl+Alt+T, not T (#23867). Read after clipboard handlers drop
+    // their own events so `drop_shortcut_text` indices stay aligned with `i.events`.
+    let keys: Vec<_> =
+        ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).map(|c| (c.key, c.repeat, c.modifiers)).collect());
     // The keys that ran a command: the character each one typed is dropped below.
     let mut ran = Vec::new();
+    let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
+        while clipboard_resets.get(next_reset) == Some(&index) {
+            app.last_escape = None;
+            next_reset += 1;
+        }
         use egui::Key;
         if crate::forms_prototype::shortcut(app, ctx, k, mods) {
             continue;
@@ -3456,6 +3486,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 crate::keymap::press(app, &key, repeat);
             }
         }
+    }
+    if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
+        app.last_escape = None;
     }
     drop_shortcut_text(ctx, &ran);
 }
@@ -3769,6 +3802,42 @@ mod header_report_tests {
         assert_eq!(offered.borrow().last().cloned(), Some(("Bracket.xml".to_string(), vec!["xml".to_string()])));
         let xml = std::fs::read_to_string(h.dir.join("Bracket.xml")).unwrap();
         assert!(xml.contains("<mujoco"), "an MJCF model is written: {xml}");
+    }
+
+    /// File › Export SDF Model… offers the model's name with no `.sdf` ending and no file type:
+    /// the name given is the model's folder, with `model.sdf` and `model.config` in it and the
+    /// meshes in its `meshes/` folder.
+    #[test]
+    fn file_menu_exports_sdf_as_a_model_folder_of_the_name_given() {
+        let mut h = crate::scenario::Harness::new();
+        let offered = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Vec<String>)>::new()));
+        let (seen, dir) = (offered.clone(), h.dir.clone());
+        h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+            seen.borrow_mut().push((name.to_string(), extensions.iter().map(|e| e.to_string()).collect()));
+            Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
+        }));
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        h.app.session.doc_mut().name = "Bracket".into();
+        run_file_row(&mut h.app, "file.export_sdf");
+        h.frames(3);
+        h.settle();
+        assert_eq!(offered.borrow().last().cloned(), Some(("Bracket".to_string(), Vec::new())));
+        let folder = h.dir.join("Bracket");
+        let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
+        assert!(sdf.contains("<model name=\"Bracket\">") && sdf.contains("<uri>meshes/"), "{sdf}");
+        assert!(folder.join("model.config").is_file());
+        assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL");
+        assert!(!h.dir.join("Bracket.sdf").exists() && !folder.join("textures").exists(), "no images, no textures folder");
+
+        // A refused export says why on the status line: a regular file where the folder goes.
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, b"x").unwrap();
+        run_file_row(&mut h.app, "file.export_sdf");
+        h.frames(3);
+        h.settle();
+        let (line, _, error) = h.app.status.clone().expect("a status line");
+        assert!(error && line.contains("is a file"), "{line}");
+        assert_eq!(std::fs::read(&folder).unwrap(), b"x", "nothing written over it");
     }
 
     /// What an exporter leaves out is said on the status line, and each warning stays in Messages
