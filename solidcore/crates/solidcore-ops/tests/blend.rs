@@ -37,6 +37,7 @@ use solidcore::topology::{edge, loopuse};
 use solidcore::{EdgeId, FaceId, Point2, Vec3};
 use solidcore_record::brep::Brep as Record;
 
+use solidcore_ops::blend::fillet_two_distances;
 use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner, SweepFrame};
 use solidcore_ops::{
     blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, edge_faces_along,
@@ -14708,6 +14709,103 @@ fn a_rail_past_the_end_of_its_side_edge_at_a_vertex_of_four_edges_is_refused_in_
     );
 }
 
+/// A disc of radius 25 and height 10, its top rim chamfered 1 and, with `both`, its bottom rim
+/// too, split along its diameter in the plane y = 0: the half with y >= 0. The disc's cylinder
+/// and the rim chamfers' cones start their turn at +X, so the split edge at x = 25 lies on
+/// their seams. Each straight edge where the split face meets the cylinder ends on the cones,
+/// 1 wide.
+fn split_disc_rim_chamfered(both: bool) -> Body {
+    let r = 25.0;
+    let circle = [Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    let b = extrude(
+        &circle,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let mut rims = vec![[0.0, r, 10.0]];
+    if both {
+        rims.push([0.0, r, 0.0]);
+    }
+    for rim in rims {
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[edge_at(&b, rim)],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+    }
+    // the part behind the plane y = 0 (its normal x cross z = -y points out of what is kept)
+    let tool = solidcore_ops::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-100.0, 100.0], [-100.0, 100.0]],
+    };
+    solidcore_ops::split::split_body(&b, &tool)
+        .unwrap()
+        .unwrap()
+        .0
+}
+
+/// #26203: a chamfer or round on either straight edge of a rim-chamfered disc split in half,
+/// on the edge at x = -25 and on the one at x = 25 that lies on the cylinder's and the cones'
+/// seams. Wider than the rim chamfers' cones, the blend runs past the cones' edges at its ends
+/// onto the top and bottom faces: its wedge, run on through the cones, is cut off by the
+/// cones' surfaces continued and takes off what the body holds of it. A cone end face is cut
+/// as a planar one is, rather than refused as larger than its faces allow at the largest size
+/// whose rail ends on the cone (0.98). Narrower, the blend ends on the cones, across their
+/// seams at x = 25. Both blends roll on the plane and the cylinder at the edge: the spine at
+/// `d` from both, the rails its feet; a chamfer cuts the chord between them, a round the arc
+/// about it. What each takes off, slice by slice through the cones, is the closed form below,
+/// the same on both edges.
+#[test]
+fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
+    all_fixes();
+    for x in [-25.0, 25.0] {
+        for (both, kind, d, removed) in [
+            (false, Blend::Chamfer, 0.4, 0.750_734_155_6),
+            (true, Blend::Chamfer, 0.4, 0.679_610_555_9),
+            (false, Blend::Chamfer, 0.5, 1.185_465_532_9),
+            (false, Blend::Chamfer, 2.0, 22.110_017_334_1),
+            (true, Blend::Chamfer, 2.0, 21.190_304_232_3),
+            (true, Blend::Round, 0.4, 0.288_027_579_4),
+            (false, Blend::Round, 0.5, 0.504_564_681_1),
+            (false, Blend::Round, 2.0, 9.243_631_012_4),
+            (true, Blend::Round, 2.0, 8.690_545_619_9),
+        ] {
+            let at = format!("{kind:?} {d} on x = {x} (both rims {both})");
+            let b = split_disc_rim_chamfered(both);
+            let before = volume(&b);
+            let e = edge_at(&b, [x, 0.0, 4.5]);
+            blend(&b, kind, &[e], &[d], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
+            b.check_solid().unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+            let took = before - volume(&b);
+            assert!(
+                (took - removed).abs() < 1e-8,
+                "{at}: took off {took}, not {removed}"
+            );
+        }
+    }
+}
+
 /// Per-edge turn overrides ([`solidcore_ops::blend_with_turns`]):
 ///
 /// 1. On a clean 90° L-block (`30 x 30 x 10` less a `15 x 15 x 10` notch at `x > 15, y > 15`,
@@ -15180,4 +15278,76 @@ fn blend_with_turns_preserves_per_corner_turn_by_group() {
         ),
         Err(Error::Argument)
     ));
+}
+
+/// The conic at a right wedge is a quarter ellipse with the setbacks as its
+/// semiaxes. Its complement in their rectangle is the removed section.
+#[test]
+fn two_distance_fillet_of_a_block_keeps_both_setbacks() {
+    all_fixes();
+    let original = make_box([0.0; 3], [21.0, 13.0, 9.0]).unwrap();
+    let edge = edge_at(&original, [21.0, 6.5, 9.0]);
+    for (flip, [top, side]) in [(false, [5.0, 2.0]), (true, [2.0, 5.0]), (false, [3.0, 3.0])] {
+        let body = original.copy().unwrap();
+        let distances = if flip { [side, top] } else { [top, side] };
+        fillet_two_distances(&body, &[edge], distances, flip).unwrap();
+        let area = 21.0 * 9.0 - top * side * (1.0 - PI / 4.0);
+        let volume = 13.0 * area;
+        let got_volume = body.volume(1e-10).unwrap();
+        eprintln!("block setbacks {distances:?}, flip {flip}: volume {got_volume:.9} mm³");
+        assert!(
+            (got_volume - volume).abs() < 1e-4,
+            "{got_volume} vs {volume}"
+        );
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        edge_at(&body, [21.0 - top, 6.5, 9.0]);
+        edge_at(&body, [21.0, 6.5, 9.0 - side]);
+        let (_, order) = body.to_record().unwrap();
+        let sections: Vec<f64> = body
+            .planar_face_areas(&order)
+            .unwrap()
+            .into_iter()
+            .filter_map(|([_, ny, _], a)| (ny.abs() > 0.999).then_some(a))
+            .collect();
+        assert_eq!(sections.len(), 2);
+        for got_area in sections {
+            eprintln!("block end section: {got_area:.9} mm²");
+            assert!((got_area - area).abs() < 1e-5, "{got_area} vs {area}");
+        }
+        if top == side {
+            let chord = original.copy().unwrap();
+            blend(
+                &chord,
+                Blend::Chord,
+                &[edge],
+                &[top * std::f64::consts::SQRT_2],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            assert!((chord.volume(1e-10).unwrap() - got_volume).abs() < 1e-4);
+        }
+    }
+    assert!(fillet_two_distances(&original, &[edge], [5.0, 10.0], false).is_err());
+    assert!((original.volume(1e-10).unwrap() - 21.0 * 13.0 * 9.0).abs() < 1e-9);
+}
+
+/// The removed meridian has area ab(1 - π/4) and first moment about the rim
+/// a²b(5/6 - π/4), from integrating its height b(1 - sqrt(1 - ((x-a)/a)²)).
+#[test]
+fn two_distance_fillet_of_a_cylinder_rim_revolves_the_conic() {
+    all_fixes();
+    let (radius, height, a, b) = (11.0, 17.0, 4.0, 2.0);
+    let body = make_cylinder([0.0; 3], radius, height).unwrap();
+    let edge = edge_at(&body, [0.0, radius, height]);
+    fillet_two_distances(&body, &[edge], [a, b], false).unwrap();
+    let area = a * b * (1.0 - PI / 4.0);
+    let moment = a * a * b * (5.0 / 6.0 - PI / 4.0);
+    let volume = PI * radius * radius * height - 2.0 * PI * (radius * area - moment);
+    let got = body.volume(1e-10).unwrap();
+    eprintln!("cylinder rim: volume {got:.9} mm³");
+    assert!((got - volume).abs() < 1e-4, "{got} vs {volume}");
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    edge_at(&body, [0.0, radius - a, height]);
+    edge_at(&body, [0.0, radius, height - b]);
 }

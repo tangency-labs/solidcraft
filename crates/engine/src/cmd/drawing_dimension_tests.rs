@@ -830,35 +830,44 @@ fn a_set_edit_is_counted_before_any_target_is_looked_up() {
 }
 
 /// A hole whose rims are two half circles each, with no seam edge in the file
-/// (`tests/step-regressions/block_hole_two_half_arc_rims.step`). Import gives the wall a seam at
-/// x = 35, so the rim vertex there has three edges; the one at x = 25 has only its two half circles,
-/// which meet at both vertices, so their names alone find two corners. Picked as a point, the vertex
-/// at 25 is saved with the end its first edge runs to, and both read as they are: 25 and 35 from the
-/// block's left side. A corner that its edges find alone (the vertex at 35, the block's corner)
-/// saves no end.
+/// (`tests/step-regressions/block_hole_two_half_arc_rims.step`, and `..._reversed.step`, whose top
+/// rim runs the other way round so that both its halves start at x = 25). Import gives the wall a
+/// seam at x = 35, so the rim vertex there has three edges; the one at x = 25 has only its two half
+/// circles, which meet at both vertices, so their names alone find two corners. Picked as a point,
+/// the vertex at 25 is saved with which end of its first edge it is, whichever way the edges run,
+/// and both read as they are: 25 and 35 from the block's left side. A corner that its edges find
+/// alone (the vertex at 35, the block's corner) saves no end.
 #[test]
 fn a_corner_where_two_half_circles_meet_at_both_ends_reads_the_end_picked() {
-    let dir = std::env::temp_dir().join(format!("solidcraft-half-arcs-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let step = dir.join("block.step");
-    std::fs::write(&step, include_str!("../../../../tests/step-regressions/block_hole_two_half_arc_rims.step")).unwrap();
-    let mut s = Session::default();
-    let ins = run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
-    let import = ins["feature"].as_u64().unwrap();
-    s.model.result(import).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    let (mut s, view) = drawn_from_the_front(s);
-    let set = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [[25, 20, 20], [35, 20, 20]], "direction": "horizontal"}}));
-    let texts: Vec<&str> = set["members"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str()).collect();
-    assert_eq!((set["status"].as_str(), texts), (Some("ok"), vec!["25.00", "35.00"]), "{set}");
-    let ordinate = &set["record"]["kind"]["ordinate"];
-    let (near, far) = (&ordinate["targets"][0], &ordinate["targets"][1]);
-    let edges = |t: &Value| t["edges"].as_array().map_or(0, Vec::len);
-    assert_eq!((edges(near), near["end_of_first"].as_bool()), (2, Some(true)), "{set}");
-    assert_eq!((edges(far), far.get("end_of_first")), (3, None), "{set}");
-    assert!(ordinate["origin"].get("end_of_first").is_none(), "{set}");
-    let again = run(&mut s, INSPECT, json!({"dimension": set["dimension"]}));
-    assert_eq!(again["status"].as_str(), Some("ok"), "{again}");
+    let files = [
+        ("forward", include_str!("../../../../tests/step-regressions/block_hole_two_half_arc_rims.step")),
+        ("reversed", include_str!("../../../../tests/step-regressions/block_hole_two_half_arc_rims_reversed.step")),
+    ];
+    for (which, text) in files {
+        let dir = std::env::temp_dir().join(format!("solidcraft-half-arcs-{which}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = dir.join("block.step");
+        std::fs::write(&step, text).unwrap();
+        let mut s = Session::default();
+        let ins = run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
+        let import = ins["feature"].as_u64().unwrap();
+        s.model.result(import).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut s, view) = drawn_from_the_front(s);
+        let set = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [[25, 20, 20], [35, 20, 20]], "direction": "horizontal"}}));
+        let texts: Vec<&str> = set["members"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str()).collect();
+        assert_eq!((set["status"].as_str(), texts), (Some("ok"), vec!["25.00", "35.00"]), "{which}: {set}");
+        let ordinate = &set["record"]["kind"]["ordinate"];
+        let (near, far) = (&ordinate["targets"][0], &ordinate["targets"][1]);
+        let edges = |t: &Value| t["edges"].as_array().map_or(0, Vec::len);
+        let end = near["end_of_first"].as_str();
+        assert_eq!(edges(near), 2, "{which}: {set}");
+        assert!(matches!(end, Some("start" | "end")), "{which}: {set}");
+        assert_eq!((edges(far), far.get("end_of_first")), (3, None), "{which}: {set}");
+        assert!(ordinate["origin"].get("end_of_first").is_none(), "{which}: {set}");
+        let again = run(&mut s, INSPECT, json!({"dimension": set["dimension"]}));
+        assert_eq!(again["status"].as_str(), Some("ok"), "{which}: {again}");
+    }
 }
 
 /// A block whose top-back-right vertex is written 0.0005 mm off the corner (40, 30, 20) on each axis
@@ -1999,7 +2008,7 @@ fn each_slot_reaches_its_own_reference() {
         origin_feature: 1,
         edges: vec![format!("corner {name}")],
         centre: false,
-        end_of_first: false,
+        end_of_first: None,
         path: Vec::new(),
     };
     let face = |name: &str| ModelFace { body: "Box".into(), origin_feature: 1, name: format!("face {name}"), path: Vec::new() };
