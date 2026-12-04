@@ -31,6 +31,21 @@
       "whole_render_started": true
     }
   },
+  "ground_perimeter_hd": {
+    "authored_lights": 11,
+    "body_count": 701,
+    "completed": true,
+    "decoded_png": true,
+    "dimensions": [
+      1280,
+      720
+    ],
+    "finite_linear_exr": true,
+    "renderer": "RX 9070 XT, private compatibility setup",
+    "samples": 16,
+    "seconds": 68.064,
+    "wider_camera": true
+  },
   "telemetry": {
     "deterministic_regeneration": true,
     "frames": 344,

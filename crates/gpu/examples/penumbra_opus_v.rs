@@ -607,8 +607,12 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     assert!(rows.iter().all(|(id, row)| new_rows.get(id) == Some(row)));
     assert_eq!(new_rows.len(), rows.len() + extra_names.len());
     let mut setup = source_setup["setup"].clone();
-    let camera_z = if ground_route(v) { 150. } else { 310. };
-    setup["camera"] = serde_json::to_value(camera_overview(Vec3::new(-90., 22., camera_z)))?;
+    let camera_z = if ground_route(v) { 130. } else { 310. };
+    let mut overview = camera_overview(Vec3::new(-90., 22., camera_z));
+    if ground_route(v) {
+        overview.fov = 0.61;
+    }
+    setup["camera"] = serde_json::to_value(overview)?;
     setup["width"] = 3840.into();
     setup["height"] = 2160.into();
     setup["job"]["options"]["samples"] = 24.into();

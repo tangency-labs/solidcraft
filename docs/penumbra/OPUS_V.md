@@ -95,3 +95,8 @@ finite raw EXR. It uses the same separate M2 and optical-contact trial
 options as the earlier overhead compatibility passes. The previously
 attempted 4K overhead view reached the render stage but failed the strict
 optical trajectory check. That run does not qualify the new perimeter.
+
+The wider ground-route overview subsequently completed on Radeon at
+1280×720 and 16 samples per pixel. The visible front turn fits entirely in
+frame. PNG and raw Float32 EXR were both checked. The updated camera is
+used for the perimeter; the historical overhead camera is unchanged.
