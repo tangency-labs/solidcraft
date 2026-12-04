@@ -987,6 +987,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         frame: None,
         owners: Some(Arc::new(owners)),
         why: None,
+        chord_mm: None,
     };
     let (_, states, ..) = assemble(&record, Projection::Third, &labels(&record), &[], &[], [(7, Vec2::new(150.0, 150.0), &drawn)].into_iter())
         .unwrap()
@@ -2417,6 +2418,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             frame: None,
             owners: None,
             why: None,
+            chord_mm: None,
         }
     };
     for title_block in [None, Some(solidcraft_geom::title_block::default_block())] {
@@ -2803,6 +2805,7 @@ fn a_views_box_is_what_it_draws() {
             frame: None,
             owners: None,
             why: None,
+            chord_mm: None,
         };
         let (_, _, objects, _, _, _) =
             assemble(&record, Projection::Third, &labels(&record), &[], &[], [(7, centre, &drawn)].into_iter()).unwrap().finish().unwrap();
@@ -3053,6 +3056,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             owners: None,
             why: None,
             hatches: Vec::new(),
+            chord_mm: None,
         },
     )
 }
@@ -3392,6 +3396,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         frame: Some(ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
         owners: None,
         why: None,
+        chord_mm: None,
     };
     let mut assembly =
         assemble(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
@@ -3443,6 +3448,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         frame: Some(frame),
         owners: None,
         why: None,
+        chord_mm: None,
     };
     let text = |id, text: &str, more: usize| {
         let style = solidcraft_sketch::TextStyle::default();
@@ -6569,7 +6575,17 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
     let record = d.sheets.iter().find(|record| record.id == sheet).unwrap();
     let frame = ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let group = Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() }));
-    let view = Drawn { group, status: Status::Drawn, stats: None, boundary: None, frame: Some(frame), owners: None, why: None, hatches: Vec::new() };
+    let view = Drawn {
+        group,
+        status: Status::Drawn,
+        stats: None,
+        boundary: None,
+        frame: Some(frame),
+        owners: None,
+        why: None,
+        hatches: Vec::new(),
+        chord_mm: None,
+    };
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.5, pattern: None };
     let style = solidcraft_sketch::TextStyle::default();
     let (runs, _) = solidcraft_sketch::paper_text("A", None, "", Vec2::ZERO, 3.5, 0.0, &style).unwrap().unwrap();
@@ -6738,6 +6754,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         frame: None,
         owners: None,
         why: None,
+        chord_mm: None,
     };
     let sketches = [
         DrawnSketch { group: Some(group(101, ObjectKind::Sketch, 10)), status: SketchStatus::Drawn, view: None },
@@ -8819,4 +8836,117 @@ fn cross_bore_svg_number(s: &str) -> Option<(f64, &str)> {
         }
     }
     s[..i].parse().ok().map(|n| (n, &s[i..]))
+}
+
+/// Over-sampled polyline runs (such as 720-segment torus silhouettes or collinear spline chords)
+/// simplify to within `chord_mm` while keeping endpoints exact, non-line segments untouched, and
+/// closed loops valid under `Scene::validate` (Part of #860).
+#[test]
+fn simplify_view_group_compacts_dense_polylines_within_chord() {
+    use std::f64::consts::FRAC_PI_2;
+    let r = 0.4;
+    let n = 720usize;
+    let arc_pts: Vec<Vec2> = (0..=n)
+        .map(|i| {
+            let a = FRAC_PI_2 * i as f64 / n as f64;
+            Vec2::new(100.0 + r * a.cos(), 100.0 + r * a.sin())
+        })
+        .collect();
+    let arc_path: Vec<Seg2> = arc_pts.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
+    let collinear_path: Vec<Seg2> = (0..32).map(|i| Seg2::Line { a: Vec2::new(i as f64, 10.0), b: Vec2::new((i + 1) as f64, 10.0) }).collect();
+    let group = Group {
+        object: 42,
+        kind: ObjectKind::View,
+        items: vec![
+            Item::Stroke { path: arc_path, closed: false, width_mm: 0.5, pattern: None },
+            Item::Stroke { path: collinear_path, closed: false, width_mm: 0.5, pattern: None },
+        ],
+    };
+    assert_eq!(group.records(), 1 + 2 + 720 + 32);
+    let compact = simplify_view_group(&group, CHORD_MM);
+    assert_eq!(compact.items.len(), 2);
+    let Item::Stroke { path: ref compact_arc, .. } = compact.items[0] else { panic!("expected stroke") };
+    let Item::Stroke { path: ref compact_col, .. } = compact.items[1] else { panic!("expected stroke") };
+    assert!(compact_arc.len() <= 12, "quarter circle of r=0.4 mm should simplify sharply: got {}", compact_arc.len());
+    assert_eq!(compact_arc.first().unwrap().start(), arc_pts[0]);
+    assert_eq!(compact_arc.last().unwrap().end(), arc_pts[n]);
+    for &p in &arc_pts {
+        let d = compact_arc
+            .iter()
+            .map(|seg| match *seg {
+                Seg2::Line { a, b } => point_to_segment_dist(p, a, b),
+                _ => f64::INFINITY,
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(d <= CHORD_MM + 1e-12, "deviation {d} > {CHORD_MM}");
+    }
+    assert_eq!(compact_col.len(), 1);
+    assert_eq!((compact_col[0].start(), compact_col[0].end()), (Vec2::new(0.0, 10.0), Vec2::new(32.0, 10.0)));
+    Scene::new(Vec2::new(420.0, 297.0), vec![compact]).validate().unwrap();
+}
+
+/// Multi-view sheets whose combined views exceed `MAX_RECORDS` compact their drawn views'
+/// over-sampled polylines to `chord_mm` so all views fit, while sheets already under
+/// `MAX_RECORDS` are left byte-for-byte untouched (Part of #860).
+#[test]
+fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
+    let (s, sheet, _) = front_and_top();
+    let d = s.drawing("test").unwrap().clone();
+    let record = Sheet { title_block: None, ..(**d.sheets.iter().find(|x| x.id == sheet).unwrap()).clone() };
+    let make_view = |id: u64, segs: usize| {
+        let path: Vec<Seg2> =
+            (0..segs).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
+        let group = Group { object: id, kind: ObjectKind::View, items: vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }] };
+        Drawn {
+            group: Some(Arc::new(group)),
+            status: Status::Drawn,
+            stats: None,
+            boundary: None,
+            frame: None,
+            owners: None,
+            why: None,
+            hatches: Vec::new(),
+            chord_mm: Some(CHORD_MM),
+        }
+    };
+    let centre = Vec2::new(150.0, 150.0);
+    // Under MAX_RECORDS: untouched.
+    let small = [make_view(1, 500), make_view(2, 500)];
+    let (scene_small, states_small, ..) =
+        assemble(&record, Projection::Third, &labels(&record), &[], &[], small.iter().enumerate().map(|(i, v)| (i as u64 + 1, centre, v)))
+            .unwrap()
+            .finish()
+            .unwrap();
+    assert_eq!(states_small.iter().map(|v| v.status.name()).collect::<Vec<_>>(), ["drawn", "drawn"]);
+    let view_segs_small: usize = scene_small
+        .groups
+        .iter()
+        .filter(|g| g.kind == ObjectKind::View)
+        .flat_map(|g| &g.items)
+        .map(|it| match it {
+            Item::Stroke { path, .. } => path.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(view_segs_small, 1000);
+
+    // Over MAX_RECORDS (60k + 60k > 100k): both views compact to 1 segment each and draw cleanly.
+    let big = [make_view(1, 60_000), make_view(2, 60_000)];
+    let (scene_big, states_big, ..) =
+        assemble(&record, Projection::Third, &labels(&record), &[], &[], big.iter().enumerate().map(|(i, v)| (i as u64 + 1, centre, v)))
+            .unwrap()
+            .finish()
+            .unwrap();
+    assert_eq!(states_big.iter().map(|v| v.status.name()).collect::<Vec<_>>(), ["drawn", "drawn"]);
+    let view_segs_big: usize = scene_big
+        .groups
+        .iter()
+        .filter(|g| g.kind == ObjectKind::View)
+        .flat_map(|g| &g.items)
+        .map(|it| match it {
+            Item::Stroke { path, .. } => path.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(view_segs_big, 2);
 }

@@ -976,6 +976,10 @@ struct Drawn {
     why: Option<String>,
     /// A section view's hatching ([`ViewState::hatches`]).
     hatches: Vec<HatchState>,
+    /// Paper chord tolerance (`mm`) used to draw this view's curves, when drawn from model lines.
+    /// Used only if the view or its sheet exceeds [`MAX_RECORDS`] to simplify dense polyline runs
+    /// to the same paper chord bound used for analytic conics.
+    chord_mm: Option<f64>,
 }
 
 /// What drew each item of a view's group: for a stroke, the body (its index among `bodies`) and what
@@ -1114,7 +1118,17 @@ fn draw(
         (Some(state), Some(uncut)) => Some(format!("{state}; {uncut}")),
         (state, uncut) => state.or(uncut),
     };
-    let none = |status| Drawn { group: None, status, stats: None, boundary, frame: None, owners: None, why: why.clone(), hatches: Vec::new() };
+    let none = |status| Drawn {
+        group: None,
+        status,
+        stats: None,
+        boundary,
+        frame: None,
+        owners: None,
+        why: why.clone(),
+        hatches: Vec::new(),
+        chord_mm: None,
+    };
     let styles = Styles::from(&view.view);
     let not_drawable = crate::drawing_view::not_cut_yet(view).or_else(|| crate::drawing_view::not_detailed_yet(view));
     if let Some(why) = not_drawable.or_else(|| crate::drawing_view::not_drawable_apart(view)) {
@@ -1199,6 +1213,9 @@ fn draw(
                 })
                 .collect();
             if group.records() > MAX_RECORDS {
+                group = simplify_view_group(&group, request.chord_mm);
+            }
+            if group.records() > MAX_RECORDS {
                 return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
             }
             let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items }));
@@ -1211,10 +1228,147 @@ fn draw(
                 owners,
                 why: says,
                 hatches,
+                chord_mm: Some(request.chord_mm),
             }
         }
         Err(e) => none(Status::Failed(reason(e))),
     }
+}
+
+/// Simplifies contiguous `Seg2::Line` runs inside a view group's strokes to within `chord_mm`
+/// on paper using iterative Ramer-Douglas-Peucker, preserving exact endpoints, non-line segments,
+/// closed loops, and item indices (so `Owners` stays aligned).
+fn simplify_view_group(group: &Group, chord_mm: f64) -> Group {
+    if !(chord_mm.is_finite() && chord_mm > 0.0) {
+        return group.clone();
+    }
+    let items = group
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Stroke { path, closed, width_mm, pattern } => {
+                Item::Stroke { path: simplify_stroke_path(path, chord_mm), closed: *closed, width_mm: *width_mm, pattern: pattern.clone() }
+            }
+            other => other.clone(),
+        })
+        .collect();
+    Group { object: group.object, kind: group.kind, items }
+}
+
+/// Simplifies each maximal contiguous run of connected `Seg2::Line` segments in `path` within
+/// `tol` mm, leaving all other segment kinds untouched.
+fn simplify_stroke_path(path: &[Seg2], tol: f64) -> Vec<Seg2> {
+    if path.len() < 2 {
+        return path.to_vec();
+    }
+    let mut out = Vec::with_capacity(path.len());
+    let mut run: Vec<Vec2> = Vec::new();
+    let flush = |run: &mut Vec<Vec2>, out: &mut Vec<Seg2>| {
+        if run.len() >= 2 {
+            let kept = simplify_line_run(run, tol);
+            for w in kept.windows(2) {
+                if let [a, b] = *w {
+                    out.push(Seg2::Line { a, b });
+                }
+            }
+        }
+        run.clear();
+    };
+    for &seg in path {
+        if let Seg2::Line { a, b } = seg {
+            if let Some(&last) = run.last() {
+                if last.dist(a) <= solidcraft_geom::EPS {
+                    run.push(b);
+                } else {
+                    flush(&mut run, &mut out);
+                    run.push(a);
+                    run.push(b);
+                }
+            } else {
+                run.push(a);
+                run.push(b);
+            }
+        } else {
+            flush(&mut run, &mut out);
+            out.push(seg);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// Iterative Ramer-Douglas-Peucker simplification of a polyline `pts` within `tol` mm.
+/// Always keeps exact first and last points; closed loops split at their farthest vertex so they
+/// never collapse to a single point.
+fn simplify_line_run(pts: &[Vec2], tol: f64) -> Vec<Vec2> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let last = pts.len() - 1;
+    let mut keep = vec![false; pts.len()];
+    if let Some(slot) = keep.first_mut() {
+        *slot = true;
+    }
+    if let Some(slot) = keep.get_mut(last) {
+        *slot = true;
+    }
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    // If start and end meet (a closed loop), split at the farthest vertex first so both halves
+    // simplify cleanly and a tiny loop keeps at least two non-degenerate segments.
+    let closed_loop = pts.first().zip(pts.get(last)).is_some_and(|(a, b)| a.dist(*b) <= solidcraft_geom::EPS);
+    if closed_loop && pts.len() >= 4 {
+        let Some(&start) = pts.first() else { return pts.to_vec() };
+        let mut best_i = 1usize;
+        let mut best_d = -1.0f64;
+        for (i, &p) in pts.iter().enumerate().take(last).skip(1) {
+            let d = start.dist(p);
+            if d > best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        if let Some(slot) = keep.get_mut(best_i) {
+            *slot = true;
+        }
+        stack.push((0, best_i));
+        stack.push((best_i, last));
+    } else {
+        stack.push((0, last));
+    }
+    while let Some((lo, hi)) = stack.pop() {
+        if hi <= lo + 1 {
+            continue;
+        }
+        let (Some(&a), Some(&b)) = (pts.get(lo), pts.get(hi)) else { continue };
+        let mut best_i = lo;
+        let mut best_d = -1.0f64;
+        for (i, &p) in pts.iter().enumerate().take(hi).skip(lo + 1) {
+            let d = point_to_segment_dist(p, a, b);
+            if d > best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        if best_d > tol && best_i > lo && best_i < hi {
+            if let Some(slot) = keep.get_mut(best_i) {
+                *slot = true;
+            }
+            stack.push((lo, best_i));
+            stack.push((best_i, hi));
+        }
+    }
+    pts.iter().zip(keep).filter_map(|(&p, k)| k.then_some(p)).collect()
+}
+
+/// Perpendicular distance from `p` to the finite segment `a..b`.
+fn point_to_segment_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ab = b - a;
+    let len2 = ab.len2();
+    if len2 <= 0.0 {
+        return p.dist(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.dist(a + ab * t)
 }
 
 /// A wall on the cutting plane can merge with the surrounding cut face. Draw its lost
@@ -1315,7 +1469,8 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
     let flat = crate::drawing_view::flat(s, of, view.rotation, CMD);
     let placing = crate::drawing_view::flat_measured(&flat);
     let boundary = crate::drawing_view::placed(view, placing, Vec2::ZERO, CMD).ok().map(|placed| placed.boundary);
-    let none = |status| Drawn { group: None, status, stats: None, boundary, frame: None, owners: None, why: None, hatches: Vec::new() };
+    let none =
+        |status| Drawn { group: None, status, stats: None, boundary, frame: None, owners: None, why: None, hatches: Vec::new(), chord_mm: None };
     if let Some(why) = crate::drawing_view::not_drawable_flat(view) {
         return none(Status::Failed(why.into()));
     }
@@ -1340,6 +1495,7 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
         owners: None,
         why: None,
         hatches: Vec::new(),
+        chord_mm: Some(CHORD_MM),
     }
 }
 
@@ -2181,11 +2337,26 @@ fn assemble<D: Borrow<Drawn>>(
         gap_obstacles: Default::default(),
         gap_checks: 0,
     };
+    let views: Vec<(u64, Vec2, D)> = views.collect();
+    // Only when the sheet's views would exceed `MAX_RECORDS` do we decimate over-sampled polyline
+    // runs (such as 720-segment torus silhouettes or collinear spline chords) to each view's paper
+    // chord tolerance. Sheets that already fit within `MAX_RECORDS` stay byte-for-byte identical.
+    let total_records =
+        views.iter().filter_map(|(_, _, d)| d.borrow().group.as_ref().map(|g| g.records())).fold(assembly.records, usize::saturating_add);
+    let compact_sheet = total_records > MAX_RECORDS;
     for (view, centre, drawn) in views {
         let drawn: &Drawn = drawn.borrow();
         let mut status = drawn.status.clone();
         let mut lines = None;
         if let Some(group) = &drawn.group {
+            let compacted;
+            let group = match drawn.chord_mm.filter(|_| compact_sheet) {
+                Some(chord_mm) => {
+                    compacted = simplify_view_group(group, chord_mm);
+                    &compacted
+                }
+                None => group.as_ref(),
+            };
             match assembly.add(group, &[], centre, DrawnFor::View) {
                 Ok(bounds) => {
                     lines = Some(bounds);
