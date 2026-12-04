@@ -1098,6 +1098,22 @@ a subassembly whose components come from a linked design.
 - **Don't use:** sub-assembly, nested assembly.
 - **Elsewhere:** sub-assembly.
 - **For translators:** one word, without a hyphen.
+
+### suppressed constraint
+
+A constraint that stays in the sketch with its value but is left out of every solve, so the
+geometry it governed can move freely until it is unsuppressed.
+
+A constraint held by a group, a driven dimension, a pattern or offset constraint cannot be
+suppressed. The sketch's Constraints list shows each constraint with a toggle for this.
+
+- **In SolidCraft:** `sketch.suppress`, `sketch.constraint_list`, and the `suppressed` key of a
+  constraint in the design file.
+- **Don't use:** disabled constraint, deleted constraint.
+- **Elsewhere:** suppress, deactivate.
+- **For translators:** the constraint is kept, not removed; use the same word as for a suppressed
+  feature.
+
 ### surface texture indication
 
 A drawing requirement for the small-scale shape of a manufactured surface, expressed by

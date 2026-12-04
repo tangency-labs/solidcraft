@@ -390,6 +390,7 @@ mod sketch3d_frame_ui_tests;
 mod sketch_attachment_ui;
 #[cfg(test)]
 mod sketch_attachment_ui_tests;
+mod sketch_constraint_list;
 mod sketch_construction;
 mod sketch_cursor_readout;
 pub mod sketch_dims;
