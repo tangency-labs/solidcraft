@@ -602,6 +602,8 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
     let depth_eps = view.depth_eps(eps);
     let global = AtomicUsize::new(WORK.max(segment_count.saturating_mul(WORK_PER_SEGMENT)));
     let output = AtomicUsize::new(0);
+    let hidden_pieces = AtomicUsize::new(0);
+    let too_many = || Refused::Pieces { most: MAX_LINES, hidden: hidden_pieces.load(Ordering::Relaxed) };
     let chunks = projected.iter().flat_map(|p| p.segments.chunks(128)).collect::<Vec<_>>();
     let progress = Stage::new("dxf_occlusion", segment_count);
     let results = parallel(&chunks, |chunk| {
@@ -630,7 +632,10 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
                 let (p, q) = (xy(a + (b - a) * lo), xy(a + (b - a) * hi));
                 if p.dist(q) > eps && (hidden || !is_hidden) {
                     if !claim(&output, 1, MAX_LINES) {
-                        return Err(Refused::Work);
+                        return Err(too_many());
+                    }
+                    if is_hidden {
+                        hidden_pieces.fetch_add(1, Ordering::Relaxed);
                     }
                     let depth = a.z + (b.z - a.z) * (lo + hi) / 2.;
                     lines.push(Line { a: p, b: q, hidden: is_hidden, owner, covered: false, depth });
@@ -706,7 +711,10 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
                     path.points.push(q);
                 } else {
                     if !claim(&output, 1, MAX_LINES) {
-                        return Err(Refused::Work);
+                        return Err(too_many());
+                    }
+                    if hidden {
+                        hidden_pieces.fetch_add(1, Ordering::Relaxed);
                     }
                     paths.push(Path { points: vec![p, q], closed: false, hidden });
                 }
