@@ -879,6 +879,7 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
 /// take finished results. Called once per frame.
 pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     crate::control_joint_drive::expire(app);
+    crate::dialogs_frame::save_requested(app);
     if app.dialog.as_ref().and_then(crate::dialogs::transform_face::pivot_input).is_some() {
         // Pick on the unchanged model, even while a previous drag's scratch job is in flight.
         app.preview.clear();

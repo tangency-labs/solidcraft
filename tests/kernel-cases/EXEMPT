@@ -286,9 +286,15 @@ frame.cope                        a retained round-tube cope: geometry in closed
 frame.end_cap                     plates on member ends; tested in crates/engine/src/cmd/frame_tests.rs
 frame.export_cope_dxf             a cope's 1:1 DXF wrap template: crates/engine/src/cmd/frame_tests.rs
 frame.gusset                      support contact, placement and editing in engine frame_tests.rs and UI dialogs_frame_tests.rs
+frame.library.add                 the design's profile library: crates/engine/src/cmd/frame_library_tests.rs
+frame.library.edit                the design's profile library: crates/engine/src/cmd/frame_library_tests.rs
+frame.library.list                a listing of the design's profile library: crates/engine/src/cmd/frame_library_tests.rs
+frame.library.remove              the design's profile library: crates/engine/src/cmd/frame_library_tests.rs
+frame.library.replace             moves members to another library profile: crates/engine/src/cmd/frame_library_tests.rs
 frame.multi_trim                  sets one corner of a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
 frame.plate                       tested in crates/engine/src/cmd/frame_tests.rs and crates/ui-egui/src/dialogs_frame_tests.rs
 frame.profile.list                a listing of the profile library
+frame.profile.points              a profile's placement points: crates/engine/src/cmd/frame_library_tests.rs
 frame.profile.properties          a profile's section properties from the library
 frame.remove_member               removes a tube from a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
 frame.rotate_member               turns a member about its own axis; tested in crates/engine/src/cmd/frame_tests.rs

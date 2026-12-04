@@ -2221,6 +2221,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Gap")]
         gap: Option<Expr>,
+        /// The placement point that sits on the line, by name (`heel_inside`, a point the library
+        /// profile names...): when given, it is used instead of `anchor`. None with a library
+        /// profile: the entry's default point.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<String>,
         /// How far the profile turns about the line (see `frame::member_axes`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Rotation")]
@@ -4652,6 +4657,10 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// A parameter that is left out when it is 0 (an optional shape knob).
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
@@ -6331,6 +6340,13 @@ pub struct Document {
     /// Plastic rules.
     #[serde(default, skip_serializing_if = "crate::plastic::PlasticSettings::is_empty")]
     pub plastic: crate::plastic::PlasticSettings,
+    /// The profile library frame members are made from (#4003).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_profiles: Vec<crate::frame_library::LibraryProfile>,
+    /// The highest `lp` number the profile library has given (0: none), so removing the newest
+    /// entry never hands its id to the next one.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub frame_profiles_issued: u64,
     /// Components that are standard parts (by component id): what to rebuild them from.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub parts: std::collections::BTreeMap<u64, StandardPart>,
@@ -6777,6 +6793,8 @@ impl Document {
             assembly: Default::default(),
             sheet: Default::default(),
             plastic: Default::default(),
+            frame_profiles: Vec::new(),
+            frame_profiles_issued: 0,
             configs: Default::default(),
             parts: Default::default(),
             links: Default::default(),
@@ -7944,6 +7962,8 @@ impl Document {
         for p in &self.params {
             used.extend(expr::references(&p.expr));
         }
+        // A library profile's sizes, whether or not a member uses it yet.
+        used.extend(self.frame_profiles.iter().flat_map(|entry| entry.references()));
         used
     }
 

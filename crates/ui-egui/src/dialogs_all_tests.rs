@@ -837,6 +837,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Style" if command == "solid.dogbone" => Role::ComboBox,
         "Radius" if command == "joint.rack_pinion" => Role::Label,
         "thread.series" | "Hand" | "thread.interleaved_grooves" | "Extent" | "Chamfer" | "End" if command == "solid.thread" => Role::ComboBox,
+        "Point" if command == "frame.member" => Role::ComboBox,
         "Automatic size" | "Reverse" | "Other side" | "All Lines" | "Mirror" => Role::CheckBox,
         "Flip alternate cells" if command == "solid.cell_grid" => Role::CheckBox,
         "Offset" if command == "frame.end_cap" => Role::CheckBox,
@@ -1704,7 +1705,7 @@ fn pipe_type_governs_the_command_and_keeps_the_inactive_wall_draft() {
 }
 form_case!(stock, "solid.bounding_solid", ["Margin"]);
 form_case!(frame_plate, "frame.plate", ["Shape", "Width", "Height", "Thickness", "Offset", "Bolt Pattern"]);
-form_case!(frame_member, "frame.member", ["All Lines", "Anchor", "Angle", "Mirror", "Name"]);
+form_case!(frame_member, "frame.member", ["All Lines", "Point", "Angle", "Mirror", "Name"]);
 #[test]
 fn thread() {
     for modeled in [false, true] {
