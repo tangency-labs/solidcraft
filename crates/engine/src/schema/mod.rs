@@ -83,6 +83,7 @@ pub mod drawing_check;
 pub mod drawing_dimension;
 pub mod drawing_export;
 pub mod drawing_fill;
+pub mod drawing_gdt;
 pub mod drawing_hardware_callout;
 pub mod drawing_image;
 pub mod drawing_model_dimensions;

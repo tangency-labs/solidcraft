@@ -786,6 +786,35 @@ fn status_toast_keeps_the_messages_handle_and_opens_the_message_history() {
     }
 }
 
+/// An export refused for a design of a few hundred mesh bodies shows its refusal in the toast
+/// (#25828): the refusal named every mesh, a message too tall for the toast, which then showed
+/// nothing, so the export seemed to end silently.
+#[test]
+fn a_refused_export_of_many_meshes_shows_its_refusal() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("solidcraft-many-meshes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 312 tetrahedra, an OBJ object (a mesh body) each, as a mesh model imported from 3DS.
+    let mut obj = String::new();
+    for k in 0..312 {
+        let (x, y, b) = ((k % 20) * 3, (k / 20) * 3, 4 * k);
+        obj += &format!("o Mesh{:03}\nv {x} {y} 0\nv {} {y} 0\nv {x} {} 0\nv {x} {y} 1\n", k + 1, x + 1, y + 1);
+        for [p, q, r] in [[1, 3, 2], [1, 2, 4], [2, 3, 4], [3, 1, 4]] {
+            obj += &format!("f {} {} {}\n", b + p, b + q, b + r);
+        }
+    }
+    let path = dir.join("many.obj");
+    std::fs::write(&path, obj).unwrap();
+    h.app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap();
+    let refused = h.app.run("file.export", json!({"path": dir.join("many.step").to_string_lossy()})).unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
+    h.frames(2);
+    let (text, _, error) = h.app.status.clone().unwrap();
+    assert!(error && text.contains("Convert Mesh"), "{text}");
+    assert!(crate::scenario::rect_of("toast").is_some(), "the refusal shows in the toast: {text}");
+    assert!(refused.contains("the 312 bodies to export are all meshes") && refused.contains("and 309 more"), "{refused}");
+}
+
 #[test]
 fn toast_stays_in_free_content_above_history_and_navigation() {
     for mode in [LayoutMode::Floating, LayoutMode::Docked] {

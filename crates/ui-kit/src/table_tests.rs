@@ -1289,3 +1289,173 @@ fn fitted_tables_keep_overlarge_column_minimums_inside_the_hovered_card() {
         }
     }
 }
+
+#[test]
+fn compact_table_drops_space_8_and_fits_editors_dropdowns_groups_and_add_row() {
+    for dark in [false, true] {
+        let t = Tokens::themed(dark, solidcraft_theme::ColorVision::default());
+        let _tokens = solidcraft_theme::scoped_tokens(t);
+        for ppp in [1.0, 2.0] {
+            let ctx = harness::context();
+            ctx.set_pixels_per_point(ppp);
+            let mut editor_rect = egui::Rect::NOTHING;
+            let mut dropdown_rect = egui::Rect::NOTHING;
+            let mut check_rect = egui::Rect::NOTHING;
+            let mut bin_rect = egui::Rect::NOTHING;
+            let mut text = String::from("PA0");
+            let mut choice = 0usize;
+            let mut checked = true;
+            let mut open = true;
+            let output = harness::raw_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 600.0))),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(600.0);
+                    crate::scope(ui, |ui| {
+                        let columns = [
+                            Column::new("Pin", 0.5),
+                            Column::new("Name", 1.2).flex(),
+                            Column::new("Type", 1.0),
+                            Column::new("On", 0.4),
+                            Column::new("Actions", 0.3).icon_only(),
+                        ];
+                        table_custom(ui, "regular_ref", &columns, "Empty", |ui, table| {
+                            table.headers(ui, |_, _| false);
+                            table.row(ui, "r0", false, |row| {
+                                row.cell(|ui| crate::text(ui, "1", crate::Text::MonoCell));
+                                row.cell(|ui| crate::text(ui, "PA0", crate::Text::Cell));
+                            });
+                        });
+                        table_custom(ui, "compact_tbl", &columns, "Empty", |ui, table| {
+                            table.compact();
+                            assert!(table.is_compact());
+                            assert_eq!(table.row_height(), crate::compact_table_row_height());
+                            table.headers(ui, |_, _| false);
+                            table.group(ui, "bank", "Bank A", 2, &mut open);
+                            table.row(ui, "p0", true, |row| {
+                                row.cell(|ui| crate::text(ui, "1", crate::Text::MonoCell));
+                                row.cell(|ui| {
+                                    editor_rect = crate::cell_editor(ui, ui.scope_id().with("pin"), &mut text, "Pin", false).rect;
+                                });
+                                row.cell(|ui| {
+                                    dropdown_rect = crate::dropdown(ui, "pin_type", &mut choice, &["Input", "Output", "Power"]).rect;
+                                });
+                                row.cell(|ui| {
+                                    check_rect = crate::checkbox(ui, "", &mut checked).rect;
+                                });
+                                row.cell(|ui| {
+                                    bin_rect = bin_button(ui, "Delete").rect;
+                                });
+                            });
+                            table.row(ui, "p1", false, |row| {
+                                row.cell(|ui| crate::text(ui, "2", crate::Text::MonoCell));
+                                row.cell(|ui| crate::text(ui, "VDD_CORE", crate::Text::Cell));
+                            });
+                            table.add_prompt(ui, "Add pin", "Add pin");
+                        });
+                    });
+                },
+            );
+            // Regular table stays completely unchanged.
+            let reg_header = registry::rect_of("dialog:column:regular_ref:Pin").unwrap();
+            let reg_row = registry::rect_of("dialog:table:regular_ref:r0").unwrap();
+            assert_eq!(reg_row.height(), crate::table_row_height());
+            // Compact table keeps the same heading height and drops space_8 on rows.
+            let cmp_header = registry::rect_of("dialog:column:compact_tbl:Pin").unwrap();
+            assert_eq!(cmp_header.height(), reg_header.height());
+            let group = registry::rect_of("dialog:table:compact_tbl:group:bank").unwrap();
+            let p0 = registry::rect_of("dialog:table:compact_tbl:p0").unwrap();
+            let p1 = registry::rect_of("dialog:table:compact_tbl:p1").unwrap();
+            let add = registry::rect_of("dialog:table:compact_tbl:add").unwrap();
+            assert_eq!(p0.height(), crate::compact_table_row_height());
+            assert_eq!(p1.height(), crate::compact_table_row_height());
+            assert_eq!(p0.bottom(), p1.top());
+            assert!(group.height() < p0.height() && group.height() >= t.space_16 + t.space_4);
+            assert!(add.height() < p0.height() && add.height() >= t.font_label + t.space_8);
+            // Every inline control fits cleanly inside its compact cell.
+            let name_cell = registry::rect_of("dialog:table:compact_tbl:p0:cell:Name").unwrap();
+            let type_cell = registry::rect_of("dialog:table:compact_tbl:p0:cell:Type").unwrap();
+            let on_cell = registry::rect_of("dialog:table:compact_tbl:p0:cell:On").unwrap();
+            let act_cell = registry::rect_of("dialog:table:compact_tbl:p0:cell:Actions").unwrap();
+            assert!(name_cell.expand(0.5).contains_rect(editor_rect), "dark={dark} ppp={ppp}: editor {editor_rect:?} outside {name_cell:?}");
+            assert!(type_cell.expand(0.5).contains_rect(dropdown_rect), "dark={dark} ppp={ppp}: dropdown {dropdown_rect:?} outside {type_cell:?}");
+            assert!(on_cell.expand(0.5).contains_rect(check_rect), "dark={dark} ppp={ppp}: checkbox {check_rect:?} outside {on_cell:?}");
+            assert!(act_cell.expand(0.5).contains_rect(bin_rect), "dark={dark} ppp={ppp}: bin {bin_rect:?} outside {act_cell:?}");
+            // Text in compact cells is never vertically clipped.
+            for label in ["VDD_CORE", "Input", "Add pin"] {
+                let found = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == label => Some((s.clip_rect, text)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing painted text {label:?}"));
+                let text_rect = egui::Rect::from_min_size(found.1.pos, found.1.galley.size());
+                assert!(
+                    found.0.top() <= text_rect.top() + 0.5 && found.0.bottom() >= text_rect.bottom() - 0.5,
+                    "dark={dark} ppp={ppp}: {label:?} vertically clipped: text={text_rect:?}, clip={:?}",
+                    found.0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_table_skip_rows_reveal_and_cell_selection_use_compact_height() {
+    let ctx = harness::context();
+    let t = Tokens::get();
+    let mut selection = CellSelection { anchor: Some((1, 0)), focus: Some((2, 1)) };
+    let mut revealed = None;
+    let output = painted_frame(&ctx, vec![], |ui| {
+        let columns = [Column::new("Pin", 1.0).flex(), Column::new("Signal", 1.0).flex()];
+        table_custom(ui, "compact_virtual", &columns, "Empty", |ui, table| {
+            table.compact();
+            table.cell_selection(&mut selection, SelectionMode::Range);
+            table.headers(ui, |_, _| false);
+            for (key, pin, sig) in [("r0", "1", "VCC"), ("r1", "2", "GND"), ("r2", "3", "SDA")] {
+                table.row(ui, key, false, |row| {
+                    row.cell(|ui| crate::text(ui, pin, crate::Text::Cell));
+                    row.cell(|ui| crate::text(ui, sig, crate::Text::Cell));
+                });
+            }
+            table.skip_rows(ui, 10);
+            let r13 = table.row(ui, "r13", false, |row| {
+                row.cell(|ui| crate::text(ui, "14", crate::Text::Cell));
+                row.cell(|ui| crate::text(ui, "SCK", crate::Text::Cell));
+            });
+            table.reveal_row(r13.rect);
+            revealed = table.reveal;
+        });
+    });
+    let r0 = registry::rect_of("dialog:table:compact_virtual:r0").unwrap();
+    let r2 = registry::rect_of("dialog:table:compact_virtual:r2").unwrap();
+    let r13 = registry::rect_of("dialog:table:compact_virtual:r13").unwrap();
+    assert_eq!(r0.height(), crate::compact_table_row_height());
+    assert!((r13.top() - r2.bottom() - 10.0 * crate::compact_table_row_height()).abs() < 0.01);
+    assert_eq!(revealed, Some(r13));
+    let first = registry::rect_of("dialog:table:compact_virtual:r1:cell:Pin").unwrap();
+    let last = registry::rect_of("dialog:table:compact_virtual:r2:cell:Signal").unwrap();
+    let block = registry::rect_of("dialog:table:compact_virtual:selection").unwrap();
+    let expected = first.union(last).expand2(vec2(t.space_4, t.space_2));
+    assert!((block.min - expected.min).abs().max_elem() <= 1.0);
+    assert!((block.max - expected.max).abs().max_elem() <= 1.0);
+    // Internal hairline between r1 and r2 is split outside the selected block.
+    for s in &output.shapes {
+        harness::each_shape(&s.shape, &mut |shape| {
+            if let egui::Shape::LineSegment { points, .. } = shape {
+                let crosses = points[0].y > block.top()
+                    && points[0].y < block.bottom()
+                    && points[0].y == points[1].y
+                    && points[0].x < block.right()
+                    && points[1].x > block.left();
+                assert!(!crosses, "an internal hairline cuts the compact selection: {points:?}");
+            }
+        });
+    }
+}
