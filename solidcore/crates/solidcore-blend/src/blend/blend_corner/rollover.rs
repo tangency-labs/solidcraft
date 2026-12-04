@@ -44,6 +44,8 @@
 pub mod crease;
 pub mod geometry;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::blend::blend_corner::mixed::{leaving, mixed_ring};
 use crate::blend::chain_seams::{analytic_seam_in_gap, TurnedSeam};
 use crate::blend::fillet_corner::topology::check_tangential_edgeuse_at_vertex;
@@ -664,6 +666,9 @@ pub struct OffSeams {
     pub edges: Vec<EdgeId>,
     /// Their sizes, one an edge.
     pub sizes: Vec<f64>,
+    /// For each edge in `edges`, the index in the input `edges` owning its start and end vertices
+    /// (preserving provenance across run-ons and seam merges).
+    pub end_sources: Vec<(usize, usize)>,
     /// The seams turned, for [`seams_back`](crate::blend::chain_seams::seams_back).
     pub turned: Vec<TurnedSeam>,
 }
@@ -696,19 +701,34 @@ pub fn chain_off_seams(
 ) -> Result<Option<OffSeams>> {
     let tol_deg = k.tolerances.ang_tol_deg;
     let tol = b.tolerance();
-    let mut all: Vec<(EdgeId, f64)> = edges.iter().copied().zip(sizes.iter().copied()).collect();
+    let mut all: Vec<(EdgeId, f64, usize)> = edges
+        .iter()
+        .copied()
+        .zip(sizes.iter().copied())
+        .enumerate()
+        .map(|(i, (e, s))| (e, s, i))
+        .collect();
     for run_on in
         crate::blend::fillet_executive::session::runs_on_across_seams(k, b, edges, tol_deg)?
     {
         let Some(&size) = sizes.get(run_on.source) else {
             return Ok(None);
         };
-        all.push((run_on.edge, size));
+        all.push((run_on.edge, size, run_on.source));
     }
-    let chain: Vec<EdgeId> = all.iter().map(|&(e, _)| e).collect();
+    let chain: Vec<EdgeId> = all.iter().map(|&(e, _, _)| e).collect();
+    let mut pre_ends: Vec<(Option<VertexId>, Option<VertexId>)> = Vec::new();
+    let mut at_vert: BTreeMap<VertexId, Vec<usize>> = BTreeMap::new();
+    for (idx, &(e, _, _)) in all.iter().enumerate() {
+        let ends = edge::start_end_vertices(b, e)?;
+        pre_ends.push(ends);
+        for v in [ends.0, ends.1].into_iter().flatten() {
+            at_vert.entry(v).or_default().push(idx);
+        }
+    }
     // the cylinders with a seam's vertex inside the chain where the round has no whole section
     let mut cylinders: Vec<FaceId> = Vec::new();
-    for &(arc, size) in &all {
+    for &(arc, size, _) in &all {
         let Some((c, e)) = end_arc_faces(b, arc, tol_deg)? else {
             continue;
         };
@@ -725,7 +745,7 @@ pub fn chain_off_seams(
     let mut turned = Vec::new();
     for c in cylinders {
         let mut arcs: Vec<(EdgeId, f64)> = Vec::new();
-        for &(arc, size) in &all {
+        for &(arc, size, _) in &all {
             if matches!(end_arc_faces(b, arc, tol_deg)?, Some((f, _)) if f == c) {
                 arcs.push((arc, size));
             }
@@ -750,11 +770,70 @@ pub fn chain_off_seams(
     if turned.is_empty() {
         return Ok(None);
     }
-    let now = b.edge_list().to_vec();
-    let (edges, sizes) = all.into_iter().filter(|(e, _)| now.contains(e)).unzip();
+    let now: BTreeSet<EdgeId> = b.edge_list().iter().copied().collect();
+    let live_verts: BTreeSet<VertexId> = b.vertex_list().iter().copied().collect();
+    let walk_end = |start_idx: usize, mut v: Option<VertexId>| -> (usize, Option<VertexId>) {
+        let mut cur = start_idx;
+        for _ in 0..all.len() {
+            let Some(vert) = v else {
+                break;
+            };
+            if live_verts.contains(&vert) {
+                break;
+            }
+            let Some(sharing) = at_vert.get(&vert) else {
+                break;
+            };
+            let Some(&next) = sharing.iter().find(|&&i| i != cur) else {
+                break;
+            };
+            let (a, z) = pre_ends.get(next).copied().unwrap_or((None, None));
+            v = if a == Some(vert) {
+                z
+            } else if z == Some(vert) {
+                a
+            } else {
+                None
+            };
+            cur = next;
+        }
+        (cur, v)
+    };
+    let mut out_edges = Vec::new();
+    let mut out_sizes = Vec::new();
+    let mut end_sources = Vec::new();
+    for (idx, &(e, size, src)) in all.iter().enumerate() {
+        if !now.contains(&e) {
+            continue;
+        }
+        let (pre_a, pre_z) = pre_ends.get(idx).copied().unwrap_or((None, None));
+        let (idx_a, end_a) = walk_end(idx, pre_a);
+        let (idx_z, end_z) = walk_end(idx, pre_z);
+        let (cur_s, cur_e) = edge::start_end_vertices(b, e)?;
+        let start_idx = if cur_s.is_some() && cur_s == end_a {
+            idx_a
+        } else if cur_s.is_some() && cur_s == end_z {
+            idx_z
+        } else {
+            idx
+        };
+        let end_idx = if cur_e.is_some() && cur_e == end_z {
+            idx_z
+        } else if cur_e.is_some() && cur_e == end_a {
+            idx_a
+        } else {
+            idx
+        };
+        let start_src = all.get(start_idx).map_or(src, |&(_, _, s)| s);
+        let end_src = all.get(end_idx).map_or(src, |&(_, _, s)| s);
+        out_edges.push(e);
+        out_sizes.push(size);
+        end_sources.push((start_src, end_src));
+    }
     Ok(Some(OffSeams {
-        edges,
-        sizes,
+        edges: out_edges,
+        sizes: out_sizes,
+        end_sources,
         turned,
     }))
 }
