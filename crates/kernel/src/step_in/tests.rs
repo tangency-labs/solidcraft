@@ -3808,6 +3808,59 @@ fn benchmark_declared_void_order() {
     }
 }
 
+/// A block whose top is one cubic B-spline of 4,400 x 2 control points (more than the 4096 a
+/// spline held before #25446) imports whole, six faces facing out, its volume the closed form
+/// of its poles' outline to within the curve's distance from it. Its orientation check is
+/// bounded by a work budget (`solidcore_step`'s
+/// `a_shell_with_a_net_past_4096_controls_is_oriented_within_a_work_budget`): it evaluated
+/// 27,000 enclosure cells first, half the import's time.
+#[test]
+fn a_block_with_a_4400_point_spline_lid_imports_whole_facing_out() {
+    let mut w = Synthetic::default();
+    let block = w.spline_lid_block(4_400, 3, |x| 10.0 + (x / 40.0).sin());
+    let imp = step_import(&w.file(&[block])).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert_eq!(imp.bodies[0].body.face_count(), 6);
+    // 10 mm deep, under 10 + sin(x / 40) from 0 to 4399
+    let length = 4_399.0_f64;
+    let want = 10.0 * (10.0 * length + 40.0 * (1.0 - (length / 40.0).cos()));
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, want) < 1e-5, "volume {} vs {want}", m.volume);
+}
+
+/// Times importing a block whose top is one B-spline surface of 4,400 x 2 control points (cubic
+/// along its length, a gentle wave; [`Synthetic::spline_lid_block`]), and prints its faces,
+/// volume and warnings. `SPLINE_LID_POLES` and `SPLINE_LID_DEGREE` change the net. Run by hand:
+/// `cargo test -p solidcraft-kernel --release --lib benchmark_spline_lid_block -- --ignored --nocapture`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn benchmark_spline_lid_block() {
+    let env = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (poles, degree) = (env("SPLINE_LID_POLES", 4_400), env("SPLINE_LID_DEGREE", 3));
+    let mut w = Synthetic::default();
+    let block = w.spline_lid_block(poles, degree, |x| 10.0 + (x / 40.0).sin());
+    let text = w.file(&[block]);
+    for run in 0..env("SPLINE_LID_RUNS", 1) {
+        let start = std::time::Instant::now();
+        let imp = step_import(&text);
+        let elapsed = start.elapsed().as_secs_f64();
+        match imp {
+            Ok(imp) => {
+                let faces: usize = imp.bodies.iter().map(|b| b.body.face_count()).sum();
+                let volume: f64 = imp.bodies.iter().filter_map(|b| measure(&b.body).ok()).map(|m| m.volume).sum();
+                println!(
+                    "SPLINE_LID poles={poles} degree={degree} run={run} s={elapsed:.3} bodies={} faces={faces} volume={volume:.6} warnings={:?}",
+                    imp.bodies.len(),
+                    imp.warnings
+                );
+            }
+            Err(e) => println!("SPLINE_LID poles={poles} degree={degree} run={run} s={elapsed:.3} error={e}"),
+        }
+    }
+}
+
 fn boxes_step(count: usize, name: &str) -> String {
     let bodies: Vec<_> = (0..count)
         .map(|i| {
@@ -4494,6 +4547,33 @@ fn a_tube_whose_closed_patch_is_shorter_than_its_face_keeps_its_wall() {
     assert_eq!(m.faces, 3);
     let volume = 1000.0 / 3.0 * 10.01;
     assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
+}
+
+/// `block_bore_rim_edge_without_curve` (tests/step-regressions): a 30 x 30 x 10 block with a bore
+/// of radius 5 through it, in a file stating 1 µm, whose bore's top rim is three arcs of 120°, the
+/// middle one an EDGE_CURVE with no curve (`$`), as one exporter writes some edges between two
+/// faces. Read as a reference, the edge refused its faces ("edge geometry: expected a
+/// reference") and the block came in open. Its curve is traced where the bore's cylinder meets
+/// the top plane, and the block reads closed with 7 faces and the volume 30² · 10 − π 5² · 10.
+/// Moving the rim's 10.47 mm (2π · 5 / 3) by up to its tolerance moves the top face's and the
+/// wall's areas by at most that times its length, their volume terms (p · n / 3: 10 / 3 and 5 / 3)
+/// by 5 times it: under 1e-7 of the volume for any tolerance below 1.5e-5 mm.
+#[test]
+fn a_block_whose_bore_rim_edge_has_no_curve_reads_closed() {
+    let text = include_str!("../../../../tests/step-regressions/block_bore_rim_edge_without_curve.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        !imp.warnings.iter().any(|w| w.contains("expected a reference") || w.contains("left out") || w.contains("as surfaces")),
+        "{:?}",
+        imp.warnings
+    );
+    assert!(imp.warnings.iter().any(|w| w.contains("edges with no curve rebuilt from their faces' intersection")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_surface(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 7);
+    let volume = 9000.0 - std::f64::consts::PI * 250.0;
+    assert!(rel(m.volume, volume) < 1e-7, "volume {} vs {volume}", m.volume);
 }
 
 /// A cylinder of radius 5 and height 4 as a general placement writes one (#18779): its wall an
@@ -9519,6 +9599,67 @@ impl Synthetic {
         self.add(format_args!("BREP_WITH_VOIDS('',#{shell},({}))", voids.join(",")))
     }
 
+    /// A clamped B-spline curve of `degree` on `poles`, uniform knots.
+    fn spline_of_degree(&mut self, poles: &[[f64; 3]], degree: usize) -> u64 {
+        let ps: Vec<String> = poles.iter().map(|p| format!("#{}", self.point(*p))).collect();
+        let (mults, knots) = Self::clamped_knots(poles.len(), degree);
+        self.add(format_args!("B_SPLINE_CURVE_WITH_KNOTS('',{degree},({}),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.)", ps.join(",")))
+    }
+
+    /// A clamped uniform knot vector over `count` control points of `degree`, as STEP writes it:
+    /// its multiplicities and its distinct knots.
+    fn clamped_knots(count: usize, degree: usize) -> (String, String) {
+        let spans = count - degree;
+        let mults: Vec<String> = (0..=spans).map(|i| if i == 0 || i == spans { degree + 1 } else { 1 }.to_string()).collect();
+        let knots: Vec<String> = (0..=spans).map(|i| format!("{i}.")).collect();
+        (mults.join(","), knots.join(","))
+    }
+
+    /// A block `length` x 10 x 10 mm from the origin whose top is one B-spline surface of
+    /// `poles` x 2 control points (`degree` along x, 1 across), its poles a millimetre apart
+    /// along x at height `top(x)`; the other five faces planes, the top's two long edges
+    /// B-spline curves on its poles. `length` is `poles - 1`.
+    fn spline_lid_block(&mut self, poles: usize, degree: usize, top: impl Fn(f64) -> f64) -> u64 {
+        let length = (poles - 1) as f64;
+        let (z0, z1) = (top(0.0), top(length));
+        let corners = [[0.0, 0.0, 0.0], [length, 0.0, 0.0], [length, 10.0, 0.0], [0.0, 10.0, 0.0]];
+        let lids = [[0.0, 0.0, z0], [length, 0.0, z1], [length, 10.0, z1], [0.0, 10.0, z0]];
+        let low: Vec<(u64, [f64; 3])> = corners.iter().map(|p| (self.vertex(*p), *p)).collect();
+        let high: Vec<(u64, [f64; 3])> = lids.iter().map(|p| (self.vertex(*p), *p)).collect();
+        let [a, b, c, d] = [low[0], low[1], low[2], low[3]];
+        let [ta, tb, tc, td] = [high[0], high[1], high[2], high[3]];
+        let row = |y: f64| -> Vec<[f64; 3]> { (0..poles).map(|i| [i as f64, y, top(i as f64)]).collect() };
+        let (front_poles, back_poles) = (row(0.0), row(10.0));
+        let front_curve = self.spline_of_degree(&front_poles, degree);
+        let back_curve = self.spline_of_degree(&back_poles, degree);
+        let front = self.add(format_args!("EDGE_CURVE('',#{},#{},#{front_curve},.T.)", ta.0, tb.0));
+        let back = self.add(format_args!("EDGE_CURVE('',#{},#{},#{back_curve},.T.)", td.0, tc.0));
+        let (ab, bc, dc, da) = (self.line_edge(a, b), self.line_edge(b, c), self.line_edge(d, c), self.line_edge(d, a));
+        let (a_up, b_up, c_up, d_up) = (self.line_edge(a, ta), self.line_edge(b, tb), self.line_edge(c, tc), self.line_edge(d, td));
+        let (top_left, top_right) = (self.line_edge(ta, td), self.line_edge(tb, tc));
+        let ids = |s: &mut Self, ps: &[[f64; 3]]| -> Vec<String> { ps.iter().map(|p| format!("#{}", s.point(*p))).collect() };
+        let rows: Vec<String> = ids(self, &front_poles).iter().zip(ids(self, &back_poles)).map(|(f, k)| format!("({f},{k})")).collect();
+        let (mults, knots) = Self::clamped_knots(poles, degree);
+        let lid = self.add(format_args!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',{degree},1,({}),.UNSPECIFIED.,.F.,.F.,.F.,({mults}),(2,2),({knots}),(0.,1.),.UNSPECIFIED.)",
+            rows.join(",")
+        ));
+        let mut faces = vec![self.face(&[(front, true), (top_right, true), (back, false), (top_left, false)], lid)];
+        let floor = self.plane([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(da, false), (dc, true), (bc, false), (ab, false)], floor));
+        let near = self.plane([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(ab, true), (b_up, true), (front, false), (a_up, false)], near));
+        let far = self.plane([0.0, 10.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(d_up, true), (back, true), (c_up, false), (dc, false)], far));
+        let left = self.plane([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        faces.push(self.face(&[(a_up, true), (top_left, true), (d_up, false), (da, true)], left));
+        let right = self.plane([length, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        faces.push(self.face(&[(bc, true), (c_up, true), (top_right, false), (b_up, false)], right));
+        let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+        let shell = self.add(format_args!("CLOSED_SHELL('',({}))", list.join(",")));
+        self.add(format_args!("MANIFOLD_SOLID_BREP('spline lid',#{shell})"))
+    }
+
     /// The file: every item in one shape representation, in millimetres.
     fn file(mut self, items: &[u64]) -> String {
         let l = self.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
@@ -9535,6 +9676,62 @@ impl Synthetic {
             self.text
         )
     }
+}
+
+/// The stepped block of #25731 at an uncertainty of 1e-5 mm, written by the issue's CC0 script
+/// (`tests/step-regressions/README.md`): the section (0,0) (10,0) (10,2) (5,2) (5,1) (0,1) in
+/// (y, z), extruded from x = 0 to 10, 15 mm² × 10 = 150 mm³. `stepped_block_plain.step` has one
+/// plain edge where the step face (y = 5) meets the lower top face (z = 1); in the lens files,
+/// between x = 4.9999 and 5, that edge is two edges between the same two vertices, a line the top
+/// face uses and an arc of radius R (in y = 5, over the top) the step face uses, and a face of the
+/// plane y = 5 between them: R = 0.8128 in `stepped_block_lens.step`, and in
+/// `stepped_block_wide_lens.step` R = (h² + s²) / 2s = 7.25e-5 for a sagitta s = 2e-5 over the
+/// half chord h = 5e-5.
+const STEPPED_BLOCK_PLAIN: &str = include_str!("../../../../tests/step-regressions/stepped_block_plain.step");
+const STEPPED_BLOCK_LENS: &str = include_str!("../../../../tests/step-regressions/stepped_block_lens.step");
+const STEPPED_BLOCK_WIDE_LENS: &str = include_str!("../../../../tests/step-regressions/stepped_block_wide_lens.step");
+
+/// #25731: a face between two edges on the same two vertices that lie within the file's
+/// uncertainty of each other (the arc bulges R − √(R² − h²) = 1.54e-9 mm off the line, h the
+/// half chord of 5e-5) imported as it was, and SMLib's check failed it (Face tests #33, #34), so
+/// every split of the body failed. It is left out as the file is read: the body is the plain
+/// block's, 8 faces and 150 mm³, its check passes, and it splits at y = 5 (into 5 × 1 × 10 = 50
+/// and 5 × 2 × 10 = 100 mm³), y = 2.5 (25 and 125), x = 2 (15 × 2 = 30 and 15 × 8 = 120),
+/// z = 1.5 (10 × 1.5 − 5 × 0.5 = 12.5 mm² × 10 = 125, and 25) and x = 4.99995, across the lens
+/// (15 × 4.99995 = 74.99925 and 15 × 5.00005 = 75.00075), as the plain block does. An arc bulging
+/// 2e-5, twice the uncertainty, bounds a face the check takes, and it is kept.
+#[test]
+fn a_face_between_two_coincident_edges_imports_as_the_plain_block_and_splits() {
+    let splits: [(Vec3, Vec3, [f64; 2]); 5] = [
+        (Vec3::new(0.0, 5.0, 0.0), Vec3::Y, [50.0, 100.0]),
+        (Vec3::new(0.0, 2.5, 0.0), Vec3::Y, [25.0, 125.0]),
+        (Vec3::new(2.0, 0.0, 0.0), Vec3::X, [30.0, 120.0]),
+        (Vec3::new(0.0, 0.0, 1.5), Vec3::Z, [25.0, 125.0]),
+        (Vec3::new(4.99995, 0.0, 0.0), Vec3::X, [74.99925, 75.00075]),
+    ];
+    for (what, text) in [("plain", STEPPED_BLOCK_PLAIN), ("lens", STEPPED_BLOCK_LENS)] {
+        let imp = step_import(text).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        let body = &imp.bodies[0].body;
+        let m = measure(body).unwrap();
+        assert_eq!(m.faces, 8, "{what}: {:?}", imp.warnings);
+        assert!((m.volume - 150.0).abs() < 1e-9, "{what}: {}", m.volume);
+        assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None, "{what}");
+        for (origin, normal, expected) in &splits {
+            let parts =
+                crate::split_by_plane(body, &Plane::from_normal(*origin, *normal).unwrap()).unwrap_or_else(|e| panic!("{what} at {origin:?}: {e}"));
+            let mut volumes: Vec<f64> = parts.iter().map(|p| measure(p).unwrap().volume).collect();
+            volumes.sort_by(f64::total_cmp);
+            assert_eq!(volumes.len(), 2, "{what} at {origin:?}");
+            for (got, want) in volumes.iter().zip(expected) {
+                assert!((got - want).abs() < 1e-9, "{what} at {origin:?}: {volumes:?} vs {expected:?}");
+            }
+        }
+    }
+    let wide = step_import(STEPPED_BLOCK_WIDE_LENS).unwrap();
+    let body = &wide.bodies[0].body;
+    assert_eq!(body.face_count(), 9, "{:?}", wide.warnings);
+    assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None);
 }
 
 /// An import store held in memory, counting its reads and hits ([`super::store`]).

@@ -301,8 +301,47 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
     }
 }
 
+/// Engine commands that only read the design or the open documents.
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "document.inspect",
+    "document.list",
+    "document.revision",
+    "document.selection",
+    "doc.info",
+    "engine.commands",
+    "engine.describe",
+    "body.list",
+    "body.topology",
+    "component.list",
+    "component.links",
+    "feature.list",
+    "timeline.list",
+    "parameter.list",
+    "material.list",
+    "joint.list",
+    "configuration.list",
+    "view.list",
+];
+
+/// Pure read-only control/engine requests that do not mutate design state and must not stall
+/// behind a loading document (`doc.open new_tab`) or queued edit.
+pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
+    match req.method.as_str() {
+        "document.inspect" | "document.revision" | "document.selection" | "ui.help" | "mcp.options" | "engine.commands" | "engine.describe" => true,
+        "ui.documents" => req.params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+        "engine.execute" | "command" => executed(&req.params).is_some_and(|(command, _)| {
+            // Read-only commands match by name first: some (`body.list`) are not engine specs.
+            // Anything else the engine does not know, such as a namespaced plugin command that
+            // later runs as `plugin.run`, may change the design, so it waits like any change.
+            READ_ONLY_COMMANDS.contains(&command) || spec_id(command).is_some_and(|id| READ_ONLY_COMMANDS.contains(&id))
+        }),
+        _ => false,
+    }
+}
+
 /// An `engine.execute` of `document.list`, in any spelling the engine takes: it only reads which
 /// designs are open, so it answers while a file loads or a save is written.
+#[cfg(test)]
 pub(crate) fn lists_designs(req: &ControlRequest) -> bool {
     matches!(req.method.as_str(), "engine.execute" | "command")
         && executed(&req.params).and_then(|(command, _)| spec_id(command)) == Some("document.list")
@@ -981,28 +1020,30 @@ impl SolveApp {
 
     /// The design changes held behind what is running, in the order they run, as (serial, command).
     pub(crate) fn agent_held(&self) -> Vec<(u64, String)> {
-        let held = self.control_held.iter().chain(&self.chat_jobs.held).filter(|r| changes_the_design(&r.method));
-        held.map(|r| {
-            let first = match r.method.as_str() {
-                "engine.execute" | "command" => executed(&r.params).map(|(c, _)| c),
-                _ => r.params.get("commands").and_then(Value::as_array).and_then(|s| s.first()).and_then(crate::control::batch_step_command),
-            };
-            let is_batch = matches!(r.method.as_str(), "engine.batch" | "engine.script");
-            let steps: Vec<String> = if is_batch {
-                let all = r.params.get("commands").and_then(Value::as_array);
-                all.into_iter().flatten().take(4).filter_map(crate::control::batch_step_command).map(|c| label(self, c)).collect()
-            } else {
-                Vec::new()
-            };
-            if steps.len() > 1 {
-                let count = r.params.get("commands").and_then(Value::as_array).map_or(0, Vec::len);
-                let names = if count > steps.len() { steps[..3.min(steps.len())].iter().cloned().chain(["…".into()]).collect() } else { steps };
-                let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
-                return (r.serial, crate::agent_label::batch_in(language, &names));
-            }
-            (r.serial, label(self, first.unwrap_or(&r.method)))
-        })
-        .collect()
+        let mut held: Vec<&ControlRequest> = self.control_held.iter().chain(&self.chat_jobs.held).filter(|r| changes_the_design(&r.method)).collect();
+        held.sort_by_key(|r| r.serial);
+        held.into_iter()
+            .map(|r| {
+                let first = match r.method.as_str() {
+                    "engine.execute" | "command" => executed(&r.params).map(|(c, _)| c),
+                    _ => r.params.get("commands").and_then(Value::as_array).and_then(|s| s.first()).and_then(crate::control::batch_step_command),
+                };
+                let is_batch = matches!(r.method.as_str(), "engine.batch" | "engine.script");
+                let steps: Vec<String> = if is_batch {
+                    let all = r.params.get("commands").and_then(Value::as_array);
+                    all.into_iter().flatten().take(4).filter_map(crate::control::batch_step_command).map(|c| label(self, c)).collect()
+                } else {
+                    Vec::new()
+                };
+                if steps.len() > 1 {
+                    let count = r.params.get("commands").and_then(Value::as_array).map_or(0, Vec::len);
+                    let names = if count > steps.len() { steps[..3.min(steps.len())].iter().cloned().chain(["…".into()]).collect() } else { steps };
+                    let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                    return (r.serial, crate::agent_label::batch_in(language, &names));
+                }
+                (r.serial, label(self, first.unwrap_or(&r.method)))
+            })
+            .collect()
     }
 
     /// Cancel the held request with this serial (its client is told it was cancelled; it never runs).
@@ -1051,6 +1092,7 @@ impl SolveApp {
 
     /// Take a control request off the window thread when it computes long (see the module
     /// notes). Returns it when it should simply run here now.
+    #[cfg(test)]
     pub(crate) fn offload_control(&mut self, ctx: &egui::Context, req: ControlRequest) -> Option<ControlRequest> {
         self.offload_control_into(ctx, req, JobTarget::App)
     }

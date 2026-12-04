@@ -751,6 +751,7 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
         "inspect.section" => &["Hatch lines", "Show Planes"],
         "solid.move" => &["Create Copy"],
         "solid.combine" => &["Keep Tools", "New Component"],
+        "sheet.convert" => &["Keep Original Body"],
         "solid.thread" => &["Modeled", "Automatic size"],
         "solid.boundary_fill" => &["Remove Tools"],
         "surface.offset" => &["Tangent chain"],
@@ -2641,8 +2642,8 @@ fn rectangular_pattern_groups_each_direction_in_the_same_order() {
             keys
         };
         let mut order = vec![format!("dialog:row:{objects}")];
-        order.extend(group("1", ["Direction", "Quantity", "Spacing"]));
-        order.extend(group("2", ["Direction 2", "Quantity 2", "Spacing 2"]));
+        order.extend(group("1", ["Direction", "Quantity", "ui.pattern_pitch"]));
+        order.extend(group("2", ["Direction 2", "Quantity 2", "ui.pattern_pitch_2"]));
         let tops: Vec<f32> =
             order.iter().map(|key| scenario::rect_of(key).unwrap_or_else(|| panic!("features {features}: {key} is shown")).top()).collect();
         for (pair, keys) in tops.windows(2).zip(order.windows(2)) {
@@ -2660,7 +2661,7 @@ fn rectangular_pattern_spacing_editors_keep_separate_focus_and_values() {
     h.app.start("solid.pattern.rectangular");
     h.frames(4);
     let mut focus_ids = Vec::new();
-    for (label, text) in [("Spacing", "13 mm"), ("Spacing 2", "29 mm"), ("Spacing", "41 mm")] {
+    for (label, text) in [("ui.pattern_pitch", "13 mm"), ("ui.pattern_pitch_2", "29 mm"), ("ui.pattern_pitch", "41 mm")] {
         h.step(&json!({"click":{"handle":format!("dialog:{label}")}})).unwrap();
         focus_ids.push(h.ctx.memory(|m| m.focused()).expect("spacing expression received focus"));
         h.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -3038,7 +3039,7 @@ fn rectangular_pattern_spacing_list_sends_its_gaps_and_reopens() {
     h.app.dialog = Some(d);
     h.settle();
     assert!(scenario::rect_of("dialog:row:ui.pattern_spacing_list").is_some(), "the Spacing List row is shown");
-    assert!(scenario::rect_of("dialog:row:Spacing").is_none(), "no Spacing row");
+    assert!(scenario::rect_of("dialog:row:ui.pattern_pitch").is_none(), "no Pitch row");
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     h.settle();
     h.app.run(id, p.clone()).unwrap();
@@ -4703,6 +4704,33 @@ fn a_pattern_of_whole_components_bodies_offers_and_places_the_components() {
     assert_eq!(h.app.session.model.state().bodies.len(), 2);
 }
 
+/// Editing a pattern of components keeps it a pattern of components: the window lists the
+/// placements, and OK sends `components` so the timeline feature stays. Without this it sent
+/// `occurrences`, and the engine refused the edit: a pattern of picked placements is not kept
+/// in the timeline (#21044).
+#[test]
+fn editing_a_pattern_of_components_sends_components_not_occurrences() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Pin"})).unwrap();
+    h.app.run("solid.box", json!({"length": 8, "width": 8, "height": 4, "body_name": "PinBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Track"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [60, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app
+        .run("solid.pattern.path", json!({"components": ["Pin"], "path_sketch": "Track", "path": ["l1"], "count": 3, "spacing": 20, "name": "Pins"}))
+        .unwrap();
+    let id = h.app.session.doc.features.iter().find(|f| f.name == "Pins").map(|f| f.id).unwrap();
+    let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(d.editing.is_some_and(|(edited, _)| edited == id));
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_eq!(params["components"], json!(["Pin"]), "{params}");
+    assert!(params.get("occurrences").is_none(), "an edit must not send picked placements: {params}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+}
+
 #[test]
 fn pattern_labels_show_one_placement_number_for_each_opening_in_a_copy() {
     let mut h = Harness::new();
@@ -5081,6 +5109,39 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     assert_eq!(dirs(&h, &reverse), [-1], "the arrow shows the way the face will point");
     h.app.run("surface.reverse_normal", json!({"body": "Sheet"})).unwrap();
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
+}
+
+/// A Box's Target Bodies: empty, it is All; the bodies picked there are the ones its Cut cuts,
+/// stored as its participants, and the edit shows them again (#17895).
+#[test]
+fn a_box_cut_cuts_the_bodies_in_its_target_bodies() {
+    let mut h = Harness::new();
+    // Two overlapping blocks round the origin, where the 20 mm box goes.
+    for name in ["A", "B"] {
+        h.app.run("solid.box", json!({"length":40,"width":40,"height":40,"corner":[-20,-20,-20],"body_name":name})).unwrap();
+    }
+    h.app.start("solid.box");
+    h.frames(4);
+    if let Some(Kind::Primitive { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *operation = 2;
+    }
+    h.app.dialog.as_mut().unwrap().op_auto.manual = true;
+    h.frames(2);
+    let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
+    assert_eq!(shown(&h), Some(vec![]), "a box has no body of its own to start with: All");
+    crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &["A"]);
+    h.frames(2);
+    assert_eq!(shown(&h), Some(vec!["A".to_string()]));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "error={:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    assert_eq!(f.participants, ["A"]);
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let volume = |name: &str| solidcraft_engine::doc::kernel::measure(&st.body(name).unwrap().body).unwrap().volume;
+    assert!((volume("A") - 56_000.0).abs() < 1e-6 && (volume("B") - 64_000.0).abs() < 1e-6, "{} {}", volume("A"), volume("B"));
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":f.name}})).unwrap();
+    h.frames(8);
+    assert_eq!(shown(&h), Some(vec!["A".to_string()]), "the edit shows the stored body");
 }
 
 #[test]

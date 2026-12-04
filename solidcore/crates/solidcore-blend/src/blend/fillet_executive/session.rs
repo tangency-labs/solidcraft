@@ -6976,7 +6976,7 @@ impl RailTrimAccess<FilletObject> for SessionObjects<'_> {
         &mut self,
         k: &mut Kernel,
         solver: FilletObject,
-        _executive: &mut FilletExecutive<FilletObject>,
+        executive: &mut FilletExecutive<FilletObject>,
     ) -> Result<()> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
@@ -6987,14 +6987,34 @@ impl RailTrimAccess<FilletObject> for SessionObjects<'_> {
             solvers,
             ..
         } = self;
-        let solver = solvers
+        let object = solvers
             .get(id.0 as usize)
             .and_then(Option::as_ref)
-            .ok_or_else(|| invalid("solver is not live in this session"))?
-            .base();
-        solver.trim_rails_with(|geometry, actual_solver| {
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        let trimmed = object.base().trim_rails_with(|geometry, actual_solver| {
             pseudo.trim_rail_curves_with_solver(k, geometry, id, actual_solver, target)
-        })
+        });
+        // (not upstream, solidcraft#25137) the corners cut the rail back past each other:
+        // the largest radius that keeps some of it, where it follows from the corners
+        if let Err(e) = &trimmed {
+            if let Some(&crate::error::blend::BlendFailure::RailEndsCross { overlap }) =
+                e.blend_failure()
+            {
+                if let Some((fit, edge)) =
+                    fit_size::rail_ends_cross_fit(k, target, object, overlap)?
+                {
+                    executive.note_fit_radius(
+                        fit,
+                        Some(FilletObject::Topology(
+                            FilletBody::Target,
+                            EntityRef::Edge(edge),
+                        )),
+                        crate::blend::fillet_executive::FitKind::Radius,
+                    );
+                }
+            }
+        }
+        trimmed
     }
     fn rails_rolled_on_their_faces(
         &mut self,
