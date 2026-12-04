@@ -11,9 +11,9 @@ use super::sketch_store;
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, req_vec2, str_, string_list, vec2};
 use crate::schema::sketch_constraints::{
-    AutoConstrainDatumParams, AutoConstrainParams, AutoConstrainResult, ConstrainerParams, ConstrainerResult, ConstraintAdded, CurvatureParams,
-    FinishAutoConstrainParams, Glyph, GlyphsParams, GlyphsResult, PolygonParams, PolygonResult, Snap, SnapParams, SnapResult, ToggleDiameterParams,
-    ToggleDiameterResult, ToggleDrivenParams, ToggleDrivenResult,
+    AutoConstrainDatumParams, AutoConstrainParams, AutoConstrainResult, ConstrainerParams, ConstrainerResult, ConstraintAdded, ConstraintListParams,
+    ConstraintListResult, ConstraintRow, CurvatureParams, FinishAutoConstrainParams, Glyph, GlyphsParams, GlyphsResult, PolygonParams, PolygonResult,
+    Snap, SnapParams, SnapResult, SuppressParams, SuppressResult, ToggleDiameterParams, ToggleDiameterResult, ToggleDrivenParams, ToggleDrivenResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -28,6 +28,8 @@ const CONSTRAINER_CONTRACT: TypedContract<ConstrainerParams> = TypedContract::ne
 const TOGGLE_DRIVEN_CONTRACT: TypedContract<ToggleDrivenParams> = TypedContract::new();
 const GLYPHS_CONTRACT: TypedContract<GlyphsParams> = TypedContract::new();
 const SNAP_CONTRACT: TypedContract<SnapParams> = TypedContract::new();
+const SUPPRESS_CONTRACT: TypedContract<SuppressParams> = TypedContract::new();
+const CONSTRAINT_LIST_CONTRACT: TypedContract<ConstraintListParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("sketch.constraint.curvature", "Curvature", crate::checked!("sketch.constraint.curvature", c_smooth))
@@ -85,6 +87,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TOGGLE_DIAMETER_CONTRACT)
         .output(output_schema_for::<ToggleDiameterResult>)
         .params("constraint: a circle's or an arc's radius or diameter dimension id, or the distance from a point or line to a construction line, centreline or axis (shown as a diameter: twice the distance); diameter?: bool (default: the other one); sketch?: id|name (default: the one being edited). The circle stays the same size: its parameter is halved or doubled (a plain value is rewritten, an expression becomes `(e) / 2` or `2 * (e)`); refused when anything else uses that parameter"),
+    CommandSpec::new("sketch.suppress", "Suppress Constraints", crate::checked!("sketch.suppress", suppress)).icon("eye")
+        .enabled(in_sketch)
+        .contract(&SUPPRESS_CONTRACT)
+        .output(output_schema_for::<SuppressResult>)
+        .params("constraints: [constraint ids], suppressed?: bool (default: suppress unless all already are, then unsuppress), sketch?: id|name: keep the constraints but set them aside from the solve; one solve and one undo step, all or nothing. A suppressed dimension keeps its parameter and value. Refused: constraints a group holds, a pattern or an offset owns, driven dimensions; unsuppressing one that conflicts with or is already determined by the others"),
+    CommandSpec::new("sketch.constraint_list", "List Constraints", crate::checked!("sketch.constraint_list", constraint_list)).icon("eye")
+        .enabled(in_sketch)
+        .noundo().read_only()
+        .contract(&CONSTRAINT_LIST_CONTRACT)
+        .output(output_schema_for::<ConstraintListResult>)
+        .params("curves?: [curve ids], points?: [point ids], sketch?: id|name: every constraint (suppressed ones too) with kind, value, unit, parameter, status and what it names; with curves or points only those on them"),
     CommandSpec::new("sketch.glyphs", "Constraint Glyphs", crate::checked!("sketch.glyphs", glyphs)).icon("eye")
         .enabled(in_sketch)
         .noundo().read_only()
@@ -491,6 +504,9 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
         let c = sk.constraints.iter().find(|c| c.id == cid).cloned().ok_or_else(|| bad(cmd, format!("no constraint `{cid}`")))?;
         super::sketch_group::refuse_held(sk, &cid, cmd)?;
         let v = c.kind.value().ok_or_else(|| bad(cmd, format!("`{cid}` is not a dimension")))?;
+        if c.suppressed {
+            return Err(bad(cmd, format!("`{cid}` is suppressed: Unsuppress it first")));
+        }
         let driven = want.unwrap_or(!c.driven);
         if driven == c.driven {
             if driven && let Some(ref dname) = driven_name {
@@ -739,6 +755,7 @@ fn glyphs(s: &mut Session, p: &Value) -> Result<Value> {
             failing: failing.contains(&c.id),
             // Implied by the others (it removes no freedom) but holding: shown dimmed.
             redundant: ss.report.redundant.contains(&c.id),
+            suppressed: c.suppressed,
         })
         .collect();
     let result = GlyphsResult {
@@ -751,6 +768,144 @@ fn glyphs(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     reply("sketch.glyphs", result)
+}
+
+/// Why constraint `c` of `sk` cannot be suppressed, if it cannot.
+fn cannot_suppress(sk: &Sketch, c: &solidcraft_sketch::Constraint, cmd: &str) -> Result<()> {
+    use ConstraintKind::*;
+    super::sketch_group::refuse_held(sk, &c.id, cmd)?;
+    if c.driven {
+        return Err(bad(cmd, format!("`{}` is a driven dimension: it constrains nothing, so there is nothing to suppress", c.id)));
+    }
+    let follows_offset = match c.kind {
+        Parallel { a, b } => match (sk.curves.get(a), sk.curves.get(b)) {
+            (Some(x), Some(y)) => sk.offsets.iter().any(|o| {
+                (o.sources.iter().any(|(s, _)| *s == x.id) && o.owns_output(&y.id))
+                    || (o.sources.iter().any(|(s, _)| *s == y.id) && o.owns_output(&x.id))
+            }),
+            _ => false,
+        },
+        _ => false,
+    };
+    match c.kind {
+        PatternPoint { .. } | PatternRadius { .. } => Err(bad(cmd, format!("`{}` belongs to a pattern: edit or delete the pattern instead", c.id))),
+        OffsetDistance { .. } => Err(bad(cmd, format!("`{}` belongs to an offset: edit or delete the offset instead", c.id))),
+        _ if follows_offset => Err(bad(cmd, format!("`{}` keeps an offset parallel to its source: edit or delete the offset instead", c.id))),
+        _ => Ok(()),
+    }
+}
+
+/// Suppress or unsuppress constraints: one solve, one undo step, all or nothing.
+fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.suppress";
+    let mut ids: Vec<String> = Vec::new();
+    for id in string_list(cmd, p, "constraints")? {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return Err(bad(cmd, "`constraints` must name at least one constraint"));
+    }
+    let given = crate::params::bool_(p, "suppressed");
+    let mut now = false;
+    let (_, info) = edit(s, p, cmd, true, |sk, _| {
+        let mut found = Vec::new();
+        for id in &ids {
+            let c = sk.constraints.iter().find(|c| c.id == *id).ok_or_else(|| bad(cmd, format!("no constraint `{id}`")))?;
+            found.push(c.suppressed);
+        }
+        now = given.unwrap_or(!found.iter().all(|x| *x));
+        for id in &ids {
+            let Some(ci) = sk.constraints.iter().position(|c| c.id == *id) else { continue };
+            let c = sk.constraints[ci].clone();
+            if now {
+                cannot_suppress(sk, &c, cmd)?;
+                if let Some(slot) = sk.constraints.get_mut(ci) {
+                    slot.suppressed = true;
+                }
+            } else if c.suppressed {
+                super::sketch_group::refuse_held(sk, id, cmd)?;
+                let freedom = dof_now(sk);
+                if let Some(slot) = sk.constraints.get_mut(ci) {
+                    slot.suppressed = false;
+                }
+                // Removing no freedom and holding: the others already determine it. (One that
+                // does not hold is a conflict, which the solve refuses, naming it.)
+                if dof_now(sk) >= freedom && residual_of(sk, id).is_some_and(|r| r <= solidcraft_sketch::CONSISTENT) {
+                    let by: Vec<String> = solidcraft_sketch::determined_by(sk, ci)
+                        .into_iter()
+                        .filter_map(|k| sk.constraints.get(k))
+                        .map(|c| format!("{} ({})", c.id, c.kind.name()))
+                        .collect();
+                    return Err(bad(cmd, format!("that would over-constrain the sketch (`{id}` is already determined by {})", listed(&by))));
+                }
+            }
+        }
+        Ok(())
+    })?;
+    reply(cmd, SuppressResult { constraints: ids, suppressed: now, sketch: info, param_warnings: Vec::new() })
+}
+
+/// Every constraint of a sketch as a row, optionally only those on some curves or points.
+fn constraint_list(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.constraint_list";
+    let id = sketch_store::target(s, p, cmd)?;
+    let (curves, points) = (string_list(cmd, p, "curves")?, string_list(cmd, p, "points")?);
+    let st = s.model.state();
+    let ss = st.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
+    let sk = &ss.sketch;
+    let want_curves: Vec<usize> =
+        curves.iter().map(|c| sk.curve_index(c).ok_or_else(|| bad(cmd, format!("no curve `{c}`")))).collect::<Result<_>>()?;
+    let want_points: Vec<usize> =
+        points.iter().map(|q| sk.resolve_point(q).ok_or_else(|| bad(cmd, format!("no point `{q}`")))).collect::<Result<_>>()?;
+    let filtered = !curves.is_empty() || !points.is_empty();
+    let rows: Vec<ConstraintRow> = sk
+        .constraints
+        .iter()
+        .filter_map(|c| {
+            let (ps, cs) = c.kind.indices();
+            if filtered {
+                let on_curve = cs.iter().any(|k| want_curves.contains(k))
+                    || ps.iter().any(|q| want_curves.iter().any(|k| sk.curves.get(*k).is_some_and(|cu| cu.kind.uses(*q))));
+                if !on_curve && !ps.iter().any(|q| want_points.contains(q)) {
+                    return None;
+                }
+            }
+            let dimension = c.kind.is_dimension();
+            let angle = c.kind.is_angle();
+            let status = if c.suppressed {
+                "suppressed"
+            } else if sk.is_held(&c.id) {
+                "held"
+            } else if ss.report.failing.contains(&c.id) {
+                "failing"
+            } else if ss.report.redundant.contains(&c.id) {
+                "redundant"
+            } else if c.driven {
+                "driven"
+            } else {
+                "ok"
+            };
+            Some(ConstraintRow {
+                id: c.id.clone(),
+                kind: c.kind.name().to_string(),
+                dimension,
+                value: c.kind.value().map(|v| if angle { v.to_degrees() } else { v }),
+                unit: dimension.then(|| if angle { "deg" } else { "mm" }.to_string()),
+                param: c.param.clone().or_else(|| c.driven_param.clone()),
+                driven: c.driven,
+                suppressed: c.suppressed,
+                status: status.to_string(),
+                curves: cs.iter().filter_map(|k| sk.curves.get(*k)).map(|cu| cu.id.clone()).collect(),
+                points: ps.iter().filter_map(|q| sk.points.get(*q)).map(|pt| pt.id.clone()).collect(),
+            })
+        })
+        .collect();
+    reply(
+        cmd,
+        ConstraintListResult { constraints: rows, dof: ss.report.shown_dof(), solved: ss.report.keeps_orientation(), param_warnings: Vec::new() },
+    )
 }
 
 /// Snap inference for a click at `at`: the nearest sketch point (coincident), the midpoint of a

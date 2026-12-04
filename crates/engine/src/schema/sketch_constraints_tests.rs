@@ -476,9 +476,20 @@ fn suppress_and_constraint_list_outputs_match_their_schemas() {
     let output = |id: &str| crate::find_command(id).and_then(|c| c.output).map(|f| f()).unwrap_or_else(|| panic!("{id} has no output schema"));
     let d = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": 4}));
     let g = run(&mut s, "sketch.glyphs", json!({}));
-    let did = g["glyphs"].as_array().into_iter().flatten().find(|x| x["param"] == d["param"]).and_then(|x| x["id"].as_str()).unwrap_or_default().to_string();
+    let did = g["glyphs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|x| x["param"] == d["param"])
+        .and_then(|x| x["id"].as_str())
+        .unwrap_or_default()
+        .to_string();
     assert!(!did.is_empty(), "{g}");
-    for p in [json!({"constraints": [did]}), json!({"constraints": [did], "suppressed": false}), json!({"constraints": did, "suppressed": true, "sketch": null})] {
+    for p in [
+        json!({"constraints": [did]}),
+        json!({"constraints": [did], "suppressed": false}),
+        json!({"constraints": did, "suppressed": true, "sketch": null}),
+    ] {
         let r = run(&mut s, "sketch.suppress", p);
         matches(output("sketch.suppress"), &r);
         assert_eq!(keys(&r), vec!["constraints", "created", "sketch", "suppressed"], "{r}");

@@ -4399,15 +4399,17 @@ fn a_suppressed_dimensions_parameter_still_feeds_other_expressions() {
     let ((d1, p1), (_, _)) = dimensioned_rectangle(&mut s);
     run(&mut s, "sketch.suppress", json!({"constraints": [d1]}));
     assert!(s.doc.param(&p1).is_some(), "the parameter stays in the table");
-    // l3 is as long as l1 was dimensioned, and l4 twice it.
-    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "value": format!("{p1} * 2")}));
-    assert!((side_length(&s, "l3") - 80.0).abs() < 1e-6, "{}", side_length(&s, "l3"));
-    run(&mut s, "parameters.change", json!({"name": p1, "expression": "50 mm"}));
-    assert!((side_length(&s, "l3") - 100.0).abs() < 1e-6, "the expression follows the parameter: {}", side_length(&s, "l3"));
+    // A circle whose diameter is the parameter over eight (a side of the rectangle would be tied to l1).
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 15], "radius": 3}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": format!("{p1} / 8")}));
+    let radius = |s: &Session| sketch(s).radius(sketch(s).curve_index("c1").unwrap()).unwrap();
+    assert!((radius(&s) - 2.5).abs() < 1e-6, "{}", radius(&s));
+    run(&mut s, "parameters.change", json!({"name": p1, "expression": "48 mm"}));
+    assert!((radius(&s) - 3.0).abs() < 1e-6, "the expression follows the parameter: {}", radius(&s));
     assert!((side_length(&s, "l1") - 40.0).abs() < 1e-6, "the suppressed dimension moves nothing");
     assert!(suppressed(&s, &d1));
     run(&mut s, "sketch.suppress", json!({"constraints": [d1], "suppressed": false}));
-    assert!((side_length(&s, "l1") - 50.0).abs() < 1e-6, "it drives again with the edited value: {}", side_length(&s, "l1"));
+    assert!((side_length(&s, "l1") - 48.0).abs() < 1e-6, "it drives again with the edited value: {}", side_length(&s, "l1"));
 }
 
 /// The constraint list gives every constraint a row; naming curves or points keeps the
@@ -4423,12 +4425,22 @@ fn constraint_list_filters_by_curves_and_points() {
     let sk = sketch(&s);
     let all = run(&mut s, "sketch.constraint_list", json!({}));
     let rows = all["constraints"].as_array().unwrap();
-    assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), sk.constraints.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+    assert_eq!(
+        rows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(),
+        sk.constraints.iter().map(|c| c.id.clone()).collect::<Vec<_>>()
+    );
     assert_eq!(all["dof"], json!(freedom(&s)), "{all}");
     assert_eq!(all["solved"], json!(true), "{all}");
     let row = rows.iter().find(|r| r["id"] == json!(d1)).unwrap();
     assert_eq!(
-        (row["dimension"].clone(), row["value"].as_f64(), row["unit"].clone(), row["param"].clone(), row["suppressed"].clone(), row["status"].clone()),
+        (
+            row["dimension"].clone(),
+            row["value"].as_f64(),
+            row["unit"].clone(),
+            row["param"].clone(),
+            row["suppressed"].clone(),
+            row["status"].clone()
+        ),
         (json!(true), Some(40.0), json!("mm"), json!(p1), json!(true), json!("suppressed")),
         "{row}"
     );
@@ -4440,7 +4452,11 @@ fn constraint_list_filters_by_curves_and_points() {
 
     // Only what touches the circle.
     let only = run(&mut s, "sketch.constraint_list", json!({"curves": ["c1"]}));
-    assert_eq!(ids(&json!(only["constraints"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>())), vec![radius.clone()], "{only}");
+    assert_eq!(
+        ids(&json!(only["constraints"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>())),
+        vec![radius.clone()],
+        "{only}"
+    );
     // What touches line l1 or one of its end points, worked out from the sketch itself.
     let ci = sk.curve_index("l1").unwrap();
     let on_l1: Vec<String> = sk

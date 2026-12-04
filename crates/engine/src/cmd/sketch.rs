@@ -1318,6 +1318,12 @@ pub(super) fn ids_of(sk: &Sketch, curves: &[usize]) -> Vec<String> {
 }
 
 pub(super) fn add_c(sk: &mut Sketch, k: ConstraintKind) -> Result<String> {
+    // Saying again what a suppressed constraint says brings that one back, not a second copy.
+    if let Some(twin) = sk.same_constraint(&k).map(str::to_string)
+        && let Some(c) = sk.constraints.iter_mut().find(|c| c.id == twin)
+    {
+        c.suppressed = false;
+    }
     Ok(sk.add_constraint(k, None)?)
 }
 
