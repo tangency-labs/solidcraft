@@ -19,7 +19,14 @@ const BODY: &str = "Box";
 const FEATURE: u64 = 7;
 
 fn corner(edges: &[&str]) -> ModelPoint {
-    ModelPoint { body: BODY.into(), origin_feature: FEATURE, edges: edges.iter().map(|e| e.to_string()).collect(), centre: false, path: Vec::new() }
+    ModelPoint {
+        body: BODY.into(),
+        origin_feature: FEATURE,
+        edges: edges.iter().map(|e| e.to_string()).collect(),
+        centre: false,
+        end_of_first: None,
+        path: Vec::new(),
+    }
 }
 
 fn edge(name: &str) -> ModelEdge {
@@ -495,6 +502,23 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
         assert_eq!(changed("path", json!([0])), rule("an occurrence path is at most 64 occurrences, none of them 0"));
         assert!(changed("edges", json!(["F4:boss"])).starts_with("damaged drawing: "), "{key}: a face has no edges");
     }
+}
+
+/// An inch length shows the places it is asked for. 38.1 mm is 1.5 in (38.1 / 25.4 =
+/// 1.5000000000000002), so 0, 1, 2 and 3 places read "2", "1.5", "1.50" and "1.500". 80 mm is
+/// 80 / 25.4 = 3.1496062992125986 in: two places round it to "3.15", four keep "3.1496".
+#[test]
+fn an_inch_length_shows_the_decimals_it_asks_for() {
+    let inch_and_a_half = 38.1;
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 0), "2");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 1), "1.5");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 2), "1.50");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 3), "1.500");
+    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "Ø1.5");
+    assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 2), "3.15");
+    assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 4), "3.1496");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 0), "38");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 1), "38.1");
 }
 
 /// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).
@@ -1066,4 +1090,36 @@ fn a_free_edge_across_the_contour_is_refused_with_its_cause() {
     let got = contour_on(&b, &seen, &Sphere { center: Vec3::ZERO, radius: 6.0 }, &faces, &rim);
     let refused = |why: &str| why.contains("without exactly one face across it") && why.ends_with("give a radius another way");
     assert!(matches!(&got, Err(Status::Unmeasurable(why)) if refused(why)), "{got:?}");
+}
+
+/// A corner's `end_of_first` reads as `start` or `end`, and as the flag it was first saved as:
+/// `true` is the end the first edge runs to, `false` or nothing is no end. It is written back as
+/// the end it names, and not at all when there is none.
+#[test]
+fn a_corner_reads_its_saved_end_of_first_old_or_new() {
+    let corner = |end: Value| {
+        let mut saved = json!({"body": BODY, "origin_feature": FEATURE, "edges": ["a", "b"], "centre": false, "path": []});
+        if !end.is_null() {
+            saved["end_of_first"] = end;
+        }
+        serde_json::from_value::<ModelPoint>(saved).unwrap()
+    };
+    for (saved, reads) in [
+        (json!("start"), Some(EdgeEnd::Start)),
+        (json!("end"), Some(EdgeEnd::End)),
+        (json!(true), Some(EdgeEnd::End)),
+        (json!(false), None),
+        (Value::Null, None),
+    ] {
+        let point = corner(saved.clone());
+        assert_eq!(point.end_of_first, reads, "{saved}");
+        let written = serde_json::to_value(&point).unwrap();
+        assert_eq!(written.get("end_of_first"), reads.map(|end| serde_json::to_value(end).unwrap()).as_ref(), "{saved}");
+    }
+    assert!(
+        serde_json::from_value::<ModelPoint>(
+            json!({"body": BODY, "origin_feature": FEATURE, "edges": ["a", "b"], "centre": false, "path": [], "end_of_first": "middle"})
+        )
+        .is_err()
+    );
 }

@@ -200,11 +200,25 @@ fn select_all_in_the_transcript_takes_the_whole_conversation() {
         h.app.agent_chat.items.splice(
             0..0,
             [
-                Item::User { text: "Make a plate".into(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new() },
+                Item::User {
+                    text: "Make a plate".into(),
+                    image: false,
+                    pictures: Vec::new(),
+                    context: Context::default(),
+                    files: Vec::new(),
+                    quotes: Vec::new(),
+                },
                 Item::Agent { thought: false, text: reply.into() },
                 Item::Agent { thought: true, text: "THOUGHT DELTA".into() },
                 Item::Notice { text: "NOTICE EPSILON".into(), error: false },
-                Item::User { text: "Thanks".into(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new() },
+                Item::User {
+                    text: "Thanks".into(),
+                    image: false,
+                    pictures: Vec::new(),
+                    context: Context::default(),
+                    files: Vec::new(),
+                    quotes: Vec::new(),
+                },
             ],
         );
         h.frames(4);
@@ -460,7 +474,7 @@ fn a_sign_in_request_keeps_the_question_for_after_the_login() {
 #[test]
 fn a_plan_update_replaces_the_turns_plan() {
     let mut c = chat();
-    c.push(Item::User { text: "go".into(), image: false, pictures: Vec::new(), files: Vec::new(), context: Context::default() });
+    c.push(Item::User { text: "go".into(), image: false, pictures: Vec::new(), files: Vec::new(), context: Context::default(), quotes: Vec::new() });
     c.on_event(Event::Plan(vec![("a".into(), "pending".into())]));
     c.on_event(Event::Text { thought: false, text: "working".into() });
     c.on_event(Event::Plan(vec![("a".into(), "completed".into())]));
@@ -786,7 +800,7 @@ fn show_in_model_highlights_only_the_assistants_features() {
     assert_eq!(app.highlighted().as_slice(), std::slice::from_ref(&target), "changing selection keeps the separate model highlight");
     app.home.open = true;
     assert!(!app.highlighted().contains(&target), "Home does not show the model");
-    let _ = crate::fonts::test_context().run_ui(egui::RawInput::default(), |ui| app.ui(ui));
+    crate::fonts::test_context().run_ui(egui::RawInput::default(), |ui| app.ui(ui)).drop_without_applying_deltas();
     assert!(app.home.open, "the Home frame did not leave Home");
     app.home.open = false;
     assert!(!app.highlighted().contains(&target), "returning from Home does not restore the highlight");
@@ -1615,6 +1629,137 @@ fn the_plan_comes_with_the_question_that_asks_to_approve_it() {
     assert!(matches!(app.agent_chat.items.last(), Some(Item::Permission { answer: None, plan: Some(p), .. }) if *p == plan));
     assert!(script.calls().iter().all(|c| !c.starts_with("permission:")), "the user answers it");
     assert_eq!(status(&app)["items"][0]["plan"], json!(plan));
+}
+
+/// In the agent's plan mode nothing in the design changes (#19571): a modelling command, a file
+/// action that would ask and a Hole review are refused with the reason, under every permission
+/// setting and after "always allow"; reads still run, and the same command runs once the agent
+/// leaves plan mode.
+#[test]
+fn plan_mode_changes_nothing_in_the_design() {
+    let get = |r: Receiver<Value>| r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    for mode in agents::Mode::ALL {
+        let (mut app, tx) = app_in_a_turn();
+        app.preferences.ai_permissions = mode;
+        agents::remember(&mut app.preferences, "", &gate::tool_key("engine.execute", &boxed(0.0)));
+        app.agent_chat.mode = "plan".into();
+        let undo = app.session.undo.len();
+        let change = ask(&tx, "engine.execute", boxed(0.0));
+        let save = ask(&tx, "engine.execute", json!({"command": "file.save", "params": {"path": "/tmp/x.sc"}}));
+        let read = ask(&tx, "document.inspect", json!({}));
+        frame(&mut app);
+        let refused = get(change);
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("plan mode")), "{mode:?}: {refused}");
+        assert!(get(save)["error"].as_str().is_some_and(|e| e.contains("plan mode")), "{mode:?}");
+        assert_eq!(get(read)["ok"], true, "{mode:?}: reads run");
+        assert_eq!(app.session.undo.len(), undo, "{mode:?}: nothing changed");
+        assert!(app.agent_chat.held.is_empty(), "{mode:?}: nothing waits for the user");
+        assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, .. } if text.contains("plan mode"))), "{mode:?}");
+
+        app.agent_chat.on_event(Event::Modes { current: "default".into(), available: Vec::new() });
+        let after = ask(&tx, "engine.execute", boxed(20.0));
+        frame(&mut app);
+        assert!(app.agent_chat.held.is_empty(), "{mode:?}: remembered, so it doesn't ask");
+        assert_eq!(get(after)["ok"], true, "{mode:?}: out of plan mode it runs");
+    }
+
+    // A change held before the agent went into plan mode isn't run by Allow while it plans.
+    let (mut app, tx) = app_in_a_turn();
+    app.preferences.ai_permissions = agents::Mode::Ask;
+    app.agent_chat.mode = "default".into();
+    let undo = app.session.undo.len();
+    let held = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(app.agent_chat.held.len(), 1, "Ask holds it");
+    app.agent_chat.on_event(Event::Modes { current: "plan".into(), available: Vec::new() });
+    let id = app.agent_chat.held[0].id;
+    approve(&mut app, id, true);
+    frame(&mut app);
+    assert!(get(held)["error"].as_str().is_some_and(|e| e.contains("plan mode")), "refused, with the reason");
+    assert_eq!(app.session.undo.len(), undo, "nothing changed");
+    assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Approval { answer: Some(false), .. })), "the card shows it wasn't run");
+}
+
+/// A plan approved with "Yes, manually approve edits" makes each design change ask, even under
+/// Auto-allow model edits, until the agent's mode moves on from the one that answer chose; New
+/// chat ends it too. Approved with "auto mode", changes go by the permission setting (#19571).
+#[test]
+fn manually_approving_a_plan_asks_before_each_change() {
+    let get = |r: Receiver<Value>| r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    let plan_card = |app: &mut SolveApp| {
+        app.agent_chat.mode = "plan".into();
+        app.agent_chat.items.push(Item::Permission {
+            key: 1,
+            title: "Ready to code?".into(),
+            options: vec![
+                PermissionOption { id: "exit-plan-auto".into(), name: "Yes, and use auto mode".into(), kind: "allow_always".into() },
+                PermissionOption { id: "exit-plan-default".into(), name: "Yes, manually approve edits".into(), kind: "allow_once".into() },
+                PermissionOption { id: "reject".into(), name: "No, keep planning".into(), kind: "reject_once".into() },
+            ],
+            answer: None,
+            plan: Some("# Plan\n\n1. Two boxes.".into()),
+        });
+        app.agent_chat.items.len() - 1
+    };
+    let answer_plan = |app: &mut SolveApp, option: &str| {
+        let index = plan_card(app);
+        app.agent_chat.answer(index, Some(option));
+    };
+    let (mut app, tx) = app_in_a_turn();
+    answer_plan(&mut app, "exit-plan-default");
+    let early = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(app.agent_chat.held.len(), 1, "asks before the agent's mode switch is reported");
+    app.agent_chat.on_event(Event::Modes { current: "default".into(), available: Vec::new() });
+    let asked = ask(&tx, "engine.execute", boxed(20.0));
+    frame(&mut app);
+    assert_eq!(app.agent_chat.held.len(), 2, "asks under Auto-allow model edits");
+    assert!(matches!(app.agent_chat.items.last(), Some(Item::Approval { answer: None, .. })));
+    let read = ask(&tx, "document.inspect", json!({}));
+    frame(&mut app);
+    assert_eq!(get(read)["ok"], true, "reads run");
+    let first = app.agent_chat.held[0].id;
+    approve(&mut app, first, true);
+    frame(&mut app);
+    assert_eq!(get(early)["ok"], true, "runs once allowed");
+    drop(asked);
+
+    app.agent_chat.on_event(Event::Modes { current: "acceptEdits".into(), available: Vec::new() });
+    let moved_on = ask(&tx, "engine.execute", boxed(40.0));
+    frame(&mut app);
+    assert_eq!(get(moved_on)["ok"], true, "the mode moved on: the permission setting decides again");
+
+    // Back to plan mode after the switch is moving on too: the next default mode, reached
+    // without a plan answered, goes by the permission setting.
+    answer_plan(&mut app, "exit-plan-default");
+    for mode in ["default", "plan", "default"] {
+        app.agent_chat.on_event(Event::Modes { current: mode.into(), available: Vec::new() });
+    }
+    let after_replan = ask(&tx, "engine.execute", boxed(60.0));
+    frame(&mut app);
+    assert_eq!(get(after_replan)["ok"], true, "a return to plan mode ended manual approval");
+
+    answer_plan(&mut app, "exit-plan-default");
+    new_chat(&mut app);
+    assert!(app.agent_chat.manual_edits.is_none(), "New chat ends it");
+
+    // A plan's question left open when its message ended can't approve a later plan, and one
+    // answered outside a message approves nothing.
+    let (mut app, _tx) = app_in_a_turn();
+    let stale = plan_card(&mut app);
+    end_turn(&mut app);
+    app.agent_chat.answer(stale, Some("exit-plan-default"));
+    assert!(matches!(&app.agent_chat.items[stale], Item::Permission { answer: Some(_), .. }), "retired when the message ended");
+    let late = plan_card(&mut app);
+    app.agent_chat.answer(late, Some("exit-plan-default"));
+    assert!(!app.agent_chat.plan_approved && app.agent_chat.manual_edits.is_none(), "no plan approved");
+
+    let (mut app, tx) = app_in_a_turn();
+    answer_plan(&mut app, "exit-plan-auto");
+    app.agent_chat.on_event(Event::Modes { current: "auto".into(), available: Vec::new() });
+    let auto = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(get(auto)["ok"], true, "auto mode: Auto-allow model edits runs it");
 }
 
 /// Plans not changed for a week are deleted when the agent starts; newer ones, anything that isn't
@@ -5237,7 +5382,7 @@ fn an_agents_markdown_is_drawn_as_blocks() {
     assert!(h.widget("Gearbox").is_some(), "a cell of the table is drawn");
     assert!(h.widget("|---|---|").is_none(), "the line under the header is not shown");
     // A hostile reply draws too (no panic, bounded work).
-    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "*".repeat(50_000) + &"[".repeat(5_000) + &"`a".repeat(5_000) });
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "*".repeat(50_000) + "[".repeat(5_000).as_str() + "`a".repeat(5_000).as_str() });
     h.frames(3);
     // So does a table with 16 columns and as many rows as the input allows (#16256): it stays
     // preformatted text instead of becoming a couple of million labels.
@@ -5385,7 +5530,14 @@ fn the_selection_checkbox_and_the_chips_are_drawn() {
     h.frames(3);
     assert!(h.widget("Attach selection (4)").is_some(), "it counts what is selected");
     let context = context::describe_selection(&mut h.app.session);
-    h.app.agent_chat.items.push(Item::User { text: "look".into(), image: false, pictures: Vec::new(), context, files: Vec::new() });
+    h.app.agent_chat.items.push(Item::User {
+        text: "look".into(),
+        image: false,
+        pictures: Vec::new(),
+        context,
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
     h.frames(3);
     for heading in ["Elements 2", "Features 1", "Bodies 1"] {
         assert!(h.widget(heading).is_some(), "{heading} is drawn");
@@ -5663,6 +5815,7 @@ fn a_messages_pictures_open_in_a_viewer() {
         pictures: Vec::new(),
         files: Vec::new(),
         context: Context::default(),
+        quotes: Vec::new(),
     });
     h.frames(3);
     let [x, y] = h.widget("View attached").expect("the plain caption is drawn");
@@ -5673,7 +5826,14 @@ fn a_messages_pictures_open_in_a_viewer() {
     h.app.agent_chat.items.clear();
     let pictures = vec![Picture::new(test_png([200, 30, 30, 255], 8), "first view"), Picture::new(test_png([30, 30, 200, 255], 16), "")];
     let ours = pictures.clone();
-    h.app.agent_chat.items.push(Item::User { text: "look".into(), image: true, pictures, files: Vec::new(), context: Context::default() });
+    h.app.agent_chat.items.push(Item::User {
+        text: "look".into(),
+        image: true,
+        pictures,
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
     h.frames(2);
     // Decoded in the background: let both finish before looking for thumbnails.
     for picture in &ours {
@@ -5717,16 +5877,38 @@ fn a_messages_pictures_open_in_a_viewer() {
 #[test]
 fn the_picture_goes_to_the_message_it_was_taken_for() {
     let mut chat = AgentChat::default();
-    chat.push(Item::User { text: "no picture".into(), image: false, pictures: Vec::new(), files: Vec::new(), context: Context::default() });
+    chat.push(Item::User {
+        text: "no picture".into(),
+        image: false,
+        pictures: Vec::new(),
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
     chat.push(Item::User {
         text: "first".into(),
         image: true,
         pictures: vec![Picture::new(vec![1], "")],
         files: Vec::new(),
         context: Context::default(),
+        quotes: Vec::new(),
     });
-    chat.push(Item::User { text: "second".into(), image: true, pictures: Vec::new(), files: Vec::new(), context: Context::default() });
-    chat.push(Item::User { text: "third".into(), image: true, pictures: Vec::new(), files: Vec::new(), context: Context::default() });
+    chat.push(Item::User {
+        text: "second".into(),
+        image: true,
+        pictures: Vec::new(),
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
+    chat.push(Item::User {
+        text: "third".into(),
+        image: true,
+        pictures: Vec::new(),
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
     let sizes = |chat: &AgentChat| -> Vec<usize> {
         chat.items
             .iter()
@@ -5760,7 +5942,14 @@ fn a_message_sent_again_after_sign_in_stays_the_message_it_was() {
     let (mut app, script, ctx) = app_with_script();
     app.agent_chat.images = true;
     // An older message that wanted a picture and has none.
-    app.agent_chat.push(Item::User { text: "older".into(), image: true, pictures: Vec::new(), files: Vec::new(), context: Context::default() });
+    app.agent_chat.push(Item::User {
+        text: "older".into(),
+        image: true,
+        pictures: Vec::new(),
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
     app.agent_chat.attach_view = true;
     send(&mut app, &ctx, "the new one".into());
     let place = app.agent_chat.items.len() - 1;
@@ -5793,6 +5982,7 @@ fn the_viewer_opens_in_the_popped_out_window() {
         pictures: vec![Picture::new(test_png([200, 30, 30, 255], 8), "first view")],
         context: Context::default(),
         files: Vec::new(),
+        quotes: Vec::new(),
     });
     h.frames(2);
     let Item::User { pictures, .. } = &h.app.agent_chat.items[0] else { panic!("the message") };
@@ -6120,8 +6310,9 @@ fn a_full_queue_keeps_the_words_and_their_picks() {
     let (mut app, _script, ctx) = app_with_script();
     let sels = box_selection(&mut app);
     app.agent_chat.state = Some(State::Busy);
-    app.agent_chat.pending =
-        (0..MAX_PENDING).map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new() }).collect();
+    app.agent_chat.pending = (0..MAX_PENDING)
+        .map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new(), quotes: Vec::new() })
+        .collect();
     app.agent_chat.input = "see ".into();
     pick_pill(&mut app, 4, &sels[3..]);
     let text = std::mem::take(&mut app.agent_chat.input);
@@ -6404,7 +6595,14 @@ fn hovering_a_chip_lights_what_it_stands_for() {
     h.call("ui.agent_chat", json!({"open": true}));
     let sels = box_selection(&mut h.app);
     let context = context::describe(&mut h.app.session, &sels);
-    h.app.agent_chat.items.push(Item::User { text: "look".into(), image: false, pictures: Vec::new(), context: context.clone(), files: Vec::new() });
+    h.app.agent_chat.items.push(Item::User {
+        text: "look".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: context.clone(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
     h.frames(4);
     assert!(h.app.highlighted().iter().all(|s| !sels.contains(s)), "nothing is lit without the pointer");
     // The feature's chip is the third item.
@@ -6430,7 +6628,7 @@ fn hovering_a_pill_in_a_sent_message_lights_its_group() {
     let mut context = in_pill;
     context.merge(context::describe(&mut h.app.session, &sels[3..]));
     let text = format!("check {} against the body", pills::marker(1, "the feature"));
-    h.app.agent_chat.items.push(Item::User { text, image: false, pictures: Vec::new(), context, files: Vec::new() });
+    h.app.agent_chat.items.push(Item::User { text, image: false, pictures: Vec::new(), context, files: Vec::new(), quotes: Vec::new() });
     h.frames(4);
     let at = solidcraft_ui_registry::handle_at("agent_chat:sent:0:pill:1").expect("the pill is drawn in the message");
     h.call("ui.move", json!({"x": at.x, "y": at.y}));
@@ -6456,7 +6654,14 @@ fn hovering_a_chip_in_the_shared_layout_lights_its_target_until_the_pointer_leav
     let body = Sel::Body { name: "Plate".into() };
     let context = context::describe(&mut h.app.session, std::slice::from_ref(&body));
     let at = h.app.agent_chat.items.len();
-    h.app.agent_chat.items.push(Item::User { text: "look".into(), image: false, pictures: Vec::new(), context, files: Vec::new() });
+    h.app.agent_chat.items.push(Item::User {
+        text: "look".into(),
+        image: false,
+        pictures: Vec::new(),
+        context,
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
     h.frames(4);
     assert!(!h.app.highlighted().contains(&body), "nothing is lit without the pointer");
     let chip = solidcraft_ui_registry::handle_at(&format!("agent_chat:sent:{at}:chip:0")).expect("the chip is drawn");
@@ -6477,7 +6682,14 @@ fn chips_of_things_that_are_gone_are_flagged() {
     h.call("ui.agent_chat", json!({"open": true}));
     let sels = box_selection(&mut h.app);
     let context = context::describe(&mut h.app.session, &sels);
-    h.app.agent_chat.items.push(Item::User { text: "look".into(), image: false, pictures: Vec::new(), context: context.clone(), files: Vec::new() });
+    h.app.agent_chat.items.push(Item::User {
+        text: "look".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: context.clone(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
     h.app.agent_chat.pills = vec![Pill { id: 1, label: "all".into(), context: context.clone().in_group(1, "all") }];
     h.app.agent_chat.input = pills::marker(1, "all");
     h.app.agent_chat.chips_version += 1;
@@ -6537,6 +6749,7 @@ fn attached_pictures_of_any_format_are_decoded_in_the_background() {
             pictures: vec![picture.clone()],
             files: Vec::new(),
             context: Context::default(),
+            quotes: Vec::new(),
         });
         h.frames(2);
         assert!(until_decoded(&mut h, &picture), "{format:?} was decoded");
@@ -6553,6 +6766,7 @@ fn attached_pictures_of_any_format_are_decoded_in_the_background() {
         pictures: vec![broken.clone()],
         files: Vec::new(),
         context: Context::default(),
+        quotes: Vec::new(),
     });
     assert!(until_decoded(&mut h, &broken));
     assert!(matches!(broken.decode.texture.get(), Some(None)), "it could not be read");
@@ -6565,7 +6779,14 @@ fn attached_pictures_of_any_format_are_decoded_in_the_background() {
 fn an_attached_picture_and_the_views_picture_share_the_viewer() {
     let mut chat = AgentChat::default();
     let attached = Picture::shared(Arc::new(encoded(image::ImageFormat::Jpeg, 16)), "photo.jpg", false);
-    chat.push(Item::User { text: "see".into(), image: true, pictures: vec![attached], files: Vec::new(), context: Context::default() });
+    chat.push(Item::User {
+        text: "see".into(),
+        image: true,
+        pictures: vec![attached],
+        files: Vec::new(),
+        context: Context::default(),
+        quotes: Vec::new(),
+    });
     chat.keep_picture(Some(0), encoded(image::ImageFormat::Png, 8));
     let Some(Item::User { pictures, .. }) = chat.items.last() else { panic!("a sent message") };
     assert_eq!(pictures.iter().map(|p| (p.note.as_str(), p.view)).collect::<Vec<_>>(), [("photo.jpg", false), ("", true)]);
@@ -7064,6 +7285,7 @@ fn chat_with_copiable_messages() -> crate::scenario::Harness {
         pictures: Vec::new(),
         files: Vec::new(),
         context: Context::default(),
+        quotes: Vec::new(),
     });
     h.app.agent_chat.items.push(Item::Agent { thought: false, text: "# Result\n\nA plate with holes.\n\n```rust\nlet x = 1;\n```".into() });
     h.frames(3);
@@ -7200,6 +7422,7 @@ fn a_picture_only_prompt_and_a_thought_have_no_copy_message_action() {
         pictures: Vec::new(),
         files: Vec::new(),
         context: Context::default(),
+        quotes: Vec::new(),
     });
     h.app.agent_chat.items.push(Item::Agent { thought: true, text: "pondering".into() });
     h.frames(3);
@@ -7586,6 +7809,7 @@ fn shared_assistant_header_uses_live_status_and_one_click_starts_one_new_chat() 
         image: false,
         context: Context::default(),
         files: Vec::new(),
+        quotes: Vec::new(),
     });
     h.app.preferences.agents =
         (0..24).map(|n| agents::AgentConfig { id: format!("review-{n}"), name: format!("Review provider {n}"), ..Default::default() }).collect();
@@ -7734,7 +7958,8 @@ fn editing_a_queued_message_keeps_its_marks_and_groups_together() {
     let mut context = context::describe(&mut app.session, &sels[3..]).in_group(1, "Body1");
     context.merge(context::describe(&mut app.session, &sels[2..3]).in_group(2, "the feature"));
     context.merge(context::describe(&mut app.session, &sels[..1]));
-    let mut queued = Pending { text: "fit «1: Body1» to «2: the feature» now".into(), image: false, context, files: Vec::new() };
+    let mut queued =
+        Pending { text: "fit «1: Body1» to «2: the feature» now".into(), image: false, context, files: Vec::new(), quotes: Vec::new() };
     queued.text = "fit «2: the feature» to «9: typed» now".into();
     queued.regroup();
     assert_eq!(queued.text, "fit «1: the feature» to ‹9: typed› now");
@@ -8249,10 +8474,10 @@ fn markdown_snapshot_preserves_retained_message_bodies_in_order() {
     let prompt = "図面を確認  \r\n\r\n- First\r\n- Second  \r\n";
     let reply = "### Result\n\nCheck the numbers.\n\n```rust\nlet radius = 4;  \n```\n\t ";
     let items = [
-        Item::User { text: prompt.into(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new() },
+        Item::User { text: prompt.into(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new(), quotes: Vec::new() },
         Item::Agent { thought: false, text: reply.into() },
         Item::Agent { thought: false, text: " \t\n  ".into() },
-        Item::User { text: String::new(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new() },
+        Item::User { text: String::new(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new(), quotes: Vec::new() },
     ];
 
     let snapshot = export::markdown_snapshot(&items, false);
@@ -8278,6 +8503,7 @@ fn markdown_snapshot_keeps_attachments_and_filters_chat_cards() {
             ],
             files: vec!["- draft.step".into(), "1. part.step".into(), "2) alternate.step".into()],
             context: Context { groups: vec![(1, "secret-context".into())], ..Context::default() },
+            quotes: Vec::new(),
         },
         Item::Agent { thought: true, text: "secret-thought".into() },
         Item::Plan(vec![("secret-plan".into(), "pending".into())]),
@@ -8353,7 +8579,14 @@ fn markdown_snapshot_keeps_later_sections_out_of_an_unfinished_code_block() {
         let partial_reply = format!("{lead}\n\n{indent}{fence}rust\n{indent}let height = 10;  ");
         let items = [
             Item::Agent { thought: false, text: partial_reply.clone() },
-            Item::User { text: "Continue".into(), image: false, pictures: Vec::new(), files: Vec::new(), context: Context::default() },
+            Item::User {
+                text: "Continue".into(),
+                image: false,
+                pictures: Vec::new(),
+                files: Vec::new(),
+                context: Context::default(),
+                quotes: Vec::new(),
+            },
         ];
 
         let snapshot = export::markdown_snapshot(&items, true);
@@ -9000,6 +9233,426 @@ fn background_tab_never_restores_revoked_plugin_grants_and_only_propagates_revok
     assert!(!app.session.plugin_state.grants.contains_key("keeper"));
 }
 
+// ---- Tab status marks ----
+
+use tab_status::{TabStatus, assistant_overview, tab_status, tab_status_for, tab_statuses};
+
+#[test]
+fn tab_status_follows_its_priority() {
+    use TabStatus::{Done, Error, NeedsAuth, Waiting, Working};
+    assert_eq!(tab_status_for(State::Busy, 2, true, true, true), Some(Waiting(2)), "approvals first");
+    assert_eq!(tab_status_for(State::Ready, 1, false, false, false), Some(Waiting(1)));
+    assert_eq!(tab_status_for(State::Busy, 0, true, true, true), Some(Working));
+    assert_eq!(tab_status_for(State::Starting, 0, false, false, false), Some(Working));
+    assert_eq!(tab_status_for(State::Failed, 0, false, false, true), Some(Error));
+    assert_eq!(tab_status_for(State::Exited, 0, false, false, true), Some(Error));
+    assert_eq!(tab_status_for(State::Ready, 0, true, false, true), Some(Error), "a stopped turn");
+    assert_eq!(tab_status_for(State::Ready, 0, false, true, true), Some(Error), "a turn that ended with an error");
+    assert_eq!(tab_status_for(State::NeedsAuth, 0, false, false, true), Some(NeedsAuth));
+    assert_eq!(tab_status_for(State::Ready, 0, false, false, true), Some(Done));
+    assert_eq!(tab_status_for(State::Off, 0, false, false, true), Some(Done));
+    assert_eq!(tab_status_for(State::Ready, 0, false, false, false), None);
+    assert_eq!(tab_status_for(State::Off, 0, false, false, false), None);
+}
+
+/// A tab whose agent was asked once, with the panel closed.
+fn tab_that_asked() -> (SolveApp, Script, egui::Context) {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.open = false;
+    send(&mut app, &ctx, "first request".into());
+    (app, script, ctx)
+}
+
+#[test]
+fn a_turn_ending_behind_leaves_a_done_mark_until_the_tab_is_shown() {
+    let (mut app, first, ctx) = tab_that_asked();
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    assert_eq!(app.docs.active, 1);
+    assert_eq!(tab_statuses(&app), vec![Some(TabStatus::Working), None]);
+    ended(&first, "");
+    poll(&mut app, &ctx);
+    assert!(app.docs.slot(0).unwrap().agent_chat.unread_done);
+    assert!(!app.agent_chat.unread_done);
+    assert_eq!(tab_statuses(&app), vec![Some(TabStatus::Done), None]);
+    crate::documents::switch(&mut app, 0);
+    assert!(!app.agent_chat.unread_done, "showing the tab is seeing it");
+    assert_eq!(tab_statuses(&app), vec![None, None]);
+}
+
+#[test]
+fn clicking_the_shown_tab_over_the_start_page_clears_its_done_mark() {
+    let (mut app, script, ctx) = tab_that_asked();
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.unread_done, "the panel was closed");
+    let active = app.docs.active;
+
+    // The design is already in view: its tab clicked again, or the control channel's `switch` (as a
+    // save prompt shows the tab it asks about), shows nothing new and keeps the mark.
+    app.home.open = false;
+    crate::documents::switch(&mut app, active);
+    assert!(app.agent_chat.unread_done, "a click on the tab already shown keeps the mark");
+    crate::documents::control(&mut app, &json!({"action": "switch"}));
+    assert_eq!(app.docs.active, active);
+    assert!(app.agent_chat.unread_done, "switching to the design in view keeps the mark");
+
+    // A file dialog holds the tabs as they are: nothing is shown, nothing is seen.
+    app.home.open = true;
+    app.disk_prompt = true;
+    crate::documents::switch(&mut app, active);
+    assert!(app.home.open && app.agent_chat.unread_done, "the file dialog keeps the start page and the mark");
+    app.disk_prompt = false;
+
+    // A tab that does not exist shows nothing.
+    let past = app.docs.count();
+    crate::documents::switch(&mut app, past);
+    assert!(app.agent_chat.unread_done, "no tab, nothing seen");
+
+    // The only design's tab over the start page shows it again.
+    app.home.open = true;
+    crate::documents::switch(&mut app, active);
+    assert_eq!(app.docs.active, active);
+    assert!(!app.home.open, "the tab takes the start page away");
+    assert!(!app.agent_chat.unread_done, "showing the tab again is seeing what it finished");
+    assert_eq!(tab_status(&app.agent_chat), None);
+
+    // The same with several designs: the shown one's tab, clicked without and then over the start page.
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    let active = app.docs.active;
+    app.agent_chat.unread_done = true;
+    app.home.open = false;
+    crate::documents::switch(&mut app, active);
+    assert!(app.agent_chat.unread_done, "the tab already shown keeps the mark");
+    app.home.open = true;
+    crate::documents::switch(&mut app, active);
+    assert_eq!(app.docs.active, active);
+    assert!(!app.home.open && !app.agent_chat.unread_done, "its tab shows the design and what it finished");
+}
+
+#[test]
+fn a_turn_ending_in_the_shown_tab_is_unread_only_while_the_panel_is_closed() {
+    let (mut app, script, ctx) = tab_that_asked();
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.unread_done, "the panel was closed");
+    assert_eq!(tab_status(&app.agent_chat), Some(TabStatus::Done));
+    app.agent_chat.open = true;
+    poll(&mut app, &ctx);
+    assert!(!app.agent_chat.unread_done, "opening the panel is seeing it");
+
+    send(&mut app, &ctx, "second request".into());
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(!app.agent_chat.unread_done, "the panel was open as the turn ended");
+    assert_eq!(tab_status(&app.agent_chat), None);
+}
+
+#[test]
+fn a_new_turn_and_new_chat_clear_the_done_mark() {
+    let (mut app, script, ctx) = tab_that_asked();
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.unread_done);
+    send(&mut app, &ctx, "second request".into());
+    assert!(!app.agent_chat.unread_done, "a new turn starts");
+    assert_eq!(tab_status(&app.agent_chat), Some(TabStatus::Working));
+
+    app.agent_chat.unread_done = true;
+    new_chat(&mut app);
+    assert!(!app.agent_chat.unread_done);
+}
+
+#[test]
+fn a_stopped_failed_or_discarded_end_is_not_a_done_mark() {
+    for reason in ["cancelled", "error", "auth"] {
+        let (mut app, script, ctx) = tab_that_asked();
+        ended(&script, reason);
+        poll(&mut app, &ctx);
+        assert!(!app.agent_chat.unread_done, "{reason}");
+    }
+    // An error end is shown as an error until the task is continued.
+    let (mut app, script, ctx) = tab_that_asked();
+    ended(&script, "error");
+    poll(&mut app, &ctx);
+    assert_eq!(tab_status(&app.agent_chat), Some(TabStatus::Error));
+
+    // New chat while a message runs: the late end of the old one is not reported.
+    let (mut app, script, ctx) = tab_that_asked();
+    new_chat(&mut app);
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(!app.agent_chat.unread_done, "discarded end");
+}
+
+#[test]
+fn disconnecting_a_tab_clears_its_done_mark() {
+    let mut chat = chat();
+    chat.unread_done = true;
+    let mut session = solidcraft_engine::Session::default();
+    chat.disconnect_document(&mut session, false);
+    assert!(!chat.unread_done);
+}
+
+#[test]
+fn the_done_mark_travels_with_the_conversation() {
+    let mut a = chat();
+    a.unread_done = true;
+    let mut b = chat();
+    a.swap_document(&mut b);
+    assert!(!a.unread_done && b.unread_done);
+    a.swap_document(&mut b);
+    assert!(a.unread_done && !b.unread_done);
+}
+
+#[test]
+fn a_shared_conversation_marks_only_the_shown_tab() {
+    let (mut app, _script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    app.agent_chat.unread_done = true;
+    app.docs.slot_mut(0).unwrap().agent_chat.unread_done = true;
+    assert_eq!(tab_statuses(&app), vec![None, Some(TabStatus::Done)], "the other tab's dot would repeat the shared one");
+    app.preferences.agent_shared_session = false;
+    assert_eq!(tab_statuses(&app), vec![Some(TabStatus::Done), Some(TabStatus::Done)]);
+    app.preferences.ai_features = false;
+    assert_eq!(tab_statuses(&app), vec![None, None], "the Assistant is off");
+    assert!(assistant_overview(&app).entries.is_empty());
+}
+
+#[test]
+fn the_overview_counts_and_sorts_the_tabs_by_urgency() {
+    let (mut app, _script, _ctx) = app_with_script();
+    for _ in 0..3 {
+        crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    }
+    assert_eq!((app.docs.count(), app.docs.active), (4, 3));
+    app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Busy);
+    app.docs.slot_mut(1).unwrap().agent_chat.unread_done = true;
+    app.docs.slot_mut(2).unwrap().agent_chat.state = Some(State::Failed);
+    app.agent_chat.items.push(Item::Permission { key: 1, title: "batch".into(), options: Vec::new(), answer: None, plan: None });
+
+    let overview = assistant_overview(&app);
+    let order: Vec<(usize, Option<TabStatus>, bool)> = overview.entries.iter().map(|e| (e.index, e.status, e.active)).collect();
+    assert_eq!(
+        order,
+        vec![
+            (3, Some(TabStatus::Waiting(1)), true),
+            (0, Some(TabStatus::Working), false),
+            (2, Some(TabStatus::Error), false),
+            (1, Some(TabStatus::Done), false),
+        ]
+    );
+    assert_eq!((overview.busy_tabs, overview.waiting_total, overview.unread_done_tabs), (1, 1, 1));
+    assert!(overview.background_active);
+
+    // The shown tab is listed even without a status, after the others.
+    app.agent_chat.items.clear();
+    let overview = assistant_overview(&app);
+    let order: Vec<(usize, Option<TabStatus>)> = overview.entries.iter().map(|e| (e.index, e.status)).collect();
+    assert_eq!(order, vec![(0, Some(TabStatus::Working)), (2, Some(TabStatus::Error)), (1, Some(TabStatus::Done)), (3, None)]);
+    assert_eq!(overview.waiting_total, 0);
+
+    // Nothing behind: nothing to look at.
+    app.docs.slot_mut(0).unwrap().agent_chat.state = None;
+    app.docs.slot_mut(1).unwrap().agent_chat.unread_done = false;
+    app.docs.slot_mut(2).unwrap().agent_chat.state = None;
+    let overview = assistant_overview(&app);
+    assert!(!overview.background_active);
+    assert_eq!(overview.entries.len(), 1);
+    assert!(overview.entries[0].active && overview.entries[0].status.is_none());
+}
+
+// ---- The Assistant button's mark and overview card ----
+
+#[test]
+fn the_assistant_button_mark_follows_its_priority() {
+    use crate::ui_kit::AssistantEntryState as Mark;
+    use overview::state_for;
+    assert_eq!(state_for(AssistantMark::Busy, 2, 3, true, 1, true, true), Mark::Waiting(2), "approvals first, in every design");
+    assert_eq!(state_for(AssistantMark::Busy, 0, 2, false, 1, true, true), Mark::BusyCount(2), "several work");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 1, true, 0, false, false), Mark::BusyCount(1), "one works in another design");
+    assert_eq!(state_for(AssistantMark::Busy, 0, 1, false, 0, false, false), Mark::Busy, "only the shown design works: the spinner stays");
+    assert_eq!(state_for(AssistantMark::Busy, 0, 1, false, 1, false, false), Mark::Busy, "the spinner wins over a finished turn elsewhere");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 0, false, 0, true, true), Mark::Stopped, "a failure in any design");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 0, false, 0, false, true), Mark::NeedsAuth, "a sign-in any design needs");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 0, false, 2, true, true), Mark::Stopped, "a failure wins over a finished turn");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 0, false, 2, false, true), Mark::NeedsAuth, "a sign-in wins over a finished turn");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 0, false, 2, false, false), Mark::UnreadDone, "a finished turn nobody saw");
+    for (mark, expected) in [
+        (AssistantMark::Quiet, Mark::Quiet),
+        (AssistantMark::Ready, Mark::Ready),
+        (AssistantMark::Busy, Mark::Busy),
+        (AssistantMark::NeedsAuth, Mark::NeedsAuth),
+        (AssistantMark::NoDesign, Mark::NeedsAuth),
+        (AssistantMark::Stopped, Mark::Stopped),
+        (AssistantMark::Waiting(3), Mark::Waiting(3)),
+    ] {
+        assert_eq!(state_for(mark, 0, 0, false, 0, false, false), expected, "{mark:?}");
+    }
+}
+
+#[test]
+fn the_assistant_button_counts_the_designs_that_work() {
+    use crate::ui_kit::AssistantEntryState as Mark;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Quiet);
+    h.app.agent_chat.state = Some(State::Busy);
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Busy, "the shown design alone: the spinner");
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Busy);
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::BusyCount(2));
+    h.app.agent_chat.state = None;
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::BusyCount(1), "one works behind");
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = None;
+    h.app.docs.slot_mut(0).unwrap().agent_chat.unread_done = true;
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::UnreadDone);
+    // A failure or a sign-in in any design shows on the button, before a finished turn nobody saw.
+    h.app.docs.slot_mut(0).unwrap().agent_chat.unread_done = false;
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Quiet);
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Failed);
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Stopped, "one design's agent failed");
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::NeedsAuth);
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::NeedsAuth, "one design's agent needs a sign-in");
+    h.app.agent_chat.unread_done = true;
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::NeedsAuth, "the sign-in behind wins over the shown design's finished turn");
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Failed);
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Stopped, "the failure behind wins over the shown design's finished turn");
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::NeedsAuth);
+    h.app.agent_chat.unread_done = false;
+    h.app.agent_chat.unfinished = Some(("make a plate".into(), false, None, Vec::new()));
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Stopped, "the shown design's turn ended with an error");
+}
+
+/// The pointer rests on `at` for a few frames.
+fn hover_at(h: &mut crate::scenario::Harness, at: egui::Pos2) {
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    h.frames(2);
+}
+
+#[test]
+fn hovering_the_assistant_button_lists_the_designs_and_a_row_opens_that_design() {
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 1));
+    h.app.docs.slot_mut(0).unwrap().agent_chat.unread_done = true;
+    h.app.agent_chat.open = false;
+    h.frames(3);
+    assert!(rect_of("assistant:popover").is_none(), "no card before the pointer comes");
+    let button = handle_at("titlebar:assistant").expect("the Assistant button");
+    hover_at(&mut h, button);
+    let card = rect_of("assistant:popover").expect("a finished turn behind: resting on the button opens the overview");
+    assert!(card.width() <= 260.0 + 0.5, "{card:?}");
+    assert!(!h.app.agent_chat.open, "the panel is left alone");
+    for index in 0..2 {
+        let row = rect_of(&format!("assistant:popover:tab:{index}")).unwrap_or_else(|| panic!("a row for design {index}"));
+        assert!(card.contains_rect(row), "row {index} {row:?} is in the card {card:?}");
+    }
+    let row = handle_at("assistant:popover:tab:0").unwrap();
+    click_at(&mut h, row, egui::PointerButton::Primary);
+    h.frames(2);
+    assert_eq!(h.app.docs.active, 0, "the row shows its design");
+    assert!(h.app.agent_chat.open, "and opens the Assistant there");
+    assert!(!h.app.agent_chat.unread_done && tab_statuses(&h.app) == vec![None, None], "what it finished is seen");
+    assert!(rect_of("assistant:popover").is_none(), "the card closes");
+}
+
+#[test]
+fn right_clicking_the_assistant_button_still_opens_the_app_bar_item_menu() {
+    use crate::context_menu::Target;
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.agent_chat.open = false;
+    h.frames(3);
+    let button = handle_at("titlebar:assistant").expect("the Assistant button");
+    click_at(&mut h, button, egui::PointerButton::Secondary);
+    h.frames(2);
+    assert!(h.app.viewport.context_menu.is_some(), "a right click opens the bar's item menu");
+    assert_eq!(h.app.menu.target, Target::AppBar { id: Some("assistant".into()) });
+    assert!(!h.app.agent_chat.open, "the panel is left alone");
+    crate::context_menu::close(&mut h.app);
+    h.app.menu.target = Target::default();
+
+    // Also while the overview card shows: the card gives way to the menu.
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Busy);
+    hover_at(&mut h, egui::pos2(5.0, 200.0));
+    hover_at(&mut h, button);
+    assert!(rect_of("assistant:popover").is_some(), "a design works behind: the card shows on hover");
+    click_at(&mut h, button, egui::PointerButton::Secondary);
+    h.frames(2);
+    assert!(h.app.viewport.context_menu.is_some(), "the right click still opens the bar's item menu");
+    assert_eq!(h.app.menu.target, Target::AppBar { id: Some("assistant".into()) });
+    assert!(rect_of("assistant:popover").is_none(), "and the card gives way");
+    assert!(!h.app.agent_chat.open, "the panel is left alone");
+    // While the menu is open, the pointer leaving and coming back does not bring the card over it.
+    hover_at(&mut h, egui::pos2(5.0, 200.0));
+    hover_at(&mut h, button);
+    assert!(h.app.viewport.context_menu.is_some(), "the menu is still open");
+    assert!(rect_of("assistant:popover").is_none(), "the card stays away while the menu is open");
+}
+
+#[test]
+fn hovering_the_assistant_button_shows_the_overview_only_when_there_is_something_to_see() {
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.agent_chat.open = false;
+    h.frames(3);
+    let button = handle_at("titlebar:assistant").expect("the Assistant button");
+    hover_at(&mut h, button);
+    assert!(rect_of("assistant:popover").is_none(), "one quiet design has nothing to list");
+
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Busy);
+    hover_at(&mut h, egui::pos2(5.0, 200.0));
+    hover_at(&mut h, button);
+    let card = rect_of("assistant:popover").expect("a design works behind: the card opens on hover");
+    let row = handle_at("assistant:popover:tab:0").expect("the working design's row");
+    // The card stays while the pointer crosses the gap and rests on it.
+    hover_at(&mut h, egui::pos2(button.x, card.top() - 2.0));
+    assert!(rect_of("assistant:popover").is_some(), "the gap between button and card keeps it open");
+    hover_at(&mut h, row);
+    assert!(rect_of("assistant:popover").is_some(), "the card keeps itself open under the pointer");
+    hover_at(&mut h, egui::pos2(5.0, 200.0));
+    assert!(rect_of("assistant:popover").is_none(), "it closes when the pointer leaves");
+
+    // A left click is still the instant toggle.
+    hover_at(&mut h, button);
+    assert!(rect_of("assistant:popover").is_some());
+    click_at(&mut h, button, egui::PointerButton::Primary);
+    h.frames(1);
+    assert!(h.app.agent_chat.open, "the click opened the panel");
+    assert!(rect_of("assistant:popover").is_none(), "and the card gave way");
+}
+
+#[test]
+fn a_row_for_the_shown_design_leaves_the_start_page_and_opens_the_assistant() {
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 1));
+    h.app.agent_chat.open = false;
+    // A finished turn behind makes the card worth showing.
+    h.app.docs.slot_mut(0).unwrap().agent_chat.unread_done = true;
+    h.frames(3);
+    h.app.home.open = true;
+    h.frames(2);
+    let button = handle_at("titlebar:assistant").expect("the Assistant button");
+    hover_at(&mut h, button);
+    assert!(rect_of("assistant:popover").is_some(), "the card opens over the start page");
+    let row = handle_at("assistant:popover:tab:1").expect("the shown design is listed");
+    click_at(&mut h, row, egui::PointerButton::Primary);
+    h.frames(2);
+    assert_eq!(h.app.docs.active, 1, "the design stays the shown one");
+    assert!(!h.app.home.open, "its row takes the start page away, as its tab does");
+    assert!(h.app.agent_chat.open, "and opens the Assistant");
+}
+
 /// In shared-session mode (`agent_shared_session == true`), opening a STEP/design with
 /// `doc.open {new_tab: true}`, inspecting the newly opened tab, returning to the original tab via
 /// `document.activate`, and editing there keeps one active turn with intact per-tab undo.
@@ -9197,4 +9850,526 @@ fn per_tab_mode_refuses_view_tab_cycling_without_stranding_assistant() {
     );
     ended(&script, "");
     poll(&mut app, &ctx);
+}
+
+// ---- Assistant reply quote selection ----
+
+fn text_pos_matching(h: &crate::scenario::Harness, needle: &str) -> egui::Pos2 {
+    let mut at = None;
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape
+                && text.galley.text().contains(needle)
+            {
+                at = Some(text.pos + egui::vec2(12.0, 7.0));
+            }
+        });
+    }
+    at.unwrap_or_else(|| panic!("text containing {needle:?} is visible"))
+}
+
+fn any_drawn_contains(h: &crate::scenario::Harness, needle: &str) -> bool {
+    let mut found = false;
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape
+                && text.galley.text().contains(needle)
+            {
+                found = true;
+            }
+        });
+    }
+    found
+}
+
+fn drag_select(h: &mut crate::scenario::Harness, from: egui::Pos2, to: egui::Pos2) {
+    h.frame_with(vec![egui::Event::PointerMoved(from)]);
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.frame_with(vec![egui::Event::PointerMoved(to)]);
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.frames(1);
+}
+
+#[test]
+fn quoting_selected_assistant_text_via_right_click_menu_inserts_pill_and_focuses_composer() {
+    let mut h = transcript_clipboard_harness(crate::ui_kit::LayoutMode::Docked);
+    let at = transcript_text_position(&h);
+    transcript_click(&mut h, at);
+    transcript_click(&mut h, at);
+    h.frames(1);
+    assert_eq!(crate::ui_kit::selected_label_text(&h.ctx).as_deref(), Some("Transcript"));
+
+    click_at(&mut h, at, egui::PointerButton::Secondary);
+    h.frames(1);
+    let quote_item = solidcraft_ui_registry::handle_at("agent_chat:quote_selection_menu:0").expect("Quote item in right-click menu");
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:copy_selection_menu:0").is_some());
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:copy_menu:0").is_some());
+
+    click_at(&mut h, quote_item, egui::PointerButton::Primary);
+    h.frames(2);
+    assert_eq!(h.app.agent_chat.quotes.len(), 1);
+    assert_eq!(h.app.agent_chat.quotes[0].full_text, "Transcript");
+    assert_eq!(h.app.agent_chat.input, "“1: Transcript” ");
+    assert!(!h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "selection cleared after quoting");
+    assert!(h.ctx.memory(|m| m.has_focus(panel::input_id())), "composer focused after quoting");
+
+    h.step(&json!({"text": "why?"})).expect("type after quote");
+    h.frames(1);
+    assert_eq!(h.app.agent_chat.input, "“1: Transcript” why?");
+}
+
+#[test]
+fn floating_quote_button_appears_for_assistant_reply_only_and_quotes_selection() {
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 500.0);
+    h.app.agent_chat.items.push(Item::User {
+        text: "User prompt sentinel".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Assistant reply sentinel with extra details".into() });
+    h.frames(4);
+
+    // Selecting inside a User bubble does not trigger the floating Quote button or Quote menu item.
+    let user_at = text_pos_matching(&h, "User prompt sentinel");
+    transcript_click(&mut h, user_at);
+    transcript_click(&mut h, user_at);
+    h.frames(1);
+    assert!(crate::ui_kit::selected_label_text(&h.ctx).is_some());
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:quote_selection").is_none(), "no floating Quote on user message");
+    click_at(&mut h, user_at, egui::PointerButton::Secondary);
+    h.frames(1);
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:quote_selection_menu:0").is_none(), "no Quote menu on user message");
+    h.call("ui.key", json!({"key": "Escape"}));
+    h.frames(1);
+
+    // Drag-selecting inside the Assistant reply shows the floating Quote button clamped in the panel.
+    let reply_start = text_pos_matching(&h, "Assistant reply sentinel");
+    drag_select(&mut h, reply_start, reply_start + egui::vec2(140.0, 0.0));
+    let selected = crate::ui_kit::selected_label_text(&h.ctx).expect("selected assistant text");
+    assert!(!selected.trim().is_empty());
+    let quote_rect = solidcraft_ui_registry::rect_of("agent_chat:quote_selection").expect("floating Quote button visible");
+    let panel_rect = h.app.agent_chat.panel_rect.expect("panel rect");
+    assert!(panel_rect.expand(1.0).contains_rect(quote_rect), "floating Quote button clamped inside panel: {quote_rect:?} vs {panel_rect:?}");
+
+    let quote_btn = solidcraft_ui_registry::handle_at("agent_chat:quote_selection").expect("floating Quote handle");
+    click_at(&mut h, quote_btn, egui::PointerButton::Primary);
+    h.frames(2);
+    assert_eq!(h.app.agent_chat.quotes.len(), 1);
+    assert_eq!(h.app.agent_chat.quotes[0].full_text, selected.trim());
+    assert!(h.app.agent_chat.input.starts_with(&format!("{}1: ", pills::QUOTE_OPEN)));
+    assert!(!h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection());
+    assert!(h.ctx.memory(|m| m.has_focus(panel::input_id())));
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:quote_selection").is_none(), "floating button hides after click");
+}
+
+#[test]
+fn backspace_and_delete_take_a_quote_pill_whole_and_hover_shows_full_text() {
+    let mut h = crate::scenario::Harness::new();
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    h.call("ui.agent_chat", json!({"open": true}));
+    resize_chat(&mut h, 500.0);
+    let long = "First line of the assistant reply\nSecond line with extra detail beyond thirty chars";
+    quote_selection(&mut h.app, &h.ctx, long);
+    h.frames(3);
+
+    assert_eq!(h.app.agent_chat.quotes.len(), 1);
+    assert!(h.app.agent_chat.quotes[0].label.ends_with('…'));
+    assert_eq!(h.app.agent_chat.quotes[0].full_text, long);
+    let at = solidcraft_ui_registry::handle_at("agent_chat:input:quote:1").expect("quote pill drawn in composer");
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    h.frames(4);
+    assert!(any_drawn_contains(&h, "beyond thirty chars"), "composer hover tooltip shows full quoted text");
+
+    // Backspace right after the quote pill deletes the entire marker in one keypress.
+    let marker_end = pills::quote_spans(&h.app.agent_chat.input)[0].end;
+    place_caret_for_test(&mut h, marker_end);
+    h.step(&json!({"key": "Backspace"})).expect("backspace");
+    h.frames(2);
+    assert!(pills::quote_spans(&h.app.agent_chat.input).is_empty(), "whole quote pill deleted: {:?}", h.app.agent_chat.input);
+
+    // Delete right before a fresh quote pill deletes it in one keypress too.
+    h.app.agent_chat.input.clear();
+    h.app.agent_chat.quotes.clear();
+    quote_selection(&mut h.app, &h.ctx, long);
+    h.frames(3);
+    let marker_start = pills::quote_spans(&h.app.agent_chat.input)[0].start;
+    place_caret_for_test(&mut h, marker_start);
+    h.step(&json!({"key": "Delete"})).expect("delete");
+    h.frames(2);
+    assert!(pills::quote_spans(&h.app.agent_chat.input).is_empty(), "whole quote pill deleted: {:?}", h.app.agent_chat.input);
+}
+
+#[test]
+fn sending_and_queueing_quotes_expand_blockquotes_and_preserve_selection_pills() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.agents.push(agents::AgentConfig { id: "test-agent".into(), name: "Test agent".into(), ..Default::default() });
+    let script = Script::default();
+    h.app.agent_chat.backend = Some(Box::new(script.clone()));
+    h.app.agent_chat.state = Some(State::Ready);
+    h.call("ui.agent_chat", json!({"open": true}));
+    resize_chat(&mut h, 500.0);
+
+    let sels = box_selection(&mut h.app);
+    let first_quote = "First quoted paragraph\nwith two lines";
+    let second_quote = "Second quoted passage with extra detail";
+    quote_selection(&mut h.app, &h.ctx, first_quote);
+    quote_selection(&mut h.app, &h.ctx, second_quote);
+    let end = h.app.agent_chat.input.chars().count();
+    pick_pill(&mut h.app, end, &sels[3..]);
+    h.app.agent_chat.input.push_str("compare them");
+    h.frames(4);
+
+    h.step(&json!({"key": "Enter"})).expect("send via Enter");
+    h.frames(4);
+    assert!(h.app.agent_chat.input.is_empty() && h.app.agent_chat.quotes.is_empty() && h.app.agent_chat.pills.is_empty());
+
+    let prompt = script.calls().pop().expect("backend received prompt");
+    assert!(prompt.contains("> First quoted paragraph\n> with two lines"), "{prompt}");
+    assert!(prompt.contains("> Second quoted passage with extra detail"), "{prompt}");
+    assert!(prompt.contains("compare them"), "{prompt}");
+    assert!(prompt.contains("«1: Body1»") && prompt.contains("[Selected in SolidCraft"), "{prompt}");
+
+    let Some(Item::User { text, quotes, context, .. }) = h.app.agent_chat.items.last() else {
+        panic!("expected sent Item::User");
+    };
+    assert_eq!(quotes.len(), 2);
+    assert_eq!(context.groups.len(), 1);
+    assert_eq!(pills::quote_spans(text).len(), 2, "sent item keeps compact quote pills: {text}");
+    assert_eq!(pills::spans(text).len(), 1, "sent item keeps selection pill: {text}");
+
+    // Hovering a quote pill inside the sent User bubble displays the full quoted text tooltip.
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let sent_quote = solidcraft_ui_registry::handle_at("agent_chat:sent:0:quote:1").expect("quote pill drawn in sent bubble");
+    h.frame_with(vec![egui::Event::PointerMoved(sent_quote)]);
+    h.frames(4);
+    assert!(any_drawn_contains(&h, "with two lines"), "sent bubble hover tooltip shows full quoted text");
+
+    // Queueing two messages with quotes and selection pills shifts both independently.
+    h.app.agent_chat.state = Some(State::Busy);
+    for (q, pick) in [("Queued alpha quote", &sels[3..]), ("Queued beta quote", &sels[2..3])] {
+        quote_selection(&mut h.app, &h.ctx, q);
+        let at = h.app.agent_chat.input.chars().count();
+        pick_pill(&mut h.app, at, pick);
+        let msg = std::mem::take(&mut h.app.agent_chat.input);
+        send(&mut h.app, &h.ctx, msg);
+    }
+    assert_eq!(h.app.agent_chat.pending.len(), 2);
+    h.app.agent_chat.state = Some(State::Ready);
+    send_queue(&mut h.app, &h.ctx, false);
+    let queued_prompt = script.calls().pop().expect("queued prompt sent");
+    assert!(queued_prompt.contains("> Queued alpha quote"), "{queued_prompt}");
+    assert!(queued_prompt.contains("> Queued beta quote"), "{queued_prompt}");
+    assert!(queued_prompt.contains("«1: Body1»") && queued_prompt.contains("«2: "), "{queued_prompt}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pump_open_file(app: &mut SolveApp, ctx: &egui::Context, path: &std::path::Path) {
+    let path_str = path.to_string_lossy().into_owned();
+    app.open_chosen_file(&path_str);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.file_load.idle() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for file open: {path_str}");
+        crate::file_load::tick(app, ctx);
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_box_design(path: &std::path::Path, x: f64) {
+    let mut s = solidcraft_engine::Session::default();
+    s.execute("solid.box", &boxed(x)["params"]).unwrap();
+    s.execute("file.save_as", &json!({"path": path})).unwrap();
+}
+
+/// Opening a document while a blank tab has a busy or starting Assistant turn must open in a new
+/// tab rather than replacing the blank tab and cancelling or wiping the active turn (both per-tab
+/// and shared-session modes).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn user_open_document_on_blank_tab_keeps_busy_or_starting_assistant_alive() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-blank-keep-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("opened_part.solidcraft");
+    save_box_design(&doc_path, 90.0);
+
+    for shared in [false, true] {
+        // Case 1: Active busy turn on a blank tab.
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        assert!(crate::documents::active_is_blank(&app));
+
+        send(&mut app, &ctx, "build on blank".into());
+        assert_eq!(app.agent_chat.state(), State::Busy);
+        let turn_active = app.agent_chat.active_turn().expect("turn is active");
+
+        pump_open_file(&mut app, &ctx, &doc_path);
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1), "must open in a new tab (shared={shared})");
+        assert_eq!(app.session.doc.features.len(), 1, "new tab shows the opened design");
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed), "assistant turn must stay alive (shared={shared})");
+        assert!(!script.calls().iter().any(|c| c == "cancel"), "opening doc must not cancel assistant (shared={shared})");
+
+        script.report(Event::Text { thought: false, text: "built box".into() });
+        let built = ask(&tx, "engine.execute", boxed(30.0));
+        frame(&mut app);
+        assert_eq!(built.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.session.doc.features.len(), 1, "opened Tab 1 must stay untouched by Tab 0 tool");
+        assert_eq!(app.docs.slot(0).expect("Tab 0 parked").session.doc.features.len(), 1, "Tab 0 received the box (shared={shared})");
+
+        ended(&script, "");
+        frame(&mut app);
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+        assert!(!turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        if shared {
+            assert!(app.agent_chat.turn.is_none());
+            assert_eq!(app.docs.slot(0).unwrap().session.undo.len(), 1);
+        } else {
+            crate::documents::switch(&mut app, 0);
+            assert_eq!(app.agent_chat.state(), State::Ready);
+            assert_eq!(app.session.doc.features.len(), 1);
+            assert_eq!(app.session.undo.len(), 1);
+            assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Agent { text, .. } if text == "built box")));
+        }
+
+        // Case 2: Queued prompt while Starting on a blank tab.
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        app.agent_chat.state = Some(State::Starting);
+        assert!(crate::documents::active_is_blank(&app));
+
+        send(&mut app, &ctx, "queued on starting blank tab".into());
+        assert!(app.agent_chat.queued.is_some());
+
+        pump_open_file(&mut app, &ctx, &doc_path);
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1), "must open in a new tab while Starting (shared={shared})");
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        if shared {
+            assert_eq!(app.agent_chat.pending.len(), 1, "shared starting prompt stays preserved");
+            assert!(app.agent_chat.stopped);
+        } else {
+            script.report(Event::Ready { agent: "fake".into(), images: false });
+            poll(&mut app, &ctx);
+            assert!(script.calls().iter().any(|c| c.starts_with("prompt:")), "Tab 0 must start once Ready");
+            let built = ask(&tx, "engine.execute", boxed(40.0));
+            frame(&mut app);
+            assert_eq!(built.try_recv().unwrap()["ok"], true);
+            ended(&script, "");
+            frame(&mut app);
+            crate::documents::switch(&mut app, 0);
+            assert_eq!(app.agent_chat.state(), State::Ready);
+            assert_eq!(app.session.doc.features.len(), 1);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opening a document while a non-blank tab has a busy or starting Assistant turn opens a new
+/// tab and lets the originating tab's Assistant finish cleanly without cutting it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn user_open_document_on_non_blank_tab_keeps_busy_or_starting_assistant_alive() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-nonblank-keep-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("other_part.solidcraft");
+    save_box_design(&doc_path, 90.0);
+
+    for shared in [false, true] {
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+        assert!(!crate::documents::active_is_blank(&app));
+
+        send(&mut app, &ctx, "modify existing part".into());
+        let turn_active = app.agent_chat.active_turn().expect("turn is active");
+
+        pump_open_file(&mut app, &ctx, &doc_path);
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1));
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        let added = ask(&tx, "engine.execute", boxed(30.0));
+        frame(&mut app);
+        assert_eq!(added.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.session.doc.features.len(), 1);
+        assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), 2);
+
+        ended(&script, "");
+        frame(&mut app);
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+        assert!(!turn_active.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    // Also verify queued Starting turn on non-blank Tab 0 completes in per-tab background.
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    app.agent_chat.state = Some(State::Starting);
+    send(&mut app, &ctx, "queued on non-blank".into());
+
+    pump_open_file(&mut app, &ctx, &doc_path);
+    assert_eq!((app.docs.count(), app.docs.active), (2, 1));
+    script.report(Event::Ready { agent: "fake".into(), images: false });
+    poll(&mut app, &ctx);
+    assert!(script.calls().iter().any(|c| c.starts_with("prompt:")));
+    let added = ask(&tx, "engine.execute", boxed(50.0));
+    frame(&mut app);
+    assert_eq!(added.try_recv().unwrap()["ok"], true);
+    ended(&script, "");
+    frame(&mut app);
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.session.doc.features.len(), 2);
+    assert_eq!(app.agent_chat.state(), State::Ready);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// In shared-session mode, opening a document while viewing a separate blank Tab 1 must preserve
+/// the busy shared turn running on Tab 0 (`reset_chat` must not cancel it).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_session_open_document_on_blank_other_tab_preserves_busy_turn() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-shared-open-blank-tab2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("tab1_part.solidcraft");
+    save_box_design(&doc_path, 90.0);
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "Origin".into();
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+
+    send(&mut app, &ctx, "keep working on origin".into());
+    let turn_active = app.agent_chat.active_turn().expect("turn is active");
+
+    // User switches to blank Tab 1 and opens a document into it.
+    crate::documents::switch(&mut app, 1);
+    assert!(crate::documents::active_is_blank(&app));
+    assert_eq!(busy_other_tab(&app), Some((0, "Origin".to_string())));
+
+    pump_open_file(&mut app, &ctx, &doc_path);
+    assert_eq!(app.session.doc.features.len(), 1, "opened file replaced blank Tab 1");
+    assert!(app.agent_chat.has_active_turn(), "reset_chat must not drop busy shared turn");
+    assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!script.calls().iter().any(|c| c == "cancel"));
+    assert_eq!(busy_other_tab(&app), Some((0, "Origin".to_string())));
+
+    let added = ask(&tx, "engine.execute", boxed(30.0));
+    frame(&mut app);
+    assert_eq!(added.try_recv().unwrap()["ok"], true);
+    assert_eq!(app.session.doc.features.len(), 1, "Tab 1 stays untouched");
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), 2, "Tab 0 received the edit");
+
+    ended(&script, "");
+    frame(&mut app);
+    assert!(app.agent_chat.turn.is_none());
+    assert!(busy_other_tab(&app).is_none());
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.session.doc.features.len(), 2);
+    assert_eq!(app.session.undo.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// External MCP `doc.open` (`new_tab: true`) and `document.activate` while the built-in Assistant
+/// has an active turn must complete cleanly without cancelling or dropping that Assistant turn.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn external_mcp_doc_open_and_document_activate_keep_busy_assistant_turn_alive() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-open-activate-keep-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("mcp_part.solidcraft");
+    save_box_design(&doc_path, 90.0);
+
+    for shared in [false, true] {
+        let (mut app, script, ctx) = app_with_script();
+        let (agent_tx, agent_rx) = channel();
+        let (mcp_tx, mcp_rx) = channel();
+        app.agent_chat.tools_rx = Some(agent_rx);
+        app.control_rx = Some(mcp_rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+
+        let origin_id = app.session.document_id.clone();
+        send(&mut app, &ctx, "keep working during external mcp".into());
+        assert_eq!(app.agent_chat.state(), State::Busy);
+        let turn_active = app.agent_chat.active_turn().expect("turn is active");
+
+        let path_str = doc_path.to_string_lossy().into_owned();
+        let open_reply = ask(&mcp_tx, "engine.execute", json!({"command": "doc.open", "params": {"path": path_str, "new_tab": true}}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let opened = loop {
+            crate::file_load::tick(&mut app, &ctx);
+            app.poll_control_jobs(&ctx);
+            app.drain_control(&ctx);
+            poll(&mut app, &ctx);
+            if let Ok(v) = open_reply.try_recv() {
+                break v;
+            }
+            assert!(std::time::Instant::now() < deadline, "MCP doc.open timed out (shared={shared})");
+            std::thread::yield_now();
+        };
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1), "opened in new tab (shared={shared})");
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed), "Assistant turn must remain alive (shared={shared})");
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        // Assistant tool mutation lands on Tab 0 cleanly even while Tab 1 is foreground.
+        let added = ask(&agent_tx, "engine.execute", boxed(30.0));
+        frame(&mut app);
+        assert_eq!(added.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), 1);
+        assert_eq!(app.session.doc.features.len(), 1);
+
+        // External MCP activates Tab 0 again; turn still must not be cancelled.
+        let activate_reply = ask(&mcp_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": origin_id}}));
+        frame(&mut app);
+        assert_eq!(activate_reply.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.docs.active, 0);
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        ended(&script, "");
+        frame(&mut app);
+        assert!(!turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(app.session.doc.features.len(), 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

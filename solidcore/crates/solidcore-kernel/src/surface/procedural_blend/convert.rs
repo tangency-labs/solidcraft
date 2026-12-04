@@ -90,7 +90,9 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
         {
             RadiusRecord::EqualSetback
         }
-        None => RadiusRecord::Constant { offsets: d.offsets },
+        None => RadiusRecord::Constant {
+            offsets: d.stored_offsets()?,
+        },
     };
     let [seed0, seed1] = &d.seeds;
     Ok(ProceduralBlendRecord {
@@ -948,6 +950,12 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
         // the bound written is the one proved from the numbers written, so a reader proves the same
         // (and, on this kernel, finds that proof kept: [`definition_surface`])
         let mut record = offset.to_record(k)?;
+        // "Certify geometry" off, or a sheet built with it off, writes the bound it states, as a
+        // blend's (§4.7): its reader with the setting off takes it as stated, and one that proves
+        // it is told which faces were built unproved (`adopt_unchecked_definitions`)
+        if k.uncertified() || offset.is_uncertified() {
+            return Ok(Some(FaceDefinition::Offset(Box::new(record))));
+        }
         let keyed = offset_proof_record(&record, &surface_record(net)?);
         record.bound = proved_remembered(k, PROOF_OFFSET, &keyed, || offset.recertify(k, net))?;
         return Ok(Some(FaceDefinition::Offset(Box::new(record))));
@@ -1072,13 +1080,7 @@ pub fn definition_surface(
             let sheet = form.into_owned();
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
             // proved past the stored bound is not certified within it
-            let keyed = offset_proof_record(d, &net);
-            // "Certify geometry" off takes the stated bound as it is (§4.7)
-            let proved = if k.uncertified() {
-                d.bound
-            } else {
-                proved_remembered(k, PROOF_OFFSET, &keyed, || definition.recertify(k, &sheet))?
-            };
+            let proved = proved_offset(k, d, &definition, &sheet, &net)?;
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
             if !(proved <= d.bound) {
                 return Ok(Err(proved));
@@ -1257,6 +1259,47 @@ pub fn remember_offset_sheet_proof(
     }
 }
 
+/// The distance an offset sheet's net (`sheet`, its stored numbers `net`) is proved within of its
+/// definition `d` (`definition`, made from it): the proof its record's reader runs
+/// ([`definition_surface`]), from the kernel's memo when it ran on the same numbers before, else
+/// run now and kept. "Certify geometry" off takes the stated bound as it is (§4.7).
+fn proved_offset(
+    k: &Kernel,
+    d: &OffsetDefinitionRecord,
+    definition: &OffsetDefinition,
+    sheet: &BSplineSurface,
+    net: &NurbsSurfaceRecord,
+) -> Result<f64> {
+    if k.uncertified() {
+        return Ok(d.bound);
+    }
+    let keyed = offset_proof_record(d, net);
+    proved_remembered(k, PROOF_OFFSET, &keyed, || definition.recertify(k, sheet))
+}
+
+/// The bound to store for an offset face whose definition is `d` and whose net, as its record
+/// stores it, is `net`: the distance a reader of the record proves ([`definition_surface`]), on
+/// these very numbers, so the reader proves what is stored and finds the proof kept on a kernel
+/// sharing this one's memo. A record moved outside the kernel (a rigid placement moves its
+/// numbers by its own rounding) stores this for its moved numbers, as the kernel's writer
+/// ([`face_definition`]) does for the numbers it writes.
+///
+/// # Errors
+///
+/// Those of making the definition and the net from their records, and of the proof (a rational
+/// net, a net past the base's domain, a cancel).
+pub fn offset_record_bound(
+    k: &Kernel,
+    d: &OffsetDefinitionRecord,
+    net: &NurbsSurfaceRecord,
+) -> Result<f64> {
+    let definition = OffsetDefinition::from_record(k, d)?;
+    let sheet = surface_of(net)?;
+    // (keyed by the numbers as the kernel holds them, as the reader keys them)
+    let held = surface_record(&sheet)?;
+    proved_offset(k, d, &definition, &sheet, &held)
+}
+
 /// An offset sheet's definition record and net as [`PROOF_OFFSET`] keys them: the record's bound
 /// set to 0, since the proof reads every field but that one.
 fn offset_proof_record(
@@ -1371,6 +1414,10 @@ pub fn adopt_unchecked_definitions(
     faces: &[(FaceId, FaceDefinition)],
 ) -> Result<()> {
     for (f, definition) in faces {
+        if let FaceDefinition::Offset(d) = definition {
+            adopt_unchecked_offset(k, b, key_of, *f, d)?;
+            continue;
+        }
         let FaceDefinition::Procedural(d) = definition else {
             adopt_definitions(k, b, key_of, &[(*f, definition.clone())])?;
             continue;
@@ -1404,6 +1451,39 @@ pub fn adopt_unchecked_definitions(
             true,
         )?;
     }
+    Ok(())
+}
+
+/// [`adopt_unchecked_definitions`] for an offset sheet built with "Certify geometry" off: its
+/// definition made from the record exactly, its stated bound taken as it is and marked
+/// ([`crate::surface::offset_definition::OffsetDefinition::is_uncertified`]), never refused for
+/// want of a proof.
+fn adopt_unchecked_offset(
+    k: &Kernel,
+    b: &mut crate::topology::Brep,
+    key_of: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
+    face: FaceId,
+    d: &OffsetDefinitionRecord,
+) -> Result<()> {
+    let made = {
+        let surface = b
+            .face(face)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| SolidError::invalid_input(OP_ADOPT, "a face without a surface"))?;
+        let Some(form) = as_b_spline(k, surface)? else {
+            return Err(SolidError::invalid_input(
+                OP_ADOPT,
+                "an offset face's net is not a NURBS surface",
+            ));
+        };
+        let mut definition = OffsetDefinition::from_record(k, d)?;
+        crate::surface::offset_definition::mark_uncertified(&mut definition);
+        let mut surface = Surface::from(form.into_owned());
+        surface.set_offset_definition(definition);
+        surface
+    };
+    crate::topology::face::p1::set_surface(k, b, face, key_of(EntityRef::Face(face)), made, true)?;
     Ok(())
 }
 
@@ -2229,6 +2309,7 @@ mod tests {
     /// A placement the patch does not lie on contributes no surface.
     #[test]
     fn a_one_degree_cone_keeps_the_axis_it_was_built_with() {
+        use crate::nurbs::knots::Side;
         use crate::surface::cone::Cone;
         use crate::surface::surface::Surface;
         let k = Kernel::default();
@@ -2343,6 +2424,51 @@ mod tests {
         };
         assert!((placement.origin() - cyl_origin).length() < 1e-9);
         assert!((radius - 28.5).abs() < 1e-9);
+
+        // SolidCraft #26082: a cylinder whose sweep starts 90° from its placement's x-axis
+        // must round-trip with consistent STEP points and NURBS normals (not 90° out of phase).
+        let rot_origin = Point3::new(18.8, 5.55, 1.75);
+        let rot_x = Point3::new(0.0, 0.0, 1.0);
+        let rot_y = Point3::new(1.0, 0.0, 0.0);
+        let rot_z = rot_x.cross(rot_y);
+        let mut rot_cyl = Cone::new_cylinder_bounded(
+            rot_origin, rot_x, rot_y, 0.85, 90.0, 270.0, 3.0, false, false, false,
+        );
+        rot_cyl.make_nurb(&k).unwrap();
+        let rot_surf = Surface::from(rot_cyl);
+        let rec = nurbs_record(&k, &rot_surf, 1, true).unwrap();
+        let SupportRecord::Nurbs {
+            kind: SupportKindRecord::Cylinder,
+            form,
+            revolution: Some(revolution),
+            ..
+        } = rec
+        else {
+            panic!("quarter-rotated cylinder was not stored with its revolution record");
+        };
+        let back = surface_of_support(
+            &k,
+            SupportKindRecord::Cylinder,
+            surface_of(&form).unwrap(),
+            Some(&revolution),
+            None,
+        )
+        .unwrap();
+        let dom = surface_of(&form).unwrap().natural_uv_domain();
+        for fu in [0.1, 0.5, 0.9] {
+            let uv = dom.evaluate(fu, 0.5);
+            let pt = back.evaluate_point(&k, uv).unwrap();
+            let n = back
+                .evaluate_normal(&k, uv, Side::Right, Side::Right)
+                .unwrap();
+            let radial = (pt - rot_origin) - rot_z * (pt - rot_origin).dot(rot_z);
+            let unit_radial = radial / radial.length();
+            assert!(
+                n.dot(unit_radial).abs() > 0.999_999,
+                "quarter-rotated cylinder normal disagrees with point: dot={}",
+                n.dot(unit_radial)
+            );
+        }
     }
 
     /// SolidCraft #24772: a wide planar patch (such as a ±2000 or asymmetric [1000, 5000] sheet

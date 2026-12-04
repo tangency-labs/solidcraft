@@ -34,11 +34,14 @@ const DEFAULT_VELOCITY: f64 = 10.0;
 /// How far a decal's quad stands off its face on each side (mm): enough for a 24-bit depth
 /// buffer (Gazebo Classic, RViz) to keep it in front of the face from 10 m away, too little to
 /// see.
-const DECAL_LIFT_MM: f64 = 0.2;
+pub(crate) const DECAL_LIFT_MM: f64 = 0.2;
 /// Thinnest collision primitive (mm): URDF has no use for one of no size, as a flat body's would be.
 const MIN_SHAPE: f64 = 1e-3;
 /// More triangles than this in a collision mesh gets a warning: simulators slow down a lot.
 const COLLISION_TRIANGLE_WARNING: usize = 50_000;
+/// Total decal visuals emitted across all links (`placements × decals`): bounds memory and XML
+/// output when a heavily decaled component is placed many times (#21468).
+const MAX_LINK_DECALS: usize = MAX_PLACEMENTS;
 
 /// Choices for [`urdf`] (`file.export` parameters).
 #[derive(Clone, Debug, Default)]
@@ -264,13 +267,7 @@ impl CollisionGeom {
     }
 }
 
-/// Mass (kg), centre of mass (mm, link frame) and inertia about it (kg m², link axes).
-#[derive(Clone, Copy, Debug)]
-pub struct Inertial {
-    pub mass: f64,
-    pub com: Vec3,
-    pub inertia: [[f64; 3]; 3],
-}
+pub use solidcraft_geom::inertia::Inertial;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -552,7 +549,7 @@ impl Names {
 }
 
 /// One body's mass properties in its component's frame: (mass kg, centre mm, inertia kg mm²).
-pub(crate) type BodyMass = (f64, Vec3, [[f64; 3]; 3]);
+pub(crate) type BodyMass = solidcraft_geom::inertia::BodyMass;
 
 /// Match the assembly mass measurement: exact volume and centroid, with gyration
 /// from the standard inertia mesh. Export tessellation only affects visual/collision geometry.
@@ -601,24 +598,28 @@ struct Part {
 /// The decals of component `c` (named `label` in file names) as COLLADA meshes, each with its
 /// image beside it: the mesh file names. A decal whose image is neither PNG nor JPEG, or whose
 /// corners give no plane, is left out with a warning.
-fn decal_files(decals: &[UrdfDecal], c: u64, prefix: &str, names: &mut Names, out: &mut UrdfPackage) -> Vec<String> {
+fn decal_files(decals: &[UrdfDecal], c: u64, prefix: &str, names: &mut Names, total: &mut usize, out: &mut UrdfPackage) -> Result<Vec<String>> {
     let mut files = Vec::new();
     for d in decals.iter().filter(|d| d.component == c) {
         let Some(ext) = image_kind(&d.image) else {
             out.warnings.push(format!("decal `{}`: its image is neither PNG nor JPEG: left out", d.name));
             continue;
         };
+        if *total >= MAX_LINK_DECALS {
+            return Err(IoError::Invalid(format!("URDF export has more than {MAX_LINK_DECALS} decals")));
+        }
         let image = names.file_with(&format!("{prefix}-{}", d.name), ext);
         let Some(dae) = decal_dae(&d.name, &d.corners, &image) else {
             out.warnings.push(format!("decal `{}`: its corners lie on one line or are not finite: left out", d.name));
             continue;
         };
+        *total += 1;
         let mesh = names.file_with(&format!("{prefix}-{}", d.name), "dae");
         out.meshes.push((image, d.image.clone()));
         out.meshes.push((mesh.clone(), dae.into_bytes()));
         files.push(mesh);
     }
-    files
+    Ok(files)
 }
 
 /// A decal image's file extension, from its first bytes.
@@ -676,6 +677,7 @@ fn parts(
     let (decals, expanded) = (scoped_to.decals, scoped_to.expanded);
     let mut used: BTreeSet<u64> = doc.occurrences.iter().map(|o| o.component).collect();
     used.insert(0);
+    let mut decal_total = 0usize;
     let mut parts = BTreeMap::new();
     for c in used {
         let label = if c == 0 { "base".to_string() } else { doc.components.iter().find(|x| x.id == c).map(|x| x.name.clone()).unwrap_or_default() };
@@ -739,7 +741,7 @@ fn parts(
                 }
             }
         }
-        let decals = decal_files(decals, c, &format!("{stem}-{label}"), names, out);
+        let decals = decal_files(decals, c, &format!("{stem}-{label}"), names, &mut decal_total, out)?;
         let saved = doc.components.iter().find(|x| x.id == c).and_then(|x| x.physical_override);
         let mut physical_override = saved.filter(PhysicalOverride::is_sane);
         if saved.is_some() && physical_override.is_none() {
@@ -817,16 +819,69 @@ struct Tree<'a> {
     root: usize,
     /// The occurrence ids of the placement the scope hangs on, before those of its own occurrences.
     base_path: Vec<u64>,
+    /// Occurrence id -> occurrence, built once per scope so lookups stay O(1).
+    occ_by_id: HashMap<u64, &'a Occurrence>,
+    /// Component id -> its first occurrence id (matching `Document::occurrence_of`).
+    first_occ_of_comp: HashMap<u64, u64>,
+    /// Occurrence count and name per component, built once per scope.
+    comp_counts: HashMap<u64, usize>,
+    comp_names: HashMap<u64, &'a str>,
+    /// Decal visual references emitted across links so far.
+    decal_visuals: usize,
+    /// Occurrences inserted into `placed` since the placement loop last drained them.
+    newly_placed: Vec<u64>,
 }
 
 impl<'a> Tree<'a> {
     fn world(&self, occ: u64) -> Mat {
-        if occ == 0 { IDENTITY } else { joints::occurrence_world(self.doc, occ) }
+        if occ == 0 {
+            return IDENTITY;
+        }
+        if !self.doc.assembly.poses.is_empty() {
+            return joints::occurrence_world(self.doc, occ);
+        }
+        let mut m = IDENTITY;
+        let mut cur = self.occurrence(occ);
+        for _ in 0..1000 {
+            let Some(o) = cur else { break };
+            m = mat_mul(&o.transform, &m);
+            if o.parent == 0 {
+                break;
+            }
+            cur = self.first_occ_of_comp.get(&o.parent).and_then(|&id| self.occurrence(id));
+        }
+        m
     }
 
     fn occurrence(&self, occ: u64) -> Option<&'a Occurrence> {
-        let doc = self.doc;
-        doc.occurrences.iter().find(|o| o.id == occ)
+        self.occ_by_id.get(&occ).copied()
+    }
+
+    fn canonical(&self, occ: u64) -> Vec<u64> {
+        let mut path = Vec::new();
+        let mut cur = self.occurrence(occ);
+        for _ in 0..1000 {
+            let Some(o) = cur else { break };
+            path.push(o.id);
+            if o.parent == 0 {
+                break;
+            }
+            cur = self.first_occ_of_comp.get(&o.parent).and_then(|&id| self.occurrence(id));
+        }
+        path.reverse();
+        path
+    }
+
+    fn take_decals(decal_visuals: &mut usize, part: Option<&Part>) -> Result<Vec<String>> {
+        let Some(p) = part.filter(|p| !p.decals.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let next = decal_visuals.saturating_add(p.decals.len());
+        if next > MAX_LINK_DECALS {
+            return Err(IoError::Invalid(format!("URDF export has more than {MAX_LINK_DECALS} decal visuals across links")));
+        }
+        *decal_visuals = next;
+        Ok(p.decals.clone())
     }
 
     /// A unique name for `raw`, behind the scope's placement path.
@@ -847,17 +902,18 @@ impl<'a> Tree<'a> {
 
     /// A link for placement `path` of `o`: its frame is `frame`, its component's meshes sit at
     /// `at` (both world). Named after the component when it is placed once, else the occurrence.
-    fn link(&mut self, o: &Occurrence, path: Vec<u64>, frame: &Mat, at: &Mat) -> Option<usize> {
-        let mesh_origin = mat_mul(&mat_inverse(frame)?, at);
-        let doc = self.doc;
-        let single = doc.occurrences.iter().filter(|x| x.component == o.component).count() == 1;
-        let raw = match doc.components.iter().find(|c| c.id == o.component) {
-            Some(c) if single => c.name.as_str(),
+    fn link(&mut self, o: &Occurrence, path: Vec<u64>, frame: &Mat, at: &Mat) -> Result<Option<usize>> {
+        let Some(inv) = mat_inverse(frame) else { return Ok(None) };
+        let mesh_origin = mat_mul(&inv, at);
+        let single = self.comp_counts.get(&o.component).copied() == Some(1);
+        let raw = match self.comp_names.get(&o.component) {
+            Some(&c) if single => c,
             _ => o.name.as_str(),
         };
         let path = if self.base_path.is_empty() { path } else { [self.base_path.as_slice(), path.as_slice()].concat() };
         let name = self.take(raw);
         let part = self.parts.get(&o.component);
+        let decals = Self::take_decals(&mut self.decal_visuals, part)?;
         let link = Link {
             name,
             path,
@@ -866,10 +922,10 @@ impl<'a> Tree<'a> {
             collision: part.map(|p| p.collision.iter().map(|g| g.in_frame(&mesh_origin)).collect()).unwrap_or_default(),
             color: part.and_then(|p| p.color),
             inertial: part.and_then(|p| link_inertial(p, &mesh_origin)).or(Some(token())),
-            decals: part.map(|p| p.decals.clone()).unwrap_or_default(),
+            decals,
         };
         self.model.links.push(link);
-        Some(self.model.links.len() - 1)
+        Ok(Some(self.model.links.len() - 1))
     }
 
     /// `child` hangs on `parent` where it is (`origin`: parent link frame to child link frame).
@@ -928,28 +984,39 @@ impl<'a> Tree<'a> {
         if to_base || o.parent == 0 {
             return Some((self.root, IDENTITY));
         }
-        let p = self.doc.occurrence_of(o.parent)?;
-        self.placed.get(&p.id).copied()
+        let p_id = self.first_occ_of_comp.get(&o.parent)?;
+        self.placed.get(p_id).copied()
     }
 
     /// Fix an occurrence where it is on its parent link.
-    fn fix(&mut self, occ: u64, to_base: bool) -> Option<usize> {
-        let o = self.occurrence(occ)?;
-        let (parent, parent_frame) = self.parent_link(o, to_base)?;
+    fn fix(&mut self, occ: u64, to_base: bool) -> Result<Option<usize>> {
+        let Some(o) = self.occurrence(occ) else { return Ok(None) };
+        let Some((parent, parent_frame)) = self.parent_link(o, to_base) else { return Ok(None) };
         let w = self.world(occ);
-        let origin = mat_mul(&mat_inverse(&parent_frame)?, &w);
-        let i = self.link(o, canonical(self.doc, occ), &w, &w)?;
+        let Some(inv) = mat_inverse(&parent_frame) else { return Ok(None) };
+        let origin = mat_mul(&inv, &w);
+        let path = self.canonical(occ);
+        let Some(i) = self.link(o, path, &w, &w)? else { return Ok(None) };
         self.fixed(parent, i, origin);
         self.placed.insert(occ, (i, w));
-        Some(i)
+        self.newly_placed.push(occ);
+        Ok(Some(i))
     }
 
     /// Breadth-first over the usable joints from the occurrences in `queue`.
-    fn traverse(&mut self, queue: &mut VecDeque<u64>, usable: &[(&Joint, Mat)], taken: &mut HashSet<u64>) {
+    fn traverse(
+        &mut self,
+        queue: &mut VecDeque<u64>,
+        usable: &[(&Joint, Mat)],
+        adj: &HashMap<u64, Vec<usize>>,
+        taken: &mut HashSet<u64>,
+    ) -> Result<()> {
         let values = joints::joint_values(&self.doc.assembly);
         while let Some(p) = queue.pop_front() {
-            for (j, fa) in usable {
-                if taken.contains(&j.id) || (j.a.occurrence != p && j.b.occurrence != p) {
+            let Some(indices) = adj.get(&p) else { continue };
+            for &idx in indices {
+                let (j, ref fa) = usable[idx];
+                if taken.contains(&j.id) {
                     continue;
                 }
                 taken.insert(j.id);
@@ -964,15 +1031,16 @@ impl<'a> Tree<'a> {
                     }
                     continue;
                 }
-                if self.attach(j, fa, p, child, values.get(&j.id).map(Vec::as_slice).unwrap_or(&[])).is_some() {
+                if self.attach(j, fa, p, child, values.get(&j.id).map(Vec::as_slice).unwrap_or(&[]))?.is_some() {
                     queue.push_back(child);
                 }
             }
         }
+        Ok(())
     }
 
     /// `child` on joint `j` from `p` (already in the tree): the joint's chain and the child's link.
-    fn attach(&mut self, j: &Joint, fa: &Mat, p: u64, child: u64, q: &[f64]) -> Option<()> {
+    fn attach(&mut self, j: &Joint, fa: &Mat, p: u64, child: u64, q: &[f64]) -> Result<Option<()>> {
         // A relation URDF can't write is fixed where it is: the child link's frame is the joint's.
         let (chain, m) = match steps(j.kind) {
             Some(chain) => (chain, joints::motion(j.kind, q)),
@@ -991,8 +1059,9 @@ impl<'a> Tree<'a> {
             let lf = mat_mul(&self.world(child), fa);
             (mat_mul(&lf, &m), lf)
         };
-        let (parent_index, parent_frame) = self.placed.get(&p).copied()?;
-        let origin = mat_mul(&mat_inverse(&parent_frame)?, &jf);
+        let Some((parent_index, parent_frame)) = self.placed.get(&p).copied() else { return Ok(None) };
+        let Some(inv) = mat_inverse(&parent_frame) else { return Ok(None) };
+        let origin = mat_mul(&inv, &jf);
         let mut chain = chain;
         if !child_on_b {
             chain.reverse();
@@ -1000,9 +1069,11 @@ impl<'a> Tree<'a> {
                 s.1 = -s.1;
             }
         }
-        let o = self.occurrence(child)?;
-        let child_index = self.link(o, canonical(self.doc, child), &lf, &self.world(child))?;
+        let Some(o) = self.occurrence(child) else { return Ok(None) };
+        let path = self.canonical(child);
+        let Some(child_index) = self.link(o, path, &lf, &self.world(child))? else { return Ok(None) };
         self.placed.insert(child, (child_index, lf));
+        self.newly_placed.push(child);
         let joint_name = self.joint_names.get(&j.id).cloned().unwrap_or_else(|| j.name.clone());
         // A relation is written fixed and reported as skipped: it is not also an expanded joint.
         if steps(j.kind).is_some() {
@@ -1022,7 +1093,7 @@ impl<'a> Tree<'a> {
                 dynamics: JointDynamics::default(),
                 mimic: None,
             });
-            return Some(());
+            return Ok(Some(()));
         }
         let mut from = parent_index;
         let last = chain.len() - 1;
@@ -1073,7 +1144,7 @@ impl<'a> Tree<'a> {
             });
             from = to;
         }
-        Some(())
+        Ok(Some(()))
     }
 
     /// Joint `j` of an expanded linked design came out as the file's `name`.
@@ -1090,7 +1161,7 @@ impl<'a> Tree<'a> {
 
     /// Every other placement of a nested occurrence (its parent component is placed several
     /// times): a copy fixed to its parent placement's link.
-    fn copies(&mut self, jointed: &HashSet<u64>) {
+    fn copies(&mut self, jointed: &HashSet<u64>) -> Result<()> {
         let mut copies: BTreeMap<Vec<u64>, (usize, Mat)> = BTreeMap::new();
         let placements = self.doc.placements();
         if placements.len() > MAX_PLACEMENTS || placements.iter().any(|p| p.1.len() > MAX_PLACEMENT_DEPTH) {
@@ -1100,17 +1171,17 @@ impl<'a> Tree<'a> {
         }
         for (_, path, w) in placements {
             let Some((&occ, parent_path)) = path.split_last() else { continue };
-            if path == canonical(self.doc, occ) {
+            if path == self.canonical(occ) {
                 continue;
             }
             let parent = match parent_path.last() {
                 None => Some((self.root, IDENTITY)),
-                Some(&p) if parent_path == canonical(self.doc, p).as_slice() => self.placed.get(&p).copied(),
+                Some(&p) if parent_path == self.canonical(p).as_slice() => self.placed.get(&p).copied(),
                 Some(_) => copies.get(parent_path).copied(),
             };
             let (Some((pi, pf)), Some(o)) = (parent, self.occurrence(occ)) else { continue };
             let Some(origin) = mat_inverse(&pf).map(|inv| mat_mul(&inv, &w)) else { continue };
-            let Some(i) = self.link(o, path.clone(), &w, &w) else { continue };
+            let Some(i) = self.link(o, path.clone(), &w, &w)? else { continue };
             self.fixed(pi, i, origin);
             copies.insert(path, (i, w));
             if jointed.contains(&occ)
@@ -1122,6 +1193,7 @@ impl<'a> Tree<'a> {
                 self.weld(i, "another placement of a nested component: fixed on its parent's link");
             }
         }
+        Ok(())
     }
 }
 
@@ -1184,6 +1256,7 @@ pub(crate) fn walk(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOp
         loaded: 0,
         made: 0,
         reserved: 0,
+        decal_visuals: 0,
     };
     let root_name = run.names.take("base_link");
     let ctx = ScopeCtx { index: 0, prefix: String::new(), depth: 0, file, root_name, hang: None, path: Vec::new() };
@@ -1224,6 +1297,8 @@ struct Run<'o> {
     made: usize,
     /// How many placements of expanded designs were reserved, grafted or not yet.
     reserved: usize,
+    /// Decal visual references emitted across links so far.
+    decal_visuals: usize,
 }
 
 /// One design of a walk, and where it hangs.
@@ -1449,6 +1524,15 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
     let mut notes = std::mem::take(&mut run.notes);
     notes.extend(std::mem::take(&mut out.warnings).into_iter().map(Note::Text));
     let root = run.model.links.len();
+    let mut occ_by_id = HashMap::with_capacity(doc.occurrences.len());
+    let mut first_occ_of_comp = HashMap::new();
+    let mut comp_counts = HashMap::new();
+    for o in &doc.occurrences {
+        occ_by_id.insert(o.id, o);
+        first_occ_of_comp.entry(o.component).or_insert(o.id);
+        *comp_counts.entry(o.component).or_insert(0) += 1;
+    }
+    let comp_names: HashMap<u64, &str> = doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
     let mut tree = Tree {
         doc,
         st,
@@ -1463,8 +1547,15 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
         prefix: ctx.prefix.clone(),
         root,
         base_path: ctx.path.clone(),
+        occ_by_id,
+        first_occ_of_comp,
+        comp_counts,
+        comp_names,
+        decal_visuals: run.decal_visuals,
+        newly_placed: Vec::new(),
     };
     let root_parts = tree.parts.get(&0);
+    let root_decals = Tree::take_decals(&mut tree.decal_visuals, root_parts)?;
     let root_link = Link {
         name: ctx.root_name.clone(),
         path: ctx.path.clone(),
@@ -1472,8 +1563,8 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
         visual: root_parts.and_then(|p| p.visual.clone()),
         collision: root_parts.map(|p| p.collision.clone()).unwrap_or_default(),
         color: root_parts.and_then(|p| p.color),
-        inertial: root_parts.and_then(|p| inertial(&p.masses, &IDENTITY)),
-        decals: root_parts.map(|p| p.decals.clone()).unwrap_or_default(),
+        inertial: root_parts.and_then(|p| solidcraft_geom::inertia::combine(&p.masses, &IDENTITY)),
+        decals: root_decals,
     };
     tree.model.links.push(root_link);
     if let Some((parent, origin)) = ctx.hang {
@@ -1530,35 +1621,105 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
     }
 
     // Grounded occurrences stay where they are in the world, nested or not.
+    let mut occ_index = HashMap::with_capacity(doc.occurrences.len());
+    let mut ready_occs = BTreeSet::new();
+    let mut waiting_occs: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (idx, o) in doc.occurrences.iter().enumerate() {
+        occ_index.entry(o.id).or_insert(idx);
+        if o.parent == 0 {
+            ready_occs.insert(idx);
+        } else if let Some(&p_id) = tree.first_occ_of_comp.get(&o.parent) {
+            waiting_occs.entry(p_id).or_default().push(idx);
+        }
+    }
+    let mut adj: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut ready_joints = BTreeSet::new();
+    let mut waiting_joints: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (idx, (j, _)) in usable.iter().enumerate() {
+        adj.entry(j.a.occurrence).or_default().push(idx);
+        adj.entry(j.b.occurrence).or_default().push(idx);
+        if let Some(o) = tree.occurrence(j.a.occurrence) {
+            if o.parent == 0 {
+                ready_joints.insert(idx);
+            } else if let Some(&p_id) = tree.first_occ_of_comp.get(&o.parent) {
+                waiting_joints.entry(p_id).or_default().push(idx);
+            }
+        }
+    }
+    let drain_placed = |tree: &mut Tree<'_>,
+                        ready_occs: &mut BTreeSet<usize>,
+                        waiting_occs: &mut HashMap<u64, Vec<usize>>,
+                        ready_joints: &mut BTreeSet<usize>,
+                        waiting_joints: &mut HashMap<u64, Vec<usize>>| {
+        for occ in tree.newly_placed.drain(..) {
+            if let Some(&idx) = occ_index.get(&occ) {
+                ready_occs.remove(&idx);
+            }
+            if let Some(children) = waiting_occs.remove(&occ) {
+                ready_occs.extend(children);
+            }
+            if let Some(joints) = waiting_joints.remove(&occ) {
+                ready_joints.extend(joints);
+            }
+        }
+    };
     let mut queue = VecDeque::from([0]);
     // In id order, as the solver's queue, so both keep the same joint where two could reach a part.
     let mut grounded: Vec<u64> = doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
     grounded.sort_unstable();
     for id in grounded {
-        if tree.fix(id, true).is_some() {
+        if tree.fix(id, true)?.is_some() {
             queue.push_back(id);
         }
     }
+    drain_placed(&mut tree, &mut ready_occs, &mut waiting_occs, &mut ready_joints, &mut waiting_joints);
     let mut taken = HashSet::new();
     let mut left_out: HashSet<u64> = HashSet::new();
+    let mut fallback_cursor = 0usize;
     loop {
-        tree.traverse(&mut queue, &usable, &mut taken);
-        let done = |t: &Tree, occ: u64| t.placed.contains_key(&occ) || left_out.contains(&occ);
-        let ready = |t: &Tree, occ: u64| t.occurrence(occ).is_some_and(|o| t.parent_link(o, false).is_some());
+        tree.traverse(&mut queue, &usable, &adj, &mut taken)?;
+        drain_placed(&mut tree, &mut ready_occs, &mut waiting_occs, &mut ready_joints, &mut waiting_joints);
+        let done = |t: &Tree<'_>, occ: u64| t.placed.contains_key(&occ) || left_out.contains(&occ);
         // A floating group: anchored at its first joint's A side, as the solver anchors one
         // when nothing is grounded; then what no joint reaches, parents first.
-        let next = usable
-            .iter()
-            .find(|(j, _)| !done(&tree, j.a.occurrence) && !done(&tree, j.b.occurrence) && ready(&tree, j.a.occurrence))
-            .map(|(j, _)| (j.a.occurrence, false))
-            .or_else(|| doc.occurrences.iter().find(|o| !done(&tree, o.id) && ready(&tree, o.id)).map(|o| (o.id, false)))
-            .or_else(|| doc.occurrences.iter().find(|o| !done(&tree, o.id)).map(|o| (o.id, true)));
+        let next_joint = loop {
+            let Some(&idx) = ready_joints.first() else { break None };
+            let (j, _) = usable[idx];
+            if !done(&tree, j.a.occurrence) && !done(&tree, j.b.occurrence) {
+                break Some((j.a.occurrence, false));
+            }
+            ready_joints.pop_first();
+        };
+        let next = next_joint
+            .or_else(|| {
+                while let Some(&idx) = ready_occs.first() {
+                    let id = doc.occurrences[idx].id;
+                    if !done(&tree, id) {
+                        return Some((id, false));
+                    }
+                    ready_occs.pop_first();
+                }
+                None
+            })
+            .or_else(|| {
+                while let Some(o) = doc.occurrences.get(fallback_cursor) {
+                    if !done(&tree, o.id) {
+                        return Some((o.id, true));
+                    }
+                    fallback_cursor += 1;
+                }
+                None
+            });
         let Some((occ, to_base)) = next else { break };
-        let Some(i) = tree.fix(occ, to_base) else {
+        let Some(i) = tree.fix(occ, to_base)? else {
             tree.notes.push(Note::Text(format!("occurrence {occ} has a degenerate placement: left out")));
             left_out.insert(occ);
+            if let Some(&idx) = occ_index.get(&occ) {
+                ready_occs.remove(&idx);
+            }
             continue;
         };
+        drain_placed(&mut tree, &mut ready_occs, &mut waiting_occs, &mut ready_joints, &mut waiting_joints);
         queue.push_back(occ);
         let nested = tree.occurrence(occ).is_some_and(|o| o.parent != 0);
         let name = tree.model.links.get(i).map(|l| l.name.clone()).unwrap_or_default();
@@ -1570,13 +1731,14 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
             tree.weld(i, "no joint: fixed where it is");
         }
     }
-    tree.copies(&jointed);
+    tree.copies(&jointed)?;
     tree.frames();
-    let Tree { names, model, notes, report, .. } = tree;
+    let Tree { names, model, notes, report, decal_visuals, .. } = tree;
     run.names = names;
     run.model = model;
     run.notes = notes;
     run.report = report;
+    run.decal_visuals = decal_visuals;
 
     // Each placement of a component whose linked design is expanded gets that design's own tree.
     if !expanded.is_empty() {
@@ -1728,41 +1890,9 @@ pub(crate) fn token() -> Inertial {
     Inertial { mass: TOKEN_MASS, com: Vec3::ZERO, inertia: [[TOKEN_INERTIA, 0.0, 0.0], [0.0, TOKEN_INERTIA, 0.0], [0.0, 0.0, TOKEN_INERTIA]] }
 }
 
-/// Bodies' masses (component frame) combined in the link frame (`to_link`: component to link).
-pub(crate) fn inertial(masses: &[BodyMass], to_link: &Mat) -> Option<Inertial> {
-    let mass: f64 = masses.iter().map(|m| m.0).sum();
-    if !(mass > 0.0) {
-        return None;
-    }
-    let com = masses.iter().fold(Vec3::ZERO, |acc, m| acc + apply_point(to_link, m.1) * m.0) * (1.0 / mass);
-    let r = |i: usize, j: usize| to_link.get(j).and_then(|c| c.get(i)).copied().unwrap_or(0.0);
-    let mut total = [[0.0f64; 3]; 3];
-    for (m, c, inertia) in masses {
-        // R I Rᵀ, then the parallel-axis term about the link's centre of mass.
-        let d = apply_point(to_link, *c) - com;
-        let dv = [d.x, d.y, d.z];
-        let d2 = d.dot(d);
-        for (i, (row_out, di)) in total.iter_mut().zip(dv).enumerate() {
-            for (j, (cell, dj)) in row_out.iter_mut().zip(dv).enumerate() {
-                let mut v = 0.0;
-                for (a, row) in inertia.iter().enumerate() {
-                    for (b, x) in row.iter().enumerate() {
-                        v += r(i, a) * x * r(j, b);
-                    }
-                }
-                *cell += v + m * (if i == j { d2 } else { 0.0 } - di * dj);
-            }
-        }
-    }
-    // kg mm² to kg m².
-    let inertia = total.map(|row| row.map(|x| x * 1e-6));
-    let finite = mass.is_finite() && [com.x, com.y, com.z].iter().all(|x| x.is_finite()) && inertia.iter().flatten().all(|x| x.is_finite());
-    finite.then_some(Inertial { mass, com, inertia })
-}
-
 /// What a part's link weighs: its bodies' values, or the override in their place.
 fn link_inertial(part: &Part, to_link: &Mat) -> Option<Inertial> {
-    let computed = inertial(&part.masses, to_link);
+    let computed = solidcraft_geom::inertia::combine(&part.masses, to_link);
     let Some(o) = part.physical_override else { return computed };
     let com = match (o.com, computed) {
         (Some([x, y, z]), _) => apply_point(to_link, Vec3::new(x, y, z)),
@@ -2453,5 +2583,55 @@ mod tests {
         // A joint's id under a scope is that scope's: scope 0 keeps ids as they are.
         assert_eq!(scoped(0, 7), 7);
         assert_ne!(scoped(1, 7), scoped(2, 7));
+    }
+
+    #[test]
+    fn decal_visuals_across_links_are_bounded() {
+        let mut doc = Document::new("t");
+        let comp = doc.add_component(Some("Part"), 0).unwrap();
+        for k in 2..=400u64 {
+            doc.occurrences.push(Occurrence {
+                id: 100 + k,
+                component: comp,
+                parent: 0,
+                name: format!("Part:{k}"),
+                transform: IDENTITY,
+                base_transform: None,
+                grounded: false,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            });
+        }
+        let corners = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(40.0, 0.0, 10.0), Vec3::new(40.0, 20.0, 10.0), Vec3::new(0.0, 20.0, 10.0)];
+        let image = png_header(6);
+        let decals: Vec<UrdfDecal> = (0..251).map(|i| UrdfDecal { name: format!("D{i}"), component: comp, corners, image: image.clone() }).collect();
+        let st = ModelState::default();
+        assert!(urdf(&doc, &st, "robot", &UrdfOptions { decals: decals[..250].to_vec(), ..UrdfOptions::default() }).is_ok());
+        match urdf(&doc, &st, "robot", &UrdfOptions { decals, ..UrdfOptions::default() }) {
+            Err(IoError::Invalid(m)) => assert!(m.contains("decal"), "{m}"),
+            other => panic!("expected a decal limit error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn occurrences_with_missing_parent_do_not_turn_placement_quadratic() {
+        let mut doc = Document::new("t");
+        let comp = doc.add_component(Some("Part"), 0).unwrap();
+        doc.occurrences.clear();
+        for i in 1..=5_000u64 {
+            doc.occurrences.push(Occurrence {
+                id: i,
+                component: comp,
+                parent: 999_999,
+                name: format!("Part:{i}"),
+                transform: IDENTITY,
+                base_transform: None,
+                grounded: false,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            });
+        }
+        let pkg = urdf(&doc, &ModelState::default(), "robot", &UrdfOptions::default()).unwrap();
+        assert_eq!(pkg.model.links.len(), 5_001);
     }
 }
