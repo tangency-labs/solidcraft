@@ -1808,6 +1808,15 @@ fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     assert_eq!(typed("0-5", 100.0), Some(-5.0));
     assert_eq!(typed("1e-3+1", 0.0), Some(1.001));
     assert_eq!(typed("abc", 1.0), None);
+    // A fraction or mixed number is one term: its space is not dropped ("11/2" would be 5.5).
+    assert_eq!(typed("1 1/2", 7.0), Some(1.5));
+    assert_eq!(typed("3/4", 7.0), Some(0.75));
+    assert_eq!(typed("+1 1/2", 1.0), Some(2.5));
+    assert_eq!(typed("- 1/2", 1.0), Some(0.5));
+    assert_eq!(typed("1 1/2 + 1/4", 0.0), Some(1.75));
+    assert_eq!(typed("2 -1 1/2", 0.0), Some(0.5));
+    assert_eq!(typed("1 000", 0.0), Some(1000.0));
+    assert_eq!(typed("1 1 1/2", 0.0), None);
 }
 
 #[test]

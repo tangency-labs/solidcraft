@@ -2554,19 +2554,25 @@ pub fn track_number(ui: &mut Ui, value: &mut f64, speed: f64, decimals: usize) -
 }
 
 /// A value typed as a sum of numbers (`parse_number` each), added to `now` when it
-/// starts with a sign: "+30" moves the value by 30, "0-5" is −5.
+/// starts with a sign: "+30" moves the value by 30, "0-5" is −5. A term keeps its inner spaces,
+/// so "1 1/2" is the mixed number 1.5 and not "11/2"; spaces after a sign are dropped ("+ 1/4").
 fn relative_number(text: &str, now: f64) -> Option<f64> {
-    let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+    let text = text.trim().replace('\u{2212}', "-");
     let mut total = if text.starts_with(['+', '-']) { now } else { 0.0 };
     let mut term = String::new();
     let mut prev = ' ';
     for c in text.chars() {
-        if (c == '+' || c == '-') && !term.is_empty() && !matches!(prev, 'e' | 'E') {
+        if c.is_whitespace() && matches!(prev, '+' | '-') && term.trim_end().ends_with(['+', '-']) {
+            continue;
+        }
+        if (c == '+' || c == '-') && !term.trim().is_empty() && !matches!(prev, 'e' | 'E') {
             total += parse_number(&term)?;
             term.clear();
         }
         term.push(c);
-        prev = c;
+        if !c.is_whitespace() {
+            prev = c;
+        }
     }
     total += parse_number(&term)?;
     total.is_finite().then_some(total)
