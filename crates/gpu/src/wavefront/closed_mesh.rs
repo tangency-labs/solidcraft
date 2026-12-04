@@ -13,6 +13,27 @@ use robust::{Coord3D, orient3d};
 
 pub(super) const MAX_FACES: usize = 128;
 pub(super) const LARGE_FACES: usize = 5120;
+pub(super) const AUDIT_MAX_FACES: usize = 100_000;
+
+/// Receipt is for one retained shell only. It is not a render admission, an
+/// inter-object separation test, or a nested optical-medium certificate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpticalShellAudit {
+    pub triangles: usize,
+    pub positive_volume_mm3: f64,
+    pub exact_plane_count: Option<usize>,
+    pub used_robust_plane_fallback: bool,
+    pub contact_index_bytes: u64,
+    pub query_steps: usize,
+    pub exact_pair_tests: usize,
+}
+#[derive(Clone, Copy)]
+struct ContactResult {
+    first_forbidden: Option<[usize; 2]>,
+    index_bytes: u64,
+    query_steps: usize,
+    exact_pairs: usize,
+}
 // Includes up to 1 MiB for ContactIndex as well as positions, incidence,
 // exact plane keys and traversal temporaries. Charged in the image admission.
 pub(super) const LARGE_PREPARATION_BYTES: u64 = 8 << 20;
@@ -20,21 +41,19 @@ pub(super) const LARGE_PREPARATION_BYTES: u64 = 8 << 20;
 fn invalid(detail: &str) -> JobError {
     JobError::new(ErrorCode::InvalidScene, format!("Penumbra closed mesh: {detail}"))
 }
-fn key(p: V3) -> [u32; 3] {
-    p.map(|x| if x == 0.0 { 0 } else { x.to_bits() })
-}
 fn geometric(p: V3) -> Vec3 {
     Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
 }
-fn visit(edges: &[Vec<usize>], origin: usize) -> BTreeSet<usize> {
+fn visit(edges: &[Vec<usize>], origin: usize, cancel: &CancelToken) -> Result<BTreeSet<usize>> {
     let mut stack = vec![origin];
     let mut seen = BTreeSet::new();
     while let Some(i) = stack.pop() {
+        cancel.check()?;
         if seen.insert(i) {
             stack.extend(edges[i].iter().copied());
         }
     }
-    seen
+    Ok(seen)
 }
 
 // The adjacency of a vertex link involves only the incident faces. Never
@@ -65,16 +84,26 @@ fn single_vertex_cycle(around: &[usize], edge_pairs: &[(usize, usize)], cancel: 
 // the smallest retained f32 scales from 2^-149 to 2^-125, and 256 mm scales
 // below its 1e12 upper limit. Actual contact predicates see the original
 // retained coordinates. Exact, inclusive boxes keep seam/vertex contacts.
+#[cfg(test)]
 fn first_contact(raw: &[[Vec3; 3]], cancel: &CancelToken) -> Result<(bool, usize)> {
+    let checked = contact_budgeted(raw, false, cancel)?;
+    Ok((checked.first_forbidden.is_some(), checked.exact_pairs))
+}
+fn contact_budgeted(raw: &[[Vec3; 3]], audit: bool, cancel: &CancelToken) -> Result<ContactResult> {
     const INDEX_SCALE: f64 = 16_777_216.0;
-    let (index_cap, build_steps, query_steps) = if raw.len() > MAX_FACES {
+    let (index_cap, build_steps, query_steps) = if audit {
+        // A separate budget, never inherited by rendering. Merge-sort depth
+        // is under 18; 32 steps/triangle covers Morton keys, merge and tree.
+        (32 << 20, raw.len() * 32 + 64, raw.len() * 768 + 64)
+    } else if raw.len() > MAX_FACES {
         (1 << 20, 120_000, 2_000_000usize)
     } else {
         (32 * 1024, 4096, MAX_FACES * (2 * MAX_FACES))
     };
     let scale = |t: [Vec3; 3]| t.map(|p| p * INDEX_SCALE);
     let exhausted = || JobError::new(ErrorCode::LimitExceeded, "Penumbra closed mesh: contact index budget exhausted");
-    if ContactIndex::required_bytes(raw.len())? > index_cap {
+    let index_bytes = ContactIndex::required_bytes(raw.len())?;
+    if index_bytes > index_cap {
         return Err(exhausted());
     }
     let mut index = ContactIndex::new(raw.len())?;
@@ -98,12 +127,12 @@ fn first_contact(raw: &[[Vec3; 3]], cancel: &CancelToken) -> Result<(bool, usize
             if let Some(j) = candidate.filter(|j| *j < i) {
                 exact_pairs += 1;
                 if forbidden_contact(triangle, raw[j], true) {
-                    return Ok((true, exact_pairs));
+                    return Ok(ContactResult { first_forbidden: Some([j, i]), index_bytes, query_steps: query_steps-budget, exact_pairs });
                 }
             }
         }
     }
-    Ok((false, exact_pairs))
+    Ok(ContactResult { first_forbidden: None, index_bytes, query_steps: query_steps-budget, exact_pairs })
 }
 
 // Finite f32 values are signed dyadic rationals. Remove trailing zeroes so
@@ -212,7 +241,7 @@ pub(super) fn certify(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &Cance
     if !(13..=MAX_FACES).contains(&input.len()) {
         return Err(invalid("requires 13..128 retained triangles"));
     }
-    certify_topology(input, eye, lo, hi, cancel)
+    certify_topology(input, eye, lo, hi, false, cancel).map(|_| ())
 }
 
 pub(super) fn certify_large(
@@ -222,38 +251,98 @@ pub(super) fn certify_large(
     if !(MAX_FACES+1..=LARGE_FACES).contains(&input.len()) {
         return Err(invalid("large glass requires 129..5120 retained triangles"));
     }
-    certify_topology(input, eye, lo, hi, cancel)?;
+    certify_topology(input, eye, lo, hi, false, cancel)?;
     lattice_plane_ids(input, cancel)?.ok_or_else(|| JobError::new(ErrorCode::LimitExceeded,
         "Penumbra large glass requires the bounded exact interface-plane lattice"))
 }
 
-fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken) -> Result<()> {
+/// An explicitly budgeted authoring-scale fixture. No approximate plane
+/// keys or relaxed seam/contact policy. Not used by the production profiles.
+pub(super) fn certify_authored_large_mesh(
+    input:&[[V3;3]], eye:V3, lo:V3, hi:V3, cancel:&CancelToken,
+)->Result<Vec<f32>> {
+    if !(LARGE_FACES+1..=AUDIT_MAX_FACES).contains(&input.len()) {
+        return Err(invalid("authored-scale mesh requires 5121..100000 retained triangles"));
+    }
+    certify_topology(input,eye,lo,hi,true,cancel)?;
+    lattice_plane_ids(input,cancel)?.ok_or_else(|| JobError::new(ErrorCode::LimitExceeded,
+        "Penumbra authored-scale mesh requires bounded exact interface-plane keys"))
+}
+
+/// Audit a single retained-coordinate shell without lifting production
+/// renderer limits. Bounds and eye use the same local coordinate origin.
+pub fn audit_optical_shell(
+    input: &[[[f32; 3]; 3]], eye: [f32; 3], lo: [f32; 3], hi: [f32; 3], cancel: &CancelToken,
+) -> Result<OpticalShellAudit> {
     cancel.check()?;
-    if (0..3).any(|k| lo[k] < -256.0 || hi[k] > 256.0 || hi[k] - lo[k] < 0.25)
+    if !(13..=AUDIT_MAX_FACES).contains(&input.len()) {
+        return Err(JobError::new(ErrorCode::LimitExceeded,
+            "Penumbra optical shell audit requires 13 to 100000 retained triangles"));
+    }
+    let (positive_volume_mm3, contact) = certify_topology(input, eye, lo, hi, true, cancel)?;
+    let mut planes = lattice_plane_ids(input, cancel)?;
+    let used_robust_plane_fallback = planes.is_none() && input.len() <= 3000;
+    if used_robust_plane_fallback {
+        // At most 4,498,500 plane candidates. Preserve exact equality and
+        // first encounter IDs rather than falling back to approximate keys.
+        planes = Some(robust_plane_ids(input, cancel)?);
+    }
+    let exact_plane_count = planes
+        .map(|planes| planes.into_iter().fold(0.0_f32, f32::max) as usize);
+    Ok(OpticalShellAudit { triangles: input.len(), positive_volume_mm3, exact_plane_count, used_robust_plane_fallback,
+        contact_index_bytes: contact.index_bytes, query_steps: contact.query_steps, exact_pair_tests: contact.exact_pairs })
+}
+fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool, cancel: &CancelToken) -> Result<(f64, ContactResult)> {
+    cancel.check()?;
+    if !eye.into_iter().chain(lo).chain(hi).all(f32::is_finite)
+        || (0..3).any(|k| lo[k] < -256.0 || hi[k] > 256.0 || hi[k] - lo[k] < 0.25)
         || !(0..3).any(|k| eye[k] < lo[k] - 0.01 || eye[k] > hi[k] + 0.01)
     {
         return Err(invalid("camera outside bounds and a bounded camera-relative shell are required"));
     }
-    let mut raw = Vec::with_capacity(input.len());
+    certify_retained_topology(input.len(), input.iter().map(|p| {
+        if p.iter().any(|a| (0..3).any(|k| !a[k].is_finite() || !(lo[k]..=hi[k]).contains(&a[k]))) {
+            return Err(invalid("nonfinite coordinate or inexact bounds"));
+        }
+        Ok(p.map(geometric))
+    }), geometric(lo), audit, cancel)
+}
+
+/// Diagnose already placed coordinates in exactly the input precision,
+/// without re-centering, tolerance welding or lifting render admission.
+#[allow(dead_code, reason = "called by the standalone placed-shell audit example")]
+pub fn certify_placed_optical_shell(input: &[[Vec3; 3]], cancel: &CancelToken) -> Result<()> {
+    cancel.check()?;
+    if !(13..=AUDIT_MAX_FACES).contains(&input.len()) {
+        return Err(JobError::new(ErrorCode::LimitExceeded,"placed optical shell needs 13 to 100000 triangles"));
+    }
+    certify_retained_topology(input.len(), input.iter().map(|&p| {
+        if p.iter().flat_map(|x| [x.x,x.y,x.z]).any(|v| !v.is_finite() || v.abs()>8192.) {
+            return Err(invalid("invalid placed-coordinate diagnostic domain"));
+        }
+        Ok(p)
+    }),input[0][0],true,cancel).map(|_| ())
+}
+
+fn certify_retained_topology(
+    count:usize, input:impl Iterator<Item=Result<[Vec3;3]>>, center:Vec3, audit:bool, cancel:&CancelToken,
+)->Result<(f64,ContactResult)> {
+    let mut raw = Vec::with_capacity(count);
     let mut corners = BTreeMap::new();
     let mut edges = BTreeMap::<(usize, usize), Vec<(usize, bool)>>::new();
     let mut incident = BTreeMap::<usize, Vec<usize>>::new();
     let mut volume6: f64 = 0.0;
-    let center = geometric(lo);
-    for (f, &p) in input.iter().enumerate() {
+    for (f, p) in input.enumerate() {
         cancel.check()?;
-        if p.iter().any(|a| (0..3).any(|k| !a[k].is_finite() || !(lo[k]..=hi[k]).contains(&a[k]))) {
-            return Err(invalid("nonfinite coordinate or inexact bounds"));
-        }
-        let [a, b, c] = p.map(geometric);
+        let [a,b,c]=p?;
         if (b-a).cross(c-a).len() <= 1e-8 {
             return Err(invalid("degenerate or undersized retained triangle"));
         }
         raw.push([a, b, c]);
         volume6 += (a-center).dot((b-center).cross(c-center));
-        let ids = p.map(|p| {
+        let ids = [a,b,c].map(|p| {
             let at = corners.len();
-            *corners.entry(key(p)).or_insert(at)
+            *corners.entry([p.x,p.y,p.z].map(|x| if x==0. {0}else{x.to_bits()})).or_insert(at)
         });
         for i in ids { incident.entry(i).or_default().push(f); }
         for (u, v) in [(ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])] {
@@ -262,7 +351,8 @@ fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelT
             sides.push((f, u < v));
         }
     }
-    let mut faces = vec![Vec::new(); input.len()];
+    if raw.len()!=count { return Err(invalid("placed shell triangle count changed")); }
+    let mut faces = vec![Vec::new(); count];
     let mut vertex_links = BTreeMap::<usize, Vec<(usize,usize)>>::new();
     for ((a,b), sides) in edges {
         let [(f, a_dir), (g, b_dir)] = sides.as_slice() else {
@@ -273,7 +363,7 @@ fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelT
         faces[*g].push(*f);
         for id in [a,b] { vertex_links.entry(id).or_default().push((*f,*g)); }
     }
-    if visit(&faces, 0).len() != input.len() { return Err(invalid("more than one closed shell")); }
+    if visit(&faces, 0, cancel)?.len() != count { return Err(invalid("more than one closed shell")); }
     for (v, around) in incident {
         if !single_vertex_cycle(&around, &vertex_links[&v], cancel)? {
             return Err(invalid("pinched boundary vertex"));
@@ -282,10 +372,11 @@ fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelT
     if !volume6.is_finite() || volume6 <= 1e-6 {
         return Err(invalid("outward boundary with positive volume is required"));
     }
-    if first_contact(&raw, cancel)?.0 {
-        return Err(invalid("self-intersection or non-topological contact"));
+    let contact = contact_budgeted(&raw,audit,cancel)?;
+    if let Some([a,b])=contact.first_forbidden {
+        return Err(invalid(&format!("self-intersection or non-topological contact between retained triangles {a} and {b}")));
     }
-    Ok(())
+    Ok((volume6 / 6.0, contact))
 }
 
 #[cfg(test)]
