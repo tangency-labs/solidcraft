@@ -991,8 +991,19 @@ fn a_queued_job_cancelled_while_an_older_one_still_runs_refuses_an_unnamed_expor
     let queued = start(&mut s);
     assert!(queued.serial > running.serial, "queued behind it by submission");
     s.execute("render.cancel", &json!({"job": queued})).unwrap();
-    s.execute("render.status", &json!({"job": queued})).unwrap();
-    // The running job finishes after the cancelled one was retained.
+    // A queued job's cancellation reaches the host when it next runs: wait for it rather than
+    // assume it. Whether the cancelled job or the running one reaches the history first is the
+    // ordering this guard must not depend on, and both end in the same answer.
+    let mut ended = false;
+    for _ in 0..1000 {
+        host.pump(4096).unwrap();
+        if s.execute("render.status", &json!({"job": queued})).unwrap()["progress"]["phase"] == "cancelled" {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "a queued job's cancellation was never noticed");
+    // The older job completes afterwards.
     finish(&host);
     assert_eq!(s.execute("render.status", &json!({"job": running})).unwrap()["progress"]["phase"], "completed");
 
