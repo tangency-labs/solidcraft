@@ -485,9 +485,8 @@ fn counted_services() -> (crate::scenario::Harness, Arc<std::sync::atomic::Atomi
         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err("offline".to_string())
     }));
-    h.app.services.http_download = Some(Arc::new(|_: &str, _: &Path, _: &dyn Fn(u64, Option<u64>) -> bool| {
-        Err(crate::update::FetchError::Failed("offline".into()))
-    }));
+    h.app.services.http_download =
+        Some(Arc::new(|_: &str, _: &Path, _: &dyn Fn(u64, Option<u64>) -> bool| Err(crate::update::FetchError::Failed("offline".into()))));
     (h, asked)
 }
 
