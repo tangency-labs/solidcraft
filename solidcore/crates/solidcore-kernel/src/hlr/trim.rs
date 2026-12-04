@@ -503,6 +503,28 @@ fn point_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 impl Trim {
+    /// An estimate of the heap the trim holds: its boundary in the chart and in space, and the
+    /// indexes over them. A circle alone is `trim_samples` chords per break.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let index = self.index.as_ref().map_or(0, |ix| {
+            ix.copies.capacity() * size_of::<([f64; 2], [f64; 2])>()
+                + ix.vcross.capacity() * size_of::<f64>()
+                + ix.buckets
+                    .iter()
+                    .map(|b| b.capacity() * size_of::<u32>() + size_of::<Vec<u32>>())
+                    .sum::<usize>()
+        });
+        let grid = self
+            .grid
+            .as_ref()
+            .map_or(0, |g| g.entries.capacity() * size_of::<(u32, u32)>());
+        self.segs.capacity() * size_of::<([f64; 2], [f64; 2])>()
+            + self.chords.capacity() * size_of::<(Vec3, Vec3)>()
+            + index
+            + grid
+    }
+
     /// Whether chart point `uv` lies inside the face; `None` when the trim is unsupported.
     /// Parity of boundary crossings on the path q -> (r.u, q.v) -> r to the inside point r.
     pub fn contains(&self, uv: [f64; 2]) -> Option<bool> {

@@ -1587,8 +1587,10 @@ view and the two projected from it were drawn from nothing. Two things were thro
 drawn again can use:
 
 1. **The prepared bodies went once the sheet was drawn.** They now stay with the drawing, without
-   the meshes, which are most of the bytes (and without the bodies themselves past 200,000 faces;
-   what `hlr` can't draw stays known either way).
+   the meshes, and without the bodies themselves once they hold more than 256 MiB as
+   `hlr::Prepared::heap_bytes` estimates it (what `hlr` can't draw stays known either way). The
+   cap was first 200,000 faces, which let a 2,244-body assembly keep about 7.5 GB: a face's trim
+   is sampled whatever the face's size, so the faces alone don't say what a body holds.
 2. **`hlr` drew each scene again.** A scene's hidden lines do not depend on the view's scale or on
    what the view shows of them (hidden lines, tangent edges' style), only on its bodies, where they
    stand, and the direction of sight. What `hlr` drew is kept by those (up to 400,000 lines over

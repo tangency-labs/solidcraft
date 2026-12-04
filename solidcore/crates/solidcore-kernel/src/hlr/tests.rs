@@ -5161,6 +5161,23 @@ fn surface_groups_match_comparing_every_pair_and_preparing_can_be_cancelled() {
     ));
 }
 
+/// A prepared body's heap estimate counts its trims' boundaries, which grow with its holes,
+/// not with its size: sixteen holes hold more than four times what four do, and a box far less.
+#[test]
+fn a_prepared_bodys_heap_grows_with_its_trims() {
+    let bytes = |b: &Brep| prepare(b, &Options::default()).unwrap().heap_bytes();
+    let (box_, four, sixteen) = (
+        bytes(&cuboid([0.; 3], [40., 40., 2.])),
+        bytes(&holed_plate(2, 10., 3., 2.)),
+        bytes(&holed_plate(4, 10., 3., 2.)),
+    );
+    assert!(box_ * 10 < four, "{box_} {four}");
+    assert!(sixteen > 3 * four, "{four} {sixteen}");
+    // Each hole's two rims are sampled at `trim_samples` chords at least, in space and in the chart.
+    let rims = 2 * 16 * Options::default().trim_samples;
+    assert!(sixteen >= rims * size_of::<(Vec3, Vec3)>(), "{sixteen}");
+}
+
 #[test]
 fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
     // The plate's top face: 16 circles and a square, thousands of chords.
