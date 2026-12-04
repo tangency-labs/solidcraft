@@ -1,1 +1,0 @@
-Viewport: cover navigation while loft and sweep picks are incomplete
