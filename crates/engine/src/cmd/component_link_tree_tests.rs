@@ -2479,3 +2479,125 @@ fn insert_design_with_structure_keeps_mesh_bodies_on_their_subcomponents_and_pla
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn insert_design_carries_body_groups_through_save_collisions_updates_and_structure() {
+    let dir = scratch("body-groups");
+    let house_path = dir.join("house.sc");
+    let asm_path = dir.join("assembly.sc");
+
+    // 1. Exact #26207 scenario plus nested subgroup, group name containing '/', and an ungrouped body.
+    let mut house = Session::default();
+    house.doc_mut().name = "house".into();
+    run(&mut house, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "Wall"}));
+    run(&mut house, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [20, 0, 5], "operation": "new", "body_name": "Floor"}));
+    run(&mut house, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [40, 0, 5], "operation": "new", "body_name": "Rafter"}));
+    run(&mut house, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [60, 0, 5], "operation": "new", "body_name": "Trim"}));
+    run(&mut house, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [80, 0, 5], "operation": "new", "body_name": "Yard"}));
+    let structure_id =
+        run(&mut house, "browser.group", json!({"folder": "bodies", "name": "Structure", "items": ["Wall", "Floor"]}))["group"].as_u64().unwrap();
+    run(&mut house, "browser.group", json!({"folder": "bodies", "name": "Roof", "parent": structure_id, "items": ["Rafter"]}));
+    run(&mut house, "browser.group", json!({"folder": "bodies", "name": "Walls/Trim", "items": ["Trim"]}));
+    run(&mut house, "file.save_as", json!({"path": house_path}));
+
+    let mut asm = Session::default();
+    let inserted = run(&mut asm, "component.insert_design", json!({"path": house_path}));
+    let comp = inserted["component"].as_u64().unwrap();
+
+    fn groups_of(s: &Session, c: u64) -> Vec<&solidcraft_doc::BrowserGroup> {
+        s.doc.browser_groups.iter().filter(|g| g.component == c && g.folder == "bodies").collect()
+    }
+    let groups = groups_of(&asm, comp);
+    assert_eq!(groups.len(), 3, "{groups:?}");
+    let structure = groups.iter().find(|g| g.name == "Structure").expect("Structure group");
+    let roof = groups.iter().find(|g| g.name == "Roof").expect("Roof subgroup");
+    let slash_group = groups.iter().find(|g| g.name == "Walls/Trim").expect("group name with / preserved literally");
+    assert_eq!(structure.parent, None);
+    assert_eq!(roof.parent, Some(structure.id));
+    assert_eq!(slash_group.parent, None);
+    let structure_items: Vec<&str> = structure.item_keys().collect();
+    assert_eq!(structure_items, vec!["Wall", "Floor"]);
+    assert_eq!(roof.item_keys().collect::<Vec<_>>(), vec!["Rafter"]);
+    assert_eq!(slash_group.item_keys().collect::<Vec<_>>(), vec!["Trim"]);
+    assert!(asm.doc.group_of_item(comp, "bodies", "Yard").is_none(), "ungrouped body stays loose");
+
+    // Save and reload the assembly: groups persist verbatim.
+    run(&mut asm, "file.save_as", json!({"path": asm_path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": asm_path}));
+    let reloaded = groups_of(&reopened, comp);
+    assert_eq!(reloaded.len(), 3, "{reloaded:?}");
+    assert_eq!(reloaded.iter().find(|g| g.name == "Structure").unwrap().item_keys().collect::<Vec<_>>(), vec!["Wall", "Floor"]);
+
+    // 2. Unchanged Update Links is a no-op (no duplicate groups or items).
+    let before_groups = asm.doc.browser_groups.clone();
+    let unchanged = run(&mut asm, "component.update_links", json!({}));
+    assert!(unchanged["updated"].as_array().unwrap().is_empty(), "unchanged link should not report updated: {unchanged}");
+    assert_eq!(asm.doc.browser_groups, before_groups);
+
+    // 3. Removing a body from an inherited group in the assembly persists across save/reopen and
+    //    Update Links, while adding a new grouped body, grouping a previously loose source body
+    //    (Yard), and deleting an old one in house.sc updates the group.
+    run(&mut asm, "browser.move", json!({"component": comp, "folder": "bodies", "items": ["Wall"], "group": null}));
+    assert!(asm.doc.group_of_item(comp, "bodies", "Wall").is_none(), "Wall was ungrouped locally");
+    let unchanged_after_ungroup = run(&mut asm, "component.update_links", json!({}));
+    assert!(
+        unchanged_after_ungroup["updated"].as_array().unwrap().is_empty(),
+        "local ungroup should not be overwritten by unchanged Update Links: {unchanged_after_ungroup}"
+    );
+    assert!(asm.doc.group_of_item(comp, "bodies", "Wall").is_none(), "Wall stays ungrouped after Update Links");
+
+    // Reopen after local ungrouping so the persisted `group_path` baseline is exercised too.
+    run(&mut asm, "file.save_as", json!({"path": asm_path}));
+    let mut asm = Session::default();
+    run(&mut asm, "doc.open", json!({"path": asm_path}));
+
+    run(&mut house, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [100, 0, 5], "operation": "new", "body_name": "Chimney"}));
+    run(&mut house, "browser.move", json!({"folder": "bodies", "items": ["Chimney", "Yard"], "group": structure_id}));
+    run(&mut house, "selection.delete", json!({"items": [{"type": "body", "name": "Floor"}]}));
+    run(&mut house, "file.save_as", json!({"path": house_path}));
+
+    let updated = run(&mut asm, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().unwrap().len(), 1, "{updated}");
+    let structure = groups_of(&asm, comp).into_iter().find(|g| g.name == "Structure").unwrap();
+    let mut structure_names: Vec<&str> = structure.item_keys().collect();
+    structure_names.sort_unstable();
+    assert_eq!(structure_names, vec!["Chimney", "Yard"], "both newly added Chimney and newly grouped Yard join Structure");
+    assert!(asm.doc.group_of_item(comp, "bodies", "Wall").is_none(), "Wall stays ungrouped when Yard and Chimney join Structure");
+
+    // 4. Body-name collision in the host assembly puts the disambiguated body name into Structure.
+    let mut collided = Session::default();
+    run(&mut collided, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [-30, 0, 5], "operation": "new", "body_name": "Wall"}));
+    let comp2 = run(&mut collided, "component.insert_design", json!({"path": house_path}))["component"].as_u64().unwrap();
+    let structure2 = groups_of(&collided, comp2).into_iter().find(|g| g.name == "Structure").unwrap();
+    let names2: Vec<&str> = structure2.item_keys().collect();
+    assert_eq!(names2.len(), 3, "{names2:?}");
+    assert!(names2.iter().any(|n| *n != "Wall" && n.starts_with("Wall")), "disambiguated Wall name in group: {names2:?}");
+    assert!(names2.contains(&"Yard"));
+    assert!(names2.contains(&"Chimney"));
+    let st2 = collided.model.state();
+    for item in &names2 {
+        assert!(st2.body(item).is_some(), "group item {item} must match a live body in the assembly");
+    }
+
+    // 5. Subcomponent structure (`structure: true`) places each body's group on its own subcomponent.
+    let sub_path = dir.join("subhouse.sc");
+    let mut sub_src = Session::default();
+    sub_src.doc_mut().name = "subhouse".into();
+    run(&mut sub_src, "component.create", json!({"name": "Wing"}));
+    let wing = component(&sub_src, "Wing");
+    run(&mut sub_src, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "Beam"}));
+    run(&mut sub_src, "browser.group", json!({"component": wing, "folder": "bodies", "name": "Framing", "items": ["Beam"]}));
+    run(&mut sub_src, "file.save_as", json!({"path": sub_path}));
+
+    let mut sub_asm = Session::default();
+    let top = run(&mut sub_asm, "component.insert_design", json!({"path": sub_path, "structure": true}))["component"].as_u64().unwrap();
+    let wing_in_asm = component(&sub_asm, "Wing");
+    assert!(groups_of(&sub_asm, top).is_empty(), "root component should not own subcomponent's group");
+    let wing_groups = groups_of(&sub_asm, wing_in_asm);
+    assert_eq!(wing_groups.len(), 1, "{wing_groups:?}");
+    assert_eq!(wing_groups[0].name, "Framing");
+    assert_eq!(wing_groups[0].item_keys().collect::<Vec<_>>(), vec!["Beam"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
