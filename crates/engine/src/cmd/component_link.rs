@@ -2930,6 +2930,7 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
             *snapshot = next;
         }
     }
+    changed |= inherit_body_groups(s, component, &body_slots, sources, &link.inherited, &mut inherited)?;
     if s.doc.links.get(&component).is_some_and(|l| l.inherited != inherited)
         && let Some(link) = s.doc_mut().links.get_mut(&component)
     {
@@ -2938,60 +2939,68 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
     if has_linked_material_copy(&s.doc) {
         changed |= consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)?;
     }
-    changed |= inherit_body_groups(s, component, &body_slots, sources, &link.inherited)?;
     Ok(changed)
 }
 
-/// Place each newly linked body into the browser body-group hierarchy its source design had,
-/// inside the host component that owns that body (`component` for a flat link, or the body's
-/// subcomponent when `structure: true`) (#26207). Existing bodies keep their local grouping
-/// (including bodies the user removed from an inherited group) across Update Links and relink,
-/// unless `link_mode` moved a still-grouped body between components of this linked subtree.
+fn normalized_group_path(folder: &[String]) -> Vec<String> {
+    folder.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).take(solidcraft_doc::MAX_GROUP_NESTING).map(|p| p.chars().take(128).collect()).collect()
+}
+
+/// Place each newly linked or newly grouped source body into the browser body-group hierarchy its
+/// source design had, inside the host component that owns that body (`component` for a flat link,
+/// or the body's subcomponent when `structure: true`) (#26207). Existing bodies keep their local
+/// grouping (including bodies the user removed from an inherited group) across Update Links and
+/// relink, unless `link_mode` moved a still-grouped body between components of this linked subtree.
 fn inherit_body_groups(
     s: &mut Session,
     component: u64,
     body_slots: &[(String, usize)],
     sources: &[SourceProperties],
     previous_inherited: &[LinkedBodyProperties],
+    next_inherited: &mut [LinkedBodyProperties],
 ) -> Result<bool> {
     let state = s.model.state();
-    let placed: Vec<(&str, u64, &[String])> = body_slots
-        .iter()
-        .filter_map(|(name, slot)| {
-            let folder = &sources.get(*slot)?.folder;
-            if folder.is_empty() {
-                return None;
+    let mut placed: Vec<(&str, usize, u64, Vec<String>)> = Vec::new();
+    for (name, slot) in body_slots {
+        let slot = *slot;
+        let Some(source) = sources.get(slot) else { continue };
+        let folder = normalized_group_path(&source.folder);
+        let body_comp = state.body(name).map_or(component, |body| s.doc.model_body_component(body));
+        let local_grouped = s.doc.group_of_item(body_comp, "bodies", name).is_some();
+        if folder.is_empty() {
+            // Source body is ungrouped; clear the recorded source group once the host body is
+            // ungrouped too, so later regrouping in the source will inherit cleanly.
+            if !local_grouped && let Some(snapshot) = next_inherited.get_mut(slot) {
+                snapshot.group_path.clear();
             }
-            let body_comp = state.body(name).map_or(component, |body| s.doc.model_body_component(body));
-            if s.doc.group_of_item(body_comp, "bodies", name).is_some() {
-                return None;
-            }
-            let is_new_slot =
-                previous_inherited.get(*slot).is_none_or(|old| old.material.is_empty() && old.appearance.is_none() && old.faces.is_none());
-            let moved_in_subtree = !is_new_slot
-                && s.doc
-                    .browser_groups
-                    .iter()
-                    .any(|g| g.folder == "bodies" && g.component != body_comp && s.doc.component_within(g.component, component) && g.has_item(name));
-            if !is_new_slot && !moved_in_subtree {
-                return None;
-            }
-            Some((name.as_str(), body_comp, folder.as_slice()))
-        })
-        .collect();
+            continue;
+        }
+        if local_grouped {
+            continue;
+        }
+        let was_grouped = previous_inherited.get(slot).is_some_and(|old| !old.group_path.is_empty());
+        let moved_in_subtree = was_grouped
+            && s.doc
+                .browser_groups
+                .iter()
+                .any(|g| g.folder == "bodies" && g.component != body_comp && s.doc.component_within(g.component, component) && g.has_item(name));
+        if was_grouped && !moved_in_subtree {
+            continue;
+        }
+        placed.push((name.as_str(), slot, body_comp, folder));
+    }
     if placed.is_empty() {
         return Ok(false);
     }
     let mut changed = false;
-    for (name, body_comp, folder) in placed {
+    for (name, slot, body_comp, folder) in placed {
         let mut parent = None;
-        for part in folder.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).take(solidcraft_doc::MAX_GROUP_NESTING) {
-            let part: String = part.chars().take(128).collect();
+        for part in &folder {
             let found = s
                 .doc
                 .browser_groups
                 .iter()
-                .find(|g| g.component == body_comp && g.folder == "bodies" && g.parent == parent && g.name == part)
+                .find(|g| g.component == body_comp && g.folder == "bodies" && g.parent == parent && g.name == *part)
                 .map(|g| g.id);
             let id = match found {
                 Some(id) => id,
@@ -3000,7 +3009,7 @@ fn inherit_body_groups(
                     let id = d.allocate_id()?;
                     d.browser_groups.push(solidcraft_doc::BrowserGroup {
                         id,
-                        name: part,
+                        name: part.clone(),
                         component: body_comp,
                         folder: "bodies".into(),
                         parent,
@@ -3036,6 +3045,9 @@ fn inherit_body_groups(
             {
                 g.items.push(solidcraft_doc::BrowserEntry::item(name));
                 changed = true;
+            }
+            if let Some(snapshot) = next_inherited.get_mut(slot) {
+                snapshot.group_path = folder;
             }
         }
     }

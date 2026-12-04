@@ -2535,8 +2535,9 @@ fn insert_design_carries_body_groups_through_save_collisions_updates_and_structu
     assert!(unchanged["updated"].as_array().unwrap().is_empty(), "unchanged link should not report updated: {unchanged}");
     assert_eq!(asm.doc.browser_groups, before_groups);
 
-    // 3. Removing a body from an inherited group in the assembly persists across Update Links,
-    //    while adding a new grouped body and deleting an old one in house.sc updates the group.
+    // 3. Removing a body from an inherited group in the assembly persists across save/reopen and
+    //    Update Links, while adding a new grouped body, grouping a previously loose source body
+    //    (Yard), and deleting an old one in house.sc updates the group.
     run(&mut asm, "browser.move", json!({"component": comp, "folder": "bodies", "items": ["Wall"], "group": null}));
     assert!(asm.doc.group_of_item(comp, "bodies", "Wall").is_none(), "Wall was ungrouped locally");
     let unchanged_after_ungroup = run(&mut asm, "component.update_links", json!({}));
@@ -2546,16 +2547,23 @@ fn insert_design_carries_body_groups_through_save_collisions_updates_and_structu
     );
     assert!(asm.doc.group_of_item(comp, "bodies", "Wall").is_none(), "Wall stays ungrouped after Update Links");
 
+    // Reopen after local ungrouping so the persisted `group_path` baseline is exercised too.
+    run(&mut asm, "file.save_as", json!({"path": asm_path}));
+    let mut asm = Session::default();
+    run(&mut asm, "doc.open", json!({"path": asm_path}));
+
     run(&mut house, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [100, 0, 5], "operation": "new", "body_name": "Chimney"}));
-    run(&mut house, "browser.move", json!({"folder": "bodies", "items": ["Chimney"], "group": structure_id}));
+    run(&mut house, "browser.move", json!({"folder": "bodies", "items": ["Chimney", "Yard"], "group": structure_id}));
     run(&mut house, "selection.delete", json!({"items": [{"type": "body", "name": "Floor"}]}));
     run(&mut house, "file.save_as", json!({"path": house_path}));
 
     let updated = run(&mut asm, "component.update_links", json!({}));
     assert_eq!(updated["updated"].as_array().unwrap().len(), 1, "{updated}");
     let structure = groups_of(&asm, comp).into_iter().find(|g| g.name == "Structure").unwrap();
-    assert_eq!(structure.item_keys().collect::<Vec<_>>(), vec!["Chimney"]);
-    assert!(asm.doc.group_of_item(comp, "bodies", "Wall").is_none(), "Wall stays ungrouped when Chimney joins Structure");
+    let mut structure_names: Vec<&str> = structure.item_keys().collect();
+    structure_names.sort_unstable();
+    assert_eq!(structure_names, vec!["Chimney", "Yard"], "both newly added Chimney and newly grouped Yard join Structure");
+    assert!(asm.doc.group_of_item(comp, "bodies", "Wall").is_none(), "Wall stays ungrouped when Yard and Chimney join Structure");
 
     // 4. Body-name collision in the host assembly puts the disambiguated body name into Structure.
     let mut collided = Session::default();
@@ -2563,8 +2571,9 @@ fn insert_design_carries_body_groups_through_save_collisions_updates_and_structu
     let comp2 = run(&mut collided, "component.insert_design", json!({"path": house_path}))["component"].as_u64().unwrap();
     let structure2 = groups_of(&collided, comp2).into_iter().find(|g| g.name == "Structure").unwrap();
     let names2: Vec<&str> = structure2.item_keys().collect();
-    assert_eq!(names2.len(), 2, "{names2:?}");
+    assert_eq!(names2.len(), 3, "{names2:?}");
     assert!(names2.iter().any(|n| *n != "Wall" && n.starts_with("Wall")), "disambiguated Wall name in group: {names2:?}");
+    assert!(names2.contains(&"Yard"));
     assert!(names2.contains(&"Chimney"));
     let st2 = collided.model.state();
     for item in &names2 {
