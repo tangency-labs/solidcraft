@@ -64,6 +64,9 @@ pub(crate) const MAX_SPLINE_DEGREE: usize = 16;
 pub(crate) const MAX_TOLERANCE: f64 = 1.0;
 /// A vertex's tolerance over its largest gap from its curves and surfaces.
 pub(crate) const VERTEX_GAP_MARGIN: f64 = 1.5;
+/// The largest gap a vertex's tolerance covers ([`MAX_TOLERANCE`] over [`VERTEX_GAP_MARGIN`]): how
+/// far off a face's surface a vertex of an edge with no curve is looked for.
+pub(crate) const MAX_VERTEX_GAP: f64 = MAX_TOLERANCE / VERTEX_GAP_MARGIN;
 /// A record tolerance over the largest vertex gap SMLib's check passes: the kernel takes half a
 /// record tolerance as its zone (`convert.rs`) and holds a vertex's gaps to half its zone
 /// (`SmBrep::UpdateAndValidateTolerances`).

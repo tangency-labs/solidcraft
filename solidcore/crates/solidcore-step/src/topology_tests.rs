@@ -876,6 +876,112 @@ fn a_half_rim_with_no_curve_between_opposite_vertices_is_the_half_its_loops_leav
     }
 }
 
+/// A 40 x 25 block whose top bulges as a parabola in x, z = 12 + 12 t (1 - t), t = x / 40 (a
+/// quadratic Bezier with poles at heights 12, 18, 12): its top, front (y = 0) and back (y = 25)
+/// are B-spline surfaces, its sides and bottom planes. The edge where the top meets the front has
+/// no curve (`$`), and the top is written `gap` above the parabola (each of its poles raised), so
+/// its corners, which lie on the front and the side planes exactly, are `gap` off the top's
+/// surface, as are its other three edges, which have their curves. Found while testing a
+/// synthetic part, in a file stating 1e-5 mm: with a gap of 2e-4 mm the top and the front were
+/// left out ("a vertex lies more than 1e-5 mm off a face's surface"), and with 2e-6 or 5e-6 mm
+/// ("the trace found no single curve"). The block for each `gap`; `curveless` writes its edge
+/// with no curve (else as the parabola, the control).
+fn bulged_block(gap: f64, curveless: bool) -> p21::Exchange {
+    let (l, wd, h) = (40.0, 25.0, 12.0);
+    let (xs, zs) = ([0.0, l / 2.0, l], [h, h + 6.0, h]);
+    let mut w = W::default();
+    let corner = |i: usize| [if i & 1 == 0 { 0.0 } else { l }, if i & 2 == 0 { 0.0 } else { wd }, if i & 4 == 0 { 0.0 } else { h }];
+    let vs: Vec<u64> = (0..8).map(|i| w.vertex(corner(i))).collect();
+    let pts = |w: &mut W, ps: &[V]| ps.iter().map(|&p| format!("#{}", w.pt(p))).collect::<Vec<_>>().join(",");
+    // A B-spline surface of degree (du, dv) with one span each way, its poles in rows along u.
+    let surface = |w: &mut W, (du, dv): (usize, usize), grid: &[Vec<V>]| {
+        let rows = grid.iter().map(|row| format!("({})", pts(w, row))).collect::<Vec<_>>().join(",");
+        w.add(format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',{du},{dv},({rows}),.UNSPECIFIED.,.F.,.F.,.F.,({m},{m}),({n},{n}),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+            m = du + 1,
+            n = dv + 1
+        ))
+    };
+    let top = surface(&mut w, (2, 1), &xs.iter().zip(zs).map(|(&x, z)| vec![[x, 0.0, z + gap], [x, wd, z + gap]]).collect::<Vec<_>>());
+    let front = surface(&mut w, (2, 1), &xs.iter().zip(zs).map(|(&x, z)| vec![[x, 0.0, 0.0], [x, 0.0, z]]).collect::<Vec<_>>());
+    let back = surface(&mut w, (1, 2), &[xs.map(|x| [x, wd, 0.0]).to_vec(), xs.iter().zip(zs).map(|(&x, z)| [x, wd, z]).collect()]);
+    let mut edges: std::collections::HashMap<(usize, usize), u64> = Default::default();
+    let mut edge = |w: &mut W, a: usize, b: usize| {
+        let key = (a.min(b), a.max(b));
+        let e = *edges.entry(key).or_insert_with(|| {
+            let (pa, pb) = (corner(key.0), corner(key.1));
+            if pa[2] == h && pb[2] == h && pa[1] == pb[1] {
+                // the two top edges along x: the parabola, or no curve
+                if pa[1] == 0.0 && curveless {
+                    return w.add(format!("EDGE_CURVE('',#{},#{},$,.T.)", vs[key.0], vs[key.1]));
+                }
+                let poles = pts(w, &xs.iter().zip(zs).map(|(&x, z)| [x, pa[1], z]).collect::<Vec<_>>());
+                let c = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,({poles}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)"));
+                return w.add(format!("EDGE_CURVE('',#{},#{},#{c},.T.)", vs[key.0], vs[key.1]));
+            }
+            w.line_edge((vs[key.0], pa), (vs[key.1], pb), true, 1.0)
+        });
+        w.oe(e, a < b)
+    };
+    // Each face's corners (index x + 2y + 4z) counterclockwise about its outward normal.
+    let mut faces = Vec::new();
+    for (cs, n, x, named) in [
+        ([0, 2, 3, 1], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
+        ([4, 5, 7, 6], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], Some(top)),
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], Some(front)),
+        ([2, 6, 7, 3], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], Some(back)),
+        ([0, 4, 6, 2], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], None),
+        ([1, 3, 7, 5], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], None),
+    ] {
+        let oes: Vec<u64> = (0..4).map(|k| edge(&mut w, cs[k], cs[(k + 1) % 4])).collect();
+        let bound = w.bound(&oes, true, true);
+        let s = named.unwrap_or_else(|| w.plane(corner(cs[0]), n, x));
+        faces.push(w.face(&[bound], s, true));
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('bulged block',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-5)
+}
+
+/// [`bulged_block`]: the front's spline ends at the edge, short of the top by the gap, so the two
+/// surfaces meet nowhere; the edge is the front's top side, the parabola, which is the curve the
+/// control writes, and the top's gap to it is the edge's own tolerance, as in the control. Every
+/// gap, from under the solid's tolerance to twenty times the file's, reads closed with 6 faces
+/// and the volume under the top as written, W L (H + c / 3 + gap) = 25 * 40 * (12 + 2 + gap),
+/// to 1e-8 of it (the accuracy the mass properties are asked for), as the control does. A gap
+/// past what a vertex's tolerance may cover ([`crate::assembly::MAX_VERTEX_GAP`], 2/3 mm) is
+/// still refused, with that cause.
+#[test]
+fn an_edge_with_no_curve_whose_vertices_lie_off_a_face_is_traced_from_where_its_faces_meet() {
+    for gap in [0.0, 5e-7, 2e-6, 5e-6, 2e-5, 2e-4] {
+        let volume = 25.0 * 40.0 * (14.0 + gap);
+        for curveless in [true, false] {
+            let r = read_solids_with(&bulged_block(gap, curveless), &FoldedTrims);
+            assert!(r.failures.is_empty(), "{gap:e} {curveless}: {:?}", r.failures);
+            assert_eq!(r.solids.len(), 1, "{gap:e} {curveless}");
+            let s = &r.solids[0];
+            assert!(!s.sheet, "{gap:e} {curveless}: {:?}", s.notes);
+            assert!(!s.notes.iter().any(|n| n.contains("left out") || n.contains("do not meet")), "{gap:e} {curveless}: {:?}", s.notes);
+            if curveless {
+                assert!(s.notes.iter().any(|n| n == "1 edges with no curve rebuilt from their faces' intersection"), "{gap:e}: {:?}", s.notes);
+            }
+            assert_eq!(counts(&s.brep)[2..], [6, 12, 8], "{gap:e} {curveless}");
+            solidcore_ops::record_check::validate(&s.brep).unwrap();
+            let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+            assert!(body.is_manifold_solid().unwrap(), "{gap:e} {curveless}");
+            let mass = body.mass_properties(1e-8).unwrap();
+            assert!((mass.volume - volume).abs() <= 1e-8 * volume, "{gap:e} {curveless}: volume {} vs {volume}", mass.volume);
+        }
+    }
+    // A gap of 1 mm: past what a vertex's tolerance may cover, so the edge cannot be rebuilt.
+    let r = read_solids_with(&bulged_block(1.0, true), &FoldedTrims);
+    let refused = r.failures.iter().map(|f| f.message.clone()).chain(r.solids.iter().flat_map(|s| s.notes.clone())).collect::<Vec<_>>();
+    assert!(
+        refused.iter().any(|n| n.contains("an edge with no curve whose faces do not meet along it") && n.contains("off a face's surface")),
+        "{refused:?}"
+    );
+}
+
 /// An edge with no curve whose two faces do not meet along it cannot be rebuilt: its face is
 /// refused with that cause, not as an unreadable reference. Here the wall line runs between the
 /// wall and a plane y = 0 moved to y = -1, which the wall's cylinder meets only at x = sqrt(24);

@@ -2,6 +2,8 @@
 //! surfaces: each call converts its records through `solidcore-convert`, calls the kernel, and
 //! converts what it returns back. The reader holds records; the kernel computes.
 
+use crate::assembly::MAX_VERTEX_GAP;
+use crate::vec::Vec3Geom as _;
 use solidcore::eval as k;
 use solidcore_convert as c;
 use solidcore_record::Vec3;
@@ -301,10 +303,21 @@ pub(crate) fn sign_cells_estimate(record: &solidcore_record::brep::Brep, shell: 
 /// where the surfaces meet in a closed curve, both of its arcs join the two points, and `start`
 /// says which is meant.
 ///
-/// `Ok(Err(why))` where the surfaces do not meet along the way: a point farther than `reach`
-/// from a surface, a trace that fails, stops or strays (its ends more than `reach` from the two
-/// points), or a curve farther than `tol` from either surface by the kernel's own measure. The
-/// curve may run from `to` to `from`: the caller reads its ends.
+/// A point is looked for on each surface as far off it as a vertex's tolerance may cover
+/// ([`MAX_VERTEX_GAP`]): a vertex may lie off a face's surface by more than the file states (a
+/// spline surface written a little above the corners of the face it meets). Where the trace
+/// fails and one surface is a spline that ends at the two points, a side of its patch through
+/// both (within `reach`) that the other surface passes within [`MAX_VERTEX_GAP`] of all along
+/// is the curve ([`boundary_between`]): such a spline meets the other surface nowhere, only
+/// passes within the gap of it along the edge. The caller's measure of the curve's ends against
+/// its vertices gives them their tolerance for any gap, and the edge's pcurves its own, as for
+/// an edge whose curve the file gives.
+///
+/// `Ok(Err(why))` where the surfaces do not meet along the way: a point farther than
+/// [`MAX_VERTEX_GAP`] from a surface, a trace that fails, stops or strays (its ends more than
+/// `reach` from the two points), or a curve farther than `tol` from either surface by the
+/// kernel's own measure, and no side of a spline is the edge. The curve may run from `to` to
+/// `from`: the caller reads its ends.
 pub(crate) fn intersection_between(
     a: &Surface,
     b: &Surface,
@@ -315,7 +328,8 @@ pub(crate) fn intersection_between(
     reach: f64,
 ) -> Result<Result<(Curve, [f64; 2]), String>, Error> {
     use solidcore::surface::face_evaluation::{face_domain, nearest};
-    use solidcore::surface::face_surface::face_surface;
+    use solidcore::surface::face_surface::{FaceSurface, face_surface};
+    use solidcore::{Point2, Point3};
     let kernel = solidcore::kernel::Kernel::default();
     let (p, q) = (c::vec3(from), c::vec3(to));
     let mut faces = Vec::new();
@@ -323,8 +337,8 @@ pub(crate) fn intersection_between(
     for s in [a, b] {
         let record = c::surface(s).map_err(|e| e.to_string())?;
         let eval = k::SurfaceEval::new(&record).map_err(|e| e.to_string())?;
-        let (Some(uv_p), Some(mut uv_q)) = (eval.project(p, None, reach), eval.project(q, None, reach)) else {
-            return Ok(Err(format!("a vertex lies more than {reach:e} mm off a face's surface")));
+        let (Some(uv_p), Some(mut uv_q)) = (eval.project(p, None, MAX_VERTEX_GAP), eval.project(q, None, MAX_VERTEX_GAP)) else {
+            return Ok(Err(format!("a vertex lies more than {MAX_VERTEX_GAP:e} mm off a face's surface")));
         };
         // `uv_q` on the period nearest `uv_p`, so the box between them is the short way round;
         // with a `start`, on the period that way along each periodic parameter, so the box holds
@@ -361,7 +375,7 @@ pub(crate) fn intersection_between(
                 Ok(n) => n,
                 Err(e) => return Ok(Err(format!("a vertex's nearest point on a face's surface: {e}"))),
             };
-            if !(n.distance <= reach) {
+            if !(n.distance <= MAX_VERTEX_GAP) {
                 return Ok(Err(format!("a vertex lies {:e} mm off a face's surface", n.distance)));
             }
             *uv = solidcore::Point2::new(face.scale[0] * n.uv[0], face.scale[1] * n.uv[1]);
@@ -370,41 +384,115 @@ pub(crate) fn intersection_between(
         ends.push(uvs);
     }
     let ([fa, fb], [ea, eb]) = (faces.as_slice(), ends.as_slice()) else { return Err("two surfaces".into()) };
-    let traced = fa.surface.point_based_surface_intersect(
-        &kernel,
-        &fa.uv_domain,
-        &fb.surface,
-        &fb.uv_domain,
-        ea,
-        eb,
-        [false, false],
-        [Some(start.map_or(q - p, c::vec3)), None],
-        Some(tol),
-        None,
-    );
-    let traced = match traced {
-        Ok(t) => t,
-        Err(e) => return Ok(Err(format!("the trace: {e}"))),
+    // The kernel's trace from `p` to `q` on faces `fa` and `fb` (their parameters there `ea`
+    // and `eb`, on both surfaces within `tol`), and its checks.
+    let trace = |fa: &FaceSurface,
+                 fb: &FaceSurface,
+                 ea: &[Point2; 2],
+                 eb: &[Point2; 2],
+                 p: Point3,
+                 q: Point3|
+     -> Result<Result<(Curve, [f64; 2]), String>, Error> {
+        let traced = fa.surface.point_based_surface_intersect(
+            &kernel,
+            &fa.uv_domain,
+            &fb.surface,
+            &fb.uv_domain,
+            ea,
+            eb,
+            [false, false],
+            [Some(start.map_or(q - p, c::vec3)), None],
+            Some(tol),
+            None,
+        );
+        let traced = match traced {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(format!("the trace: {e}"))),
+        };
+        let (Some(curve), Some(deviation)) = (traced.curve_3d, traced.deviation) else {
+            return Ok(Err("the trace found no single curve".into()));
+        };
+        if !(deviation <= tol) {
+            return Ok(Err(format!("the traced curve lies {deviation:e} mm off the surfaces")));
+        }
+        let interval = curve.natural_interval();
+        let (Ok(start), Ok(end)) = (curve.evaluate_point(&kernel, interval.min()), curve.evaluate_point(&kernel, interval.max())) else {
+            return Ok(Err("the traced curve's ends".into()));
+        };
+        let along = start.distance(p) <= reach && end.distance(q) <= reach;
+        let against = start.distance(q) <= reach && end.distance(p) <= reach;
+        if !(along || against) {
+            return Ok(Err(format!("the trace ends {:e} mm from the far vertex", end.distance(q).min(start.distance(q)))));
+        }
+        let held = solidcore::curve::from_parameters::record_of(&kernel, &curve, &interval).map_err(|e| e.to_string())?;
+        // A traced curve is a spline: its record is that spline (a conic's would be its NURBS form).
+        let record = c::record_curve(held.nurbs.unwrap_or(held.curve)).map_err(|e| e.to_string())?;
+        Ok(Ok((record, held.interval)))
     };
-    let (Some(curve), Some(deviation)) = (traced.curve_3d, traced.deviation) else {
-        return Ok(Err("the trace found no single curve".into()));
-    };
-    if !(deviation <= tol) {
-        return Ok(Err(format!("the traced curve lies {deviation:e} mm off the surfaces")));
+    let first = trace(fa, fb, ea, eb, p, q)?;
+    if first.is_ok() {
+        return Ok(first);
     }
-    let interval = curve.natural_interval();
-    let (Ok(start), Ok(end)) = (curve.evaluate_point(&kernel, interval.min()), curve.evaluate_point(&kernel, interval.max())) else {
-        return Ok(Err("the traced curve's ends".into()));
+    // A spline surface may end at the edge a little short of the other surface (a top written
+    // a little above the corners of a side whose spline ends at them): the two then meet
+    // nowhere, and only pass within the gap of each other along the edge. The edge is then
+    // that boundary of the spline.
+    Ok([(a, b), (b, a)].into_iter().find_map(|(s, other)| boundary_between(s, other, from, to, reach)).map_or(first, Ok))
+}
+
+/// The boundary curve of spline surface `s` that runs through `from` and `to` (each within
+/// `reach` of it) and lies within [`MAX_VERTEX_GAP`] of `other` along the way, over the
+/// interval between the two, as a curve record: a side of the patch's parameter box whose iso
+/// curve is the side's row of control points (as on a patch clamped there, checked along it).
+/// `None` where `s` is no spline, or no side is such a curve.
+fn boundary_between(s: &Surface, other: &Surface, from: Vec3, to: Vec3, reach: f64) -> Option<(Curve, [f64; 2])> {
+    const SAMPLES: usize = 16;
+    let eval = SurfaceEval::new(s).ok()?;
+    let near = SurfaceEval::new(other).ok()?;
+    let [Some((u0, u1)), Some((v0, v1))] = eval.domain().range else { return None };
+    // Each side: its curve, the parameter it runs along (0: u, 1: v) and the other's value.
+    let sides: Vec<(Curve, usize, f64)> = match s {
+        Surface::Spline { u_knots, v_knots, points } => {
+            let column = |last: bool| points.iter().map(|row| if last { row.last() } else { row.first() }.copied()).collect::<Option<Vec<_>>>();
+            vec![
+                (Curve::Spline { knots: v_knots.clone(), points: points.first()?.clone() }, 1, u0),
+                (Curve::Spline { knots: v_knots.clone(), points: points.last()?.clone() }, 1, u1),
+                (Curve::Spline { knots: u_knots.clone(), points: column(false)? }, 0, v0),
+                (Curve::Spline { knots: u_knots.clone(), points: column(true)? }, 0, v1),
+            ]
+        }
+        Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
+            let column = |last: bool| homogeneous.iter().map(|row| if last { row.last() } else { row.first() }.copied()).collect::<Option<Vec<_>>>();
+            vec![
+                (Curve::RationalSpline { knots: v_knots.clone(), homogeneous: homogeneous.first()?.clone() }, 1, u0),
+                (Curve::RationalSpline { knots: v_knots.clone(), homogeneous: homogeneous.last()?.clone() }, 1, u1),
+                (Curve::RationalSpline { knots: u_knots.clone(), homogeneous: column(false)? }, 0, v0),
+                (Curve::RationalSpline { knots: u_knots.clone(), homogeneous: column(true)? }, 0, v1),
+            ]
+        }
+        _ => return None,
     };
-    let along = start.distance(p) <= reach && end.distance(q) <= reach;
-    let against = start.distance(q) <= reach && end.distance(p) <= reach;
-    if !(along || against) {
-        return Ok(Err(format!("the trace ends {:e} mm from the far vertex", end.distance(q).min(start.distance(q)))));
-    }
-    let held = solidcore::curve::from_parameters::record_of(&kernel, &curve, &interval).map_err(|e| e.to_string())?;
-    // A traced curve is a spline: its record is that spline (a conic's would be its NURBS form).
-    let record = c::record_curve(held.nurbs.unwrap_or(held.curve)).map_err(|e| e.to_string())?;
-    Ok(Ok((record, held.interval)))
+    let [tp, tq] = [from, to].map(|x| eval.project(x, None, reach).map(|[u, v]| (u, v)));
+    let (tp, tq) = (tp?, tq?);
+    sides.into_iter().find_map(|(curve, along, fixed)| {
+        let at = |(u, v): (f64, f64)| if along == 0 { u } else { v };
+        let (t0, t1) = (at(tp), at(tq));
+        let (lo, hi) = (t0.min(t1), t0.max(t1));
+        if !(lo < hi) {
+            return None;
+        }
+        let ce = CurveEval::new(&curve).ok()?;
+        let ends = [(t0, from), (t1, to)].iter().all(|&(t, x)| ce.point(t).is_some_and(|c| c.dist(x) <= reach));
+        let along_it = (0..=SAMPLES).all(|i| {
+            let t = lo + (hi - lo) * (i as f64 / SAMPLES as f64);
+            let uv = if along == 0 { [t, fixed] } else { [fixed, t] };
+            match (ce.point(t), eval.point(uv)) {
+                (Some(c), Some(on)) => c.dist(on) <= reach && near.project(c, None, MAX_VERTEX_GAP).is_some(),
+                _ => false,
+            }
+        });
+        (ends && along_it).then_some((curve, [lo, hi]))
+    })
 }
 
 /// The step in parameters at `uv` that moves along `d` on the surface (the least-squares

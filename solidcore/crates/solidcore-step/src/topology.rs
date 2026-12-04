@@ -798,9 +798,12 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// The curve of EDGE_CURVE `id`, which the file gives none (`$`), from vertex `vs` to `ve`:
     /// the intersection of the surfaces of the two faces whose loops use it, traced by the kernel
     /// from one vertex to the other ([`crate::kernel::intersection_between`], at the solid's
-    /// tolerance; the vertices may lie off the surfaces by their own tolerance and by the
-    /// file's). Refused, with the cause, where other than two faces use the edge, where a face
-    /// has no surface, and where the two surfaces do not meet along the way within the tolerance.
+    /// tolerance), or, where a spline surface ends at the edge short of the other and the two
+    /// meet nowhere, that spline's side. A vertex may lie off a surface as far as its tolerance
+    /// may cover ([`crate::assembly::MAX_VERTEX_GAP`]); the caller raises it for its gap to the
+    /// curve's end, as for an edge whose curve the file gives. Refused, with the cause, where
+    /// other than two faces use the edge, where a face has no surface, and where the two surfaces
+    /// do not meet along the way within the tolerance.
     fn curve_from_faces(&mut self, id: u64, vs: u32, ve: u32) -> R<Mapped> {
         let faces = self.faces_using(id);
         let [fa, fb] = faces.as_slice() else {
