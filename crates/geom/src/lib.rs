@@ -29,6 +29,7 @@ pub mod fill_general;
 pub mod fill_iso;
 pub mod fill_matched;
 mod fill_solve;
+pub mod gdt;
 mod grid;
 pub mod ids;
 pub mod inertia;

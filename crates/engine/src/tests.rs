@@ -5079,6 +5079,25 @@ fn chord_and_variable_fillets() {
     );
 }
 
+/// Both distance expressions and the side swap survive a design round trip.
+#[test]
+fn two_distance_fillet_reopens_and_rebuilds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":21,"width":13,"height":9,"body_name":"Block"}));
+    run(&mut s, "parameters.add", json!({"name":"side","expression":"2 mm"}));
+    let params = json!({"type":"two_distance","edges":[[21,6.5,9]],"distance":"5 mm","distance2":"side","flip":true,"name":"Round"});
+    run(&mut s, "solid.fillet", params);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let round = reopened.doc.find_feature("Round").unwrap();
+    assert!(matches!(&round.kind, solidcraft_doc::FeatureKind::Fillet {
+        style: solidcraft_doc::FilletStyle::TwoDistance { distance2, flip: true }, ..
+    } if distance2.as_str() == "side"));
+    let expected = |d: f64| 21.0 * 13.0 * 9.0 - 13.0 * 5.0 * d * (1.0 - PI / 4.0);
+    assert!((volume(&mut reopened) - expected(2.0)).abs() < 1e-3);
+    run(&mut reopened, "parameters.change", json!({"name":"side","expression":"3 mm"}));
+    assert!((volume(&mut reopened) - expected(3.0)).abs() < 1e-3);
+}
+
 /// Components export as a STEP assembly: products, occurrences, placements.
 #[test]
 fn components_export_as_step_assembly() {

@@ -56,17 +56,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // A sketch tangent to a cylinder wall, outside or a bore, takes the wrap (whose
                 // refusals stand): a complete wall, or any other wall face bounded by two arcs and
                 // two lines (#12029); a sketch off the wall and every other face are projected.
-                let result = match solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&mb.body, hit.face, hit.point) {
+                let traced = match solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&mb.body, hit.face, hit.point) {
                     Ok(at) if solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&mb.body, &plane, &regions, signed)?.is_some() => {
-                        solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, at, &plane, &regions, signed)?
+                        let result = solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, at, &plane, &regions, signed)?;
+                        Traced::step(result, &[&mb.traced()])
                     }
                     _ => {
                         let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, hit.face, hit.point)?;
-                        solidcraft_feature_plastic::emboss::emboss_project_face(&mb.body, hit.face, at, &plane, &regions, signed)?
+                        let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed)?;
+                        apply_emboss_pieces(mb.traced(), pieces, signed)?
                     }
                 };
                 if let Some(slot) = st.bodies.get_mut(i) {
-                    *slot = ModelBody::new(mb.name, result, mb.feature);
+                    *slot = mb.remade(traced);
                 }
                 return Ok(());
             }
@@ -3664,6 +3666,32 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
         sk.recipes.retain(|(k, _)| *k != key);
         sk.recipes.push((key, recipe));
     }
+}
+
+/// Join (`depth > 0`) or cut projected emboss pieces onto `body`, keeping kernel lineage across
+/// either the joined tool or the per-piece fallback so shallow emboss/deboss faces do not collapse
+/// onto the base face's geometric name (#26155).
+fn apply_emboss_pieces(body: Traced, pieces: Vec<Body>, depth: f64) -> Result<Traced> {
+    if pieces.is_empty() {
+        return Err(kernel::KernelError::Invalid("emboss: the profile does not meet the selected face".into()).into());
+    }
+    let op = if depth > 0.0 { BoolOp::Union } else { BoolOp::Cut };
+    let traced = kernel::guard("emboss", || {
+        if let Ok(Some(tool)) = kernel::ops::join_pieces(pieces.clone())
+            && let Ok(Some(result)) = kernel::boolean(&body.body, &tool, op)
+        {
+            return Ok(Traced::step(result, &[&body, &Traced::unnamed(tool)]));
+        }
+        let mut current = body;
+        for piece in pieces {
+            let next = kernel::boolean(&current.body, &piece, op)
+                .map_err(|e| kernel::KernelError::Failed(format!("emboss: a profile could not be applied to the face: {e}")))?
+                .ok_or_else(|| kernel::KernelError::Invalid("emboss: a profile would leave nothing of the body".into()))?;
+            current = Traced::step(next, &[&current, &Traced::unnamed(piece)]);
+        }
+        Ok(current)
+    })?;
+    Ok(traced)
 }
 
 #[cfg(test)]

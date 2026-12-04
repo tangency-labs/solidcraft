@@ -12,7 +12,7 @@ use crate::points::{Dir, FacePick, Position};
 use crate::{DocError, Result};
 
 pub const MAX_FEATURES: usize = 10_000;
-pub const MAX_PARAMS: usize = 10_000;
+pub const MAX_PARAMS: usize = 100_000;
 /// Limit the quadratic number of pair checks in a finger-joint feature.
 pub const MAX_FINGER_JOINT_BODIES: usize = 32;
 /// Largest feature id a replayed feature may keep (`Document::insert_feature`): exact in JSON
@@ -4037,6 +4037,14 @@ pub enum FilletStyle {
     Constant,
     /// `radius` is the chord: the width across the blend.
     Chord,
+    /// The feature's `radius` stores Distance 1. Both distances are measured along
+    /// their faces from the edge. Flipping swaps which face receives each distance.
+    TwoDistance {
+        #[walk(length = "Distance 2")]
+        distance2: Expr,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip: bool,
+    },
     /// G2 quintic blend of planar faces along a straight edge. `radius` sets the
     /// equivalent circular setback, not a constant curvature radius.
     Curvature,
@@ -4100,6 +4108,7 @@ impl FilletStyle {
             FilletStyle::Constant => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
+            FilletStyle::TwoDistance { .. } => "Distance 1",
             FilletStyle::Variable { .. } | FilletStyle::Spline { .. } => "Start radius",
         }
     }
