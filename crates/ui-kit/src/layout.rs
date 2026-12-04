@@ -589,8 +589,35 @@ pub fn figure_rows(ui: &mut Ui, id: &str, fields: &mut [(&str, &mut String)], pa
 /// Persisted disclosure with a rule and uppercase title. Tokens: `control_height, space_2, radius_sm, hover, dialog_rule, form_section_icon_size, form_gap_y, font_caption, font_section_tracking, text_dim`.
 /// Static section caption for a group that stays expanded.
 pub fn section_heading(ui: &mut Ui, title: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), Tokens::get().space_16), egui::Sense::hover());
+    paint_section_heading(ui, title, rect);
+}
+
+/// A static section caption with a trailing delete action on the same line.
+pub fn removable_heading(ui: &mut Ui, title: &str, action_name: &str, tooltip: &str) -> Response {
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.space_16), egui::Sense::hover());
+    let size = t.control_height.min(dimension(ui.available_width()));
+    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.control_height), egui::Sense::hover());
+    let rtl = solidcraft_ui_text::bidi::has_rtl(solidcraft_ui_text::tr_label(title));
+    let mut caption = rect;
+    let mut action = rect;
+    if rtl {
+        action.max.x = action.left() + size;
+        caption.min.x = (action.right() + t.space_4).min(rect.right());
+    } else {
+        action.min.x = action.right() - size;
+        caption.max.x = (action.left() - t.space_4).max(rect.left());
+    }
+    paint_section_heading(ui, title, caption);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(action).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(action));
+        named_control(ui, action_name, |ui| super::bin_button(ui, tooltip))
+    })
+    .inner
+}
+
+fn paint_section_heading(ui: &Ui, title: &str, rect: egui::Rect) {
+    let t = Tokens::get();
     paint_text(ui, rect, &solidcraft_ui_text::tr_label(title).to_uppercase(), crate::type_face::semibold(t.font_caption), t.form_dim, true);
     solidcraft_ui_registry::publish_rect(&format!("dialog:heading:{title}"), rect);
 }
@@ -621,6 +648,26 @@ pub fn card_section_with_hover<R>(
     hover: impl FnOnce(bool),
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
+    card_section_with_trailing(ui, id, title, default_open, (summary_icon, None), hover, add)
+}
+
+/// An independent delete target in a disclosure header.
+pub struct CardDelete<'a> {
+    pub tooltip: &'a str,
+    pub target: &'a str,
+    pub clicked: &'a mut bool,
+}
+
+/// A card disclosure with an optional trailing delete action.
+pub fn card_section_with_trailing<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    (summary_icon, delete): (Option<&str>, Option<CardDelete<'_>>),
+    hover: impl FnOnce(bool),
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     let tokens = Tokens::get();
     let id = ui.make_persistent_id(id);
     let mut open = ui.ctx().data_mut(|data| data.get_persisted::<bool>(id)).unwrap_or(default_open);
@@ -630,17 +677,28 @@ pub fn card_section_with_hover<R>(
         .stroke(tokens.control_border_stroke(tokens.dialog_rule))
         .show(ui, |ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), tokens.control_height), egui::Sense::hover());
-            let header = ui.interact(rect, id.with("header"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let rtl = solidcraft_ui_text::bidi::has_rtl(title) || ui.layout().main_dir() == egui::Direction::RightToLeft;
+            let leading = tokens.form_section_icon_size.min(rect.width());
+            let action_width = tokens.control_height.min((rect.width() - leading).max(0.0));
+            let (mut heading_rect, mut action_rect) = (rect, rect);
+            if delete.is_some() {
+                if rtl {
+                    action_rect.max.x = rect.left() + action_width;
+                    heading_rect.min.x = action_rect.right();
+                } else {
+                    action_rect.min.x = rect.right() - action_width;
+                    heading_rect.max.x = action_rect.left();
+                }
+            }
+            let header = ui.interact(heading_rect, id.with("header"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             if header.clicked() {
                 open = !open;
                 header.request_focus();
                 ui.ctx().data_mut(|data| data.insert_persisted(id, open));
             }
-            let icon = summary_icon.filter(|_| !open);
-            let leading = tokens.form_section_icon_size.min(rect.width());
-            let trailing = if icon.is_some() { tokens.control_height.min((rect.width() - leading).max(0.0)) } else { 0.0 };
+            let icon = summary_icon.filter(|_| !open && delete.is_none());
+            let trailing = if icon.is_some() || delete.is_some() { action_width } else { 0.0 };
             let center = rect.center().y;
-            let rtl = solidcraft_ui_text::bidi::has_rtl(title) || ui.layout().main_dir() == egui::Direction::RightToLeft;
             let leading_x = if rtl { rect.right() - leading / 2.0 } else { rect.left() + leading / 2.0 };
             let chevron_rect = egui::Rect::from_center_size(egui::pos2(leading_x, center), vec2(leading, leading));
             let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
@@ -663,10 +721,19 @@ pub fn card_section_with_hover<R>(
                 let area = egui::Rect::from_center_size(egui::pos2(icon_x, center), vec2(trailing, trailing));
                 crate::icons::paint_icon(ui.painter(), area, icon, f32::from(tokens.icon.a()) / 255.0);
             }
+            if let Some(action) = delete {
+                let button = super::icon_button_colored(ui, action_rect, "delete", action.tooltip, Some(tokens.form_error));
+                *action.clicked = button.clicked();
+                let visible = button.rect.intersect(ui.clip_rect());
+                solidcraft_ui_registry::publish_rect(action.target, button.rect);
+                if visible.is_positive() {
+                    solidcraft_ui_registry::publish_handle(action.target, visible.center());
+                }
+            }
             header.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, title));
             ui.ctx().accesskit_node_builder(header.id, |node| node.set_expanded(open));
-            solidcraft_ui_registry::publish_target(&format!("dialog:card_header:{title}"), rect);
-            hover(header.contains_pointer());
+            solidcraft_ui_registry::publish_target(&format!("dialog:card_header:{title}"), heading_rect);
+            hover(ui.rect_contains_pointer(rect));
             open.then(|| add(ui))
         });
     solidcraft_ui_registry::publish_rect(&format!("dialog:card:{title}"), card.response.rect);
@@ -735,6 +802,23 @@ fn section_with_badge<R>(
     badge: (Option<String>, bool, bool),
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
+    let key = ui.make_persistent_id(id);
+    section_with_key_and_badge(ui, key, title, default_open, badge, add)
+}
+
+/// Present a section inside a nested field scope using the disclosure identity of its host.
+pub fn section_with_key<R>(ui: &mut Ui, id: egui::Id, title: &str, default_open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    section_with_key_and_badge(ui, id, title, default_open, (None, false, false), add)
+}
+
+fn section_with_key_and_badge<R>(
+    ui: &mut Ui,
+    id: egui::Id,
+    title: &str,
+    default_open: bool,
+    badge: (Option<String>, bool, bool),
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     let (count, pending, compact) = badge;
     // A search still walks the body, so a setting inside a folded section can match, without
     // leaving the folded heading on screen for every query.
@@ -744,7 +828,7 @@ fn section_with_badge<R>(
     let searching = super::settings_search::querying(ui);
     let t = Tokens::get();
     ui.add_space(t.space_2);
-    let id = ui.make_persistent_id(id);
+
     let mut open = !pending && (searching || ui.ctx().data_mut(|data| data.get_persisted::<bool>(id)).unwrap_or(default_open));
     let (rect, response) = ui.allocate_exact_size(
         vec2(

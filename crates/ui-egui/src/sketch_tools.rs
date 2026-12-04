@@ -1527,6 +1527,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         spline_degree: 3,
         preselected: false,
         finished: false,
+        spline_handles: Vec::new(),
         brush: Default::default(),
     })
 }
@@ -2303,6 +2304,7 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     // A dimension also picks a line's middle as `mid:<line>`, which stands while its line does.
     let stands = |id: &str| {
         ss.sketch.curve_index(id).is_some()
+            || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
             || ss.sketch.resolve_point(id).is_some()
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
             || matches!(id, "x" | "y")

@@ -113,9 +113,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SOLID", "INSERT")
         .icon("import")
         .contract(&INSERT_STEP_CONTRACT)
-        .output(output_schema_for::<StepInserted>)
+        .output(output_schema_for::<crate::schema::insert_step::InsertPartResult>)
         .params(concat!(
-            "path: STEP, IGES, FreeCAD .FCStd or Rhino .3dm file (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
+            "path: STEP, IGES, FreeCAD .FCStd or Rhino .3dm file, or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
             "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
             "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
@@ -155,6 +155,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path? (default: current file; a name that opens as another kind of file, such as .step, .stl or .dxf, is refused: file.export writes those); ",
             "format?: container|json (default: json for .json, otherwise container); ",
             "compression?: fast|compact (default: fast); ",
+            "cache_level?: 1..9 (how hard the saved model is compressed, for this save: 1 is fastest, 9 is smallest; default: the design's own level, the `cache_level` of document.metadata.set, else 6; a container only); ",
             "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; left out, without waiting, while an imported file's check of its parts still runs); ",
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
@@ -172,6 +173,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path (a design file name, .sc as a rule; one that opens as another kind of file, such as .step, .stl or .dxf, is refused: file.export writes those); ",
             "format?: container|json (default: json for .json, otherwise container); ",
             "compression?: fast|compact (default: fast); ",
+            "cache_level?: 1..9 (how hard the saved model is compressed, for this save: 1 is fastest, 9 is smallest; default: the design's own level, the `cache_level` of document.metadata.set, else 6; a container only); ",
             "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; left out, without waiting, while an imported file's check of its parts still runs); ",
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
@@ -1383,7 +1385,45 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.insert_step";
     let path = path_arg(p, cmd)?;
     if !solidcraft_io::is_step_path(path) {
-        return Err(bad(cmd, "only STEP, IGES, FreeCAD and Rhino files (.step, .stp, .igs, .iges, .fcstd, .3dm) can be inserted"));
+        if crate::plugin::importer_for(s, path, str_(p, "format"))?.is_some() {
+            match p.get("link") {
+                None | Some(Value::Null) | Some(Value::Bool(true)) => {}
+                Some(Value::Bool(false)) => {
+                    return Err(bad(cmd, "link: false is not supported for importer files; insert a linked component, then use Break Link"));
+                }
+                Some(_) => return Err(bad(cmd, "`link` must be a boolean")),
+            }
+            let shared = ["path", "format", "options", "name", "parent", "translate", "matrix", "tolerance", "axis", "angle", "origin"];
+            let mut mapped = serde_json::Map::new();
+            if let Some(params) = p.as_object() {
+                for (key, value) in params {
+                    if shared.contains(&key.as_str()) {
+                        mapped.insert(key.clone(), value.clone());
+                    } else if key != "link" {
+                        return Err(bad(cmd, format!("parameter `{key}` is not supported for importer files")));
+                    }
+                }
+            }
+            return super::component_link::insert_design(s, &Value::Object(mapped));
+        }
+        let design = std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| ["sc", "solidcraft", "json"].iter().any(|d| e.eq_ignore_ascii_case(d)));
+        let message = "only STEP, IGES, FreeCAD and Rhino files (.step, .stp, .igs, .iges, .fcstd, .3dm) can be inserted";
+        return Err(bad(
+            cmd,
+            if design {
+                message.to_string()
+            } else {
+                match std::path::Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
+                    Some(ext) => format!(
+                        "No installed importer plugin reads .{ext} files; install an importer plugin that reads it, for example from the Workshop (then Insert Part or Insert Design take it)"
+                    ),
+                    None => "No installed importer plugin reads files without an extension; install an importer plugin that reads it, for example from the Workshop".to_string(),
+                }
+            },
+        ));
     }
     let mut options = step_options(p, cmd)?;
     check_step_body_index(path, &options, cmd)?;
@@ -2343,6 +2383,10 @@ pub fn runs_plugin_importer(s: &Session, command: &str, params: &Value) -> bool 
     if command.eq_ignore_ascii_case("file.import") {
         return true;
     }
+    if command.eq_ignore_ascii_case("file.insert_step") {
+        let Some(path) = params.get("path").and_then(Value::as_str) else { return false };
+        return !solidcraft_io::is_step_path(path) && !matches!(crate::plugin::importer_for(s, path, str_(params, "format")), Ok(None));
+    }
     if command.eq_ignore_ascii_case("component.insert_design") {
         let Some(path) = params.get("path").and_then(Value::as_str) else { return false };
         return !matches!(super::component_link::insert_importer(s, params, path), Ok(None));
@@ -2711,6 +2755,7 @@ fn write(
     path: &str,
     format: &str,
     compression: &str,
+    cache_level: Option<u8>,
     preview: bool,
     cache: bool,
     linked_bodies: Option<bool>,
@@ -2755,7 +2800,10 @@ fn write(
     // The design keeps the choice for its later saves; a save that fails leaves it as it was.
     let kept = s.linked_bodies;
     s.linked_bodies = linked_bodies.unwrap_or(kept);
-    let r = write_file(s, path, format, compression, preview, cache, sign, signing_key);
+    // The save's own level, else the design's, else the default; a level given here is this
+    // save's alone, and nothing is shown or asked about it (#19988).
+    let level = solidcraft_io::saved_model_level(cache_level, s.doc.metadata.cache_level(), None);
+    let r = solidcraft_io::with_saved_model_level(Some(level), || write_file(s, path, format, compression, preview, cache, sign, signing_key));
     if r.is_err() {
         s.linked_bodies = kept;
     }
@@ -3690,6 +3738,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         &path,
         str_(p, "format").unwrap_or(default_design_format(&path)),
         str_(p, "compression").unwrap_or("fast"),
+        cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
         bool_(p, "cache").unwrap_or(true),
         bool_(p, "linked_bodies"),
@@ -3697,6 +3746,21 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         bool_(p, "sign").unwrap_or(false),
         str_(p, "signing_key"),
     )
+}
+
+/// A save's `cache_level`: the Deflate level of the saved model, for that save. Left out, the
+/// save uses the design's own level, else the default. Like the other words of a save, the message names `file.save`.
+fn cache_level(p: &Value) -> Result<Option<u8>> {
+    let levels = solidcraft_io::SAVED_MODEL_LEVELS;
+    match p.get("cache_level") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|level| u8::try_from(level).ok())
+            .filter(|level| levels.contains(level))
+            .map(Some)
+            .ok_or_else(|| bad("file.save", format!("`cache_level` must be a whole number from {} to {}, not {v}", levels.start(), levels.end()))),
+    }
 }
 
 fn default_design_format(path: &str) -> &'static str {
@@ -3711,6 +3775,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         &path,
         str_(p, "format").unwrap_or(default_design_format(&path)),
         str_(p, "compression").unwrap_or("fast"),
+        cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
         bool_(p, "cache").unwrap_or(true),
         bool_(p, "linked_bodies"),
@@ -3755,7 +3820,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
     // the history. No links are left, so every imported body is in the file.
-    let saved = write(&mut package, cmd, &path, format, compression, false, false, Some(true), false, false, None)?;
+    let saved = write(&mut package, cmd, &path, format, compression, None, false, false, Some(true), false, false, None)?;
     let mut warnings = unlinked.warnings;
     warnings.extend(saved["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
     serde_json::to_value(PackageResult {
@@ -3890,12 +3955,20 @@ fn export_to(
 /// Writes the file and replies; `proof_notes` are the blends an exact export could not prove
 /// ([`prove_for_export`]), reported after what the exporter skipped.
 fn write_export_reply(path: &str, format: Format, bytes: &[u8], mut warnings: Vec<String>, proof_notes: Vec<String>) -> Result<Value> {
-    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_file(path, bytes)?;
     let skipped = skipped_from_warnings(&warnings);
     warnings.extend(proof_notes);
     let reply =
         ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), skipped, warnings, ..ExportResult::default() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
+fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
+    if solidcraft_doc::progress::cancelled() {
+        return Err(EngineError::Cancelled("export".into()));
+    }
+    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
 /// For a design with Certify Geometry on: proves the unchecked blend faces of the bodies an exact
@@ -3996,7 +4069,7 @@ fn write_laid(
     let (bytes, notes) =
         solidcraft_io::export_with_parts_noted(&state, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())?;
     laid.warnings.extend(notes);
-    solidcraft_io::vfs::write(path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_file(path, &bytes)?;
     Ok((bytes.len(), laid))
 }
 

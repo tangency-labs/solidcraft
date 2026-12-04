@@ -6214,6 +6214,7 @@ dependencies = [
  "signal-hook",
  "smed-client",
  "solidcraft-3dx-client",
+ "solidcraft-bookmarks",
  "solidcraft-cli",
  "solidcraft-control",
  "solidcraft-engine",
@@ -6241,16 +6242,27 @@ name = "solidcraft-3dx-client"
 version = "0.54.0"
 
 [[package]]
+name = "solidcraft-bookmarks"
+version = "0.54.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "solidcraft-cadmpeg"
 version = "0.54.0"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
  "cadmpeg-registry",
+ "png",
  "serde_json",
  "solidcore-cadir",
  "solidcraft-color",
  "solidcraft-doc",
+ "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-profile",
  "thiserror 2.0.21",
@@ -6389,6 +6401,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.10.9",
  "solidcore-record",
+ "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-derive",
@@ -6643,9 +6656,6 @@ dependencies = [
 name = "solidcraft-io"
 version = "0.54.0"
 dependencies = [
- "cadmpeg-core",
- "cadmpeg-ir",
- "cadmpeg-registry",
  "cavalier_contours",
  "chardetng",
  "ciborium",
@@ -6919,6 +6929,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "solidcore-record",
+ "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-control-egui",

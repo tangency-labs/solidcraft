@@ -2010,6 +2010,11 @@ jobs:
       - name: Clippy
         if: matrix.check == 'fmt and clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The crate layers of layers.toml, the kernel's upward references against
+      # scripts/ci/layer-violations.tsv (which may only shrink), and the facade holding no code.
+      - name: Layers
+        if: matrix.check == 'fmt and clippy'
+        run: cargo xtask layers
       # Panic-prone calls the deny lints don't see, compared with scripts/ci/panic-sites.tsv, which
       # may only shrink. The checker reads <base>:scripts/ci/panic-sites.tsv from the repository root, so it
       # gets a commit whose tree is the base's solidcore/ (none before solidcore/ existed: the
