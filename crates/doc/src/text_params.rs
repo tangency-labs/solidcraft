@@ -62,6 +62,16 @@ pub fn unquote(s: &str) -> String {
     t.to_string()
 }
 
+/// A text parameter's text as a parameters export writes it (#26038): a text as typed that reads
+/// like one built from parameters (`"A" + k`) as one quoted text with its quotes doubled, so an
+/// import gives back the same text instead of building it; anything else as it is.
+pub fn exported(text: &str, built: bool) -> String {
+    if built || !is_built(text) {
+        return text.to_string();
+    }
+    format!("'{}'", text.replace('\'', "''"))
+}
+
 /// Whether a text parameter's input is a words expression built from parameters rather than a
 /// text as typed: it reads a parameter, and it quotes a text or shows a number with `number()`
 /// (`'STRIP-' + k`, `'STRIP-' + number(k, 0)`, `Label + '-L'`, `number(k)`). A bare name (`Label`),

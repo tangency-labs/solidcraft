@@ -785,7 +785,13 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                 .filter(|r| r.source == "user")
                 // The `value` field keeps the number in the parameter's own unit, as the CSV
                 // column does, rounded for reading (#10747).
-                .map(|r| json!({"name": r.name, "expression": r.expression, "unit": r.unit, "value": r.display_value.or(r.value), "comment": r.comment, "favorite": r.favorite}))
+                .map(|r| {
+                    // A text that reads like one built from parameters is written so an import gives it back (#26038).
+                    let text = s.doc.text_param(&r.name);
+                    let expression = text.map_or_else(|| r.expression.clone(), |p| solidcraft_doc::text_params::exported(&p.text, p.built));
+                    json!({"name": r.name, "expression": expression, "unit": r.unit, "value": r.display_value.or(r.value),
+                        "comment": r.comment, "favorite": r.favorite})
+                })
                 .collect();
             serde_json::to_string_pretty(&rows).map_err(|e| bad(cmd, e.to_string()))?
         }

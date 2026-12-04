@@ -726,6 +726,29 @@ fn text_parameter_commands_accept_mixed_case_units() {
     assert_eq!(r["text"], "TAG-C");
 }
 
+/// #26038: a text typed quoted whole that reads like one built from parameters (`"A" + k`, with
+/// either kind of quote in it) stays that text through `parameters.export` and `parameters.import`,
+/// CSV and JSON, as a built text stays built.
+#[test]
+fn a_text_that_reads_like_a_built_one_exports_so_an_import_gives_it_back() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "code", "expression": "'STRIP-' + number(k, 0)", "unit": "text"}));
+    run(&mut s, "parameters.add", json!({"name": "lit", "expression": "'\"A\" + k'", "unit": "text"}));
+    run(&mut s, "parameters.add", json!({"name": "both", "expression": "'\"it''s\" + k'", "unit": "text"}));
+    let texts = |s: &Session| ["code", "lit", "both"].map(|n| s.doc.text_param(n).map(|p| (p.text.clone(), p.built)));
+    let before = texts(&s);
+    assert_eq!(before[1], Some(("\"A\" + k".to_string(), false)));
+    assert_eq!(before[2], Some(("\"it's\" + k".to_string(), false)));
+    assert_eq!(before[0].as_ref().map(|p| p.1), Some(true));
+    for format in ["csv", "json"] {
+        let text = run(&mut s, "parameters.export", json!({"format": format}))["text"].as_str().unwrap_or_default().to_string();
+        let mut t = Session::default();
+        run(&mut t, "parameters.import", json!({"text": text}));
+        assert_eq!(texts(&t), before, "{format}: {text}");
+    }
+}
+
 /// #26038: a text parameter typed as a words expression that reads a count (`"STRIP-" + k`) keeps
 /// the expression and follows the count. `parameters.add`, `parameters.change`, `parameters.list`
 /// and `expr.evaluate` show what it comes to now; a rename follows into it, deleting the count is

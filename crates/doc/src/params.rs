@@ -879,11 +879,12 @@ impl Document {
         let q = crate::csv::field;
         let mut out = String::from("name,unit,expression,value,comment,favorite\n");
         for r in self.param_rows().into_iter().filter(|r| r.source == "user") {
+            let expression = self.text_param(&r.name).map_or_else(|| r.expression.clone(), |p| crate::text_params::exported(&p.text, p.built));
             out += &format!(
                 "{},{},{},{},{},{}\n",
                 q(&r.name),
                 q(&r.unit),
-                q(&r.expression),
+                q(&expression),
                 r.display_value.or(r.value).map(|v| format!("{v}")).unwrap_or_default(),
                 q(&r.comment),
                 r.favorite
