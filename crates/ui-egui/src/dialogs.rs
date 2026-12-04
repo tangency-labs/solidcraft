@@ -164,6 +164,11 @@ const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
 const SECTION_KEEP: [&str; 3] = ["This side", "Other side", "Slice"];
 /// Split Body's choices of what a face tool cuts with, as message ids, in the order of
 /// `Kind::Split`'s `sheet` and the command's `tool_sheet` (#9305).
+/// Convert Mesh's methods: each label's message id and the command's `method`.
+pub(crate) const MESH_CONVERT_METHODS: [(&str, &str); 2] =
+    [("ui.mesh_convert.method.standard", "standard"), ("ui.mesh_convert.method.reconstruct", "reconstruct")];
+/// The labels of [`MESH_CONVERT_METHODS`], in its order, for the dialog's choice.
+pub(crate) const MESH_CONVERT_METHOD_LABELS: [&str; 2] = [MESH_CONVERT_METHODS[0].0, MESH_CONVERT_METHODS[1].0];
 pub(crate) const SPLIT_SHEETS: [&str; 3] = ["ui.split_body.cut_with.extended", "ui.split_body.cut_with.faces", "ui.split_body.cut_with.body"];
 /// The `tool_sheet` of each of [`SPLIT_SHEETS`].
 const SPLIT_SHEET_PARAMS: [&str; 3] = ["extended", "faces", "body"];
@@ -384,6 +389,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// An imported mesh body rebuilt as editable faces (#3001).
             MeshConvert {
                 tolerance: String,
+                /// The index in [`MESH_CONVERT_METHODS`].
+                method: usize,
                 /// Repair the mesh before converting it (holes, doubled, flipped and stray facets).
                 repair: bool,
             },
@@ -1513,7 +1520,7 @@ impl Dialog {
                 path_pattern_inputs(),
             ),
             "mesh.convert" => Dialog::new(
-                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), repair: false },
+                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), method: 0, repair: false },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.reduce" => Dialog::new(
@@ -9191,14 +9198,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 None => ("construct.plane.offset", json!({"base": base, "through": null})),
             }
         }
-        Kind::MeshConvert { tolerance, repair } => {
+        Kind::MeshConvert { tolerance, method, repair } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
                 Some(Sel::Body { name }) => name.clone(),
                 _ => return Err("pick the mesh body to convert".into()),
             };
+            let method = MESH_CONVERT_METHODS.get(*method).map_or("standard", |(_, value)| value);
             // `repair` only when ticked: off is the command's default, so the call is as before.
-            let mut params = json!({"body": body, "tolerance": tolerance});
+            let mut params = json!({"body": body, "tolerance": tolerance, "method": method});
             if *repair {
                 params["repair"] = json!(true);
             }

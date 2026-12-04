@@ -6533,6 +6533,7 @@ name = "solidcraft-feature-mesh-fit"
 version = "0.54.0"
 dependencies = [
  "cad-values",
+ "rayon",
  "serde",
  "solidcore",
  "solidcore-convert",
