@@ -246,6 +246,7 @@ file.slicers                      a listing of slicers
 file.stl_to_step                  converts an STL file to STEP without touching the open design: tested in crates/engine/src/cmd/file.rs tests
 file.trash                       file guards and isolated trash: tested in crates/engine/src/cmd/file_library.rs tests
 file.verify                       signature checks: tested in crates/io/src/design/provenance.rs and the engine/UI signature tests
+file.verify_export                checks a drawing export's provenance stamp against the design: tested in crates/engine/src/cmd/drawing_export_tests.rs
 form.blend.export                  Forms interchange: blender_surface_export_evaluates_refinement_matching_profiles_and_staged_forms_without_finishing in crates/engine/src/cmd/forms_prototype.rs
 form.blend.import                  Forms interchange: blender_import_stages_independent_forms_and_export_retains_saved_source_and_world_frame in crates/engine/src/cmd/forms_prototype.rs
 form.edit                          Forms editing: hierarchical_face_drag_keeps_one_undo_step_and_reopens_from_design in crates/engine/src/cmd/forms_prototype.rs
