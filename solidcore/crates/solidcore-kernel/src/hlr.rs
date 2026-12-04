@@ -853,7 +853,8 @@ pub struct Stats {
     pub tracks: usize,
     /// Silhouette curves traced.
     pub silhouettes: usize,
-    /// Crossings of projected curves found.
+    /// Crossings of projected curves found. Where curves that lie on each other from end to end
+    /// close or stop is not among them.
     pub crossings: usize,
     /// Pairs of chords of projected curves tested for a crossing, to find them.
     pub crossing_tests: usize,
@@ -2506,16 +2507,18 @@ const CROWD_ENTRIES: usize = 16;
 /// Finds where projected tracks cross or touch and records the split parameters on both.
 /// Says how many crossings it found, and how many pairs of chords it tested for one.
 fn crossings(tracks: &mut [Track], ctx: &Ctx) -> Result<(usize, usize), HlrError> {
-    crossings_past(tracks, ctx, CROWDED)
+    crossings_past(tracks, ctx, CROWDED, true)
 }
 
 /// [`crossings`], a cell holding more than `crowded` chords finding its pairs through a finer
-/// grid of its own: the same crossings whatever `crowded` is, which the tests check against
-/// testing every pair of every cell.
+/// grid of its own, and with `together` no chord tested against a chord of another curve that
+/// lies on its own from end to end: the same splits whatever the two are, but for those at a
+/// curve's own ends, which the tests check against testing every pair of every cell.
 fn crossings_past(
     tracks: &mut [Track],
     ctx: &Ctx,
     crowded: usize,
+    together: bool,
 ) -> Result<(usize, usize), HlrError> {
     struct Seg {
         track: usize,
@@ -2568,6 +2571,17 @@ fn crossings_past(
             let from = self.wide.partition_point(|l| *l <= k);
             out.extend(self.wide.get(from..).unwrap_or_default());
             out.sort_unstable();
+        }
+
+        /// Whether [`Crowd::partners`] pairs chords `k` and `l` of the cell: one reaches into
+        /// another cell, or their boxes share a finer cell.
+        fn meets(&self, k: usize, l: usize) -> bool {
+            match (self.fine.get(k), self.fine.get(l)) {
+                (Some(Some(a)), Some(Some(b))) => {
+                    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+                }
+                _ => true,
+            }
         }
 
         /// How many places [`Crowd::partners`] gives chord `k`, without listing those of a
@@ -2716,6 +2730,158 @@ fn crossings_past(
         }
         Some(crowd)
     };
+    // Curves that lie on each other from end to end, chord for chord: one part placed several
+    // times behind itself, a plate's top and bottom outlines seen from above, aligned holes
+    // seen along their axis. Two such curves cross nowhere in particular. Their chords either
+    // lie on each other, which is no crossing, or touch where both curves go on together,
+    // which is none either; what is left is where the curves end, and a curve is cut at its
+    // own ends anyway. So the chords of one such group are never tested against each other,
+    // only against the other curves, each for itself: K curves on each other cost K times
+    // one curve's tests, not K times K. Each track is told by the first track of its group.
+    // A group's curves have the same number of chords, each within half the tolerance of the
+    // first curve's chord end for end (so within the tolerance of any other's), and are
+    // curves with a sag or single straight lines: chords of a polyline that touch are
+    // crossings today, and stay so.
+    let near = 0.5e-9 * ctx.scale;
+    let chords_of = |ti: usize| -> &[Seg] {
+        let from = first_seg.get(ti).copied().unwrap_or(segs.len());
+        let to = first_seg.get(ti + 1).copied().unwrap_or(segs.len());
+        segs.get(from..to).unwrap_or_default()
+    };
+    let lies_on = |a: &[Seg], b: &[Seg]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(s, t)| {
+                det::hypot(s.a[0] - t.a[0], s.a[1] - t.a[1]) <= near
+                    && det::hypot(s.b[0] - t.b[0], s.b[1] - t.b[1]) <= near
+            })
+    };
+    let mut group_of: Vec<usize> = (0..tracks.len()).collect();
+    if together {
+        let quantum = 1e-6 * ctx.scale.max(1e-300);
+        let cell_of = |p: [f64; 2]| {
+            [
+                (p[0] / quantum).round() as i64,
+                (p[1] / quantum).round() as i64,
+            ]
+        };
+        let mut firsts: std::collections::BTreeMap<(usize, [[i64; 2]; 3]), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (ti, t) in tracks.iter().enumerate() {
+            if ti % 256 == 0 && ctx.cancelled() {
+                return Err(HlrError::Cancelled);
+            }
+            let chords = chords_of(ti);
+            let line = chords.len() == 1 && matches!(t.c3(), C3::Line { .. });
+            if !(line || (!chords.is_empty() && chords.iter().all(|c| c.sag > 0.))) {
+                continue;
+            }
+            let (Some(first), Some(mid), Some(last)) =
+                (chords.first(), chords.get(chords.len() / 2), chords.last())
+            else {
+                continue;
+            };
+            // Curves on each other fall in one bucket but for the few astride a bucket's
+            // edge, which are then tested as before.
+            let list = firsts
+                .entry((
+                    chords.len(),
+                    [cell_of(first.a), cell_of(mid.a), cell_of(last.b)],
+                ))
+                .or_default();
+            match list.iter().find(|r| lies_on(chords_of(**r), chords)) {
+                Some(r) => {
+                    if let Some(slot) = group_of.get_mut(ti) {
+                        *slot = *r;
+                    }
+                }
+                None => list.push(ti),
+            }
+        }
+    }
+    let mut grouped = vec![false; tracks.len()];
+    for (ti, g) in group_of.iter().enumerate().filter(|(ti, g)| ti != *g) {
+        for i in [ti, *g] {
+            if let Some(slot) = grouped.get_mut(i) {
+                *slot = true;
+            }
+        }
+    }
+    let any_grouped = grouped.contains(&true);
+    // The group with the most chords in a cell, when two or more of its curves are there, and
+    // the places in the cell's list of the chords outside it.
+    let lying_of = |cellv: &[usize]| -> Option<(usize, Vec<usize>)> {
+        if !any_grouped {
+            return None;
+        }
+        // Per group: its last track seen, how many of its tracks, how many of its chords.
+        let mut sizes: std::collections::BTreeMap<usize, (usize, usize, usize)> =
+            std::collections::BTreeMap::new();
+        for s in cellv.iter().filter_map(|i| segs.get(*i)) {
+            let Some(g) = group_of.get(s.track).copied() else {
+                continue;
+            };
+            let e = sizes.entry(g).or_insert((s.track, 1, 0));
+            if e.0 != s.track {
+                *e = (s.track, e.1 + 1, e.2);
+            }
+            e.2 += 1;
+        }
+        let (g, _) = sizes
+            .iter()
+            .filter(|(_, v)| v.1 > 1)
+            .max_by_key(|(g, v)| (v.2, std::cmp::Reverse(**g)))?;
+        let outside = cellv
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| segs.get(**i).and_then(|s| group_of.get(s.track)) != Some(g))
+            .map(|(k, _)| k)
+            .collect();
+        Some((*g, outside))
+    };
+    // The places after `k` in a cell's list of the chords that chord `k` is tested against,
+    // ascending, into `out`: a crowded cell's finer grid says which are near, and no chord of
+    // another curve of its own group is among them.
+    let partners_of = |crowd: &Option<Crowd>,
+                       lying: &Option<(usize, Vec<usize>)>,
+                       cellv: &[usize],
+                       k: usize,
+                       out: &mut Vec<usize>| {
+        let track_at = |l: usize| cellv.get(l).and_then(|i| segs.get(*i)).map(|s| s.track);
+        let group_at = |l: usize| track_at(l).and_then(|t| group_of.get(t).copied());
+        let (Some(track), Some(own)) = (track_at(k), group_at(k)) else {
+            out.clear();
+            return;
+        };
+        match lying {
+            Some((g, outside)) if *g == own => {
+                // Its own curve's later chords follow it in the list; then the later chords
+                // outside its group.
+                out.clear();
+                let mut l = k + 1;
+                while track_at(l) == Some(track) {
+                    out.push(l);
+                    l += 1;
+                }
+                let from = outside.partition_point(|p| *p <= k);
+                out.extend(outside.get(from..).unwrap_or_default());
+                if let Some(crowd) = crowd {
+                    out.retain(|l| crowd.meets(k, *l));
+                }
+            }
+            _ => {
+                match crowd {
+                    Some(crowd) => crowd.partners(k, cellv.len(), out),
+                    None => {
+                        out.clear();
+                        out.extend(k + 1..cellv.len());
+                    }
+                }
+                if grouped.get(track) == Some(&true) {
+                    out.retain(|l| group_at(*l) != Some(own) || track_at(*l) == Some(track));
+                }
+            }
+        }
+    };
     // A pair of segments is visited once per cell they share, so the number of visits is
     // known before the search starts: counted by rows, as the search runs them.
     let rows: Vec<usize> = (0..n).collect();
@@ -2726,8 +2892,21 @@ fn crossings_past(
             let Some(cellv) = grid.get(y * n + x) else {
                 continue;
             };
-            match crowd_of(x, y, cellv) {
-                Some(crowd) => {
+            let (crowd, lying) = (crowd_of(x, y, cellv), lying_of(cellv));
+            match (&crowd, &lying) {
+                (_, Some(_)) => {
+                    for k in 0..cellv.len() {
+                        if k % 1024 == 0 && ctx.cancelled() {
+                            return Err(HlrError::Cancelled);
+                        }
+                        partners_of(&crowd, &lying, cellv, k, &mut partners);
+                        visits = visits.saturating_add(partners.len());
+                        if visits > 500_000_000 {
+                            return Ok(visits);
+                        }
+                    }
+                }
+                (Some(crowd), None) => {
                     for k in 0..cellv.len() {
                         if k % 1024 == 0 && ctx.cancelled() {
                             return Err(HlrError::Cancelled);
@@ -2739,7 +2918,7 @@ fn crossings_past(
                         }
                     }
                 }
-                None => {
+                (None, None) => {
                     visits = visits.saturating_add(
                         cellv.len().saturating_mul(cellv.len().saturating_sub(1)) / 2,
                     );
@@ -2831,15 +3010,9 @@ fn crossings_past(
             };
             // The pairs come in the order of the cell's list, a crowded cell's too, so the
             // crossings come out in the order they always did.
-            let crowd = crowd_of(x, y, cellv);
+            let (crowd, lying) = (crowd_of(x, y, cellv), lying_of(cellv));
             for (k, &i) in cellv.iter().enumerate() {
-                match &crowd {
-                    Some(crowd) => crowd.partners(k, cellv.len(), &mut partners),
-                    None => {
-                        partners.clear();
-                        partners.extend(k + 1..cellv.len());
-                    }
-                }
+                partners_of(&crowd, &lying, cellv, k, &mut partners);
                 for &j in partners.iter().filter_map(|l| cellv.get(*l)) {
                     visits += 1;
                     if visits % 65536 == 0 && ctx.cancelled() {
