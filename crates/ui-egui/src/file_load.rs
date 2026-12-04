@@ -135,6 +135,9 @@ pub struct Request {
     /// An open (`doc.open` with `new_tab`) that gets a tab of its own, even where a blank design
     /// would be replaced.
     pub new_tab: bool,
+    /// Whether this queued request belongs to a confined caller acting on the active design, so
+    /// `start` re-checks the shown design's path against `scope` before running (#26031).
+    pub confined_active_design: bool,
     /// Control-channel cancellation ticket so `control.cancel` / disconnect can stop this load.
     pub(crate) ticket: Option<Arc<solidcraft_control::Ticket>>,
 }
@@ -172,6 +175,7 @@ impl Request {
             plugin_folders: None,
             print: false,
             new_tab: false,
+            confined_active_design: false,
             ticket: None,
         }
     }
@@ -487,7 +491,7 @@ pub struct FileLoad {
     pub(crate) home_at_start: bool,
     /// Interactive importer failures, each kept until the person acknowledges it.
     refusals: VecDeque<solidcraft_engine::plugin::PluginFailure>,
-    queued: VecDeque<Request>,
+    pub(crate) queued: VecDeque<Request>,
     running: Option<Running>,
     /// Results that are in and wait to land: their design's tab is not shown, or the person is in
     /// the middle of something. They do not hold the worker, so the next request starts while
@@ -1002,7 +1006,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
             return None;
         }
     };
-    let scope = match crate::control::request_scope(app, &req.params) {
+    let scope = match crate::control::request_scope_for_control(&app.session, &req) {
         Ok(scope) => scope,
         Err(e) => {
             let _ = req.reply.send(json!({"ok": false, "error": e}));
@@ -1033,6 +1037,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         id == "doc.open" && matches!(options.get("new_tab"), Some(serde_json::Value::Bool(_))) && options.remove("new_tab") == Some(json!(true));
     let opens_own_tab = kind == Kind::Open && (new_tab || new_tab_at.is_some());
     let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab).then(|| app.docs.active_tab());
+    let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
     let request = Request {
         path: path.into(),
         kind,
@@ -1057,6 +1062,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         plugin_folders: None,
         print: false,
         new_tab,
+        confined_active_design,
         ticket: Some(Arc::clone(&req.ticket)),
     };
     req.ticket.computing(request.kind.exports());
@@ -1168,6 +1174,19 @@ fn start(app: &mut SolveApp) {
         crate::operations::ended(app, &format!("file:{}", request.serial), Outcome::Cancelled);
         request.answer(Err("file operation cancelled".into()));
         update_running_summary(&app.file_load);
+        return;
+    }
+    // Re-check a confined caller's folder scope when starting a queued active-design operation
+    // (such as `drawing.export` or `file.insert_*`) in case the active design changed or was
+    // saved outside the caller's folders while the request waited (#26031).
+    if request.confined_active_design
+        && let Some(scope) = request.scope.as_ref()
+        && let Some(path) = app.session.path.as_deref()
+        && scope.check(path).is_err()
+    {
+        let e = crate::control::OUTSIDE_ACTIVE_DESIGN_ERR.to_string();
+        crate::operations::ended(app, &format!("file:{}", request.serial), Outcome::Failed(e.clone()));
+        request.answer(Err(e));
         return;
     }
     if reuse_open(app, &request) {

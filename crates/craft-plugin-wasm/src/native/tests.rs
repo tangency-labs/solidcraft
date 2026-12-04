@@ -1316,7 +1316,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         clock: false,
         forms: false,
         execution_limits: Limits::default(),
-        limits: StoreLimitsBuilder::new().build(),
+        limits: MemoryLimits { inner: StoreLimitsBuilder::new().build(), peak_bytes: 0 },
         failed: None,
         calls: 0,
         max_calls: Limits::default().host_calls,

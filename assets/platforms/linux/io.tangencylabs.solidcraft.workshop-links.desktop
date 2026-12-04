@@ -12,5 +12,4 @@ Icon=io.tangencylabs.solidcraft
 Terminal=false
 NoDisplay=true
 StartupNotify=true
-StartupWMClass=io.tangencylabs.solidcraft
 MimeType=x-scheme-handler/solidcraft;

@@ -293,7 +293,11 @@ Tool calls read, write and delete files only inside the server's folders:
   server that decides paths itself (not bridged to the app with `--connect`), a refused path
   under it names that `--allow-path` in the error. A folder that does not exist yet is not
   accepted: create it, then name it. `--require-allow-path` makes the server refuse to start
-  when every `--allow-path` is unusable.
+  when every `--allow-path` is unusable. When bridged with `--connect` and at least one
+  `--allow-path`, commands targeting an active design whose saved file lies outside this session's
+  folders are refused instead of editing another session's design (use `document.list` /
+  `document.activate`, or `doc.open` / `file.new` with `new_tab: true`, to work on a design inside
+  your own folders).
 
 The CLI removes its own scratch folder if it is empty when the MCP command returns, including
 after a startup error. A nonempty scratch folder is kept, so saved files are not deleted.
@@ -382,7 +386,9 @@ SOLIDCRAFT_MCP_COMPACT=1 solidcraft-cli mcp --connect 127.0.0.1:7878
 
 `solidcraft-cli mcp` lists eight tools: `find_commands` and `call_command`, which reach every
 command, and `batch`, `measure`, `inspect_design`, `body_topology`, `skill_reference` and
-`pending`. Every other tool (`execute`, `list_commands`, `save`, `screenshot`, ...) still answers
+`pending` (when connected to the running desktop app for an external client, the six `assistant_*`
+tools are listed alongside them as well; headless sessions and the in-app Assistant omit them).
+Every other tool (`execute`, `list_commands`, `save`, `screenshot`, ...) still answers
 when a client calls it by name, and `--all-tools` (or `SOLIDCRAFT_MCP_ALL_TOOLS=1`) lists them all,
 with the instructions that speak of them. An agent pays for the tool list and the instructions on
 every request, and most of the tools it never calls. Measured with Claude Sonnet 5.5 in Claude Code,
