@@ -32,6 +32,10 @@ pub(super) enum Tool {
     Edit(Option<u64>),
     Dimension(Option<u64>),
     Note(Option<u64>),
+    /// A feature control frame: the tool, or the editor of a placed one.
+    Gdt(Option<u64>),
+    /// A datum feature: the tool, or the editor of a placed one.
+    Datum(Option<u64>),
     PartsList(Option<u64>),
     Export,
     Detail,
@@ -42,7 +46,9 @@ impl Tool {
     pub(super) fn object(self) -> Option<u64> {
         match self {
             Self::Base | Self::Projected | Self::Export | Self::Detail => None,
-            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::PartsList(object) => object,
+            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::Gdt(object) | Self::Datum(object) | Self::PartsList(object) => {
+                object
+            }
         }
     }
 
@@ -53,6 +59,8 @@ impl Tool {
             "drawing.view.edit" => Some(Self::Edit(None)),
             "drawing.dimension" => Some(Self::Dimension(None)),
             "drawing.note" => Some(Self::Note(None)),
+            "drawing.gdt" => Some(Self::Gdt(None)),
+            "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
             "drawing.export" => Some(Self::Export),
             "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail),
@@ -67,6 +75,8 @@ impl Tool {
             Self::Edit(_) => tr!("ui.drawing_panel.edit"),
             Self::Dimension(_) => tr!("ui.drawing_panel.dimension"),
             Self::Note(_) => tr!("ui.drawing_panel.note"),
+            Self::Gdt(_) => tr!("ui.drawing_gdt.frame_title"),
+            Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
             Self::Export => tr!("ui.drawing_export.title"),
             Self::Detail => tr!("ui.drawing_detail.title"),
@@ -139,7 +149,7 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::Export | Tool::Detail => {}
+        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::Export | Tool::Detail => {}
         Tool::PartsList(table) => return parts_list(ui, drawing, sheet, table, &app.session.doc.name),
     }
     None
