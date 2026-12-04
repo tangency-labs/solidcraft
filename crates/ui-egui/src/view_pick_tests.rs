@@ -439,7 +439,8 @@ fn a_covered_split_face_uses_the_plane_of_the_first_extrude_pick() {
     let menu = h.app.viewport.select_other.popup.as_ref().unwrap();
     let row = menu.rows.iter().position(|r| matches!(&r.sel, Sel::Face { body, point, .. } if body == "Plate" && point.z.abs() < 1e-6)).unwrap();
     h.step(&json!({"click":{"handle":format!("select_other:{row}")}})).unwrap();
-    h.step(&json!({"move":{"world":[-4.5,3,0]}})).unwrap();
+    // Stay on the selected half, below the floating Distance field in Top view.
+    h.step(&json!({"move":{"world":[-4.5,-3,0]}})).unwrap();
     assert!(
         matches!(&h.app.viewport.hover, Some(Hit::Face { body, .. }) if body == "Cover"),
         "over an already selected half the cover is still a target"
