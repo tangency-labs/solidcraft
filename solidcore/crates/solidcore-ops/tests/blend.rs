@@ -3645,6 +3645,63 @@ fn a_records_blend_faces_keep_their_uv_trims_on_read() {
     );
 }
 
+/// [`a_records_blend_faces_keep_their_uv_trims_on_read`] for a record whose blend faces were built
+/// with "Certify geometry" off, read as such (`to_kernel_unchecked`, `adopt_unchecked_definitions`):
+/// the blend is still its net with the definition over it, so its uses keep the record's trims.
+/// The fast path dropped them, and the first check, bounds or measure of every body read made each
+/// again on the definition S (T-120: about 400 ms of a fillet feature's work after `blend_call`).
+#[test]
+fn a_records_unchecked_blend_faces_keep_their_uv_trims_on_read() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = edge_at(&b, [10.0, 10.0, 30.0]);
+    let start = vertex_at(&b, [10.0, 0.0, 30.0]);
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let unchecked: Vec<usize> = record
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        !unchecked.is_empty(),
+        "the variable round's record holds no blend face"
+    );
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (mut made, _) =
+        solidcore_convert::brep::to_kernel_unchecked(&mut k, &record, true, &unchecked).unwrap();
+    let blends: Vec<FaceId> = made
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            made.face(f).unwrap().surface.as_ref().is_some_and(
+                |s| matches!(s.kind(), SurfaceKind::ProceduralBlend(pb) if pb.is_uncertified()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        blends.len(),
+        unchecked.len(),
+        "the variable round was read without its unchecked definitions"
+    );
+    let before = k.work_counters.uv_trim_builds();
+    for f in blends {
+        solidcore::topology::face::p3::create_uv_trim_curves(&k, &mut made, f, false, None)
+            .unwrap();
+    }
+    assert_eq!(
+        k.work_counters.uv_trim_builds() - before,
+        0,
+        "an unchecked blend face read from its record made its UV trims again"
+    );
+}
+
 /// A law with a corner rounds its edge as the union of its balls (`docs/generic-blend.md` §3.2,
 /// "Corners in a radius law"): at a peak the two sides' rounds cross and end on their crossing,
 /// at a dip the corner ball's zone lies between them. Each removes its balls' union, integrated
