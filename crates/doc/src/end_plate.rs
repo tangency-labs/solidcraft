@@ -385,9 +385,8 @@ pub struct EndFrame {
     pub to_member: crate::Mat,
     /// The member's length as cut.
     pub len: f64,
-    /// How deep a cut parallel to the end face goes before it meets the member's other end: less
-    /// than `len` on a mitred end's short side.
-    pub back: f64,
+    /// Out of the member at this end, along its axis (for [`EndFrame::back`]).
+    pub out: Vec3,
     /// The projected section in plate mm: outer loop first, then holes.
     pub section: Vec<Vec<[f64; 2]>>,
 }
@@ -485,18 +484,6 @@ pub fn end_frame(
     if member_far.is_finite() && !(farthest(true) >= member_far - slack) {
         return Err(invalid("the picked face is not an end of the member".into()));
     }
-    // The other end's edges (sampled, so a round one counts where it reaches furthest), each
-    // measured back from the face.
-    let edge_points: Vec<Vec3> = match body.body.edge_polylines(0.05) {
-        Ok(lines) => lines.into_iter().flatten().map(|v| crate::apply_point(&to_author, v)).collect(),
-        Err(_) => vertices.clone(),
-    };
-    let back = edge_points
-        .iter()
-        .filter(|v| along(origin, out, **v) < -len / 2.0)
-        .map(|v| -along(face.origin, n, *v))
-        .fold(f64::INFINITY, f64::min)
-        .min(len);
     let (tilt, tilt_axis, sign) = tilt_of(axis, n, sec.x, sec.y)?;
     if !(at.is_finite() && (-len / 2.0..=1.5 * len).contains(&at)) {
         return Err(lost());
@@ -526,9 +513,31 @@ pub fn end_frame(
         body: anchor.target.body.clone(),
         to_member,
         len,
-        back,
+        out,
         section,
     })
+}
+
+impl EndFrame {
+    /// How deep a cut parallel to the end face goes before it meets the member's other end: less
+    /// than `len` on a mitred end's short side. Samples the member's edges (a round end counts
+    /// where it reaches furthest), so only evaluation asks, not the editor's scan for ends that
+    /// fit.
+    pub fn back(&self, st: &ModelState) -> f64 {
+        let Some(body) = st.body(&self.body) else { return self.len };
+        let Some(to_author) = crate::mat_inverse(&self.to_member) else { return self.len };
+        let (origin, n) = (self.plane.origin, self.plane.normal() * f64::from(self.hand));
+        let points: Vec<Vec3> = match body.body.edge_polylines(0.05) {
+            Ok(lines) => lines.into_iter().flatten().map(|v| crate::apply_point(&to_author, v)).collect(),
+            Err(_) => (0..body.body.vertex_count()).filter_map(|i| body.body.vertex_point(i)).map(|v| crate::apply_point(&to_author, v)).collect(),
+        };
+        points
+            .iter()
+            .filter(|v| along(origin, self.out, **v) < -self.len / 2.0)
+            .map(|v| -along(origin, n, *v))
+            .fold(f64::INFINITY, f64::min)
+            .min(self.len)
+    }
 }
 
 /// The hole a bolt of diameter `bolt` (mm) gets when the plate gives none: ISO 273's medium
@@ -685,7 +694,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
             skipped.push(format!("{name}: {why}"));
             continue;
         }
-        if inward && t + ft >= fr.back - 1e-3 {
+        if inward && t + ft >= fr.back(st) - 1e-3 {
             skipped.push(format!("{name} needs a longer member for an inward plate {} mm thick", frame::short(t + ft)));
             continue;
         }
