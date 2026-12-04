@@ -13,13 +13,49 @@ fn a_whole_turn_a_hair_off_a_quarter_line_starts_on_it() {
     let far = 1.0 + 4.0e4 / 2.6;
     let hair = 64.0 * f64::EPSILON * far;
     let t = [1.9e-11, 1.9e-11 + TAU];
-    assert!(t[0] > 0.0 && t[0] < hair, "the case's hair is within the room taken");
-    assert_eq!(whole_turn_on_line(t, far), [0.0, TAU]);
+    assert!(
+        t[0] > 0.0 && t[0] < hair,
+        "the case's hair is within the room taken"
+    );
+    assert_eq!(whole_turn_on_line(t, far, 0.0), [0.0, TAU]);
     // The same whole turn the other side of the line, and a start genuinely off it.
-    assert_eq!(whole_turn_on_line([-1.9e-11, -1.9e-11 + TAU], far), [0.0, TAU]);
-    assert_eq!(whole_turn_on_line([1.0e-5, 1.0e-5 + TAU], far), [1.0e-5, 1.0e-5 + TAU]);
+    assert_eq!(
+        whole_turn_on_line([-1.9e-11, -1.9e-11 + TAU], far, 0.0),
+        [0.0, TAU]
+    );
+    assert_eq!(
+        whole_turn_on_line([1.0e-5, 1.0e-5 + TAU], far, 0.0),
+        [1.0e-5, 1.0e-5 + TAU]
+    );
     // Less than a turn is never moved.
-    assert_eq!(whole_turn_on_line([1.9e-11, 1.9e-11 + 1.0], far), [1.9e-11, 1.9e-11 + 1.0]);
+    assert_eq!(
+        whole_turn_on_line([1.9e-11, 1.9e-11 + 1.0], far, 0.0),
+        [1.9e-11, 1.9e-11 + 1.0]
+    );
+    // An edge's tolerance reach adds to the hair: a seam within the tolerance's angle of the
+    // line is parameterized from it, one beyond it is not.
+    let tol = 2e-5 * 2.6;
+    assert_eq!(whole_turn_on_line(t, far, tol), [0.0, TAU]);
+    assert_eq!(
+        whole_turn_on_line([1.0e-5, 1.0e-5 + TAU], far, tol),
+        [0.0, TAU]
+    );
+    assert_eq!(
+        whole_turn_on_line([1.0e-4, 1.0e-4 + TAU], far, tol),
+        [1.0e-4, 1.0e-4 + TAU]
+    );
+    // An interval that is not a finite range of at most a turn is left for `quarters` to refuse.
+    assert_eq!(
+        whole_turn_on_line([0.0, 2.0 * TAU], 1.0, tol),
+        [0.0, 2.0 * TAU]
+    );
+    assert_eq!(
+        whole_turn_on_line([0.0, f64::INFINITY], 1.0, tol),
+        [0.0, f64::INFINITY]
+    );
+    let left = whole_turn_on_line([0.0, f64::NAN], 1.0, tol);
+    assert_eq!(left[0], 0.0);
+    assert!(left[1].is_nan());
 }
 
 /// The form of a whole-turn circle whose seam is a hair off a quarter line is four whole
@@ -34,12 +70,22 @@ fn a_whole_turn_circles_form_holds_no_hair_quarters() {
     };
     let radius = 2.6;
     let t = [1.9e-11, 1.9e-11 + TAU];
-    let (form, on) = curve(&Curve::Circle { frame: frame.clone(), radius }, t).unwrap();
+    let (form, on) = curve(
+        &Curve::Circle {
+            frame: frame.clone(),
+            radius,
+        },
+        t,
+    )
+    .unwrap();
     let Curve::RationalSpline { knots, homogeneous } = form else {
         panic!("a circle's form is a rational spline")
     };
     // The form's parameter counts quarter turns: the whole turn spans exactly four of them.
-    assert!((on[0] - 0.0).abs() < 1e-9 && (on[1] - 4.0).abs() < 1e-9, "{on:?}");
+    assert!(
+        (on[0] - 0.0).abs() < 1e-9 && (on[1] - 4.0).abs() < 1e-9,
+        "{on:?}"
+    );
     let least = homogeneous
         .windows(2)
         .map(|w| {
@@ -52,15 +98,26 @@ fn a_whole_turn_circles_form_holds_no_hair_quarters() {
         .fold(f64::MAX, f64::min);
     assert!(least > radius * 0.1, "control points {least:e} apart");
     // The knots are whole quarters: the form is not cut to the hair.
-    assert!(knots.iter().all(|k| (k.round() - k).abs() < 1e-9), "{knots:?}");
+    assert!(
+        knots.iter().all(|k| (k.round() - k).abs() < 1e-9),
+        "{knots:?}"
+    );
 }
 
 /// A whole turn whose seam is really off the quarter line keeps its fifth quarter, cut to the
 /// seam: #21017's stepped tapered hole closes on its seam that way.
 #[test]
 fn a_whole_turn_really_off_the_line_keeps_its_fifth_quarter() {
-    let frame = Frame { origin: [0.0, 1.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 0.0, 1.0] };
-    let (form, _) = curve(&Curve::Circle { frame, radius: 2.6 }, [1.0e-5, 1.0e-5 + TAU]).unwrap();
+    let frame = Frame {
+        origin: [0.0, 1.0, 0.0],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 0.0, 1.0],
+    };
+    let (form, _) = curve(
+        &Curve::Circle { frame, radius: 2.6 },
+        [1.0e-5, 1.0e-5 + TAU],
+    )
+    .unwrap();
     let Curve::RationalSpline { knots, .. } = form else {
         panic!("a circle's form is a rational spline")
     };

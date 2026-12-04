@@ -285,15 +285,37 @@ pub fn curve(c: &Curve, [t0, t1]: [f64; 2]) -> Option<(Curve, [f64; 2])> {
                 [t0, t1],
             ))
         }
-        Curve::Circle { frame, radius } => conic(frame, [*radius; 2], [t0, t1]),
-        Curve::Ellipse { frame, radii } => conic(frame, *radii, [t0, t1]),
+        Curve::Circle { frame, radius } => conic(frame, [*radius; 2], [t0, t1], 0.0),
+        Curve::Ellipse { frame, radii } => conic(frame, *radii, [t0, t1], 0.0),
         _ => None,
     }
 }
 
-fn conic(frame: &Frame, [rx, ry]: [f64; 2], t: [f64; 2]) -> Option<(Curve, [f64; 2])> {
+/// [`curve`] for an edge the read holds to `tolerance` (mm): a whole turn whose start lies
+/// within the angle that tolerance makes over the conic's largest radius of a quarter line is
+/// parameterized exactly from that line, as [`conic`] does for a rounding hair ([`curve`]).
+/// The edge's ends may lie off the quarter line by as much as its tolerance covers, and a form
+/// cut to such a hair takes its control points a hair apart (`SmBSplineCurve` test #15).
+pub fn curve_within_tolerance(
+    c: &Curve,
+    [t0, t1]: [f64; 2],
+    tolerance: f64,
+) -> Option<(Curve, [f64; 2])> {
+    let r = match c {
+        Curve::Circle { radius, .. } => radius.abs(),
+        Curve::Ellipse { radii, .. } => radii[0].abs().max(radii[1].abs()),
+        _ => return None,
+    };
+    match c {
+        Curve::Circle { frame, radius } => conic(frame, [*radius; 2], [t0, t1], tolerance / r),
+        Curve::Ellipse { frame, radii } => conic(frame, *radii, [t0, t1], tolerance / r),
+        _ => None,
+    }
+}
+
+fn conic(frame: &Frame, [rx, ry]: [f64; 2], t: [f64; 2], extra: f64) -> Option<(Curve, [f64; 2])> {
     let (o, x, y, _) = axes(frame)?;
-    let t = whole_turn_on_line(t, o.len() / rx.min(ry).abs());
+    let t = whole_turn_on_line(t, o.len() / rx.abs().max(ry.abs()), extra);
     let grid = quarters(t, 0.0)?;
     let on = params(t, grid);
     let whole = arcs(grid.0, grid.1);
@@ -312,15 +334,18 @@ fn conic(frame: &Frame, [rx, ry]: [f64; 2], t: [f64; 2]) -> Option<(Curve, [f64;
 /// that line; another interval as it is. A whole turn that starts off the line takes a fifth
 /// quarter only a hair long, whose control points coincide (`SmBSplineCurve` test #15), and a
 /// hair is what an angle measured from coordinates far from the origin carries: a few units of
-/// the position's last place over the radius (`scale`, position over radius). A seam really off
-/// the line by more than that — a whole turn whose seam circle's own form needs its fifth
-/// quarter — keeps it.
-fn whole_turn_on_line([a0, a1]: [f64; 2], scale: f64) -> [f64; 2] {
-    if a1 - a0 < TAU * (1.0 - TURN_ROUNDING) {
+/// the position's last place over the conic's largest radius (`scale`, position over radius, so
+/// the snap moves an end no more than that position hair). An edge form adds its tolerance's
+/// angle ([`curve_within_tolerance`], `extra`). A seam really off the line by more than that
+/// — a whole turn whose seam circle's own form needs its fifth quarter — keeps it. An
+/// interval that is not a finite range of at most a turn is left as it is, for [`quarters`] to
+/// refuse as [`curve`] did before the snap was here.
+fn whole_turn_on_line([a0, a1]: [f64; 2], scale: f64, extra: f64) -> [f64; 2] {
+    if !valid_angles([a0, a1]) || a1 - a0 < TAU * (1.0 - TURN_ROUNDING) {
         return [a0, a1];
     }
     let line = (a0 / FRAC_PI_2).round() * FRAC_PI_2;
-    if (a0 - line).abs() <= 64.0 * f64::EPSILON * scale {
+    if (a0 - line).abs() <= 64.0 * f64::EPSILON * (1.0 + scale) + extra {
         [line, line + TAU]
     } else {
         [a0, a1]
@@ -1007,7 +1032,11 @@ pub fn edge_on<'a>(
         .or_else(|| tori.iter().find_map(|t| on_tube(c, interval, t, tol)))
         .unwrap_or_else(|| (c.clone(), interval));
     let form = match label {
-        Curve::Circle { .. } | Curve::Ellipse { .. } => Some(curve(&label, iv)?),
+        // The tolerance reach: an edge the read holds to `tol` takes its whole turn's form from
+        // the quarter line its start lies within `tol / r` of ([`curve_within_tolerance`]).
+        Curve::Circle { .. } | Curve::Ellipse { .. } => {
+            Some(curve_within_tolerance(&label, iv, tol)?)
+        }
         _ => None,
     };
     Some((label, iv, form))

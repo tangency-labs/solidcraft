@@ -65,7 +65,11 @@ const NO_READ_BACK: &[&str] = &["tests/step-regressions/thread_crest_band.step"]
 /// the largest edge tolerance): 1e-6 where main wrote 1.3356874714460462e-6, as the lazy UV trim
 /// no longer raises its edge past the trim's proved distance, which 1e-6 covers (#18166).
 /// The thread crest band's pcurve ends a rounding past its cylinder form's end height
-/// (v 3.0000000000000004) are written on it (v 3.0).
+/// (v 3.0000000000000004) are written on it (v 3.0). Its whole-turn rim lies a hair off a
+/// quarter line within the edge's tolerance, so since #22886 its circle form snaps to the
+/// line and the writer emits the snapped form (the record is recaptured to match; the four
+/// other fixed-input records keep their digests, as none of their rims sits that close to
+/// a quarter line).
 /// Kernel-case 3098 writes its spline knots scaled exactly by a power of two, as the reader now
 /// rescales a curve too fast to resolve its edges (#16441); the curves are the same point for point
 /// (see `the_tiny_knot_span_block_exports_its_knots_scaled_exactly_and_reads_back_as_the_block`).
@@ -124,7 +128,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "7e5ec3041433853c"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "48265d82ba693827"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "d933f881bf7cd710"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "580fd86750a6eb21"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "2c3d70467b5fe664"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "30a183e14f3b58b3"),
     ("tests/kernel-cases/import/2043-outer-bound-opposing-surface-sense/input.step", "d8c5f6b3ce4ea3cf"),
     ("tests/kernel-cases/import/258-cone-point-vertex/input.step", "be8c91bead2f5a20"),
@@ -165,7 +169,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/rod_doubled_edge.step", "7e5ec3041433853c"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "5dda1e626a95d58c"),
     ("tests/step-regressions/swept_tube_last_wall.step", "b10f2cc091917d5a"),
-    ("tests/step-regressions/thread_crest_band.step", "2dfb86551d60a9f3"),
+    ("tests/step-regressions/thread_crest_band.step", "b274e87688faf78c"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "0909a2e6b030bd2c"),
     ("tests/step-regressions/torus_patch_and_rest.step", "a82c8cbad7038460"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6b2f15c1dc602029"),
