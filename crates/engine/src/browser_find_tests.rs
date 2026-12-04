@@ -485,7 +485,8 @@ fn groups_are_searchable_by_name_and_kind_across_folders_and_placements() {
     let placed = run(&mut s, "browser.find", json!({"text": "hard*", "kinds": ["group"]}));
     assert_eq!(placed["total"], 2, "{placed}");
     let found = placed["found"].as_array().unwrap();
-    assert!(found.iter().all(|row| row["kind"] == "group" && row["key"] == hardware.to_string()));
+    let hardware_key = hardware.to_string();
+    assert!(found.iter().all(|row| row["kind"] == "group" && row["key"].as_str() == Some(hardware_key.as_str())));
     assert_eq!(found[0]["path"], json!([occ1]));
     assert_eq!(found[1]["path"], json!([occ2]));
 }
