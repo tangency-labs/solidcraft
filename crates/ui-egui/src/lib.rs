@@ -5581,7 +5581,7 @@ impl SolveApp {
             return;
         }
         // Text and modifier prefixes may precede a pointer event. Never drain past that event.
-        let n = self
+        let mut n = self
             .synthetic
             .iter()
             .position(|e| {
@@ -5595,6 +5595,11 @@ impl SolveApp {
                 )
             })
             .map_or(self.synthetic.len(), |i| i + 1);
+        // A double-click goes in whole: egui counts its second click only within its delay of the
+        // first, and a slow window (safe graphics) taking a frame per click let that delay pass.
+        if self.synthetic.get(n - 1..n + 3).is_some_and(is_double_click) {
+            n += 3;
+        }
         let follow = self.ui.agent_cursor.show;
         for event in self.synthetic.drain(..n) {
             // The agent cursor shows the agent's own pointer input too, not only its commands.
@@ -6167,6 +6172,15 @@ fn finite_input(raw: &mut egui::RawInput) {
         egui::Event::Touch { pos, .. } => pos.is_finite(),
         _ => true,
     });
+}
+
+/// `ui.click`'s double-click as it queues it: press, release, press, release of one button at one spot.
+fn is_double_click(events: &[egui::Event]) -> bool {
+    let Some(&egui::Event::PointerButton { pos, button, .. }) = events.first() else { return false };
+    events.len() == 4
+        && events.iter().zip([true, false, true, false]).all(|(event, down)| {
+            matches!(event, egui::Event::PointerButton { pos: p, button: b, pressed, .. } if *p == pos && *b == button && *pressed == down)
+        })
 }
 
 /// After a sketch Move that let go of constraints tying the moved geometry to what stays (a
