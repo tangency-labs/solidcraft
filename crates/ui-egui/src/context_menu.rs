@@ -3336,8 +3336,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.traceCanvasRegion" => {
             if let Some(c) = id_of(&p, "canvas") {
-                app.tree.canvas_panel = Some(crate::browser::CanvasPanel::trace(app, c));
-                app.set_status(tr!("browser.trace_click"), false);
+                let panel = crate::browser::CanvasPanel::trace(app, c);
+                app.set_status(crate::browser_canvas::hint_text(&panel), false);
+                app.tree.canvas_panel = Some(panel);
             }
         }
         "ui.straightenCanvas" => {
