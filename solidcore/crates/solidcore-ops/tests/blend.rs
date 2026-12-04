@@ -15093,20 +15093,25 @@ fn split_disc_rim_chamfered(both: bool) -> Body {
 /// cones' surfaces continued and takes off what the body holds of it. A cone end face is cut
 /// as a planar one is, rather than refused as larger than its faces allow at the largest size
 /// whose rail ends on the cone (0.98). Narrower, the blend ends on the cones, across their
-/// seams at x = 25. Both blends roll on the plane and the cylinder at the edge: the spine at
-/// `d` from both, the rails its feet; a chamfer cuts the chord between them, a round the arc
-/// about it. What each takes off, slice by slice through the cones, is the closed form below,
-/// the same on both edges.
+/// seams at x = 25. A round rolls on the plane and the cylinder at the edge: the spine at `d`
+/// from both, the rails its feet, the arc about it. A chamfer is of setbacks (#13710: a plane
+/// and a cylinder whose axis lies in it are not setbacks' exact class): its feet stand `d`
+/// from the edge in the plane square to it, `P = E + d x` on the split face and `Q` on the
+/// circle with `|Q - E| = d` (central angle `t = 2 asin(d / 2R)`), and it cuts the chord
+/// between them, a section of `d R sin(t) / 2 + R^2 (t - sin t) / 2` along the cylinder; in the
+/// cones, the half disc of radius `25 - (z - 9)` (or `25 - (1 - z)`) on E's side of that chord.
+/// What each takes off, slice by slice through the cones, is the closed form below, the same
+/// on both edges.
 #[test]
 fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
     all_fixes();
     for x in [-25.0, 25.0] {
         for (both, kind, d, removed) in [
-            (false, Blend::Chamfer, 0.4, 0.750_734_155_6),
-            (true, Blend::Chamfer, 0.4, 0.679_610_555_9),
-            (false, Blend::Chamfer, 0.5, 1.185_465_532_9),
-            (false, Blend::Chamfer, 2.0, 22.110_017_334_1),
-            (true, Blend::Chamfer, 2.0, 21.190_304_232_3),
+            (false, Blend::Chamfer, 0.4, 0.732_605_918_6),
+            (true, Blend::Chamfer, 0.4, 0.663_104_063_3),
+            (false, Blend::Chamfer, 0.5, 1.149_630_105_2),
+            (false, Blend::Chamfer, 2.0, 19.412_855_411_6),
+            (true, Blend::Chamfer, 2.0, 18.574_922_451_9),
             (true, Blend::Round, 0.4, 0.288_027_579_4),
             (false, Blend::Round, 0.5, 0.504_564_681_1),
             (false, Blend::Round, 2.0, 9.243_631_012_4),
