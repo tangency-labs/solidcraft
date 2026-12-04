@@ -1887,6 +1887,71 @@ mod tests {
         }
     }
 
+    /// The cubic `c` (one Bézier span) cut at `t`: its two halves.
+    fn halves(c: &SectionCurve, t: f64) -> (SectionCurve, SectionCurve) {
+        let (l, r) = split(&c.points, t);
+        let piece = |points: Vec<H>| SectionCurve {
+            degree: 3,
+            knots: c.knots.clone(),
+            points,
+        };
+        (piece(l), piece(r))
+    }
+
+    /// Two fit splines lofted, the first's middle span cut where nothing was drawn, a hair from
+    /// a joint of the second (as matching the sections cuts a spline, #25995). The cut is no
+    /// joint of the first's own curve: it is removed, not moved to share a knot with the
+    /// second's joint, which would leave it there as a crease. Every knot of both curves is
+    /// simple, as each spline is C2.
+    #[test]
+    fn a_cut_no_curve_needs_shares_no_knot_and_leaves_no_crease() {
+        let a = [
+            [0.0, 0.0, 0.0],
+            [10.0, 4.0, 0.0],
+            [20.0, 3.0, 0.0],
+            [30.0, 0.0, 0.0],
+        ];
+        let b = [
+            [0.0, 0.0, 10.0],
+            [7.0, 5.0, 10.0],
+            [15.0, 6.0, 10.0],
+            [23.0, 4.0, 10.0],
+            [30.0, 0.0, 10.0],
+        ];
+        let chords = |pts: &[[f64; 3]]| -> Vec<f64> {
+            pts.windows(2)
+                .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
+                .collect()
+        };
+        let (ca, cb) = (chords(&a), chords(&b));
+        let (ta, tb): (f64, f64) = (ca.iter().sum(), cb.iter().sum());
+        // The second's joint inside the first's middle span, and the cut there a hair after it.
+        let joint = (cb[0] + cb[1]) / tb;
+        let t = (joint * ta + 1e-9 * ta - ca[0]) / ca[1];
+        assert!(t > 0.1 && t < 0.9, "{t}");
+        let mut pieces = fit(&a);
+        let (l, r) = halves(&pieces[1], t);
+        pieces.splice(1..2, [l, r]);
+        let sections = [
+            RunSection {
+                joins: vec![true; pieces.len()],
+                pieces,
+            },
+            RunSection {
+                pieces: fit(&b),
+                joins: vec![true; 4],
+            },
+        ];
+        let runs = loft_runs(&sections, false, true).unwrap();
+        for (s, section) in runs.iter().enumerate() {
+            let [run] = section.as_slice() else {
+                panic!("one run: {section:?}")
+            };
+            let knots = interior(3, &run.curve.knots);
+            assert!(knots.iter().all(|e| e.1 == 1), "{s}: {knots:?}");
+        }
+    }
+
     /// A sweep profile's Bézier pieces join on their own control points, each joint once, the
     /// weights of a piece scaled to meet the one before (the same curve), each span as wide as
     /// keeps the speed through its joint, and a span of 1 after a joint with no speed.

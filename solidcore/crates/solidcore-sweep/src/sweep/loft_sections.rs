@@ -1914,8 +1914,7 @@ fn by_share(g: &Grid, events: &[(Place, Place)], pairs: &[usize]) -> Result<Vec<
             run.iter()
                 .all(|&(k, _)| !side.hard.get(k).copied().unwrap_or(true))
         };
-        if !lone_a.is_empty() && !lone_b.is_empty() && soft(&g.a, &lone_a) && soft(&g.b, &lone_b)
-        {
+        if !lone_a.is_empty() && !lone_b.is_empty() && soft(&g.a, &lone_a) && soft(&g.b, &lone_b) {
             let a: Vec<usize> = lone_a.iter().map(|&(k, _)| k).collect();
             let b: Vec<usize> = lone_b.iter().map(|&(k, _)| k).collect();
             out.extend(soft_paired(&a, &b, i0, j0).ok_or_else(unpaired)?);
@@ -1976,7 +1975,9 @@ fn soft_paired(a: &[usize], b: &[usize], i0: usize, j0: usize) -> Option<Vec<(Pl
     let (l, sh) = (long.len(), short.len());
     let mut partner: Vec<usize> = Vec::new();
     for y in 1..=sh {
-        let x = y.checked_mul(l.checked_add(1)?)?.checked_div(sh.checked_add(1)?)?;
+        let x = y
+            .checked_mul(l.checked_add(1)?)?
+            .checked_div(sh.checked_add(1)?)?;
         partner.push(x.checked_sub(1)?);
     }
     // Each long vertex with the short vertex it pairs with, if any.
@@ -5263,6 +5264,98 @@ mod tests {
                 "{:?}",
                 m.shown
             );
+        }
+    }
+
+    /// Catmull-Rom spans through `fit` (tangent joins, cubic spans): closed round them all, or
+    /// open from the first to the last, its end slopes along the end chords.
+    fn catmull_rom(fit: &[Vec2], closed: bool) -> Vec<Seg2> {
+        let n = fit.len();
+        let at = |i: isize| -> Vec2 {
+            if closed {
+                fit[i.rem_euclid(n as isize) as usize]
+            } else {
+                fit[i.clamp(0, n as isize - 1) as usize]
+            }
+        };
+        let slope = |i: isize| (at(i + 1) - at(i - 1)) * 0.5;
+        let spans = if closed { n } else { n - 1 };
+        (0..spans as isize)
+            .map(|i| Seg2::Cubic {
+                p0: at(i),
+                p1: at(i) + slope(i) * (1.0 / 3.0),
+                p2: at(i + 1) - slope(i + 1) * (1.0 / 3.0),
+                p3: at(i + 1),
+            })
+            .collect()
+    }
+
+    /// Smooth closed sections of 9 and 6 spans in turn, each turned a little against the one
+    /// before (#25995): their span joints are no features, and between the starts they pair
+    /// among themselves, so every section keeps the 9 spans and the cut where a smooth section
+    /// starts, all one run. Each joint cut every other section before, and every section paired
+    /// before it: of 8 sections, the first gathered several times as many.
+    #[test]
+    fn smooth_sections_keep_the_spans_of_the_one_with_most() {
+        let given: Vec<LoftSection> = (0..8)
+            .map(|s| {
+                let n = if s % 2 == 0 { 9 } else { 6 };
+                let (rx, ry, turn) = (20.0 + s as f64, 10.0 + 0.5 * s as f64, 0.07 * s as f64);
+                let fit: Vec<Vec2> = (0..n)
+                    .map(|i| {
+                        let a = turn + std::f64::consts::TAU * i as f64 / n as f64;
+                        p(rx * a.cos(), ry * a.sin())
+                    })
+                    .collect();
+                at(10.0 * s as f64, catmull_rom(&fit, true))
+            })
+            .collect();
+        let joins: Vec<Vec<bool>> = given.iter().map(|g| vec![true; g.segs.len()]).collect();
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 1000).unwrap();
+        sound(&m.sections);
+        for s in &m.sections {
+            assert!(s.segs.len() <= 10, "{:?}", s.from);
+            assert_eq!(s.joins.iter().filter(|j| !**j).count(), 1, "{:?}", s.joins);
+        }
+    }
+
+    /// The issue's dome (#25995): a spline over the top of each section (spans of 12 and 8 in
+    /// turn) and three straight sides below it, the sections growing. The corners pair; between
+    /// them the spline's joints pair among themselves, so each section keeps the 12 spans of the
+    /// spline with most and its 3 sides: 15 segments, 4 runs.
+    #[test]
+    fn spline_domes_keep_their_spans_between_the_corners() {
+        let given: Vec<LoftSection> = (0..10)
+            .map(|s| {
+                let n = if s % 2 == 0 { 12 } else { 8 };
+                let (r, h) = (19.0 + s as f64, 5.0 + 0.4 * s as f64);
+                let fit: Vec<Vec2> = (0..=n)
+                    .map(|i| {
+                        let x = r - 2.0 * r * i as f64 / n as f64;
+                        p(x, -1.0 + (h + 1.0) * (1.0 - (x / r).powi(2)))
+                    })
+                    .collect();
+                let mut segs = catmull_rom(&fit, false);
+                segs.extend(
+                    poly(&[(-r, -1.0), (-r, -20.0), (r, -20.0), (r, -1.0)])
+                        .into_iter()
+                        .take(3),
+                );
+                at(13.0 * s as f64, segs)
+            })
+            .collect();
+        let joins: Vec<Vec<bool>> = given
+            .iter()
+            .map(|g| {
+                let spans = g.segs.len() - 3;
+                (0..g.segs.len()).map(|i| i > 0 && i < spans).collect()
+            })
+            .collect();
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 1000).unwrap();
+        sound(&m.sections);
+        for s in &m.sections {
+            assert_eq!(s.segs.len(), 15, "{:?}", s.from);
+            assert_eq!(s.joins.iter().filter(|j| !**j).count(), 4, "{:?}", s.joins);
         }
     }
 
