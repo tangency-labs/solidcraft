@@ -6415,6 +6415,7 @@ dependencies = [
  "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
+ "solidcraft-feature-route",
  "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
  "solidcraft-feature-weld",
@@ -6554,6 +6555,14 @@ dependencies = [
  "solidcraft-kernel",
  "solidcraft-math",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-route"
+version = "0.54.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-math",
 ]
 
 [[package]]

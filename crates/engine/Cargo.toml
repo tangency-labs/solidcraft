@@ -58,6 +58,7 @@ solidcraft-feature-weld = { workspace = true }
 solidcraft-feature-mesh-fit = { workspace = true }
 solidcraft-feature-plastic = { workspace = true }
 solidcraft-feature-drawing = { workspace = true }
+solidcraft-feature-route = { workspace = true }
 craft-plugin = { workspace = true }
 solidcraft-viewport = { workspace = true }
 # The printed look of an inserted circuit board (src/cmd/board_layers.rs): its layers drawn
