@@ -556,10 +556,7 @@ fn a_filleted_ribbed_floors_rib_pairs_build_despite_local_sphere_patches() {
     let pairs = analysis.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{analysis}"));
     // The crossing splits each rib into two walls: four pairs, between x = +/-1.5 or
     // y = +/-1.5. The floor is 4 thick, so the 3 mm pairs identify just these rib walls.
-    let ribs: Vec<&Value> = pairs
-        .iter()
-        .filter(|p| p.get("thickness").and_then(Value::as_f64).is_some_and(|t| (t - 3.0).abs() < 1e-9))
-        .collect();
+    let ribs: Vec<&Value> = pairs.iter().filter(|p| p.get("thickness").and_then(Value::as_f64).is_some_and(|t| (t - 3.0).abs() < 1e-9)).collect();
     assert_eq!(ribs.len(), 4, "{analysis}");
     for rib in ribs {
         assert_eq!(rib.get("confidence").and_then(Value::as_str), Some("high"), "{analysis}");
