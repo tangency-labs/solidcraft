@@ -483,17 +483,3 @@ pub fn analytic_on_written_form(
         None => Ok(None),
     }
 }
-
-/// Rebuild a cylinder using its stored axis and radius on its written NURBS form.
-///
-/// # Errors
-///
-/// The kernel's analytic support proof checks both the cylinder and its parametrisation.
-pub fn cylinder_on_written_form(
-    k: &Kernel,
-    placement: solidcore::geom::axis2_placement::Axis2Placement,
-    radius: f64,
-    form: solidcore::nurbs::b_spline_surface::BSplineSurface,
-) -> solidcore::Result<solidcore::surface::surface::Surface> {
-    solidcore::surface::implicit::AnalyticSupport::Cylinder { placement, radius }.build(k, form)
-}

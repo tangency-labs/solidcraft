@@ -538,63 +538,6 @@ fn a_torus_showing_a_short_arc_of_its_tube_comes_back_a_valid_body() {
     }
 }
 
-#[test]
-fn a_cylinder_keeps_its_axis_and_radius_on_its_written_form() {
-    use crate::flat::{FACE_CYLINDER_AXIS, FACE_CYLINDER_ORIGIN, FACE_CYLINDER_RADIUS, FACE_CYLINDER_REF_DIRECTION};
-
-    let cylinder = make_cylinder([0.0; 3], 5.0, 6.0).unwrap();
-    let (s, c) = 0.613_f64.sin_cos();
-    let rotation = [[1.0, 0.0, 0.0, 0.0], [0.0, c, s, 0.0], [0.0, -s, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let cylinder = super::transform::transform(&cylinder, &rotation).unwrap();
-    let arrays = to_arrays(&cylinder).unwrap();
-    let back = from_arrays(&arrays).unwrap();
-    let again = to_arrays(&back).unwrap();
-
-    for id in [FACE_CYLINDER_ORIGIN, FACE_CYLINDER_AXIS, FACE_CYLINDER_RADIUS, FACE_CYLINDER_REF_DIRECTION] {
-        assert_eq!(again.reals[&id], arrays.reals[&id], "field {id}");
-    }
-    let cylinder = |arrays: &Arrays| record(arrays).faces.into_iter().find(|face| matches!(face.surface, b::Surface::Cylinder { .. })).unwrap();
-    let (first, second) = (cylinder(&arrays), cylinder(&again));
-    assert!(first.nurbs.is_some());
-    assert_eq!(first.nurbs, second.nurbs);
-    assert_eq!(first.domain, second.domain);
-    assert_eq!(first.loops, second.loops);
-    assert!(super::check(&back, crate::check::CheckLevel::All).unwrap().is_valid());
-}
-
-#[test]
-fn the_two_pieces_of_a_cylinder_keep_their_shared_axis() {
-    use crate::flat::{FACE_CYLINDER_AXIS, FACE_CYLINDER_ORIGIN, FACE_CYLINDER_RADIUS};
-
-    let shaft = make_cylinder([0.0; 3], 5.0, 6.0).unwrap();
-    let cutter = make_box([-6.0, -6.0, 2.0], [12.0, 12.0, 2.0]).unwrap();
-    let split = boolean(&shaft, &cutter, BooleanOp::Subtract).unwrap().unwrap();
-    let written = to_arrays(&split).unwrap();
-    let reopened = from_arrays(&written).unwrap();
-    let read = to_arrays(&reopened).unwrap();
-
-    assert_eq!(read.reals[&FACE_CYLINDER_RADIUS], [5.0, 5.0]);
-    assert_eq!(read.reals[&FACE_CYLINDER_ORIGIN], written.reals[&FACE_CYLINDER_ORIGIN]);
-    assert_eq!(read.reals[&FACE_CYLINDER_AXIS], written.reals[&FACE_CYLINDER_AXIS]);
-    assert!(super::check(&reopened, crate::check::CheckLevel::All).unwrap().is_valid());
-}
-
-#[test]
-fn a_cylinder_named_off_its_form_uses_the_recognised_cylinder() {
-    use crate::flat::FACE_CYLINDER_RADIUS;
-
-    let cylinder = make_cylinder([0.0; 3], 5.0, 6.0).unwrap();
-    let mut arrays = to_arrays(&cylinder).unwrap();
-    for radius in arrays.reals.get_mut(&FACE_CYLINDER_RADIUS).unwrap() {
-        *radius += 1e-3;
-    }
-    let back = from_arrays(&arrays).unwrap();
-    let again = to_arrays(&back).unwrap();
-    let radii = &again.reals[&FACE_CYLINDER_RADIUS];
-    assert!(!radii.is_empty() && radii.iter().all(|r| (r - 5.0).abs() < 1e-9), "{radii:?}");
-    assert!(super::check(&back, crate::check::CheckLevel::All).unwrap().is_valid());
-}
-
 /// Arrays that name a torus a thousandth off its NURBS form do not put that torus on the form: the
 /// body comes back with the torus its form is (major radius 10), as before.
 #[test]

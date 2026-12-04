@@ -2108,11 +2108,12 @@ impl AnalyticSupport {
         // a surface of revolution: the one the kernel recognises in the form (a torus: the one
         // the form is about the support's axis), which must be this one, take the form as its
         // NURB and evaluate as the form at the form's own parameters
-        let surface = match self.on_form(k, &form, Reading::Recognised) {
-            Ok(surface) if implicit_ok && evaluates_as(k, &surface, &form)? => return Ok(surface),
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            outcome => outcome,
-        };
+        let surface = self.on_form(k, &form, Reading::Recognised);
+        if let Ok(surface) = &surface {
+            if implicit_ok && evaluates_as(k, surface, &form)? {
+                return Ok(surface.clone());
+            }
+        }
         // a cylinder or cone the recognised parametrisation does not prove, read again off
         // the form about the support's own axis (#3383, #3381)
         if implicit_ok && self.reads_about_axis() {

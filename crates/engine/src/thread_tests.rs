@@ -2450,7 +2450,7 @@ fn offset_face_moves_a_named_m10_flank_and_reopens() {
     let swept = 0.05 * area;
     assert!(lost > 0.0 && (lost - swept).abs() <= 0.05 * swept, "lost {lost} mm³, expected about {swept} mm³");
 
-    let check_solid = |session: &Session| {
+    let check_solid = |session: &Session, stage: &str| {
         let errors: Vec<_> = session.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
         assert!(errors.is_empty(), "{errors:?}");
         let state = session.model.state();
@@ -2462,12 +2462,12 @@ fn offset_face_moves_a_named_m10_flank_and_reopens() {
                 &face.surface,
                 Surface::Sweep { definition } if definition.normal_offset.is_some_and(|offset| offset.distance.abs() == 0.05)
             )),
-            "the moved flank keeps its exact normal-offset definition"
+            "{stage}: the moved flank keeps its exact normal-offset definition"
         );
     };
-    check_solid(&s);
+    check_solid(&s, "after offset");
     let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-    check_solid(&reopened);
+    check_solid(&reopened, "after reopen");
     let reopened_volume = exact_volume(&reopened, "Rod");
     assert!((reopened_volume - after).abs() <= 1e-6 * after, "volume before and after reopening: {after}, {reopened_volume}");
 }
