@@ -6,11 +6,13 @@ use serde_json::Value;
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
-use crate::kernel::nets::{FaceNet, MAX_NET_POINTS, NetRefused};
+use crate::kernel::nets::{FaceNet, GapLawKind, KnotCheck, MAX_NET_POINTS, NetCheck, NetDirection, NetRefused, RemovedKnot};
 use crate::params::{bad, vec3};
 use crate::schema::control_net::{
-    BODY, ControlNet, ControlNetParams, DistinctKnot, FACE, FRAME, InspectNetParams, InspectNetReply, NET_VERSION, NetEditable, NetFace, NetFrame,
-    NetShow, NetSurface, SHOW, ShownNet, ShownNets, Uv, body_name, net_face, net_frame, net_show,
+    BODY, BOTH, CHECK_VERSION, CheckThresholds, CheckTolerance, CheckedNet, ControlNet, ControlNetParams, CreaseFinding, CreaseGap, CreaseKnot,
+    CreaseLaw, CreaseOutlier, DistinctKnot, FACE, FRAME, InspectNetParams, InspectNetReply, KnotRemoved, KnotsFinding, LawKind, LineDirection,
+    NET_VERSION, NearFinding, NetCheckParams, NetCheckReply, NetEditable, NetFace, NetFinding, NetFrame, NetShow, NetSurface, PRESET, SHOW, ShownNet,
+    ShownNets, SkippedCheck, TOLERANCE, TolerancePreset, Uv, body_name, net_face, net_frame, net_preset, net_show, net_tolerance,
 };
 use crate::schema::sketch_inspect::{AnalysisCleared, MAX_ISO_FACES};
 use crate::schema::{TypedContract, output_schema_for};
@@ -19,6 +21,7 @@ use crate::{EngineError, NetPick, Result, Session};
 
 const READ_CONTRACT: TypedContract<ControlNetParams> = TypedContract::new();
 const SHOW_CONTRACT: TypedContract<InspectNetParams> = TypedContract::new();
+const CHECK_CONTRACT: TypedContract<NetCheckParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("model.control_net", "Read Control Net", crate::checked!("model.control_net", read_net))
@@ -39,6 +42,25 @@ pub static COMMANDS: &[CommandSpec] = &[
              point) and editable {ok, reason?: trimmed|periodic|unclamped}. A face on a plane, an analytic surface, a \
              blend or a sweep has no control net and is refused, naming its surface",
         ),
+    CommandSpec::new("inspect.control_net_check", "Check Control Net", crate::checked!("inspect.control_net_check", check_net))
+        .icon("spline_cv")
+        .noundo()
+        .read_only()
+        .contract(&CHECK_CONTRACT)
+        .output(output_schema_for::<NetCheckReply>)
+        .params(
+            "face: [x,y,z] a point on the face | {\"name\": face name} | {\"index\": k} (needs `body`); body?: name; \
+             preset?: print (0.2 mm, the default) | machine (0.05 mm); tolerance_mm?: a typed tolerance instead (0 < t <= 100). \
+             -> findings on the control net of the B-spline surface the face lies on, each with a stable id and kind: \
+             near_coincident (two points much closer than the net's typical spacing: points, distance_mm, at, \
+             join_moves_at_most_mm, within_tolerance), uneven_crease (two neighbouring rows or columns that nearly meet along \
+             a run but unevenly: direction, lines, run, gaps, law {kind: linear|exponential, a_mm, b, rms_mm}, outliers \
+             [{index, point, gap_mm, law_gap_mm, off_mm, along_mm, across_mm, along_run}], turns, knot {value, multiplicity}, \
+             at) and removable_knots (knots the kernel removes within the tolerance: removed {u,v}, points_before, \
+             points_after, count_after, bound_mm, the kernel's certified bound). Also tolerance, net, thresholds \
+             {typical_spacing_mm, near_mm, crease_gap_mm}, near_truncated and skipped checks with their reasons. Read-only; \
+             points in the world frame",
+        ),
     CommandSpec::new("inspect.control_net", "Control Net Analysis", crate::checked!("inspect.control_net", show_nets))
         .at("SKETCH", "INSPECT")
         .icon("spline_cv")
@@ -53,6 +75,122 @@ pub static COMMANDS: &[CommandSpec] = &[
              face must lie on a B-spline surface of its own (a trimmed face shows its whole surface's net)",
         ),
 ];
+
+/// `inspect.control_net_check`'s reply from the kernel's findings, each with its stable id.
+fn check_reply(body: String, face: usize, face_name: Option<String>, tolerance: CheckTolerance, check: NetCheck) -> NetCheckReply {
+    let tol = tolerance.mm;
+    let rational = check.net.rational;
+    let mut findings: Vec<NetFinding> = Vec::new();
+    for p in &check.near {
+        let [[ai, aj], [bi, bj]] = [p.a, p.b];
+        findings.push(NetFinding::NearCoincident(NearFinding {
+            id: format!("near_coincident:{ai}.{aj}-{bi}.{bj}"),
+            points: [p.a, p.b],
+            distance_mm: p.distance,
+            at: p.midpoint,
+            join_moves_at_most_mm: p.join_bound,
+            within_tolerance: p.join_bound.map(|j| j <= tol),
+        }));
+    }
+    for c in &check.creases {
+        let (direction, letter) = match c.direction {
+            NetDirection::U => (LineDirection::U, 'u'),
+            NetDirection::V => (LineDirection::V, 'v'),
+        };
+        let ([l0, l1], [r0, r1]) = (c.lines, c.run);
+        findings.push(NetFinding::UnevenCrease(CreaseFinding {
+            id: format!("uneven_crease:{letter}{l0}-{l1}:{r0}-{r1}"),
+            direction,
+            lines: c.lines,
+            run: c.run,
+            gaps: c.gaps.iter().map(|g| CreaseGap { index: g.index, position_mm: g.position, gap_mm: g.gap }).collect(),
+            law: CreaseLaw {
+                kind: match c.law.kind {
+                    GapLawKind::Linear => LawKind::Linear,
+                    GapLawKind::Exponential => LawKind::Exponential,
+                },
+                a_mm: c.law.a,
+                b: c.law.b,
+                rms_mm: c.law.rms,
+            },
+            outliers: c
+                .outliers
+                .iter()
+                .map(|o| CreaseOutlier {
+                    index: o.index,
+                    point: o.point,
+                    gap_mm: o.gap,
+                    law_gap_mm: o.law_gap,
+                    off_mm: o.off,
+                    along_mm: o.along,
+                    across_mm: o.across,
+                    along_run: o.along_run,
+                })
+                .collect(),
+            turns: c.turns,
+            knot: CreaseKnot { value: c.parameter, multiplicity: c.multiplicity },
+            at: c.midpoint,
+        }));
+    }
+    let [cu, cv] = check.net.count;
+    let mut skipped = Vec::new();
+    match &check.knots {
+        KnotCheck::Removable { removed: [u, v], count, bound } => {
+            let list = |k: &[RemovedKnot]| -> Vec<KnotRemoved> { k.iter().map(|r| KnotRemoved { value: r.value, times: r.times }).collect() };
+            findings.push(NetFinding::RemovableKnots(KnotsFinding {
+                id: "removable_knots".into(),
+                removed: Uv { u: list(u), v: list(v) },
+                points_before: cu.saturating_mul(cv),
+                points_after: count[0].saturating_mul(count[1]),
+                count_after: (*count).into(),
+                bound_mm: *bound,
+                tolerance_mm: tol,
+            }));
+        }
+        KnotCheck::NoneRemovable => {}
+        KnotCheck::Skipped(why) => skipped.push(SkippedCheck { check: "removable_knots".into(), reason: why.code().into() }),
+    }
+    NetCheckReply {
+        version: CHECK_VERSION,
+        body,
+        face,
+        face_name,
+        tolerance,
+        net: CheckedNet {
+            surface: if rational { NetSurface::RationalSpline } else { NetSurface::Spline },
+            count: check.net.count.into(),
+            degree: check.net.degree.into(),
+            trimmed: check.net.trimmed,
+        },
+        thresholds: CheckThresholds { typical_spacing_mm: check.spacing, near_mm: check.near_limit, crease_gap_mm: check.crease_limit },
+        findings,
+        near_truncated: check.near_truncated,
+        skipped,
+        param_warnings: Vec::new(),
+    }
+}
+
+/// `inspect.control_net_check`: the findings on a face's control net, as data for hints.
+fn check_net(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.control_net_check";
+    let body = body_name(p.get("body")).ok_or_else(|| bad(cmd, BODY))?;
+    let face = p.get("face").ok_or_else(|| bad(cmd, "`face` is required")).and_then(|v| net_face(v).ok_or_else(|| bad(cmd, FACE)))?;
+    let preset = net_preset(p.get("preset")).ok_or_else(|| bad(cmd, PRESET))?;
+    let typed = net_tolerance(p.get("tolerance_mm")).ok_or_else(|| bad(cmd, TOLERANCE))?;
+    let tolerance = match (preset, typed) {
+        (Some(_), Some(_)) => return Err(bad(cmd, BOTH)),
+        (None, Some(mm)) => CheckTolerance { mm, preset: None },
+        (preset, None) => {
+            let preset = preset.unwrap_or(TolerancePreset::Print);
+            CheckTolerance { mm: preset.mm(), preset: Some(preset) }
+        }
+    };
+    let st = s.world_state()?;
+    let (b, index) = locate(cmd, &st, body, &face)?;
+    let check = crate::kernel::nets::check_net(&b.body, index, MAX_NET_POINTS, tolerance.mm).map_err(|r| refused(cmd, &r))?;
+    let reply = check_reply(b.name.clone(), index, face_name(b, index), tolerance, check);
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
 
 /// A refusal of the kernel's, as the command's error.
 fn refused(cmd: &str, r: &NetRefused) -> EngineError {
@@ -92,6 +230,29 @@ fn rows<T: Copy>(flat: &[T], cols: usize) -> Vec<Vec<T>> {
     flat.chunks(cols.max(1)).map(<[T]>::to_vec).collect()
 }
 
+/// The body and face `face` names in `st` (narrowed to `body` when given).
+fn locate<'a>(cmd: &str, st: &'a solidcraft_doc::ModelState, body: Option<&str>, face: &NetFace) -> Result<(&'a solidcraft_doc::ModelBody, usize)> {
+    if let Some(name) = body
+        && st.body(name).is_none()
+    {
+        return Err(bad(cmd, super::no_body(name, st.bodies.iter().map(|b| b.name.as_str()))));
+    }
+    Ok(match face {
+        NetFace::Point(at) => {
+            let bodies = st.bodies.iter().filter(|b| body.is_none_or(|n| b.name == n));
+            face_near(bodies, *at).ok_or_else(|| bad(cmd, "no face there"))?
+        }
+        NetFace::Name(name) => {
+            let hit = solidcraft_doc::naming::locate_one(st, body, name).map_err(|why| bad(cmd, why))?;
+            (st.bodies.get(hit.body).ok_or_else(|| bad(cmd, format!("no face is named `{name}`")))?, hit.face)
+        }
+        NetFace::Index(k) => {
+            let name = body.ok_or_else(|| bad(cmd, "`face: {\"index\": k}` needs `body`"))?;
+            (st.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?, *k)
+        }
+    })
+}
+
 /// `model.control_net`: the control net of the B-spline surface a face lies on, as data.
 fn read_net(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "model.control_net";
@@ -99,25 +260,7 @@ fn read_net(s: &mut Session, p: &Value) -> Result<Value> {
     let face = p.get("face").ok_or_else(|| bad(cmd, "`face` is required")).and_then(|v| net_face(v).ok_or_else(|| bad(cmd, FACE)))?;
     let frame = net_frame(p.get("frame")).ok_or_else(|| bad(cmd, FRAME))?;
     let st = s.world_state()?;
-    if let Some(name) = body
-        && st.body(name).is_none()
-    {
-        return Err(bad(cmd, super::no_body(name, st.bodies.iter().map(|b| b.name.as_str()))));
-    }
-    let (b, index) = match &face {
-        NetFace::Point(at) => {
-            let bodies = st.bodies.iter().filter(|b| body.is_none_or(|n| b.name == n));
-            face_near(bodies, *at).ok_or_else(|| bad(cmd, "no face there"))?
-        }
-        NetFace::Name(name) => {
-            let hit = solidcraft_doc::naming::locate_one(&st, body, name).map_err(|why| bad(cmd, why))?;
-            (st.bodies.get(hit.body).ok_or_else(|| bad(cmd, format!("no face is named `{name}`")))?, hit.face)
-        }
-        NetFace::Index(k) => {
-            let name = body.ok_or_else(|| bad(cmd, "`face: {\"index\": k}` needs `body`"))?;
-            (st.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?, *k)
-        }
-    };
+    let (b, index) = locate(cmd, &st, body, &face)?;
     // The component frame: the body as its component models it, whose faces are the placed
     // body's, in the same order.
     let model;

@@ -122,6 +122,179 @@ impl NetRefused {
     }
 }
 
+/// Two control points that nearly coincide ([`NetCheck::near`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NearPair {
+    /// The first point, `[u index, v index]` (the lower).
+    pub a: [usize; 2],
+    /// The second point.
+    pub b: [usize; 2],
+    /// How far apart they are.
+    pub distance: f64,
+    /// Their midpoint, in the body's frame.
+    pub midpoint: [f64; 3],
+    /// How far the surface moves at most when the two are joined at their midpoint (half their
+    /// distance, for a polynomial surface); `None` for a rational surface.
+    pub join_bound: Option<f64>,
+}
+
+/// The kind of a crease run's gap law ([`GapLaw`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapLawKind {
+    /// `gap = a + b s`.
+    Linear,
+    /// `gap = a e^(b s)`.
+    Exponential,
+}
+
+/// The smooth law of a crease run's gaps along it, `s` the distance from the run's start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GapLaw {
+    pub kind: GapLawKind,
+    /// The gap at the run's start.
+    pub a: f64,
+    /// The slope (linear) or the rate (exponential), per unit of length.
+    pub b: f64,
+    /// The root mean square of the fitted gaps' residuals.
+    pub rms: f64,
+}
+
+/// One gap of a crease run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunGap {
+    /// The index along the run.
+    pub index: usize,
+    /// The distance along the run from its start.
+    pub position: f64,
+    /// The distance between the two lines' points there.
+    pub gap: f64,
+}
+
+/// A gap off its run's law.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GapOutlier {
+    /// The index along the run.
+    pub index: usize,
+    /// The point of the two that is off its line's course, `[u index, v index]`.
+    pub point: [usize; 2],
+    pub gap: f64,
+    /// The law's gap there.
+    pub law_gap: f64,
+    /// `|gap - law_gap|`.
+    pub off: f64,
+    /// The part along the run of the gap's difference from its neighbours'.
+    pub along: f64,
+    /// The part across the run.
+    pub across: f64,
+    /// Whether the point slipped along the run rather than across it.
+    pub along_run: bool,
+}
+
+/// Which index two neighbouring lines of a net differ in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetDirection {
+    /// Two u indices: the run goes along v.
+    U,
+    /// Two v indices: the run goes along u.
+    V,
+}
+
+/// A stretch where two neighbouring lines of the net nearly meet, but unevenly ([`NetCheck::creases`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreaseRun {
+    pub direction: NetDirection,
+    /// The two lines' indices, `[k, k + 1]`.
+    pub lines: [usize; 2],
+    /// The first and last index along the run.
+    pub run: [usize; 2],
+    pub gaps: Vec<RunGap>,
+    /// The smooth law fitted to the gaps that are not outliers.
+    pub law: GapLaw,
+    pub outliers: Vec<GapOutlier>,
+    /// How often the gaps (outliers left out) turn from shrinking to growing or back.
+    pub turns: usize,
+    /// The knot value a crease would take there.
+    pub parameter: f64,
+    /// The multiplicity of a sharp crease there (the degree that way).
+    pub multiplicity: usize,
+    /// The midpoint of the run's middle gap, in the body's frame.
+    pub midpoint: [f64; 3],
+}
+
+/// A knot value removed from a knot vector, and how many times.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemovedKnot {
+    pub value: f64,
+    pub times: usize,
+}
+
+/// Why a net's knots were not checked for removal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnotSkip {
+    /// A rational surface: the kernel's certified bound takes polynomial surfaces only.
+    Rational,
+    /// A knot vector not clamped.
+    Unclamped,
+    /// The tolerance is not a positive number.
+    Tolerance,
+    /// The kernel's certified bound of the removal is past the tolerance.
+    PastTolerance,
+    /// The kernel refused the removal or its bound.
+    Failed,
+}
+
+impl KnotSkip {
+    /// The reason's stable code, for a reply a client reads.
+    pub const fn code(self) -> &'static str {
+        match self {
+            KnotSkip::Rational => "rational",
+            KnotSkip::Unclamped => "unclamped",
+            KnotSkip::Tolerance => "tolerance",
+            KnotSkip::PastTolerance => "past_tolerance",
+            KnotSkip::Failed => "failed",
+        }
+    }
+}
+
+/// Which knots of a net can be removed within a tolerance ([`NetCheck::knots`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum KnotCheck {
+    /// These knots (u, then v) can be removed together; the surface stays within `bound` of
+    /// itself, the kernel's certified bound, within the tolerance.
+    Removable {
+        removed: [Vec<RemovedKnot>; 2],
+        /// The control points along u and v after the removal.
+        count: [usize; 2],
+        bound: f64,
+    },
+    /// No knot can be removed within the tolerance.
+    NoneRemovable,
+    /// The knots were not checked.
+    Skipped(KnotSkip),
+}
+
+/// The findings on a face's control net ([`ControlNets::check_net`]): what a client turns into
+/// hints. Every number is from the control points and knots themselves (no mesh).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetCheck {
+    /// The net checked.
+    pub net: FaceNet,
+    /// The net's typical spacing: the median distance between neighbouring points.
+    pub spacing: f64,
+    /// The largest distance of a nearly coincident pair.
+    pub near_limit: f64,
+    /// The largest gap of a crease run.
+    pub crease_limit: f64,
+    /// The nearly coincident pairs, by index (not those of a crease run, nor points that are one
+    /// point).
+    pub near: Vec<NearPair>,
+    /// Whether more pairs nearly coincide than are listed.
+    pub near_truncated: bool,
+    /// The uneven crease runs.
+    pub creases: Vec<CreaseRun>,
+    pub knots: KnotCheck,
+}
+
 /// A kernel's control nets ([`crate::OpKind::ControlNets`]).
 pub trait ControlNets: Backend {
     /// The control net of the B-spline surface face `face` of `body` lies on (its index in the
@@ -131,6 +304,14 @@ pub trait ControlNets: Backend {
     /// [`NetRefused`]: no such face, a face not on a B-spline surface of its own, a net of more
     /// than `max_points` points, a body with no exact faces, a surface the kernel does not read.
     fn face_net(&self, body: &Self::Form, face: usize, max_points: usize) -> Result<FaceNet, NetRefused>;
+
+    /// The findings on the control net of the B-spline surface face `face` of `body` lies on:
+    /// nearly coincident control points, uneven crease runs, and the knots that can be removed
+    /// within `tolerance` (in the body's units) with the kernel's certified bound. Read-only.
+    ///
+    /// # Errors
+    /// As [`ControlNets::face_net`].
+    fn check_net(&self, body: &Self::Form, face: usize, max_points: usize, tolerance: f64) -> Result<NetCheck, NetRefused>;
 }
 
 #[cfg(test)]

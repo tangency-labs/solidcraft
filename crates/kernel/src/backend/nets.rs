@@ -1,7 +1,13 @@
 //! solidcore's control nets ([`ControlNets`]): `solidcore_ops::surface_cvs::face_surface_net` on
 //! the body's record, its answer copied into the interface's types.
 
-use solidcore_ops::surface_cvs::{FaceNet as OpsNet, NetRefusal, face_surface_net};
+use solidcore_ops::surface_cvs::{
+    CreaseRun as OpsRun, Direction, FaceNet as OpsNet, GapLawKind as OpsLawKind, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck,
+    NetRefusal, RemovedKnot as OpsRemoved, face_net_check, face_surface_net,
+};
+use solidcraft_kernel_api::nets::{
+    CreaseRun, GapLaw, GapLawKind, GapOutlier, KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, RemovedKnot, RunGap,
+};
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
 use super::Solidcore;
@@ -41,6 +47,84 @@ fn face_net(read: OpsNet) -> FaceNet {
     }
 }
 
+/// solidcore's crease run as the interface's.
+fn crease(r: OpsRun) -> CreaseRun {
+    CreaseRun {
+        direction: if r.direction == Direction::V { NetDirection::V } else { NetDirection::U },
+        lines: r.lines,
+        run: r.run,
+        gaps: r.gaps.into_iter().map(|g| RunGap { index: g.index, position: g.position, gap: g.gap }).collect(),
+        law: GapLaw {
+            kind: match r.law.kind {
+                OpsLawKind::Linear => GapLawKind::Linear,
+                OpsLawKind::Exponential => GapLawKind::Exponential,
+            },
+            a: r.law.a,
+            b: r.law.b,
+            rms: r.law.rms,
+        },
+        outliers: r
+            .outliers
+            .into_iter()
+            .map(|o| GapOutlier {
+                index: o.index,
+                point: [o.point.0, o.point.1],
+                gap: o.gap,
+                law_gap: o.law_gap,
+                off: o.off,
+                along: o.along,
+                across: o.across,
+                along_run: o.along_run,
+            })
+            .collect(),
+        turns: r.turns,
+        parameter: r.parameter,
+        multiplicity: r.multiplicity,
+        midpoint: [r.midpoint.x, r.midpoint.y, r.midpoint.z],
+    }
+}
+
+/// solidcore's knot check as the interface's.
+fn knots(k: OpsKnots) -> KnotCheck {
+    let removed = |v: Vec<OpsRemoved>| -> Vec<RemovedKnot> { v.into_iter().map(|r| RemovedKnot { value: r.value, times: r.times }).collect() };
+    match k {
+        OpsKnots::Removable { removed: [u, v], count, bound } => KnotCheck::Removable { removed: [removed(u), removed(v)], count, bound },
+        OpsKnots::NoneRemovable => KnotCheck::NoneRemovable,
+        OpsKnots::Skipped(why) => KnotCheck::Skipped(match why {
+            OpsSkip::Rational => KnotSkip::Rational,
+            OpsSkip::Unclamped => KnotSkip::Unclamped,
+            OpsSkip::Tolerance => KnotSkip::Tolerance,
+            OpsSkip::PastTolerance => KnotSkip::PastTolerance,
+            OpsSkip::Failed => KnotSkip::Failed,
+        }),
+    }
+}
+
+/// solidcore's net check as the interface's.
+fn net_check(c: OpsCheck) -> NetCheck {
+    let f = c.findings;
+    NetCheck {
+        net: face_net(c.net),
+        spacing: f.spacing,
+        near_limit: f.near_limit,
+        crease_limit: f.crease_limit,
+        near: f
+            .near
+            .into_iter()
+            .map(|p| NearPair {
+                a: [p.a.0, p.a.1],
+                b: [p.b.0, p.b.1],
+                distance: p.distance,
+                midpoint: [p.midpoint.x, p.midpoint.y, p.midpoint.z],
+                join_bound: p.join_bound,
+            })
+            .collect(),
+        near_truncated: f.near_truncated,
+        creases: f.creases.into_iter().map(crease).collect(),
+        knots: knots(c.knots),
+    }
+}
+
 impl ControlNets for Solidcore {
     fn face_net(&self, body: &Body, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
         if body.is_mesh() {
@@ -50,6 +134,15 @@ impl ControlNets for Solidcore {
         // reads as unreadable.
         let read = crate::guard("control net", || Ok(face_surface_net(body.record(), face, max_points))).map_err(|_| NetRefused::Unreadable)?;
         read.map(face_net).map_err(refused)
+    }
+
+    fn check_net(&self, body: &Body, face: usize, max_points: usize, tolerance: f64) -> Result<NetCheck, NetRefused> {
+        if body.is_mesh() {
+            return Err(NetRefused::NoRecord);
+        }
+        let read = crate::guard("control net check", || Ok(face_net_check(body.record(), face, max_points, tolerance)))
+            .map_err(|_| NetRefused::Unreadable)?;
+        read.map(net_check).map_err(refused)
     }
 }
 
@@ -71,5 +164,9 @@ mod tests {
         let points = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
         let mesh = crate::mesh_body(&points, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
         assert_eq!(Solidcore.face_net(&mesh, 0, MAX_NET_POINTS), Err(NetRefused::NoRecord));
+        // the check refuses as the read does
+        assert_eq!(Solidcore.check_net(&b, 0, MAX_NET_POINTS, 0.2), Err(NetRefused::NotSpline { kind: "plane" }));
+        assert_eq!(Solidcore.check_net(&b, 9, MAX_NET_POINTS, f64::NAN), Err(NetRefused::NoFace { face: 9, faces: 6 }));
+        assert_eq!(Solidcore.check_net(&mesh, 0, MAX_NET_POINTS, 0.2), Err(NetRefused::NoRecord));
     }
 }

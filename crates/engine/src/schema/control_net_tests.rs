@@ -1,7 +1,7 @@
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{ControlNet, ControlNetParams, InspectNetParams, InspectNetReply};
+use super::{ControlNet, ControlNetParams, InspectNetParams, InspectNetReply, NetCheckParams, NetCheckReply};
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -10,6 +10,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ControlNetParams>(), &["body", "face", "frame"]);
     assert_keys(input_schema_for::<InspectNetParams>(), &["add", "clear", "faces", "show"]);
+    assert_keys(input_schema_for::<NetCheckParams>(), &["body", "face", "preset", "tolerance_mm"]);
 }
 
 /// The contracts refuse what the handlers refuse, with the handlers' messages.
@@ -39,6 +40,14 @@ fn strict_keeps_todays_errors() {
         ("inspect.control_net", json!({"faces": [[0, 0, 0]], "show": {"points": 1}})),
         ("inspect.control_net", json!({"faces": [[0, 0, 0]], "add": "yes"})),
         ("inspect.control_net", json!({"clear": "yes"})),
+        ("inspect.control_net_check", json!({})),
+        ("inspect.control_net_check", json!({"face": "x"})),
+        ("inspect.control_net_check", json!({"face": [0, 0, 0], "preset": "fine"})),
+        ("inspect.control_net_check", json!({"face": [0, 0, 0], "preset": 1})),
+        ("inspect.control_net_check", json!({"face": [0, 0, 0], "tolerance_mm": 0})),
+        ("inspect.control_net_check", json!({"face": [0, 0, 0], "tolerance_mm": 101})),
+        ("inspect.control_net_check", json!({"face": [0, 0, 0], "tolerance_mm": "0.2"})),
+        ("inspect.control_net_check", json!({"face": [0, 0, 0], "body": ""})),
     ]);
 }
 
@@ -47,6 +56,7 @@ fn strict_keeps_todays_errors() {
 #[test]
 fn control_net_commands_reply_with_their_schemas() {
     let (read, shown) = (output_schema_for::<ControlNet>(), output_schema_for::<InspectNetReply>());
+    let checked = output_schema_for::<NetCheckReply>();
     let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
     let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let matches = |schema: &schemars::Schema, r: &Value, warned: bool| {
@@ -64,4 +74,14 @@ fn control_net_commands_reply_with_their_schemas() {
     matches(&shown, &run(&mut s, "inspect.control_net", json!({"faces": [[0, 0, 10]], "show": {"points": false}})), false);
     matches(&shown, &run(&mut s, "inspect.control_net", json!({"faces": [[0, 0, 10]], "ad": true})), true);
     matches(&shown, &run(&mut s, "inspect.control_net", json!({"clear": true})), false);
+    matches(&checked, &run(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10]})), false);
+    matches(&checked, &run(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10], "tolerance_mm": 0.1, "prest": 1})), true);
+    // a reply with findings: two control points 0.02 apart
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let slip = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 50], [10, 60], [10.02, 60], [30, 50]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"distance": 20, "curves": [slip], "body_name": "Slip"}));
+    let r = run(&mut s, "inspect.control_net_check", json!({"body": "Slip", "face": {"index": 0}}));
+    assert!(r["findings"].as_array().is_some_and(|f| !f.is_empty()), "{r}");
+    matches(&checked, &r, false);
 }

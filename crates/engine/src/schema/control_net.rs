@@ -355,6 +355,299 @@ pub enum InspectNetReply {
     Cleared(super::sketch_inspect::AnalysisCleared),
 }
 
+/// The version of `inspect.control_net_check`'s reply.
+pub const CHECK_VERSION: u32 = 1;
+
+/// The largest `tolerance_mm` taken.
+pub const MAX_TOLERANCE_MM: f64 = 100.0;
+
+pub(crate) const PRESET: &str = "`preset` must be \"print\" (0.2 mm) or \"machine\" (0.05 mm)";
+pub(crate) const TOLERANCE: &str = "`tolerance_mm` must be a number of mm above 0 and at most 100";
+pub(crate) const BOTH: &str = "give `preset` or `tolerance_mm`, not both";
+
+/// A named tolerance for the control net check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TolerancePreset {
+    /// 0.2 mm: what a 3D printer resolves.
+    Print,
+    /// 0.05 mm: what a machine tool resolves.
+    Machine,
+}
+
+impl TolerancePreset {
+    /// The preset's tolerance in mm.
+    pub const fn mm(self) -> f64 {
+        match self {
+            TolerancePreset::Print => 0.2,
+            TolerancePreset::Machine => 0.05,
+        }
+    }
+}
+
+/// `v` as a preset (null: none), as both the contract and the handler read it.
+pub(crate) fn net_preset(v: Option<&Value>) -> Option<Option<TolerancePreset>> {
+    match v {
+        None | Some(Value::Null) => Some(None),
+        Some(v) => match v.as_str()? {
+            "print" => Some(Some(TolerancePreset::Print)),
+            "machine" => Some(Some(TolerancePreset::Machine)),
+            _ => None,
+        },
+    }
+}
+
+fn preset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<TolerancePreset>, D::Error> {
+    let v = Value::deserialize(d)?;
+    net_preset(Some(&v)).ok_or_else(|| D::Error::custom(whole(PRESET)))
+}
+
+fn preset_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["print", "machine", null], "description": "print: 0.2 mm; machine: 0.05 mm. Default: print, unless tolerance_mm is given."})
+}
+
+/// `v` as a typed tolerance in mm (null: none), as both the contract and the handler read it.
+pub(crate) fn net_tolerance(v: Option<&Value>) -> Option<Option<f64>> {
+    match v {
+        None | Some(Value::Null) => Some(None),
+        Some(v) => v.as_f64().filter(|t| t.is_finite() && *t > 0.0 && *t <= MAX_TOLERANCE_MM).map(Some),
+    }
+}
+
+fn tolerance<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let v = Value::deserialize(d)?;
+    net_tolerance(Some(&v)).ok_or_else(|| D::Error::custom(whole(TOLERANCE)))
+}
+
+fn tolerance_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": MAX_TOLERANCE_MM})
+}
+
+/// The findings on a face's control net that hints are made from: nearly coincident control
+/// points, uneven creases and knots that can be removed within the tolerance. Read-only.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct NetCheckParams {
+    /// The body (needed with `{"index": k}`; else it narrows a point or a name to its faces).
+    #[serde(default, deserialize_with = "body")]
+    #[schemars(schema_with = "body_schema")]
+    pub body: Option<String>,
+    /// The face: a point [x,y,z] on it, `{"name": face name}` or `{"index": k}`.
+    pub face: NetFace,
+    /// The tolerance by name: `print` (0.2 mm, the default) or `machine` (0.05 mm).
+    #[serde(default, deserialize_with = "preset")]
+    #[schemars(schema_with = "preset_schema")]
+    pub preset: Option<TolerancePreset>,
+    /// A typed tolerance in mm, instead of `preset`.
+    #[serde(default, deserialize_with = "tolerance")]
+    #[schemars(schema_with = "tolerance_schema")]
+    pub tolerance_mm: Option<f64>,
+}
+
+/// The tolerance a check measured against.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct CheckTolerance {
+    /// The tolerance in mm.
+    pub mm: f64,
+    /// The preset it came from; null for a typed one.
+    pub preset: Option<TolerancePreset>,
+}
+
+/// The net a check read.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CheckedNet {
+    pub surface: NetSurface,
+    pub count: Uv<usize>,
+    pub degree: Uv<usize>,
+    /// Whether the face is less than its surface's whole natural box (the whole surface's net is
+    /// checked).
+    pub trimmed: bool,
+}
+
+/// The distances the check measured the net with.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CheckThresholds {
+    /// The median distance between neighbouring control points.
+    pub typical_spacing_mm: f64,
+    /// Two points this close or closer nearly coincide (a share of the typical spacing).
+    pub near_mm: f64,
+    /// Two neighbouring lines whose points are this close or closer run close (a crease).
+    pub crease_gap_mm: f64,
+}
+
+/// Two control points that nearly coincide.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NearFinding {
+    /// Stable while the net is unchanged: `near_coincident:i.j-k.l`.
+    pub id: String,
+    /// The two points, `[[i, j], [k, l]]` (u index, v index).
+    pub points: [[usize; 2]; 2],
+    pub distance_mm: f64,
+    /// Their midpoint, in the world frame.
+    pub at: [f64; 3],
+    /// How far the surface moves at most when the two are joined at their midpoint; null for a
+    /// rational surface.
+    pub join_moves_at_most_mm: Option<f64>,
+    /// Whether that stays within the tolerance; null for a rational surface.
+    pub within_tolerance: Option<bool>,
+}
+
+/// One gap of a crease run.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CreaseGap {
+    /// The index along the run.
+    pub index: usize,
+    /// The distance along the run from its start.
+    pub position_mm: f64,
+    pub gap_mm: f64,
+}
+
+/// The kind of a gap law.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LawKind {
+    /// gap = a + b·s.
+    Linear,
+    /// gap = a·e^(b·s).
+    Exponential,
+}
+
+/// The smooth law fitted to a run's gaps (outliers left out), `s` the position along the run.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CreaseLaw {
+    pub kind: LawKind,
+    /// The gap at the run's start.
+    pub a_mm: f64,
+    /// The slope (linear, mm per mm) or the rate (exponential, per mm).
+    pub b: f64,
+    /// The root mean square of the fitted gaps off the law.
+    pub rms_mm: f64,
+}
+
+/// A gap off its run's law.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CreaseOutlier {
+    pub index: usize,
+    /// The point of the two that is off its line's course, `[i, j]`: the one to move back.
+    pub point: [usize; 2],
+    pub gap_mm: f64,
+    /// The law's gap there.
+    pub law_gap_mm: f64,
+    /// How far the gap is off the law.
+    pub off_mm: f64,
+    /// The part along the run of the gap's difference from its neighbours'.
+    pub along_mm: f64,
+    /// The part across the run.
+    pub across_mm: f64,
+    /// Whether the point slipped along the run rather than across it.
+    pub along_run: bool,
+}
+
+/// Where a sharp crease knot would go.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CreaseKnot {
+    /// The parameter in the run's `direction`.
+    pub value: f64,
+    /// The multiplicity of a sharp crease (the degree that way).
+    pub multiplicity: usize,
+}
+
+/// Which index two neighbouring lines of the net differ in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LineDirection {
+    /// Two u indices (rows): the run goes along v.
+    U,
+    /// Two v indices (columns): the run goes along u.
+    V,
+}
+
+/// Two neighbouring lines of the net that nearly meet along a run, but unevenly: the gaps jump
+/// off a smooth law or change direction.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CreaseFinding {
+    /// Stable while the net is unchanged: `uneven_crease:u2-3:0-7` (direction, lines, run).
+    pub id: String,
+    pub direction: LineDirection,
+    /// The two lines' indices.
+    pub lines: [usize; 2],
+    /// The first and last index along the run.
+    pub run: [usize; 2],
+    pub gaps: Vec<CreaseGap>,
+    pub law: CreaseLaw,
+    pub outliers: Vec<CreaseOutlier>,
+    /// How often the gaps (outliers left out) turn from shrinking to growing or back.
+    pub turns: usize,
+    pub knot: CreaseKnot,
+    /// The midpoint of the run's middle gap, in the world frame.
+    pub at: [f64; 3],
+}
+
+/// A knot value removed, and how many times.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct KnotRemoved {
+    pub value: f64,
+    pub times: usize,
+}
+
+/// Knots the kernel can remove together while the surface stays within the tolerance.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct KnotsFinding {
+    /// Stable while the net is unchanged: `removable_knots`.
+    pub id: String,
+    /// The knots removed from each knot vector.
+    pub removed: Uv<Vec<KnotRemoved>>,
+    pub points_before: usize,
+    pub points_after: usize,
+    /// The control points along u and v after the removal.
+    pub count_after: Uv<usize>,
+    /// The kernel's certified bound of how far the surface moves anywhere.
+    pub bound_mm: f64,
+    pub tolerance_mm: f64,
+}
+
+/// One finding on a control net, by its `kind`.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NetFinding {
+    NearCoincident(NearFinding),
+    UnevenCrease(CreaseFinding),
+    RemovableKnots(KnotsFinding),
+}
+
+/// A check that was not run on this net, and why.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SkippedCheck {
+    /// `removable_knots`.
+    pub check: String,
+    /// `rational`, `unclamped`, `past_tolerance` or `failed`.
+    pub reason: String,
+}
+
+/// What `inspect.control_net_check` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NetCheckReply {
+    /// The reply's version ([`CHECK_VERSION`]).
+    pub version: u32,
+    /// The body, by name.
+    pub body: String,
+    /// The face's index in the body.
+    pub face: usize,
+    /// The face's name, when it has one.
+    pub face_name: Option<String>,
+    pub tolerance: CheckTolerance,
+    pub net: CheckedNet,
+    pub thresholds: CheckThresholds,
+    /// Every finding: nearly coincident points, then uneven creases, then removable knots.
+    pub findings: Vec<NetFinding>,
+    /// Whether more points nearly coincide than are listed.
+    pub near_truncated: bool,
+    pub skipped: Vec<SkippedCheck>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 #[cfg(test)]
 #[path = "control_net_tests.rs"]
 mod tests;
