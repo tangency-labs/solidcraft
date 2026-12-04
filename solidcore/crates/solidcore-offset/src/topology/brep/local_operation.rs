@@ -4965,4 +4965,77 @@ mod tests {
             );
         }
     }
+
+    /// solidcore#3472: the cone a face is moved onto is taken as its own cone moved along
+    /// its axis to the apex only where that moved cone lies on it over the face's whole
+    /// domain, on its own nappe. A cone of radii 4 and 2 over a height of 2 (semi-angle 45°)
+    /// moved 2.9 toward its axis passes its apex (`2 − 2.9 cos 45° < 0`): its offset is
+    /// that moved cone, and is taken. The same offset turned by 1e-4 about the line through
+    /// its apex along the face's seam direction is not that cone: a point of the face a
+    /// quarter turn from the seam, about 3 from the apex, lies about 3e-4 off it. At the
+    /// seam and half a turn from it the turn moves the cone along itself, so the points
+    /// there stay on it to about 1e-8, within the tolerance 1e-6, though the cone between
+    /// them does not.
+    #[test]
+    fn a_cone_turned_off_the_moved_cone_between_the_seam_and_its_opposite_is_not_taken() {
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let tolerance = 1e-6;
+        let own = Cone::create_canonical(&k, &Axis2Placement::IDENTITY, 4.0, 2.0, 2.0, false, false)
+            .unwrap();
+        let own = Surface::from(own);
+        let face_domain = own.natural_uv_domain_with_nurb(&k).unwrap();
+        let SurfaceKind::Cone(cone) = own.kind() else {
+            panic!("not a cone");
+        };
+        let offset = cone
+            .create_offset_surface(&k, -2.9, tolerance)
+            .unwrap()
+            .unwrap();
+        let apex = offset.apex(&k).unwrap().point;
+        let offset = Surface::from(offset);
+        assert!(
+            !face_domain.is_contained_by(&offset.natural_uv_domain_with_nurb(&k).unwrap(), EFF_ZERO),
+            "the offset passes its apex inside the face"
+        );
+        assert!(
+            moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance)
+                .unwrap()
+                .is_some(),
+            "the offset is the moved cone"
+        );
+        // the seam's direction from the axis, the line the offset is turned about
+        let seam = own.evaluate_point(&k, face_domain.evaluate(0.0, 0.5)).unwrap();
+        let along = Vec3::new(seam.x, seam.y, 0.0).unitize().unwrap();
+        let (sin, cos) = (1e-4_f64.sin(), 1e-4_f64.cos());
+        // a turn by 1e-4 about `along`, through the apex: `x ↦ apex + R (x − apex)`
+        let turn = |v: Vec3| {
+            along * along.dot(v) + (v - along * along.dot(v)) * cos + along.cross(v) * sin
+        };
+        let origin = apex - turn(apex - Point3::ZERO);
+        let placement = Axis2Placement::new(origin, turn(Vec3::X), turn(Vec3::Y));
+        let mut turned = offset.clone();
+        turned.transform(&k, &placement, None).unwrap();
+        let quarter = own.evaluate_point(&k, face_domain.evaluate(0.25, 0.5)).unwrap();
+        let moved = moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance)
+            .unwrap()
+            .unwrap();
+        let on_moved = moved.evaluate_point(&k, face_domain.evaluate(0.25, 0.5)).unwrap();
+        let foot = turned
+            .drop_point::<NoObject>(
+                &k,
+                on_moved,
+                &turned.natural_uv_domain_with_nurb(&k).unwrap(),
+                &DropPointOptions::default(),
+            )
+            .unwrap();
+        let off = on_moved.distance(turned.evaluate_point(&k, foot.result_uv).unwrap());
+        assert!(off > 100.0 * tolerance, "a quarter turn on: {off} at {quarter:?}");
+        assert!(
+            moved_cone_past_its_apex(&k, &own, &turned, &face_domain, tolerance)
+                .unwrap()
+                .is_none(),
+            "the turned cone is taken as the moved one, {off} off it a quarter turn on"
+        );
+    }
 }
