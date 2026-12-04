@@ -8,6 +8,7 @@ use solidcore_ops::bead::{
     Placed, Run, Size,
 };
 use solidcore_ops::boolean::union_all;
+use solidcore_ops::measure::PointClass;
 use solidcore_ops::{edge_faces_along, make_box, Body, Error, FitKind};
 
 /// The legs of every case.
@@ -705,6 +706,31 @@ fn a_weld_between_two_parts_turned_and_read_back_is_the_weld_in_place() {
             assert!(
                 (v - triangle * LENGTH).abs() <= 1e-5,
                 "{name} {size:?}: {v}"
+            );
+            // where it lies: the triangular prism in the web's foot, its corners at the joint and
+            // the two toes, a point inside the triangle inside, one past the hypotenuse outside
+            assert_eq!(bead.counts().unwrap(), [5, 9, 6], "{name} {size:?}");
+            let mut on = Vec::new();
+            for y in [0.0, LENGTH] {
+                on.extend([
+                    at([45.0, y, 10.0]),
+                    at([39.0, y, 10.0]),
+                    at([45.0, y, 16.0]),
+                ]);
+            }
+            for (p, got) in on.iter().zip(bead.classify_points(&on).unwrap()) {
+                assert_eq!(
+                    got.unwrap(),
+                    PointClass::OnBoundary,
+                    "{name} {size:?}: {p:?}"
+                );
+            }
+            let [inside, past] = [at([43.0, 50.0, 12.0]), at([40.0, 50.0, 15.0])];
+            let got = bead.classify_points(&[inside, past]).unwrap();
+            assert_eq!(
+                got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                [PointClass::Inside, PointClass::Outside],
+                "{name} {size:?}"
             );
         }
         // the line lifted off the base's top lies on the web's side only

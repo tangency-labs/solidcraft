@@ -245,8 +245,14 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
         let joint = i + 1;
         match *pick {
             FilletPick::Edge(p) => {
-                // the first part with an edge at the point
-                let found = parts.iter().enumerate().find_map(|(at, part)| bead::edges_at(part, &[p]).ok()?.first().map(|&edge| (at, edge)));
+                // the first part with an edge at the point; a lookup that fails is the call's error
+                let mut found = None;
+                for (at, part) in parts.iter().enumerate() {
+                    if let Some(edge) = bead::edge_near(part, p)? {
+                        found = Some((at, edge));
+                        break;
+                    }
+                }
                 let Some((at, edge)) = found else {
                     return Err(FilletRefusal::NoCorner { joint });
                 };
@@ -507,6 +513,24 @@ mod tests {
             assert!(got.notices.is_empty(), "{:?}", got.notices);
         }
         assert!(web.record() == &before.0 && base.record() == &before.1, "a part changed");
+    }
+
+    /// Between two parts, unequal legs run their first leg along the first face picked: legs 3 and 6
+    /// with the web's side picked first reach 3 up the web and 6 along the base (to x = 39, z = 13);
+    /// the picks the other way round, 6 up the web and 3 along the base (x = 42, z = 16).
+    #[test]
+    fn unequal_legs_between_two_parts_follow_the_face_picked_first() {
+        let (web, base) = web_and_base();
+        let (side, top) = ([45.0, 50.0, 30.0], [30.0, 50.0, 10.0]);
+        for (picks, reach) in [([side, top], [39.0, 13.0]), ([top, side], [42.0, 16.0])] {
+            let mut w = weld(&web, vec![FilletPick::Faces(picks)], FilletSize::Legs([3.0, 6.0]), FilletFace::Flat);
+            w.others = vec![&base];
+            let got = fillet_weld(&w).unwrap();
+            close(got.body.volume_at(1e-9).unwrap(), 0.5 * 3.0 * 6.0 * 100.0, "unequal legs");
+            let b = got.body.exact_bounds().unwrap();
+            assert!((b.min.x - reach[0]).abs() < 1e-6 && (b.max.z - reach[1]).abs() < 1e-6, "{picks:?}: {b:?}");
+            assert!((b.max.x - 45.0).abs() < 1e-6 && (b.min.z - 10.0).abs() < 1e-6, "{picks:?}: {b:?}");
+        }
     }
 
     /// Between two parts: a convex face past ISO 5817 level B builds with the notice, read at the

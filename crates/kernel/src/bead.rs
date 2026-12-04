@@ -36,6 +36,19 @@ pub fn edges_at(body: &Body, points: &[[f64; 3]]) -> Result<Vec<usize>> {
     guard(WHAT, || crate::blend_smlib::picked_edges(body, &picks).map(|(edges, _)| edges))
 }
 
+/// The edge of `body` at `point`, picked as [`edges_at`] picks it, or `None` where no edge is
+/// near the point: for a caller looking a point up on several parts.
+///
+/// # Errors
+/// A mesh body, the kernel's other failures (only a pick near no edge is `None`).
+pub fn edge_near(body: &Body, point: [f64; 3]) -> Result<Option<usize>> {
+    match edges_at(body, &[point]) {
+        Ok(edges) => Ok(edges.first().copied()),
+        Err(KernelError::Invalid(m)) if m.starts_with(crate::blend_smlib::NO_EDGE_NEAR) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The inside corners a bead can lie in at record edge `edge` of `body`, as pairs of record
 /// face indices in the record's face order, the corners in the order of their first face: one
 /// on an edge between two faces in an inside corner, none on an outside or tangent edge, one each
