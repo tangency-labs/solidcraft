@@ -226,22 +226,94 @@ fn main() -> Result<(), Box<dyn Error>> {
         rejected.to_string().contains("at most 104 body bindings"),
         "{rejected:?}"
     );
+    const FINAL_MAX: usize = 1_250_000;
+    let mut high_res = r.clone();
+    high_res.width = 7680;
+    high_res.height = 4320;
+    let high_opts = JobOptions {
+        supersampling: 2,
+        ..opts
+    };
+    let mut dense = fixture(FINAL_MAX);
+    let count = match host.admit(&dense, &high_res, high_opts) {
+        Ok(_) => FINAL_MAX,
+        Err(e)
+            if e.to_string()
+                .contains("exceed the device binding envelope:") =>
+        {
+            println!("Portable adapter correctly refused high-tier geometry: {e}");
+            dense = fixture(800_000);
+            800_000
+        }
+        Err(e) => return Err(e.into()),
+    };
     let upper = host.prepare_submission(
-        fixture(750_000),
-        r.clone(),
-        opts,
+        dense.clone(),
+        high_res.clone(),
+        high_opts,
         None,
         CancelToken::default(),
     )?;
-    assert_eq!(upper.admission().triangles, 750_000);
+    let high = upper.admission();
+    assert_eq!(high.triangles, count as u64);
     drop(upper);
+    let (dense_request, dense_options) = if std::env::var_os("PENUMBRA_CAPACITY_8K").is_some() {
+        (high_res, high_opts)
+    } else if std::env::var_os("PENUMBRA_CAPACITY_4K").is_some() {
+        (
+            ImageRequest {
+                width: 3840,
+                height: 2160,
+                ..r.clone()
+            },
+            opts,
+        )
+    } else {
+        (r.clone(), opts)
+    };
+    let dense_render = host.prepare_submission(
+        dense,
+        dense_request,
+        dense_options,
+        None,
+        CancelToken::default(),
+    )?;
+    let j = host.submit_prepared(
+        JobId {
+            session: 2604,
+            serial: 3,
+            generation: 1,
+        },
+        1,
+        dense_render,
+    )?;
+    let st = j.wait_timeout(Duration::from_secs(240))?;
+    assert_eq!(st.progress.phase, Phase::Completed, "{st:?}");
+    let frame = j.frame()?.ok_or("missing dense frame")?;
+    fs::write(output.join("dense.png"), frame.png())?;
+    fs::write(
+        output.join("dense.exr"),
+        frame.linear_exr().ok_or("missing dense EXR")?,
+    )?;
+    drop(frame);
+    drop(j);
     let over = host
-        .prepare_submission(fixture(750_002), r, opts, None, CancelToken::default())
+        .prepare_submission(
+            fixture(FINAL_MAX + 2),
+            r,
+            opts,
+            None,
+            CancelToken::default(),
+        )
         .err()
         .ok_or("tiled geometry ceiling disappeared")?;
     assert!(
-        over.to_string().contains("750002 triangles > 750000"),
+        over.to_string().contains("1250002 triangles > 1250000"),
         "{over:?}"
+    );
+    println!(
+        "8K 2x preflight: {} triangles; {} B planned work",
+        high.triangles, high.estimated_total_bytes
     );
     println!("exact instance count {BODIES}; geometry {}", a.triangles);
     println!("peak admitted work bytes: {}", a.estimated_total_bytes);
