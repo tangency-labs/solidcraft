@@ -13,6 +13,7 @@ use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::SheetObject;
 use solidcraft_engine::geom::cell::Projection;
 use solidcraft_engine::geom::paper::ObjectKind;
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
