@@ -1,7 +1,8 @@
 //! The band's room through ops (SolidCraft's taper cases): a wedge whose top face closes to a
 //! point, from either end; the kernel's refusals as [`Error`]s; a radius law wider than its
 //! band's room built over the face's far edge, and one whose balls fold refused, alike by each
-//! variable-round call.
+//! variable-round call; rounds on a slot's walls in a revolved body refused where they would run
+//! off the wall (#18506).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -311,4 +312,89 @@ fn a_round_whose_end_rail_stops_short_of_its_face_is_refused_by_size() {
             assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
         }
     }
+}
+
+/// #18506's design, the body as the app hands it to the kernel (`tests/data`): a body revolved
+/// about z from an arc through (0, 0), (t, 12.5) and (0, 25) in xz (t = 13.312991699359163),
+/// so its circle is centred at (m, 12.5) with m = (t^2 - 12.5^2) / (2 t) and radius R = t - m,
+/// with a slot |x| <= 7, z <= 4.5 cut through it along y. The rounds are on the three edges
+/// where the slot's walls meet the revolved face: the x = -7 wall's in one piece, the x = 7
+/// wall's in two halves (split at the revolve's seam). In the section y = 0, square to the
+/// edges, the ball of radius r touches the wall x = 7 and the circle from inside: its centre
+/// (7 + r, zc) with (7 + r - m)^2 + (zc - 12.5)^2 = (R - r)^2, and its contact on the wall at
+/// height zc. That contact reaches the slot's ceiling z = 4.5 at
+/// r = (R^2 - 8^2 - (7 - m)^2) / (2 (R + 7 - m)) = (43.25 + 14 m) / (2 (R + 7 - m)) = 1.44861369;
+/// zc is 4.4799 at r = 1.44, 4.5032 at 1.45 and 5.9169 at 2 (the report's size).
+/// A round of 1.44 builds. One of 1.45 or 2 would run off the wall over the ceiling all along
+/// the edge: it is refused as too large, naming the largest size that builds, that limit less
+/// the kernel's fit margin (a thousand of the edge's tolerance, 1e-5: 0.01), with the body
+/// untouched, and a round of that size builds. Before, the one-piece edge's trace found no point to start from
+/// (status 1001), its ends' sections both off the wall.
+#[test]
+fn rounds_on_a_slots_walls_in_a_revolved_body_stop_at_its_ceiling() {
+    all_fixes();
+    let load = || {
+        Body::from_smb(
+            include_bytes!("data/issue_18506_slot_in_revolved_body_from_the_app.smb").to_vec(),
+            false,
+        )
+        .unwrap()
+    };
+    let t: f64 = 13.312_991_699_359_163;
+    let m = (t * t - 12.5 * 12.5) / (2.0 * t);
+    let big_r = t - m;
+    let limit = (43.25 + 14.0 * m) / (2.0 * (big_r + 7.0 - m));
+    assert!((limit - 1.448_613_690_711_697).abs() < 1e-12, "{limit}");
+    // the three edges at points on them: the x = -7 wall's at y = 0, the x = 7 wall's halves
+    // at y = -+4.13
+    let picks = [
+        [-7.0, 0.0, 1.624_141_863_614_358_5],
+        [7.0, -4.129_249_983_479_100_5, 2.350_600_328_901_952],
+        [7.0, 4.129_249_983_479_099, 2.350_600_328_901_951],
+    ];
+    let round = |b: &Body, picked: &[[f64; 3]], r: f64| {
+        let edges = pick::edges(b, picked, 1e-3).unwrap().unwrap();
+        assert_eq!(edges.len(), picked.len(), "r {r}");
+        blend_with(
+            b,
+            Blend::Round,
+            &edges,
+            &vec![r; edges.len()],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+    };
+    let builds = |picked: &[[f64; 3]], r: f64| {
+        let b = load();
+        let before = b.volume(1e-12).unwrap();
+        round(&b, picked, r).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+        assert!(b.volume(1e-12).unwrap() < before, "r {r}");
+    };
+    builds(&picks, 1.44);
+    let mut named = Vec::new();
+    // the three edges, and the one-piece edge alone at the report's size
+    for (picked, r) in [(&picks[..], 1.45), (&picks[..], 2.0), (&picks[..1], 2.0)] {
+        let b = load();
+        let before = b.volume(1e-12).unwrap();
+        let size = match round(&b, picked, r) {
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                why: Some(RoomReason::RailLeavesFace),
+                ..
+            }) => size,
+            other => panic!("r {r}: not the sized refusal: {other:?}"),
+        };
+        assert!((size - (limit - 0.01)).abs() < 1e-9, "r {r}: {size}");
+        assert_eq!(
+            b.volume(1e-12).unwrap().to_bits(),
+            before.to_bits(),
+            "r {r}"
+        );
+        named.push(size);
+    }
+    builds(&picks, named[0]);
 }
