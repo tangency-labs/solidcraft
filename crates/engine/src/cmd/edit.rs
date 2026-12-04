@@ -2226,7 +2226,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
-    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref"), sets_path(set, "extent.from_ref")]);
+    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref") || sets_path(set, "to_ref"), sets_path(set, "extent.from_ref")]);
     let copy_sources = super::features::copy_sources_of(&nf.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
         super::features::copy_sources_of(&f.kind)
@@ -3586,19 +3586,27 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
     param_names
 }
 
-/// An extrude's To and From references (#8527) through an edit. The Extrude dialog reopens a
-/// reference as the point stored with it and sends that point back unchanged: the same point
-/// keeps the reference, so the extrude still follows it. Another point replaces it. An edit that
-/// gives a reference itself, or clears it, says what it is: `given` holds that for To and From.
+/// An extrude's To and From references, and a hole's To reference (#8527), through an edit. The
+/// Extrude and Hole dialogs reopen a reference as the point stored with it and send that point
+/// back unchanged: the same point keeps the reference, so the feature still follows it. Another
+/// point replaces it. An edit that gives a reference itself, or clears it, says what it is:
+/// `given` holds that for To and From.
 fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 2]) {
-    let (FeatureKind::Extrude { extent: a, .. }, FeatureKind::Extrude { extent: b, .. }) = (&old.kind, &mut new.kind) else { return };
     let same =
         |x: Option<solidcraft_doc::FacePick>, y: Option<solidcraft_doc::FacePick>| matches!((x, y), (Some(x), Some(y)) if x.0.dist(y.0) < 1e-6);
-    if !given[0] {
-        b.to_ref = if same(a.to, b.to) { a.to_ref.clone() } else { None };
-    }
-    if !given[1] {
-        b.from_ref = if same(a.from, b.from) { a.from_ref.clone() } else { None };
+    match (&old.kind, &mut new.kind) {
+        (FeatureKind::Extrude { extent: a, .. }, FeatureKind::Extrude { extent: b, .. }) => {
+            if !given[0] {
+                b.to_ref = if same(a.to, b.to) { a.to_ref.clone() } else { None };
+            }
+            if !given[1] {
+                b.from_ref = if same(a.from, b.from) { a.from_ref.clone() } else { None };
+            }
+        }
+        (FeatureKind::Hole { to: a, to_ref: was, .. }, FeatureKind::Hole { to: b, to_ref: is, .. }) if !given[0] => {
+            *is = if same(*a, *b) { was.clone() } else { None };
+        }
+        _ => {}
     }
 }
 
@@ -4256,6 +4264,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given = match &new.kind {
         FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some()],
+        FeatureKind::Hole { to_ref, .. } => [to_ref.is_some(), false],
         _ => [false; 2],
     };
     keep_object_refs(&old, &mut new, given);

@@ -1689,6 +1689,10 @@ pub enum FeatureKind {
         /// To Object: drill down to the face (or point) here instead of `depth`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<FacePick>,
+        /// To Object on a construction plane or point (#8527), found again on each evaluation so
+        /// the hole follows it; `to` then holds a point on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_ref: Option<ObjectRef>,
         /// Up to two straight edges of the face (#37): the hole's centre sits at each one's
         /// distance from its edge, measured in the face's plane, and follows the edges when the
         /// part changes. `position` keeps where it was placed.

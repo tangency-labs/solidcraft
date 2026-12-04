@@ -541,6 +541,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             modeled: _,
             ease_out: _,
             to,
+            to_ref: _,
             references,
             old_surface_start: _,
             mirror_outward: _,

@@ -13931,10 +13931,36 @@ fn sketch_plane_follows_face(doc: &Document, sketch: u64) -> bool {
     }
 }
 
+/// Where a hole's To Object is ([`hole_depth_to`]): its stored point, or the construction plane
+/// or point it follows, found again in the hole's component (#8527).
+pub(crate) fn hole_to_at(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<crate::construct::ObjectAt>> {
+    let FeatureKind::Hole { to, to_ref, .. } = &f.kind else { return Ok(None) };
+    Ok(match (to_ref, to) {
+        (Some(r), _) => Some(crate::construct::object_at(&crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component }, r)?),
+        (None, Some(p)) => Some(crate::construct::ObjectAt::Point(Vec3::from(*p))),
+        (None, None) => None,
+    })
+}
+
 /// A hole's depth: down to the To Object (where the hole's axis meets the face there, else the
-/// point's depth along the axis), else as given.
-pub(crate) fn hole_depth_to(st: &ModelState, at: &Vec3, dir: Vec3, to: &Option<Vec3>, depth: &Option<crate::Expr>) -> Result<Option<crate::Expr>> {
-    let Some(t) = to else { return Ok(depth.clone()) };
+/// point's depth along the axis, or where the axis meets a plane), else as given.
+pub(crate) fn hole_depth_to(
+    st: &ModelState,
+    at: &Vec3,
+    dir: Vec3,
+    to: Option<&crate::construct::ObjectAt>,
+    depth: &Option<crate::Expr>,
+) -> Result<Option<crate::Expr>> {
+    let t = match to {
+        None => return Ok(depth.clone()),
+        Some(crate::construct::ObjectAt::Point(t)) => t,
+        Some(crate::construct::ObjectAt::Plane(plane)) => {
+            let axis = Plane::from_normal(*at, dir).ok_or_else(|| DocError::Invalid("the hole's direction is not valid".into()))?;
+            let d = level_on(&axis, *at, plane)
+                .map_err(|_| DocError::Invalid("the plane runs along the hole, so it gives no end; pick a plane across the hole".into()))?;
+            return hole_depth_ahead(d);
+        }
+    };
     let mut d = (*t - *at).dot(dir);
     // The face at the To point, met along the axis.
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
@@ -13946,6 +13972,26 @@ pub(crate) fn hole_depth_to(st: &ModelState, at: &Vec3, dir: Vec3, to: &Option<V
         }
         break;
     }
+    hole_depth_ahead(d)
+}
+
+/// A hole copy's To Object: moved as the copy is, by `carried` (a body transfer) and then `m`.
+fn moved_object(at: &crate::construct::ObjectAt, m: &crate::Mat, carried: Option<&crate::Mat>) -> Result<crate::construct::ObjectAt> {
+    use crate::construct::ObjectAt;
+    Ok(match at {
+        ObjectAt::Point(p) => ObjectAt::Point(crate::apply_point(m, carried.map_or(*p, |c| crate::apply_point(c, *p)))),
+        ObjectAt::Plane(plane) => {
+            let plane = match carried {
+                Some(c) => placed_plane(c, plane)?,
+                None => *plane,
+            };
+            ObjectAt::Plane(placed_plane(m, &plane)?)
+        }
+    })
+}
+
+/// A To Object depth `d` along the hole: refused unless it lies ahead of the hole.
+fn hole_depth_ahead(d: f64) -> Result<Option<crate::Expr>> {
     if !(d > 1e-6) {
         return Err(DocError::Invalid("the hole's To object is not ahead of the hole".into()));
     }
@@ -14255,13 +14301,14 @@ fn hole_feature_tools(
     // The bodies the hole cuts: the only ones a far-side seat can come out of (#17908).
     let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
     let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
+    let to_at = hole_to_at(doc, vals, st, f)?;
     let mut tools = Vec::new();
     for (i, spot) in spots.into_iter().enumerate() {
         let shift = shifts.get(i).copied().unwrap_or(0.0);
         if bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| matches!(b.body.classify_point(spot.at), Ok(kernel::PointClass::OnBoundary))) {
             return Err(DocError::Invalid("the hole's position is already on a face. Omit from_position".into()));
         }
-        let depth = hole_depth_to(st, &spot.at, dir, &to.map(Vec3::from), depth)?;
+        let depth = hole_depth_to(st, &spot.at, dir, to_at.as_ref(), depth)?;
         let depth = match (depth, to.is_none()) {
             (Some(d), true) => Some(hole_depth_shifted(vals, &d, shift, "depth")?),
             (d, _) => d,
@@ -21714,7 +21761,7 @@ fn replay_planned(
         let mut reaches: Vec<Vec<f64>> = Vec::new();
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
-        if let FeatureKind::Hole { diameter, depth, hole, to, measure_from, far, .. } = &src.kind {
+        if let FeatureKind::Hole { diameter, depth, hole, measure_from, far, .. } = &src.kind {
             let from_position = *measure_from == crate::HoleMeasure::Position;
             let diameter = hole_diameter(doc, vals, src, diameter)?;
             // A hole is drilled again at each copy of its spot (found on the surface there), so
@@ -21752,6 +21799,7 @@ fn replay_planned(
             let prefixes: Vec<_> = spots.iter().map(|spot| spot.point.map(hole_point_role)).collect();
             let shown = if inputs.named_from.is_some() { targets_as_shown(st, src, targets)? } else { from };
             let st: &ModelState = &shown;
+            let to_at = hole_to_at(doc, vals, st, src)?;
             let mesh_scope = hole_mesh_scope(st, if targets.is_empty() { hole_drill_scope(f) } else { targets });
             // The bodies the copies cut: the only ones a far-side seat can come out of (#17908).
             let cut: Vec<String> = if targets.is_empty() { hole_targets(st, src).iter().map(|b| b.name.clone()).collect() } else { targets.to_vec() };
@@ -21841,8 +21889,8 @@ fn replay_planned(
                         probe_boxes.push(Some(seg.inflated(extra_tol + 1e-6)));
                     }
                     on.push((at, d));
-                    let to = to.map(|t| crate::apply_point(m, carried_to.as_ref().map_or(t.0, |c| crate::apply_point(c, t.0))));
-                    let depth = hole_depth_to(st, &at, d, &to, depth)?;
+                    let to = to_at.as_ref().map(|t| moved_object(t, m, carried_to.as_ref())).transpose()?;
+                    let depth = hole_depth_to(st, &at, d, to.as_ref(), depth)?;
                     let shift = if from_position { hole_axis_shift(moved_spot, at, d) } else { 0.0 };
                     let depth = match (depth, to.is_none()) {
                         (Some(e), true) => Some(hole_depth_shifted(vals, &e, shift, "depth")?),
@@ -25100,12 +25148,13 @@ fn eval_feature_kind(
             }
             // How deep each hole goes (through all: as far as the wall goes), read before the cut:
             // the pieces of a wall the thread runs along lie within it.
+            let to_at = hole_to_at(doc, vals, st, f)?;
             let reaches: Vec<f64> = if thread.is_some() {
                 let shifts = hole_measure_shifts(vals, st, f, &spots, dir)?;
                 spots
                     .iter()
                     .enumerate()
-                    .map(|(i, spot)| match hole_depth_to(st, &spot.at, dir, &to.map(Vec3::from), depth)? {
+                    .map(|(i, spot)| match hole_depth_to(st, &spot.at, dir, to_at.as_ref(), depth)? {
                         Some(e) => {
                             let shift = if to.is_none() { shifts.get(i).copied().unwrap_or(0.0) } else { 0.0 };
                             val(vals, &hole_depth_shifted(vals, &e, shift, "depth")?, Kind::Length)

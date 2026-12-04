@@ -11568,6 +11568,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             modeled,
             ease_out,
             to,
+            // Shown as its point; sent back unchanged, the edit keeps it (`timeline.redefine`, #8527).
+            to_ref: _,
             references,
             from_position,
             position_in_component,
