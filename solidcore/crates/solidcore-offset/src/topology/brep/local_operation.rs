@@ -2577,18 +2577,21 @@ fn net_moved_translation(
 ///
 /// `None`, and the cone used as it came, unless both are cones with apexes (not cylinders)
 /// without a procedural definition, the face's domain is inside `own`'s and not inside
-/// `new`'s, and the moved cone holds the face's domain and, over all of it, lies within
-/// `tolerance` of `new`'s cone, on its own nappe, more than `tolerance` in radius from its
-/// apex. That is proved on the moved cone's net cut to the face's domain, nothing sampled
-/// (solidcore#3472): its distance from `new`'s cone by [`implicit::off_surface_bound`] (the
-/// cone's equation in Bernstein form on the cut), and `new`'s radius `r + t s` over it by
+/// `new`'s, and the moved cone holds the face's domain and, over all of it, is `own`'s NURB
+/// moved by the shift at each parameter and lies within `tolerance` of `new`'s cone, on its own
+/// nappe, more than `tolerance` in radius from its apex. That is proved, nothing sampled
+/// (solidcore#3472): the moved cone against `own` at the same parameters by
+/// [`Cone::moved_parameter_gap`] (on the two NURBs, over `own`'s whole domain: the moved cone
+/// is built as a full turn, so on a cone that sweeps less, starts at another angle or was
+/// trimmed each parameter lands at another angle and it is not taken); its distance from
+/// `new`'s cone by [`implicit::off_surface_bound`] (the cone's equation in Bernstein form
+/// on its net cut to the face's domain), and `new`'s radius `r + t s` over that cut by
 /// [`implicit::cone_radius_floor`] (linear in the height, the cut in its control points'
-/// hull). That the moved cone is `own` moved by the shift at each of the face's parameters
-/// is its construction's, not a property of `new`: [`Cone::moved_along_axis_to_apex`] gives
-/// none where the reparameterisation that keeps them failed.
+/// hull).
 ///
 /// [`Cone::create_offset_surface`]: crate::surface::cone::Cone::create_offset_surface
 /// [`Cone::moved_along_axis_to_apex`]: crate::surface::cone::Cone::moved_along_axis_to_apex
+/// [`Cone::moved_parameter_gap`]: crate::surface::cone::Cone::moved_parameter_gap
 ///
 /// # Errors
 ///
@@ -2635,6 +2638,13 @@ fn moved_cone_past_its_apex(
     let Some(moved) = own_cone.moved_along_axis_to_apex(k, shift)? else {
         return Ok(None);
     };
+    // each of `own`'s parameters keeps its point, moved by the shift
+    if !own_cone
+        .moved_parameter_gap(&moved, shift)
+        .is_some_and(|gap| gap <= tolerance)
+    {
+        return Ok(None);
+    }
     let moved = Surface::from(moved);
     if !face_domain.is_contained_by(&moved.natural_uv_domain_with_nurb(k)?, EFF_ZERO) {
         return Ok(None);
