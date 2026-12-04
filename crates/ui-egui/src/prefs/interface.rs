@@ -9,15 +9,6 @@ use crate::ui_kit::prefs_appearance_themes::ThemeAction;
 /// followed theme file, fonts and file dialogs through its hooks.
 pub(super) fn appearance(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::prefs_appearance_page::appearance_page(ui, app);
-    ui_kit::settings_section(ui, "history", tr!(app, "ui.history_title"), |ui| {
-        layout_check(
-            ui,
-            tr!(app, "prefs.history_fixed_scrollbar"),
-            tr!(app, "prefs.history_fixed_scrollbar_help"),
-            &mut app.preferences.history_fixed_scrollbar,
-            "history_fixed_scrollbar",
-        );
-    });
 }
 
 /// The Appearance page's shared settings are the kit's ([`AppearanceSettings`]): SolidCraft keeps
