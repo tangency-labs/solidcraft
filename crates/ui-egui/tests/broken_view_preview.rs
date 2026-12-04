@@ -26,6 +26,7 @@ fn render_saved_broken_view_on_sheet() {
     }
     solidcraft_ui_egui::workspace::enter(&mut h.app, "drawing").unwrap();
     h.app.run("drawing.create", json!({})).unwrap();
+    h.app.ui.tab = "DRAWING LAYOUT".into();
     let result = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"front","scale":"1:1","position_mm":[210,145]})).unwrap();
     let view = &result["view"];
     h.app.run("drawing.dimension.add", json!({"view":view,"kind":{"linear":{"a":[0,0,0],"b":[200,0,0],"direction":"horizontal"}}})).unwrap();

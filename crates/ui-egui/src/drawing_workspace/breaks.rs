@@ -7,6 +7,7 @@ use serde_json::json;
 use solidcraft_engine::doc::drawing::view::ViewBreaks;
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::{self, SheetView, Status};
+use solidcraft_engine::geom::Vec2Geom as _;
 use solidcraft_engine::geom::drawing_break::Band;
 use solidcraft_engine::geom::paper::ObjectKind;
 use solidcraft_kernel::api::record::Vec2;
@@ -114,9 +115,10 @@ impl Draft {
 }
 
 fn same_axis(a: [f64; 2], b: [f64; 2]) -> bool {
-    let an = a[0].hypot(a[1]);
-    let bn = b[0].hypot(b[1]);
-    an.is_finite() && bn.is_finite() && an > 0.0 && bn > 0.0 && (a[0] / an - b[0] / bn).abs() <= 1e-12 && (a[1] / an - b[1] / bn).abs() <= 1e-12
+    let (Some(a), Some(b)) = (Vec2::new(a[0], a[1]).normalized(), Vec2::new(b[0], b[1]).normalized()) else {
+        return false;
+    };
+    (a.x - b.x).abs() <= 1e-12 && (a.y - b.y).abs() <= 1e-12
 }
 
 pub(super) fn start(app: &mut SolveApp) {
@@ -152,8 +154,13 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         .copied()
         .filter(|object| {
             object.kind == ObjectKind::View
-                && !scene.stale.contains(&object.object)
-                && scene.views.iter().any(|view| view.view == object.object && matches!(view.status, Status::Drawn))
+                && scene.stale.binary_search(&object.object).is_err()
+                && scene
+                    .views
+                    .binary_search_by_key(&object.object, |view| view.view)
+                    .ok()
+                    .and_then(|index| scene.views.get(index))
+                    .is_some_and(|view| matches!(view.status, Status::Drawn))
         })
         .collect();
     if let Some(first) = draft.first

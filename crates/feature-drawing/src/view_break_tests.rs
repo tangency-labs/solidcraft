@@ -51,6 +51,19 @@ fn clipped_edges_and_their_markers_share_paper_gap_and_height() {
 }
 
 #[test]
+fn disjoint_rails_never_get_a_marker_across_empty_paper() {
+    let (frame, map) = (frame(), map());
+    let mut parts = Vec::new();
+    for y in [0.0, 10.0, 40.0, 50.0] {
+        let a = frame.paper_map().apply(Vec2::new(0.0, y));
+        let b = frame.paper_map().apply(Vec2::new(200.0, y));
+        parts.extend(line(&frame, &map, a, b).unwrap());
+    }
+    let why = end_markers(&frame, &map, &parts).unwrap_err();
+    assert!(why.to_string().contains("more than two profile boundaries"), "{why}");
+}
+
+#[test]
 fn pending_markers_clip_in_the_original_plane_before_shortening() {
     let (frame, map) = (frame(), map());
     let bounds = Aabb2 { min: Vec2::ZERO, max: Vec2::new(200.0, 20.0) };

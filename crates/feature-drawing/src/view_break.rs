@@ -105,19 +105,23 @@ pub fn end_markers(frame: &ViewFrame, map: &BreakMap, parts: &[[Vec2; 2]]) -> Re
     let mut markers = Vec::new();
     for gap in map.paper_gaps() {
         for coordinate in gap {
-            let mut low = f64::INFINITY;
-            let mut high = f64::NEG_INFINITY;
+            let mut crossings = Vec::<f64>::with_capacity(2);
             for p in parts.iter().flatten() {
                 let local = *p - by;
                 if (local.dot(normal) - coordinate).abs() <= 1e-7 {
                     let along = local.dot(tangent);
-                    low = low.min(along);
-                    high = high.max(along);
+                    if crossings.iter().all(|other| (along - other).abs() > 1e-9) {
+                        if crossings.len() == 2 {
+                            return Err(refused("not supported yet: a break line crosses more than two profile boundaries"));
+                        }
+                        crossings.push(along);
+                    }
                 }
             }
-            if !low.is_finite() || !high.is_finite() || high - low <= 1e-9 {
+            let &[a, b] = crossings.as_slice() else {
                 return Err(refused("each break line must cross the view's retained profile"));
-            }
+            };
+            let (low, high) = (a.min(b), a.max(b));
             markers.push([normal * coordinate + tangent * low + by, normal * coordinate + tangent * high + by]);
         }
     }
