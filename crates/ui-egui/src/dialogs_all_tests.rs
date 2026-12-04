@@ -2693,7 +2693,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
         format!("Face {index}")
     };
     for expanded in [false, true] {
-        let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = h.ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut outcome = PickOutcome::default();
             let pick = GeometryPick {
                 label: "Faces",
@@ -2709,6 +2709,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
+        output.textures_delta.clear();
         if expanded {
             assert!((1..=16).contains(&calls.get()), "{} labels resolved for {count} picks", calls.get());
         } else {
