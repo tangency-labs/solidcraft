@@ -29,6 +29,7 @@ solidcraft-feature-drawing = { path = "crates/feature-drawing" }
 solidcraft-feature-holes = { path = "crates/feature-holes" }
 solidcraft-feature-frames = { path = "crates/feature-frames" }
 solidcraft-feature-route = { path = "crates/feature-route" }
+solidcraft-feature-arrange = { path = "crates/feature-arrange" }
 solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid" }
 solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit" }
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication" }
@@ -313,6 +314,8 @@ opt-level = 3
 [profile.web-release.package.solidcraft-feature-sheet-metal]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-cam]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-arrange]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-cell-grid]
 opt-level = 3

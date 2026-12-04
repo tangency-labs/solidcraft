@@ -35,7 +35,7 @@
 )]
 
 pub mod body;
-pub(crate) mod curve;
+pub mod curve;
 mod silhouette;
 mod spline;
 pub(crate) mod surface;

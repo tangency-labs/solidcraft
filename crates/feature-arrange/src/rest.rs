@@ -12,12 +12,12 @@
 //! Moved from SolidCraft's `crates/geom/src/rest.rs` onto the kernel's own body ([`Body`]): the
 //! hidden-line body's faces and curves, with the side its shell uses each face on.
 
-use crate::arrange::Shape2;
-use crate::eval::Surface;
-use crate::hlr::body::{Brep, Loop};
-use crate::hlr::curve::C3;
-use crate::math::det;
-use crate::math::{Vec2, Vec3};
+use crate::Shape2;
+use solidcore::eval::Surface;
+use solidcore::hlr::body::{Brep, Loop};
+use solidcore::hlr::curve::C3;
+use solidcore::math::det;
+use solidcore::math::{Vec2, Vec3};
 
 /// A body as its flat sides are read from it: its faces and curves, and whether its shell uses
 /// each face along the face's natural normal (`true` where missing).
@@ -82,32 +82,18 @@ pub fn side_at(body: Body<'_>, at: Vec3, tol: f64) -> Option<FlatSide> {
             continue;
         };
         let natural = if signed > 0.0 { axis } else { axis * -1.0 };
-        let normal = if body.forward.get(i).copied().unwrap_or(true) {
-            natural
-        } else {
-            natural * -1.0
-        };
+        let normal = if body.forward.get(i).copied().unwrap_or(true) { natural } else { natural * -1.0 };
         let offset = normal.dot(o);
         let same = 1e-6 * size(body).max(1.0);
-        return all_sides(body)
-            .into_iter()
-            .find(|f| f.normal.dot(normal) > 1.0 - 1e-12 && (f.offset - offset).abs() <= same);
+        return all_sides(body).into_iter().find(|f| f.normal.dot(normal) > 1.0 - 1e-12 && (f.offset - offset).abs() <= same);
     }
     None
 }
 
 fn plane_of(surface: &Surface) -> Option<(Vec3, Vec3, Vec3)> {
     match surface {
-        Surface::Plane {
-            origin,
-            u_axis,
-            v_axis,
-        } => Some((v3(*origin), v3(*u_axis), v3(*v_axis))),
-        Surface::PlaneThrough {
-            origin,
-            u_point,
-            v_point,
-        } => {
+        Surface::Plane { origin, u_axis, v_axis } => Some((v3(*origin), v3(*u_axis), v3(*v_axis))),
+        Surface::PlaneThrough { origin, u_point, v_point } => {
             let o = v3(*origin);
             Some((o, v3(*u_point) - o, v3(*v_point) - o))
         }
@@ -149,17 +135,10 @@ fn all_sides(body: Body<'_>) -> Vec<FlatSide> {
             continue;
         }
         let natural = if signed > 0.0 { axis } else { axis * -1.0 };
-        let normal = if body.forward.get(i).copied().unwrap_or(true) {
-            natural
-        } else {
-            natural * -1.0
-        };
+        let normal = if body.forward.get(i).copied().unwrap_or(true) { natural } else { natural * -1.0 };
         let offset = normal.dot(o);
         let edge = longest_line(body, i);
-        match sides
-            .iter_mut()
-            .find(|s| s.normal.dot(normal) > 1.0 - 1e-12 && (s.offset - offset).abs() <= tol * 1e3)
-        {
+        match sides.iter_mut().find(|s| s.normal.dot(normal) > 1.0 - 1e-12 && (s.offset - offset).abs() <= tol * 1e3) {
             Some(s) => {
                 s.area += area;
                 s.longest = s.longest.max(edge.map_or(0.0, |e| e.1));
@@ -167,25 +146,11 @@ fn all_sides(body: Body<'_>) -> Vec<FlatSide> {
                     s.edge = edge.map(|e| e.0);
                 }
             }
-            None => sides.push(Side {
-                normal,
-                offset,
-                area,
-                edge: edge.map(|e| e.0),
-                longest: edge.map_or(0.0, |e| e.1),
-            }),
+            None => sides.push(Side { normal, offset, area, edge: edge.map(|e| e.0), longest: edge.map_or(0.0, |e| e.1) }),
         }
     }
     sides.sort_by(|a, b| b.area.total_cmp(&a.area));
-    sides
-        .into_iter()
-        .map(|s| FlatSide {
-            normal: s.normal,
-            offset: s.offset,
-            area: s.area,
-            edge: s.edge,
-        })
-        .collect()
+    sides.into_iter().map(|s| FlatSide { normal: s.normal, offset: s.offset, area: s.area, edge: s.edge }).collect()
 }
 
 /// The longest line edge of face `i`: its direction and length.
@@ -201,11 +166,7 @@ fn longest_line(body: Body<'_>, i: usize) -> Option<(Vec3, f64)> {
                 continue;
             };
             let len = (b - a).length();
-            if let Some(d) = (b - a)
-                .unitize()
-                .ok()
-                .filter(|_| best.is_none_or(|(_, l)| len > l))
-            {
+            if let Some(d) = (b - a).unitize().ok().filter(|_| best.is_none_or(|(_, l)| len > l)) {
                 best = Some((d, len));
             }
         }
@@ -219,9 +180,7 @@ fn v3(p: [f64; 3]) -> Vec3 {
 
 /// The largest coordinate of any vertex of `body`: the scale its tolerances are taken at.
 fn size(body: Body<'_>) -> f64 {
-    body.brep.vertices.iter().fold(0.0f64, |m, v| {
-        m.max(v.point.iter().fold(0.0f64, |a, x| a.max(x.abs())))
-    })
+    body.brep.vertices.iter().fold(0.0f64, |m, v| m.max(v.point.iter().fold(0.0f64, |a, x| a.max(x.abs()))))
 }
 
 /// The signed area of planar face `i` seen along `n`: the record keeps the outer loop
@@ -248,21 +207,9 @@ fn face_area(body: Body<'_>, i: usize, n: Vec3) -> Option<f64> {
 }
 
 /// The five-point Gauss–Legendre nodes on `[-1, 1]`.
-const X: [f64; 5] = [
-    -0.906_179_845_938_664,
-    -0.538_469_310_105_683,
-    0.0,
-    0.538_469_310_105_683,
-    0.906_179_845_938_664,
-];
+const X: [f64; 5] = [-0.906_179_845_938_664, -0.538_469_310_105_683, 0.0, 0.538_469_310_105_683, 0.906_179_845_938_664];
 /// The weights of [`X`].
-const W: [f64; 5] = [
-    0.236_926_885_056_189,
-    0.478_628_670_499_366,
-    0.568_888_888_888_889,
-    0.478_628_670_499_366,
-    0.236_926_885_056_189,
-];
+const W: [f64; 5] = [0.236_926_885_056_189, 0.478_628_670_499_366, 0.568_888_888_888_889, 0.478_628_670_499_366, 0.236_926_885_056_189];
 
 /// `∫ n · ((p - o) × p') dt` over the curve: twice the signed area it sweeps about `o`, seen
 /// along `n`. Over a closed loop it is the same about any point.
@@ -281,10 +228,7 @@ fn swept(c: &C3, n: Vec3, o: Vec3) -> Option<f64> {
     for w in breaks.windows(2) {
         let &[a, b] = w else { continue };
         for k in 0..8 {
-            let (lo, hi) = (
-                a + (b - a) * f64::from(k) / 8.0,
-                a + (b - a) * f64::from(k + 1) / 8.0,
-            );
+            let (lo, hi) = (a + (b - a) * f64::from(k) / 8.0, a + (b - a) * f64::from(k + 1) / 8.0);
             let (mid, half) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
             for (x, wt) in X.iter().zip(W) {
                 let t = mid + half * x;
@@ -334,11 +278,7 @@ pub fn level_face_at(body: Body<'_>, at: Vec3, tol: f64) -> Option<LevelFace> {
         if natural_up != body.forward.get(i).copied().unwrap_or(true) {
             continue;
         }
-        let frame = (
-            Vec3::new(0.0, 0.0, o.z),
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(0.0, 1.0, 0.0),
-        );
+        let frame = (Vec3::new(0.0, 0.0, o.z), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
         let Some(level) = face_rings(body, i, frame.0, frame.1, frame.2) else {
             continue;
         };
@@ -387,11 +327,7 @@ pub fn flat_face_at(body: Body<'_>, at: Vec3, tol: f64) -> Option<FlatFace> {
             continue;
         };
         let natural = if signed > 0.0 { axis } else { axis * -1.0 };
-        let normal = if body.forward.get(i).copied().unwrap_or(true) {
-            natural
-        } else {
-            natural * -1.0
-        };
+        let normal = if body.forward.get(i).copied().unwrap_or(true) { natural } else { natural * -1.0 };
         let level = Vec3::new(0.0, 0.0, 1.0).cross(normal);
         let e1 = level.unitize().ok().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
         let Some(e2) = normal.cross(e1).unitize().ok() else {
@@ -403,14 +339,7 @@ pub fn flat_face_at(body: Body<'_>, at: Vec3, tol: f64) -> Option<FlatFace> {
             continue;
         };
         if inside(&rings.shape, Vec2::new(at.dot(e1), at.dot(e2))) {
-            return Some(FlatFace {
-                shape: rings.shape,
-                e1,
-                e2,
-                normal,
-                height,
-                error: rings.error,
-            });
+            return Some(FlatFace { shape: rings.shape, e1, e2, normal, height, error: rings.error });
         }
     }
     None
@@ -445,10 +374,7 @@ fn face_rings(body: Body<'_>, i: usize, o: Vec3, e1: Vec3, e2: Vec3) -> Option<L
             let sag = |a: f64, b: f64| {
                 let (pa, pb) = (flat(c.at(a)), flat(c.at(b)));
                 if let Some(h) = c.hull([a, b]) {
-                    let far = h
-                        .iter()
-                        .map(|q| to_chord(pa, pb, flat(*q)))
-                        .fold(0.0, f64::max);
+                    let far = h.iter().map(|q| to_chord(pa, pb, flat(*q))).fold(0.0, f64::max);
                     let scale = pa.x.abs().max(pa.y.abs()).max(pb.x.abs()).max(pb.y.abs());
                     far + 64.0 * f64::EPSILON * scale.max(1.0)
                 } else {
@@ -457,15 +383,12 @@ fn face_rings(body: Body<'_>, i: usize, o: Vec3, e1: Vec3, e2: Vec3) -> Option<L
                 }
             };
             if !matches!(c, C3::Line { .. }) {
-                let cut =
-                    |a: f64, b: f64, n: u32, k: u32| a + (b - a) * f64::from(k) / f64::from(n);
+                let cut = |a: f64, b: f64, n: u32, k: u32| a + (b - a) * f64::from(k) / f64::from(n);
                 let mut fine: Vec<f64> = Vec::new();
                 for w in ts.windows(2) {
                     let &[a, b] = w else { continue };
                     let mut n = 2u32;
-                    while n < 64
-                        && (0..n).any(|k| sag(cut(a, b, n, k), cut(a, b, n, k + 1)) > CHORD)
-                    {
+                    while n < 64 && (0..n).any(|k| sag(cut(a, b, n, k), cut(a, b, n, k + 1)) > CHORD) {
                         n *= 2;
                     }
                     fine.extend((0..n).map(|k| cut(a, b, n, k)));
@@ -494,11 +417,7 @@ fn face_rings(body: Body<'_>, i: usize, o: Vec3, e1: Vec3, e2: Vec3) -> Option<L
         }
     }
     let areas: Vec<f64> = rings.iter().map(|r| ring_area(r)).collect();
-    let outer = areas
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(k, _)| k)?;
+    let outer = areas.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(k, _)| k)?;
     let mut holes = Vec::new();
     let mut found = None;
     for (k, r) in rings.into_iter().enumerate() {
@@ -509,22 +428,14 @@ fn face_rings(body: Body<'_>, i: usize, o: Vec3, e1: Vec3, e2: Vec3) -> Option<L
         }
     }
     let outer = found?;
-    error.is_finite().then_some(LevelFace {
-        shape: Shape2 { outer, holes },
-        z,
-        error,
-    })
+    error.is_finite().then_some(LevelFace { shape: Shape2 { outer, holes }, z, error })
 }
 
 /// How far `p` is from the segment `a`-`b`.
 fn to_chord(a: Vec2, b: Vec2, p: Vec2) -> f64 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let len2 = dx * dx + dy * dy;
-    let t = if len2 > 0.0 {
-        (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let t = if len2 > 0.0 { (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
     det::hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t))
 }
 
@@ -535,11 +446,7 @@ fn sides(r: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
 
 /// The unsigned area of the ring `r`.
 fn ring_area(r: &[Vec2]) -> f64 {
-    sides(r)
-        .map(|(a, b)| a.x * b.y - b.x * a.y)
-        .sum::<f64>()
-        .abs()
-        * 0.5
+    sides(r).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f64>().abs() * 0.5
 }
 
 /// Whether `p` is inside the ring (even-odd).

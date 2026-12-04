@@ -6408,6 +6408,7 @@ dependencies = [
  "solidcraft-derive",
  "solidcraft-doc",
  "solidcraft-dynamics",
+ "solidcraft-feature-arrange",
  "solidcraft-feature-cam",
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
@@ -6454,6 +6455,18 @@ dependencies = [
  "solidcraft-kernel",
  "thiserror 2.0.21",
  "zip",
+]
+
+[[package]]
+name = "solidcraft-feature-arrange"
+version = "0.54.0"
+dependencies = [
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcraft-math",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

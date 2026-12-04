@@ -32,29 +32,43 @@ use crate::eval::{CurveEval, SurfaceEval};
 use crate::math::det;
 use crate::math::Vec3;
 
+/// A bounded 3D curve, in a form the hidden-line pass (and Arrange) can walk.
 #[derive(Clone, Debug)]
-pub(crate) enum C3 {
+pub enum C3 {
+    /// The segment from `a` (t = 0) to `b` (t = 1).
     Line {
+        /// The start.
         a: Vec3,
+        /// The end.
         b: Vec3,
     },
     /// origin + x*rx*cos(t) + y*ry*sin(t), t in `range`.
     Arc {
+        /// The centre.
         o: Vec3,
+        /// The unit direction of the first radius.
         x: Vec3,
+        /// The unit direction of the second radius.
         y: Vec3,
+        /// The two radii (equal for a circle).
         r: [f64; 2],
+        /// The angle span, in radians.
         range: [f64; 2],
     },
     /// Homogeneous control points `[x*w, y*w, z*w, w]` (w = 1 for polynomial splines), and the
     /// same curve as Bézier pieces (each piece's parameter span and control points; empty when
     /// it could not be split).
     Spline {
+        /// The polynomial degree.
         degree: usize,
+        /// The knot vector.
         knots: Vec<f64>,
+        /// The homogeneous control points.
         points: Vec<[f64; 4]>,
+        /// The Bézier pieces: each one's parameter span and control points.
         pieces: Vec<([f64; 2], Vec<[f64; 4]>)>,
     },
+    /// Straight pieces through the points; point `i` is at t = `i`.
     Polyline(Vec<Vec3>),
 }
 
@@ -238,6 +252,7 @@ impl C3 {
         })
     }
 
+    /// The parameter span the curve runs over.
     pub fn domain(&self) -> [f64; 2] {
         match self {
             C3::Line { .. } => [0., 1.],
@@ -255,6 +270,7 @@ impl C3 {
         }
     }
 
+    /// The point at parameter `t`.
     pub fn at(&self, t: f64) -> Vec3 {
         match self {
             C3::Line { a, b } => *a + (*b - *a) * t,

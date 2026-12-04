@@ -17,10 +17,10 @@
 
 use std::collections::BinaryHeap;
 
-use crate::math::Vec2;
+use solidcore::math::Vec2;
 
-use super::{is_simple, Shape2, MAX_COORD, MAX_CORNERS};
-use crate::math::det;
+use super::{MAX_COORD, MAX_CORNERS, Shape2, is_simple};
+use solidcore::math::det;
 
 /// How much area other parts could use a coarsened outline may lose, over its own area.
 pub const COARSEN_BUDGET: f64 = 1e-3;
@@ -37,29 +37,16 @@ const MAX_SCAN: usize = 1 << 14;
 /// large, too detailed for a layout or has no area comes back as it is.
 pub fn coarsen(shape: &Shape2, reach: f64, budget: f64) -> Shape2 {
     let ring = &shape.outer;
-    if ring.len() <= 3
-        || ring.len() > MAX_CORNERS
-        || ring
-            .iter()
-            .any(|p| !(p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD))
-    {
+    if ring.len() <= 3 || ring.len() > MAX_CORNERS || ring.iter().any(|p| !(p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD)) {
         return shape.clone();
     }
     let area = signed_area(ring);
     if !(area.is_finite() && area != 0.0) {
         return shape.clone();
     }
-    let ccw: Vec<Vec2> = if area > 0.0 {
-        ring.clone()
-    } else {
-        ring.iter().rev().copied().collect()
-    };
+    let ccw: Vec<Vec2> = if area > 0.0 { ring.clone() } else { ring.iter().rev().copied().collect() };
     let room = Room::new(&ccw, reach);
-    let allowed = if budget.is_finite() && budget > 0.0 {
-        budget * area.abs()
-    } else {
-        0.0
-    };
+    let allowed = if budget.is_finite() && budget > 0.0 { budget * area.abs() } else { 0.0 };
     let Some(mut out) = shrink(ccw.clone(), &room, allowed) else {
         return shape.clone();
     };
@@ -71,10 +58,7 @@ pub fn coarsen(shape: &Shape2, reach: f64, budget: f64) -> Shape2 {
     if area < 0.0 {
         out.reverse();
     }
-    Shape2 {
-        outer: out,
-        holes: shape.holes.clone(),
-    }
+    Shape2 { outer: out, holes: shape.holes.clone() }
 }
 
 /// Whether every corner of `fine` is inside `coarse` or on its edge (to within rounding).
@@ -95,12 +79,7 @@ fn surrounds(coarse: &[Vec2], fine: &[Vec2]) -> bool {
 /// The box of `ring`'s corners.
 fn bounds(ring: &[Vec2]) -> (Vec2, Vec2) {
     let first = ring.first().copied().unwrap_or(Vec2::new(0.0, 0.0));
-    ring.iter().fold((first, first), |(lo, hi), p| {
-        (
-            Vec2::new(lo.x.min(p.x), lo.y.min(p.y)),
-            Vec2::new(hi.x.max(p.x), hi.y.max(p.y)),
-        )
-    })
+    ring.iter().fold((first, first), |(lo, hi), p| (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y))))
 }
 
 fn cross(o: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -113,10 +92,7 @@ fn sides(r: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
 }
 
 fn signed_area(ring: &[Vec2]) -> f64 {
-    sides(ring)
-        .map(|(a, b)| cross(Vec2::new(0.0, 0.0), a, b))
-        .sum::<f64>()
-        / 2.0
+    sides(ring).map(|(a, b)| cross(Vec2::new(0.0, 0.0), a, b)).sum::<f64>() / 2.0
 }
 
 /// Where other parts can't reach: the cells a disc of the spacing's radius can't enter from
@@ -135,9 +111,7 @@ struct Grid {
 
 impl Room {
     fn new(ring: &[Vec2], r: f64) -> Room {
-        Room {
-            grid: Grid::new(ring, r),
-        }
+        Room { grid: Grid::new(ring, r) }
     }
 
     /// The area of triangle `t` (outside the outline) other parts could use.
@@ -147,33 +121,16 @@ impl Room {
         let Some(g) = &self.grid else { return area };
         let lo = Vec2::new(t0.x.min(t1.x).min(t2.x), t0.y.min(t1.y).min(t2.y));
         let hi = Vec2::new(t0.x.max(t1.x).max(t2.x), t0.y.max(t1.y).max(t2.y));
-        let cell = |v: f64, from: f64, n: usize| {
-            ((v - from) / g.h).floor().max(0.0).min(n as f64) as usize
-        };
-        let (x0, x1) = (
-            cell(lo.x, g.lo.x, g.nx),
-            cell(hi.x, g.lo.x, g.nx).saturating_add(1).min(g.nx),
-        );
-        let (y0, y1) = (
-            cell(lo.y, g.lo.y, g.ny),
-            cell(hi.y, g.lo.y, g.ny).saturating_add(1).min(g.ny),
-        );
+        let cell = |v: f64, from: f64, n: usize| ((v - from) / g.h).floor().max(0.0).min(n as f64) as usize;
+        let (x0, x1) = (cell(lo.x, g.lo.x, g.nx), cell(hi.x, g.lo.x, g.nx).saturating_add(1).min(g.nx));
+        let (y0, y1) = (cell(lo.y, g.lo.y, g.ny), cell(hi.y, g.lo.y, g.ny).saturating_add(1).min(g.ny));
         if x1.saturating_sub(x0).saturating_mul(y1.saturating_sub(y0)) > MAX_SCAN {
             return area;
         }
         let side = cross(t0, t1, t2).signum();
         let shut_at = |c: Vec2| {
-            let (x, y) = (
-                ((c.x - g.lo.x) / g.h).floor(),
-                ((c.y - g.lo.y) / g.h).floor(),
-            );
-            x >= 0.0
-                && y >= 0.0
-                && g.shut
-                    .get(y as usize * g.nx + x as usize)
-                    .copied()
-                    .unwrap_or(false)
-                && (x as usize) < g.nx
+            let (x, y) = (((c.x - g.lo.x) / g.h).floor(), ((c.y - g.lo.y) / g.h).floor());
+            x >= 0.0 && y >= 0.0 && g.shut.get(y as usize * g.nx + x as usize).copied().unwrap_or(false) && (x as usize) < g.nx
         };
         // The share of the cells whose centre is in the triangle that are shut; a triangle too
         // small to hold a centre is judged at its own centre.
@@ -182,10 +139,7 @@ impl Room {
             let cy = g.lo.y + (y as f64 + 0.5) * g.h;
             for x in x0..x1 {
                 let c = Vec2::new(g.lo.x + (x as f64 + 0.5) * g.h, cy);
-                if [(t0, t1), (t1, t2), (t2, t0)]
-                    .iter()
-                    .all(|(a, b)| cross(*a, *b, c) * side >= 0.0)
-                {
+                if [(t0, t1), (t1, t2), (t2, t0)].iter().all(|(a, b)| cross(*a, *b, c) * side >= 0.0) {
                     cells += 1;
                     shut += usize::from(g.shut.get(y * g.nx + x).copied().unwrap_or(false));
                 }
@@ -204,15 +158,9 @@ impl Grid {
         if !(r.is_finite() && r > 0.0) {
             return None;
         }
-        let (lo, hi) = ring.iter().fold(
-            (ring.first().copied()?, ring.first().copied()?),
-            |(lo, hi), p| {
-                (
-                    Vec2::new(lo.x.min(p.x), lo.y.min(p.y)),
-                    Vec2::new(hi.x.max(p.x), hi.y.max(p.y)),
-                )
-            },
-        );
+        let (lo, hi) = ring.iter().fold((ring.first().copied()?, ring.first().copied()?), |(lo, hi), p| {
+            (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)))
+        });
         let extent = (hi.x - lo.x).max(hi.y - lo.y) + 2.0 * r;
         let h = (r / 4.0).max(extent / GRID as f64);
         // Cells as large as the disc can't tell a dent it fits from one it doesn't.
@@ -238,16 +186,8 @@ impl Grid {
             for pair in xs.chunks(2) {
                 let [x0, x1] = pair else { continue };
                 let from = ((x0 - lo.x) / h - 0.5).ceil().max(0.0) as usize;
-                let to = (((x1 - lo.x) / h - 0.5).floor() + 1.0)
-                    .max(0.0)
-                    .min(nx as f64) as usize;
-                for c in inside
-                    .iter_mut()
-                    .skip(y * nx)
-                    .take(nx)
-                    .skip(from)
-                    .take(to.saturating_sub(from))
-                {
+                let to = (((x1 - lo.x) / h - 0.5).floor() + 1.0).max(0.0).min(nx as f64) as usize;
+                for c in inside.iter_mut().skip(y * nx).take(nx).skip(from).take(to.saturating_sub(from)) {
                     *c = true;
                 }
             }
@@ -259,18 +199,8 @@ impl Grid {
         let grown: Vec<bool> = near.iter().map(|d| d.sqrt() * h <= r - h).collect();
         let outside: Vec<bool> = grown.iter().map(|g| !g).collect();
         let away = distances(&outside, nx, ny);
-        let shut = away
-            .iter()
-            .zip(&inside)
-            .map(|(d, i)| !i && d.sqrt() * h >= r + h)
-            .collect();
-        Some(Grid {
-            lo,
-            h,
-            nx,
-            ny,
-            shut,
-        })
+        let shut = away.iter().zip(&inside).map(|(d, i)| !i && d.sqrt() * h >= r + h).collect();
+        Some(Grid { lo, h, nx, ny, shut })
     }
 }
 
@@ -310,9 +240,7 @@ fn line_distances(f: &[f64], out: &mut Vec<f64>) {
         return;
     }
     let at = |p: usize| f.get(p).copied().unwrap_or(f64::INFINITY);
-    let meet = |q: usize, p: usize| {
-        ((at(q) + (q * q) as f64) - (at(p) + (p * p) as f64)) / (2.0 * (q as f64 - p as f64))
-    };
+    let meet = |q: usize, p: usize| ((at(q) + (q * q) as f64) - (at(p) + (p * p) as f64)) / (2.0 * (q as f64 - p as f64));
     // The parabolas of the lower envelope, each with where it starts being the lowest; the
     // first starts at minus infinity, so the walk back stops there.
     let mut hull: Vec<(usize, f64)> = vec![(0, f64::NEG_INFINITY)];
@@ -413,19 +341,13 @@ impl Links {
                     return None;
                 }
                 let d = *self.pos.get(q)?;
-                let (d1, d2) = (
-                    Vec2::new(b.x - a.x, b.y - a.y),
-                    Vec2::new(c.x - d.x, c.y - d.y),
-                );
+                let (d1, d2) = (Vec2::new(b.x - a.x, b.y - a.y), Vec2::new(c.x - d.x, c.y - d.y));
                 let den = d1.x * d2.y - d1.y * d2.x;
                 if den.abs() <= tol * tol {
                     return None;
                 }
                 let w = Vec2::new(c.x - b.x, c.y - b.y);
-                let (t, u) = (
-                    (w.x * d2.y - w.y * d2.x) / den,
-                    (w.x * d1.y - w.y * d1.x) / den,
-                );
+                let (t, u) = ((w.x * d2.y - w.y * d2.x) / den, (w.x * d1.y - w.y * d1.x) / den);
                 if !(t > 0.0 && u > 0.0 && t.is_finite() && u.is_finite()) {
                     return None;
                 }
@@ -433,10 +355,7 @@ impl Links {
                 // The edges meet outside the edge they replace, and within the true outline's
                 // box: a part that fits a space exactly still fits it.
                 let (lo, hi) = self.bounds;
-                let boxed = x.x >= lo.x - tol
-                    && x.x <= hi.x + tol
-                    && x.y >= lo.y - tol
-                    && x.y <= hi.y + tol;
+                let boxed = x.x >= lo.x - tol && x.x <= hi.x + tol && x.y >= lo.y - tol && x.y <= hi.y + tol;
                 (boxed && cross(b, c, x) < 0.0).then_some((Some(x), [b, x, c]))
             }
         }
@@ -457,17 +376,16 @@ fn shrink(ring: Vec<Vec2>, room: &Room, allowed: f64) -> Option<Vec<Vec2>> {
     let mut alive = vec![true; n];
     let mut stamp = vec![0u32; n];
     let mut heap: BinaryHeap<(Cost, Step, usize, u32)> = BinaryHeap::new();
-    let push =
-        |heap: &mut BinaryHeap<(Cost, Step, usize, u32)>, ring: &Links, stamp: &[u32], i: usize| {
-            for step in [Step::Drop, Step::Merge] {
-                if let (Some((_, t)), Some(s)) = (ring.plan(i, step, tol), stamp.get(i)) {
-                    let cost = room.lost(t);
-                    if cost.is_finite() {
-                        heap.push((Cost(cost), step, i, *s));
-                    }
+    let push = |heap: &mut BinaryHeap<(Cost, Step, usize, u32)>, ring: &Links, stamp: &[u32], i: usize| {
+        for step in [Step::Drop, Step::Merge] {
+            if let (Some((_, t)), Some(s)) = (ring.plan(i, step, tol), stamp.get(i)) {
+                let cost = room.lost(t);
+                if cost.is_finite() {
+                    heap.push((Cost(cost), step, i, *s));
                 }
             }
-        };
+        }
+    };
     for i in 0..n {
         push(&mut heap, &ring, &stamp, i);
     }
@@ -489,9 +407,7 @@ fn shrink(ring: Vec<Vec2>, room: &Room, allowed: f64) -> Option<Vec<Vec2>> {
         let (Some(p), Some(j)) = (ring.prev_of(i), ring.next_of(i)) else {
             continue;
         };
-        let (Some(pp), Some(pi), Some(pj), Some(before)) =
-            (ring.at(p), ring.at(i), ring.at(j), ring.prev_of(p))
-        else {
+        let (Some(pp), Some(pi), Some(pj), Some(before)) = (ring.at(p), ring.at(i), ring.at(j), ring.prev_of(p)) else {
             continue;
         };
         // The new edges, and the stretch of the rest of the ring they must stay clear of.
@@ -499,18 +415,13 @@ fn shrink(ring: Vec<Vec2>, room: &Room, allowed: f64) -> Option<Vec<Vec2>> {
             None => (vec![(pp, pj)], before),
             Some(x) => (vec![(pi, x), (x, pj)], p),
         };
-        let (blo, bhi) = new.iter().fold(
-            (
-                Vec2::new(f64::INFINITY, f64::INFINITY),
-                Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-            ),
-            |(lo, hi), (a, b)| {
+        let (blo, bhi) =
+            new.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |(lo, hi), (a, b)| {
                 (
                     Vec2::new(lo.x.min(a.x).min(b.x) - tol, lo.y.min(a.y).min(b.y) - tol),
                     Vec2::new(hi.x.max(a.x).max(b.x) + tol, hi.y.max(a.y).max(b.y) + tol),
                 )
-            },
-        );
+            });
         let mut crosses = false;
         let mut k = ring.next_of(j);
         while let Some(at) = k.filter(|k| *k != to && !crosses) {
@@ -520,10 +431,7 @@ fn shrink(ring: Vec<Vec2>, room: &Room, allowed: f64) -> Option<Vec<Vec2>> {
                 crosses = true;
                 break;
             };
-            let missed = e0.x.max(e1.x) < blo.x
-                || e0.x.min(e1.x) > bhi.x
-                || e0.y.max(e1.y) < blo.y
-                || e0.y.min(e1.y) > bhi.y;
+            let missed = e0.x.max(e1.x) < blo.x || e0.x.min(e1.x) > bhi.x || e0.y.max(e1.y) < blo.y || e0.y.min(e1.y) > bhi.y;
             crosses = !missed && new.iter().any(|(a, b)| touch(*a, *b, e0, e1, tol));
             k = next;
         }
@@ -574,23 +482,14 @@ fn shrink(ring: Vec<Vec2>, room: &Room, allowed: f64) -> Option<Vec<Vec2>> {
 
 /// Whether segments `a0 a1` and `b0 b1` cross or come within `tol` of each other.
 fn touch(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2, tol: f64) -> bool {
-    let (d1, d2, d3, d4) = (
-        cross(b0, b1, a0),
-        cross(b0, b1, a1),
-        cross(a0, a1, b0),
-        cross(a0, a1, b1),
-    );
+    let (d1, d2, d3, d4) = (cross(b0, b1, a0), cross(b0, b1, a1), cross(a0, a1, b0), cross(a0, a1, b1));
     if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
         return true;
     }
     let near = |p: Vec2, a: Vec2, b: Vec2| {
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let l2 = dx * dx + dy * dy;
-        let t = if l2 > 0.0 {
-            (((p.x - a.x) * dx + (p.y - a.y) * dy) / l2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let t = if l2 > 0.0 { (((p.x - a.x) * dx + (p.y - a.y) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
         det::hypot(p.x - a.x - t * dx, p.y - a.y - t * dy) <= tol
     };
     near(a0, b0, b1) || near(a1, b0, b1) || near(b0, a0, a1) || near(b1, a0, a1)

@@ -240,7 +240,7 @@ fn face_bound(b: &Brep, face: usize) -> Result<f64, HlrError> {
 
 /// The body `b` in the kernel's kinds, polling `cancel` before each face. A blend face is its
 /// NURBS form, with its certified bound from its definition ([`face_bound`]).
-pub(crate) fn kernel_body(b: &Brep, cancel: &dyn Fn() -> bool) -> Result<k::body::Brep, HlrError> {
+pub fn kernel_body(b: &Brep, cancel: &dyn Fn() -> bool) -> Result<k::body::Brep, HlrError> {
     let curve = |c| solidcore_convert::curve(c).map_err(|_| HlrError::Unsupported("edge curve"));
     let surface = |s: &Surface| match s {
         Surface::Blend { .. } => Err(HlrError::Unsupported(

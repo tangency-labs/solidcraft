@@ -1,8 +1,8 @@
 //! Footprints: the outline a body covers when it is seen straight down (along -Z), for laying
-//! bodies out on a sheet or a build plate ([`crate::arrange`]).
+//! bodies out on a sheet or a build plate ([`crate`]).
 //!
 //! The outline comes from the body's exact edges and face silhouettes, projected from their exact
-//! curves ([`crate::hlr::projected_curves`]); the display mesh plays no part. Visibility is not
+//! curves ([`solidcore::hlr::projected_curves`]); the display mesh plays no part. Visibility is not
 //! worked out at all: every projected curve is kept, seen or hidden. The pieces are
 //! flattened into chords with a known error, welded where they meet, split where they cross or
 //! where one ends on another, and the outer boundary of that drawing is walked keeping the
@@ -21,21 +21,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::arrange::{Shape2, MAX_CORNERS};
-use crate::cell_grid::check_seg;
-use crate::develop::seg::SegMeasure;
-use crate::hlr::{self, Brep, HlrError, Options, Placement, View};
-use crate::math::det;
-use crate::math::{Vec2, Vec3};
-use crate::prism::profile::Seg2;
+use crate::{MAX_CORNERS, Shape2};
+use solidcore::hlr::{self, Brep, HlrError, Options, Placement, View};
+use solidcore::math::det;
+use solidcore::math::{Vec2, Vec3};
+use solidcore::prism::profile::Seg2;
+use solidcraft_math::Seg2Geom;
 
 /// The hidden-line options a shadow is prepared and drawn with: freeform faces included, as a
 /// spline side casts a shadow like any other.
 fn shadow_options() -> Options {
-    Options {
-        freeform: true,
-        ..Options::default()
-    }
+    Options { freeform: true, ..Options::default() }
 }
 
 /// Most pieces of drawing an outline is walked from; past it the body is too detailed.
@@ -74,11 +70,7 @@ pub enum FootprintError {
 ///
 /// # Errors
 /// As [`Shadow::new`] and [`footprint_of`].
-pub fn footprint(
-    body: &Brep,
-    rotation: [Vec3; 3],
-    cancel: &(dyn Fn() -> bool + Sync),
-) -> Result<Footprint, FootprintError> {
+pub fn footprint(body: &Brep, rotation: [Vec3; 3], cancel: &(dyn Fn() -> bool + Sync)) -> Result<Footprint, FootprintError> {
     Shadow::new(body, cancel)?.footprint(rotation, cancel)
 }
 
@@ -95,20 +87,14 @@ impl Shadow {
     pub fn new(body: &Brep, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Self, FootprintError> {
         // Whether a piece would be seen does not matter to a shadow: the curves are projected
         // with no hidden-line work, freeform faces included.
-        Ok(Self {
-            def: hlr::prepare_cancellable(body, &shadow_options(), cancel)?,
-        })
+        Ok(Self { def: hlr::prepare_cancellable(body, &shadow_options(), cancel)? })
     }
 
     /// The footprint of the body turned by `rotation`, as [`footprint`] finds it.
     ///
     /// # Errors
     /// As [`footprint_of`].
-    pub fn footprint(
-        &self,
-        rotation: [Vec3; 3],
-        cancel: &(dyn Fn() -> bool + Sync),
-    ) -> Result<Footprint, FootprintError> {
+    pub fn footprint(&self, rotation: [Vec3; 3], cancel: &(dyn Fn() -> bool + Sync)) -> Result<Footprint, FootprintError> {
         footprint_of(&[self], rotation, cancel)
     }
 }
@@ -121,22 +107,13 @@ impl Shadow {
 /// # Errors
 /// [`FootprintError::Hlr`] when a curve cannot be projected, [`FootprintError::TooDetailed`]
 /// past [`MAX_PIECES`], [`FootprintError::Cancelled`], and as [`outline_of`].
-pub fn footprint_of(
-    shadows: &[&Shadow],
-    rotation: [Vec3; 3],
-    cancel: &(dyn Fn() -> bool + Sync),
-) -> Result<Footprint, FootprintError> {
+pub fn footprint_of(shadows: &[&Shadow], rotation: [Vec3; 3], cancel: &(dyn Fn() -> bool + Sync)) -> Result<Footprint, FootprintError> {
     let view = View::new(Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 1.0, 0.0))?;
-    let placed = Placement {
-        body: 0,
-        rotation,
-        translation: Vec3::ZERO,
-    };
+    let placed = Placement { body: 0, rotation, translation: Vec3::ZERO };
     let mut curves = Vec::new();
     let mut most_sag: f64 = 0.0;
     for sh in shadows {
-        let (more, sag) =
-            hlr::projected_curves(&sh.def, &placed, &view, &shadow_options(), cancel)?;
+        let (more, sag) = hlr::projected_curves(&sh.def, &placed, &view, &shadow_options(), cancel)?;
         if cancel() {
             return Err(FootprintError::Cancelled);
         }
@@ -163,7 +140,7 @@ pub fn outline_of(curves: &[Seg2]) -> Result<Footprint, FootprintError> {
     let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
     let mut usable = Vec::new();
     for c in curves {
-        if check_seg(c, hlr::MAX_COORDINATE).is_err() {
+        if solidcore_convert::record_seg2(c).check(hlr::MAX_COORDINATE).is_err() {
             continue;
         }
         for p in [c.start(), c.end(), c.point_at(0.5)] {
@@ -185,7 +162,7 @@ pub fn outline_of(curves: &[Seg2]) -> Result<Footprint, FootprintError> {
         let weld = 1e-9 * size;
         let mut segs = Vec::new();
         for c in &usable {
-            let pts = c.polyline(chord);
+            let pts: Vec<Vec2> = solidcore_convert::record_seg2(c).polyline(chord).into_iter().map(solidcore_convert::vec2).collect();
             segs.extend(pts.iter().zip(pts.iter().skip(1)).map(|(a, b)| (*a, *b)));
             if segs.len() > MAX_PIECES {
                 return Err(FootprintError::TooDetailed(segs.len()));
@@ -198,18 +175,11 @@ pub fn outline_of(curves: &[Seg2]) -> Result<Footprint, FootprintError> {
         // hidden-line work) is flattened as a curve would be: corners within the chord of a
         // straight run go, and the chord is part of the error.
         let thinned = |r: Vec<Vec2>| {
-            if r.len() > MAX_CORNERS {
-                (thin(&r, chord), chord)
-            } else {
-                (r, 0.0)
-            }
+            if r.len() > MAX_CORNERS { (thin(&r, chord), chord) } else { (r, 0.0) }
         };
         let mut found = None;
         for w in [weld, weld * 1e2, weld * 1e4] {
-            if let Some((r, t)) = outer_ring(&segs, w)
-                .map(thinned)
-                .filter(|(r, _)| crate::arrange::is_simple(r))
-            {
+            if let Some((r, t)) = outer_ring(&segs, w).map(thinned).filter(|(r, _)| crate::is_simple(r)) {
                 found = Some((r, w, t));
                 break;
             }
@@ -223,36 +193,21 @@ pub fn outline_of(curves: &[Seg2]) -> Result<Footprint, FootprintError> {
             let moved = if t.len() < n { fine } else { 0.0 };
             (t, moved)
         };
-        let (ring, hull, welded) = if let Some(((r, moved), w, t)) = found
-            .map(|(r, w, t)| (tidied(r), w, t))
-            .filter(|((r, _), _, _)| crate::arrange::is_simple(r))
-        {
-            (r, false, moved + t + if w > weld { w } else { 0.0 })
-        } else {
-            let (r, t) = thinned(convex_hull(
-                segs.iter().flat_map(|&(a, b)| [a, b]).collect(),
-            ));
-            let (r, moved) = tidied(r);
-            (r, true, moved + t)
-        };
+        let (ring, hull, welded) =
+            if let Some(((r, moved), w, t)) = found.map(|(r, w, t)| (tidied(r), w, t)).filter(|((r, _), _, _)| crate::is_simple(r)) {
+                (r, false, moved + t + if w > weld { w } else { 0.0 })
+            } else {
+                let (r, t) = thinned(convex_hull(segs.iter().flat_map(|&(a, b)| [a, b]).collect()));
+                let (r, moved) = tidied(r);
+                (r, true, moved + t)
+            };
         if ring.len() < 3 {
             return Err(FootprintError::Empty);
         }
         if ring.len() <= MAX_CORNERS {
             // Lines are kept exactly; only curves are flattened.
-            let error = if usable.iter().all(|c| matches!(c, Seg2::Line { .. })) {
-                0.0
-            } else {
-                chord
-            } + welded;
-            return Ok(Footprint {
-                shape: Shape2 {
-                    outer: ring,
-                    holes: Vec::new(),
-                },
-                error,
-                hull,
-            });
+            let error = if usable.iter().all(|c| matches!(c, Seg2::Line { .. })) { 0.0 } else { chord } + welded;
+            return Ok(Footprint { shape: Shape2 { outer: ring, holes: Vec::new() }, error, hull });
         }
         chord *= 2.0;
     }
@@ -273,10 +228,7 @@ struct Welder {
 impl Welder {
     fn cell(&self, p: Vec2) -> (i64, i64) {
         // Coordinates are bounded (hlr::MAX_COORDINATE) and tol is a fraction of their spread.
-        (
-            (p.x / self.tol).floor() as i64,
-            (p.y / self.tol).floor() as i64,
-        )
+        ((p.x / self.tol).floor() as i64, (p.y / self.tol).floor() as i64)
     }
     fn id(&mut self, p: Vec2) -> usize {
         let (x, y) = self.cell(p);
@@ -284,11 +236,7 @@ impl Welder {
             for dy in -1..=1 {
                 if let Some(ids) = self.grid.get(&(x + dx, y + dy)) {
                     for &i in ids {
-                        if self
-                            .pts
-                            .get(i)
-                            .is_some_and(|q| det::hypot(q.x - p.x, q.y - p.y) <= self.tol)
-                        {
+                        if self.pts.get(i).is_some_and(|q| det::hypot(q.x - p.x, q.y - p.y) <= self.tol) {
                             return i;
                         }
                     }
@@ -296,10 +244,7 @@ impl Welder {
             }
         }
         self.pts.push(p);
-        self.grid
-            .entry((x, y))
-            .or_default()
-            .push(self.pts.len() - 1);
+        self.grid.entry((x, y)).or_default().push(self.pts.len() - 1);
         self.pts.len() - 1
     }
 }
@@ -307,11 +252,7 @@ impl Welder {
 /// The outer boundary of the drawing `segs`, counter-clockwise; `None` when it is not one simple
 /// ring around every point of the drawing.
 fn outer_ring(segs: &[(Vec2, Vec2)], tol: f64) -> Option<Vec<Vec2>> {
-    let mut w = Welder {
-        tol,
-        pts: Vec::new(),
-        grid: BTreeMap::new(),
-    };
+    let mut w = Welder { tol, pts: Vec::new(), grid: BTreeMap::new() };
     let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
     for &(a, b) in segs {
         let (i, j) = (w.id(a), w.id(b));
@@ -323,10 +264,7 @@ fn outer_ring(segs: &[(Vec2, Vec2)], tol: f64) -> Option<Vec<Vec2>> {
     for _ in 0..4 {
         let list: Vec<(usize, usize)> = edges.iter().copied().collect();
         let pt = |i: usize| w.pts.get(i).copied().unwrap_or(Vec2::ZERO);
-        let ends = |e: usize| {
-            list.get(e)
-                .map_or((Vec2::ZERO, Vec2::ZERO), |&(i, j)| (pt(i), pt(j)))
-        };
+        let ends = |e: usize| list.get(e).map_or((Vec2::ZERO, Vec2::ZERO), |&(i, j)| (pt(i), pt(j)));
         let mut order: Vec<usize> = (0..list.len()).collect();
         let lox = |e: usize| {
             let (a, b) = ends(e);
@@ -374,10 +312,7 @@ fn outer_ring(segs: &[(Vec2, Vec2)], tol: f64) -> Option<Vec<Vec2>> {
             let Some(&(i, j)) = list.get(e) else { continue };
             let (a, b) = (pt(i), pt(j));
             let d = Vec2::new(b.x - a.x, b.y - a.y);
-            at.sort_by(|p, q| {
-                ((p.x - a.x) * d.x + (p.y - a.y) * d.y)
-                    .total_cmp(&((q.x - a.x) * d.x + (q.y - a.y) * d.y))
-            });
+            at.sort_by(|p, q| ((p.x - a.x) * d.x + (p.y - a.y) * d.y).total_cmp(&((q.x - a.x) * d.x + (q.y - a.y) * d.y)));
             plans.push((i, j, at));
         }
         for (i, j, at) in plans {
@@ -397,11 +332,7 @@ fn outer_ring(segs: &[(Vec2, Vec2)], tol: f64) -> Option<Vec<Vec2>> {
         adj.entry(i).or_default().insert(j);
         adj.entry(j).or_default().insert(i);
     }
-    let mut ends: Vec<usize> = adj
-        .iter()
-        .filter(|(_, n)| n.len() < 2)
-        .map(|(&i, _)| i)
-        .collect();
+    let mut ends: Vec<usize> = adj.iter().filter(|(_, n)| n.len() < 2).map(|(&i, _)| i).collect();
     while let Some(i) = ends.pop() {
         let Some(ns) = adj.remove(&i) else { continue };
         for n in ns {
@@ -414,12 +345,7 @@ fn outer_ring(segs: &[(Vec2, Vec2)], tol: f64) -> Option<Vec<Vec2>> {
         }
     }
     let pt = |i: usize| w.pts.get(i).copied().unwrap_or(Vec2::ZERO);
-    let start = *adj.keys().min_by(|&&a, &&b| {
-        pt(a)
-            .x
-            .total_cmp(&pt(b).x)
-            .then(pt(a).y.total_cmp(&pt(b).y))
-    })?;
+    let start = *adj.keys().min_by(|&&a, &&b| pt(a).x.total_cmp(&pt(b).x).then(pt(a).y.total_cmp(&pt(b).y)))?;
     // Walk with the outside on the right: at each point leave by the first edge met turning
     // counter-clockwise from the way back. At the start the way back points straight up.
     let angle = |from: usize, to: usize| {
@@ -434,11 +360,7 @@ fn outer_ring(segs: &[(Vec2, Vec2)], tol: f64) -> Option<Vec<Vec2>> {
         let next = adj.get(&at)?.iter().copied().min_by(|&a, &b| {
             let turn = |n: usize| {
                 let t = (angle(at, n) - prev_dir).rem_euclid(tau);
-                if t <= 1e-12 {
-                    tau
-                } else {
-                    t
-                }
+                if t <= 1e-12 { tau } else { t }
             };
             turn(a).total_cmp(&turn(b))
         })?;
@@ -461,11 +383,7 @@ fn outer_ring(segs: &[(Vec2, Vec2)], tol: f64) -> Option<Vec<Vec2>> {
         return None;
     }
     let poly: Vec<Vec2> = ring.iter().map(|&i| pt(i)).collect();
-    let sides = || {
-        poly.iter()
-            .zip(poly.iter().cycle().skip(1))
-            .map(|(a, b)| (*a, *b))
-    };
+    let sides = || poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| (*a, *b));
     let area: f64 = sides().map(|(a, b)| cross(Vec2::ZERO, a, b)).sum();
     if area <= 0.0 {
         return None;
@@ -483,11 +401,7 @@ fn outer_ring(segs: &[(Vec2, Vec2)], tol: f64) -> Option<Vec<Vec2>> {
         }
         c
     };
-    if !adj
-        .keys()
-        .chain(edges.iter().map(|e| &e.0))
-        .all(|&i| inside(pt(i)))
-    {
+    if !adj.keys().chain(edges.iter().map(|e| &e.0)).all(|&i| inside(pt(i))) {
         return None;
     }
     Some(drop_straight(&poly, tol))
@@ -496,39 +410,26 @@ fn outer_ring(segs: &[(Vec2, Vec2)], tol: f64) -> Option<Vec<Vec2>> {
 fn on_segment(p: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let l = dx * dx + dy * dy;
-    let t = if l > 0.0 {
-        (((p.x - a.x) * dx + (p.y - a.y) * dy) / l).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let t = if l > 0.0 { (((p.x - a.x) * dx + (p.y - a.y) * dy) / l).clamp(0.0, 1.0) } else { 0.0 };
     det::hypot(p.x - a.x - t * dx, p.y - a.y - t * dy) <= tol
 }
 
 /// Whether `p` lies on segment c-d within `tol`, away from both its ends.
 fn on_inside(p: Vec2, c: Vec2, d: Vec2, tol: f64) -> bool {
-    det::hypot(p.x - c.x, p.y - c.y) > tol
-        && det::hypot(p.x - d.x, p.y - d.y) > tol
-        && on_segment(p, c, d, tol)
+    det::hypot(p.x - c.x, p.y - c.y) > tol && det::hypot(p.x - d.x, p.y - d.y) > tol && on_segment(p, c, d, tol)
 }
 
 /// Where segments a and b cross, inside both and away from their ends.
 fn crossing(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2, tol: f64) -> Option<Vec2> {
     let (d1, d2) = (cross(b0, b1, a0), cross(b0, b1, a1));
     let (d3, d4) = (cross(a0, a1, b0), cross(a0, a1, b1));
-    if (d1 > 0.0) == (d2 > 0.0)
-        || (d3 > 0.0) == (d4 > 0.0)
-        || d1 == 0.0
-        || d2 == 0.0
-        || d3 == 0.0
-        || d4 == 0.0
-    {
+    if (d1 > 0.0) == (d2 > 0.0) || (d3 > 0.0) == (d4 > 0.0) || d1 == 0.0 || d2 == 0.0 || d3 == 0.0 || d4 == 0.0 {
         return None;
     }
     let t = d1 / (d1 - d2);
     let x = Vec2::new(a0.x + (a1.x - a0.x) * t, a0.y + (a1.y - a0.y) * t);
     let away = |p: Vec2| det::hypot(x.x - p.x, x.y - p.y) > tol;
-    (away(a0) && away(a1) && away(b0) && away(b1) && x.x.is_finite() && x.y.is_finite())
-        .then_some(x)
+    (away(a0) && away(a1) && away(b0) && away(b1) && x.x.is_finite() && x.y.is_finite()).then_some(x)
 }
 
 /// The ring without corners that lie on the line through their neighbours.
@@ -569,9 +470,7 @@ fn thin(ring: &[Vec2], tol: f64) -> Vec<Vec2> {
 }
 
 fn tidy(ring: &[Vec2], tol: f64) -> Vec<Vec2> {
-    prune(ring, |a, p, b| {
-        det::hypot(p.x - a.x, p.y - a.y) <= tol || to_segment(a, b, p) <= tol
-    })
+    prune(ring, |a, p, b| det::hypot(p.x - a.x, p.y - a.y) <= tol || to_segment(a, b, p) <= tol)
 }
 
 /// How far `p` is from the segment `a`-`b`: from its line only between its ends, so a corner
@@ -579,11 +478,7 @@ fn tidy(ring: &[Vec2], tol: f64) -> Vec<Vec2> {
 fn to_segment(a: Vec2, b: Vec2, p: Vec2) -> f64 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let len2 = dx * dx + dy * dy;
-    let t = if len2 > 0.0 {
-        (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let t = if len2 > 0.0 { (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
     det::hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t))
 }
 
@@ -591,9 +486,7 @@ fn to_segment(a: Vec2, b: Vec2, p: Vec2) -> f64 {
 /// down to three: a corner is looked at again only once a neighbour of it goes.
 fn prune(ring: &[Vec2], drop: impl Fn(Vec2, Vec2, Vec2) -> bool) -> Vec<Vec2> {
     let n = ring.len();
-    let mut prev: Vec<usize> = (0..n)
-        .map(|i| if i == 0 { n.saturating_sub(1) } else { i - 1 })
-        .collect();
+    let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { n.saturating_sub(1) } else { i - 1 }).collect();
     let mut next: Vec<usize> = (0..n).map(|i| if i + 1 == n { 0 } else { i + 1 }).collect();
     let mut alive = vec![true; n];
     let mut left = n;
@@ -620,11 +513,7 @@ fn prune(ring: &[Vec2], drop: impl Fn(Vec2, Vec2, Vec2) -> bool) -> Vec<Vec2> {
         pending.insert(p);
         pending.insert(q);
     }
-    ring.iter()
-        .zip(&alive)
-        .filter(|(_, a)| **a)
-        .map(|(p, _)| *p)
-        .collect()
+    ring.iter().zip(&alive).filter(|(_, a)| **a).map(|(p, _)| *p).collect()
 }
 
 fn convex_hull(mut pts: Vec<Vec2>) -> Vec<Vec2> {

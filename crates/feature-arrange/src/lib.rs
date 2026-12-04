@@ -37,11 +37,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::math::Vec2;
+use solidcore::math::Vec2;
 
 pub mod coarsen;
 pub mod footprint;
 pub mod lay;
+pub mod record;
 pub mod rest;
 
 /// Most copies of all parts together [`arrange`] places.
@@ -71,15 +72,7 @@ pub struct Shape2 {
 impl Shape2 {
     /// The rectangle from (0, 0) to (`w`, `h`).
     pub fn rectangle(w: f64, h: f64) -> Shape2 {
-        Shape2 {
-            outer: vec![
-                Vec2::new(0.0, 0.0),
-                Vec2::new(w, 0.0),
-                Vec2::new(w, h),
-                Vec2::new(0.0, h),
-            ],
-            holes: Vec::new(),
-        }
+        Shape2 { outer: vec![Vec2::new(0.0, 0.0), Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)], holes: Vec::new() }
     }
 }
 
@@ -124,14 +117,7 @@ pub struct ArrangeOptions {
 
 impl Default for ArrangeOptions {
     fn default() -> Self {
-        ArrangeOptions {
-            method: ArrangeMethod::TrueShape,
-            spacing: 0.0,
-            margin: 0.0,
-            part_in_part: true,
-            improve: 0,
-            seed: 1,
-        }
+        ArrangeOptions { method: ArrangeMethod::TrueShape, spacing: 0.0, margin: 0.0, part_in_part: true, improve: 0, seed: 1 }
     }
 }
 
@@ -159,10 +145,7 @@ pub struct Bounds2 {
 
 impl Bounds2 {
     /// The box around nothing.
-    pub const EMPTY: Bounds2 = Bounds2 {
-        min: Vec2::new(f64::INFINITY, f64::INFINITY),
-        max: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-    };
+    pub const EMPTY: Bounds2 = Bounds2 { min: Vec2::new(f64::INFINITY, f64::INFINITY), max: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY) };
 
     /// Whether it holds no point.
     #[must_use]
@@ -173,10 +156,7 @@ impl Bounds2 {
     /// The box around both.
     #[must_use]
     pub fn union(self, o: Bounds2) -> Bounds2 {
-        Bounds2 {
-            min: Vec2::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y)),
-            max: Vec2::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y)),
-        }
+        Bounds2 { min: Vec2::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y)), max: Vec2::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y)) }
     }
 }
 
@@ -294,15 +274,8 @@ pub enum ArrangeError {
 /// [`ArrangeResult::unplaced`]; nothing placed ever overlaps another part, comes closer than the
 /// spacing to another part, leaves the sheet, covers one of its holes or comes closer than the
 /// margin to its edges. `cancel`, when set, stops the work within one part's search.
-pub fn arrange(
-    items: &[ArrangeItem],
-    sheet: &Shape2,
-    options: &ArrangeOptions,
-    cancel: Option<&AtomicBool>,
-) -> Result<ArrangeResult, ArrangeError> {
-    arrange_around(items, sheet, &[], options, &|| {
-        cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-    })
+pub fn arrange(items: &[ArrangeItem], sheet: &Shape2, options: &ArrangeOptions, cancel: Option<&AtomicBool>) -> Result<ArrangeResult, ArrangeError> {
+    arrange_around(items, sheet, &[], options, &|| cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
 }
 
 /// Most fixed obstacles [`arrange_around`] takes.
@@ -370,14 +343,8 @@ pub fn arrange_hurried(
         if copies > MAX_COPIES {
             return Err(ArrangeError::TooManyCopies);
         }
-        let kind = if item.quantity == 0 {
-            Kind {
-                poses: Vec::new(),
-                area: region.area,
-            }
-        } else {
-            Kind::new(&region, &item.rotations_deg, options.method)
-        };
+        let kind =
+            if item.quantity == 0 { Kind { poses: Vec::new(), area: region.area } } else { Kind::new(&region, &item.rotations_deg, options.method) };
         corners = corners.saturating_add(kind.poses.iter().map(|p| p.shape.corners()).sum());
         if corners > MAX_POSE_CORNERS {
             return Err(ArrangeError::TooMuchWork);
@@ -385,10 +352,7 @@ pub fn arrange_hurried(
         kinds.push(kind);
         // The same turns by their boxes, for when time runs short.
         boxes.push(if item.quantity == 0 {
-            Kind {
-                poses: Vec::new(),
-                area: region.area,
-            }
+            Kind { poses: Vec::new(), area: region.area }
         } else {
             Kind::new(&region, &item.rotations_deg, ArrangeMethod::Rectangular)
         });
@@ -409,13 +373,7 @@ pub fn arrange_hurried(
         let shape = region.shape.moved(region.min.sub(sheet.min));
         if shape.bbox.hits(&reach) {
             let poles = poles(&shape);
-            fixed.push(Laid {
-                kind: usize::MAX,
-                pose: 0,
-                at: P::new(0.0, 0.0),
-                shape,
-                poles,
-            });
+            fixed.push(Laid { kind: usize::MAX, pose: 0, at: P::new(0.0, 0.0), shape, poles });
         }
     }
     let ctx = Ctx {
@@ -435,20 +393,11 @@ pub fn arrange_hurried(
     // Largest first; ties keep the caller's order. Each part may take any of its turns.
     let mut order: Vec<Gene> = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        order.extend(std::iter::repeat_n(
-            Gene {
-                kind: i,
-                pose: None,
-            },
-            item.quantity,
-        ));
+        order.extend(std::iter::repeat_n(Gene { kind: i, pose: None }, item.quantity));
     }
     order.sort_by(|a, b| kinds_area(&kinds, b.kind).total_cmp(&kinds_area(&kinds, a.kind)));
 
-    let better = Better {
-        area: 1e-9 * sheet.area,
-        length: ctx.tol * 1e3,
-    };
+    let better = Better { area: 1e-9 * sheet.area, length: ctx.tol * 1e3 };
     let mut best = ctx.lay(&order, None)?;
     let mut rng = Rng(options.seed ^ 0x9E37_79B9_7F4A_7C15);
     for _ in 0..options.improve {
@@ -481,32 +430,14 @@ pub fn arrange_hurried(
             continue;
         };
         let shift = p.at.add(pose.base).add(sheet.min);
-        placed.push(Placement2 {
-            item: p.kind,
-            copy: *n,
-            angle: pose.angle,
-            shift: Vec2::new(shift.x, shift.y),
-        });
+        placed.push(Placement2 { item: p.kind, copy: *n, angle: pose.angle, shift: Vec2::new(shift.x, shift.y) });
         *n += 1;
         let b = p.shape.bbox.shift(sheet.min);
-        used = used.union(Bounds2 {
-            min: Vec2::new(b.min.x, b.min.y),
-            max: Vec2::new(b.max.x, b.max.y),
-        });
+        used = used.union(Bounds2 { min: Vec2::new(b.min.x, b.min.y), max: Vec2::new(b.max.x, b.max.y) });
         area += kind.area;
     }
-    let unplaced = items
-        .iter()
-        .zip(&done)
-        .map(|(item, n)| item.quantity.saturating_sub(*n))
-        .collect();
-    Ok(ArrangeResult {
-        placed,
-        unplaced,
-        used,
-        fill: area / sheet_area,
-        hurried: ctx.hurried.get(),
-    })
+    let unplaced = items.iter().zip(&done).map(|(item, n)| item.quantity.saturating_sub(*n)).collect();
+    Ok(ArrangeResult { placed, unplaced, used, fill: area / sheet_area, hurried: ctx.hurried.get() })
 }
 
 fn kinds_area(kinds: &[Kind], i: usize) -> f64 {
@@ -556,14 +487,8 @@ struct Box2 {
 }
 
 impl Box2 {
-    const EMPTY: Box2 = Box2 {
-        min: P::new(f64::INFINITY, f64::INFINITY),
-        max: P::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-    };
-    const ALL: Box2 = Box2 {
-        min: P::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-        max: P::new(f64::INFINITY, f64::INFINITY),
-    };
+    const EMPTY: Box2 = Box2 { min: P::new(f64::INFINITY, f64::INFINITY), max: P::new(f64::NEG_INFINITY, f64::NEG_INFINITY) };
+    const ALL: Box2 = Box2 { min: P::new(f64::NEG_INFINITY, f64::NEG_INFINITY), max: P::new(f64::INFINITY, f64::INFINITY) };
     fn at(p: P) -> Box2 {
         Box2 { min: p, max: p }
     }
@@ -574,34 +499,19 @@ impl Box2 {
         Box2::EMPTY.with(a).with(b)
     }
     fn with(self, p: P) -> Box2 {
-        Box2 {
-            min: P::new(self.min.x.min(p.x), self.min.y.min(p.y)),
-            max: P::new(self.max.x.max(p.x), self.max.y.max(p.y)),
-        }
+        Box2 { min: P::new(self.min.x.min(p.x), self.min.y.min(p.y)), max: P::new(self.max.x.max(p.x), self.max.y.max(p.y)) }
     }
     fn union(self, o: Box2) -> Box2 {
-        Box2 {
-            min: P::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y)),
-            max: P::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y)),
-        }
+        Box2 { min: P::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y)), max: P::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y)) }
     }
     fn grow(self, d: f64) -> Box2 {
-        Box2 {
-            min: P::new(self.min.x - d, self.min.y - d),
-            max: P::new(self.max.x + d, self.max.y + d),
-        }
+        Box2 { min: P::new(self.min.x - d, self.min.y - d), max: P::new(self.max.x + d, self.max.y + d) }
     }
     fn shift(self, by: P) -> Box2 {
-        Box2 {
-            min: self.min.add(by),
-            max: self.max.add(by),
-        }
+        Box2 { min: self.min.add(by), max: self.max.add(by) }
     }
     fn hits(&self, o: &Box2) -> bool {
-        self.min.x <= o.max.x
-            && o.min.x <= self.max.x
-            && self.min.y <= o.max.y
-            && o.min.y <= self.max.y
+        self.min.x <= o.max.x && o.min.x <= self.max.x && self.min.y <= o.max.y && o.min.y <= self.max.y
     }
     fn diag(&self) -> f64 {
         self.size().len()
@@ -613,29 +523,20 @@ impl Box2 {
 
 /// The edges of a closed ring.
 fn edges(ring: &[P]) -> impl Iterator<Item = (P, P)> + '_ {
-    ring.iter()
-        .copied()
-        .zip(ring.iter().copied().cycle().skip(1))
+    ring.iter().copied().zip(ring.iter().copied().cycle().skip(1))
 }
 
 /// Signed area, counter-clockwise positive; taken about the first corner so it stays accurate
 /// away from the origin.
 fn ring_area(ring: &[P]) -> f64 {
     let Some(&o) = ring.first() else { return 0.0 };
-    edges(ring)
-        .map(|(a, b)| a.sub(o).cross(b.sub(o)))
-        .sum::<f64>()
-        / 2.0
+    edges(ring).map(|(a, b)| a.sub(o).cross(b.sub(o))).sum::<f64>() / 2.0
 }
 
 fn seg_dist(p: P, a: P, b: P) -> f64 {
     let ab = b.sub(a);
     let l = ab.dot(ab);
-    let t = if l > 0.0 {
-        (p.sub(a).dot(ab) / l).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let t = if l > 0.0 { (p.sub(a).dot(ab) / l).clamp(0.0, 1.0) } else { 0.0 };
     p.sub(a.add(ab.scale(t))).len()
 }
 
@@ -645,26 +546,18 @@ fn crosses(a: P, b: P, c: P, d: P, tol: f64) -> bool {
     let side = |o: P, p: P, q: P| {
         let v = p.sub(o);
         let len = v.len();
-        if len == 0.0 {
-            0.0
-        } else {
-            v.cross(q.sub(o)) / len
-        }
+        if len == 0.0 { 0.0 } else { v.cross(q.sub(o)) / len }
     };
     let (d1, d2) = (side(c, d, a), side(c, d, b));
     let (d3, d4) = (side(a, b, c), side(a, b, d));
-    ((d1 > tol && d2 < -tol) || (d1 < -tol && d2 > tol))
-        && ((d3 > tol && d4 < -tol) || (d3 < -tol && d4 > tol))
+    ((d1 > tol && d2 < -tol) || (d1 < -tol && d2 > tol)) && ((d3 > tol && d4 < -tol) || (d3 < -tol && d4 > tol))
 }
 
 fn seg_seg_dist(a: P, b: P, c: P, d: P) -> f64 {
     if crosses(a, b, c, d, 0.0) {
         return 0.0;
     }
-    seg_dist(a, c, d)
-        .min(seg_dist(b, c, d))
-        .min(seg_dist(c, a, b))
-        .min(seg_dist(d, a, b))
+    seg_dist(a, c, d).min(seg_dist(b, c, d)).min(seg_dist(c, a, b)).min(seg_dist(d, a, b))
 }
 
 const TAU: f64 = std::f64::consts::TAU;
@@ -687,38 +580,19 @@ struct Wedge {
 impl Wedge {
     fn at(prev: P, w: P, next: P, side: f64) -> Wedge {
         let (to_prev, to_next) = (prev.sub(w), next.sub(w));
-        let (s, e) = if side > 0.0 {
-            (to_next, to_prev)
-        } else {
-            (to_prev, to_next)
-        };
+        let (s, e) = if side > 0.0 { (to_next, to_prev) } else { (to_prev, to_next) };
         let start = angle(s);
-        Wedge {
-            start,
-            width: (angle(e) - start).rem_euclid(TAU),
-        }
+        Wedge { start, width: (angle(e) - start).rem_euclid(TAU) }
     }
 
     fn turned_half(self) -> Wedge {
-        Wedge {
-            start: (self.start + PI).rem_euclid(TAU),
-            width: self.width,
-        }
+        Wedge { start: (self.start + PI).rem_euclid(TAU), width: self.width }
     }
 
     /// Convex pieces (each under half a turn).
     fn halves(self) -> [Wedge; 2] {
         let h = self.width / 2.0;
-        [
-            Wedge {
-                start: self.start,
-                width: h,
-            },
-            Wedge {
-                start: (self.start + h).rem_euclid(TAU),
-                width: h,
-            },
-        ]
+        [Wedge { start: self.start, width: h }, Wedge { start: (self.start + h).rem_euclid(TAU), width: h }]
     }
 
     /// Where the arc starts, measured counter-clockwise from direction angle `d`.
@@ -749,11 +623,7 @@ impl Wedge {
 
     /// The least turn clockwise from `d` into the arc within half a turn, if any.
     fn below(self, d: f64) -> f64 {
-        Wedge {
-            start: (2.0 * d - self.start - self.width).rem_euclid(TAU),
-            width: self.width,
-        }
-        .above(d)
+        Wedge { start: (2.0 * d - self.start - self.width).rem_euclid(TAU), width: self.width }.above(d)
     }
 }
 
@@ -764,12 +634,9 @@ fn corners_meet(dir: P, obstacle: Wedge, part: Wedge) -> bool {
     let d = angle(dir);
     let back = part.turned_half();
     obstacle.halves().into_iter().any(|o| {
-        back.halves().into_iter().any(|p| {
-            o.holds(d)
-                || p.holds(d)
-                || o.above(d) + p.below(d) < PI - ANGLE_TOL
-                || p.above(d) + o.below(d) < PI - ANGLE_TOL
-        })
+        back.halves()
+            .into_iter()
+            .any(|p| o.holds(d) || p.holds(d) || o.above(d) + p.below(d) < PI - ANGLE_TOL || p.above(d) + o.below(d) < PI - ANGLE_TOL)
     })
 }
 
@@ -791,27 +658,15 @@ struct Ring {
 impl Ring {
     fn new(pts: Vec<P>, side: f64) -> Ring {
         let n = pts.len();
-        let runs = (0..n / RUN + usize::from(n % RUN != 0))
-            .map(|k| {
-                (k * RUN..=((k + 1) * RUN).min(n)).fold(Box2::EMPTY, |b, i| {
-                    pts.get(i % n.max(1)).map_or(b, |p| b.with(*p))
-                })
-            })
+        let runs = (0..n / RUN + usize::from(!n.is_multiple_of(RUN)))
+            .map(|k| (k * RUN..=((k + 1) * RUN).min(n)).fold(Box2::EMPTY, |b, i| pts.get(i % n.max(1)).map_or(b, |p| b.with(*p))))
             .collect();
-        Ring {
-            bbox: Box2::of(&pts),
-            runs,
-            pts,
-            side,
-        }
+        Ring { bbox: Box2::of(&pts), runs, pts, side }
     }
 
     fn pt(&self, i: usize) -> P {
         let len = self.pts.len();
-        self.pts
-            .get(i % len.max(1))
-            .copied()
-            .unwrap_or(P::new(0.0, 0.0))
+        self.pts.get(i % len.max(1)).copied().unwrap_or(P::new(0.0, 0.0))
     }
 
     /// The edge from corner `i` to the next.
@@ -830,11 +685,7 @@ impl Ring {
 
     /// The corners (and the edges from them) of the runs whose box meets `b`.
     fn near<'a>(&'a self, b: &'a Box2) -> impl Iterator<Item = usize> + 'a {
-        self.runs
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.hits(b))
-            .flat_map(|(k, _)| self.run(k))
+        self.runs.iter().enumerate().filter(|(_, r)| r.hits(b)).flat_map(|(k, _)| self.run(k))
     }
 
     fn edges_near<'a>(&'a self, b: &'a Box2) -> impl Iterator<Item = (P, P)> + 'a {
@@ -852,11 +703,7 @@ impl Ring {
 }
 
 /// Pairs of runs, one of `x` and one of `y`, whose boxes meet once `x`'s are widened by `widen`.
-fn run_pairs(
-    x: &Ring,
-    widen: impl Fn(&Box2) -> Box2,
-    y: &Ring,
-) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+fn run_pairs(x: &Ring, widen: impl Fn(&Box2) -> Box2, y: &Ring) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
     let mut out = Vec::new();
     for (kx, bx) in x.runs.iter().enumerate() {
         let gx = widen(bx);
@@ -894,10 +741,7 @@ impl Shape {
     }
 
     fn moved(&self, by: P) -> Shape {
-        Shape {
-            rings: self.rings.iter().map(|r| r.moved(by)).collect(),
-            bbox: self.bbox.shift(by),
-        }
+        Shape { rings: self.rings.iter().map(|r| r.moved(by)).collect(), bbox: self.bbox.shift(by) }
     }
 
     fn outer(&self) -> &[Ring] {
@@ -912,10 +756,7 @@ impl Shape {
 /// Even-odd test: whether `q` is in the material of `rings` (holes included).
 fn in_material(q: P, rings: &[Ring]) -> bool {
     let mut c = false;
-    let ray = Box2 {
-        min: q,
-        max: P::new(f64::INFINITY, q.y),
-    };
+    let ray = Box2 { min: q, max: P::new(f64::INFINITY, q.y) };
     for r in rings {
         if !r.bbox.hits(&ray) {
             continue;
@@ -965,10 +806,7 @@ impl Region {
             raw.push(r);
         }
         let bbox = Box2::of(raw.iter().flatten());
-        let rings: Vec<Vec<P>> = raw
-            .iter()
-            .map(|r| r.iter().map(|p| p.sub(bbox.min)).collect())
-            .collect();
+        let rings: Vec<Vec<P>> = raw.iter().map(|r| r.iter().map(|p| p.sub(bbox.min)).collect()).collect();
         let size = bbox.diag();
         let tol = 1e-9 * size;
         if rings.iter().any(|r| ring_area(r).abs() <= tol * size) {
@@ -986,22 +824,14 @@ impl Region {
                 if !in_material(q, std::slice::from_ref(outer)) {
                     return Err(ArrangeError::HoleOutside { what: what.into() });
                 }
-                if holes
-                    .iter()
-                    .enumerate()
-                    .any(|(j, o)| j != i && in_material(q, std::slice::from_ref(o)))
-                {
+                if holes.iter().enumerate().any(|(j, o)| j != i && in_material(q, std::slice::from_ref(o))) {
                     return Err(ArrangeError::HolesNested { what: what.into() });
                 }
             }
         }
         let mut areas = shape.rings.iter().map(|r| ring_area(&r.pts).abs());
         let area = areas.next().unwrap_or(0.0) - areas.sum::<f64>();
-        Ok(Region {
-            shape,
-            min: bbox.min,
-            area,
-        })
+        Ok(Region { shape, min: bbox.min, area })
     }
 }
 
@@ -1014,22 +844,13 @@ pub fn apart(a: &Shape2, b: &Shape2, clear: f64) -> bool {
     };
     let (sa, sb) = (ra.shape.moved(ra.min), rb.shape.moved(rb.min));
     let tol = 1e-9 * sa.bbox.union(sb.bbox).diag();
-    !conflict(&sa.rings, &sb.rings, false, tol)
-        && !conflict(&sb.rings, &sa.rings, false, tol)
-        && clear_of(&sa, &sb, clear.max(0.0), tol)
+    !conflict(&sa.rings, &sb.rings, false, tol) && !conflict(&sb.rings, &sa.rings, false, tol) && clear_of(&sa, &sb, clear.max(0.0), tol)
 }
 
 /// Whether `ring` is a region outline [`arrange`] takes: at least three corners, an area, and no
 /// edge meeting another but at the corners neighbours share.
 pub(crate) fn is_simple(ring: &[Vec2]) -> bool {
-    Region::new(
-        &Shape2 {
-            outer: ring.to_vec(),
-            holes: Vec::new(),
-        },
-        "ring",
-    )
-    .is_ok()
+    Region::new(&Shape2 { outer: ring.to_vec(), holes: Vec::new() }, "ring").is_ok()
 }
 
 /// Whether any two edges of `rings` meet other than at the corner two neighbouring edges share,
@@ -1046,16 +867,7 @@ fn any_contact(rings: &[Vec<P>], tol: f64) -> bool {
     let mut all: Vec<E> = rings
         .iter()
         .enumerate()
-        .flat_map(|(ring, r)| {
-            edges(r).enumerate().map(move |(at, (a, b))| E {
-                ring,
-                at,
-                n: r.len(),
-                a,
-                b,
-                bbox: Box2::seg(a, b).grow(tol),
-            })
-        })
+        .flat_map(|(ring, r)| edges(r).enumerate().map(move |(at, (a, b))| E { ring, at, n: r.len(), a, b, bbox: Box2::seg(a, b).grow(tol) }))
         .collect();
     all.sort_by(|p, q| p.bbox.min.x.total_cmp(&q.bbox.min.x));
     for (i, e) in all.iter().enumerate() {
@@ -1106,9 +918,7 @@ fn conflict(a: &[Ring], b: &[Ring], b_out: bool, tol: f64) -> bool {
     let near_b = if b_out { Box2::ALL } else { bb };
     for ra in a {
         for (p, q) in ra.edges_near(&near_b) {
-            if (b_out || Box2::seg(p, q).hits(&bb))
-                && boundary_meets(p, q, Some(ra.side), b, flip, tol)
-            {
+            if (b_out || Box2::seg(p, q).hits(&bb)) && boundary_meets(p, q, Some(ra.side), b, flip, tol) {
                 return true;
             }
         }
@@ -1249,11 +1059,7 @@ fn sweep(part: &Shape, other: &Shape, dir: P, clear: f64, tol: f64, reach: f64, 
                             let (pp, v, pn) = rp.corner(j);
                             let rel = w.sub(v);
                             let at = rel.dot(dir);
-                            if at >= -tol
-                                && at < t
-                                && dir.cross(rel).abs() <= tol
-                                && corners_meet(dir, obstacle, Wedge::at(pp, v, pn, rp.side))
-                            {
+                            if at >= -tol && at < t && dir.cross(rel).abs() <= tol && corners_meet(dir, obstacle, Wedge::at(pp, v, pn, rp.side)) {
                                 t = at.max(0.0);
                             }
                         }
@@ -1283,26 +1089,16 @@ fn enter_capsule(o: P, d: P, a: P, b: P, r: f64, tol: f64, bad: f64) -> f64 {
     let (ou, ow, du, dw) = (rel.dot(u_dir), rel.dot(w_dir), d.dot(u_dir), d.dot(w_dir));
     if r <= tol {
         if ow.abs() <= tol {
-            return if ou > tol && ou < len - tol && dw * bad > 1e-12 {
-                0.0
-            } else {
-                f64::INFINITY
-            };
+            return if ou > tol && ou < len - tol && dw * bad > 1e-12 { 0.0 } else { f64::INFINITY };
         }
         if dw.abs() < 1e-12 {
             return f64::INFINITY;
         }
         let t = -ow / dw;
         let u = ou + du * t;
-        return if t > 0.0 && u > tol && u < len - tol {
-            t
-        } else {
-            f64::INFINITY
-        };
+        return if t > 0.0 && u > tol && u < len - tol { t } else { f64::INFINITY };
     }
-    enter_disk(o, d, a, r, tol)
-        .min(enter_disk(o, d, b, r, tol))
-        .min(enter_slab(ou, du, 0.0, len, ow, dw, r, tol))
+    enter_disk(o, d, a, r, tol).min(enter_disk(o, d, b, r, tol)).min(enter_slab(ou, du, 0.0, len, ow, dw, r, tol))
 }
 
 fn enter_disk(o: P, d: P, c: P, r: f64, tol: f64) -> f64 {
@@ -1332,11 +1128,7 @@ fn enter_slab(ou: f64, du: f64, u0: f64, u1: f64, ow: f64, dw: f64, r: f64, tol:
     let span = |o: f64, d: f64, lo: f64, hi: f64| -> Option<(f64, f64)> {
         if d.abs() < 1e-12 {
             // Moving along this axis' edges: inside only when strictly between them.
-            if o > lo + tol && o < hi - tol {
-                Some((f64::NEG_INFINITY, f64::INFINITY))
-            } else {
-                None
-            }
+            if o > lo + tol && o < hi - tol { Some((f64::NEG_INFINITY, f64::INFINITY)) } else { None }
         } else {
             let (a, b) = ((lo - o) / d, (hi - o) / d);
             Some((a.min(b), a.max(b)))
@@ -1427,32 +1219,19 @@ fn poles(shape: &Shape) -> Vec<Disc> {
         for o in out {
             d = d.min(q.sub(o.c).len() - o.r);
         }
-        if in_material(q, &shape.rings) {
-            d
-        } else {
-            -d
-        }
+        if in_material(q, &shape.rings) { d } else { -d }
     };
     for _ in 0..POLES {
         // Cells no wider than the thin side (at most 64 along the long one), centred on the box so
         // a thin part's middle line is among the first centres looked at.
         let h = (s.x.min(s.y) / 2.0).max(size / 128.0);
-        let (nx, ny) = (
-            (s.x / (2.0 * h)).ceil().max(1.0) as usize,
-            (s.y / (2.0 * h)).ceil().max(1.0) as usize,
-        );
+        let (nx, ny) = ((s.x / (2.0 * h)).ceil().max(1.0) as usize, (s.y / (2.0 * h)).ceil().max(1.0) as usize);
         let mid = b.min.add(s.scale(0.5));
         let mut heap = std::collections::BinaryHeap::new();
-        let mut best = Disc {
-            c: mid,
-            r: f64::NEG_INFINITY,
-        };
+        let mut best = Disc { c: mid, r: f64::NEG_INFINITY };
         for i in 0..nx {
             for j in 0..ny {
-                let c = P::new(
-                    mid.x + (2.0 * i as f64 - (nx - 1) as f64) * h,
-                    mid.y + (2.0 * j as f64 - (ny - 1) as f64) * h,
-                );
+                let c = P::new(mid.x + (2.0 * i as f64 - (nx - 1) as f64) * h, mid.y + (2.0 * j as f64 - (ny - 1) as f64) * h);
                 heap.push(Cell(room(c, &out), h * std::f64::consts::SQRT_2, c, h));
             }
         }
@@ -1499,11 +1278,7 @@ fn sin_cos_deg(deg: f64) -> (f64, f64) {
 
 impl Kind {
     fn new(region: &Region, rotations_deg: &[f64], method: ArrangeMethod) -> Kind {
-        let mut angles: Vec<f64> = rotations_deg
-            .iter()
-            .map(|a| a.rem_euclid(360.0))
-            .map(|a| if a > 360.0 - 1e-9 { 0.0 } else { a })
-            .collect();
+        let mut angles: Vec<f64> = rotations_deg.iter().map(|a| a.rem_euclid(360.0)).map(|a| if a > 360.0 - 1e-9 { 0.0 } else { a }).collect();
         if angles.is_empty() {
             angles.push(0.0);
         }
@@ -1515,49 +1290,21 @@ impl Kind {
             .map(|deg| {
                 let (s, c) = sin_cos_deg(deg);
                 let rot = |p: P| P::new(p.x * c - p.y * s, p.x * s + p.y * c);
-                let turned: Vec<Vec<P>> = region
-                    .shape
-                    .rings
-                    .iter()
-                    .map(|r| r.pts.iter().map(|&p| rot(p)).collect())
-                    .collect();
+                let turned: Vec<Vec<P>> = region.shape.rings.iter().map(|r| r.pts.iter().map(|&p| rot(p)).collect()).collect();
                 let b = Box2::of(turned.iter().flatten());
                 let rings = match method {
-                    ArrangeMethod::TrueShape => turned
-                        .iter()
-                        .map(|r| r.iter().map(|p| p.sub(b.min)).collect())
-                        .collect(),
+                    ArrangeMethod::TrueShape => turned.iter().map(|r| r.iter().map(|p| p.sub(b.min)).collect()).collect(),
                     ArrangeMethod::Rectangular => {
                         let s = b.size();
-                        vec![vec![
-                            P::new(0.0, 0.0),
-                            P::new(s.x, 0.0),
-                            P::new(s.x, s.y),
-                            P::new(0.0, s.y),
-                        ]]
+                        vec![vec![P::new(0.0, 0.0), P::new(s.x, 0.0), P::new(s.x, s.y), P::new(0.0, s.y)]]
                     }
                 };
                 // A point p of the caller's shape is rot(p - min) - b.min + at.
-                let poles = discs
-                    .iter()
-                    .map(|d| Disc {
-                        c: rot(d.c).sub(b.min),
-                        r: d.r,
-                    })
-                    .collect();
-                Pose {
-                    angle: deg.to_radians(),
-                    base: rot(region.min).add(b.min).scale(-1.0),
-                    size: b.size(),
-                    shape: Shape::new(rings),
-                    poles,
-                }
+                let poles = discs.iter().map(|d| Disc { c: rot(d.c).sub(b.min), r: d.r }).collect();
+                Pose { angle: deg.to_radians(), base: rot(region.min).add(b.min).scale(-1.0), size: b.size(), shape: Shape::new(rings), poles }
             })
             .collect();
-        Kind {
-            poses,
-            area: region.area,
-        }
+        Kind { poses, area: region.area }
     }
 }
 
@@ -1582,21 +1329,12 @@ const MAX_STARTS: usize = 1 << 17;
 impl Grid {
     fn new(over: Box2) -> Grid {
         let s = over.size();
-        let cell = P::new(
-            (s.x / GRID as f64).max(f64::MIN_POSITIVE),
-            (s.y / GRID as f64).max(f64::MIN_POSITIVE),
-        );
-        Grid {
-            min: over.min,
-            cell,
-            cells: vec![Vec::new(); GRID * GRID],
-        }
+        let cell = P::new((s.x / GRID as f64).max(f64::MIN_POSITIVE), (s.y / GRID as f64).max(f64::MIN_POSITIVE));
+        Grid { min: over.min, cell, cells: vec![Vec::new(); GRID * GRID] }
     }
 
     fn span(&self, b: &Box2) -> (usize, usize, usize, usize) {
-        let at = |v: f64, lo: f64, c: f64| {
-            ((v - lo) / c).floor().max(0.0).min((GRID - 1) as f64) as usize
-        };
+        let at = |v: f64, lo: f64, c: f64| ((v - lo) / c).floor().max(0.0).min((GRID - 1) as f64) as usize;
         (
             at(b.min.x, self.min.x, self.cell.x),
             at(b.max.x, self.min.x, self.cell.x),
@@ -1694,11 +1432,7 @@ impl Better {
 
 impl Ctx<'_> {
     fn cancelled(&self) -> Result<(), ArrangeError> {
-        if (self.cancel)() {
-            Err(ArrangeError::Cancelled)
-        } else {
-            Ok(())
-        }
+        if (self.cancel)() { Err(ArrangeError::Cancelled) } else { Ok(()) }
     }
 
     /// Lays out the parts in `order`; with `base`, reuses its layout of the first `from` entries
@@ -1707,16 +1441,9 @@ impl Ctx<'_> {
         let from = base.map_or(0, |(_, f)| f);
         let (mut laid, mut after, mut failed) = match base {
             Some((b, f)) => {
-                let keep = f
-                    .checked_sub(1)
-                    .and_then(|i| b.after.get(i))
-                    .copied()
-                    .unwrap_or(self.fixed.len());
+                let keep = f.checked_sub(1).and_then(|i| b.after.get(i)).copied().unwrap_or(self.fixed.len());
                 (
-                    b.parts
-                        .get(..keep)
-                        .map(<[Laid]>::to_vec)
-                        .unwrap_or_default(),
+                    b.parts.get(..keep).map(<[Laid]>::to_vec).unwrap_or_default(),
                     b.after.get(..f).map(<[usize]>::to_vec).unwrap_or_default(),
                     b.failed.get(..f).map(<[bool]>::to_vec).unwrap_or_default(),
                 )
@@ -1728,10 +1455,11 @@ impl Ctx<'_> {
         // full sheet fast.)
         let mut no_room = vec![false; self.kinds.len()];
         for (g, f) in order.iter().zip(&failed) {
-            if *f && g.pose.is_none() {
-                if let Some(n) = no_room.get_mut(g.kind) {
-                    *n = true;
-                }
+            if *f
+                && g.pose.is_none()
+                && let Some(n) = no_room.get_mut(g.kind)
+            {
+                *n = true;
             }
         }
         let mut grid = Grid::new(self.sheet.bbox);
@@ -1740,11 +1468,7 @@ impl Ctx<'_> {
             grid.insert(i, &l.shape.bbox);
             area += kinds_area(self.kinds, l.kind);
         }
-        for &Gene {
-            kind: k,
-            pose: lock,
-        } in order.iter().skip(from)
-        {
+        for &Gene { kind: k, pose: lock } in order.iter().skip(from) {
             self.cancelled()?;
             let hurry = (self.hurry)();
             self.hurried.set(self.hurried.get().max(hurry));
@@ -1754,16 +1478,10 @@ impl Ctx<'_> {
                 continue;
             }
             let mut fail = false;
-            let kinds = if hurry >= Hurry::Boxes {
-                self.boxes
-            } else {
-                self.kinds
-            };
+            let kinds = if hurry >= Hurry::Boxes { self.boxes } else { self.kinds };
             let free = kinds.get(k).filter(|_| no_room.get(k) == Some(&false));
             if let Some(kind) = free {
-                if let Some(l) =
-                    self.best_spot(k, kind, lock, &laid, &grid, hurry >= Hurry::Quick)?
-                {
+                if let Some(l) = self.best_spot(k, kind, lock, &laid, &grid, hurry >= Hurry::Quick)? {
                     area += kind.area;
                     grid.insert(laid.len(), &l.shape.bbox);
                     laid.push(l);
@@ -1779,19 +1497,8 @@ impl Ctx<'_> {
         }
         let own = laid.get(self.fixed.len()..).unwrap_or_default();
         let used = own.iter().fold(Box2::EMPTY, |b, l| b.union(l.shape.bbox));
-        let (top, right) = if own.is_empty() {
-            (0.0, 0.0)
-        } else {
-            (used.max.y, used.max.x)
-        };
-        Ok(Layout {
-            parts: laid,
-            after,
-            failed,
-            area,
-            top,
-            right,
-        })
+        let (top, right) = if own.is_empty() { (0.0, 0.0) } else { (used.max.y, used.max.x) };
+        Ok(Layout { parts: laid, after, failed, area, top, right })
     }
 
     /// The best spot for a part of kind `k`, at any of its turns or only at `lock`.
@@ -1815,26 +1522,13 @@ impl Ctx<'_> {
         // leftmost). Settling only moves a part down or left, so the first few that fit hold the
         // best spots; later ones only get looked at when those fail.
         let mut cands: Vec<(f64, f64, usize, P)> = Vec::new();
-        let order = |a: &(f64, f64, usize, P), b: &(f64, f64, usize, P)| {
-            a.0.total_cmp(&b.0)
-                .then(a.1.total_cmp(&b.1))
-                .then(a.2.cmp(&b.2))
-        };
-        for (pi, pose) in kind
-            .poses
-            .iter()
-            .enumerate()
-            .filter(|(pi, _)| lock.is_none_or(|l| l == *pi))
-        {
+        let order = |a: &(f64, f64, usize, P), b: &(f64, f64, usize, P)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2));
+        for (pi, pose) in kind.poses.iter().enumerate().filter(|(pi, _)| lock.is_none_or(|l| l == *pi)) {
             self.cancelled()?;
             if behind() >= Hurry::Stop {
                 return Ok(None);
             }
-            cands.extend(
-                self.starts(pose, laid, !quick)
-                    .into_iter()
-                    .map(|at| (at.y + pose.size.y, at.x + pose.size.x, pi, at)),
-            );
+            cands.extend(self.starts(pose, laid, !quick).into_iter().map(|at| (at.y + pose.size.y, at.x + pose.size.x, pi, at)));
             if cands.len() > 2 * MAX_STARTS {
                 cands.select_nth_unstable_by(MAX_STARTS, order);
                 cands.truncate(MAX_STARTS);
@@ -1857,11 +1551,7 @@ impl Ctx<'_> {
                 break;
             }
             // Nothing further down the list can beat a settled spot below its start.
-            if found > 0
-                && best.as_ref().is_some_and(|(_, _, o)| {
-                    top > o.max.y + q || (top > o.max.y - q && right >= o.max.x - q)
-                })
-            {
+            if found > 0 && best.as_ref().is_some_and(|(_, _, o)| top > o.max.y + q || (top > o.max.y - q && right >= o.max.x - q)) {
                 break;
             }
             let Some(pose) = kind.poses.get(pi) else {
@@ -1877,10 +1567,7 @@ impl Ctx<'_> {
                 continue;
             }
             found += 1;
-            let b = Box2 {
-                min: at,
-                max: at.add(pose.size),
-            };
+            let b = Box2 { min: at, max: at.add(pose.size) };
             let better = match &best {
                 None => true,
                 Some((_, _, o)) => {
@@ -1902,14 +1589,7 @@ impl Ctx<'_> {
                 pose: pi,
                 at,
                 shape: pose.shape.moved(at),
-                poles: pose
-                    .poles
-                    .iter()
-                    .map(|d| Disc {
-                        c: d.c.add(at),
-                        r: d.r,
-                    })
-                    .collect(),
+                poles: pose.poles.iter().map(|d| Disc { c: d.c.add(at), r: d.r }).collect(),
             })
         }))
     }
@@ -1954,10 +1634,7 @@ impl Ctx<'_> {
     fn starts(&self, pose: &Pose, laid: &[Laid], contacts: bool) -> Vec<P> {
         let sb = self.sheet.bbox;
         let (m, s, w, h) = (self.margin, self.spacing, pose.size.x, pose.size.y);
-        let (lo, hi) = (
-            P::new(sb.min.x + m, sb.min.y + m),
-            P::new(sb.max.x - m - w, sb.max.y - m - h),
-        );
+        let (lo, hi) = (P::new(sb.min.x + m, sb.min.y + m), P::new(sb.max.x - m - w, sb.max.y - m - h));
         if lo.x > hi.x + self.tol || lo.y > hi.y + self.tol {
             return Vec::new();
         }
@@ -1965,37 +1642,23 @@ impl Ctx<'_> {
         let mut out = Vec::new();
         let n = 16;
         for i in 0..=n {
-            out.push(P::new(
-                lo.x + (hi.x - lo.x) * f64::from(i) / f64::from(n),
-                top,
-            ));
+            out.push(P::new(lo.x + (hi.x - lo.x) * f64::from(i) / f64::from(n), top));
         }
         for r in self.sheet.outer() {
             for c in &r.pts {
-                out.extend([
-                    P::new(c.x, c.y),
-                    P::new(c.x - w, c.y),
-                    P::new(c.x, c.y - h),
-                    P::new(c.x - w, c.y - h),
-                ]);
+                out.extend([P::new(c.x, c.y), P::new(c.x - w, c.y), P::new(c.x, c.y - h), P::new(c.x - w, c.y - h)]);
             }
         }
         for r in &self.sheet.rings {
             self.contacts(pose, r, -r.side, m, &mut out);
         }
-        let pile_top = laid
-            .iter()
-            .fold(f64::NEG_INFINITY, |t, l| t.max(l.shape.bbox.max.y));
+        let pile_top = laid.iter().fold(f64::NEG_INFINITY, |t, l| t.max(l.shape.bbox.max.y));
         for l in laid {
             let b = l.shape.bbox;
             // Dropping from the top and corner contacts only help beside the parts that are not
             // buried (and in holes).
             if b.max.y >= pile_top - 2.0 * h - s {
-                out.extend([
-                    P::new(b.max.x + s, top),
-                    P::new(b.min.x, top),
-                    P::new(b.min.x - s - w, top),
-                ]);
+                out.extend([P::new(b.max.x + s, top), P::new(b.min.x, top), P::new(b.min.x - s - w, top)]);
                 for r in l.shape.outer().iter().filter(|_| contacts) {
                     self.contacts(pose, r, r.side, s, &mut out);
                 }
@@ -2021,50 +1684,28 @@ impl Ctx<'_> {
                     if free.x < -self.tol || free.y < -self.tol {
                         continue;
                     }
-                    for (fx, fy) in [
-                        (0.0, 0.0),
-                        (0.5, 0.0),
-                        (1.0, 0.0),
-                        (0.0, 0.5),
-                        (0.5, 0.5),
-                        (1.0, 0.5),
-                        (0.0, 1.0),
-                        (0.5, 1.0),
-                        (1.0, 1.0),
-                    ] {
-                        out.push(P::new(
-                            hb.min.x + s + fx * free.x.max(0.0),
-                            hb.min.y + s + fy * free.y.max(0.0),
-                        ));
+                    for (fx, fy) in [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 0.5), (0.5, 0.5), (1.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 1.0)] {
+                        out.push(P::new(hb.min.x + s + fx * free.x.max(0.0), hb.min.y + s + fy * free.y.max(0.0)));
                     }
                 }
             }
         }
         let upright = self.sheet.rings.len() == 1
-            && self.sheet.outer().iter().all(|r| {
-                r.pts.len() == 4
-                    && r.pts.iter().all(|p| {
-                        (p.x == sb.min.x || p.x == sb.max.x) && (p.y == sb.min.y || p.y == sb.max.y)
-                    })
-            });
+            && self
+                .sheet
+                .outer()
+                .iter()
+                .all(|r| r.pts.len() == 4 && r.pts.iter().all(|p| (p.x == sb.min.x || p.x == sb.max.x) && (p.y == sb.min.y || p.y == sb.max.y)));
         if !upright {
             let n = 10;
             for i in 0..=n {
                 for j in 0..=n {
-                    out.push(P::new(
-                        lo.x + (hi.x - lo.x) * f64::from(i) / f64::from(n),
-                        lo.y + (hi.y - lo.y) * f64::from(j) / f64::from(n),
-                    ));
+                    out.push(P::new(lo.x + (hi.x - lo.x) * f64::from(i) / f64::from(n), lo.y + (hi.y - lo.y) * f64::from(j) / f64::from(n)));
                 }
             }
         }
         let q = self.tol * 1e3;
-        out.retain(|p| {
-            p.x >= lo.x - self.tol
-                && p.x <= hi.x + self.tol
-                && p.y >= lo.y - self.tol
-                && p.y <= hi.y + self.tol
-        });
+        out.retain(|p| p.x >= lo.x - self.tol && p.x <= hi.x + self.tol && p.y >= lo.y - self.tol && p.y <= hi.y + self.tol);
         out.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
         out.dedup_by(|a, b| (a.x - b.x).abs() < q && (a.y - b.y).abs() < q);
         out
@@ -2074,15 +1715,8 @@ impl Ctx<'_> {
     /// placed part by the spacing.
     fn fits(&self, pose: &Pose, at: P, laid: &[Laid], grid: &Grid) -> bool {
         let (tol, m, sb) = (self.tol, self.margin, self.sheet.bbox);
-        let b = Box2 {
-            min: at,
-            max: at.add(pose.size),
-        };
-        if b.min.x < sb.min.x + m - tol
-            || b.min.y < sb.min.y + m - tol
-            || b.max.x > sb.max.x - m + tol
-            || b.max.y > sb.max.y - m + tol
-        {
+        let b = Box2 { min: at, max: at.add(pose.size) };
+        if b.min.x < sb.min.x + m - tol || b.min.y < sb.min.y + m - tol || b.max.x > sb.max.x - m + tol || b.max.y > sb.max.y - m + tol {
             return false;
         }
         let near: Vec<&Laid> = grid
@@ -2095,10 +1729,7 @@ impl Ctx<'_> {
         for l in &near {
             for d in &pose.poles {
                 let c = d.c.add(at);
-                if l.poles
-                    .iter()
-                    .any(|e| c.sub(e.c).len() + tol < d.r + e.r + self.spacing)
-                {
+                if l.poles.iter().any(|e| c.sub(e.c).len() + tol < d.r + e.r + self.spacing) {
                     return false;
                 }
             }
@@ -2106,16 +1737,11 @@ impl Ctx<'_> {
         let part = pose.shape.moved(at);
         // On a plain rectangle the box check above is the whole check.
         let plain = matches!(self.sheet.rings.as_slice(), [r] if r.pts.len() == 4 && r.pts.iter().all(|p| (p.x == sb.min.x || p.x == sb.max.x) && (p.y == sb.min.y || p.y == sb.max.y)));
-        if !plain
-            && (conflict(&part.rings, &self.sheet.rings, true, tol)
-                || !clear_of(&part, self.sheet, m, tol))
-        {
+        if !plain && (conflict(&part.rings, &self.sheet.rings, true, tol) || !clear_of(&part, self.sheet, m, tol)) {
             return false;
         }
         for l in near {
-            if conflict(&part.rings, &l.shape.rings, false, tol)
-                || !clear_of(&part, &l.shape, self.spacing, tol)
-            {
+            if conflict(&part.rings, &l.shape.rings, false, tol) || !clear_of(&part, &l.shape, self.spacing, tol) {
                 return false;
             }
             // Without part-in-part, neither may sit in the other's hole.
@@ -2133,12 +1759,7 @@ impl Ctx<'_> {
             let mut moved = 0.0;
             for dir in [P::new(0.0, -1.0), P::new(-1.0, 0.0)] {
                 // Short of a band by a hair, so rounding never leaves a gap below the spacing.
-                let t = self.travel(pose, at, dir, laid, grid)
-                    - if self.spacing > self.tol || self.margin > self.tol {
-                        self.tol
-                    } else {
-                        0.0
-                    };
+                let t = self.travel(pose, at, dir, laid, grid) - if self.spacing > self.tol || self.margin > self.tol { self.tol } else { 0.0 };
                 if t.is_finite() && t > self.tol {
                     at = at.add(dir.scale(t));
                     moved += t;
@@ -2157,21 +1778,12 @@ impl Ctx<'_> {
         let part = pose.shape.moved(at);
         let pb = part.bbox;
         let sb = self.sheet.bbox;
-        let reach = if dir.y < 0.0 {
-            pb.min.y - sb.min.y
-        } else {
-            pb.min.x - sb.min.x
-        }
-        .max(0.0);
+        let reach = if dir.y < 0.0 { pb.min.y - sb.min.y } else { pb.min.x - sb.min.x }.max(0.0);
         let swept = pb.union(pb.shift(dir.scale(reach)));
         let mut t = sweep(&part, self.sheet, dir, self.margin, self.tol, reach, true);
         // Nearest obstacles first, so the search stops once the next one is farther than `t`.
         let ahead = |o: &Box2| {
-            if dir.y < 0.0 {
-                pb.min.y - o.max.y
-            } else {
-                pb.min.x - o.max.x
-            }
+            if dir.y < 0.0 { pb.min.y - o.max.y } else { pb.min.x - o.max.x }
         };
         let mut near: Vec<(f64, usize)> = grid
             .query(&swept.grow(self.spacing + self.tol))
@@ -2184,15 +1796,7 @@ impl Ctx<'_> {
                 break;
             }
             if let Some(l) = laid.get(i) {
-                t = t.min(sweep(
-                    &part,
-                    &l.shape,
-                    dir,
-                    self.spacing,
-                    self.tol,
-                    t.min(reach) + self.tol,
-                    false,
-                ));
+                t = t.min(sweep(&part, &l.shape, dir, self.spacing, self.tol, t.min(reach) + self.tol, false));
             }
         }
         t
@@ -2212,10 +1816,7 @@ struct Rng(u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         self.0 >> 33
     }
 
@@ -2231,11 +1832,7 @@ impl Rng {
     /// `poses(kind)` turns (or freeing it again), and the first index where it differs; none
     /// when nothing can change. Holding a turn reaches layouts the greedy choice of the lowest
     /// spot never makes: a part stood on end in a row with its likes rather than laid flat.
-    fn reorder(
-        &mut self,
-        order: &[Gene],
-        poses: impl Fn(usize) -> usize,
-    ) -> Option<(Vec<Gene>, usize)> {
+    fn reorder(&mut self, order: &[Gene], poses: impl Fn(usize) -> usize) -> Option<(Vec<Gene>, usize)> {
         if order.is_empty() {
             return None;
         }
@@ -2256,20 +1853,9 @@ impl Rng {
                 1 => {
                     // Moves the gene at `a` to `b` among the others.
                     if let Some(&k) = next.get(a) {
-                        let rest: Vec<Gene> = next
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| *i != a)
-                            .map(|(_, g)| *g)
-                            .collect();
+                        let rest: Vec<Gene> = next.iter().enumerate().filter(|(i, _)| *i != a).map(|(_, g)| *g).collect();
                         let at = b.min(rest.len());
-                        next = rest
-                            .iter()
-                            .take(at)
-                            .copied()
-                            .chain(std::iter::once(k))
-                            .chain(rest.iter().skip(at).copied())
-                            .collect();
+                        next = rest.iter().take(at).copied().chain(std::iter::once(k)).chain(rest.iter().skip(at).copied()).collect();
                     }
                 }
                 _ => {
@@ -2290,8 +1876,8 @@ impl Rng {
     }
 }
 
-use crate::math::det;
-pub use coarsen::{coarsen, COARSEN_BUDGET};
+pub use coarsen::{COARSEN_BUDGET, coarsen};
+use solidcore::math::det;
 
 /// The line `by` inside a sheet's closed ring, to show its margin: an outer ring moved inward, a
 /// hole's (`hole`) outward. Each side moves along its normal and the corners are where the moved
@@ -2311,11 +1897,7 @@ pub fn margin_line(ring: &[Vec2], by: f64, hole: bool) -> Option<Vec<Vec2>> {
         return None;
     }
     // Into a counter-clockwise ring is to the left of its sides.
-    let side = if (twice_area > 0.0) == hole {
-        -1.0
-    } else {
-        1.0
-    };
+    let side = if (twice_area > 0.0) == hole { -1.0 } else { 1.0 };
     let normal = |a: Vec2, b: Vec2| {
         let d = b - a;
         let len = d.length();
@@ -2329,11 +1911,7 @@ pub fn margin_line(ring: &[Vec2], by: f64, hole: bool) -> Option<Vec<Vec2>> {
         };
         let s = a + b;
         let along = s.dot(a);
-        let scale = if along.abs() < 1e-9 {
-            0.0
-        } else {
-            (by / along).min(4.0 * by / s.length().max(1e-12))
-        };
+        let scale = if along.abs() < 1e-9 { 0.0 } else { (by / along).min(4.0 * by / s.length().max(1e-12)) };
         out.push(here + s * scale);
     }
     (out.len() >= 3).then_some(out)

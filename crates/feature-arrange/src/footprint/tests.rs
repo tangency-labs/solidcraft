@@ -1,27 +1,16 @@
 use super::*;
-use crate::math::det;
+use solidcore::math::det;
 
 fn line(a: (f64, f64), b: (f64, f64)) -> Seg2 {
-    Seg2::Line {
-        a: Vec2::new(a.0, a.1),
-        b: Vec2::new(b.0, b.1),
-    }
+    Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) }
 }
 
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Seg2> {
-    vec![
-        line((x0, y0), (x1, y0)),
-        line((x1, y0), (x1, y1)),
-        line((x1, y1), (x0, y1)),
-        line((x0, y1), (x0, y0)),
-    ]
+    vec![line((x0, y0), (x1, y0)), line((x1, y0), (x1, y1)), line((x1, y1), (x0, y1)), line((x0, y1), (x0, y0))]
 }
 
 fn area(r: &[Vec2]) -> f64 {
-    (0..r.len())
-        .map(|k| cross(Vec2::ZERO, r[k], r[(k + 1) % r.len()]))
-        .sum::<f64>()
-        / 2.0
+    (0..r.len()).map(|k| cross(Vec2::ZERO, r[k], r[(k + 1) % r.len()])).sum::<f64>() / 2.0
 }
 
 #[test]
@@ -47,11 +36,7 @@ fn overlapping_outlines_give_their_union() {
     c.extend(rect(0.0, 5.0, 10.0, 30.0));
     let f = outline_of(&c).unwrap();
     assert!(!f.hull);
-    assert!(
-        (area(&f.shape.outer) - (300.0 + 200.0)).abs() < 1e-9,
-        "{:?}",
-        f.shape.outer
-    );
+    assert!((area(&f.shape.outer) - (300.0 + 200.0)).abs() < 1e-9, "{:?}", f.shape.outer);
     assert_eq!(f.shape.outer.len(), 6);
 }
 
@@ -60,28 +45,14 @@ fn arcs_are_flattened_within_the_reported_error() {
     // A slot: two half circles joined by lines.
     let c = vec![
         line((0.0, 0.0), (50.0, 0.0)),
-        Seg2::Arc {
-            center: Vec2::new(50.0, 10.0),
-            radius: 10.0,
-            start: -std::f64::consts::FRAC_PI_2,
-            sweep: std::f64::consts::PI,
-        },
+        Seg2::Arc { center: Vec2::new(50.0, 10.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
         line((50.0, 20.0), (0.0, 20.0)),
-        Seg2::Arc {
-            center: Vec2::new(0.0, 10.0),
-            radius: 10.0,
-            start: std::f64::consts::FRAC_PI_2,
-            sweep: std::f64::consts::PI,
-        },
+        Seg2::Arc { center: Vec2::new(0.0, 10.0), radius: 10.0, start: std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
     ];
     let f = outline_of(&c).unwrap();
     let want = 50.0 * 20.0 + std::f64::consts::PI * 100.0;
     let got = area(&f.shape.outer);
-    assert!(
-        got <= want + 1e-9 && got > want - f.error * 2.0 * (50.0 + 20.0 * std::f64::consts::PI),
-        "{got} {want} {}",
-        f.error
-    );
+    assert!(got <= want + 1e-9 && got > want - f.error * 2.0 * (50.0 + 20.0 * std::f64::consts::PI), "{got} {want} {}", f.error);
     // Every corner of the outline is on the true curve, within the error.
     for p in &f.shape.outer {
         let d = if p.x < 0.0 {
@@ -108,11 +79,7 @@ fn a_curve_drawn_as_many_short_lines_is_flattened_within_the_reported_error() {
     let c: Vec<Seg2> = (0..n).map(|k| line(at(k), at(k + 1))).collect();
     let f = outline_of(&c).unwrap();
     assert!(!f.hull, "{}", f.shape.outer.len());
-    assert!(
-        f.shape.outer.len() <= MAX_CORNERS,
-        "{}",
-        f.shape.outer.len()
-    );
+    assert!(f.shape.outer.len() <= MAX_CORNERS, "{}", f.shape.outer.len());
     assert!(f.error > 0.0 && f.error < 0.1, "{}", f.error);
     // Every corner of the outline is on the rim, and every rim corner is within the error of
     // the outline's edges.
@@ -153,8 +120,7 @@ fn a_shadow_in_pieces_or_pinched_gets_a_hull_that_covers_it() {
 #[test]
 fn crossing_lines_split_and_stray_lines_are_dropped() {
     // A star of two crossing triangles, and a stray tail sticking out of a square.
-    let tri =
-        |a: (f64, f64), b: (f64, f64), c: (f64, f64)| vec![line(a, b), line(b, c), line(c, a)];
+    let tri = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| vec![line(a, b), line(b, c), line(c, a)];
     let mut c = tri((0.0, 0.0), (20.0, 0.0), (10.0, 17.0));
     c.extend(tri((0.0, 11.0), (20.0, 11.0), (10.0, -6.0)));
     let f = outline_of(&c).unwrap();
@@ -171,22 +137,11 @@ fn crossing_lines_split_and_stray_lines_are_dropped() {
 fn a_spike_tip_is_never_tidied_away() {
     // The tip (10, 0) is nearly on the line through its neighbours but far from the segment
     // between them: dropping it would lose the spike.
-    let ring = [
-        Vec2::new(0.0, 0.0),
-        Vec2::new(10.0, 0.0),
-        Vec2::new(1.0, 5e-8),
-        Vec2::new(0.0, 1.0),
-    ];
+    let ring = [Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(1.0, 5e-8), Vec2::new(0.0, 1.0)];
     assert_eq!(tidy(&ring, 1e-6).len(), 4);
     assert_eq!(thin(&ring, 1e-6).len(), 4);
     // A corner on a straight edge still goes.
-    let straight = [
-        Vec2::new(0.0, 0.0),
-        Vec2::new(5.0, 1e-9),
-        Vec2::new(10.0, 0.0),
-        Vec2::new(10.0, 10.0),
-        Vec2::new(0.0, 10.0),
-    ];
+    let straight = [Vec2::new(0.0, 0.0), Vec2::new(5.0, 1e-9), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)];
     assert_eq!(tidy(&straight, 1e-6).len(), 4);
 }
 
@@ -212,8 +167,5 @@ fn hostile_drawings_are_errors_never_panics() {
     assert!(outline_of(&[line((f64::NAN, 0.0), (1.0, 1.0))]).is_err());
     // A single line has no area: its hull is two points.
     assert!(outline_of(&[line((0.0, 0.0), (1.0, 1.0))]).is_err());
-    let _ = outline_of(&[
-        line((-1e12, -1e12), (1e12, 1e12)),
-        line((1e12, -1e12), (-1e12, 1e12)),
-    ]);
+    let _ = outline_of(&[line((-1e12, -1e12), (1e12, 1e12)), line((1e12, -1e12), (-1e12, 1e12))]);
 }

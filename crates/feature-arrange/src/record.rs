@@ -1,22 +1,22 @@
-//! Arrange on the record: the kernel's [`solidcore::arrange`] packing of outlines on sheets, the
+//! Arrange on the record: the kernel's [`crate`] packing of outlines on sheets, the
 //! footprints of record bodies seen from above, the flat sides they can be laid on and the turns
 //! that lay them there. Bodies are copied into the kernel's kinds as the hidden-line drawing
-//! copies them ([`crate::hlr`]); shapes and vectors are copied field by field.
+//! copies them ([`solidcore_ops::hlr`]); shapes and vectors are copied field by field.
 //!
 //! Nothing here computes: every answer is the kernel's.
 
-use solidcore::arrange as k;
-use solidcore::arrange::footprint as kf;
-use solidcore::arrange::lay as kl;
-use solidcore::arrange::rest as kr;
+use crate as k;
+use crate::footprint as kf;
+use crate::lay as kl;
+use crate::rest as kr;
 use solidcore_convert::{record_vec2, record_vec3, vec2, vec3};
 use solidcore_record::brep::{Brep, Shell};
 use solidcore_record::{Vec2, Vec3};
 
 pub use k::coarsen::COARSEN_BUDGET;
 pub use k::{
-    ArrangeError, ArrangeMethod, ArrangeOptions, Hurry, MAX_COORD, MAX_COPIES, MAX_CORNERS,
-    MAX_IMPROVE, MAX_OBSTACLES, MAX_POSE_CORNERS, MAX_ROTATIONS,
+    ArrangeError, ArrangeMethod, ArrangeOptions, Hurry, MAX_COORD, MAX_COPIES, MAX_CORNERS, MAX_IMPROVE, MAX_OBSTACLES, MAX_POSE_CORNERS,
+    MAX_ROTATIONS,
 };
 pub use kf::{FootprintError, MAX_PIECES};
 pub use kr::{CHORD, MAX_FACE_CORNERS, MAX_SIDES};
@@ -40,17 +40,11 @@ fn record_ring(r: &[solidcore::math::Vec2]) -> Vec<Vec2> {
 
 impl Shape2 {
     fn kernel(&self) -> k::Shape2 {
-        k::Shape2 {
-            outer: ring(&self.outer),
-            holes: self.holes.iter().map(|h| ring(h)).collect(),
-        }
+        k::Shape2 { outer: ring(&self.outer), holes: self.holes.iter().map(|h| ring(h)).collect() }
     }
 
     fn of(s: &k::Shape2) -> Shape2 {
-        Shape2 {
-            outer: record_ring(&s.outer),
-            holes: s.holes.iter().map(|h| record_ring(h)).collect(),
-        }
+        Shape2 { outer: record_ring(&s.outer), holes: s.holes.iter().map(|h| record_ring(h)).collect() }
     }
 }
 
@@ -80,12 +74,7 @@ pub struct Placement2 {
 
 impl Placement2 {
     fn of(p: &k::Placement2) -> Placement2 {
-        Placement2 {
-            item: p.item,
-            copy: p.copy,
-            angle: p.angle,
-            shift: record_vec2(p.shift),
-        }
+        Placement2 { item: p.item, copy: p.copy, angle: p.angle, shift: record_vec2(p.shift) }
     }
 }
 
@@ -125,23 +114,14 @@ pub fn arrange_hurried(
     cancel: &dyn Fn() -> bool,
     hurry: &dyn Fn() -> Hurry,
 ) -> Result<ArrangeResult, ArrangeError> {
-    let items: Vec<k::ArrangeItem> = items
-        .iter()
-        .map(|it| k::ArrangeItem {
-            shape: it.shape.kernel(),
-            quantity: it.quantity,
-            rotations_deg: it.rotations_deg.clone(),
-        })
-        .collect();
+    let items: Vec<k::ArrangeItem> =
+        items.iter().map(|it| k::ArrangeItem { shape: it.shape.kernel(), quantity: it.quantity, rotations_deg: it.rotations_deg.clone() }).collect();
     let obstacles: Vec<k::Shape2> = obstacles.iter().map(Shape2::kernel).collect();
     let r = k::arrange_hurried(&items, &sheet.kernel(), &obstacles, options, cancel, hurry)?;
     Ok(ArrangeResult {
         placed: r.placed.iter().map(Placement2::of).collect(),
         unplaced: r.unplaced,
-        used: Bounds2 {
-            min: record_vec2(r.used.min),
-            max: record_vec2(r.used.max),
-        },
+        used: Bounds2 { min: record_vec2(r.used.min), max: record_vec2(r.used.max) },
         fill: r.fill,
         hurried: r.hurried,
     })
@@ -178,11 +158,7 @@ pub struct Footprint {
 
 impl Footprint {
     fn of(f: &kf::Footprint) -> Footprint {
-        Footprint {
-            shape: Shape2::of(&f.shape),
-            error: f.error,
-            hull: f.hull,
-        }
+        Footprint { shape: Shape2::of(&f.shape), error: f.error, hull: f.hull }
     }
 }
 
@@ -204,9 +180,8 @@ impl Shadow {
     /// [`FootprintError::Hlr`] for an invalid record, geometry the kernel's kinds don't hold, or
     /// as [`kf::Shadow::new`].
     pub fn new(body: &Brep, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Self, FootprintError> {
-        crate::record_check::validate(body)
-            .map_err(|_| solidcore::hlr::HlrError::Invalid("portable B-rep"))?;
-        let b = crate::hlr::kernel_body(body, &|| cancel())?;
+        solidcore_ops::record_check::validate(body).map_err(|_| solidcore::hlr::HlrError::Invalid("portable B-rep"))?;
+        let b = solidcore_ops::hlr::kernel_body(body, &|| cancel())?;
         Ok(Shadow(kf::Shadow::new(&b, cancel)?))
     }
 }
@@ -215,11 +190,7 @@ impl Shadow {
 ///
 /// # Errors
 /// As [`Shadow::new`] and [`footprint_of`].
-pub fn footprint(
-    body: &Brep,
-    rotation: [Vec3; 3],
-    cancel: &(dyn Fn() -> bool + Sync),
-) -> Result<Footprint, FootprintError> {
+pub fn footprint(body: &Brep, rotation: [Vec3; 3], cancel: &(dyn Fn() -> bool + Sync)) -> Result<Footprint, FootprintError> {
     footprint_of(&[&Shadow::new(body, cancel)?], rotation, cancel)
 }
 
@@ -227,17 +198,9 @@ pub fn footprint(
 ///
 /// # Errors
 /// As [`kf::footprint_of`].
-pub fn footprint_of(
-    shadows: &[&Shadow],
-    rotation: [Vec3; 3],
-    cancel: &(dyn Fn() -> bool + Sync),
-) -> Result<Footprint, FootprintError> {
+pub fn footprint_of(shadows: &[&Shadow], rotation: [Vec3; 3], cancel: &(dyn Fn() -> bool + Sync)) -> Result<Footprint, FootprintError> {
     let list: Vec<&kf::Shadow> = shadows.iter().map(|s| &s.0).collect();
-    Ok(Footprint::of(&kf::footprint_of(
-        &list,
-        turn(rotation),
-        cancel,
-    )?))
+    Ok(Footprint::of(&kf::footprint_of(&list, turn(rotation), cancel)?))
 }
 
 /// A plane the body has planar faces in (the kernel's [`kr::FlatSide`]).
@@ -255,12 +218,7 @@ pub struct FlatSide {
 
 impl FlatSide {
     fn of(s: &kr::FlatSide) -> FlatSide {
-        FlatSide {
-            normal: record_vec3(s.normal),
-            offset: s.offset,
-            area: s.area,
-            edge: s.edge.map(record_vec3),
-        }
+        FlatSide { normal: record_vec3(s.normal), offset: s.offset, area: s.area, edge: s.edge.map(record_vec3) }
     }
 }
 
@@ -284,15 +242,12 @@ pub struct FlatFace {
 /// `body` in the kernel's kinds with the side its shells use each face on (`true` where no
 /// shell says), or `None` when its geometry isn't one the kernel's kinds hold.
 fn rest_body(body: &Brep) -> Option<(solidcore::hlr::Brep, Vec<bool>)> {
-    let b = crate::hlr::kernel_body(body, &|| false).ok()?;
+    let b = solidcore_ops::hlr::kernel_body(body, &|| false).ok()?;
     let mut forward = vec![true; body.faces.len()];
     for shell in &body.shells {
         if let Shell::Faces { faces, .. } = shell {
             for f in faces {
-                if let Some(slot) = usize::try_from(f.face)
-                    .ok()
-                    .and_then(|i| forward.get_mut(i))
-                {
+                if let Some(slot) = usize::try_from(f.face).ok().and_then(|i| forward.get_mut(i)) {
                     *slot = f.forward;
                 }
             }
@@ -308,43 +263,21 @@ pub fn flat_sides(body: &Brep) -> Vec<FlatSide> {
     let Some((brep, forward)) = rest_body(body) else {
         return Vec::new();
     };
-    kr::flat_sides(kr::Body {
-        brep: &brep,
-        forward: &forward,
-    })
-    .iter()
-    .map(FlatSide::of)
-    .collect()
+    kr::flat_sides(kr::Body { brep: &brep, forward: &forward }).iter().map(FlatSide::of).collect()
 }
 
 /// [`kr::side_at`] of a record body.
 #[must_use]
 pub fn side_at(body: &Brep, at: Vec3, tol: f64) -> Option<FlatSide> {
     let (brep, forward) = rest_body(body)?;
-    kr::side_at(
-        kr::Body {
-            brep: &brep,
-            forward: &forward,
-        },
-        vec3(at),
-        tol,
-    )
-    .as_ref()
-    .map(FlatSide::of)
+    kr::side_at(kr::Body { brep: &brep, forward: &forward }, vec3(at), tol).as_ref().map(FlatSide::of)
 }
 
 /// [`kr::flat_face_at`] of a record body.
 #[must_use]
 pub fn flat_face_at(body: &Brep, at: Vec3, tol: f64) -> Option<FlatFace> {
     let (brep, forward) = rest_body(body)?;
-    let f = kr::flat_face_at(
-        kr::Body {
-            brep: &brep,
-            forward: &forward,
-        },
-        vec3(at),
-        tol,
-    )?;
+    let f = kr::flat_face_at(kr::Body { brep: &brep, forward: &forward }, vec3(at), tol)?;
     Some(FlatFace {
         shape: Shape2::of(&f.shape),
         e1: record_vec3(f.e1),
@@ -356,11 +289,7 @@ pub fn flat_face_at(body: &Brep, at: Vec3, tol: f64) -> Option<FlatFace> {
 }
 
 /// No turn: X, Y and Z where they are.
-pub const IDENTITY: [Vec3; 3] = [
-    Vec3::new(1.0, 0.0, 0.0),
-    Vec3::new(0.0, 1.0, 0.0),
-    Vec3::new(0.0, 0.0, 1.0),
-];
+pub const IDENTITY: [Vec3; 3] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
 
 /// [`kl::plane_frame`] on the record's vectors.
 #[must_use]
