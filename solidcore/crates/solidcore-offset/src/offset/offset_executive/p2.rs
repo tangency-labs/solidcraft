@@ -179,6 +179,7 @@ impl core::fmt::Debug for OffsetNotifications<'_> {
 struct OpeningTube {
     edge: EdgeId,
     open_use: EdgeuseId,
+    wall: FaceId,
     wall_direction: Vec3,
     origin: Vec3,
     axis: Vec3,
@@ -1442,6 +1443,18 @@ impl OffsetExecutive {
             } else {
                 None
             };
+            // (not upstream, #25732) a feature standing on an opened face that overhangs a face
+            // tangent to it would be held only along a curve: refused by name, before the offset
+            if options.offset.distance < 0.0 && !faces.is_empty() {
+                if let Some(at) = super::overhang::overhang_on_opening(kernel, original, faces)? {
+                    return Err(failed(
+                        OP_SHELL,
+                        OffsetFailure::ShellFeatureOverhangsRound {
+                            at: [at.x, at.y, at.z],
+                        },
+                    ));
+                }
+            }
             let source = match unpinched.as_mut() {
                 Some(copy) => copy,
                 None => &mut *original,
@@ -1893,14 +1906,8 @@ impl OffsetExecutive {
                     let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
                         continue;
                     };
-                    if !eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        radial,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? || marked.contains(&edgeuse)
+                    if !self.is_collapsed_rail(kernel, original, radial)?
+                        || marked.contains(&edgeuse)
                     {
                         continue;
                     }
@@ -2022,6 +2029,8 @@ impl OffsetExecutive {
             }
 
             let mut deferred_shell_tangents = Vec::new();
+            let open_lenses = self.open_lens_candidates(original)?;
+            let mut after_open_lenses = Vec::new();
             let mut opening_tubes = Vec::new();
             for &edgeuse in &mapped {
                 kernel.check_cancelled(OP_EXTENDED)?;
@@ -2042,11 +2051,20 @@ impl OffsetExecutive {
                     radial = selected;
                 }
                 if let Some(tube) = self.opening_tube(kernel, original, edgeuse, radial)? {
+                    self.refuse_closing_opening(original, &tube, &opening_tubes)?;
                     opening_tubes.push(tube);
                     continue;
                 }
                 if is_shell_tangent(kernel, original, edgeuse, radial)? {
                     deferred_shell_tangents.push((edgeuse, radial));
+                    continue;
+                }
+                let mut spans = false;
+                for lens in &open_lenses {
+                    spans = spans || lens.spans(original, edge)?;
+                }
+                if spans {
+                    after_open_lenses.push((edgeuse, radial));
                     continue;
                 }
                 self.mapped_edge_prefix(
@@ -2060,8 +2078,27 @@ impl OffsetExecutive {
                 )?;
             }
 
+            // (not upstream, #24625) an edge where an open face's tangent step and another
+            // neighbour part: the edges between its ends run on past it, trimmed once it is
+            self.note_open_lenses(original, &open_lenses)?;
+            for (edgeuse, radial) in after_open_lenses {
+                kernel.check_cancelled(OP_EXTENDED)?;
+                self.mapped_edge_prefix(
+                    kernel,
+                    original,
+                    edgeuse,
+                    radial,
+                    mark_type,
+                    &marked,
+                    notifications,
+                )?;
+            }
             for (edgeuse, radial) in deferred_shell_tangents {
                 kernel.check_cancelled(OP_EXTENDED)?;
+                if self.around_open_lens(original, edgeuse, radial)? {
+                    self.open_lens_steps.push((edgeuse, radial));
+                    continue;
+                }
                 self.mapped_edge_prefix(
                     kernel,
                     original,
@@ -2094,14 +2131,7 @@ impl OffsetExecutive {
                     let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
                         continue;
                     };
-                    if eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        radial,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? {
+                    if self.is_collapsed_rail(kernel, original, radial)? {
                         continue;
                     }
                     if !self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)? {
@@ -2122,6 +2152,9 @@ impl OffsetExecutive {
             // (not upstream) a face of two edges whose offset is empty is taken out, its
             // neighbours' offsets mated across it (the offset eliminates it)
             self.eliminate_empty_lenses(kernel, original, mark_type, &marked, notifications)?;
+            // (not upstream, #24625) past an edge where an open face's tangent step and
+            // another neighbour part, the offsets rebuilt with the step carried on
+            self.rebuild_around_open_lenses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
@@ -2804,6 +2837,29 @@ impl OffsetExecutive {
         // Not upstream: the margin this face's surface is extended by, from its edges'
         // sector angles and the offset (upstream extends by five offsets).
         self.record_extension_reach(kernel, original, id, faceuse)?;
+        // Not upstream (solidcraft#17130): a plane strip between two plane faces (a chamfer)
+        // whose inset is empty between its rails gets no offset face either: the faces
+        // beside it are mated across it, as across a collapsed round below
+        if extended
+            && self.inset()
+            && self.extend_convex_edges()
+            && self.local_faces.is_empty()
+            && self.operation() != OffsetOperation::LocalOperation
+        {
+            let unmoved = self.shell_faces().to_vec();
+            if let Some(rails) = super::eliminated_strip::rails(
+                kernel,
+                original,
+                id,
+                self.offset_distance(),
+                self.tangency_tol_degrees(),
+                &unmoved,
+            )? {
+                self.collapsed_faces.push(id);
+                self.eliminated_strips.insert(id, rails);
+                return Ok(());
+            }
+        }
         let (mut surface, ssi) = if self.local_faces.is_empty() {
             let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
                 self.offset_distance(),
@@ -3035,11 +3091,68 @@ impl OffsetExecutive {
         Ok(Some(OpeningTube {
             edge,
             open_use,
+            wall,
             wall_direction: (centre - origin - axis * (centre - origin).dot(axis)).unitize()?,
             origin,
             axis,
             into_open: eval.binormal,
         }))
+    }
+
+    /// Opposing rails advance into their shared opening by the same wall distance.
+    /// Its width is therefore w - 2t: at t = w/2 it closes, and beyond it the rails
+    /// invert. Compare the original generators, before either offset rail is edited.
+    fn refuse_closing_opening(
+        &self,
+        original: &Brep,
+        tube: &OpeningTube,
+        queued: &[OpeningTube],
+    ) -> Result<()> {
+        use crate::topology::edge;
+        let open = present(eu::face(original, tube.open_use)?, OP_EXTENDED, NO_NEW_FACE)?;
+        let rail = |id| -> Result<(Vec3, f64, f64)> {
+            let a = present(
+                edge::start_vertex(original, id)?,
+                OP_EXTENDED,
+                EDGE_NO_VERTEX,
+            )?;
+            let b = present(edge::end_vertex(original, id)?, OP_EXTENDED, EDGE_NO_VERTEX)?;
+            let point = original.vertex(a)?.point;
+            let a = point.dot(tube.axis);
+            let b = original.vertex(b)?.point.dot(tube.axis);
+            Ok((point, a.min(b), a.max(b)))
+        };
+        let (origin, lo, hi) = rail(tube.edge)?;
+        for other in queued {
+            if eu::face(original, other.open_use)? != Some(open)
+                || tube.axis.cross(other.axis).length() > crate::math::EFF_ZERO
+                || tube.into_open.cross(other.into_open).length() > crate::math::EFF_ZERO
+                || tube.into_open.dot(other.into_open) >= 0.0
+            {
+                continue;
+            }
+            let (other_origin, other_lo, other_hi) = rail(other.edge)?;
+            if lo.max(other_lo) >= hi.min(other_hi) {
+                continue;
+            }
+            let width = (other_origin - origin).dot(tube.into_open);
+            if width <= 0.0 {
+                continue;
+            }
+            let largest = 0.5 * width;
+            if self.offset_distance() >= largest {
+                return Err(Failure::new(
+                    OP_EXTENDED,
+                    OffsetFailure::FaceCloses {
+                        face: open,
+                        beside: [tube.wall, other.wall],
+                        largest,
+                    },
+                )
+                .into_error());
+            }
+        }
+        Ok(())
     }
 
     /// Join the wall's normal rail to the opening's edge-distance rail by an exact

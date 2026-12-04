@@ -7,8 +7,8 @@ use super::*;
 use crate::frame::{MemberRecord, Side, TrimEnd, TrimMemberRef, TrimTarget};
 use crate::frame_corners::EndCut;
 use kernel::Body;
-use solidcore_record::frame::{self as data, MemberData};
-use solidcraft_kernel::{MemberRefusal, TrimRefusal, TrimTarget as Target};
+use solidcraft_feature_frames::frame_data::{self as data, MemberData};
+use solidcraft_feature_frames::frames_api::{MemberRefusal, TrimRefusal, TrimTarget as Target};
 
 /// The members a `FrameMember` feature lays out, before they are built.
 pub(super) struct Layout {
@@ -36,7 +36,7 @@ impl Laid {
     /// The line through the middle of the section's bounding box, and where each end of `ends`
     /// crosses it (the kernel's).
     fn axis(&self, ends: &[Option<Plane>; 2]) -> Result<data::Axis> {
-        solidcraft_kernel::member_axis(&self.member, ends).map_err(|why| refused(&self.id, why))
+        solidcraft_feature_frames::frames_route::member_axis(&self.member, ends).map_err(|why| refused(&self.id, why))
     }
 }
 
@@ -47,7 +47,7 @@ fn refused(line: &str, why: MemberRefusal) -> DocError {
         R::Degenerate => format!("line `{line}` has no length"),
         R::RunsAlong => format!("the end of the member on line `{line}` runs along it"),
         R::WrongWay => format!("the member on line `{line}`: an end plane faces the wrong way"),
-        R::TooFar => format!("the member on line `{line}` would reach more than {} mm", solidcraft_kernel::FRAME_MAX_REACH),
+        R::TooFar => format!("the member on line `{line}` would reach more than {} mm", solidcraft_feature_frames::frames_route::FRAME_MAX_REACH),
         R::EndsCross => format!("trimming leaves nothing of the member on line `{line}` (its ends cross)"),
         R::FacesAway => format!("a side faces away from the member on line `{line}`"),
     })
@@ -105,7 +105,7 @@ fn laid_member(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: 
         lo = Vec2::new(lo.x.min(bounds.min.x), lo.y.min(bounds.min.y));
         hi = Vec2::new(hi.x.max(bounds.max.x), hi.y.max(bounds.max.y));
     }
-    let member = solidcraft_kernel::member_along(&plane, *a, *b, lo, hi).map_err(|why| refused(line, why))?;
+    let member = solidcraft_feature_frames::frames_route::member_along(&plane, *a, *b, lo, hi).map_err(|why| refused(line, why))?;
     Ok(Laid { id: line.to_string(), plane, region, member })
 }
 
@@ -134,7 +134,8 @@ pub(super) fn section(
 fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, bool)) -> Result<Traced> {
     // The extrusion range, and which ends are then cut at a slant (the kernel's: the ends must
     // leave the whole section between them).
-    let data::Extent { from, to, cut: [s_cut, e_cut] } = solidcraft_kernel::member_extent(&m.member, ends).map_err(|why| refused(&m.id, why))?;
+    let data::Extent { from, to, cut: [s_cut, e_cut] } =
+        solidcraft_feature_frames::frames_route::member_extent(&m.member, ends).map_err(|why| refused(&m.id, why))?;
     let mut bodies = kernel::extrude(&m.plane, std::slice::from_ref(&m.region), from, to)?;
     let body = match (bodies.pop(), bodies.is_empty()) {
         (Some(body), true) => body,
@@ -434,27 +435,29 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         let cuts = if targets.is_empty() {
             [None, None]
         } else {
-            solidcraft_kernel::trim_member(&laid.member, &current, end_choice(*end), &targets, gap).map_err(|why| match why {
-                TrimRefusal::Member { target: None, why } => refused(&rec.line, why),
-                TrimRefusal::Member { target: Some(k), why } => match (tools.get(tool_of(k)), why) {
-                    (Some(Tool::Member { at, .. }), MemberRefusal::FacesAway) => {
-                        DocError::Invalid(format!("that side of `{}` faces away from the member trimmed to it", at.name))
-                    }
-                    (Some(Tool::Member { at, .. }), why) => refused(st.frame_members.get(at.record).map_or("", |r| r.line.as_str()), why),
-                    (Some(Tool::Line(..)), MemberRefusal::RunsAlong) => {
-                        DocError::Invalid(format!("the line runs along `{}`, so it gives no end: pick a line across it", m.name))
-                    }
-                    (_, why) => refused(&rec.line, why),
+            solidcraft_feature_frames::frames_route::trim_member(&laid.member, &current, end_choice(*end), &targets, gap).map_err(
+                |why| match why {
+                    TrimRefusal::Member { target: None, why } => refused(&rec.line, why),
+                    TrimRefusal::Member { target: Some(k), why } => match (tools.get(tool_of(k)), why) {
+                        (Some(Tool::Member { at, .. }), MemberRefusal::FacesAway) => {
+                            DocError::Invalid(format!("that side of `{}` faces away from the member trimmed to it", at.name))
+                        }
+                        (Some(Tool::Member { at, .. }), why) => refused(st.frame_members.get(at.record).map_or("", |r| r.line.as_str()), why),
+                        (Some(Tool::Line(..)), MemberRefusal::RunsAlong) => {
+                            DocError::Invalid(format!("the line runs along `{}`, so it gives no end: pick a line across it", m.name))
+                        }
+                        (_, why) => refused(&rec.line, why),
+                    },
+                    TrimRefusal::SameEnd { first, second, end } => DocError::Invalid(format!(
+                        "targets {} and {} both trim the {} of `{}` (trim them in separate features)",
+                        tool_of(first) + 1,
+                        tool_of(second) + 1,
+                        if end == 0 { "start" } else { "end" },
+                        m.name
+                    )),
+                    TrimRefusal::MeetsNone => DocError::Invalid(format!("`{}` meets none of the targets", m.name)),
                 },
-                TrimRefusal::SameEnd { first, second, end } => DocError::Invalid(format!(
-                    "targets {} and {} both trim the {} of `{}` (trim them in separate features)",
-                    tool_of(first) + 1,
-                    tool_of(second) + 1,
-                    if end == 0 { "start" } else { "end" },
-                    m.name
-                )),
-                TrimRefusal::MeetsNone => DocError::Invalid(format!("`{}` meets none of the targets", m.name)),
-            })?
+            )?
         };
         let mut moved = cuts.map(|c| c.is_some());
         let mut ends = current;
@@ -476,9 +479,15 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let b = c.body.exact_bounds()?;
             // The run-on reaches past the target grown by the gap.
             let grow = Vec3::new(gap, gap, gap);
-            let run =
-                solidcraft_kernel::member_run_on(&laid.member, &ends, end_choice(*end), b.min - grow, b.max + grow, laid.region.interior_point())
-                    .map_err(|why| refused(&rec.line, why))?;
+            let run = solidcraft_feature_frames::frames_route::member_run_on(
+                &laid.member,
+                &ends,
+                end_choice(*end),
+                b.min - grow,
+                b.max + grow,
+                laid.region.interior_point(),
+            )
+            .map_err(|why| refused(&rec.line, why))?;
             if std::mem::replace(moved.get_mut(run.which).ok_or_else(|| DocError::Invalid("member end".into()))?, true) {
                 return Err(DocError::Invalid(format!(
                     "two targets both trim the {} of `{}` (trim them in separate features)",
@@ -565,12 +574,12 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
             Ok(g) => Some(g),
             // A solid that can't be grown (a channel's root rounds) is cut again by copies of
             // itself moved out off its flat faces and the corners between them
-            // ([`solidcraft_kernel::cope_gap_moves`]): together the gap off every flat face,
+            // ([`solidcraft_feature_frames::frames_route::cope_gap_moves`]): together the gap off every flat face,
             // whichever way the member meets it.
             Err(_) if solid => {
                 let normals: Vec<[f64; 3]> =
                     (0..c.body.face_count()).filter_map(|f| c.body.face_plane_normal(f).ok().flatten().map(|n| n.value)).collect();
-                for [x, y, z] in solidcraft_kernel::cope_gap_moves(&normals, gap) {
+                for [x, y, z] in solidcraft_feature_frames::frames_route::cope_gap_moves(&normals, gap) {
                     also.push(kernel::transform(&c.body, Vec3::new(x, y, z), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0)?);
                 }
                 (!also.is_empty()).then(|| (c.body.clone(), None))

@@ -284,10 +284,23 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             copy_at_end2: _,
             spacing_list1: _,
             spacing_list2: _,
-        } => true,
-        crate::PatternKind::Circular { origin: _, axis: _, count: _, angle: _, alignment: _, reversed: _, axis_ref, axis_feature } => {
-            axis_ref.is_none() && axis_feature.is_none()
-        }
+            reference1,
+            reference2,
+            skip: _,
+            skip_members: _,
+        } => reference1.is_none() && reference2.is_none(),
+        crate::PatternKind::Circular {
+            origin: _,
+            axis: _,
+            count: _,
+            angle: _,
+            alignment: _,
+            reversed: _,
+            axis_ref,
+            axis_feature,
+            skip: _,
+            skip_members: _,
+        } => axis_ref.is_none() && axis_feature.is_none(),
         crate::PatternKind::Path {
             path_sketch,
             path: _,
@@ -303,6 +316,8 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             follow_frame: _,
             // Reads only where the patterned bodies sit, which the caller requires to be local.
             from_seed: _,
+            skip: _,
+            skip_members: _,
         } => match path_body {
             Some(body) => body_owned_by(doc, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),
@@ -377,11 +392,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         }
         FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _, turn: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation }
-        | FeatureKind::Torus { center: _, major: _, minor: _, operation }
-        | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation } => {
+        | FeatureKind::Torus { center: _, major: _, minor: _, operation } => {
             no_attachments(f) && boolean_targets_local(doc, before, f, *operation, &[])
         }
-        FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation, references } => {
+        FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation, references }
+        | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation, references } => {
             no_attachments(f) && references.is_empty() && boolean_targets_local(doc, before, f, *operation, &[])
         }
         FeatureKind::Extrude { sketch, profiles: _, extent, operation, targets, thin: _ } => {
@@ -531,6 +546,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             mirror_outward: _,
             measure_from: _,
             hardware: _,
+            from_position: _,
+            position_in_component: _,
             face_as_drawn: _,
             far: _,
         } => {
