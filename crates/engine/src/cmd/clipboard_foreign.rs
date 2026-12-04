@@ -138,6 +138,12 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
     }
     for name in texts {
         let mut p = source.text_param(&name).cloned().ok_or_else(|| bad(CMD, format!("copied sketch uses missing text parameter {name}")))?;
+        // A text built from parameters (#26038) arrives as the text it reads now: the names it
+        // is built from mean other things, or nothing, in the target design.
+        if p.built {
+            p.text = source.text_value(&name, &source.param_values().0).map_err(|e| bad(CMD, format!("copied text parameter {name}: {e}")))?;
+            p.built = false;
+        }
         p.name = free_parameter_name(&name, &mut taken)?;
         mapped.insert(name, p.name.clone());
         target.text_params.push(p);
