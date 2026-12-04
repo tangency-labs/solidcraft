@@ -2743,9 +2743,9 @@ fn a_closed_host_waits_until_its_worker_has_dropped_the_cancelled_work() {
     release.send(()).unwrap();
     assert!(host.close(Duration::from_secs(60)), "the worker exits once its work is dropped");
     assert!(dropped.load(Ordering::Acquire), "close returned before the worker dropped its work");
-    // A host with no worker, and one closed before, have nothing to wait for.
-    assert!(host.close(Duration::ZERO));
-    assert!(ImageHost::cooperative().close(Duration::ZERO));
+    // A host closed before, and one with no worker, close again at once.
+    assert!(host.close(Duration::from_secs(60)));
+    assert!(ImageHost::cooperative().close(Duration::from_secs(60)));
 }
 
 /// Closing never waits for the running job's status lock: the worker holds it while it releases a
@@ -2852,6 +2852,16 @@ fn a_closed_host_keeps_to_its_limit_while_a_queued_jobs_status_is_locked() {
     };
     on_locked.recv_timeout(Duration::from_secs(60)).unwrap();
     assert!(!host.close(Duration::from_millis(20)), "cancelling the queued job waits for its lock");
+    // The worker stops all the same: the queued job was taken out of the queue before its
+    // cancel waited for the lock. So a second close, with the worker gone and the queue empty,
+    // has nothing left to wait for.
+    let worker = host.0._worker.as_ref().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !worker.is_finished() {
+        assert!(std::time::Instant::now() < deadline, "the worker stops while a queued job is locked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(host.close(Duration::from_secs(60)), "a second close finds nothing to wait for");
 
     release.send(()).unwrap();
     holder.join().unwrap();
@@ -2859,6 +2869,72 @@ fn a_closed_host_keeps_to_its_limit_while_a_queued_jobs_status_is_locked() {
     for job in [&running, &queued] {
         assert_eq!(job.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
     }
+}
+
+/// A host with no worker (the browser's, pumped by its caller) keeps to the limit as well, with a
+/// queued job's status locked; the job ends cancelled once the lock is free.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_closed_host_without_a_worker_keeps_to_its_limit_while_a_queued_jobs_status_is_locked() {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+    let host = ImageHost::cooperative_with(Arc::new(CpuExecutor));
+    let queued = host.submit_with_options(id(26384, 5), 1, empty(), request(), JobOptions::default()).unwrap();
+    let (locked, on_locked) = sync_channel(0);
+    let (release, on_release) = sync_channel::<()>(0);
+    let holder = {
+        let queued = queued.clone();
+        std::thread::spawn(move || {
+            let _data = queued.0.data.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = on_release.recv_timeout(Duration::from_secs(60));
+        })
+    };
+    on_locked.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(!host.close(Duration::from_millis(20)), "cancelling the queued job waits for its lock");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(host.close(Duration::from_secs(60)));
+    assert_eq!(queued.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
+}
+
+/// When the cancelling thread can't start, the close still stops the worker, waiting for no
+/// lock: the running job ends cancelled, and a locked queued job is left as it is.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_close_whose_thread_cannot_start_still_stops_the_worker_without_waiting_for_a_lock() {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::time::Duration;
+    struct Pending(CancelToken);
+    impl ImageWork for Pending {
+        fn step(&mut self, _: usize) -> Result<TaskPoll> {
+            self.0.check()?;
+            Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: 0, total: 1 }))
+        }
+    }
+    struct Executor(SyncSender<()>);
+    impl ImageExecutor for Executor {
+        fn descriptor(&self) -> Result<ExecutorDescriptor> {
+            CpuExecutor.descriptor()
+        }
+        fn admit(&self, scene: &ProductScene, request: &ImageRequest, _: JobOptions) -> Result<Admission> {
+            admit(scene, request)
+        }
+        fn begin(&self, _: ProductScene, _: ImageRequest, _: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+            let _ = self.0.try_send(());
+            Ok(Box::new(Pending(cancel)))
+        }
+    }
+    let (began, on_began) = sync_channel(1);
+    let host = ImageHost::with_executor(Arc::new(Executor(began))).unwrap();
+    let running = host.submit_with_options(id(26384, 6), 1, empty(), request(), JobOptions::default()).unwrap();
+    on_began.recv_timeout(Duration::from_secs(60)).unwrap();
+    let queued = host.submit_with_options(id(26384, 7), 2, empty(), request(), JobOptions::default()).unwrap();
+    let _data = queued.0.data.lock().unwrap();
+    let no_thread = |_: Box<dyn FnOnce() + Send>| Err(std::io::Error::other("no thread for the test"));
+    assert!(host.close_with(Duration::from_secs(60), no_thread), "the worker stops");
+    assert!(!host.is_available());
+    assert_eq!(running.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -1769,12 +1769,13 @@ impl Owner {
         {
             JobHandle(record).cancel_without_waiting();
         }
-        if let Ok(mut queue) = self.shared.queue.lock() {
-            for work in queue.iter() {
-                let _ = work.handle.cancel();
-            }
-            queue.clear();
+        // Taken out under the queue lock and cancelled after it: a job's status lock may be held
+        // for a while, and the worker needs the queue lock to see the stop.
+        let queued = self.shared.queue.lock().map(|mut queue| std::mem::take(&mut *queue)).unwrap_or_default();
+        for work in &queued {
+            let _ = work.handle.cancel();
         }
+        drop(queued);
         if let Ok(mut running) = self.running.lock()
             && let Some(work) = running.take()
         {
@@ -1913,32 +1914,72 @@ impl ImageHost {
     /// with NVIDIA, #26384). A cancelled job stops at its next unit of work, so the wait is
     /// short; the limit is for a driver call that never returns.
     ///
-    /// The limit covers the whole close. Cancelling takes each job's status lock, and anyone
-    /// may hold one, so it runs on a thread of its own, and the close waits for that thread as it
-    /// waits for the worker.
+    /// The limit covers the whole close. Cancelling takes each job's status lock, and anyone may
+    /// hold one, so it runs on a thread of its own, and the close waits for that thread as it waits
+    /// for the worker. Should that thread not start, the close only signals what it can without
+    /// waiting for a lock ([`Self::signal_stop_until`]), and queued jobs are left as they are.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn close(&self, within: std::time::Duration) -> bool {
-        let started = std::time::Instant::now();
-        let Some(worker) = self.0._worker.as_ref().filter(|worker| !worker.is_finished()) else {
-            // No worker, or one closed before: nothing runs that a lock could be waiting for.
-            self.0.shut_down();
-            return true;
-        };
+        self.close_with(within, |cancel| std::thread::Builder::new().name("solidcraft-render-close".into()).spawn(cancel))
+    }
+
+    /// [`Self::close`], starting its cancelling thread with `spawn`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_with(
+        &self,
+        within: std::time::Duration,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + within;
         let owner = Arc::clone(&self.0);
-        let cancelling = match std::thread::Builder::new().name("solidcraft-render-close".into()).spawn(move || owner.shut_down()) {
+        let cancelling = match spawn(Box::new(move || owner.shut_down())) {
             Ok(thread) => Some(thread),
             Err(_) => {
-                self.0.shut_down();
+                if !self.signal_stop_until(deadline) {
+                    return false;
+                }
                 None
             }
         };
-        while !worker.is_finished() || cancelling.as_ref().is_some_and(|thread| !thread.is_finished()) {
-            if started.elapsed() >= within {
+        let finished = |thread: Option<&std::thread::JoinHandle<()>>| thread.is_none_or(std::thread::JoinHandle::is_finished);
+        while !finished(self.0._worker.as_ref()) || !finished(cancelling.as_ref()) {
+            if std::time::Instant::now() >= deadline {
                 return false;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         true
+    }
+
+    /// Stop the worker without waiting for a lock past `deadline`: the stop flag, the running
+    /// job's cancel ([`JobHandle::cancel_without_waiting`]), and the worker's wake, sent under the
+    /// queue lock as [`Shared::stop_worker`] sends it, tried until `deadline`. → whether the wake
+    /// was sent.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn signal_stop_until(&self, deadline: std::time::Instant) -> bool {
+        let shared = &self.0.shared;
+        shared.stop.store(true, Ordering::Release);
+        if let Ok(active) = shared.active.try_lock()
+            && let Some(record) = active.as_ref().and_then(Weak::upgrade)
+        {
+            JobHandle(record).cancel_without_waiting();
+        }
+        loop {
+            match shared.queue.try_lock() {
+                Ok(_queue) => {
+                    shared.wake.notify_all();
+                    return true;
+                }
+                Err(std::sync::TryLockError::Poisoned(_queue)) => {
+                    shared.wake.notify_all();
+                    return true;
+                }
+                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return false,
+            }
+        }
     }
 
     pub fn kind(&self) -> HostKind {
