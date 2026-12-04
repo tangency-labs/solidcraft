@@ -853,3 +853,52 @@ fn a_cancelled_strip_proof_stops_at_its_next_pair() {
         "{got:?}"
     );
 }
+
+/// Joints of the two faces that overlap only in part are refused by `joints_between` in either
+/// order (#26408). A base ending at x = 45 and a web standing beyond it at x = 45, touching it
+/// along the line x = 45, z = 10: the base's top edge and the web's foot both lie on that line
+/// along y from 0 to 100, found from both faces as one joint. The web's foot shortened to y from
+/// 0 to 60 (its interval set over that stretch) overlaps the base's edge in part.
+#[test]
+fn joints_overlapping_only_in_part_are_refused_in_either_order() {
+    use solidcore::blend::weld_bead::joints_between;
+    use solidcore::geom::extent1d::Extent1d;
+    let mut k = kernel();
+    let base = block(&mut k, [0.0; 3], [45.0, 100.0, 10.0]);
+    let mut web = block(&mut k, [45.0, 0.0, 10.0], [10.0, 100.0, 50.0]);
+    let side = face_at(&k, &web, [45.0, 50.0, 10.0], [45.0, 0.0, 35.0]);
+    let top = face_at(&k, &base, [20.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    for joints in [
+        joints_between(&k, &web, side, &base, top).unwrap(),
+        joints_between(&k, &base, top, &web, side).unwrap(),
+    ] {
+        assert_eq!(joints.len(), 1, "one joint found from both faces");
+    }
+    let foot = edge_at(&k, &web, [45.0, 50.0, 10.0]);
+    let whole = edge::interval(&web, foot).unwrap();
+    let curve = edge::curve(&web, foot).unwrap().unwrap().clone();
+    let at_y0 = curve.evaluate_point(&k, whole.min()).unwrap().y.abs() < 1e-9;
+    let (t0, t1) = (whole.min(), whole.max());
+    let cut = 0.6 * (t1 - t0);
+    let part = if at_y0 {
+        Extent1d::from_min_max(t0, t0 + cut)
+    } else {
+        Extent1d::from_min_max(t1 - cut, t1)
+    };
+    edge::set_interval(&mut web, foot, &part).unwrap();
+    for got in [
+        joints_between(&k, &web, side, &base, top),
+        joints_between(&k, &base, top, &web, side),
+    ] {
+        assert!(
+            matches!(
+                &got,
+                Err(SolidError::InvalidInput {
+                    reason: "joints of the two faces that overlap only in part",
+                    ..
+                })
+            ),
+            "{got:?}"
+        );
+    }
+}
