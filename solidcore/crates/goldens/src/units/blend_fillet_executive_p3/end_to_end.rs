@@ -3541,11 +3541,9 @@ mod found_sphere_certificates {
     /// The rows of the classified trims (#20179): their result body holds five UV trims the
     /// file's read makes when it classifies on the cone face [`TRIM_FACE`] (the face has loop
     /// uses, so the read point-tests there and `CreateUVTrimCurves` makes its missing trims),
-    /// and the fillet keeps them.
-    const TRIM_ROWS: [&str; 6] = [
-        "stubs4-delete-edge-sphere_diff_3cylinders-e2-r0.1",
-        "stubs4-delete-edge-sphere_diff_3cylinders-e5-r0.1",
-        "stubs4-delete-edge-sphere_diff_3cylinders-e5-r0.5",
+    /// and the fillet keeps them. (The rim rounds `e2` and `e5` left these rows when the
+    /// fillet trace began to match its end point across the cone's seam, #17218: they build.)
+    const TRIM_ROWS: [&str; 3] = [
         "sweep4-native-crash-sphere_diff_3cylinders-e30-r0.1",
         "sweep4-sphere_diff_3cylinders-all-r0.1",
         "sweep5-sphere_diff_3cylinders-e29-r1.0",

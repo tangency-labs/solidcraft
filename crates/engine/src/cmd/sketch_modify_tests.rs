@@ -1718,6 +1718,250 @@ fn fillets_of_half_a_side_meet_and_the_side_goes() {
     assert!(s.execute("sketch.fillet", &json!({"a": l[1], "b": l[2], "radius": 5.1})).is_err());
 }
 
+/// Point reference (`l1.end`) of the corner two lines share, as `sketch.fillet` takes it.
+fn shared_corner(sk: &solidcraft_sketch::Sketch, a: &str, b: &str) -> String {
+    let ends = |id: &str| {
+        let curve = &sk.curves[sk.curve_index(id).expect("a rectangle side")];
+        let (start, end) = curve.kind.ends().expect("a line");
+        if curve.reversed { (end, start) } else { (start, end) }
+    };
+    let (a_start, a_end) = ends(a);
+    let (b_start, b_end) = ends(b);
+    let role = if a_start == b_start || a_start == b_end {
+        "start"
+    } else if a_end == b_start || a_end == b_end {
+        "end"
+    } else {
+        panic!("{a} and {b} do not meet");
+    };
+    format!("{a}.{role}")
+}
+
+fn non_construction_counts(sk: &solidcraft_sketch::Sketch) -> (usize, usize) {
+    let lines = sk.curves.iter().filter(|c| !c.construction && matches!(c.kind, CurveKind::Line { .. })).count();
+    let arcs = sk.curves.iter().filter(|c| !c.construction && matches!(c.kind, CurveKind::Arc { .. })).count();
+    (lines, arcs)
+}
+
+fn line_lengths(sk: &solidcraft_sketch::Sketch) -> Vec<f64> {
+    let mut lengths: Vec<f64> = sk
+        .curves
+        .iter()
+        .filter(|c| !c.construction && matches!(c.kind, CurveKind::Line { .. }))
+        .map(|c| {
+            let (a, b) = c.kind.ends().expect("a line");
+            sk.point(a).unwrap().dist(sk.point(b).unwrap())
+        })
+        .collect();
+    lengths.sort_by(f64::total_cmp);
+    lengths
+}
+
+/// Radius equal to both sides of one square corner drops those sides. What remains is a quarter disc.
+#[test]
+fn a_fillet_radius_equal_to_both_sides_of_a_square_corner_leaves_a_quarter_disc() {
+    for by_point in [false, true] {
+        let mut s = new_sketch();
+        let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+        let corner = shared_corner(&sketch(&s), &l[0], &l[1]);
+        let f = if by_point {
+            run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": 40}))
+        } else {
+            run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 40}))
+        };
+        assert_eq!(f["sketch"]["solved"], true, "{by_point}: {f}");
+        let sk = sketch(&s);
+        assert_eq!(non_construction_counts(&sk), (2, 1), "{by_point}: two lines and one arc");
+        let arc = sk.curves.iter().position(|c| !c.construction && matches!(c.kind, CurveKind::Arc { .. })).expect("the fillet arc");
+        let sweep = match sk.shape(arc) {
+            Some(solidcraft_sketch::Shape::Round { sweep, .. }) => sweep,
+            other => panic!("{by_point}: the fillet is an arc, not {other:?}"),
+        };
+        assert!(close(sweep.abs(), std::f64::consts::PI / 2.0), "{by_point}: |sweep| is a quarter turn, not three quarters: {sweep}");
+        assert!(close(sk.radius(arc).unwrap(), 40.0), "{by_point}: {:?}", sk.radius(arc));
+        let area = profiles(&s);
+        assert_eq!(area.len(), 1, "{by_point}: {area:?}");
+        assert!(close(area[0], std::f64::consts::PI * 40.0 * 40.0 / 4.0), "{by_point}: {area:?}");
+    }
+}
+
+/// Radius equal to the short side of a 40×60 corner drops only that side. The 60-side keeps 20.
+#[test]
+fn a_fillet_radius_equal_to_the_short_side_removes_only_that_side() {
+    for by_point in [false, true] {
+        let mut s = new_sketch();
+        let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 60]}))["curves"]);
+        let corner = shared_corner(&sketch(&s), &l[0], &l[1]);
+        let f = if by_point {
+            run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": 40}))
+        } else {
+            run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 40}))
+        };
+        assert_eq!(f["sketch"]["solved"], true, "{by_point}: {f}");
+        let sk = sketch(&s);
+        assert_eq!(non_construction_counts(&sk), (3, 1), "{by_point}: three lines and one arc");
+        // The filleted 40-side is gone. The parallel side stays 40; the 60-side leaves 20; the far side stays 60.
+        let lengths = line_lengths(&sk);
+        assert!(
+            lengths.len() == 3 && close(lengths[0], 20.0) && close(lengths[1], 40.0) && close(lengths[2], 60.0),
+            "{by_point}: lines {lengths:?}, want 20, 40 and 60"
+        );
+        let area = profiles(&s);
+        assert_eq!(area.len(), 1, "{by_point}: {area:?}");
+        let want = 40.0 * 60.0 - (40.0 * 40.0 - std::f64::consts::PI * 40.0 * 40.0 / 4.0);
+        assert!(close(area[0], want), "{by_point}: {area:?}");
+    }
+}
+
+/// A spent side leaves a construction copy of its line, which keeps the arc tangent to that
+/// direction so a later solve cannot flip it to the outside three-quarter arc. An ordinary
+/// fillet leaves none; neither leaves a virtual corner point behind.
+#[test]
+fn a_spent_side_leaves_only_construction_copies_that_hold_the_arc_tangent() {
+    let counts = |radius: f64| {
+        let mut s = new_sketch();
+        let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+        run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": radius}));
+        let sk = sketch(&s);
+        let construction = sk.curves.iter().filter(|c| c.construction).count();
+        let virtual_corner = sk.points.iter().any(|p| p.id.starts_with("corner"));
+        (sk.points.len(), sk.curves.len(), construction, virtual_corner)
+    };
+    assert_eq!(counts(5.0), (7, 5, 0, false), "an ordinary round: four lines and an arc");
+    assert_eq!(counts(40.0), (6, 5, 2, false), "a spent round: two lines, the arc and one construction copy per spent side");
+}
+
+/// A radius a hair either side of a side still spends it: the quarter disc, with no sliver line.
+#[test]
+fn a_fillet_radius_within_rounding_of_a_side_is_still_the_quarter_disc() {
+    for radius in [39.99999999, 40.0 + 1e-9] {
+        let mut s = new_sketch();
+        let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+        let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": radius}));
+        assert_eq!(f["sketch"]["solved"], true, "{radius}: {f}");
+        let sk = sketch(&s);
+        assert_eq!(non_construction_counts(&sk), (2, 1), "{radius}: two lines and one arc, no sliver");
+        assert!(line_lengths(&sk).iter().all(|len| *len > 39.0), "{radius}: {:?}", line_lengths(&sk));
+        let area = profiles(&s);
+        assert_eq!(area.len(), 1, "{radius}: {area:?}");
+        let want = std::f64::consts::PI * 40.0 * 40.0 / 4.0;
+        assert!((area[0] - want).abs() <= 1e-6 * want, "{radius}: {area:?}");
+    }
+}
+
+/// A radius within the sketch's end-join tolerance (1e-4 mm) of a side, short or past, spends the
+/// side. Further short, the side keeps a stub; further past, the radius is refused. The quarter
+/// disc then has a radius within 1e-4 of 40, so its area is within pi / 2 * 40 * 1e-4 = 6.3e-3 mm^2
+/// of pi * 40^2 / 4.
+#[test]
+fn a_fillet_radius_within_the_join_tolerance_of_a_side_spends_it() {
+    let want = std::f64::consts::PI * 40.0 * 40.0 / 4.0;
+    let slack = std::f64::consts::FRAC_PI_2 * 40.0 * 1e-4;
+    for radius in [40.0 - 9e-5, 40.0 - 5e-5, 40.0 + 1e-5, 40.0 + 5e-5, 40.0 + 9e-5] {
+        let mut s = new_sketch();
+        let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+        let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": radius}));
+        assert_eq!(f["sketch"]["solved"], true, "{radius}: {f}");
+        let sk = sketch(&s);
+        assert_eq!(non_construction_counts(&sk), (2, 1), "{radius}: two lines and one arc, no sliver");
+        let area = profiles(&s);
+        assert_eq!(area.len(), 1, "{radius}: {area:?}");
+        assert!((area[0] - want).abs() <= slack, "{radius}: {area:?}");
+    }
+    // 2e-4 short of each side: both sides keep a 2e-4 stub, so four lines and the arc.
+    let mut s = new_sketch();
+    let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+    run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 40.0 - 2e-4}));
+    assert_eq!(non_construction_counts(&sketch(&s)), (4, 1), "{:?}", line_lengths(&sketch(&s)));
+    for radius in [40.0 + 2e-4, 40.0 + 1e-3] {
+        let mut s = new_sketch();
+        let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+        let err =
+            s.execute("sketch.fillet", &json!({"a": l[0], "b": l[1], "radius": radius})).expect_err("past the join tolerance is refused").to_string();
+        assert!(err.contains("too large"), "{radius}: {err}");
+    }
+}
+
+/// At a 120 degree corner a radius whose tangent point lands on the far end of the shorter side
+/// spends that side only; the profile keeps its area less the corner the round takes.
+#[test]
+fn a_fillet_spending_a_side_of_an_obtuse_corner_keeps_the_profile_closed() {
+    // Corner at the origin; the sides run along +x and at 120 degrees. Half the corner angle is
+    // 60 degrees, so a radius r puts the tangent points d = r / tan(60) = r / sqrt(3) from it.
+    let half = std::f64::consts::FRAC_PI_3;
+    let r = 30.0_f64;
+    let d = r / half.tan();
+    let (la, lb) = (d, 50.0);
+    let (ux, uy) = (-0.5_f64, 3.0_f64.sqrt() / 2.0);
+    let a = [la, 0.0];
+    let b = [lb * ux, lb * uy];
+    // A triangle on the corner, a, b, with the long side's far end closing it.
+    let mut s = new_sketch();
+    let l = ids(&run(&mut s, "sketch.line", json!({"points": [a, [0.0, 0.0], b, a]}))["curves"]);
+    assert_eq!(l.len(), 3, "{l:?}");
+    let before = profiles(&s)[0];
+    let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": r}));
+    assert_eq!(f["sketch"]["solved"], true, "{f}");
+    let sk = sketch(&s);
+    let (lines, arcs) = non_construction_counts(&sk);
+    assert_eq!((lines, arcs), (2, 1), "the short side is spent: {:?}", line_lengths(&sk));
+    let area = profiles(&s);
+    assert_eq!(area.len(), 1, "{area:?}");
+    // The corner the round takes off: kite of the two tangent points around the centre, less the
+    // sector of the circle that stays.
+    let kite = r * d;
+    let sector = 0.5 * r * r * (std::f64::consts::PI - 2.0 * half);
+    let want = before - (kite - sector);
+    assert!((area[0] - want).abs() <= 1e-6 * want, "{area:?}, want {want}");
+}
+
+/// At a 60 degree corner a radius whose tangent point lands on the far end of the shorter side
+/// spends that side only, and the round stays inside the corner.
+#[test]
+fn a_fillet_spending_a_side_of_an_acute_corner_keeps_the_profile_closed() {
+    // Corner at the origin; the sides run along +x and at 60 degrees. Half the corner angle is
+    // 30 degrees, so a radius r puts the tangent points d = r / tan(30) = r sqrt(3) from it.
+    let half = std::f64::consts::FRAC_PI_6;
+    let r = 10.0_f64;
+    let d = r / half.tan();
+    let (la, lb) = (d, 50.0);
+    let (ux, uy) = (0.5_f64, 3.0_f64.sqrt() / 2.0);
+    let a = [la, 0.0];
+    let b = [lb * ux, lb * uy];
+    let mut s = new_sketch();
+    let l = ids(&run(&mut s, "sketch.line", json!({"points": [a, [0.0, 0.0], b, a]}))["curves"]);
+    assert_eq!(l.len(), 3, "{l:?}");
+    let before = profiles(&s)[0];
+    let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": r}));
+    assert_eq!(f["sketch"]["solved"], true, "{f}");
+    let sk = sketch(&s);
+    let (lines, arcs) = non_construction_counts(&sk);
+    assert_eq!((lines, arcs), (2, 1), "the short side is spent: {:?}", line_lengths(&sk));
+    let area = profiles(&s);
+    assert_eq!(area.len(), 1, "{area:?}");
+    // The kite of the two tangent points around the centre, less the sector that stays:
+    // r d - r^2 (pi - 2 half) / 2. An arc flipped to the outside would add area instead.
+    let kite = r * d;
+    let sector = 0.5 * r * r * (std::f64::consts::PI - 2.0 * half);
+    let want = before - (kite - sector);
+    assert!((area[0] - want).abs() <= 1e-6 * want, "{area:?}, want {want}");
+}
+
+/// A radius just past a side is refused, and the message names the largest radius that side allows.
+#[test]
+fn a_fillet_just_past_a_side_names_the_largest_radius() {
+    for by_point in [false, true] {
+        let mut s = new_sketch();
+        let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+        let corner = shared_corner(&sketch(&s), &l[0], &l[1]);
+        let params = if by_point { json!({"points": [corner], "radius": 40.001}) } else { json!({"a": l[0], "b": l[1], "radius": 40.001}) };
+        let err = s.execute("sketch.fillet", &params).expect_err("a radius past the side is not a success").to_string();
+        let low = err.to_lowercase();
+        assert!(err.contains("40 mm"), "{by_point}: {err}");
+        assert!(low.contains("too large"), "{by_point}: {err}");
+    }
+}
+
 /// A rectangle drawn as four separate lines (each its own points, the corners held by
 /// coincident constraints) offsets as one closed shape, every side the same way. Its lines used
 /// to be offset one by one, each to the left of the way it was drawn: both horizontals moved up
