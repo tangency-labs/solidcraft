@@ -131,6 +131,29 @@ fn profile_fallback_notes_keep_neighbouring_warnings_and_names_with_markers() {
     assert_eq!(read.kind, ProfileFallbackKind::SharedCurves);
     assert_eq!(read.sketch, "Plate is cut by another curve now; using the draft");
 
+    // A rejected note must not consume the next note's terminator and name: keep the rejected
+    // prefix in `before` and read the valid shared-curves note for `Second`.
+    let rejected_then_shared = concat!(
+        "no profile of Sketch1 is bounded by exactly curves any more; ",
+        "no profile of Second is bounded by exactly `l1` any more (`l1` no longer on it); ",
+        "using the profile that shares 1 of its 2 curves",
+    );
+    let read = read_back(rejected_then_shared);
+    assert_eq!(read.kind, ProfileFallbackKind::SharedCurves);
+    assert_eq!(read.sketch, "Second");
+    assert_eq!(read.before, "no profile of Sketch1 is bounded by exactly curves any more; ");
+
+    // A rejected cut note must not swallow a later cut note either.
+    let rejected_then_cut = concat!(
+        "the profile of Broken bounded by curves is cut by another curve now; ",
+        "the profile of Good bounded by `l1` is cut by another curve now; ",
+        "using the 3 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(rejected_then_cut);
+    assert_eq!(read.kind, ProfileFallbackKind::CutByCurve);
+    assert_eq!(read.sketch, "Good");
+    assert_eq!(read.before, "the profile of Broken bounded by curves is cut by another curve now; ");
+
     for other in [
         "no profile of Sketch1 is bounded by exactly curves any more",
         "no profile of Sketch1 is bounded by exactly `l1` any more (); using the profile that shares x of its 2 curves",

@@ -549,6 +549,13 @@ fn profile_fallback_looks_sided(text: &str) -> bool {
     ["inside ", "outside ", "left of ", "right of ", "on both sides of "].iter().any(|prefix| text.starts_with(prefix)) && text.contains('`')
 }
 
+/// A note's own text ends at its terminator. A later note's marker inside that span means the
+/// terminator belongs to the later warning, so this candidate must be rejected and the next note
+/// start tried; the rejected prefix then stays in `before`.
+fn profile_fallback_crosses_note(between: &str) -> bool {
+    between.contains("; no profile of ") || between.contains("; the profile of ")
+}
+
 /// Read a cut / sided-cut note that starts at `start`. Every terminator is tried in order so a
 /// phrase inside a sketch name cannot steal the structural one.
 fn profile_fallback_cut_note(text: &str, start: usize) -> Option<ProfileFallbackText<'_>> {
@@ -559,6 +566,9 @@ fn profile_fallback_cut_note(text: &str, start: usize) -> Option<ProfileFallback
     for (rel, _) in text[body..].match_indices(CUT) {
         let at = body + rel;
         let between = &text[body..at];
+        if profile_fallback_crosses_note(between) {
+            continue;
+        }
         let (kind, sketch, curves, sides) =
             if let Some((sketch, curves)) = between.rsplit_once(" bounded by ").filter(|(_, curves)| curves.starts_with('`')) {
                 (ProfileFallbackKind::CutByCurve, sketch, curves, "")
@@ -608,6 +618,9 @@ fn profile_fallback_no_profile_note(text: &str, start: usize) -> Option<ProfileF
 
     for (at, sided) in ends {
         let between = &text[body..at];
+        if profile_fallback_crosses_note(between) {
+            continue;
+        }
         if sided {
             let Some((sketch, sides)) = between.rsplit_once(" lies ").filter(|(_, sides)| profile_fallback_looks_sided(sides)) else { continue };
             if sketch.is_empty() {
