@@ -2430,6 +2430,50 @@ fn place_pills(chat: &mut AgentChat, text: String) -> (String, Context) {
     (text, context)
 }
 
+/// Active composer pills currently referenced in `chat.input`, deduplicated in reading order and
+/// renumbered `1..N`. Pills whose marker was deleted from the input box are excluded.
+fn active_composer_pills(chat: &AgentChat) -> Vec<(u32, &Pill)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for span in pills::spans(&chat.input) {
+        if !seen.insert(span.id) {
+            continue;
+        }
+        if let Some(pill) = chat.pills.iter().find(|p| p.id == span.id && !p.context.is_empty()) {
+            let new_id = u32::try_from(out.len() + 1).unwrap_or(u32::MAX);
+            out.push((new_id, pill));
+        }
+    }
+    out
+}
+
+/// Structured JSON entries for the validated, active composer context pills, renumbered `1..N` in
+/// reading order.
+pub(crate) fn composer_context_json(app: &SolveApp) -> Vec<Value> {
+    active_composer_pills(&app.agent_chat)
+        .into_iter()
+        .map(|(new_id, pill)| {
+            let items: Vec<Value> = pill
+                .context
+                .items
+                .iter()
+                .map(|i| {
+                    json!({
+                        "label": i.label,
+                        "detail": i.detail,
+                        "names": i.names,
+                    })
+                })
+                .collect();
+            json!({
+                "id": new_id,
+                "label": pill.label,
+                "items": items,
+            })
+        })
+        .collect()
+}
+
 /// Insert a quoted excerpt from an Assistant reply at the start of the composer as a compact
 /// quote pill, clear any active label selection, and focus the composer so the user can type
 /// immediately after it.
@@ -3686,6 +3730,10 @@ fn pump_tools_for(
     // The organization's permissions, when its policy sets them (see `agents::mode_in_force`).
     let policy_mode = policy.locks("ai_permissions").then_some(preferences.ai_permissions);
     for mut req in rx.try_iter().take(64) {
+        if req.method == "mcp.options" {
+            let _ = req.reply.send(json!({"ok": true, "result": {"compact": preferences.mcp_compact, "in_app_assistant": true}}));
+            continue;
+        }
         let refuse = |req: ControlRequest, e: String| {
             let _ = req.reply.send(json!({"ok": false, "error": e}));
         };

@@ -565,9 +565,20 @@ pub(crate) fn de_boor(p: usize, knots: &[f64], ctrl: &[[f64; 4]], t: f64) -> Vec
     let k = p + knots
         .get(p + 1..n)
         .map_or(0, |after| after.partition_point(|u| *u <= t));
-    let mut d: Vec<[f64; 4]> = (0..=p)
-        .map(|j| ctrl.get(j + k - p).copied().unwrap_or([0.; 4]))
-        .collect();
+    let mut stack = [[0.; 4]; 32];
+    let mut heap = Vec::new();
+    let d: &mut [[f64; 4]] = match stack.get_mut(..=p) {
+        Some(slice) => {
+            for (j, slot) in slice.iter_mut().enumerate() {
+                *slot = ctrl.get(j + k - p).copied().unwrap_or([0.; 4]);
+            }
+            slice
+        }
+        None => {
+            heap.extend((0..=p).map(|j| ctrl.get(j + k - p).copied().unwrap_or([0.; 4])));
+            &mut heap
+        }
+    };
     for r in 1..=p {
         for j in (r..=p).rev() {
             let (a, b) = (
