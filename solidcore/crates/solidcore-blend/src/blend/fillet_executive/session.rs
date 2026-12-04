@@ -770,7 +770,21 @@ impl SessionObjects<'_> {
         let mut note = ErrorInfo::default();
         let result = self.calc_solver_geometry_noting(k, id, executive, &mut note);
         replay_solver_error(&mut executive.error, &note);
-        result
+        let Err(error) = result else {
+            return result;
+        };
+        // not upstream (#18506): a round whose trace found no point, refused where its ball
+        // runs off a face it rolls on
+        let Some(Some(solver)) = self.solvers.get_mut(id.0 as usize) else {
+            return Err(error);
+        };
+        Err(edge_refusals::untraced_round_leaves_its_face(
+            k,
+            self.target,
+            solver,
+            executive,
+            error,
+        )?)
     }
 
     fn calc_solver_geometry_noting(
