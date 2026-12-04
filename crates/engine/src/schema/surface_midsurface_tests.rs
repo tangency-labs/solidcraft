@@ -568,7 +568,32 @@ fn a_filleted_ribbed_floors_rib_pairs_build_despite_local_sphere_patches() {
     let built = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
     eprintln!("ribbed-floor build: {built}");
     let bodies = built.get("created_bodies").and_then(Value::as_array).unwrap_or_else(|| panic!("{built}"));
-    assert!(!bodies.is_empty(), "{built}");
-    let state = s.model.state();
-    assert!(bodies.iter().all(|n| n.as_str().and_then(|n| state.body(n)).is_some_and(|b| b.body.is_surface())), "{built}");
+    assert_eq!(bodies.len(), 1, "{built}");
+    let name = bodies[0].as_str().unwrap_or_else(|| panic!("{built}"));
+    assert!(s.model.state().body(name).is_some_and(|b| b.body.is_surface()), "{built}");
+    let listed = s.execute("model.faces", &json!({"body": name})).unwrap_or_else(|e| panic!("{e}"));
+    let faces = listed["faces"].as_array().unwrap_or_else(|| panic!("{listed}"));
+    let component = |f: &Value, key: &str, axis: usize| f[key][axis].as_f64().unwrap_or_else(|| panic!("{listed}"));
+    let on_plane = |f: &Value, axis: usize, offset: f64| {
+        f["plane_normal"].is_array()
+            && (component(f, "plane_normal", axis).abs() - 1.0).abs() < 1e-6
+            && (component(f, "centroid", axis) - offset).abs() < 1e-6
+    };
+    let area = |f: &Value| f["area"].as_f64().unwrap_or_else(|| panic!("{listed}"));
+    // The 4 mm floor gives z = 2; the 3 mm ribs give x = 0 and y = 0.
+    // Outside half-width 1.5 + R2 = 3.5, four 46.5-square floor regions survive.
+    // Each of the four rib halves contains a 46.5 x 18 rectangle (along 3.5..50,
+    // z = 6..24), clear of both R2 blends. These are lower bounds, not fitted areas.
+    let floor_area: f64 = faces.iter().filter(|f| on_plane(f, 2, 2.0)).map(area).sum();
+    assert!(floor_area >= 4.0 * 46.5 * 46.5 - 1e-3, "{listed}");
+    for (axis, along) in [(0, 1), (1, 0)] {
+        for sign in [-1.0, 1.0] {
+            let rib_area: f64 = faces
+                .iter()
+                .filter(|f| on_plane(f, axis, 0.0) && sign * component(f, "centroid", along) > 0.0)
+                .map(area)
+                .sum();
+            assert!(rib_area >= 46.5 * 18.0 - 1e-3, "missing rib half on axis {axis}, sign {sign}: {listed}");
+        }
+    }
 }
