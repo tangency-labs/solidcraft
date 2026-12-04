@@ -1016,6 +1016,9 @@ struct Drawn {
     plane_box: Option<Aabb2>,
     /// Original solid strokes kept only for broken views, bounded by cut_to_breaks.
     unbroken: Option<Arc<Group>>,
+    /// Whether the original projection had only exact straight strokes, before paper groups
+    /// discard curve accuracy and may simplify a sampled curve into one or more chords.
+    exact_break_strokes: bool,
     /// The frame its lines were drawn through, for its dimensions.
     frame: Option<ViewFrame>,
     /// What drew each item of `group`, for [`line_at`].
@@ -1173,6 +1176,7 @@ fn draw(
         boundary,
         plane_box: None,
         unbroken: None,
+        exact_break_strokes: false,
         frame: None,
         owners: None,
         why: why.clone(),
@@ -1223,6 +1227,10 @@ fn draw(
     });
     match lines {
         Ok((lines, rect, hatched, outlines)) => {
+            let exact_break_strokes = lines.exact_break_strokes();
+            if view.breaks.is_some() && !exact_break_strokes {
+                return none(Status::Failed(BREAK_REQUIRES_EXACT_LINES.into()));
+            }
             let (mut group, mut drew) = paper_lines(&lines, id, view.line_group.value);
             // These edges bound the hatched material but have no surviving model edge to pick.
             drew.extend(std::iter::repeat_n(None, outlines.len()));
@@ -1298,6 +1306,7 @@ fn draw(
                 boundary,
                 plane_box: Some(around),
                 unbroken,
+                exact_break_strokes,
                 frame: Some(frame),
                 owners,
                 why: says,
@@ -1462,6 +1471,8 @@ fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::
     Ok((Group { items, ..group.clone() }, owners))
 }
 
+const BREAK_REQUIRES_EXACT_LINES: &str = "not supported yet: a broken view contains a curved edge or a stroke without exact straight-line geometry";
+
 /// Shorten a group's straight strokes, preserving each fragment's source index.
 fn cut_to_breaks(
     group: &Group,
@@ -1532,6 +1543,9 @@ pub fn validate_broken_view(s: &Session, candidate: &Drawing, id: u64) -> Result
             && entry.drawn.status == Status::Drawn
             && let (Some(original), Some(frame)) = (original, entry.drawn.frame.as_ref())
         {
+            if !entry.drawn.exact_break_strokes {
+                return Err(bad(COMMAND, BREAK_REQUIRES_EXACT_LINES));
+            }
             return cut_to_breaks(original, &[], frame, &map, view.line_group.value).map(|_| ()).map_err(|why| bad(COMMAND, why));
         }
     }
@@ -1568,6 +1582,7 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
         plane_box: None,
         unbroken: None,
         frame: None,
+        exact_break_strokes: false,
         owners: None,
         why: None,
         hatches: Vec::new(),
@@ -1596,6 +1611,7 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        exact_break_strokes: false,
         owners: None,
         why: None,
         hatches: Vec::new(),

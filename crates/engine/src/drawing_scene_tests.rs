@@ -9089,3 +9089,32 @@ fn a_broken_curve_is_refused_before_saving_and_a_band_outside_the_profile_is_ref
     assert!(why.contains("curved edge"), "{why}");
     assert!(s.drawing("test").unwrap().view(top).unwrap().breaks.is_none());
 }
+
+/// A circular rim seen obliquely is an ellipse. Its ordinary paper strokes are chords with a
+/// bounded deviation, so two vertical cuts through its middle must never use them as straight edges.
+#[test]
+fn ellipse_chords_cannot_be_used_as_break_geometry_with_or_without_a_cached_view() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":40, "height":20, "body_name":"Pin"}));
+    run(&mut s, "drawing.create", json!({}));
+    let made = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1", "view":"iso", "scale":"1:1"}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().view(view).unwrap().sheet;
+    let params = json!({"view":made["view"], "angle_rad":-std::f64::consts::FRAC_PI_2, "breaks":[{"start":-8,"end":8,"gap_mm":3}]});
+    for cached in [false, true] {
+        if cached {
+            let _ = settled(&mut s, sheet);
+            let drawn = &s.drawing_scenes.views[&view].drawn;
+            assert_eq!(drawn.status, Status::Drawn);
+            assert!(!drawn.exact_break_strokes);
+            let items = &drawn.group.as_ref().unwrap().items;
+            assert!(items.iter().any(|item| matches!(item, Item::Stroke { path, .. } if path.len() > 2)));
+            assert!(
+                items.iter().all(|item| matches!(item, Item::Stroke { path, .. } if path.iter().all(|segment| matches!(segment, Seg2::Line { .. }))))
+            );
+        }
+        let why = s.execute("drawing.view.break", &params).unwrap_err().to_string();
+        assert!(why.contains(BREAK_REQUIRES_EXACT_LINES), "{why}");
+        assert!(s.drawing("test").unwrap().view(view).unwrap().breaks.is_none());
+    }
+}

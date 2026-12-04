@@ -69,6 +69,16 @@ pub struct Lines {
     pub made: Made,
 }
 
+impl Lines {
+    /// Breaks clip model edges in the unbroken view plane. A chord of a curved source is a paper
+    /// line too, so checking the rendered segment kind alone cannot establish that it is straight.
+    pub(crate) fn exact_break_strokes(&self) -> bool {
+        self.lines.iter().flat_map(|line| &line.pieces).all(|piece| {
+            piece.path.is_empty() || (piece.accuracy == CurveAccuracy::Analytic && piece.path.iter().all(|seg| matches!(seg, Seg2::Line { .. })))
+        }) && self.threads.iter().flat_map(|thread| &thread.pieces).all(|piece| matches!(piece.seg, Seg2::Line { .. }))
+    }
+}
+
 /// How a view's lines were made: how many shown bodies were drawn exact, and why the others came
 /// from the mesh.
 #[derive(Clone, Debug, Default)]
@@ -691,6 +701,19 @@ mod tests {
 
     fn piece(visibility: Visibility, path: Vec<Seg2>) -> Piece {
         Piece { visibility, path, accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 } }
+    }
+
+    #[test]
+    fn a_break_requires_the_source_to_prove_its_paper_line_is_straight() {
+        let line = Seg2::Line { a: Vec2::ZERO, b: Vec2::new(1.0, 0.0) };
+        for (accuracy, accepted) in [
+            (CurveAccuracy::Analytic, true),
+            (CurveAccuracy::Bounded { max_deviation_mm: 0.01 }, false),
+            (CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 }, false),
+        ] {
+            let lines = lines_of(vec![Piece { visibility: Visibility::Visible, path: vec![line], accuracy }]);
+            assert_eq!(lines.exact_break_strokes(), accepted);
+        }
     }
 
     /// Each visible piece is one stroke of the view's kind, 0.5 mm wide; a whole circle and a run
