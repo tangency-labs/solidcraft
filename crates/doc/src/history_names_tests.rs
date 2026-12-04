@@ -228,6 +228,49 @@ fn a_linked_designs_face_names_keep_their_pieces_and_nothing_else() {
     }
 }
 
+/// #26115: a linked face's Split Face and Fold piece-role qualifiers keep their prefix
+/// (`split:link:…`, `fold:link:…`) through single and nested links so `names_split_piece`
+/// keeps each split piece distinct, while ordinary neighbour qualifiers stay `link:…`.
+#[test]
+fn linked_split_and_fold_piece_roles_survive_single_and_nested_links() {
+    use crate::history_names::names_split_piece;
+    use crate::lineage::link_role;
+
+    let linked = |fid: u64, n: &str| format!("F{fid}:{}", link_role(fid, n, 0));
+
+    let strip1 = linked(7, "F1:+z#[F2:split:-]");
+    let strip2 = linked(7, "F1:+z#[F2:split:+,F3:split:-]");
+    let strip3 = linked(7, "F1:+z#[F2:split:+,F3:split:+]");
+    assert!(names_split_piece(&strip1), "{strip1}");
+    assert!(names_split_piece(&strip2), "{strip2}");
+    assert!(names_split_piece(&strip3), "{strip3}");
+    assert_ne!(strip1, strip2);
+    assert_ne!(strip2, strip3);
+    assert!(strip1.contains("#[F7:split:link:"), "{strip1}");
+    assert!(strip2.contains("#[F7:split:link:") && strip2.contains(",F7:split:link:"), "{strip2}");
+
+    let fold_cap = linked(7, "F2:bottom#[F30:fold:1]");
+    assert!(names_split_piece(&fold_cap), "{fold_cap}");
+    assert!(fold_cap.contains("#[F7:fold:link:"), "{fold_cap}");
+
+    // Ordinary neighbour qualifiers are not split/fold piece roles.
+    let cut_piece = linked(7, "F2:top#[F2:side:l4]");
+    assert!(!names_split_piece(&cut_piece), "{cut_piece}");
+    assert!(cut_piece.contains("#[F7:link:"), "{cut_piece}");
+
+    // Nested link (subassembly linked into a top-level assembly) keeps the piece-role prefix.
+    let nested_strip = linked(11, &strip2);
+    assert!(names_split_piece(&nested_strip), "{nested_strip}");
+    assert!(nested_strip.contains("#[F11:split:link:"), "{nested_strip}");
+    let nested_fold = linked(11, &fold_cap);
+    assert!(names_split_piece(&nested_fold), "{nested_fold}");
+    assert!(nested_fold.contains("#[F11:fold:link:"), "{nested_fold}");
+
+    // Pattern copies of a split piece still count as split pieces.
+    assert!(names_split_piece(&format!("{strip1}@F9.1")));
+    assert!(names_split_piece("F1:+z#[F2:split:-]@F9.1"));
+}
+
 /// A face that was split when a name was stored and is whole again (#11731): the stored piece
 /// is all of it, when the face still touches the faces that told the piece apart.
 #[test]

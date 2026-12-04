@@ -563,7 +563,7 @@ pub(super) fn check_edge(edge: &ModelEdge) -> Result<()> {
 }
 
 /// A point reference's rules.
-fn check_face(face: &ModelFace) -> Result<()> {
+pub(super) fn check_face(face: &ModelFace) -> Result<()> {
     check_body(&face.body, face.origin_feature, &face.path)?;
     check_reference_name(&face.name)
 }

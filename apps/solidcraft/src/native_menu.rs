@@ -190,7 +190,12 @@ fn menu_bar(app: &SolveApp, recent: &[String]) -> MenuBar {
     let edit =
         vec![item(solidcraft_ui_egui::tr!(app, "ui.undo"), &FileAction::Undo), item(solidcraft_ui_egui::tr!(app, "ui.redo"), &FileAction::Redo)];
     let window = vec![item(app.tr_label("Agent Chat"), &FileAction::AgentChat)];
-    let help = HELP.iter().map(|h| Item::action(HELP_ID, help_label(app, h), "").with(json!({ "item": h }))).collect();
+    // The Mac App Store build has no Check for Updates (`update::STORE_BUILD`).
+    let help = HELP
+        .iter()
+        .filter(|h| **h != "updates" || !solidcraft_ui_egui::update::STORE_BUILD)
+        .map(|h| Item::action(HELP_ID, help_label(app, h), "").with(json!({ "item": h })))
+        .collect();
     MenuBar {
         title: "SolidCraft".into(),
         version: env!("CARGO_PKG_VERSION").into(),
