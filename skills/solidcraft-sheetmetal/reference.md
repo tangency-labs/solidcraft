@@ -258,11 +258,13 @@ unless the same call gives `unfold_method` or `unfold_value`.
 
 ## Corners and relief
 
-- Bends of one feature that meet at a corner of the base are closed toward each other, with the
-  rule's `gap` between them, and the corner relief the rule (or the feature's
-  `corner_relief_shape`/`corner_relief`) gives.
+- Bends that meet at a corner of the base are closed toward each other (mitred), whether one
+  feature or separate features made them, with the rule's `gap` between them, and the corner
+  relief the rule (or the feature's `corner_relief_shape`/`corner_relief`) gives; between two
+  features, the later one's relief.
 - Two bends of one split edge never close toward each other at a junction.
-- Bends of separate features do not close toward each other.
+- `start_setback`/`end_setback` keep a flange off a corner: it stops that far short of the corner,
+  and the flange already there keeps its end.
 - A bend that ends beside more of the base gets the rule's bend relief there; a bend narrower than
   the relief width gets none, with a warning.
 - A flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
