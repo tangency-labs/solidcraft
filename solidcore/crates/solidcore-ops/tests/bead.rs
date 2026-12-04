@@ -766,19 +766,36 @@ fn a_weld_between_two_parts_turned_and_read_back_is_the_weld_in_place() {
             "{name}: a part changed"
         );
     }
-    // the same part twice, and a part past the list, are bad arguments
+    // the same part twice (valid indices), and a part past the list (distinct parts), are bad
+    // arguments
     let web = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
     let (side, order) = record_face_at(&web, [45.0, 50.0, 35.0]);
-    let joint = Placed::Between(Between {
-        parts: [0, 2],
-        faces: [side, side],
-        line: [[45.0, 0.0, 10.0], [45.0, LENGTH, 10.0]],
-        size: Size::Legs([LEG, LEG]),
-    });
-    for parts in [vec![(&web, &order), (&web, &order)], vec![(&web, &order)]] {
-        let got = weld_among(&parts, &[joint], 0.0, &[], [End::Square; 2]);
-        assert!(matches!(got, Err(Error::Argument)), "{got:?}");
-    }
+    let (top, base_order) = record_face_at(&base, [30.0, 50.0, 10.0]);
+    let joint = |parts: [usize; 2], faces: [usize; 2]| {
+        Placed::Between(Between {
+            parts,
+            faces,
+            line: [[45.0, 0.0, 10.0], [45.0, LENGTH, 10.0]],
+            size: Size::Legs([LEG, LEG]),
+        })
+    };
+    let twice = weld_among(
+        &[(&web, &order), (&web, &order)],
+        &[joint([0, 1], [side, side])],
+        0.0,
+        &[],
+        [End::Square; 2],
+    );
+    assert!(matches!(twice, Err(Error::Argument)), "{twice:?}");
+    let past = weld_among(
+        &[(&web, &order), (&base, &base_order)],
+        &[joint([0, 2], [side, top])],
+        0.0,
+        &[],
+        [End::Square; 2],
+    );
+    assert!(matches!(past, Err(Error::Argument)), "{past:?}");
 }
 
 /// A joint between two parts found from the parts ([`Meet`], T289): a rod of radius 15 standing on
@@ -849,4 +866,56 @@ fn a_weld_round_a_rod_on_a_plate_is_found_from_the_parts_turned_and_read_back() 
             "{name}: a part changed"
         );
     }
+}
+
+/// Joints found from both faces ([`Meet`]): a web stepped down past the end of a plate, the plate
+/// stepped out under the web's other half. Along y from 0 to 50 the plate's top edge lies on the
+/// web's side (an edge of the plate's face); from 50 to 100 the web's foot lies on the plate's top
+/// (an edge of the web's face). Both stretches are welded whichever face is named first: one bead
+/// along the whole 100, the triangle of legs 6 along it; neither part changes.
+#[test]
+fn joints_found_from_both_faces_do_not_depend_on_which_is_named_first() {
+    let web = union_all(vec![
+        make_box([45.0, 0.0, 0.0], [10.0, 50.0, 60.0]).unwrap(),
+        make_box([45.0, 50.0, 10.0], [10.0, 50.0, 50.0]).unwrap(),
+    ])
+    .unwrap();
+    let plate = union_all(vec![
+        make_box([0.0; 3], [45.0, 50.0, 10.0]).unwrap(),
+        make_box([0.0, 50.0, 0.0], [100.0, 50.0, 10.0]).unwrap(),
+    ])
+    .unwrap();
+    let before = [web.to_smb(false).unwrap(), plate.to_smb(false).unwrap()];
+    let (side, web_order) = record_face_at(&web, [45.0, 25.0, 35.0]);
+    let (top, plate_order) = record_face_at(&plate, [20.0, 75.0, 10.0]);
+    let parts = [(&web, &web_order), (&plate, &plate_order)];
+    for (name, meet) in [
+        (
+            "web first",
+            Meet {
+                parts: [0, 1],
+                faces: [side, top],
+                size: Size::Legs([LEG, LEG]),
+            },
+        ),
+        (
+            "plate first",
+            Meet {
+                parts: [1, 0],
+                faces: [top, side],
+                size: Size::Legs([LEG, LEG]),
+            },
+        ),
+    ] {
+        let bead = weld_among(&parts, &[Placed::Meet(meet)], 0.0, &[], [End::Square; 2])
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        bead.check_solid().unwrap();
+        let v = bead.volume(1e-12).unwrap();
+        assert!((v - LEG * LEG / 2.0 * LENGTH).abs() <= 1e-5, "{name}: {v}");
+    }
+    assert_eq!(
+        [web.to_smb(false).unwrap(), plate.to_smb(false).unwrap()],
+        before,
+        "a part changed"
+    );
 }

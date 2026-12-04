@@ -239,16 +239,21 @@ fn convexity(weld: &FilletWeld, size: Size, height: f64, angle: f64, joint: usiz
 fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     let parts: Vec<&Body> = std::iter::once(weld.part).chain(weld.others.iter().copied()).collect();
     let reach = profiles::zone_tolerance()?;
-    let mut placed: Vec<(Placed, usize)> = Vec::new();
+    // each joint, its pick, and the faces' angle where the pick's resolution read it
+    let mut placed: Vec<(Placed, usize, Option<f64>)> = Vec::new();
     let mut notices = Vec::new();
     for (i, pick) in weld.picks.iter().enumerate() {
         let joint = i + 1;
         match *pick {
             FilletPick::Edge(p) => {
-                // the first part with an edge at the point; a lookup that fails is the call's error
+                // the first part with an edge at the point that has an inside corner; a lookup that
+                // fails is the call's error, and a point near edges with no corner refuses as on one
                 let mut found = None;
                 for (at, part) in parts.iter().enumerate() {
-                    if let Some(edge) = bead::edge_near(part, p)? {
+                    let Some(edge) = bead::edge_near(part, p)? else {
+                        continue;
+                    };
+                    if !bead::corners(part, edge)?.is_empty() {
                         found = Some((at, edge));
                         break;
                     }
@@ -257,7 +262,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                     return Err(FilletRefusal::NoCorner { joint });
                 };
                 let faces = corner(parts[at], edge, weld.other_side, joint, &mut notices)?;
-                placed.push((Placed::Run { part: at, run: Run { edge, faces: Some(faces), size } }, joint));
+                placed.push((Placed::Run { part: at, run: Run { edge, faces: Some(faces), size } }, joint, None));
             }
             FilletPick::Faces([p, q]) => {
                 let face = |point: [f64; 3]| -> Result<(usize, usize)> {
@@ -278,34 +283,31 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                         return Err(FilletRefusal::FacesApart { joint });
                     }
                     for edge in shared {
-                        placed.push((Placed::Run { part: a, run: Run { edge, faces: Some([f, g]), size } }, joint));
+                        placed.push((Placed::Run { part: a, run: Run { edge, faces: Some([f, g]), size } }, joint, None));
                     }
                     continue;
                 }
                 // along every edge of one face lying on the other, straight or curved
                 let meet = Meet { parts: [a, b], faces: [f, g], size };
-                if bead::meet_angle(&parts, &meet)?.is_none() {
+                let Some(angle) = bead::meet_angle(&parts, &meet)? else {
                     return Err(FilletRefusal::FacesApart { joint });
-                }
-                placed.push((Placed::Meet(meet), joint));
+                };
+                placed.push((Placed::Meet(meet), joint, Some(angle)));
             }
         }
     }
     if sagitta > 0.0 {
-        for (joint_placed, joint) in &placed {
-            let angle = match joint_placed {
-                Placed::Run { part, run } => bead::angle(parts[*part], run.edge, run.faces)?,
-                Placed::Meet(meet) => match bead::meet_angle(&parts, meet)? {
-                    Some(angle) => angle,
-                    None => continue,
-                },
+        for (joint_placed, joint, read) in &placed {
+            let angle = match (joint_placed, read) {
+                (_, Some(angle)) => *angle,
+                (Placed::Run { part, run }, None) => bead::angle(parts[*part], run.edge, run.faces)?,
                 _ => continue,
             };
             convexity(weld, size, sagitta, angle, *joint, &mut notices);
         }
         notices.dedup();
     }
-    let joints: Vec<Placed> = placed.into_iter().map(|(j, _)| j).collect();
+    let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
     let body = bead::weld_among(&parts, &joints, sagitta, &weld.spans, weld.ends)?;
     Ok(Fillet { body, notices })
 }

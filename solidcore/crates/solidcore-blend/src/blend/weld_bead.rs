@@ -1676,42 +1676,72 @@ pub fn pair_angle(
 }
 
 /// The joints between face `f` of `a` and face `g` of `b`, two parts it only reads: each edge of
-/// one face that lies on the other face in an inside corner, as the edge's curve over the edge's
-/// own interval ([`crate::blend::foot_blend::FootBlend::of_faces`] takes it as a joint), the first
-/// face's edges first and, where none of them is a joint, the second's. A rod or a tube standing on
-/// a plate meets it along its foot's circle; a web on a base along its foot's line. (not upstream,
-/// #15130: a joint between two parts, curved or straight, found from the parts rather than passed
-/// in.)
+/// either face that lies on the other face in an inside corner, as the edge's curve over the
+/// edge's own interval ([`crate::blend::foot_blend::FootBlend::of_faces`] takes it as a joint). The
+/// first face's edges come first, then the second's that are not one of them again (the same
+/// ends and middle within the parts' tolerance), so the joints do not depend on which face is
+/// named first beyond their order. A rod or a tube standing on a plate meets it along its foot's
+/// circle; a web on a base along its foot's line; a web stepped down past a plate's end along its
+/// foot on the plate and the plate's edge against it. (not upstream, #15130: a joint between two
+/// parts, curved or straight, found from the parts rather than passed in.)
+///
+/// shortcut: an edge of one face that overlaps an edge of the other only in part is taken as well
+/// as it (both lie on the joint), so its stretch is welded twice; parts placed that way are not
+/// read yet.
 ///
 /// # Errors
 ///
-/// Those of reading the faces' edges and the edges' intervals; an edge with no curve, one whose
-/// curve does not trim to its interval and one that is not a joint are skipped.
+/// Those of reading the faces' edges, their intervals and their points; a cancellation or fuel
+/// running out in a trim; any error of [`FootBlend::of_faces`] but its native invalid input (the
+/// statement that the edge is not a joint). An edge with no curve, one whose curve does not trim
+/// to its interval and one that is not a joint are skipped.
+///
+/// [`FootBlend::of_faces`]: crate::blend::foot_blend::FootBlend::of_faces
 pub fn joints_between(k: &Kernel, a: &Brep, f: FaceId, b: &Brep, g: FaceId) -> Result<Vec<Curve>> {
     use crate::blend::foot_blend::FootBlend;
     use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+    let tol = a.tolerance().max(b.tolerance()).max(1e-9);
+    let mut found: Vec<(Curve, [Point3; 3])> = Vec::new();
     for (on, face) in [(a, f), (b, g)] {
-        let mut found = Vec::new();
         for e in crate::topology::face::p4::edges(on, face, None, false, None)? {
             k.check_cancelled(OP)?;
             let Some(mut curve) = on.edge(e)?.curve.clone() else {
                 continue;
             };
             let mut interval = edge::interval(on, e)?;
-            if curve.natural_interval() != interval
-                && curve.trim(k, &mut interval, TrimMode::Silent).is_err()
-            {
-                continue;
+            if curve.natural_interval() != interval {
+                match curve.trim(k, &mut interval, TrimMode::Silent) {
+                    Ok(()) => {}
+                    Err(err @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                        return Err(err)
+                    }
+                    // the curve does not trim to its edge's interval: not read as a joint
+                    Err(_) => continue,
+                }
             }
-            if FootBlend::of_faces(k, a, f, b, g, &curve).is_ok() {
-                found.push(curve);
+            match FootBlend::of_faces(k, a, f, b, g, &curve) {
+                Ok(_) => {}
+                // the blend's statement that the edge is not a joint of the two faces
+                Err(SolidError::InvalidInput { .. }) => continue,
+                Err(err) => return Err(err),
             }
-        }
-        if !found.is_empty() {
-            return Ok(found);
+            let ends = [
+                curve.evaluate_point(k, interval.min())?,
+                curve.evaluate_point(k, interval.evaluate(0.5))?,
+                curve.evaluate_point(k, interval.max())?,
+            ];
+            let [p, m, q] = ends;
+            let again = found.iter().any(|(_, [p2, m2, q2])| {
+                m.distance(*m2) <= tol
+                    && ((p.distance(*p2) <= tol && q.distance(*q2) <= tol)
+                        || (p.distance(*q2) <= tol && q.distance(*p2) <= tol))
+            });
+            if !again {
+                found.push((curve, ends));
+            }
         }
     }
-    Ok(Vec::new())
+    Ok(found.into_iter().map(|(curve, _)| curve).collect())
 }
 
 /// The inside corners at `edge_id` of `target` a bead can lie in: every two different faces of the edge that bound an inside corner
