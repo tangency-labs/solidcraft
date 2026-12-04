@@ -1,5 +1,5 @@
 {
-  "cards": 21,
+  "cards": 26,
   "items": [
     {
       "file": "first-wavefront-prototypes.jpg",
@@ -114,6 +114,38 @@
       "sha256": "7995e841566a624f170a6978a9250ce75a1da1f0e6c039c008f476b9cf779ed3"
     },
     {
+      "file": "fdm-native-scale.jpg",
+      "dimensions": [
+        566,
+        645
+      ],
+      "sha256": "cfea1eb2e06ac51d877b5c02e49a8036d88fc179dd5db2a5e15651b8f6f59e58"
+    },
+    {
+      "file": "polymer-finish-lobes.jpg",
+      "dimensions": [
+        930,
+        594
+      ],
+      "sha256": "99ad27deeecafb17f40523d4f564f65c784934b4e02a87011137723b3168216a"
+    },
+    {
+      "file": "five-finish-library.jpg",
+      "dimensions": [
+        792,
+        850
+      ],
+      "sha256": "2444fba711b06c860368806c458cf2237f39e3fd0f72beb8daebf4e660deb356"
+    },
+    {
+      "file": "scanned-oak-veneer.jpg",
+      "dimensions": [
+        796,
+        569
+      ],
+      "sha256": "10bd2965d484384fa00c63daaf2914ce34c7a8cce32082d4fb959fa58605fb9d"
+    },
+    {
       "file": "directional-glass-shadows.jpg",
       "dimensions": [
         913,
@@ -144,6 +176,14 @@
         339
       ],
       "sha256": "0809bf07196cfbb99a0af2a6deb8fad601c7d956ac13239d97845b81ec69fc2a"
+    },
+    {
+      "file": "opus-punctual-receiver.jpg",
+      "dimensions": [
+        855,
+        590
+      ],
+      "sha256": "b09a9d5fa9c9955e336070a24bedd4c9362d51c1f553b51d0b3e1321f26229db"
     },
     {
       "file": "amber-caustic-absorption.jpg",

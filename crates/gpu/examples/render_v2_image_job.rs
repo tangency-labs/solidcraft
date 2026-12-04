@@ -62,8 +62,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     check_executor(&mut session, &plain, "cpu-product")?;
     check_executor(&mut session, &legacy, "gpu-path")?;
     check_executor(&mut session, &saved_legacy, "gpu-path")?;
-    let mut wrong_form = saved_legacy;
-    wrong_form["experimental_executor"] = json!("wavefront_v2");
+    let mut saved_v2 = saved_legacy;
+    saved_v2["experimental_executor"] = json!("wavefront_v2");
+    check_executor(&mut session, &saved_v2, wavefront::EXECUTOR_ID)?;
+    let mut wrong_form = saved_v2;
+    wrong_form["samples"] = json!(16);
     refuse(&mut session, &wrong_form, "saved job already defines the active method")?;
     refuse(&mut session, &json!({"experimental_executor":"wavefront_v2"}), "experimental_executor requires progressive rendering")?;
     refuse(&mut session, &json!({"progressive":true,"experimental_executor":"unrecognized"}), "unknown variant")?;
