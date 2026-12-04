@@ -692,6 +692,139 @@ fn emboss_and_deboss_on_a_face() {
     assert!(s.execute("solid.emboss", &json!({"sketch": "Logo", "depth": 1, "mode": "sideways"})).is_err());
 }
 
+/// #26155: a 0.001 mm projected emboss or deboss on a planar face is shallower than geometric face
+/// matching's tolerance (`size * 1e-4`), so without kernel lineage the letter caps steal the base
+/// face's stem (`F1:+z`) and share its appearance. Keeping lineage names the surviving base face
+/// exactly (`F1:+z`) and gives each embossed/debossed letter face its own `F<emboss>:face:<i>`
+/// name, so face appearances stay independent and survive changing depth from 0.1 mm to 0.001 mm.
+#[test]
+fn shallow_projected_emboss_and_deboss_keep_distinct_face_names_and_appearances() {
+    for mode in ["deboss", "emboss"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 30}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [2, 2, 30]}, "name": "Label"}));
+        run(&mut s, "sketch.text", json!({"text": "FO", "at": [6, 11], "height": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.emboss", json!({"sketch": "Label", "depth": 0.1, "mode": mode, "face": [2, 2, 30], "name": "Mark"}));
+        let mark_id = s.doc.find_feature("Mark").unwrap().id;
+        let expected_prefix = format!("F{mark_id}:face:");
+
+        // Collect the base face and the two letter cap faces at 0.1 mm, paint them distinct
+        // colours, then redefine depth down to 0.001 mm and verify names and appearances hold.
+        let find_caps = |s: &mut Session, expected_z: f64| -> (Value, Vec<Value>) {
+            let faces = run(s, "model.faces", json!({"body": "Body1"}))["faces"].as_array().unwrap().clone();
+            let base = faces
+                .iter()
+                .find(|f| {
+                    f["plane_normal"].as_array().is_some_and(|n| n[2].as_f64().unwrap_or(0.0) > 0.99)
+                        && (f["point"][2].as_f64().unwrap() - 30.0).abs() < 1e-4
+                        && f["area"].as_f64().unwrap_or(0.0) > 500.0
+                })
+                .expect("surviving top base face")
+                .clone();
+            let mut caps: Vec<Value> = faces
+                .iter()
+                .filter(|f| {
+                    f["plane_normal"].as_array().is_some_and(|n| n[2].as_f64().unwrap_or(0.0) > 0.99)
+                        && (f["point"][2].as_f64().unwrap() - expected_z).abs() < 1e-4
+                })
+                .cloned()
+                .collect();
+            caps.sort_by(|a, b| a["point"][0].as_f64().unwrap().total_cmp(&b["point"][0].as_f64().unwrap()));
+            (base, caps)
+        };
+        let cap_z = |d: f64| if mode == "deboss" { 30.0 - d } else { 30.0 + d };
+
+        let (base_deep, caps_deep) = find_caps(&mut s, cap_z(0.1));
+        assert_eq!(caps_deep.len(), 2, "{mode} at 0.1 mm should have 2 letter caps: {caps_deep:?}");
+        run(&mut s, "appearance.assign", json!({"faces": [base_deep["point"]], "color": [0, 0, 255]}));
+        run(&mut s, "appearance.assign", json!({"faces": [caps_deep[0]["point"]], "color": [255, 0, 0]}));
+        run(&mut s, "appearance.assign", json!({"faces": [caps_deep[1]["point"]], "color": [0, 255, 0]}));
+
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "Mark", "command": "solid.emboss", "params": {"sketch": "Label", "depth": 0.001, "mode": mode, "face": [2, 2, 30]}}),
+        );
+        let (base_shallow, caps_shallow) = find_caps(&mut s, cap_z(0.001));
+        assert_eq!(caps_shallow.len(), 2, "{mode} at 0.001 mm should have 2 letter caps: {caps_shallow:?}");
+        let base_name = base_shallow["name"].as_str().unwrap();
+        assert_eq!(solidcraft_doc::naming::strip_piece(base_name), "F1:+z", "{mode} base face name: {base_name}");
+        assert_eq!(base_shallow["exact"], json!(true), "{mode} base face should be exact");
+        for cap in &caps_shallow {
+            let name = cap["name"].as_str().unwrap();
+            assert!(name.starts_with(&expected_prefix), "{mode} cap stole base stem instead of {expected_prefix}*: {name}");
+        }
+        assert_ne!(caps_shallow[0]["name"], caps_shallow[1]["name"], "{mode} letters must have distinct names");
+
+        let effective_color = |s: &mut Session, face_idx: u64| -> String {
+            let chain = run(s, "appearance.chain", json!({"target": {"body": "Body1", "face": face_idx}}));
+            chain["steps"][0]["look"]["color"].as_str().unwrap().to_string()
+        };
+        assert_eq!(effective_color(&mut s, base_shallow["index"].as_u64().unwrap()), "#0000ff", "{mode} base stayed blue");
+        assert_eq!(effective_color(&mut s, caps_shallow[0]["index"].as_u64().unwrap()), "#ff0000", "{mode} first letter stayed red");
+        assert_eq!(effective_color(&mut s, caps_shallow[1]["index"].as_u64().unwrap()), "#00ff00", "{mode} second letter stayed green");
+
+        // Re-assigning the base face colour at 0.001 mm must not overwrite either letter.
+        run(&mut s, "appearance.assign", json!({"faces": [base_shallow["point"]], "color": [255, 255, 0]}));
+        assert_eq!(effective_color(&mut s, base_shallow["index"].as_u64().unwrap()), "#ffff00", "{mode} base updated to yellow");
+        assert_eq!(effective_color(&mut s, caps_shallow[0]["index"].as_u64().unwrap()), "#ff0000", "{mode} first letter remained red");
+        assert_eq!(effective_color(&mut s, caps_shallow[1]["index"].as_u64().unwrap()), "#00ff00", "{mode} second letter remained green");
+    }
+}
+
+/// #26155: a 0.001 mm wrapped cylinder emboss or deboss (`emboss_cylinder_at`) builds its caps
+/// with `FaceOrigin::Cap`, so `history_names` must also keep those caps distinct from the
+/// surviving cylinder wall's exact name and appearance.
+#[test]
+fn shallow_cylinder_wrap_emboss_and_deboss_keep_distinct_face_names_and_appearances() {
+    for mode in ["deboss", "emboss"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 15, "height": 30, "body_name": "Drum"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [15, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Wrap"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-3, 10], "p1": [3, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.emboss",
+            json!({"sketch": "Wrap", "depth": 0.001, "mode": mode, "face": [15, 0, 15], "targets": ["Drum"], "name": "Badge"}),
+        );
+        let badge_id = s.doc.find_feature("Badge").unwrap().id;
+        let expected_prefix = format!("F{badge_id}:face:");
+        let expected_r = if mode == "deboss" { 14.999 } else { 15.001 };
+
+        let faces = run(&mut s, "model.faces", json!({"body": "Drum"}))["faces"].as_array().unwrap().clone();
+        let radius_of = |f: &Value| {
+            let p = f["point"].as_array().unwrap();
+            p[0].as_f64().unwrap().hypot(p[1].as_f64().unwrap())
+        };
+        let wall = faces.iter().find(|f| f["surface_type"] == "cylinder" && (radius_of(f) - 15.0).abs() < 2e-4).expect("surviving cylinder wall");
+        let cap = faces
+            .iter()
+            .find(|f| f["surface_type"] == "cylinder" && (radius_of(f) - expected_r).abs() < 2e-4)
+            .expect("embossed/debossed cylinder cap");
+
+        let wall_name = wall["name"].as_str().unwrap();
+        let cap_name = cap["name"].as_str().unwrap();
+        assert_eq!(wall["exact"], json!(true), "{mode} cylinder wall should be exact");
+        assert!(cap_name.starts_with(&expected_prefix), "{mode} cylinder cap stole wall stem {wall_name}: {cap_name}");
+        assert_ne!(
+            solidcraft_doc::naming::strip_piece(wall_name),
+            solidcraft_doc::naming::strip_piece(cap_name),
+            "{mode} wall and cap stems must differ"
+        );
+
+        run(&mut s, "appearance.assign", json!({"faces": [wall["point"]], "color": [0, 0, 255]}));
+        run(&mut s, "appearance.assign", json!({"faces": [cap["point"]], "color": [255, 0, 0]}));
+        let effective_color = |s: &mut Session, face_idx: u64| -> String {
+            let chain = run(s, "appearance.chain", json!({"target": {"body": "Drum", "face": face_idx}}));
+            chain["steps"][0]["look"]["color"].as_str().unwrap().to_string()
+        };
+        assert_eq!(effective_color(&mut s, wall["index"].as_u64().unwrap()), "#0000ff", "{mode} wall is blue");
+        assert_eq!(effective_color(&mut s, cap["index"].as_u64().unwrap()), "#ff0000", "{mode} cap is red");
+    }
+}
+
 #[test]
 fn projected_emboss_on_a_full_revolve_changes_only_the_sketch_side() {
     use solidcore_record::Vec3;
@@ -2773,6 +2906,20 @@ fn extrude_auto_cut_from_a_hidden_bodys_face_leaves_it_alone() {
     }
 }
 
+/// With `all_bodies_touched` (the window's All), the Auto Cut down from a hidden body's face cuts
+/// that body too: the probe still goes by the shown cube, but All takes hidden bodies.
+#[test]
+fn extrude_auto_cut_at_all_from_a_hidden_bodys_face_cuts_it_too() {
+    let mut s = sketch_on_a_hidden_face("body", |s, at| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": at(8.0, 2.0), "p1": at(16.0, 8.0)}));
+    });
+    let feature = run(&mut s, "solid.extrude", json!({"distance": -3, "operation": "auto", "all_bodies_touched": true}))["feature"].as_u64().unwrap();
+    let f = s.doc.feature(feature).unwrap();
+    assert!(matches!(f.kind, solidcraft_doc::FeatureKind::Extrude { operation: solidcraft_doc::Operation::Cut, .. }), "{:?}", f.kind);
+    assert!(body_volume(&s, "Stock") < 1000.0 - 1.0, "Stock {:.1}", body_volume(&s, "Stock"));
+    assert!(body_volume(&s, "Block") < 1000.0 - 1.0, "Block {:.1}", body_volume(&s, "Block"));
+}
+
 #[test]
 fn extrude_join_refuses_a_hidden_top_level_sketch_face_body() {
     let mut s = sketch_on_a_hidden_face("own", rectangle_over_both_cubes);
@@ -4399,6 +4546,41 @@ fn coil_cuts_from_end_face_sectors_make_helical_flutes() {
     assert!(reopen_errs.is_empty(), "{reopen_errs:?}");
     assert!(rel(volume(&mut reopened), 4.0 * flute) < 1e-3, "{}", volume(&mut reopened));
     assert_eq!(reopened.model.state().bodies.len(), 4, "four flutes after reopening");
+}
+
+/// A quarter disk on the top of a Ø10 × 100 shaft, with the axis picked from its rim
+/// (#23298). Across the axis this is a twisted extrusion, not an invalid axial section.
+/// Four turns at pitch 8 directed into the shaft remove area π·25/4 times height 32 = 200π.
+#[test]
+fn coil_quarter_disk_on_the_top_end_with_a_picked_rim_cuts_and_reopens() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 100, "body_name": "Shaft"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 100, "name": "Quarter"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [5, 0], "end": [0, 5]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 5], [0, 0], [5, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.coil",
+        json!({
+            "sketch": "Quarter", "profiles": [0], "exact_regions": true,
+            "axis": {"edge": [-5, 0, 100]}, "base": [0, 0, 100], "reversed": true,
+            "pitch": "8 mm", "revolutions": "4", "operation": "cut", "targets": ["Shaft"]
+        }),
+    );
+    // Rebuilding must execute the feature successfully; stale preview geometry is not success.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for session in [&mut s, &mut reopened] {
+        let errors: Vec<String> = session.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(session.model.state().bodies.len(), 1);
+        // Reference values, derived by hand: the shaft is a cylinder of radius 5 and height 100
+        // (2500 pi mm3), and the cut removes 200 pi mm3.
+        const SHAFT: f64 = 7853.981633974483;
+        const REMOVED: f64 = 628.3185307179587;
+        let removed = SHAFT - volume(session);
+        assert!(rel(removed, REMOVED) < 1e-3, "removed {removed}, expected {REMOVED}");
+    }
 }
 
 /// A shaft of radius `radius` (a parameter `r`) and height 40 standing on the origin, and the

@@ -1777,30 +1777,6 @@ fn lofted_sheet(
     faced: bool,
     shape: &LoftShape,
 ) -> Result<Body> {
-    // Through runs of one curve along one or two rails, a loft the rails cannot follow is built
-    // piece by piece, as before #17014 (`crate::build::retry_piece_by_piece`, T-3530).
-    match lofted_sheet_by(sections, joins, rails, fit, faced, shape) {
-        Err(e) if retried_piece_by_piece(joins, rails, &e) && shape.is_plain() => {
-            lofted_sheet_by(sections, None, rails, fit, faced, shape).map_err(|_| e)
-        }
-        built => built,
-    }
-}
-
-/// Whether a sheet loft given `joins` that failed with `e` along `rails` is tried again with every
-/// piece a curve of its own ([`crate::build::retry_piece_by_piece`]).
-fn retried_piece_by_piece(joins: Option<&[Vec<bool>]>, rails: &[Vec<Vec3>], e: &KernelError) -> bool {
-    joins.is_some_and(|j| !j.is_empty()) && (1..=2).contains(&rails.len()) && crate::build::retry_piece_by_piece(e)
-}
-
-fn lofted_sheet_by(
-    sections: &[(Plane, Vec<Seg2>)],
-    joins: Option<&[Vec<bool>]>,
-    rails: &[Vec<Vec3>],
-    fit: crate::RailFit,
-    faced: bool,
-    shape: &LoftShape,
-) -> Result<Body> {
     let (all_closed, matched, reversed) = sheet_matched(sections, joins, rails, shape)?;
     if rails.len() > 2 {
         // solidcore's skin is open, so a closed loop's sheet is not built along three or more rails.
@@ -1837,20 +1813,6 @@ fn lofted_sheet_by(
 }
 
 fn lofted_sheet_space(
-    sections: &[SpaceLoftSection],
-    joins: Option<&[Vec<bool>]>,
-    rails: &[Vec<Vec3>],
-    fit: crate::RailFit,
-    faced: bool,
-) -> Result<Body> {
-    // As [`lofted_sheet`]: piece by piece where the rails cannot follow the runs.
-    match lofted_sheet_space_by(sections, joins, rails, fit, faced) {
-        Err(e) if retried_piece_by_piece(joins, rails, &e) => lofted_sheet_space_by(sections, None, rails, fit, faced).map_err(|_| e),
-        built => built,
-    }
-}
-
-fn lofted_sheet_space_by(
     sections: &[SpaceLoftSection],
     joins: Option<&[Vec<bool>]>,
     rails: &[Vec<Vec3>],
@@ -1987,8 +1949,9 @@ fn closed_sections(
                 .iter()
                 .map(|r| r.pieces.iter().flat_map(|i| l.numbers(*i).iter().copied()).collect::<BTreeSet<usize>>().into_iter().collect())
                 .collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: l.lp.segs }
+            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: l.lp.segs, pieces }
         })
         .collect();
     Ok((out, reversed))
@@ -2036,8 +1999,9 @@ fn open_sections(
         .zip(runs)
         .map(|((plane, segs, _), runs)| {
             let numbers = runs.iter().map(|r| r.pieces.iter().filter_map(|i| segs.get(*i).map(|(_, k)| *k)).collect()).collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: segs.into_iter().map(|(s, _)| s).collect() }
+            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: segs.into_iter().map(|(s, _)| s).collect(), pieces }
         })
         .collect())
 }
@@ -2325,8 +2289,9 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                 Vec::new()
             };
             let numbers = runs.iter().map(|r| r.pieces.iter().filter_map(|i| sec.items.get(*i).map(|(_, _, k)| *k)).collect()).collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: sec.plane, curves, numbers, segs }
+            crate::loft_rails::Section { plane: sec.plane, curves, numbers, segs, pieces }
         })
         .collect())
 }

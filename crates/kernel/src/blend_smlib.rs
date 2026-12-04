@@ -304,8 +304,9 @@ mod imp {
         };
         // Constant-radius rounds: the body keeps what they were made on, and a later round at a
         // corner where they meet blends them again with it (crate::blend_corner).
-        let turn = smlib_turn(turn);
-        let out = match crate::blend_corner::later_corners(body, &picked.edges, sizes)? {
+        let fillet_turn = turn;
+        let turn = smlib_turn(fillet_turn);
+        let out = match crate::blend_corner::later_corners(body, &picked.edges, sizes, fillet_turn)? {
             Some((later, new)) => reblend(body, what, &later, turn).map(|(b, dropped_new)| {
                 // A picked seam has no round of its own: only the new edges can be removed.
                 let dropped = picked
@@ -313,10 +314,11 @@ mod imp {
                     .iter()
                     .map(|e| new.iter().position(|(n, _)| n == e).is_some_and(|j| dropped_new.get(j).copied().unwrap_or(false)))
                     .collect();
-                (b.with_rounds(body, new), dropped)
+                (b.with_rounds(body, new, fillet_turn), dropped)
             }),
-            None => run_with(body, what, &picked.edges, &[], |b| b.blend_dropping(Blend::Round, turn, &picked.points, sizes, tol))
-                .map(|(out, dropped, _)| (out.with_rounds(body, picked.edges.iter().copied().zip(sizes.iter().copied()).collect()), dropped)),
+            None => run_with(body, what, &picked.edges, &[], |b| b.blend_dropping(Blend::Round, turn, &picked.points, sizes, tol)).map(
+                |(out, dropped, _)| (out.with_rounds(body, picked.edges.iter().copied().zip(sizes.iter().copied()).collect(), fillet_turn), dropped),
+            ),
         };
         out.map_err(|e| crate::blend::with_continuation(e, next))
     }
@@ -324,24 +326,27 @@ mod imp {
     /// The blend `later` makes of its base, every round from the earliest meeting the new edges'
     /// corners on and the new edges in one, with its history over `body`, the body the later
     /// round was given ([`crate::blend_corner::rebase`]), and whether each new edge (in
-    /// `later`'s order) was removed whole by a larger, overflowing round. The rounds turn at side
-    /// edges as `turn` says.
+    /// `later`'s order) was removed whole by a larger, overflowing round. Each Turn corner keeps
+    /// the turn choice of the feature that formed or completed it.
     fn reblend(body: &Body, what: &str, later: &crate::blend_corner::Later, turn: Turn) -> Result<(Body, Vec<bool>)> {
         let base = &later.base;
         let mesh = base.mesh(&crate::MeshTolerance::chord((base.size() * 2e-3).max(1e-3)))?;
         let mut indices = Vec::with_capacity(later.edges.len());
         let mut points = Vec::with_capacity(later.edges.len());
         let mut radii = Vec::with_capacity(later.edges.len());
-        for (e, r) in &later.edges {
+        let mut edge_turns = Vec::with_capacity(later.edges.len());
+        for (e, r, edge_turn, group) in &later.edges {
             let line = mesh.edges.get(*e).ok_or_else(|| failed(what, "corner", "an earlier round's edge is not in the body it was made on"))?;
             let mid = exact_middle(base, *e).unwrap_or_else(|| crate::body::polyline_mid(line).0);
             indices.push(*e);
             points.push([mid.x, mid.y, mid.z]);
             radii.push(*r);
+            edge_turns.push(solidcraft_smlib::EdgeTurn { turn: smlib_turn(*edge_turn), group: *group });
         }
         sizes_ok(what, &radii)?;
         let tol = pick_tolerance(base);
-        let (out, dropped, _) = run_with(base, what, &indices, &[], |b| b.blend_dropping(Blend::Round, turn, &points, &radii, tol))?;
+        let (out, dropped, _) =
+            run_with(base, what, &indices, &[], |b| b.blend_dropping_turns(Blend::Round, turn, &edge_turns, &points, &radii, tol))?;
         // The new edges are the last of `later.edges`.
         let dropped_new = dropped.get(dropped.len().saturating_sub(later.new_count())..).map(<[bool]>::to_vec).unwrap_or_default();
         let history = out.history().and_then(|h| crate::blend_corner::rebase(h, later, body));
@@ -594,26 +599,72 @@ mod imp {
     }
 
     /// `h` with each blend face still without origin (a corner patch where blends meet) made in
-    /// place of all the edges of the blend faces next to it, and every
-    /// edge of a face new to the blend recorded as where its faces meet (two chamfers' mitre is
-    /// where the two chamfers meet).
+    /// place of all the edges of the blend faces next to it, and every edge of a face new to the
+    /// blend recorded as where its faces meet (two chamfers' mitre is where the two chamfers
+    /// meet). Multi-face setback corners ([`solidcore::blend::blend_setback`]) share one edge-origin
+    /// set across their interior quadrilateral component and each adjacent setback ramp face, so
+    /// the ramps are corner patches rather than split pieces of their round strips.
     fn with_corners(mut h: History) -> History {
+        let n = h.faces.len();
+        let adj = crate::blend_corner::face_adjacency(&h.edges, n);
+        let is_empty_gen = |i: usize| h.faces.get(i).is_some_and(|f| f.change == Change::Generated && f.origins.is_empty());
+        let mut seen = vec![false; n];
         let mut corners: Vec<(usize, BTreeSet<FaceOrigin>)> = Vec::new();
-        for (i, f) in h.faces.iter().enumerate() {
-            if f.change != Change::Generated || !f.origins.is_empty() {
+        for start in 0..n {
+            if seen.get(start).copied().unwrap_or(true) || !is_empty_gen(start) {
                 continue;
             }
-            let around: BTreeSet<FaceOrigin> = h
-                .edges
-                .iter()
-                .filter(|e| e.faces.contains(&i))
-                .flat_map(|e| e.faces.iter().filter(|g| **g != i))
-                .filter_map(|g| h.faces.get(*g))
-                .flat_map(|g| g.origins.iter().copied())
-                .filter(|o| matches!(o, FaceOrigin::Edge { .. }))
-                .collect();
-            if !around.is_empty() {
-                corners.push((i, around));
+            let mut comp = Vec::new();
+            let mut stack = vec![start];
+            if let Some(s) = seen.get_mut(start) {
+                *s = true;
+            }
+            while let Some(u) = stack.pop() {
+                comp.push(u);
+                for &v in adj.get(u).into_iter().flatten() {
+                    if !seen.get(v).copied().unwrap_or(true) && is_empty_gen(v) {
+                        if let Some(s) = seen.get_mut(v) {
+                            *s = true;
+                        }
+                        stack.push(v);
+                    }
+                }
+            }
+            let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
+            let mut around: BTreeSet<FaceOrigin> = BTreeSet::new();
+            let mut border: BTreeSet<usize> = BTreeSet::new();
+            for &u in &comp {
+                for &v in adj.get(u).into_iter().flatten() {
+                    if comp_set.contains(&v) {
+                        continue;
+                    }
+                    border.insert(v);
+                    if let Some(g) = h.faces.get(v) {
+                        around.extend(g.origins.iter().copied().filter(|o| matches!(o, FaceOrigin::Edge { .. })));
+                    }
+                }
+            }
+            if around.is_empty() {
+                continue;
+            }
+            for &u in &comp {
+                corners.push((u, around.clone()));
+            }
+            if comp.len() >= 2 {
+                for &t in &border {
+                    let Some(tf) = h.faces.get(t) else { continue };
+                    if tf.change != Change::Generated || tf.origins.len() != 1 || !matches!(tf.origins.first(), Some(FaceOrigin::Edge { .. })) {
+                        continue;
+                    }
+                    let borders_strip = adj.get(t).into_iter().flatten().any(|&r| {
+                        !comp_set.contains(&r)
+                            && !border.contains(&r)
+                            && h.faces.get(r).is_some_and(|rf| rf.change == Change::Generated && rf.origins == tf.origins)
+                    });
+                    if borders_strip {
+                        corners.push((t, around.clone()));
+                    }
+                }
             }
         }
         for (i, origins) in corners {

@@ -236,6 +236,40 @@ impl Model {
         Arc::ptr_eq(&self.doc, &session.doc) && Arc::ptr_eq(&self.state, &session.model.state()) && self.pending_moves == session.pending_moves
     }
 
+    /// The positions of the bodies and features are the same. Update the answers that name
+    /// the renamed body and keep the structural indexes and the other placements.
+    pub fn follow_body_rename(&mut self, session: &Session) -> bool {
+        let Some(change) = session
+            .body_name_change()
+            .filter(|change| self.pending_moves == session.pending_moves && change.follows(&Arc::downgrade(&self.doc), &Arc::downgrade(&self.state)))
+        else {
+            return false;
+        };
+        self.doc = session.doc.clone();
+        self.state = session.model.state();
+        for names in self.names.values_mut() {
+            names.retain(|(_, feature), _| *feature != change.feature);
+        }
+        if let Some(features) = &mut self.body_features
+            && let Some(ids) = features.remove(&change.old)
+        {
+            features.insert(change.new.clone(), ids);
+        }
+        if change.component != 0 {
+            self.placements.retain(|_, placement| placement.as_ref().is_none_or(|p| p.component != change.component));
+            self.body_paths_job = None;
+            if let Some(paths) = &mut self.body_paths {
+                let paths = Arc::make_mut(paths);
+                for (old, new) in &change.placed_names {
+                    if let Some(path) = paths.remove(old) {
+                        paths.insert(new.clone(), path);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn placement(&mut self, session: &Session, path: &[u64]) -> Option<Arc<OccurrencePlacement>> {
         self.placements.entry(path.to_vec()).or_insert_with(|| session.occurrence_placement(path).ok().map(Arc::new)).clone()
     }

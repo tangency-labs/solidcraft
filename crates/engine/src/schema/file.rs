@@ -345,9 +345,10 @@ impl From<&solidcraft_io::urdf::RobotReport> for RobotExportReport {
     }
 }
 
-/// Export the design as a Gazebo model folder (docs/sdf.md): `model.config`, `model.sdf`, an STL
-/// mesh for each body and, for each shown decal, its image and a textured COLLADA quad, which
-/// `model.sdf` names as the visual's mesh and its albedo map.
+/// Export the design as a Gazebo model folder (docs/sdf.md): `model.config`, `model.sdf`, a
+/// `meshes/` folder with an STL mesh for each body and, for each shown decal, an OBJ quad with
+/// texture coordinates, and a `textures/` folder with each decal's image, which `model.sdf` names
+/// as the visual's mesh and its albedo map.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportSdfParams {
@@ -361,8 +362,8 @@ pub struct ExportSdfParams {
     /// Default: true.
     #[serde(default, rename = "static")]
     pub is_static: Option<bool>,
-    /// True names each file as `model://<name>/<file>`; false relative to `model.sdf`. Default:
-    /// false.
+    /// True names each file as `model://<name>/meshes/<file>` (or `textures/`); false relative to
+    /// `model.sdf`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
     /// The bodies to export, by name. Default: every body.

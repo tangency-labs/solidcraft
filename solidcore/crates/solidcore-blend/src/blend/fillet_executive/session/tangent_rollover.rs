@@ -18,7 +18,7 @@
 //! |------------------------------------------|----------|
 //! | `FilletSession::roll_over_tangent_edges`, `round_apart`, `rounds_ends`, `face_vertices` (private) | none |
 //! | `rails_wholly_past`, `sides_wholly_off`, `carried` (private) | none (the tangent case `ProcessFullRollOver` refuses as "Unimplemented Tangent Rollover Case") |
-//! | `is_ball_at`, `offset_proved_regular`, `nurb_offset_unfolded` (private) | none |
+//! | `is_ball_at`, `contact_at`, `offset_proved_regular`, `nurb_offset_unfolded` (private) | none |
 //! | `SessionObjects::rolled_rails_on_their_faces`, `rail_within_face`, `rail_clear_of` (private) | none |
 //!
 //! The sections only propose such a rollover: it is accepted after the trace, once each rolled
@@ -648,12 +648,14 @@ fn roll_solver_surface(
 
 /// The ball's sections of `solver` at each of `ts` along `curve`, its filleted edge's curve
 /// (each solved from the one before as its fallback guess), or `None` where one is not found
-/// or is not the ball of radii `offsets` there ([`is_ball_at`]).
+/// or is not the ball of radii `offsets` there ([`is_ball_at`], each rail's contact read past
+/// its base's domain where `past_domain` says).
 fn sections(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
     offsets: &[f64; 2],
+    past_domain: [bool; 2],
     curve: &Curve,
     ts: &[f64],
 ) -> Result<Option<Vec<TsectPnt>>> {
@@ -679,7 +681,7 @@ fn sections(
         else {
             return Ok(None);
         };
-        if !is_ball_at(k, target, solver, offsets, curve, t, &section)? {
+        if !is_ball_at(k, target, solver, offsets, past_domain, curve, t, &section)? {
             return Ok(None);
         }
         out.push(section);
@@ -696,13 +698,18 @@ fn sections(
 /// round about as wide as the ball, as on #2652's twisted disc); the section it returns then
 /// misses the plane and the radius, and nothing is judged from it.
 ///
+/// Each rail's contact is read as [`contact_at`] reads it, past its base's domain where
+/// `past_domain` says.
+///
 /// # Errors
 /// Those of the evaluations.
+#[allow(clippy::too_many_arguments)]
 fn is_ball_at(
     k: &Kernel,
     target: &Brep,
     solver: &mut SolverObject,
     offsets: &[f64; 2],
+    past_domain: [bool; 2],
     curve: &Curve,
     t: f64,
     section: &TsectPnt,
@@ -726,7 +733,12 @@ fn is_ball_at(
         let Some(slot) = solver.base().surface(rail)? else {
             return Ok(false);
         };
-        let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
+        let contact = contact_at(
+            k,
+            &slot.surface.surface,
+            uv,
+            past_domain.get(rail) == Some(&true),
+        )?;
         *centre = crate::blend::fillet_solver::p2::eval_offset(k, solver.base_mut(), rail, uv)?;
         let radius = offsets.get(rail).map_or(f64::NAN, |o| o.abs());
         let miss = ((*centre - contact).length() - radius).abs();
@@ -736,6 +748,42 @@ fn is_ball_at(
     }
     let [c0, c1] = centres;
     Ok((c0 - c1).length() <= tol && (c0 - point).dot(normal).abs() <= tol)
+}
+
+/// A rail's contact: its offset surface's base point at `uv`, read past the base's domain as
+/// the offset is extended. Where the rail may roll onto a sharp far edge (`onto_edge`) every
+/// way: a ball held past the sharp end of its face touches the base's extension there.
+/// Otherwise only round a periodic direction (`OffsetSurface::is_periodic`), which the
+/// extension wraps, so past the seam the base is itself; in any other direction `uv` is held to
+/// the domain, so a contact past the surface's end is read at the end and a ball touching the
+/// extension there misses it ([`is_ball_at`]). A closed surface whose seam is only C0 is not
+/// periodic: the extension does not wrap it but runs on past the seam, as past an open end.
+/// That extension is no face of the body: a round of a chain can touch an open round's
+/// extension a hair past the smooth edge it ends at, where the next round of the chain crosses
+/// back onto the round itself; rolled onto the face beyond, its rail would end at that round,
+/// which the acceptance ([`rail_within_face`]) refuses, while the trace on the extension builds
+/// it (#26014).
+///
+/// # Errors
+/// Those of the domain and the evaluation.
+fn contact_at(
+    k: &Kernel,
+    offset: &crate::surface::offset_surface::OffsetSurface,
+    uv: Point2,
+    onto_edge: bool,
+) -> Result<Point3> {
+    let mut at = uv;
+    if !onto_edge {
+        let domain = offset.base_surface().natural_uv_domain_with_nurb(k)?;
+        let [periodic_u, periodic_v] = offset.is_periodic();
+        if periodic_u == 0 {
+            at.x = at.x.max(domain.min().x).min(domain.max().x);
+        }
+        if periodic_v == 0 {
+            at.y = at.y.max(domain.min().y).min(domain.max().y);
+        }
+    }
+    offset.base_point_extending_for_call(k, at)
 }
 
 /// How `uv` on `face`'s surface classifies against the face, within `tolerance`: in it, on its
@@ -868,6 +916,9 @@ struct Sides {
     candidates: [Vec<Rollover>; 2],
     /// Whether each side's contact lies off its face at every section.
     wholly_off: [bool; 2],
+    /// Whether each side may roll onto a sharp far edge, so its contact is read past its
+    /// base's domain ([`is_ball_at`]).
+    onto: [bool; 2],
 }
 
 /// Whether the non-tangent edge `e` is convex on its material side, so the round may roll onto it.
@@ -1047,7 +1098,7 @@ fn sides_wholly_off(
         else {
             return Ok(None);
         };
-        if !is_ball_at(k, on, solver, &inputs.offsets, &curve, t, &section)? {
+        if !is_ball_at(k, on, solver, &inputs.offsets, onto, &curve, t, &section)? {
             return Ok(None);
         }
         for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
@@ -1076,6 +1127,7 @@ fn sides_wholly_off(
         ts,
         candidates,
         wholly_off,
+        onto,
     }))
 }
 
@@ -1254,7 +1306,23 @@ fn carried_rolled(
         let surface = surface.clone_for_evaluation()?;
         roll_solver_surface(k, solver.base_mut(), rail, &surface, *rollover, None)?;
     }
-    let Some(rolled) = sections(k, target, solver, &inputs.offsets, &sides.curve, &sides.ts)?
+    // a rolled side's contact is on the face beyond, past its domain only on an edge's pipe; an
+    // unrolled side's as the probe read it
+    let mut past_domain = sides.onto;
+    for (past, rollover) in past_domain.iter_mut().zip(&rollovers) {
+        if let Some(r) = rollover {
+            *past = r.onto_edge;
+        }
+    }
+    let Some(rolled) = sections(
+        k,
+        target,
+        solver,
+        &inputs.offsets,
+        past_domain,
+        &sides.curve,
+        &sides.ts,
+    )?
     else {
         return Ok(false);
     };
@@ -1856,6 +1924,9 @@ fn rail_within_face(
     for other in others {
         let bound_box = trimmed_box(k, target, other)?;
         if rail_clear_of_within(k, target, other, bound_box.as_ref(), &pieces, gap)? {
+            continue;
+        }
+        if rail_clear_of_shared_edges(target, face, other, &curve, gap)? {
             continue;
         }
         if !rail_clear_with_end_touches(k, target, pseudo, &ctx, other)? {
@@ -2483,6 +2554,139 @@ fn rail_clear_of_within(
     Ok(true)
 }
 
+/// Whether `curve` is certified farther than `gap` from every boundary edge shared by `face` and
+/// `other`: used when [`rail_clear_of_within`] cannot prove clearance from `other`'s untrimmed UV
+/// box (for example an annular plane whose UV box covers its inner hole beneath a tangent torus,
+/// or a full-circle rail whose 3D ball subdivision would exceed `RAIL_PIECES`). Since `curve` is
+/// connected on `face` and starts strictly inside `face`, staying farther than `gap` from every
+/// boundary edge between `face` and `other` proves it never crosses into `other`.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn rail_clear_of_shared_edges(
+    target: &Brep,
+    face: FaceId,
+    other: FaceId,
+    curve: &Curve,
+    gap: f64,
+) -> Result<bool> {
+    if !gap.is_finite() || gap < 0.0 {
+        return Ok(false);
+    }
+    let mut found = false;
+    for e in face_p4::edges(target, face, None, false, None)? {
+        if !edge::faces(target, e, None)?.contains(&other) {
+            continue;
+        }
+        found = true;
+        let Some(edge_curve) = edge::curve(target, e)? else {
+            return Ok(false);
+        };
+        let Some(lower) = coaxial_ellipse_distance_lower_bound(curve, edge_curve) else {
+            return Ok(false);
+        };
+        if lower.is_nan() || lower <= gap {
+            return Ok(false);
+        }
+    }
+    Ok(found)
+}
+
+/// A 3D ellipse's certified geometric frame for [`coaxial_ellipse_distance_lower_bound`].
+struct EllipseFrame {
+    origin: Point3,
+    axis: Vec3,
+    mid_radius: f64,
+    half_eccentricity: f64,
+}
+
+impl EllipseFrame {
+    /// Extracts an orthonormal frame and radial band `[mid_radius - half_eccentricity,
+    /// mid_radius + half_eccentricity]` for a 3D analytic [`CurveKind::Ellipse`].
+    fn of(curve: &Curve) -> Option<Self> {
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::math::gamma;
+        let CurveKind::Ellipse(ellipse) = curve.kind() else {
+            return None;
+        };
+        if curve.dim() != 3 {
+            return None;
+        }
+        let pos = ellipse.position();
+        let (x, y) = (pos.x_axis(), pos.y_axis());
+        if ![x.dot(x) - 1.0, y.dot(y) - 1.0, x.dot(y)]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= gamma(4))
+        {
+            return None;
+        }
+        let axis = x.cross(y).unitize().ok()?;
+        let (rx, ry) = (ellipse.x_radius().abs(), ellipse.y_radius().abs());
+        let origin = pos.origin();
+        if ![origin.x, origin.y, origin.z, axis.x, axis.y, axis.z, rx, ry]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let (lo, hi) = (rx.min(ry), rx.max(ry));
+        Some(Self {
+            origin,
+            axis,
+            mid_radius: 0.5 * (lo + hi),
+            half_eccentricity: 0.5 * (hi - lo),
+        })
+    }
+}
+
+/// A certified lower bound on `inf_{p in a, q in b} ||p - q||` for two 3D analytic ellipses (or
+/// arcs thereof, since an arc is a subset of its full ellipse) whose axes are nearly coaxial.
+///
+/// Decomposing `b`'s centre relative to `a`'s axis as `dz * axis_a + d_perp` and tilting `b`'s
+/// circle of radius `R_b` onto `axis_a` shifts every point by at most
+/// `||d_perp|| + sqrt(2) * R_b * ||axis_a - s * axis_b||` (since for any unit vector `u` orthogonal
+/// to `axis_b` with `c = |u . axis_a| <= tilt <= 1`, the distance to its unit projection orthogonal
+/// to `axis_a` is `sqrt(2 (1 - sqrt(1 - c^2))) <= sqrt(2) c`). For the resulting coaxial circles,
+/// Pythagoras and the reverse triangle inequality give `sqrt(dz^2 + (R_a - R_b)^2)`, minus both
+/// eccentricity half-widths and conservative rounding (`gamma(32)` at the coordinates' scale).
+fn coaxial_ellipse_distance_lower_bound(a: &Curve, b: &Curve) -> Option<f64> {
+    use crate::nurbs::math::gamma;
+    let fa = EllipseFrame::of(a)?;
+    let fb = EllipseFrame::of(b)?;
+    // Tilt the smaller circle onto the larger circle's axis for the tighter perturbation bound.
+    let (primary, secondary) = if fa.mid_radius >= fb.mid_radius {
+        (fa, fb)
+    } else {
+        (fb, fa)
+    };
+    let sign = if primary.axis.dot(secondary.axis) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let tilt = (primary.axis - secondary.axis * sign).length();
+    if !tilt.is_finite() || tilt > 1.0 {
+        return None;
+    }
+    let delta = secondary.origin - primary.origin;
+    let dz = delta.dot(primary.axis);
+    let d_perp = (delta - primary.axis * dz).length();
+    let dr = (primary.mid_radius - secondary.mid_radius).abs();
+    let ideal = crate::math::det::hypot(dz, dr);
+    let scale = primary.origin.length()
+        + secondary.origin.length()
+        + primary.mid_radius
+        + secondary.mid_radius;
+    let rounding = gamma(32) * (1.0 + scale);
+    let slack = primary.half_eccentricity
+        + secondary.half_eccentricity
+        + d_perp
+        + std::f64::consts::SQRT_2 * secondary.mid_radius * tilt
+        + rounding;
+    let lower = ideal - slack;
+    lower.is_finite().then_some(lower.max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2635,5 +2839,43 @@ mod tests {
             depth: 0,
         };
         assert!(piece.ball().is_none());
+    }
+
+    /// Certified lower bound between coaxial analytic circles: proves separation for the #26081
+    /// rollover circle (r = 3.8948125, z = 9.77e-9) against the tangent seam circle (r = 3.895,
+    /// z = 0) and refuses non-coaxial or tilted circles when their slack exceeds separation.
+    #[test]
+    fn coaxial_ellipse_distance_lower_bound_certifies_separation() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let k = Kernel::default();
+        let circle = |origin: Point3, x_dir: Vec3, y_dir: Vec3, radius: f64| -> Curve {
+            let frame = Axis2Placement::new(origin, x_dir, y_dir);
+            Ellipse::create_canonical_circle(&k, &frame, radius, None, None)
+                .unwrap()
+                .into()
+        };
+        let seam = circle(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y, 3.895);
+        let rail = circle(
+            Point3::new(0.0, 0.0, 9.7656e-9),
+            Vec3::X,
+            Vec3::Y,
+            3.8948125,
+        );
+        let lower = coaxial_ellipse_distance_lower_bound(&rail, &seam).unwrap();
+        assert!(
+            (lower - 0.0001875).abs() < 1e-10,
+            "coaxial separation {lower}"
+        );
+        // Perpendicular circles are not coaxial: no bound returned.
+        let perp = circle(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Z, 3.8948125);
+        assert!(coaxial_ellipse_distance_lower_bound(&perp, &seam).is_none());
+        // A lateral centre shift larger than radial separation reduces the bound to 0.
+        let shifted = circle(Point3::new(0.001, 0.0, 0.0), Vec3::X, Vec3::Y, 3.8948125);
+        assert_eq!(
+            coaxial_ellipse_distance_lower_bound(&shifted, &seam).unwrap(),
+            0.0
+        );
     }
 }

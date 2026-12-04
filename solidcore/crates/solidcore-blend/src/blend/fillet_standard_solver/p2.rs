@@ -108,8 +108,8 @@
 use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_custom_solver::{
     face_owner, offset_compute_inward_vector, offset_evaluate_1st, offset_evaluate_point,
-    offset_local_point_solve, surface_global_point_solve, ConstantRadiusAssistedFs, InitialValues,
-    JacobianLoad, OffsetSurface, SurfaceId,
+    offset_local_point_solve, surface_global_point_solve, unique_surface_foot,
+    ConstantRadiusAssistedFs, InitialValues, JacobianLoad, OffsetSurface, SurfaceId,
 };
 use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletGeomId, FilletSolverId, FilletVertexType,
@@ -823,15 +823,23 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
                 srf2_guess_uv.x = g.x;
                 srf2_guess_uv.y = g.y;
             } else {
+                let base2_domain = base2.natural_uv_domain_with_nurb(k)?;
                 let sols = surface_global_point_solve(
                     k,
                     base2,
                     face_owner(brep.as_deref_mut(), base2_id),
-                    &base2.natural_uv_domain_with_nurb(k)?,
+                    &base2_domain,
                     pnt,
                     EFF_ZERO_SQ,
                 )?;
-                let [s] = *sols.as_slice() else {
+                let Some(s) = unique_surface_foot(
+                    k,
+                    base2,
+                    surface2.surface.is_periodic(),
+                    &base2_domain,
+                    &sols,
+                )?
+                else {
                     return Err(SolidError::blend_trace(
                         OP,
                         TraceFailure::NoSingleSurfaceFoot { count: sols.len() },
@@ -858,15 +866,22 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
             }
         } else {
             // use global solve
+            let base2_domain = base2.natural_uv_domain_with_nurb(k)?;
             let sols = surface_global_point_solve(
                 k,
                 base2,
                 face_owner(brep, base2_id),
-                &base2.natural_uv_domain_with_nurb(k)?,
+                &base2_domain,
                 pnt,
                 EFF_ZERO_SQ,
             )?;
-            if let [s] = *sols.as_slice() {
+            if let Some(s) = unique_surface_foot(
+                k,
+                base2,
+                surface2.surface.is_periodic(),
+                &base2_domain,
+                &sols,
+            )? {
                 srf2_guess_uv.x = s.x;
                 srf2_guess_uv.y = s.y;
             }
