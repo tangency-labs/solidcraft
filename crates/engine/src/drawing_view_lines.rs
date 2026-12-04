@@ -1170,4 +1170,81 @@ mod tests {
             }
         }
     }
+    /// One projected edge, split as HLR can leave it after absorbing tiny visibility islands.
+    fn fragmented_hidden_edge() -> Lines {
+        let pieces = (0..200)
+            .map(|index| {
+                let a = Vec2::new(2.0 + index as f64 * 0.1, 5.0);
+                let b = Vec2::new(2.0 + (index + 1) as f64 * 0.1, 5.0);
+                piece(Visibility::Hidden, vec![Seg2::Line { a, b }])
+            })
+            .collect();
+        lines_of(pieces)
+    }
+
+    #[test]
+    fn hidden_dash_run_continues_across_adjacent_pieces_of_one_edge() {
+        let (group, owners) = paper_lines(&fragmented_hidden_edge(), 7, LineGroup::DEFAULT);
+        assert_eq!(owners, vec![Some(0); 200], "each piece keeps its source owner");
+        let at_four_mm = group.items.get(40).unwrap();
+        let Item::Stroke { pattern: Some(pattern), .. } = at_four_mm else { panic!("a hidden stroke") };
+        assert_eq!(pattern.lengths_mm, [3.0, 0.75]);
+        assert!((pattern.phase_mm - 0.25).abs() < 1e-10, "4 mm along a 3.75 mm pattern: {pattern:?}");
+    }
+
+    #[test]
+    fn hidden_dash_runs_reset_at_gaps_visibility_changes_and_other_sources() {
+        let line = |a, b| Seg2::Line { a: Vec2::new(a, 5.0), b: Vec2::new(b, 5.0) };
+        let mut lines = lines_of(vec![
+            piece(Visibility::Hidden, vec![line(0.0, 1.0)]),
+            piece(Visibility::Hidden, vec![line(1.0, 2.0)]),
+            // Its visible excursion returns to the same point: filtering it out must still end a run.
+            piece(Visibility::Visible, vec![line(2.0, 3.0), line(3.0, 2.0)]),
+            piece(Visibility::Hidden, vec![line(2.0, 4.0)]),
+            piece(Visibility::Hidden, vec![line(5.0, 6.0)]),
+        ]);
+        lines.lines.push(ViewLine {
+            shown: 1,
+            reference: false,
+            source: Source::Edge { edge: 0, tangent: false },
+            pieces: vec![piece(Visibility::Hidden, vec![line(6.0, 7.0)])],
+        });
+        lines.lines.push(ViewLine {
+            shown: 0,
+            reference: true,
+            source: Source::Edge { edge: 1, tangent: false },
+            pieces: vec![piece(Visibility::Hidden, vec![line(7.0, 8.0)])],
+        });
+        let (group, owners) = paper_lines(&lines, 7, LineGroup::DEFAULT);
+        assert_eq!(owners, [Some(2), Some(0), Some(0), Some(0), Some(0), Some(1), Some(0)]);
+        let phases: Vec<Option<f64>> = group.items.iter().map(|item| match item {
+            Item::Stroke { pattern, .. } => pattern.as_ref().map(|pattern| pattern.phase_mm),
+            _ => panic!("only strokes"),
+        }).collect();
+        assert_eq!(phases, [Some(0.0), Some(0.0), Some(1.0), Some(0.0), Some(0.0), Some(0.0), None]);
+    }
+
+    #[test]
+    fn hidden_dash_run_has_real_gaps_in_svg_and_png() {
+        use solidcraft_geom::paper::{NoPictures, Scene};
+        use solidcraft_io::paper::{PngColour, PngOptions, paper_png, paper_svg};
+
+        let group = paper_group(&fragmented_hidden_edge(), 7, LineGroup::DEFAULT);
+        let scene = Scene::new(Vec2::new(24.0, 10.0), vec![group]);
+        let prepared = scene.prepare().unwrap();
+        let (svg, _) = paper_svg(&prepared, &NoPictures, 300.0).unwrap();
+        let mut png = Vec::new();
+        paper_png(&prepared, PngOptions { dpi: 254.0, colour: PngColour::Grey }, &NoPictures, &mut png).unwrap();
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+        let evidence = target.join("hidden-dash-review");
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::write(evidence.join("segmented-hidden-edge.svg"), &svg).unwrap();
+        std::fs::write(evidence.join("segmented-hidden-edge.png"), &png).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        assert!(svg.contains("stroke-dasharray=\"2.75 1\""));
+        let pixels = image::load_from_memory(&png).unwrap().to_luma8();
+        assert!(pixels.get_pixel(30, 50).0[0] < 32, "3 mm lies inside the first dash");
+        assert!(pixels.get_pixel(53, 50).0[0] > 240, "5.375 mm lies inside the first gap");
+    }
 }
