@@ -6,8 +6,8 @@ assembly. **Inspect → Measure → Properties** opens the same window for the o
 placement, or else for the active component. The window shows material-aware mass, volume,
 surface area, center of mass, first moments, the moment of inertia and the world bounding box.
 Pending occurrence moves are included without capturing them. While the window is open, the
-view marks the center of mass with its principal axes, numbered and colored as the window
-lists them. **Copy matrix**, under the tensor, puts it on the clipboard: three lines of
+view marks the center of mass with its principal axes, each named at its tip as the window
+lists it ("Principal axis 1") and drawn in a colour of its own, never the X, Y and Z ones. **Copy matrix**, under the tensor, puts it on the clipboard: three lines of
 tab-separated values at full precision, in the units shown, ready to paste into a spreadsheet
 or code. The window for the whole design is titled just **Properties**; one opened on a
 component, placement or bodies carries its name. Bodies the kernel could not measure, which
