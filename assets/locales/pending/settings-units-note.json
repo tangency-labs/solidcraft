@@ -1,0 +1,17 @@
+{
+  "en": {
+    "prefs.units_of_new_designs_note": "Also changes the open design. New designs start in this unit."
+  },
+  "ja": {
+    "prefs.units_of_new_designs_note": "開いているデザインもこの単位に変わります。新しいデザインはこの単位で始まります。"
+  },
+  "zh": {
+    "prefs.units_of_new_designs_note": "同时更改当前打开的设计。新建设计使用此单位。"
+  },
+  "de": {
+    "prefs.units_of_new_designs_note": "Ändert auch das geöffnete Design. Neue Designs beginnen mit dieser Einheit."
+  },
+  "ko": {
+    "prefs.units_of_new_designs_note": "열린 디자인도 이 단위로 바뀝니다. 새 디자인은 이 단위로 시작합니다."
+  }
+}

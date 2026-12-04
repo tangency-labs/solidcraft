@@ -14,7 +14,7 @@ profile" tag. Source today: Design page (`prefs/design.rs`).
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| Units of new designs | Segmented: mm / cm / m / in / ft | `Prefs.default_units` | `"mm"` | none | none | |
+| Units of new designs | Segmented: mm / cm / m / in / ft | `Prefs.default_units` | `"mm"` | none | none | Subtext: "Also changes the open design. New designs start in this unit." |
 | Length decimals | Stepper (56 wide, aria "Length decimals") with the live sample "12.50 mm" | `Prefs.length_decimals` | `2` | none | none | |
 | Angle decimals | Stepper (aria "Angle decimals") with the live sample "45.0 deg" | `Prefs.angle_decimals` | `1` | none | none | |
 | Parameter list rows | Stepper (aria "Rows") | `Prefs.parameter_list_rows` (5 to 200, `PARAMETER_LIST_ROWS`) | `50` | "The most parameters Down arrow lists in an empty expression box." | none | |

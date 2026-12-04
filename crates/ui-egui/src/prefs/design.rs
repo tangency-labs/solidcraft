@@ -54,6 +54,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         default_units_changed(app);
                     }
                 });
+                ui_kit::text(ui, tr!(app, "prefs.units_of_new_designs_note"), ui_kit::Text::Hint("default_units"));
                 ui_kit::row(ui, tr!(app, "ui.length_decimals"), |ui| {
                     ui.scope(|ui| {
                         ui.spacing_mut().interact_size.x = t.space_24 * 2.0 + t.space_8;
