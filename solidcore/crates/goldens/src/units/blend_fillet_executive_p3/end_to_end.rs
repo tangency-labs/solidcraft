@@ -4053,10 +4053,10 @@ mod found_sphere_certificates {
 /// row, that this is the only change: every face but the round's has a target face's
 /// surface, the round's surface is main's, and the Level 2 failures are main's (constants
 /// printed on main a2b7ec60e2 by a one-off probe of the same rows, not a recorder kept
-/// here) less its "Face Near missing Seam" on the sphere and its "Bad Repeated CPts" on
-/// the round's rails, whose short end span the trim no longer leaves (#19075): none. On main a2b7ec60e2 the round
-/// placed a vertex a few nanometres off the sphere's seam, well inside that vertex's
-/// tolerance, which the kept boundary exposed as one more such failure; since #21421 a
+/// here) less its "Face Near missing Seam" on the sphere and its `Bad Repeated CPts` on
+/// the round's rails, whose short end span the trim no longer leaves (#19075): none. On
+/// main a2b7ec60e2 the round placed a vertex a few nanometres off the sphere's seam, well
+/// inside that vertex's tolerance, which the kept boundary exposed as one more such failure; since #21421 a
 /// fillet's body vertex stays on the seam it is on, so main's near-seam vertices are
 /// checked on the seam at the closed-form seam point of main's position, and the kept
 /// boundary adds no failure. On e4 the round's rail cone (the target's face 5, whose B-spline
