@@ -528,6 +528,7 @@ pub enum ActiveMode {
 pub struct UiState {
     pub active_mode: ActiveMode,
     pub ecad_state: modules::ecad::EcadState,
+    pub sim_state: modules::sim::SimState,
     /// Effective shell mode; automation can override the saved preference for this session.
     pub layout: ui_kit::LayoutMode,
     /// Ribbon tab; SHEET METAL and the contextual SKETCH join the seven design tabs.
@@ -644,6 +645,7 @@ impl Default for UiState {
             recent_colors: Vec::new(),
             active_mode: Default::default(),
             ecad_state: Default::default(),
+            sim_state: Default::default(),
         }
     }
 }

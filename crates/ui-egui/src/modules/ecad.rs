@@ -64,12 +64,12 @@ impl EcadWorkspace {
 
     pub fn icon(self) -> &'static str {
         match self {
-            EcadWorkspace::Schematic => "ecad.symbol",
-            EcadWorkspace::Board => "ecad.footprint",
+            EcadWorkspace::Schematic => "ecad.schematic",
+            EcadWorkspace::Board => "ecad.layout",
             EcadWorkspace::Library => "ecad.library",
-            EcadWorkspace::SymbolEditor => "ecad.symbol",
-            EcadWorkspace::FootprintEditor => "ecad.footprint",
-            EcadWorkspace::Manufacturing => "ecad.gerbers",
+            EcadWorkspace::SymbolEditor => "ecad.schematic",
+            EcadWorkspace::FootprintEditor => "ecad.layout",
+            EcadWorkspace::Manufacturing => "ecad.factory",
             EcadWorkspace::Render => "ecad.render",
             EcadWorkspace::Simulate => "ecad.simulate",
         }
@@ -172,6 +172,7 @@ impl EcadTab {
 pub struct EcadTool {
     pub id: &'static str,
     pub label: &'static str,
+    pub workspace: Option<EcadWorkspace>,
     pub tab: EcadTab,
     pub panel: &'static str,
     pub tip: &'static str,
@@ -201,55 +202,189 @@ impl Default for EcadState {
 }
 
 pub static ECAD_TOOLS: &[EcadTool] = &[
-    // ---- Capture Tab ----
-    EcadTool { id: "ecad.symbol", label: "Symbol", tab: EcadTab::Capture, panel: "Place", tip: "Add schematic symbol (A)", icon: "ecad.symbol" },
-    EcadTool { id: "ecad.ground", label: "Ground", tab: EcadTab::Capture, panel: "Place", tip: "Place ground power port", icon: "ecad.ground" },
-    EcadTool { id: "ecad.text", label: "Text", tab: EcadTab::Capture, panel: "Place", tip: "Place schematic text (T)", icon: "ecad.text" },
-    EcadTool { id: "ecad.wire", label: "Wire", tab: EcadTab::Capture, panel: "Connect", tip: "Draw wire (W)", icon: "ecad.wire" },
-    EcadTool { id: "ecad.no_connect", label: "No Connect", tab: EcadTab::Capture, panel: "Connect", tip: "Mark unused pins or wire ends (Q)", icon: "ecad.no_connect" },
-    EcadTool { id: "ecad.bus", label: "Bus", tab: EcadTab::Capture, panel: "Connect", tip: "Draw bus wires", icon: "ecad.bus" },
-    EcadTool { id: "ecad.net_label", label: "Net Label", tab: EcadTab::Capture, panel: "Connect", tip: "Place net label (L)", icon: "ecad.net_label" },
-    EcadTool { id: "ecad.sync", label: "Update PCB", tab: EcadTab::Capture, panel: "PCB", tip: "Update PCB layout from schematic", icon: "ecad.sync" },
+    // ==========================================
+    // 1. SCHEMATIC WORKSPACE ("schematic")
+    // ==========================================
+    // Capture Tab
+    EcadTool { id: "ecad.symbol", label: "Symbol", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Place", tip: "Add schematic symbol (A)", icon: "ecad.symbol" },
+    EcadTool { id: "ecad.ground", label: "Ground", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Place", tip: "Place ground power port", icon: "ecad.ground" },
+    EcadTool { id: "ecad.text", label: "Text", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Place", tip: "Place schematic text (T)", icon: "ecad.text" },
+    EcadTool { id: "ecad.wire", label: "Wire", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Connect", tip: "Draw wire (W)", icon: "ecad.wire" },
+    EcadTool { id: "ecad.no_connect", label: "No Connect", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Connect", tip: "Mark unused pins or wire ends (Q)", icon: "ecad.no_connect" },
+    EcadTool { id: "ecad.bus", label: "Bus", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Connect", tip: "Draw bus wires", icon: "ecad.bus" },
+    EcadTool { id: "ecad.net_label", label: "Net Label", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Connect", tip: "Place net label (L)", icon: "ecad.net_label" },
+    EcadTool { id: "ecad.copy", label: "Copy", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Clipboard", tip: "Copy selection to clipboard", icon: "copy" },
+    EcadTool { id: "ecad.paste", label: "Paste", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Clipboard", tip: "Paste clipboard content", icon: "paste" },
+    EcadTool { id: "ecad.cut", label: "Cut", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Clipboard", tip: "Cut selection", icon: "cut" },
+    EcadTool { id: "ecad.paste_options", label: "Paste Options", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Clipboard", tip: "Special paste options", icon: "paste" },
+    EcadTool { id: "ecad.duplicate", label: "Duplicate", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Clipboard", tip: "Duplicate selection", icon: "copy" },
+    EcadTool { id: "ecad.move", label: "Move", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Modify", tip: "Move selected items", icon: "move" },
+    EcadTool { id: "ecad.rotate", label: "Rotate", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Modify", tip: "Rotate selected items", icon: "spin" },
+    EcadTool { id: "ecad.mirror_x", label: "Mirror X", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Modify", tip: "Mirror selection horizontally", icon: "mirror" },
+    EcadTool { id: "ecad.mirror_y", label: "Mirror Y", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Modify", tip: "Mirror selection vertically", icon: "mirror" },
+    EcadTool { id: "ecad.delete", label: "Delete", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Modify", tip: "Delete selection", icon: "delete" },
+    EcadTool { id: "ecad.slice", label: "Slice", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Modify", tip: "Slice wire or bus line", icon: "ecad.slice" },
+    EcadTool { id: "ecad.heal", label: "Heal", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Modify", tip: "Heal join lines", icon: "ecad.heal" },
+    EcadTool { id: "ecad.clean_up", label: "Clean Up", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Modify", tip: "Clean up schematic layout", icon: "ecad.heal" },
+    EcadTool { id: "ecad.auto_heal", label: "Auto-heal", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "Modify", tip: "Automatically heal wire gaps", icon: "ecad.heal" },
+    EcadTool { id: "ecad.sync", label: "Update PCB", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Capture, panel: "PCB", tip: "Update PCB layout from schematic", icon: "ecad.sync" },
 
-    // ---- Sheets Tab ----
-    EcadTool { id: "ecad.sheet", label: "New Sheet", tab: EcadTab::Sheets, panel: "Sheets", tip: "Create an independent sheet", icon: "ecad.sheet" },
-    EcadTool { id: "ecad.subsheet", label: "Subsheet", tab: EcadTab::Sheets, panel: "Sheets", tip: "Place hierarchical sheet (S)", icon: "ecad.subsheet" },
-    EcadTool { id: "ecad.hierarchical_label", label: "Hierarchical Label", tab: EcadTab::Sheets, panel: "Sheets", tip: "Place hierarchical label (H)", icon: "ecad.hierarchical_label" },
+    // Sheets Tab
+    EcadTool { id: "ecad.sheet", label: "New Sheet", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Sheets, panel: "Sheets", tip: "Create an independent sheet", icon: "ecad.sheet" },
+    EcadTool { id: "ecad.subsheet", label: "Subsheet", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Sheets, panel: "Sheets", tip: "Place hierarchical sheet (S)", icon: "ecad.subsheet" },
+    EcadTool { id: "ecad.hierarchical_label", label: "Hier. Label", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Sheets, panel: "Sheets", tip: "Place hierarchical label (H)", icon: "ecad.hierarchical_label" },
+    EcadTool { id: "ecad.move_to_sheet", label: "Move to Sheet", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Sheets, panel: "Sheets", tip: "Move selection to another sheet", icon: "ecad.sheet" },
 
-    // ---- Analyze Tab ----
-    EcadTool { id: "ecad.erc", label: "ERC", tab: EcadTab::Analyze, panel: "Electrical", tip: "Electrical rule checking", icon: "ecad.erc" },
-    EcadTool { id: "ecad.rules", label: "Rules", tab: EcadTab::Analyze, panel: "Electrical", tip: "Edit net classes, assignments and board rules", icon: "ecad.rules" },
-    EcadTool { id: "ecad.annotate", label: "Annotate", tab: EcadTab::Analyze, panel: "Electrical", tip: "Annotate schematic references", icon: "ecad.annotate" },
-    EcadTool { id: "ecad.components", label: "Fields", tab: EcadTab::Analyze, panel: "Reports", tip: "Review and edit component fields in a table", icon: "ecad.components" },
-    EcadTool { id: "ecad.bom", label: "BOM", tab: EcadTab::Analyze, panel: "Reports", tip: "Generate bill of materials table", icon: "ecad.bom" },
+    // Analyze Tab
+    EcadTool { id: "ecad.erc", label: "ERC", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Analyze, panel: "Electrical", tip: "Electrical rule checking", icon: "ecad.erc" },
+    EcadTool { id: "ecad.rules", label: "Rules", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Analyze, panel: "Electrical", tip: "Edit net classes, assignments and board rules", icon: "ecad.rules" },
+    EcadTool { id: "ecad.annotate", label: "Annotate", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Analyze, panel: "Electrical", tip: "Annotate schematic references", icon: "ecad.annotate" },
+    EcadTool { id: "ecad.no_connect_check", label: "No-Connect Check", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Analyze, panel: "Electrical", tip: "Check unconnected pins", icon: "ecad.erc" },
+    EcadTool { id: "ecad.fields", label: "Fields", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Analyze, panel: "Reports", tip: "Review and edit component fields in a table", icon: "ecad.components" },
+    EcadTool { id: "ecad.bom", label: "BOM", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Analyze, panel: "Reports", tip: "Generate bill of materials table", icon: "ecad.bom" },
+    EcadTool { id: "ecad.variants", label: "Variants", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Analyze, panel: "Reports", tip: "Manage design variants", icon: "ecad.configuration_table" },
 
-    // ---- Layout Tab ----
-    EcadTool { id: "ecad.footprint", label: "Footprint", tab: EcadTab::Layout, panel: "Place", tip: "Assign and place component footprints", icon: "ecad.footprint" },
-    EcadTool { id: "ecad.zone", label: "Zone", tab: EcadTab::Layout, panel: "Place", tip: "Draw copper zone outlines", icon: "ecad.zone" },
-    EcadTool { id: "ecad.track", label: "Track", tab: EcadTab::Layout, panel: "Route", tip: "Route copper tracks", icon: "ecad.track" },
-    EcadTool { id: "ecad.via", label: "Via", tab: EcadTab::Layout, panel: "Route", tip: "Place layer transition via", icon: "ecad.via" },
-    EcadTool { id: "ecad.unroute", label: "Unroute", tab: EcadTab::Layout, panel: "Route", tip: "Unroute selected tracks", icon: "ecad.unroute" },
-    EcadTool { id: "ecad.teardrop", label: "Teardrop", tab: EcadTab::Layout, panel: "Route", tip: "Add teardrops to pad and via connections", icon: "ecad.teardrop" },
-    EcadTool { id: "ecad.length_tuning", label: "Length Tuning", tab: EcadTab::Layout, panel: "Route", tip: "Tune track lengths and meanders", icon: "ecad.length_tuning" },
-    EcadTool { id: "ecad.flip_layer", label: "Flip Layer", tab: EcadTab::Layout, panel: "Modify", tip: "Flip footprint to bottom layer", icon: "ecad.flip_layer" },
-    EcadTool { id: "ecad.align_footprints", label: "Align Footprints", tab: EcadTab::Layout, panel: "Modify", tip: "Align or distribute selected footprints", icon: "ecad.align_footprints" },
-    EcadTool { id: "ecad.merge_tracks", label: "Merge Tracks", tab: EcadTab::Layout, panel: "Modify", tip: "Merge collinear track segments", icon: "ecad.merge_tracks" },
-    EcadTool { id: "ecad.board_materials", label: "Board Materials", tab: EcadTab::Layout, panel: "Board", tip: "Edit board stackup and layer materials", icon: "ecad.board_materials" },
-    EcadTool { id: "ecad.net_classes", label: "Net Classes", tab: EcadTab::Layout, panel: "Board", tip: "Configure net clearance and width classes", icon: "ecad.net_classes" },
-    EcadTool { id: "ecad.setup", label: "Setup", tab: EcadTab::Layout, panel: "Board", tip: "PCB design rules and grid setup", icon: "ecad.setup" },
+    // Libraries Tab
+    EcadTool { id: "ecad.browser", label: "Browser", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Libraries, panel: "Editors", tip: "Browse library definitions", icon: "folder" },
+    EcadTool { id: "ecad.editor_window", label: "New Window", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Libraries, panel: "Editors", tip: "Open library editor in a new window", icon: "split" },
+    EcadTool { id: "ecad.symbol_def", label: "Symbol", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Libraries, panel: "Definition", tip: "Edit symbol definition", icon: "ecad.symbol" },
+    EcadTool { id: "ecad.sources_browser", label: "Browser", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Libraries, panel: "Sources", tip: "Manage library sources", icon: "folder" },
+    EcadTool { id: "ecad.sources_sync", label: "Sync", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::Libraries, panel: "Sources", tip: "Synchronize library sources", icon: "ecad.sync" },
 
-    // ---- Manufacture Tab ----
-    EcadTool { id: "ecad.gerbers", label: "Export Gerbers", tab: EcadTab::Manufacture, panel: "Fabrication", tip: "Export RS-274X Gerber layers", icon: "ecad.gerbers" },
-    EcadTool { id: "ecad.drill", label: "Export Drill", tab: EcadTab::Manufacture, panel: "Fabrication", tip: "Export NC drill files", icon: "ecad.drill" },
-    EcadTool { id: "ecad.pick_place", label: "Pick and Place", tab: EcadTab::Manufacture, panel: "Fabrication", tip: "Export component placement CSV", icon: "ecad.pick_place" },
-    EcadTool { id: "ecad.manufacturing_review", label: "Review", tab: EcadTab::Manufacture, panel: "Fabrication", tip: "Review Gerber layers and drill hits from ZIP", icon: "ecad.manufacturing_review" },
+    // View Tab
+    EcadTool { id: "ecad.grid", label: "Grid", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::View, panel: "Display", tip: "Toggle drawing grid", icon: "grid" },
+    EcadTool { id: "ecad.view_browser", label: "Browser", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::View, panel: "Panels", tip: "Toggle browser panel", icon: "folder" },
+    EcadTool { id: "ecad.view_settings", label: "Settings", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::View, panel: "Panels", tip: "Open workspace settings", icon: "settings" },
+    EcadTool { id: "ecad.view_assistant", label: "Assistant", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::View, panel: "Panels", tip: "Toggle AI Assistant", icon: "help" },
+    EcadTool { id: "ecad.zoom_in", label: "Zoom In", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::View, panel: "Navigate", tip: "Zoom in canvas", icon: "zoom" },
+    EcadTool { id: "ecad.zoom_out", label: "Zoom Out", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::View, panel: "Navigate", tip: "Zoom out canvas", icon: "zoom" },
+    EcadTool { id: "ecad.zoom_selection", label: "Zoom Selection", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::View, panel: "Navigate", tip: "Zoom to current selection", icon: "zoom" },
+    EcadTool { id: "ecad.fit", label: "Fit", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::View, panel: "Navigate", tip: "Fit content in view", icon: "fit" },
+    EcadTool { id: "ecad.split_view", label: "Split View", workspace: Some(EcadWorkspace::Schematic), tab: EcadTab::View, panel: "Editors", tip: "Split view window", icon: "split" },
 
-    // ---- Libraries Tab ----
-    EcadTool { id: "ecad.library", label: "Sources", tab: EcadTab::Libraries, panel: "Libraries", tip: "Manage native symbol and footprint library sources", icon: "ecad.library" },
+    // ==========================================
+    // 2. PCB LAYOUT WORKSPACE ("board")
+    // ==========================================
+    // Layout Tab
+    EcadTool { id: "ecad.footprint", label: "Footprint", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Place", tip: "Assign and place component footprints", icon: "ecad.footprint" },
+    EcadTool { id: "ecad.zone", label: "Zone", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Place", tip: "Draw copper zone outlines", icon: "ecad.zone" },
+    EcadTool { id: "ecad.track", label: "Track", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Route", tip: "Route copper tracks", icon: "ecad.track" },
+    EcadTool { id: "ecad.via", label: "Via", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Route", tip: "Place layer transition via", icon: "ecad.via" },
+    EcadTool { id: "ecad.pair", label: "Diff Pair", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Route", tip: "Route differential pairs", icon: "ecad.pair" },
+    EcadTool { id: "ecad.length_tuning", label: "Tune Length", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Route", tip: "Tune track lengths and meanders", icon: "ecad.length_tuning" },
+    EcadTool { id: "ecad.unroute", label: "Unroute", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Route", tip: "Unroute selected tracks", icon: "ecad.unroute" },
+    EcadTool { id: "ecad.teardrop", label: "Teardrop", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Route", tip: "Add teardrops to pad and via connections", icon: "ecad.teardrop" },
+    EcadTool { id: "ecad.flip_layer", label: "Flip Layer", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Modify", tip: "Flip footprint to bottom layer", icon: "ecad.flip_layer" },
+    EcadTool { id: "ecad.align_footprints", label: "Align", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Modify", tip: "Align or distribute selected footprints", icon: "ecad.align_footprints" },
+    EcadTool { id: "ecad.merge_segments", label: "Merge Segments", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Modify", tip: "Merge collinear track segments", icon: "ecad.slice" },
+    EcadTool { id: "ecad.board_materials", label: "Stackup", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Board", tip: "Edit board stackup and layer materials", icon: "ecad.board_materials" },
+    EcadTool { id: "ecad.net_classes", label: "Net Classes", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Board", tip: "Configure net clearance and width classes", icon: "ecad.net_classes" },
+    EcadTool { id: "ecad.setup", label: "Setup", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Layout, panel: "Board", tip: "PCB design rules and grid setup", icon: "ecad.setup" },
 
-    // ---- View Tab ----
-    EcadTool { id: "ecad.cross_probe", label: "Cross-probe", tab: EcadTab::View, panel: "Inspect", tip: "Cross-probe between schematic and PCB layout", icon: "ecad.cross_probe" },
-    EcadTool { id: "ecad.measure", label: "Measure", tab: EcadTab::View, panel: "Inspect", tip: "Measure clearance and distance", icon: "ecad.measure" },
+    // Draw Tab
+    EcadTool { id: "ecad.line", label: "Line", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Draw, panel: "Draw", tip: "Draw graphic line", icon: "ecad.line" },
+    EcadTool { id: "ecad.rectangle", label: "Rectangle", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Draw, panel: "Draw", tip: "Draw graphic rectangle", icon: "ecad.rectangle" },
+    EcadTool { id: "ecad.circle", label: "Circle", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Draw, panel: "Draw", tip: "Draw graphic circle", icon: "ecad.circle" },
+    EcadTool { id: "ecad.text_board", label: "Text", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Draw, panel: "Draw", tip: "Place board text", icon: "ecad.text" },
+
+    // Analyze Tab
+    EcadTool { id: "ecad.drc", label: "DRC", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Analyze, panel: "Checks", tip: "Design rule checking", icon: "ecad.drc" },
+    EcadTool { id: "ecad.rules_board", label: "Rules", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Analyze, panel: "Checks", tip: "Edit board rules", icon: "ecad.rules" },
+    EcadTool { id: "ecad.measure", label: "Measure", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Analyze, panel: "Measure", tip: "Measure clearance and distance", icon: "ecad.measure" },
+    EcadTool { id: "ecad.cross_probe", label: "Cross-probe", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Analyze, panel: "Cross-probe", tip: "Cross-probe between schematic and PCB layout", icon: "ecad.cross_probe" },
+
+    // Manufacture Tab
+    EcadTool { id: "ecad.outputs", label: "Outputs", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Manufacture, panel: "Fabrication", tip: "Export Gerber & Drill outputs", icon: "ecad.outputs" },
+    EcadTool { id: "ecad.review", label: "Review", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Manufacture, panel: "Fabrication", tip: "Review Gerber layers and drill hits from ZIP", icon: "ecad.manufacturing_review" },
+
+    // Libraries Tab for Board
+    EcadTool { id: "ecad.board_lib_browser", label: "Browser", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Libraries, panel: "Editors", tip: "Browse footprint libraries", icon: "folder" },
+    EcadTool { id: "ecad.board_lib_sync", label: "Sync", workspace: Some(EcadWorkspace::Board), tab: EcadTab::Libraries, panel: "Sources", tip: "Synchronize footprint libraries", icon: "ecad.sync" },
+
+    // View Tab for Board
+    EcadTool { id: "ecad.grid_board", label: "Grid", workspace: Some(EcadWorkspace::Board), tab: EcadTab::View, panel: "Display", tip: "Toggle board grid", icon: "grid" },
+    EcadTool { id: "ecad.zoom_in_board", label: "Zoom In", workspace: Some(EcadWorkspace::Board), tab: EcadTab::View, panel: "Navigate", tip: "Zoom in board view", icon: "zoom" },
+    EcadTool { id: "ecad.zoom_out_board", label: "Zoom Out", workspace: Some(EcadWorkspace::Board), tab: EcadTab::View, panel: "Navigate", tip: "Zoom out board view", icon: "zoom" },
+    EcadTool { id: "ecad.zoom_sel_board", label: "Zoom Selection", workspace: Some(EcadWorkspace::Board), tab: EcadTab::View, panel: "Navigate", tip: "Zoom to board selection", icon: "zoom" },
+    EcadTool { id: "ecad.fit_board", label: "Fit", workspace: Some(EcadWorkspace::Board), tab: EcadTab::View, panel: "Navigate", tip: "Fit board to view", icon: "fit" },
+
+    // ==========================================
+    // 3. PARTS LIBRARY WORKSPACE ("library")
+    // ==========================================
+    EcadTool { id: "ecad.folder_add", label: "Add Source", workspace: Some(EcadWorkspace::Library), tab: EcadTab::Manage, panel: "Sources", tip: "Add library source folder", icon: "ecad.folder_add" },
+    EcadTool { id: "ecad.folder_relocate", label: "Relocate", workspace: Some(EcadWorkspace::Library), tab: EcadTab::Manage, panel: "Sources", tip: "Relocate library source folder", icon: "ecad.folder_relocate" },
+    EcadTool { id: "ecad.folder_remove", label: "Remove", workspace: Some(EcadWorkspace::Library), tab: EcadTab::Manage, panel: "Sources", tip: "Remove library source folder", icon: "ecad.folder_remove" },
+    EcadTool { id: "ecad.library_refresh", label: "Refresh", workspace: Some(EcadWorkspace::Library), tab: EcadTab::Manage, panel: "Sources", tip: "Refresh library sources", icon: "ecad.library_refresh" },
+    EcadTool { id: "ecad.lib_symbol", label: "Symbol", workspace: Some(EcadWorkspace::Library), tab: EcadTab::Manage, panel: "Library", tip: "Create new symbol", icon: "ecad.symbol" },
+    EcadTool { id: "ecad.lib_footprint", label: "Footprint", workspace: Some(EcadWorkspace::Library), tab: EcadTab::Manage, panel: "Library", tip: "Create new footprint", icon: "ecad.footprint" },
+    EcadTool { id: "ecad.lib_browser", label: "Browser", workspace: Some(EcadWorkspace::Library), tab: EcadTab::View, panel: "Panels", tip: "Browse library catalog", icon: "folder" },
+    EcadTool { id: "ecad.lib_zoom_in", label: "Zoom In", workspace: Some(EcadWorkspace::Library), tab: EcadTab::View, panel: "Navigate", tip: "Zoom in", icon: "zoom" },
+    EcadTool { id: "ecad.lib_zoom_out", label: "Zoom Out", workspace: Some(EcadWorkspace::Library), tab: EcadTab::View, panel: "Navigate", tip: "Zoom out", icon: "zoom" },
+
+    // ==========================================
+    // 4. SYMBOL EDITOR WORKSPACE ("symbol_editor")
+    // ==========================================
+    EcadTool { id: "ecad.pin_sym", label: "Pin", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::Draw, panel: "Place", tip: "Place symbol pin", icon: "ecad.pin" },
+    EcadTool { id: "ecad.line_sym", label: "Line", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::Draw, panel: "Place", tip: "Draw line", icon: "ecad.line" },
+    EcadTool { id: "ecad.rect_sym", label: "Rectangle", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::Draw, panel: "Place", tip: "Draw rectangle", icon: "ecad.rectangle" },
+    EcadTool { id: "ecad.circle_sym", label: "Circle", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::Draw, panel: "Place", tip: "Draw circle", icon: "ecad.circle" },
+    EcadTool { id: "ecad.text_sym", label: "Text", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::Draw, panel: "Place", tip: "Place text", icon: "ecad.text" },
+    EcadTool { id: "ecad.move_sym", label: "Move", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::Draw, panel: "Modify", tip: "Move selection", icon: "move" },
+    EcadTool { id: "ecad.rotate_sym", label: "Rotate", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::Draw, panel: "Modify", tip: "Rotate selection", icon: "spin" },
+    EcadTool { id: "ecad.mirror_sym", label: "Mirror", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::Draw, panel: "Modify", tip: "Mirror selection", icon: "mirror" },
+    EcadTool { id: "ecad.delete_sym", label: "Delete", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::Draw, panel: "Modify", tip: "Delete selection", icon: "delete" },
+    EcadTool { id: "ecad.sym_lib_browser", label: "Browser", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::Libraries, panel: "Editors", tip: "Browse symbol libraries", icon: "folder" },
+    EcadTool { id: "ecad.sym_lib_sync", label: "Sync", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::Libraries, panel: "Sources", tip: "Sync symbol library sources", icon: "ecad.sync" },
+    EcadTool { id: "ecad.sym_grid", label: "Grid", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::View, panel: "Display", tip: "Toggle drawing grid", icon: "grid" },
+    EcadTool { id: "ecad.sym_zoom_in", label: "Zoom In", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::View, panel: "Navigate", tip: "Zoom in", icon: "zoom" },
+    EcadTool { id: "ecad.sym_zoom_out", label: "Zoom Out", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::View, panel: "Navigate", tip: "Zoom out", icon: "zoom" },
+    EcadTool { id: "ecad.sym_fit", label: "Fit", workspace: Some(EcadWorkspace::SymbolEditor), tab: EcadTab::View, panel: "Navigate", tip: "Fit content in view", icon: "fit" },
+
+    // ==========================================
+    // 5. FOOTPRINT EDITOR WORKSPACE ("footprint_editor")
+    // ==========================================
+    EcadTool { id: "ecad.pad_fp", label: "Pad", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Draw, panel: "Place", tip: "Place footprint pad", icon: "ecad.pad" },
+    EcadTool { id: "ecad.line_fp", label: "Line", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Draw, panel: "Place", tip: "Draw graphic line", icon: "ecad.line" },
+    EcadTool { id: "ecad.rect_fp", label: "Rectangle", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Draw, panel: "Place", tip: "Draw graphic rectangle", icon: "ecad.rectangle" },
+    EcadTool { id: "ecad.circle_fp", label: "Circle", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Draw, panel: "Place", tip: "Draw graphic circle", icon: "ecad.circle" },
+    EcadTool { id: "ecad.text_fp", label: "Text", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Draw, panel: "Place", tip: "Place text", icon: "ecad.text" },
+    EcadTool { id: "ecad.courtyard_fp", label: "Courtyard", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Draw, panel: "Courtyard", tip: "Draw courtyard zone", icon: "ecad.zone" },
+    EcadTool { id: "ecad.move_fp", label: "Move", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Draw, panel: "Modify", tip: "Move selection", icon: "move" },
+    EcadTool { id: "ecad.rotate_fp", label: "Rotate", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Draw, panel: "Modify", tip: "Rotate selection", icon: "spin" },
+    EcadTool { id: "ecad.mirror_fp", label: "Mirror", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Draw, panel: "Modify", tip: "Mirror selection", icon: "mirror" },
+    EcadTool { id: "ecad.delete_fp", label: "Delete", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Draw, panel: "Modify", tip: "Delete selection", icon: "delete" },
+    EcadTool { id: "ecad.fp_lib_browser", label: "Browser", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Libraries, panel: "Editors", tip: "Browse footprint libraries", icon: "folder" },
+    EcadTool { id: "ecad.fp_lib_sync", label: "Sync", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::Libraries, panel: "Sources", tip: "Sync footprint library sources", icon: "ecad.sync" },
+    EcadTool { id: "ecad.fp_grid", label: "Grid", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::View, panel: "Display", tip: "Toggle drawing grid", icon: "grid" },
+    EcadTool { id: "ecad.fp_zoom_in", label: "Zoom In", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::View, panel: "Navigate", tip: "Zoom in", icon: "zoom" },
+    EcadTool { id: "ecad.fp_zoom_out", label: "Zoom Out", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::View, panel: "Navigate", tip: "Zoom out", icon: "zoom" },
+    EcadTool { id: "ecad.fp_fit", label: "Fit", workspace: Some(EcadWorkspace::FootprintEditor), tab: EcadTab::View, panel: "Navigate", tip: "Fit content in view", icon: "fit" },
+
+    // ==========================================
+    // 6. MANUFACTURING WORKSPACE ("manufacturing")
+    // ==========================================
+    EcadTool { id: "ecad.mfg_pkg", label: "Package", workspace: Some(EcadWorkspace::Manufacturing), tab: EcadTab::Review, panel: "Package", tip: "Inspect manufacturing package", icon: "ecad.factory" },
+    EcadTool { id: "ecad.mfg_fit", label: "Fit", workspace: Some(EcadWorkspace::Manufacturing), tab: EcadTab::Review, panel: "Canvas", tip: "Fit fabrication artwork", icon: "fit" },
+    EcadTool { id: "ecad.mfg_refill", label: "Refill", workspace: Some(EcadWorkspace::Manufacturing), tab: EcadTab::Review, panel: "Canvas", tip: "Refill zone layers", icon: "ecad.refill" },
+    EcadTool { id: "ecad.mfg_sync", label: "Update", workspace: Some(EcadWorkspace::Manufacturing), tab: EcadTab::Review, panel: "Layout", tip: "Sync with PCB layout", icon: "ecad.sync" },
+    EcadTool { id: "ecad.mfg_zoom_in", label: "Zoom In", workspace: Some(EcadWorkspace::Manufacturing), tab: EcadTab::View, panel: "Navigate", tip: "Zoom in", icon: "zoom" },
+    EcadTool { id: "ecad.mfg_zoom_out", label: "Zoom Out", workspace: Some(EcadWorkspace::Manufacturing), tab: EcadTab::View, panel: "Navigate", tip: "Zoom out", icon: "zoom" },
+    EcadTool { id: "ecad.mfg_view_fit", label: "Fit", workspace: Some(EcadWorkspace::Manufacturing), tab: EcadTab::View, panel: "Navigate", tip: "Fit view", icon: "fit" },
+
+    // ==========================================
+    // 7. 3D RENDER WORKSPACE ("render")
+    // ==========================================
+    EcadTool { id: "ecad.rnd_fp", label: "Footprints", workspace: Some(EcadWorkspace::Render), tab: EcadTab::View, panel: "Board", tip: "Toggle 3D footprints", icon: "ecad.footprint" },
+    EcadTool { id: "ecad.rnd_track", label: "Tracks", workspace: Some(EcadWorkspace::Render), tab: EcadTab::View, panel: "Board", tip: "Toggle 3D copper tracks", icon: "ecad.track" },
+    EcadTool { id: "ecad.rnd_text", label: "Silkscreen", workspace: Some(EcadWorkspace::Render), tab: EcadTab::View, panel: "Board", tip: "Toggle silkscreen text", icon: "ecad.text" },
+
+    // ==========================================
+    // 8. SIMULATE WORKSPACE ("simulate")
+    // ==========================================
+    EcadTool { id: "ecad.sim_run", label: "Run Simulation", workspace: Some(EcadWorkspace::Simulate), tab: EcadTab::Simulate, panel: "Analysis", tip: "Run circuit simulation", icon: "ecad.simulate" },
+    EcadTool { id: "ecad.sim_zoom_in", label: "Zoom In", workspace: Some(EcadWorkspace::Simulate), tab: EcadTab::View, panel: "Navigate", tip: "Zoom in", icon: "zoom" },
+    EcadTool { id: "ecad.sim_zoom_out", label: "Zoom Out", workspace: Some(EcadWorkspace::Simulate), tab: EcadTab::View, panel: "Navigate", tip: "Zoom out", icon: "zoom" },
+    EcadTool { id: "ecad.sim_fit", label: "Fit", workspace: Some(EcadWorkspace::Simulate), tab: EcadTab::View, panel: "Navigate", tip: "Fit waveform to view", icon: "fit" },
 ];
 
 /// Renders the WORKSPACE drawer popup anchored cleanly below the switcher button `ws_rect`.
@@ -427,6 +562,11 @@ pub(crate) fn ecad_ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape:
 
     // 3. Ribbon Tab Row (top row of ribbon card)
     let tabs = current_ws.tabs();
+
+    // Ensure active tab is valid for current workspace
+    if !tabs.contains(&app.ui.ecad_state.tab) {
+        app.ui.ecad_state.tab = tabs[0];
+    }
     let current_tab = app.ui.ecad_state.tab;
     let accent = TabAccent::current(ui.ctx());
 
@@ -467,9 +607,13 @@ pub(crate) fn ecad_ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape:
         }
     }
 
-    // 4. Ribbon Panels and Tool Buttons for Active Tab
+    // 4. Ribbon Panels and Tool Buttons for Active Tab & Workspace
+    let active_ws = app.ui.ecad_state.workspace;
     let active_tab = app.ui.ecad_state.tab;
-    let tools_for_tab: Vec<&EcadTool> = ECAD_TOOLS.iter().filter(|tool| tool.tab == active_tab).collect();
+    let tools_for_tab: Vec<&EcadTool> = ECAD_TOOLS
+        .iter()
+        .filter(|tool| tool.tab == active_tab && tool.workspace.is_none_or(|w| w == active_ws))
+        .collect();
 
     let mut panels_map: Vec<(&'static str, Vec<&EcadTool>)> = Vec::new();
     for tool in tools_for_tab {
@@ -603,57 +747,57 @@ pub(crate) fn ecad_ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape:
     }
 
     // 6. Render Open Panel Dropdown Menu Popover
-    if let Some(open_panel_name) = app.ui.ecad_state.open_menu.clone() {
-        if let Some((group_idx, (_, tools))) = panels_map.iter().enumerate().find(|(_, (name, _))| *name == open_panel_name) {
-            let group_out = out.groups.iter().find(|g| g.group == group_idx);
-            let anchor_rect = group_out.map_or(Rect::NOTHING, |g| if g.collapsed { g.rect } else { g.label });
+    if let Some(open_panel_name) = app.ui.ecad_state.open_menu.clone()
+        && let Some((group_idx, (_, tools))) = panels_map.iter().enumerate().find(|(_, (name, _))| *name == open_panel_name)
+    {
+        let group_out = out.groups.iter().find(|g| g.group == group_idx);
+        let anchor_rect = group_out.map_or(Rect::NOTHING, |g| if g.collapsed { g.rect } else { g.label });
 
-            if anchor_rect.is_positive() {
-                let popup_pos = pos2(anchor_rect.left(), anchor_rect.bottom() + 4.0);
-                let min_w = anchor_rect.width().max(160.0);
+        if anchor_rect.is_positive() {
+            let popup_pos = pos2(anchor_rect.left(), anchor_rect.bottom() + 4.0);
+            let min_w = anchor_rect.width().max(160.0);
 
-                egui::Area::new(egui::Id::unique(("ecad_panel_dropdown", open_panel_name.clone())))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(popup_pos)
-                    .show(ui.ctx(), |ui| {
-                        let frame_bg = if is_dark { Color32::from_rgb(24, 32, 42) } else { Color32::from_rgb(240, 244, 248) };
-                        let border_color = if is_dark { Color32::from_rgb(44, 58, 74) } else { Color32::from_rgb(215, 225, 235) };
+            egui::Area::new(egui::Id::unique(("ecad_panel_dropdown", open_panel_name.clone())))
+                .order(egui::Order::Foreground)
+                .fixed_pos(popup_pos)
+                .show(ui.ctx(), |ui| {
+                    let frame_bg = if is_dark { Color32::from_rgb(24, 32, 42) } else { Color32::from_rgb(240, 244, 248) };
+                    let border_color = if is_dark { Color32::from_rgb(44, 58, 74) } else { Color32::from_rgb(215, 225, 235) };
 
-                        let frame = egui::Frame::new()
-                            .fill(frame_bg)
-                            .stroke(egui::Stroke::new(1.0, border_color))
-                            .corner_radius(6.0)
-                            .inner_margin(6.0);
+                    let frame = egui::Frame::new()
+                        .fill(frame_bg)
+                        .stroke(egui::Stroke::new(1.0, border_color))
+                        .corner_radius(6.0)
+                        .inner_margin(6.0);
 
-                        frame.show(ui, |ui| {
-                            ui.set_min_width(min_w);
-                            ui.spacing_mut().item_spacing.y = 2.0;
+                    frame.show(ui, |ui| {
+                        ui.set_min_width(min_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
 
-                            for tool in tools {
-                                let (row_rect, row_resp) = ui.allocate_exact_size(vec2(ui.available_width().max(min_w), 28.0), Sense::click());
-                                if row_resp.hovered() {
-                                    ui.painter().rect_filled(row_rect, 4.0, if is_dark { Color32::from_rgb(38, 50, 64) } else { Color32::from_rgb(220, 230, 240) });
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-
-                                let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(row_rect.shrink(4.0)));
-                                row_ui.horizontal(|ui| {
-                                    let icon_size = vec2(20.0, 20.0);
-                                    let (icon_rect, _) = ui.allocate_exact_size(icon_size, Sense::hover());
-                                    kit::icons::paint_icon(ui.painter(), icon_rect, tool.icon, 1.0);
-
-                                    ui.add_space(6.0);
-                                    ui.label(egui::RichText::new(tool.label).font(FontId::proportional(13.0)).color(t.text));
-                                });
-
-                                if row_resp.clicked() {
-                                    app.ui.ecad_state.active_tool = Some(tool.id.to_string());
-                                    app.ui.ecad_state.open_menu = None;
-                                }
+                        for tool in tools {
+                            let (row_rect, row_resp) = ui.allocate_exact_size(vec2(ui.available_width().max(min_w), 28.0), Sense::click());
+                            if row_resp.hovered() {
+                                ui.painter().rect_filled(row_rect, 4.0, if is_dark { Color32::from_rgb(38, 50, 64) } else { Color32::from_rgb(220, 230, 240) });
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                        });
+
+                            let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(row_rect.shrink(4.0)));
+                            row_ui.horizontal(|ui| {
+                                let icon_size = vec2(20.0, 20.0);
+                                let (icon_rect, _) = ui.allocate_exact_size(icon_size, Sense::hover());
+                                kit::icons::paint_icon(ui.painter(), icon_rect, tool.icon, 1.0);
+
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new(tool.label).font(FontId::proportional(13.0)).color(t.text));
+                            });
+
+                            if row_resp.clicked() {
+                                app.ui.ecad_state.active_tool = Some(tool.id.to_string());
+                                app.ui.ecad_state.open_menu = None;
+                            }
+                        }
                     });
-            }
+                });
         }
     }
 

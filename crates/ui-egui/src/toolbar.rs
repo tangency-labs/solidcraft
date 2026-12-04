@@ -1993,6 +1993,9 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
     if app.ui.active_mode == crate::ActiveMode::Ecad {
         return crate::modules::ecad::ecad_ribbon_contents(app, ui, shape);
     }
+    if app.ui.active_mode == crate::ActiveMode::Sim {
+        return crate::modules::sim::sim_ribbon_contents(app, ui, shape);
+    }
     if app.ui.active_mode != crate::ActiveMode::Mcad {
         let ribbon_left = if floating { cards.ribbon.left() } else { ws.right() };
         if floating {
