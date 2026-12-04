@@ -648,6 +648,35 @@ receipt, not a completed native render.
 
 [Whole Opus preflight evidence](../../tools/penumbra/evidence/opus-saved-current-native-preflight.json).
 
+### Native final tiled geometry and atlas capacity
+
+The separate tiled final executor accepts up to 750,000 triangles, while
+the ordinary image host retains its existing 150,000 triangle envelope.
+The new lane keeps the global pixel/sample checks and independent GPU
+binding checks, and enforces a 131,072-sampled-pixel limit per tile.
+For more than sixteen planar bindings the route selects the previously
+bounded compact atlas policy for qualified 512-square maps, keeping the
+standard policy for small sources.
+
+A native procedural 511-body scene with exactly 729,874 triangles was
+rendered on Radeon and software Vulkan, without maps and with 104
+bindings to 74 distinct maps. Every expected body center was present in its own disconnected region.
+A few subpixel edge samples form isolated pixels at two samples per pixel. All 104 mapped
+centers agreed with the independent linear color source; all 407
+unmapped centers were unchanged. A geometry-only preflight at 750,000
+triangles passed; 750,002 and 105 atlas bindings refused. Previous tiled
+calibration PNG/EXR outputs were byte-identical.
+
+The saved original Opus preflight was then replayed unchanged on both
+backends. Raising the geometry capacity moved the first failure to the
+sixteen-binding atlas limit. With the opt-in extended atlas the next
+reported rejection was: InvalidScene: Penumbra admits at most four certified optical bodies. Neither test started an original
+Opus render or changed the source design.
+
+[Native capacity and saved Opus preflight evidence](../../tools/penumbra/evidence/opus-tiled-capacity-and-atlas.json).
+
+![Native synthetic tiled scene, without and with atlas bindings](gallery/tiled-large-scene-atlas.png)
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

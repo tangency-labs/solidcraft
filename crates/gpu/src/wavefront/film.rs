@@ -187,7 +187,7 @@ fn prepare_run(
                 scene.meshes.len(),
                 request.camera.target,
                 cancel,
-                executor.workload.atlas(),
+                executor.workload.atlas_for(maps),
             )
         })
         .transpose()?;
@@ -224,7 +224,7 @@ fn prepare_run(
     Ok((run, studio, sun, rgb, glass))
 }
 
-const TILED_WORK_LIMIT: u64 = 1280 << 20;
+pub(super) const TILED_WORK_LIMIT: u64 = 1280 << 20;
 const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 
 /// Route a native image job to bounded film tiles without changing the
@@ -235,7 +235,7 @@ pub fn tiled_final_host() -> Result<ImageHost> {
     let base = Executor {
         gpu,
         caustic: None,
-        workload: Workload::Standard,
+        workload: Workload::TiledFinal,
         brush: Vec::new(),
         layout: None,
     };

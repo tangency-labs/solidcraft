@@ -469,6 +469,7 @@ pub fn capture_matte_guides(
 enum Workload {
     Standard,
     LargeGeometry,
+    TiledFinal,
     LargeAtlas,
     Combined,
     ExtendedAuthored,
@@ -502,7 +503,7 @@ impl Workload {
             Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact(_) | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor => 24,
             Self::CombinedOpticalPlacement => 208_000,
             Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
-            Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
+            Self::LargeGeometry | Self::TiledFinal => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
             Self::LargeAtlas => ATLAS_BENCHMARK_TRIANGLES,
             Self::Combined => COMBINED_BENCHMARK_TRIANGLES,
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => EXTENDED_AUTHORED_TRIANGLES,
@@ -511,7 +512,7 @@ impl Workload {
     }
 
     fn larger_budget(self) -> bool {
-        matches!(self, Self::LargeGeometry | Self::Combined | Self::CombinedOpticalPlacement | Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality)
+        matches!(self, Self::LargeGeometry | Self::TiledFinal | Self::Combined | Self::CombinedOpticalPlacement | Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality)
     }
 
     fn large_atlas(self) -> bool {
@@ -522,7 +523,15 @@ impl Workload {
         match self {
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => textured::AtlasPolicy::ExtendedAuthored,
             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
-            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact(_) | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor | Self::FiniteSlabTransmission | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
+            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact(_) | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor | Self::FiniteSlabTransmission | Self::LargeGeometry | Self::TiledFinal | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
+        }
+    }
+
+    fn atlas_for(self, maps: &solidcraft_render::job::textures::RuntimeTextures) -> textured::AtlasPolicy {
+        if self == Self::TiledFinal {
+            textured::tiled_atlas_policy(maps)
+        } else {
+            self.atlas()
         }
     }
 
@@ -1537,7 +1546,11 @@ impl ImageExecutor for Executor {
         (o.samples <= 3).then_some("Penumbra needs more than three samples for a provisional image")
     }
     fn memory_limit_bytes(&self) -> u64 {
-        if self.workload.larger_budget() {
+        if self.workload == Workload::TiledFinal {
+            // One coherent limit: film admission additionally accounts for
+            // the full-resolution RGBA, band and encoded master.
+            film::TILED_WORK_LIMIT
+        } else if self.workload.larger_budget() {
             LARGE_GEOMETRY_BENCHMARK_BYTES
         } else if self.layout.as_ref().is_some_and(|(_, enabled)| *enabled) {
             LIMITS.max_scratch_bytes - core::LAYOUT_RESERVE_BYTES
@@ -1604,12 +1617,26 @@ impl ImageExecutor for Executor {
             vertices = vertices.saturating_add(b.mesh.positions.len() as u64);
         }
         let triangle_limit = self.workload.geometry_limit();
-        if triangles == 0 || triangles > triangle_limit || faces > triangle_limit || vertices > 3 * triangle_limit {
+        let counts = [(triangles, triangle_limit, "triangles"),
+                      (faces, triangle_limit, "face appearances"),
+                      (vertices, 3 * triangle_limit, "vertices")];
+        if triangles == 0 {
             return Err(JobError::new(ErrorCode::LimitExceeded, "experimental Render v2 geometry is empty or over its admission bound"));
+        }
+        if let Some((count, limit, label)) = counts.into_iter().find(|&(count,limit,_)|count>limit) {
+            if self.workload != Workload::TiledFinal {
+                return Err(JobError::new(ErrorCode::LimitExceeded, "experimental Render v2 geometry is empty or over its admission bound"));
+            }
+            return Err(JobError::new(ErrorCode::LimitExceeded,
+                format!("Penumbra geometry exceeds admission: {count} {label} > {limit}")));
         }
         let pixels = u64::from(request.width) * u64::from(request.height);
         let sample_cap = self.workload.benchmark_samples();
-        if triangles > LIMIT_TRIANGLES && (pixels > BENCHMARK_MAX_PIXELS || o.samples > sample_cap || o.max_depth > BENCHMARK_MAX_DEPTH) {
+        if self.workload == Workload::TiledFinal && pixels > BENCHMARK_MAX_PIXELS {
+            return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled final exceeded its per-tile pixel ceiling"));
+        }
+        if self.workload != Workload::TiledFinal && triangles > LIMIT_TRIANGLES
+            && (pixels > BENCHMARK_MAX_PIXELS || o.samples > sample_cap || o.max_depth > BENCHMARK_MAX_DEPTH) {
             return Err(JobError::new(ErrorCode::LimitExceeded,
                 format!("Penumbra large-geometry benchmark is limited to 131072 pixels, {sample_cap} samples, and 12 bounces")));
         }
@@ -1754,7 +1781,7 @@ impl ImageExecutor for Executor {
             if self.caustic.is_some() || !self.workload.maps_allowed() {
                 return Err(invalid("Penumbra planar maps are only admitted on experimental hosts with planar-map storage"));
             }
-            textured::validate(&self.gpu,maps,scene,request.camera.target,o,self.workload.atlas())?
+            textured::validate(&self.gpu,maps,scene,request.camera.target,o,self.workload.atlas_for(maps))?
         } else {0};
         let hdr_bytes = if let Some(environment)=request.environment.as_deref() {
             if self.caustic.is_some() || glass_has_straight_shadow(scene) {
@@ -1824,7 +1851,7 @@ impl ImageExecutor for Executor {
             certify_finite_slab_fixture(&scene, &request, &glass, &studio)?;
         }
         let camera = camera(&request, o, &studio, d, rgb, &glass)?;
-        let texture_data=request.textures.as_deref().map(|maps|textured::pack(&self.gpu,maps,scene.meshes.len(),request.camera.target,&cancel,self.workload.atlas())).transpose()?;
+        let texture_data=request.textures.as_deref().map(|maps|textured::pack(&self.gpu,maps,scene.meshes.len(),request.camera.target,&cancel,self.workload.atlas_for(maps))).transpose()?;
         let hdr=request.environment.as_deref().map(|source| hdr_environment::pack(source,&cancel)).transpose()?;
         drop(scene);
         cancel.check()?;
