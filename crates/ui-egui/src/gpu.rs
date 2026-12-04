@@ -1543,8 +1543,14 @@ mod tests {
                 s.animation_time = 0.0;
             });
             let choices = [
-                SearchChoice { value: "one", label: "One", tip: "First choice detail", group: Some(&heading) },
-                SearchChoice { value: "two", label: "Two", tip: "Second choice detail", group: (target != "heading").then_some("Other") },
+                SearchChoice { value: "one", label: "One", tip: "First choice detail", group: Some(&heading), ..Default::default() },
+                SearchChoice {
+                    value: "two",
+                    label: "Two",
+                    tip: "Second choice detail",
+                    group: (target != "heading").then_some("Other"),
+                    ..Default::default()
+                },
             ];
             let mut widget = egui::Id::NULL;
             let mut time = 0.0;
@@ -1580,6 +1586,7 @@ mod tests {
                                     note: Some(&note),
                                     open_group: None,
                                     enabled: true,
+                                    ..Default::default()
                                 },
                             );
                             widget = result.response.id;
