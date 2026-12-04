@@ -3485,4 +3485,117 @@ mod tests {
         let (ok, far) = ends_on_vertices(&k, &b, &[v[0], v[1], v[2]]);
         assert!(ok, "{far:?}");
     }
+
+    /// #21898 case 1: two wire line segments on the x-axis, `[0, 1]` and `[1, 2]`, share v1
+    /// at `x = 1`, and the merge moves v1 to `x = 3`. The first segment's re-trim to
+    /// `[0, 3]` would run through v2 at `x = 2`, which it does not bound: that edit is not
+    /// kept, and the segment is left as before the carry. The second segment's own edit,
+    /// the line from `x = 3` back to v2, reaches nothing it does not bound and is kept.
+    #[test]
+    fn issue_21898_a_carried_wire_end_does_not_run_through_a_neighbours_vertex() {
+        let k = Kernel::default();
+        let (mut b, v, e) = chain(true, Vec3::X, Vec3::X);
+        let at = Point3::new(3.0, 0.0, 0.0);
+        b.vertex_mut(v[1]).unwrap().point = at;
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = crate::topology::edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        carry_far_edge_ends(&k, &mut b, v[1], &mut env).unwrap();
+        let end_points = |x: EdgeId| {
+            let rec = b.edge(x).unwrap();
+            let c = rec.curve.as_ref().unwrap();
+            [
+                c.evaluate_point(&k, rec.interval.min()).unwrap(),
+                c.evaluate_point(&k, rec.interval.max()).unwrap(),
+            ]
+        };
+        // the first segment still ends at x = 1: it does not reach v2 at x = 2
+        let [p0, p1] = end_points(e[0]);
+        assert_eq!(p0, Point3::ZERO);
+        assert!(p1.distance(Point3::X) < 1e-12, "{p1:?}");
+        // the second runs from the moved vertex back to v2
+        let [q0, q1] = end_points(e[1]);
+        let half = 0.5 * b.vertex(v[1]).unwrap().tolerance;
+        assert!(q0.distance(at) <= half, "{q0:?}");
+        assert!(q1.distance(Point3::new(2.0, 0.0, 0.0)) < 1e-12, "{q1:?}");
+    }
+
+    /// #21898 case 2: a face-used edge's re-trim must stay on its faces' surfaces. The unit
+    /// box's planes carry the face's own `[0, 1]` square as their domain. Its corner at
+    /// `(1, 0, 0)` moved to `(1.5, 0, 0)` lies on the line of the edge from the origin, past
+    /// both planes' domains: the re-trim to it is not kept. The corner moved to
+    /// `(0.5, 0, 0)` shortens the same edge, inside its planes, and that re-trim is kept.
+    #[test]
+    fn issue_21898_a_face_edge_is_not_re_trimmed_off_its_faces_surfaces() {
+        for (to, carried) in [
+            (Point3::new(1.5, 0.0, 0.0), false),
+            (Point3::new(0.5, 0.0, 0.0), true),
+        ] {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                    .unwrap();
+            let corner = *b
+                .vertex_list()
+                .iter()
+                .find(|&&w| b.vertex(w).unwrap().point.distance(Point3::X) < 1e-12)
+                .unwrap();
+            // the edge along the x-axis, from the origin to the corner
+            let on_x = edges(&b, corner, None)
+                .unwrap()
+                .into_iter()
+                .find(|&x| {
+                    let rec = b.edge(x).unwrap();
+                    let c = rec.curve.as_ref().unwrap();
+                    [rec.interval.min(), rec.interval.max()]
+                        .iter()
+                        .any(|&t| c.evaluate_point(&k, t).unwrap().distance(Point3::ZERO) < 1e-12)
+                })
+                .unwrap();
+            assert_eq!(
+                crate::topology::edge::faces(&b, on_x, None).unwrap().len(),
+                2
+            );
+            // the box's own line spans only the edge; the planes' intersection line runs on
+            // past it, as a boolean's intersection edge does: the edge takes that line,
+            // through the same two points over [0, 1]
+            {
+                let rec = b.edge(on_x).unwrap();
+                let c = rec.curve.as_ref().unwrap();
+                let [p0, p1] = [rec.interval.min(), rec.interval.max()]
+                    .map(|t| c.evaluate_point(&k, t).unwrap());
+                let rec = b.edge_mut(on_x).unwrap();
+                rec.curve = Some(Curve::from(Line::from_points(p0, p1, 3)));
+                rec.interval = Extent1d::from_min_max(0.0, 1.0);
+            }
+            b.vertex_mut(corner).unwrap().point = to;
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let mut env = crate::topology::edge::NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                key_of: &crate::topology::loopuse::notify_ref,
+            };
+            carry_far_edge_ends(&k, &mut b, corner, &mut env).unwrap();
+            let rec = b.edge(on_x).unwrap();
+            let c = rec.curve.as_ref().unwrap();
+            let ends =
+                [rec.interval.min(), rec.interval.max()].map(|t| c.evaluate_point(&k, t).unwrap());
+            let half = 0.5 * b.vertex(corner).unwrap().tolerance;
+            let reached = ends.iter().any(|p| p.distance(to) <= half);
+            assert_eq!(reached, carried, "to {to:?}: {ends:?}");
+            // every point of the edge stays in the unit box, where its planes' domains are
+            for p in ends {
+                for c in [p.x, p.y, p.z] {
+                    assert!((-1e-12..=1.0 + 1e-12).contains(&c), "to {to:?}: {p:?}");
+                }
+            }
+        }
+    }
 }
