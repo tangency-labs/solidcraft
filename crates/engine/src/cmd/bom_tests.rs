@@ -221,7 +221,7 @@ fn update_links_copies_root_properties() {
     let updated = run(&mut s, "component.update_links", json!({}));
     assert_eq!(updated["updated"], json!(["Plate"]), "{updated}");
     let props = run(&mut s, "component.metadata", json!({"component": component}));
-    assert_eq!(props["properties"], json!({"drawing_number": "R-78", "supplier": "ACME"}), "{props}");
+    assert_eq!(props["properties"], json!({"drawing_number": "R-77", "supplier": "ACME"}), "{props}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

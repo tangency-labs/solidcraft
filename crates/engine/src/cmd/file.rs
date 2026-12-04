@@ -914,7 +914,7 @@ fn add_read_step(
         split_root: None,
         split_files: None,
         surface_bodies,
-        step_import: Some(StepImportHeader {
+        step_import: matches!(options.reader, solidcraft_io::StepReader::SolidCraft).then(|| StepImportHeader {
             file_name: sf.import.file_name.clone(),
             time_stamp: sf.import.time_stamp.clone(),
             authors: sf.import.authors.clone(),

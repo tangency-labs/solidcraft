@@ -703,7 +703,7 @@ impl Reader {
         let ex = self.ex.clone();
         let ex = &*ex;
         let mut pds: HashMap<u64, u64> = HashMap::new(); // PDS → definition
-        let mut property_defs: HashMap<u64, (String, String, u64)> = HashMap::new(); // property → (name, description, definition)
+        let mut property_defs: BTreeMap<u64, (String, String, u64)> = BTreeMap::new(); // property → (name, description, definition)
         let mut property_reps: HashMap<u64, u64> = HashMap::new(); // property → representation
         let mut sdrs: Vec<(u64, u64)> = Vec::new(); // (PDS, rep)
         let mut cdsrs: Vec<(u64, u64)> = Vec::new(); // (relationship, PDS)
@@ -1687,7 +1687,7 @@ impl Reader {
             props.get("drawing_number").map(String::as_str).unwrap_or(""),
         ]
         .into_iter()
-        .find(|v| usable(v))
+        .find(|v| usable_identifier(v) && metadata_text_ok(v))
         .map(str::to_string);
         let description = [
             fields.pd_description.as_str(),
@@ -1696,11 +1696,11 @@ impl Reader {
             props.get("description").map(String::as_str).unwrap_or(""),
         ]
         .into_iter()
-        .find(|v| usable(v))
+        .find(|v| usable(v) && metadata_text_ok(v))
         .map(str::to_string);
-        let revision = props.get("revision").filter(|v| usable(v)).cloned().or_else(|| {
+        let revision = props.get("revision").filter(|v| usable_identifier(v) && metadata_text_ok(v)).cloned().or_else(|| {
             let id = fields.formation_id.trim();
-            (usable(id) && Some(id) != part_number.as_deref()).then(|| id.to_string())
+            (usable_identifier(id) && metadata_text_ok(id) && Some(id) != part_number.as_deref()).then(|| id.to_string())
         });
         let material = props.get("material").filter(|v| !v.trim().is_empty()).cloned();
         let finish = props.get("finish").filter(|v| !v.trim().is_empty()).cloned();
@@ -1986,6 +1986,19 @@ fn generic_name(n: &str) -> bool {
 
 fn usable(text: &str) -> bool {
     !placeholder_name(text)
+}
+
+/// A name that says nothing about its product as an identifier: empty, or an explicit placeholder
+/// an exporter gives. Unlike [`placeholder_name`], a bare number is a valid identifier (a part
+/// number or a revision), so it is kept.
+fn placeholder_identifier(n: &str) -> bool {
+    let n = n.trim();
+    let lower = n.to_ascii_lowercase();
+    generic_name(n) || lower.contains("step translator") || lower.contains("step processor") || n.eq_ignore_ascii_case("none")
+}
+
+fn usable_identifier(text: &str) -> bool {
+    !placeholder_identifier(text)
 }
 
 /// A metadata text: at most [`METADATA_MAX_TEXT_BYTES`], with line breaks and tabs but no other

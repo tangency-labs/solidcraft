@@ -2952,7 +2952,9 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
 /// component with) into `component`. A property that still has the value the link last took
 /// follows the design; one changed in this design stays, and the returned warnings name it when
 /// the design's value has moved. A link that took none (made before it kept them) adds only the
-/// properties the component lacks. Session::execute makes this part of the command's undo step.
+/// properties the component lacks. Free properties are only added: a value set in this design
+/// stays, and one the design no longer has is kept. Session::execute makes this part of the
+/// command's undo step.
 fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Metadata) -> (bool, Vec<String>) {
     let Some(taken) = s.doc.links.get(&component).map(|l| l.inherited_metadata.clone()) else { return (false, Vec::new()) };
     let Some(c) = s.doc.components.iter().find(|c| c.id == component) else { return (false, Vec::new()) };
@@ -2960,7 +2962,7 @@ fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Me
     let mut after = before.clone();
     let mut after_props = before_props.clone();
     let mut warnings = Vec::new();
-    let keys: std::collections::BTreeSet<&String> = source.0.keys().chain(taken.0.keys()).collect();
+    let keys: std::collections::BTreeSet<&String> = source.0.keys().chain(taken.0.keys()).filter(|k| k.as_str() != "step.properties").collect();
     for key in keys {
         let (theirs, was) = (source.0.get(key), taken.0.get(key));
         let here = after.0.get(key);
@@ -2978,30 +2980,16 @@ fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Me
             ));
         }
     }
-    // Free properties are mirrored under `step.properties`; the same rule keeps a local edit.
-    let taken_props = free_properties(&taken);
+    // Free properties are mirrored under `step.properties`. Update Links only adds the ones the
+    // component lacks: a value set here stays, and a property the design no longer has is kept.
     let source_props = free_properties(source);
-    let prop_keys: std::collections::BTreeSet<&String> = source_props.keys().chain(taken_props.keys()).collect();
-    for key in prop_keys {
-        let (theirs, was) = (source_props.get(key), taken_props.get(key));
-        let here = after_props.get(key);
-        if here == was {
-            match theirs {
-                Some(value) => {
-                    after_props.insert(key.clone(), value.clone());
-                }
-                None => {
-                    after_props.remove(key);
-                }
-            };
-        } else if here != theirs && was != theirs {
-            let shown = |v: Option<&String>| v.map_or_else(|| "none".to_string(), |v| format!("\"{v}\""));
-            warnings.push(format!(
-                "{name} keeps its free property `{key}` ({}), set in this design; the linked design now has {}",
-                shown(here),
-                shown(theirs)
-            ));
+    if !source_props.is_empty() {
+        let mut mirror: serde_json::Map<String, Value> = after.get("step.properties").and_then(Value::as_object).cloned().unwrap_or_default();
+        for (key, value) in &source_props {
+            mirror.entry(key.clone()).or_insert_with(|| Value::String(value.clone()));
+            after_props.entry(key.clone()).or_insert_with(|| value.clone());
         }
+        after.0.insert("step.properties".to_string(), Value::Object(mirror));
     }
     let changed = after != before || after_props != before_props;
     if changed || taken != *source {

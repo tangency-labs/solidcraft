@@ -10024,3 +10024,23 @@ fn step_import_header_metadata() {
     assert_eq!(imp.organization, "ACME; SolidCraft");
     assert_eq!(imp.description, "A bracket for a rig");
 }
+
+#[test]
+fn step_import_keeps_numeric_part_numbers_and_revisions() {
+    let text = product_with_metadata()
+        .replace("PRODUCT_DEFINITION('BR-1042','Wspornik',", "PRODUCT_DEFINITION('1042','Wspornik',")
+        .replace("PRODUCT_DEFINITION_FORMATION('B','formacja',", "PRODUCT_DEFINITION_FORMATION('2','formacja',");
+    let imp = step_import(&text).unwrap();
+    let root = imp.tree.first().expect("a root product");
+    assert_eq!(root.metadata.part_number, "1042");
+    assert_eq!(root.metadata.revision, "2");
+}
+
+#[test]
+fn step_import_skips_an_oversized_identifier_for_a_valid_fallback() {
+    let long = "x".repeat(5000);
+    let text = product_with_metadata().replace("PRODUCT_DEFINITION('BR-1042','Wspornik',", &format!("PRODUCT_DEFINITION('{long}','Wspornik',"));
+    let imp = step_import(&text).unwrap();
+    let root = imp.tree.first().expect("a root product");
+    assert_eq!(root.metadata.part_number, "Bracket", "the product id is the fallback");
+}
