@@ -7464,7 +7464,8 @@ type EdgeBits = (u64, [u64; 2], Option<u128>, Vec<Option<u128>>);
 
 /// The geometry of a kernel B-rep bit for bit, by entity: each vertex's point and tolerance;
 /// each edge's tolerance, interval, curve and its uses' UV trims; each face's surface (curves
-/// and surfaces by their content digests).
+/// and surfaces by their content digests; one without a digest, such as a blend's surface, by
+/// [`sampled`] instead, so that it counts as kept only where it evaluates alike bit for bit).
 #[derive(Default)]
 struct Bits {
     vertices: std::collections::BTreeMap<String, ([u64; 3], u64)>,
@@ -7473,10 +7474,37 @@ struct Bits {
     /// Each vertex's point and each edge's end points, for [`far_cuts`]'s untouched check.
     points: std::collections::BTreeMap<String, [f64; 3]>,
     edge_ends: std::collections::BTreeMap<String, [String; 2]>,
+    /// The curves, trims and surfaces without a digest, given by [`sampled`].
+    sampled: usize,
 }
 
-fn bits_of(b: &solidcore::topology::Brep) -> Bits {
+/// A stand-in digest for geometry without a content digest: the bits of `points`, each an
+/// evaluation of it, hashed, with the top bit set (no content digest is compared with it, as
+/// each kind of geometry takes one or the other alike in the runs compared).
+fn sampled(points: &[[f64; 3]]) -> u128 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in points {
+        for c in p {
+            c.to_bits().hash(&mut h);
+        }
+    }
+    u128::from(h.finish()) | (1 << 127)
+}
+
+/// `n + 1` even parameters of `[lo, hi]`.
+fn even_params(lo: f64, hi: f64, n: u32) -> impl Iterator<Item = f64> {
+    (0..=n).map(move |i| lo + (hi - lo) * f64::from(i) / f64::from(n))
+}
+
+fn bits_of(k: &solidcore::Kernel, b: &solidcore::topology::Brep) -> Bits {
+    use solidcore::curve::curve::Curve as KCurve;
     let mut out = Bits::default();
+    let xyz = |p: solidcore::Point3| [p.x, p.y, p.z];
+    // (each face's UV points: its uses' trims evaluated at their edges' even parameters, for
+    // [`sampled`] of a surface without a digest)
+    let mut face_uv: std::collections::BTreeMap<String, Vec<solidcore::Point2>> =
+        std::collections::BTreeMap::new();
     for (id, v) in b.vertices().iter() {
         let p = v.point;
         out.vertices.insert(
@@ -7489,25 +7517,39 @@ fn bits_of(b: &solidcore::topology::Brep) -> Bits {
         out.points.insert(format!("{id:?}"), [p.x, p.y, p.z]);
     }
     for (id, e) in b.edges().iter() {
-        let trims = e
-            .edgeuses
-            .iter()
-            .map(|&eu| {
-                b.edgeuse(eu)
-                    .unwrap()
-                    .uv_trim_curve
-                    .as_ref()
-                    .and_then(solidcore::curve::curve::Curve::content_id)
+        let (lo, hi) = (e.interval.min(), e.interval.max());
+        let mut digest = |c: &KCurve| {
+            c.content_id().or_else(|| {
+                out.sampled += 1;
+                let points: Vec<[f64; 3]> = even_params(lo, hi, 16)
+                    .map(|t| xyz(c.evaluate_point(k, t).unwrap()))
+                    .collect();
+                Some(sampled(&points))
             })
-            .collect();
+        };
+        let mut trims = Vec::new();
+        for &eu in &e.edgeuses {
+            let trim = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref();
+            trims.push(trim.and_then(&mut digest));
+            if let (Some(trim), Some(f)) =
+                (trim, solidcore::topology::edgeuse::p1::face(b, eu).unwrap())
+            {
+                face_uv
+                    .entry(format!("{f:?}"))
+                    .or_default()
+                    .extend(even_params(lo, hi, 16).map(|t| {
+                        let uv = trim.evaluate_point(k, t).unwrap();
+                        solidcore::Point2::new(uv.x, uv.y)
+                    }));
+            }
+        }
+        let curve = e.curve.as_ref().and_then(&mut digest);
         out.edges.insert(
             format!("{id:?}"),
             (
                 e.tolerance.to_bits(),
-                [e.interval.min().to_bits(), e.interval.max().to_bits()],
-                e.curve
-                    .as_ref()
-                    .and_then(solidcore::curve::curve::Curve::content_id),
+                [lo.to_bits(), hi.to_bits()],
+                curve,
                 trims,
             ),
         );
@@ -7520,12 +7562,20 @@ fn bits_of(b: &solidcore::topology::Brep) -> Bits {
         );
     }
     for (id, f) in b.faces().iter() {
-        out.faces.insert(
-            format!("{id:?}"),
-            f.surface
-                .as_ref()
-                .and_then(solidcore::surface::surface::Surface::content_id),
-        );
+        let id = format!("{id:?}");
+        let digest = f.surface.as_ref().and_then(|s| {
+            s.content_id().or_else(|| {
+                out.sampled += 1;
+                let points: Vec<[f64; 3]> = face_uv
+                    .get(&id)
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .map(|&uv| xyz(s.evaluate_point(k, uv).unwrap()))
+                    .collect();
+                Some(sampled(&points))
+            })
+        });
+        out.faces.insert(id, digest);
     }
     out
 }
@@ -7570,7 +7620,7 @@ fn far_cuts(plate: &Body, steps: &[Vec<Body>], way: FarWay) -> FarRun {
     };
     let mut brep = held(&mut k, plate);
     let mut proved = Vec::new();
-    let mut bits = vec![bits_of(&brep)];
+    let mut bits = vec![bits_of(&k, &brep)];
     for step in steps {
         k.work_counters.reset();
         for tool in step {
@@ -7607,7 +7657,7 @@ fn far_cuts(plate: &Body, steps: &[Vec<Body>], way: FarWay) -> FarRun {
             };
         }
         proved.push(k.work_counters.moved_trims_proved());
-        bits.push(bits_of(&brep));
+        bits.push(bits_of(&k, &brep));
     }
     let (record, _) = solidcore_convert::brep::to_record(&mut k, &mut brep).unwrap();
     FarRun {
@@ -7699,7 +7749,8 @@ fn far_from_the_origin_as_at_it(
         eprintln!(
             "step {i}: kept (vertices, edges, faces) far {kept_far:?}, at the origin \
              {kept_origin:?}, before #22596 {kept_proved:?}; changed away from the cut far \
-             {changed:?}, before #22596 {changed_proved:?}"
+             {changed:?}, before #22596 {changed_proved:?}; without a digest {}",
+            far.bits[i + 1].sampled
         );
         assert_eq!(changed, (0, 0), "step {i}: changed away from its cut");
         assert_eq!(kept_far, kept_origin, "step {i}: kept bit for bit");
@@ -7788,7 +7839,7 @@ fn countersinks_far_from_the_origin_prove_only_the_trims_each_cut_makes() {
 }
 
 /// #22596: cuts far from the origin into a plate with a rounded corner, whose round's face
-/// (a blend's, which has no content digest) the move back cannot set back, so each move proves
+/// (a blend's, which keeps its definition) the move back cannot set back, so each move proves
 /// its trims as before: the move away too. The cuts graze what is there. A pocket; a block
 /// whose side stands `4e-6` past the pocket's wall (within the edge tolerance `1e-5`, so the
 /// boolean takes the two as one); a bore through the round; a countersink away from all of

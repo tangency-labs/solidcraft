@@ -930,6 +930,7 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::DrawingBorder => "drawing_border",
         ObjectKind::FeatureFrame => "feature_frame",
         ObjectKind::DatumFeature => "datum_feature",
+        ObjectKind::Provenance => "provenance",
     }
 }
 

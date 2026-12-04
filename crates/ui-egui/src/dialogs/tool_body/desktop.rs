@@ -1,7 +1,7 @@
 //! The native host for semantic tool definitions.
 
 use super::{FieldsSink, PickLayout, Picks, ToolBody};
-use crate::dialogs::{Dialog, input_rows_range, surrender_keyboard_focus};
+use crate::dialogs::{Dialog, PickSlots, input_rows_range, surrender_keyboard_focus};
 use crate::prefs::OriginPlaneNames;
 use crate::tool_form::{Field, render};
 use std::sync::Arc;
@@ -12,11 +12,13 @@ pub(crate) struct DesktopToolBody<'a> {
     names: OriginPlaneNames,
     allow_focus: bool,
     pub(crate) enter: bool,
+    /// The pick boxes controls show, presented under the fields that reveal them.
+    picks: Option<PickSlots>,
 }
 
 impl<'a> DesktopToolBody<'a> {
     pub(crate) fn new(ui: &'a mut egui::Ui, names: OriginPlaneNames, allow_focus: bool) -> Self {
-        Self { ui, names, allow_focus, enter: false }
+        Self { ui, names, allow_focus, enter: false, picks: None }
     }
 }
 
@@ -45,11 +47,33 @@ impl ToolBody for DesktopToolBody<'_> {
     }
 
     fn show<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
-        render(self.ui, fields)
+        match &mut self.picks {
+            Some(picks) => picks.present(fields, |fields| render(self.ui, fields)),
+            None => render(self.ui, fields),
+        }
+    }
+
+    fn hold_picks(&mut self, picks: PickSlots) -> Option<PickSlots> {
+        self.picks = Some(picks);
+        None
+    }
+
+    fn release_picks(&mut self) -> Option<PickSlots> {
+        self.picks.take()
+    }
+
+    fn hide_picks(&mut self, labels: &[&'static str]) {
+        if let Some(picks) = &mut self.picks {
+            picks.hide(labels);
+        }
     }
 
     fn advance_focus(&mut self, dialog: &Dialog) {
         advance_form_focus(dialog, self.ui, self.allow_focus);
+    }
+
+    fn keyboard_elsewhere(&self) -> bool {
+        crate::dialogs::keyboard_elsewhere(self.ui)
     }
 
     fn clear_focus(&mut self) {
