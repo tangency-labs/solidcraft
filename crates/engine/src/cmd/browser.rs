@@ -19,10 +19,12 @@ use crate::browser_find::{Kind, MAX_PATTERN_CHARS, Pattern};
 use crate::params::{bad, bool_, expr, str_};
 use crate::schema::browser::{
     BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
-    BrowserMoveParams, BrowserMoved, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams, BrowserUngroupParams, BrowserUngrouped,
-    BrowserVisibilityParams, BrowserVisibilityResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis, Isolated,
-    PlaneFrame, PlaneSizeParams, PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace,
-    RepairHole, RepairParams, RepairResult, RepairSewn, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewHome, ViewListParams, ViewListResult,
+    BrowserMoveParams, BrowserMoved, BrowserOpacityParams, BrowserOpacityResult, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams,
+    BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult, DocumentCertifyGeometryParams,
+    DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis, FrameFaceParam, Isolated,
+    OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams, PlaneSized, RedefineAttachment, RedefineSketchParams,
+    RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams, RepairResult, RepairSewn, ShowHiddenAtParams,
+    ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult, ViewHome, ViewListParams, ViewListResult,
     ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams, VisibilityState,
 };
 use crate::schema::view_navigation::CameraReply;
@@ -31,6 +33,7 @@ use crate::{Result, Session};
 
 const REPAIR_CONTRACT: TypedContract<RepairParams> = TypedContract::new();
 const UNITS_CONTRACT: TypedContract<DocumentUnitsParams> = TypedContract::new();
+const CERTIFY_CONTRACT: TypedContract<DocumentCertifyGeometryParams> = TypedContract::new();
 const FIND_CONTRACT: TypedContract<FindParams> = TypedContract::new();
 const RENAME_BODY_CONTRACT: TypedContract<BodyRenameParams> = TypedContract::new();
 const GROUP_CONTRACT: TypedContract<BrowserGroupParams> = TypedContract::new();
@@ -39,8 +42,11 @@ const RENAME_GROUP_CONTRACT: TypedContract<BrowserRenameGroupParams> = TypedCont
 const MOVE_CONTRACT: TypedContract<BrowserMoveParams> = TypedContract::new();
 const ORDER_CONTRACT: TypedContract<BrowserOrderParams> = TypedContract::new();
 const VISIBILITY_CONTRACT: TypedContract<BrowserVisibilityParams> = TypedContract::new();
+const SHOW_HIDDEN_AT_CONTRACT: TypedContract<ShowHiddenAtParams> = TypedContract::new();
+const OPACITY_CONTRACT: TypedContract<BrowserOpacityParams> = TypedContract::new();
 const TOGGLE_CONTRACT: TypedContract<crate::schema::browser::BrowserToggleParams> = TypedContract::new();
 const ISOLATE_CONTRACT: TypedContract<crate::schema::browser::BrowserIsolateParams> = TypedContract::new();
+const ENABLE_CONTRACT: TypedContract<OccurrenceEnableParams> = TypedContract::new();
 const FOLD_CONTRACT: TypedContract<BrowserFoldParams> = TypedContract::new();
 const REDEFINE_SKETCH_CONTRACT: TypedContract<RedefineSketchParams> = TypedContract::new();
 const VIEW_SAVE_CONTRACT: TypedContract<ViewSaveParams> = TypedContract::new();
@@ -51,6 +57,7 @@ const VIEW_APPLY_CONTRACT: TypedContract<ViewApplyParams> = TypedContract::new()
 const VIEW_SET_HOME_CONTRACT: TypedContract<ViewSetHomeParams> = TypedContract::new();
 const VIEW_RESET_HOME_CONTRACT: TypedContract<ViewResetHomeParams> = TypedContract::new();
 const PLANE_SIZE_CONTRACT: TypedContract<PlaneSizeParams> = TypedContract::new();
+const VIEW_FRAME_CONTRACT: TypedContract<ViewFrameParams> = TypedContract::new();
 
 /// A reply as JSON: the commands here build their replies from the types their output schemas
 /// describe, so the two can't drift apart.
@@ -103,6 +110,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&UNITS_CONTRACT)
         .output(crate::schema::output_schema_for::<DocumentUnitsResult>)
         .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning)"),
+    CommandSpec::new("document.certify_geometry", "Certify Geometry", crate::checked!("document.certify_geometry", document_certify_geometry))
+        .icon("settings")
+        .contract(&CERTIFY_CONTRACT)
+        .output(crate::schema::output_schema_for::<DocumentCertifyGeometryResult>)
+        .params("on: bool (the design's blends, corner patches and offset sheets built with their bounds proved; off, the default, samples them, several times faster)"),
     CommandSpec::new("view.save", "New Named View", crate::checked!("view.save", view_save))
         .icon("camera")
         .contract(&VIEW_SAVE_CONTRACT)
@@ -148,13 +160,28 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VIEW_APPLY_CONTRACT)
         .output(output_schema_for::<CameraReply>)
         .params(
-        "view?: front|back|top|bottom|left|right|iso|home (frames the model) | a named view's name; or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; the View angles readout shows these in degrees; up is refused: the up axis comes from the design settings) → camera. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step",
+        "view?: front|back|top|bottom|left|right|iso|home (frames the model) | a named view's name; or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in (as ui.camera and the view commands give it; null or missing: the design's current frame); the View angles readout shows these in degrees; up is refused: the up axis comes from the design settings) → camera. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step",
+    ),
+    CommandSpec::new("view.frame", "Set View Orientation", crate::checked!("view.frame", view_frame))
+        .icon("camera")
+        .contract(&VIEW_FRAME_CONTRACT)
+        .output(output_schema_for::<ViewFrameResult>)
+        .params(
+        "set?: front|top (the principal axis nearest `camera`'s view becomes that face; the other keeps its place when it can), \
+         camera: {target, yaw, pitch, distance, fov?, roll?, up?, frame?} (the view, as ui.camera and the view commands give it); or reset?: true (back to the up axis preference). \
+         The design's standard views, Home and the orbit follow its FRONT and TOP; geometry doesn't move. Saved with the design, an undo step; \
+         the viewport turns to the face that was set → front, top (world axes) or null",
     ),
     CommandSpec::new("browser.order", "Order Browser Items", crate::checked!("browser.order", order))
         .icon("reorder")
         .contract(&ORDER_CONTRACT)
         .output(output_schema_for::<BrowserOrdered>)
         .params("folder: bodies|sketches|construction|components, component?, order: [keys (strings) and top-level group ids (numbers)] (display order; for `components`, the ids of the components placed in it)"),
+    CommandSpec::new("browser.show_hidden_at", "Show Hidden Body Under Cursor", crate::checked!("browser.show_hidden_at", show_hidden_at))
+        .icon("eye")
+        .contract(&SHOW_HIDDEN_AT_CONTRACT)
+        .output(output_schema_for::<ShownHiddenBody>)
+        .params("origin: [x, y, z] mm, direction: [x, y, z] (a ray in world space; the app casts it under the cursor when the command is started by its key, unbound by default) → {body, point}: shows the nearest hidden body the ray meets, found on its exact faces; pressed again, the next one behind it. Refused when no hidden body is on the ray"),
     CommandSpec::new("browser.visibility", "Show/Hide", crate::checked!("browser.visibility", visibility))
         .icon("eye")
         .contract(&VISIBILITY_CONTRACT)
@@ -164,10 +191,30 @@ pub static COMMANDS: &[CommandSpec] = &[
          or joints?: [joint id or name] (their glyphs; they still constrain and move parts); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items); \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         contents?: bool (with tree_folders of groups only: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
-         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or show everything). Saved with the design and undone like any other change (the camera is not)",
+         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not)",
     ),
+    CommandSpec::new("browser.opacity", "Opacity", crate::checked!("browser.opacity", opacity))
+        .icon("style_translucent")
+        .contract(&OPACITY_CONTRACT)
+        .output(output_schema_for::<BrowserOpacityResult>)
+        .params(
+        "percent: 0..100 (a whole number; 0 is not drawn, 100 is as the appearance says); bodies?: [body names] and/or paths?: [[occurrence ids]] (exact placements, \
+         each with everything in it). How opaque they are drawn in the modelling view: their appearances stay as they are, and renders and exports don't use it. \
+         A body's percentage, those of the placements above it and its appearance's opacity multiply. Saved with the design and undone like browser.visibility",
+    ),
+    CommandSpec::new("occurrence.enable", "Enable/Disable", crate::checked!("occurrence.enable", enable_occurrences))
+        .icon("eye")
+        .contract(&ENABLE_CONTRACT)
+        .output(output_schema_for::<OccurrenceEnableResult>)
+        .params(
+            "paths: [[occurrence ids]] (exact placements, each with everything inside it), enabled: bool. A disabled placement is drawn \
+         see-through and a click on its faces goes through to an enabled part behind it (on its own it still picks); its edges and \
+         vertices stay pickable for sketches and references. It still counts in mass, the bill of materials and joints. Saved with \
+         the design and undone like any other change",
+        ),
     CommandSpec::new("browser.isolate", "Isolate", crate::checked!("browser.isolate", isolate_selection))
         .icon("body")
         .key("Ctrl+I")
@@ -224,9 +271,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FindResult>)
         .params(
         "text?: what the names hold, ignoring case (with * for any text or ? for any one character it must match the whole name: *:1 ends in :1; at most 256 characters); \
-         kinds?: [component|body|sketch|construction|joint] (default every kind; give text, kinds or both) \
+         kinds?: [component|body|sketch|construction|joint|canvas|feature] (default every kind; give text, kinds or both) \
          → {found: [{kind, name, key, path, item?}], total, incomplete}: every placement of a component is its own match, path is the placement it is in, \
-         item is what select.set takes (a joint has none; its key is its id); at most 10000 listed, total counts them all",
+         item is what select.set takes (a joint or canvas has none; its key is its id); at most 10000 listed, total counts them all",
     ),
 ];
 
@@ -607,8 +654,8 @@ pub(crate) fn find_kinds(v: Option<&Value>) -> std::result::Result<Vec<Kind>, St
             .iter()
             .map(|k| k.as_str().and_then(Kind::from_id))
             .collect::<Option<Vec<Kind>>>()
-            .ok_or_else(|| "`kinds` takes component, body, sketch, construction and joint".into()),
-        Some(_) => Err("`kinds` must list at most 5 of component, body, sketch, construction and joint".into()),
+            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint, canvas and feature".into()),
+        Some(_) => Err(format!("`kinds` must list at most {} of component, body, sketch, construction, joint, canvas and feature", Kind::ALL.len())),
     }
 }
 
@@ -717,7 +764,8 @@ fn folders_holding(s: &Session, world: &[String]) -> std::collections::BTreeSet<
 }
 
 /// Unisolate: puts back what the Isolates since the last Unisolate hid, and leaves alone what was
-/// changed since (locks, sketches, dimensions). With no Isolate in effect, shows everything.
+/// changed since (locks, sketches, dimensions). With no Isolate in effect, shows every body and
+/// placement (`folder: bodies`), and nothing else (#22707).
 /// Keeps what an Isolate is about to change, with the bodies on screen now, unless an earlier
 /// Isolate is still in effect (#8120).
 fn remember_before_isolate(s: &mut Session) {
@@ -730,6 +778,48 @@ fn remember_before_isolate(s: &mut Session) {
     if let Some(before) = s.visibility.before_isolate.as_mut() {
         before.shown_bodies = shown;
     }
+}
+
+/// `occurrence.enable`: turn exact placements on or off. Every path is checked before anything
+/// changes.
+fn enable_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "occurrence.enable";
+    let enabled = bool_(p, "enabled").ok_or_else(|| bad(cmd, "`enabled` must be true or false"))?;
+    let paths = p
+        .get("paths")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty() && a.len() <= 10_000)
+        .ok_or_else(|| bad(cmd, "paths must list 1..10000 occurrence paths"))?;
+    let paths: Vec<Vec<u64>> = paths
+        .iter()
+        .map(|value| {
+            let path = value
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= 64)
+                .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| bad(cmd, "each path must list 1..64 occurrence ids"))?;
+            s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
+            Ok(path)
+        })
+        .collect::<Result<_>>()?;
+    let mut changed = 0;
+    for path in &paths {
+        // A placement already as asked keeps its place in the list: no reorder, so no undo step.
+        if s.occurrence_disabled(path) != enabled {
+            continue;
+        }
+        changed += 1;
+        if enabled {
+            s.visibility.disabled_occurrences.retain(|p| p != path);
+        } else {
+            s.visibility.disabled_occurrences.push(path.clone());
+        }
+    }
+    s.refresh_display();
+    reply(
+        cmd,
+        OccurrenceEnableResult { enabled, changed, disabled_occurrences: s.visibility.disabled_occurrences.clone(), param_warnings: Vec::new() },
+    )
 }
 
 /// `browser.isolate`: Isolate on the selection, for its key (#3504): placements when components
@@ -774,8 +864,10 @@ fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     if ["items", "folder", "features", "joints", "paths", "tree_folders", "isolate"].iter().any(|k| p.get(*k).is_some()) {
         return Err(bad(cmd, "unisolate takes no targets"));
     }
+    // Isolate hides bodies and placements only, so with none on record that is what comes back:
+    // not every sketch, construction item and joint the user hid (#22707).
     let Some(before) = s.visibility.before_isolate.take() else {
-        return visibility(s, &json!({ "folder": "all", "visible": true }));
+        return visibility(s, &json!({ "folder": "bodies", "visible": true }));
     };
     s.visibility.hidden_bodies = before.hidden_bodies;
     s.visibility.hidden_occurrences = before.hidden_occurrences;
@@ -790,9 +882,48 @@ fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     reply(cmd, BrowserVisibilityResult { visible: true, changed: None, isolated: None, visibility, param_warnings: Vec::new() })
 }
 
+/// Show the nearest hidden body along a ray (#24208), picked on its exact faces, never its mesh.
+/// A mesh body has no exact faces and is passed over. Only a body hidden itself is a candidate:
+/// one hidden through its occurrence or folder would stay hidden.
+fn show_hidden_at(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.show_hidden_at";
+    let point = |k: &str| p.get(k).and_then(crate::params::vec3).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z]")));
+    let (origin, direction) = (point("origin")?, point("direction")?);
+    if direction.x == 0.0 && direction.y == 0.0 && direction.z == 0.0 {
+        return Err(bad(cmd, "`direction` must not be zero"));
+    }
+    if s.visibility.hidden_bodies.is_empty() {
+        return Err(bad(cmd, "no body is hidden"));
+    }
+    // The exact pick `view.pick` uses on shown bodies, here on the hidden ones.
+    let world = s.world_state()?;
+    let mut nearest: Option<(f64, String, [f64; 3])> = None;
+    for b in world.bodies.iter().filter(|b| s.visibility.hidden_bodies.contains(&b.name)) {
+        if !b.body.ray_meets_exact_bounds(origin, direction) {
+            continue;
+        }
+        let Ok(Some(hit)) = b.body.fire_ray(origin, direction) else { continue };
+        if nearest.as_ref().is_none_or(|(depth, ..)| hit.depth < *depth) {
+            nearest = Some((hit.depth, b.name.clone(), [hit.point.x, hit.point.y, hit.point.z]));
+        }
+    }
+    let (_, body, point) = nearest.ok_or_else(|| bad(cmd, "no hidden body under this point"))?;
+    s.visibility.hidden_bodies.retain(|n| *n != body);
+    s.refresh_display();
+    serde_json::to_value(ShownHiddenBody { body, point }).map_err(|e| crate::EngineError::Other(e.to_string()))
+}
+
 fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "browser.visibility";
     let visible = bool_(p, "visible").ok_or_else(|| bad(cmd, "`visible` must be true or false"))?;
+    let contents = match p.get("contents") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err(bad(cmd, "`contents` must be true or false")),
+    };
+    if contents && p.get("tree_folders").is_none() {
+        return Err(bad(cmd, "`contents` goes with `tree_folders` of groups"));
+    }
     if bool_(p, "unisolate").unwrap_or(false) {
         return unisolate(s, p, visible);
     }
@@ -813,6 +944,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 })
             })
             .collect::<Result<_>>()?;
+        // With `contents`, the groups inside each group and every item in them go too (#26012).
+        let (keys, items) = if contents { group_contents(s, &keys, cmd)? } else { (keys, Vec::new()) };
         // A component Origin folder's placement has to exist, and showing one is bounded.
         for path in keys.iter().filter_map(|key| crate::origins::folder_path(key)) {
             s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
@@ -840,28 +973,17 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 s.visibility.hidden_folders.push(k.clone());
             }
         }
+        set_items_visible(s, &items, visible);
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
-        return reply(cmd, BrowserVisibilityResult { visible, changed: Some(keys.len()), isolated: None, visibility, param_warnings: Vec::new() });
+        let changed = Some(keys.len() + items.len());
+        return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
         if p.get("items").is_some() || p.get("folder").is_some() {
             return Err(bad(cmd, "give paths, items or folder, not several"));
         }
-        let paths =
-            value.as_array().filter(|a| !a.is_empty() && a.len() <= 10_000).ok_or_else(|| bad(cmd, "paths must list 1..10000 occurrence paths"))?;
-        let paths: Vec<Vec<u64>> = paths
-            .iter()
-            .map(|value| {
-                let path = value
-                    .as_array()
-                    .filter(|a| !a.is_empty() && a.len() <= 64)
-                    .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
-                    .ok_or_else(|| bad(cmd, "each path must list 1..64 occurrence ids"))?;
-                s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
-                Ok(path)
-            })
-            .collect::<Result<_>>()?;
+        let paths = placement_paths(s, value, cmd)?;
         if bool_(p, "isolate").unwrap_or(false) {
             if !visible {
                 return Err(bad(cmd, "isolate requires visible:true"));
@@ -979,10 +1101,6 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             s.visibility.hidden_folders.retain(|k| !k.ends_with(&own) && !groups.iter().any(|g| k.ends_with(g.as_str())));
         }
     }
-    // Only a sketch a feature uses is kept shown on its own: one nothing uses yet is shown anyway,
-    // and marking it would keep it shown once an Extrude uses it (#9954).
-    let used: Vec<u64> =
-        items.iter().filter_map(|it| if let Shown::Sketch(id) = it { crate::view::sketch_consumed(s, *id).then_some(*id) } else { None }).collect();
     let v = &mut s.visibility;
     match str_(p, "folder") {
         Some("bodies" | "all") if visible => {
@@ -993,7 +1111,20 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         Some("origin") if visible => v.origin_hidden = Some(false),
         _ => {}
     }
-    for it in &items {
+    set_items_visible(s, &items, visible);
+    s.refresh_display();
+    let visibility = VisibilityState::from(&s.visibility);
+    reply(cmd, BrowserVisibilityResult { visible, changed: Some(items.len()), isolated: None, visibility, param_warnings: Vec::new() })
+}
+
+/// Set each item to `visible`, as `browser.visibility` does for `items`.
+fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
+    // Only a sketch a feature uses is kept shown on its own: one nothing uses yet is shown anyway,
+    // and marking it would keep it shown once an Extrude uses it (#9954).
+    let used: Vec<u64> =
+        items.iter().filter_map(|it| if let Shown::Sketch(id) = it { crate::view::sketch_consumed(s, *id).then_some(*id) } else { None }).collect();
+    let v = &mut s.visibility;
+    for it in items {
         // Each item ends in the state asked for, and asking for the state it already has leaves
         // the lists exactly as they were: no reordering, so a redundant hide shows up as no
         // change at all (no undo step, no unsaved changes).
@@ -1034,9 +1165,114 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    s.refresh_display();
-    let visibility = VisibilityState::from(&s.visibility);
-    reply(cmd, BrowserVisibilityResult { visible, changed: Some(items.len()), isolated: None, visibility, param_warnings: Vec::new() })
+}
+
+/// `contents` (#26012): the group keys given, each followed by the keys of the groups inside it, and
+/// the items in all of them. A key that is not an existing group's is refused. An item the group
+/// still lists but the design no longer has is left out.
+fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String>, Vec<Shown>)> {
+    let world = s.world_state()?;
+    let state = s.model.state();
+    let body = |name: &str| world.bodies.iter().chain(state.bodies.iter()).any(|b| b.name == name);
+    let mut seen = HashSet::new();
+    let (mut groups, mut items) = (Vec::new(), Vec::new());
+    for key in keys {
+        let group = key
+            .rsplit_once('/')
+            .and_then(|(scope, last)| Some((scope, last.strip_prefix('g')?.parse::<u64>().ok()?)))
+            .filter(|(_, id)| s.doc.browser_group(*id).is_some());
+        let Some((scope, id)) = group else {
+            return Err(bad(cmd, format!("`contents` takes the keys of existing groups, such as `c0/g7`; `{key}` is not one")));
+        };
+        for g in s.doc.browser_groups.iter().filter(|g| s.doc.group_within(g.id, id)) {
+            let k = format!("{scope}/g{}", g.id);
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            groups.push(k);
+            for item in g.item_keys() {
+                let shown = match g.folder.as_str() {
+                    "bodies" => body(item).then(|| Shown::Body(item.to_string())),
+                    "sketches" => item
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|id| s.doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })))
+                        .map(Shown::Sketch),
+                    _ => item
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|id| s.doc.feature(id))
+                        .filter(|f| f.kind.is_construction())
+                        .map(|f| Shown::Origin(f.name.clone())),
+                };
+                items.extend(shown);
+            }
+        }
+    }
+    Ok((groups, items))
+}
+
+/// `browser.opacity`: how opaque bodies and placements are drawn, apart from their appearances.
+fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.opacity";
+    let percent = p
+        .get("percent")
+        .and_then(crate::schema::browser::opacity_percent)
+        .ok_or_else(|| bad(cmd, "`percent` must be a whole number from 0 to 100"))?;
+    // Every target is found before anything changes.
+    let bodies = match p.get("bodies") {
+        None => Vec::new(),
+        Some(list) => crate::schema::browser::opacity_bodies(list).ok_or_else(|| bad(cmd, "`bodies` must list 1..10000 body names"))?,
+    };
+    let paths = match p.get("paths") {
+        None => Vec::new(),
+        Some(list) => placement_paths(s, list, cmd)?,
+    };
+    if bodies.is_empty() && paths.is_empty() {
+        return Err(bad(cmd, "give `bodies`, `paths` or both"));
+    }
+    if !bodies.is_empty() {
+        let world = s.world_state()?;
+        let known: HashSet<&str> = world.bodies.iter().map(|b| b.name.as_str()).collect();
+        if let Some(unknown) = bodies.iter().find(|b| !known.contains(b.as_str())) {
+            return Err(bad(cmd, format!("no body `{unknown}`")));
+        }
+    }
+    let mut next = (*s.visibility.opacity).clone();
+    for body in &bodies {
+        next.set_body(body, percent);
+    }
+    for path in &paths {
+        next.set_placement(path, percent);
+    }
+    if next.len() > solidcraft_doc::MAX_PLACEMENTS {
+        return Err(bad(cmd, format!("at most {} bodies and placements can be below 100%", solidcraft_doc::MAX_PLACEMENTS)));
+    }
+    // The state it already has is no change: no undo step, no unsaved changes.
+    if next != *s.visibility.opacity {
+        s.visibility.opacity = next.into();
+        s.refresh_display();
+    }
+    let opacity = OpacityState::from(&*s.visibility.opacity);
+    reply(cmd, BrowserOpacityResult { percent, changed: bodies.len().saturating_add(paths.len()), opacity, param_warnings: Vec::new() })
+}
+
+/// The placements a `paths` parameter lists, each of which must exist.
+fn placement_paths(s: &Session, value: &Value, cmd: &str) -> Result<Vec<Vec<u64>>> {
+    let paths =
+        value.as_array().filter(|a| !a.is_empty() && a.len() <= 10_000).ok_or_else(|| bad(cmd, "paths must list 1..10000 occurrence paths"))?;
+    paths
+        .iter()
+        .map(|value| {
+            let path = value
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= 64)
+                .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| bad(cmd, "each path must list 1..64 occurrence ids"))?;
+            s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
+            Ok(path)
+        })
+        .collect()
 }
 
 /// `browser.toggle_planes`: the origin planes and the construction planes, hidden when any shows.
@@ -1398,6 +1634,33 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     reply(kept)
 }
 
+fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "document.certify_geometry";
+    let on = p.get("on").and_then(Value::as_bool).ok_or_else(|| bad(cmd, "`on` must be true or false"))?;
+    if s.doc.certify_geometry != on {
+        s.doc_mut().certify_geometry = on;
+        s.refresh();
+    }
+    serde_json::to_value(DocumentCertifyGeometryResult { on, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Whether a camera says which frame its angles are in: a `frame` that is there and not null. Null
+/// and a missing key both mean the design's current frame.
+fn has_frame(c: &Value) -> bool {
+    c.get("frame").is_some_and(|f| !f.is_null())
+}
+
+/// The current view `view.frame` reads, as the handler reads it (and `FrameCamera`, its contract
+/// type): a camera of finite numbers with a positive distance and whether it names its frame, or
+/// the message the handler refuses it with.
+pub(crate) fn frame_camera_form(c: &Value) -> std::result::Result<(solidcraft_viewport::Camera, bool), String> {
+    let cam: solidcraft_viewport::Camera = serde_json::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
+    if !cam.is_valid() {
+        return Err("the camera must be finite with a positive distance".into());
+    }
+    Ok((cam, has_frame(c)))
+}
+
 /// A camera `view.save` keeps, as the handler reads it (and `ViewCamera`, its contract type): a
 /// [`solidcraft_doc::NamedView`] of finite numbers with a positive distance, or the message the
 /// handler refuses it with.
@@ -1446,6 +1709,9 @@ fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.save";
     let c = p.get("camera").ok_or_else(|| bad(cmd, "`camera` is required"))?;
     let mut v = saved_view_form(c).map_err(|e| bad(cmd, e))?;
+    if !has_frame(c) {
+        v.frame = s.doc.view_frame;
+    }
     let n = s.doc.named_views.len();
     v.name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) if n.chars().count() <= 128 => n.to_string(),
@@ -1465,7 +1731,10 @@ fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
 fn view_set_home(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.set_home";
     let c = p.get("camera").ok_or_else(|| bad(cmd, "`camera` is required"))?;
-    let v = saved_view_form(c).map_err(|e| bad(cmd, e))?;
+    let mut v = saved_view_form(c).map_err(|e| bad(cmd, e))?;
+    if !has_frame(c) {
+        v.frame = s.doc.view_frame;
+    }
     // Home must be a camera `view.apply` can go to: a field of view below 0 is refused here,
     // and the Home kept so far stays.
     if !usable_camera(&camera_of(&v)) {
@@ -1523,12 +1792,63 @@ fn plane_size(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, PlaneSized { plane: name.to_string(), extent, param_warnings: Vec::new() })
 }
 
+fn view_frame(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_viewport::{FrameFace, StandardView, ViewFrame};
+    let cmd = "view.frame";
+    // Read through the contract type, so a wrong-typed `reset` or `set` is refused with the
+    // check's message at every check level, not read as left out.
+    let params: ViewFrameParams = crate::schema::read(cmd, p)?;
+    let reset = params.reset.unwrap_or(false);
+    let (frame, view) = match (params.set, reset) {
+        (Some(_), true) => return Err(bad(cmd, "give `set` or `reset`, not both")),
+        (None, false) => return Err(bad(cmd, "`set` (front|top) or `reset: true` is required")),
+        (None, true) => (None, StandardView::Iso),
+        (Some(FrameFaceParam(face)), false) => {
+            let view = match face {
+                FrameFace::Front => StandardView::Front,
+                FrameFace::Top => StandardView::Top,
+            };
+            let c = params.camera.ok_or_else(|| bad(cmd, "`camera` (the current view) is required"))?;
+            let cam =
+                if c.framed { c.camera.in_frame(s.doc.view_frame) } else { solidcraft_viewport::Camera { frame: s.doc.view_frame, ..c.camera } };
+            let frame = ViewFrame::set_from_view(&cam, face)
+                .ok_or_else(|| bad(cmd, "the view is midway between two faces: turn it to look straight at one"))?;
+            (Some(frame), view)
+        }
+    };
+    if s.doc.view_frame != frame {
+        s.doc_mut().view_frame = frame;
+    }
+    // The viewport turns to the face that was set, or to Home after a reset.
+    let mut cam = match params.camera {
+        Some(c) => c.camera,
+        None => crate::view::home_camera(s)?,
+    };
+    cam.frame = frame;
+    cam.set_view(view);
+    if reset {
+        cam.fit(&solidcraft_render::view_bounds(&crate::view::bounds(s)?));
+    }
+    s.camera = Some(cam);
+    let axis = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    let result = match frame {
+        Some(f) => ViewFrameResult::Set { front: axis(f.front()), top: axis(f.top()), camera: cam, param_warnings: Vec::new() },
+        None => ViewFrameResult::Reset { frame: (), camera: cam, param_warnings: Vec::new() },
+    };
+    reply(cmd, result)
+}
+
 fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.apply";
     let cam = match (str_(p, "view"), p.get("camera")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `view` or `camera`, not both")),
         (None, None) => return Err(bad(cmd, "`view` (a name) or `camera` is required")),
-        (None, Some(c)) => applied_camera_form(c).map_err(|e| bad(cmd, e))?,
+        // A camera given without a frame is read in the design's own frame; one with a frame is
+        // turned into it, keeping the view it shows.
+        (None, Some(c)) => {
+            let cam = applied_camera_form(c).map_err(|e| bad(cmd, e))?;
+            if has_frame(c) { cam.in_frame(s.doc.view_frame) } else { solidcraft_viewport::Camera { frame: s.doc.view_frame, ..cam } }
+        }
         (Some(name), None) => match crate::view::home_view(s).filter(|_| name.eq_ignore_ascii_case("home")) {
             // The design's own Home view, when it keeps one (#19972).
             Some(home) => home,
@@ -1540,9 +1860,13 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
                     c.fit(&solidcraft_render::view_bounds(&crate::view::bounds(s)?));
                     c
                 }
-                None => {
-                    s.doc.named_views.iter().find(|v| v.name == name).map(camera_of).ok_or_else(|| bad(cmd, format!("no named view `{name}`")))?
-                }
+                None => s
+                    .doc
+                    .named_views
+                    .iter()
+                    .find(|v| v.name == name)
+                    .map(|v| camera_of(v).in_frame(s.doc.view_frame))
+                    .ok_or_else(|| bad(cmd, format!("no named view `{name}`")))?,
             },
         },
     };
@@ -1555,7 +1879,16 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The full orbit camera of a named view, including its saved roll and up direction.
 pub(crate) fn camera_of(v: &solidcraft_doc::NamedView) -> solidcraft_viewport::Camera {
-    solidcraft_viewport::Camera { target: v.target, yaw: v.yaw, pitch: v.pitch, distance: v.distance, fov: v.fov, roll: v.roll, up: v.up }
+    solidcraft_viewport::Camera {
+        target: v.target,
+        yaw: v.yaw,
+        pitch: v.pitch,
+        distance: v.distance,
+        fov: v.fov,
+        roll: v.roll,
+        up: v.up,
+        frame: v.frame,
+    }
 }
 
 fn view_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
@@ -1721,7 +2054,9 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         modelling: report.modelling,
         volume,
         healed: report.healed.as_ref().map(solidcraft_kernel::ToleranceHeal::summary),
+        gap_repaired: report.gap_repaired.as_ref().map(solidcraft_kernel::GapRepair::summary),
         heal_failed: report.heal_failed.clone(),
+        reoriented: report.reoriented,
     };
     let list =
         |k: &str| v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
@@ -1866,11 +2201,26 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
     // are stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`, so the stored names are set
     // to the numbered ones, or `X (3)` would turn into `X (2)` once the second solid is renamed.
     // Read the feature's own result so siblings removed by later features keep their names too.
+    // Check the producer, even when later operations have modified this copy.
+    if let Some(f) = s.doc.features.iter().find(|f| {
+        matches!(&f.kind, FeatureKind::Pattern { body_name_template: Some(_), .. })
+            && s.model.result(f.id).is_some_and(|r| r.state.bodies.iter().any(|b| b.feature == f.id && b.name == old))
+    }) && let FeatureKind::Pattern { body_name_template: Some(template), .. } = &f.kind
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "`{old}` is named by pattern `{}`'s body names template {template:?}; change the template or clear it to rename this copy",
+                f.name
+            ),
+        ));
+    }
     let fid = b.feature;
     let made = s.model.result(fid).map_or(&st.bodies, |r| &r.state.bodies);
     let siblings: Vec<String> = made.iter().filter(|x| x.feature == fid).map(|x| x.name.clone()).collect();
     let k = siblings.iter().position(|n| *n == old).unwrap_or(0);
-    let own_left_out = s.model.result(fid).map(|r| r.state.pattern_left_out(fid).to_vec()).unwrap_or_default();
+    let (own_left_out, own_layout) =
+        s.model.result(fid).map(|r| (r.state.pattern_left_out(fid).to_vec(), r.state.pattern_body_layout(fid).cloned())).unwrap_or_default();
     // A body numbered by the counter (`BodyN`) gives its number back once it has a name of its
     // own, and every counted body after it would move down one (`Body3` becoming `Body1`) and
     // break what names it. Those later features keep the names they made too (#1109): each one's
@@ -1880,7 +2230,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
     let derived = format!("{old} (");
     let at = s.doc.features.iter().position(|f| f.id == fid);
     let counts = at.and_then(|at| s.doc.features.get(at)).is_some_and(|f| counted(f, k));
-    let later: Vec<(u64, Vec<String>, Vec<usize>)> = match at {
+    let later: Vec<_> = match at {
         Some(at) => s
             .doc
             .features
@@ -1890,27 +2240,27 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
                 let state = &s.model.result(f.id)?.state;
                 let made: Vec<String> = state.bodies.iter().filter(|x| x.feature == f.id).map(|x| x.name.clone()).collect();
                 let keep = (counts && (0..made.len()).any(|i| counted(f, i))) || made.iter().any(|n| n.starts_with(&derived));
-                keep.then(|| (f.id, made, state.pattern_left_out(f.id).to_vec()))
+                keep.then(|| (f.id, made, state.pattern_left_out(f.id).to_vec(), state.pattern_body_layout(f.id).cloned()))
             })
             .collect(),
         None => Vec::new(),
     };
     // Frame members are named by their lines (#4003): each keeps the name it has now on its
     // line, whichever lines come and go later, and the renamed one takes its new name.
-    let later_pins: Vec<Option<BTreeMap<String, String>>> = later.iter().map(|(id, _, _)| member_pins(s, *id)).collect();
+    let later_pins: Vec<Option<BTreeMap<String, String>>> = later.iter().map(|(id, _, _, _)| member_pins(s, *id)).collect();
     let own_pins = member_pins(s, fid).and_then(|mut pins| {
         let line = pins.iter().find(|(_, n)| **n == old).map(|(line, _)| line.clone())?;
         pins.insert(line, name.to_string());
         Some(pins)
     });
     let d = s.doc_mut();
-    for ((id, made, left_out), pins) in later.iter().zip(later_pins) {
+    for ((id, made, left_out, layout), pins) in later.iter().zip(later_pins) {
         if let Some(f) = d.feature_mut(*id) {
             if let (Some(pins), FeatureKind::FrameMember { names, .. }) = (pins, &mut f.kind) {
                 *names = pins;
                 f.body_names.clear();
             } else {
-                f.pin_body_names(made, left_out);
+                f.pin_body_names(made, left_out, layout.as_ref());
             }
         }
     }
@@ -1918,15 +2268,21 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
     if let (Some(pins), FeatureKind::FrameMember { names, .. }) = (own_pins, &mut f.kind) {
         *names = pins;
         f.body_names.clear();
-    } else if let Some((names, slots)) = f.pattern_pins(&siblings, &own_left_out) {
-        // A body Pattern keeps the names of the copies of the sources it left out, in their places.
+    } else if let Some((names, slots)) = f.pattern_pins(&siblings, &own_left_out, own_layout.as_ref()) {
+        // A body Pattern keeps the names of the skipped copies and left-out sources in their places.
         f.body_names = names;
+        if let Some(slot) = slots.get(k) {
+            f.set_requested_body_name(*slot, name);
+        }
         if let Some(stored) = slots.get(k).and_then(|slot| f.body_names.get_mut(*slot)) {
             *stored = name.to_string();
         }
     } else {
         // An Import keeps its names by the file's body index, its skipped bodies' too (#2175).
-        let slots = f.body_name_slots(siblings.len().max(k + 1));
+        let slots = f.body_name_slots_left_out(siblings.len().max(k + 1), &own_left_out);
+        if let Some(slot) = slots.get(k) {
+            f.set_requested_body_name(*slot, name);
+        }
         if let Some(end) = slots.last().map(|s| s + 1).filter(|end| f.body_names.len() < *end) {
             f.body_names.resize(end, String::new());
         }
@@ -1971,9 +2327,14 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
             let bodies = std::collections::BTreeMap::from([(old.clone(), name.to_string())]);
             anchor.remap_target(&ids, &bodies)?;
         }
-        if let FeatureKind::FrameEndCap { ends, .. } = &mut f.kind {
-            for end in ends {
-                if let Some(anchor) = super::sketch::face::anchor_mut(&mut end.plane)
+        {
+            let end_planes: Vec<&mut solidcraft_doc::PlaneRef> = match &mut f.kind {
+                FeatureKind::FrameEndCap { ends, .. } => ends.iter_mut().map(|e| &mut e.plane).collect(),
+                FeatureKind::FrameEndPlate { ends, .. } => ends.iter_mut().map(|e| &mut e.plane).collect(),
+                _ => Vec::new(),
+            };
+            for plane in end_planes {
+                if let Some(anchor) = super::sketch::face::anchor_mut(plane)
                     && anchor.target.body == old
                 {
                     let ids = std::collections::BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
@@ -2014,6 +2375,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
         return Err(bad(cmd, e));
     }
     d.rename_body_keys(&old, name);
+    d.rename_canvas_body(&old, name, &st);
     // A sketch projecting the body in another placement of its component keeps it.
     super::sketch_project::follow_placed_renames(d, &st, &placed, Some((&old, name)));
     s.remember_body_rename(&previous, &old, name);
@@ -2274,6 +2636,38 @@ mod tests {
         s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
     }
 
+    /// #24208: Show Hidden Body Under Cursor shows the nearest hidden body along the ray, found
+    /// on its exact faces, then the next one behind it; a shown body in front doesn't stop it,
+    /// and undo hides the body again.
+    #[test]
+    fn show_hidden_at_shows_the_nearest_hidden_body_on_the_ray_then_the_next() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Low"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 20], "body_name": "High"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 40], "body_name": "Cover"}));
+        run(&mut s, "browser.visibility", json!({"visible": false, "items": ["Low", "High"]}));
+        let down = json!({"origin": [5, 5, 100], "direction": [0, 0, -1]});
+        let r = run(&mut s, "browser.show_hidden_at", down.clone());
+        assert_eq!(r["body"], "High", "the shown Cover is passed over: {r}");
+        assert!((r["point"][2].as_f64().unwrap_or_default() - 30.0).abs() < 1e-6, "{r}");
+        assert_eq!(s.visibility.hidden_bodies, ["Low"]);
+        assert_eq!(run(&mut s, "browser.show_hidden_at", down.clone())["body"], "Low");
+        assert!(s.visibility.hidden_bodies.is_empty());
+        let e = s.execute("browser.show_hidden_at", &down).unwrap_err().to_string();
+        assert!(e.contains("no body is hidden"), "{e}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.hidden_bodies, ["Low"], "one undo step a press");
+        // Off to the side, or behind the ray's start, nothing is shown.
+        let e = s.execute("browser.show_hidden_at", &json!({"origin": [50, 50, 100], "direction": [0, 0, -1]})).unwrap_err().to_string();
+        assert!(e.contains("no hidden body under this point"), "{e}");
+        assert!(s.execute("browser.show_hidden_at", &json!({"origin": [5, 5, 100], "direction": [0, 0, 1]})).is_err());
+        // Hostile rays are refused before anything changes.
+        for bad in [json!({"origin": [5, 5, 100], "direction": [0, 0, 0]}), json!({"origin": [5, 5], "direction": [0, 0, -1]}), json!({})] {
+            assert!(s.execute("browser.show_hidden_at", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(s.visibility.hidden_bodies, ["Low"]);
+    }
+
     /// #10017: a pasted placement's body is listed by its placed name (`KB (K:2)`), and Rename
     /// sends that name. It renames the body that placement shows, so both placements show the new
     /// name; a name that is neither a body's nor a placed copy's is still refused.
@@ -2325,7 +2719,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-17689-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("block.step");
-        std::fs::write(&path, include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")).unwrap();
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
         let mut s = Session::default();
         let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
         assert_eq!(r["created_bodies"], json!(["Bloco"]), "{r}");
@@ -2363,6 +2757,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn body_repair_covers_bad_gap_and_unlocks_boolean_join() {
+        let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")
+            .replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)")
+            .replace(
+                "#200=CARTESIAN_POINT('',(0.00000000000000000E0,0.00000000000000000E0,0.00000000000000000E0));",
+                "#200=CARTESIAN_POINT('',(4.00000000000000019E-4,0.00000000000000000E0,0.00000000000000000E0));",
+            )
+            .replace("2.00000000000000004E-3", "0.00000000000000000E0")
+            .replace("#320=EDGE_CURVE('',#220,#228,#300,.T.);", "#320=EDGE_CURVE('',#220,#221,#300,.T.);")
+            .replace("#403=ORIENTED_EDGE('',#332,.F.);", "")
+            .replace(",#403,", ",")
+            .replace("#403=ORIENTED_EDGE('',*,*,#332,.F.);", "")
+            .replace("#441=ORIENTED_EDGE('',*,*,#332,.T.);", "")
+            .replace(",#441,", ",");
+        let dir = std::env::temp_dir().join(format!("solidcraft-badgap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block_lifted.step");
+        std::fs::write(&path, step).unwrap();
+
+        let mut s = Session::default();
+        let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        assert_eq!(r["created_bodies"], json!(["Bloco"]), "{r}");
+        let id = r["feature"].as_u64().unwrap();
+        s.model.result(id).and_then(|f| f.import_report.clone()).expect("import check").settled().expect("check ends");
+        s.model.settle_import_checks();
+        let warning = s.model.result(id).unwrap().warning.clone().unwrap_or_default();
+        assert!(warning.contains("needs repair"), "{warning}");
+
+        let rep = run(&mut s, "body.repair", json!({"body": "Bloco"}));
+        let done = &rep["repair"];
+        assert!(done["gap_repaired"].as_str().is_some_and(|m| m.contains("fails 0 tests")), "{rep}");
+        assert_eq!((done["closed"].clone(), done["modelling"].clone()), (json!(true), json!(true)));
+
+        let joined =
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [18, 28, 8], "operation": "join", "targets": ["Bloco"]}));
+        assert!(joined.is_ok(), "boolean join should succeed after gap repair: {joined:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// In a window, a feature's result shows before SMLib's check of it ends
     /// ([`Session::set_background_checks`]). The join on the block (refused by the check, as in
     /// the test above) can show at once; a command that reads the model next reads it checked: the
@@ -2373,7 +2807,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-bg-checks-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("block.step");
-        std::fs::write(&path, include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")).unwrap();
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
         let mut s = Session::default();
         let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
         let id = r["feature"].as_u64().unwrap_or_else(|| panic!("{r}"));
@@ -2575,9 +3009,18 @@ mod tests {
         assert_eq!(hidden(&s).len(), 2, "undo brings the isolation back");
         assert!(s.visibility.before_isolate.is_some(), "and Unisolate with it");
         run(&mut s, "edit.redo", json!({}));
-        // With no Isolate in effect, Unisolate shows everything.
+        // With no Isolate in effect, Unisolate shows every body, and nothing else (#22707).
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Spare"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "browser.visibility", json!({"folder": "sketches", "visible": false}));
+        run(&mut s, "browser.visibility", json!({"folder": "origin", "visible": false}));
+        let (sketches, origin) = (s.visibility.hidden_sketches.clone(), s.visibility.hidden_origin.clone());
+        assert!(!sketches.is_empty() && !origin.is_empty());
         run(&mut s, "browser.visibility", json!({"visible": true, "unisolate": true}));
         assert!(hidden(&s).is_empty());
+        assert_eq!(s.visibility.hidden_sketches, sketches, "the hidden sketches stay hidden");
+        assert!(s.visibility.shown_sketches.is_empty(), "and none is marked shown");
+        assert_eq!(s.visibility.hidden_origin, origin, "the origin too");
         assert!(s.execute("browser.visibility", &json!({"visible": false, "unisolate": true})).is_err());
         assert!(s.execute("browser.visibility", &json!({"visible": true, "unisolate": true, "items": ["A"]})).is_err());
     }
@@ -4423,6 +4866,74 @@ mod tests {
         assert_eq!(s.visibility.hidden_folders, vec!["o:4/sketches".to_string()]);
     }
 
+    /// #26012: `contents` shows or hides a group, the groups inside it and every item in them, as
+    /// one undo step. Items outside the group keep their state.
+    #[test]
+    fn a_groups_contents_show_and_hide_together_in_one_step() {
+        let mut s = Session::default();
+        for (x, name) in [(0, "A"), (20, "B"), (40, "C")] {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+        }
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.point", json!({"point": [5, 5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let outer = run(&mut s, "browser.group", json!({"folder": "bodies", "items": ["A"]}))["group"].as_u64().unwrap();
+        let inner = run(&mut s, "browser.group", json!({"parent": outer, "items": ["B"], "component": 0}))["group"].as_u64().unwrap();
+        let (outer_key, inner_key) = (format!("c0/g{outer}"), format!("c0/g{inner}"));
+        let shown = |s: &Session| ["A", "B", "C"].map(|n| s.body_visible(n));
+        // A mixed group: A hidden itself, B behind its hidden inner group; C, outside, hidden too.
+        run(&mut s, "browser.visibility", json!({"items": ["A", "C"], "visible": false}));
+        run(&mut s, "browser.visibility", json!({"tree_folders": [inner_key.clone()], "visible": false}));
+        assert_eq!(shown(&s), [false, false, false]);
+
+        // Showing the contents shows A, B and the inner group; C stays hidden. One undo step.
+        let undo = s.undo.len();
+        let r = run(&mut s, "browser.visibility", json!({"tree_folders": [outer_key.clone()], "contents": true, "visible": true}));
+        assert_eq!(r["changed"], 4, "two groups and two bodies: {r}");
+        assert_eq!(shown(&s), [true, true, false]);
+        assert!(s.visibility.hidden_folders.is_empty(), "{:?}", s.visibility.hidden_folders);
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown(&s), [false, false, false], "one undo puts the mixed state back");
+        assert_eq!(s.visibility.hidden_folders, vec![inner_key.clone()]);
+        assert_eq!(s.visibility.hidden_bodies, ["A", "C"]);
+
+        // Hiding the contents hides the groups and their items; C keeps its own state.
+        run(&mut s, "browser.visibility", json!({"items": ["C"], "visible": true}));
+        run(&mut s, "browser.visibility", json!({"tree_folders": [outer_key.clone()], "contents": true, "visible": false}));
+        assert_eq!(shown(&s), [false, false, true]);
+        assert!(s.folder_hidden(&outer_key) && s.folder_hidden(&inner_key));
+        assert_eq!(s.visibility.hidden_bodies, ["A", "B"]);
+        // Showing the inner group's contents leaves the outer group hidden, so its bodies stay
+        // off screen.
+        run(&mut s, "browser.visibility", json!({"tree_folders": [inner_key.clone()], "contents": true, "visible": true}));
+        assert!(s.folder_hidden(&outer_key) && !s.folder_hidden(&inner_key));
+        assert_eq!(s.visibility.hidden_bodies, ["A"]);
+
+        // A group of sketches: its sketches are hidden and shown by id.
+        let sketches = run(&mut s, "browser.group", json!({"folder": "sketches", "items": [sketch.to_string()]}))["group"].as_u64().unwrap();
+        let sketches_key = format!("c0/g{sketches}");
+        run(&mut s, "browser.visibility", json!({"tree_folders": [sketches_key.clone()], "contents": true, "visible": false}));
+        assert!(s.visibility.hidden_sketches.contains(&sketch) && s.folder_hidden(&sketches_key));
+        run(&mut s, "browser.visibility", json!({"tree_folders": [sketches_key.clone()], "contents": true, "visible": true}));
+        assert!(!s.visibility.hidden_sketches.contains(&sketch) && !s.folder_hidden(&sketches_key));
+
+        // Hostile input is refused, and nothing changes.
+        let before = s.visibility.clone();
+        for p in [
+            json!({"tree_folders": ["c0/bodies"], "contents": true, "visible": false}),
+            json!({"tree_folders": ["c0/g999999"], "contents": true, "visible": false}),
+            json!({"tree_folders": [outer_key.clone(), "c0/bodies"], "contents": true, "visible": false}),
+            json!({"items": ["A"], "contents": true, "visible": false}),
+            json!({"folder": "bodies", "contents": true, "visible": false}),
+            json!({"contents": true, "visible": false}),
+            json!({"tree_folders": [outer_key.clone()], "contents": "yes", "visible": false}),
+        ] {
+            assert!(s.execute("browser.visibility", &p).is_err(), "{p}");
+        }
+        assert_eq!(s.visibility, before);
+    }
+
     fn strs(v: &Value, k: &str) -> Vec<String> {
         v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
     }
@@ -4730,5 +5241,542 @@ mod tests {
         let too_long = "中".repeat(257);
         let error = s.execute("browser.order", &json!({"folder": "bodies", "order": [too_long]})).unwrap_err().to_string();
         assert!(error.contains("bad keys"), "{error}");
+    }
+
+    /// The body of K's second placement.
+    const COPY: &str = "KB (Outer:1/K:2)";
+
+    /// A component K placed twice in a component Outer (its body is `KB` and [`COPY`]), and a root
+    /// body `Root`: the session and the two placements' paths.
+    fn placed_twice() -> (Session, Vec<u64>, Vec<u64>) {
+        let mut s = Session::default();
+        let outer = run(&mut s, "component.create", json!({"name": "Outer"}));
+        let made = run(&mut s, "component.create", json!({"name": "K", "parent": outer["component"]}));
+        run(&mut s, "solid.box", json!({"body_name": "KB", "length": 10, "width": 10, "height": 10}));
+        let first = made["occurrence"].as_u64().unwrap();
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [30, 0, 0]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "solid.box", json!({"body_name": "Root", "length": 5, "width": 5, "height": 5, "corner": [0, 40, 0]}));
+        let outer = outer["occurrence"].as_u64().unwrap();
+        assert!(
+            s.world_state().unwrap().body(COPY).is_some(),
+            "{:?}",
+            s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>()
+        );
+        (s, vec![outer, first], vec![outer, second])
+    }
+
+    fn opacities(s: &Session) -> Vec<(String, f64)> {
+        s.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), (s.display_opacity(&b.name) * 1e6).round() / 1e6)).collect()
+    }
+
+    fn opacity_of(s: &Session, name: &str) -> f64 {
+        opacities(s).into_iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no body {name}")).1
+    }
+
+    fn reopen(s: &Session) -> Session {
+        let saved = crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).into_owned();
+        let doc = solidcraft_doc::Document::from_json(&saved.to_json()).unwrap();
+        Session::opened(doc, None)
+    }
+
+    /// A body's percentage, its placement's and the one above multiply; a copy has its own; 100
+    /// takes each away again and leaves the design as it was saved before.
+    #[test]
+    fn display_opacity_multiplies_down_the_placements_and_100_leaves_no_trace() {
+        let (mut s, first, second) = placed_twice();
+        let saved = crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).to_json();
+        assert!(opacities(&s).iter().all(|(_, o)| *o == 1.0));
+        run(&mut s, "browser.opacity", json!({"percent": 50, "paths": [[first[0]]]}));
+        run(&mut s, "browser.opacity", json!({"percent": 50, "paths": [first]}));
+        run(&mut s, "browser.opacity", json!({"percent": 50, "bodies": ["KB"]}));
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [0.125, 0.5, 1.0]);
+        let reply = run(&mut s, "browser.opacity", json!({"percent": 20, "bodies": [COPY, "Root"], "paths": [second]}));
+        assert_eq!((reply["percent"].clone(), reply["changed"].clone()), (json!(20), json!(3)), "{reply}");
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [0.125, 0.02, 0.2]);
+        // Nothing is hidden, and no appearance is made.
+        assert!(s.body_visible("KB") && s.doc.appearances.is_empty());
+        run(&mut s, "browser.opacity", json!({"percent": 100, "bodies": ["KB", COPY, "Root"], "paths": [[first[0]], first, second]}));
+        assert!(opacities(&s).iter().all(|(_, o)| *o == 1.0) && s.visibility.is_empty());
+        assert_eq!(crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).to_json(), saved);
+    }
+
+    /// Saved with the design, one undo step each, an unsaved change, and no step when nothing changes.
+    #[test]
+    fn display_opacity_is_saved_and_undone_like_show_hide() {
+        let (mut s, first, _) = placed_twice();
+        let (steps, features, revision) = (s.undo.len(), s.doc.features.len(), s.doc.clone());
+        run(&mut s, "browser.opacity", json!({"percent": 30, "paths": [first]}));
+        run(&mut s, "browser.opacity", json!({"percent": 0, "bodies": ["Root"]}));
+        assert!(s.is_dirty() && std::sync::Arc::ptr_eq(&s.doc, &revision), "the design itself is untouched");
+        assert_eq!((s.undo.len(), s.doc.features.len()), (steps + 2, features));
+        run(&mut s, "browser.opacity", json!({"percent": 0, "bodies": ["Root"]}));
+        assert_eq!(s.undo.len(), steps + 2, "the state it has is no step");
+        let opened = reopen(&s);
+        assert_eq!(opened.visibility, s.visibility);
+        assert_eq!([opacity_of(&opened, "KB"), opacity_of(&opened, COPY), opacity_of(&opened, "Root")], [0.3, 1.0, 0.0]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, "Root")], [0.3, 1.0]);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.opacity.is_empty());
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, "Root")], [0.3, 0.0]);
+        // Show All is about what is hidden.
+        run(&mut s, "browser.visibility", json!({"folder": "all", "visible": true}));
+        assert_eq!(opacity_of(&s, "Root"), 0.0);
+    }
+
+    #[test]
+    fn display_opacity_refuses_what_is_not_a_percentage_of_something() {
+        let (mut s, first, _) = placed_twice();
+        let many: Vec<String> = (0..10_001).map(|i| i.to_string()).collect();
+        let deep: Vec<u64> = (0..65).collect();
+        for p in [
+            json!({}),
+            json!({"percent": 50}),
+            json!({"bodies": ["Root"]}),
+            json!({"percent": 101, "bodies": ["Root"]}),
+            json!({"percent": -1, "bodies": ["Root"]}),
+            json!({"percent": 1.5, "bodies": ["Root"]}),
+            json!({"percent": "50", "bodies": ["Root"]}),
+            json!({"percent": null, "bodies": ["Root"]}),
+            json!({"percent": 50, "bodies": "Root"}),
+            json!({"percent": 50, "bodies": []}),
+            json!({"percent": 50, "bodies": ["Root", "Nope"]}),
+            json!({"percent": 50, "bodies": ["Root", 3]}),
+            json!({"percent": 50, "bodies": many}),
+            json!({"percent": 50, "bodies": ["Root"], "paths": [[]]}),
+            json!({"percent": 50, "bodies": ["Root"], "paths": [[999_999]]}),
+            json!({"percent": 50, "paths": [deep]}),
+            json!({"percent": 50, "paths": [first, ["x"]]}),
+        ] {
+            let steps = s.undo.len();
+            assert!(s.execute("browser.opacity", &p).is_err(), "{}", p.to_string().chars().take(80).collect::<String>());
+            assert!(s.visibility.opacity.is_empty() && s.undo.len() == steps);
+        }
+    }
+
+    /// The percentage stays on the body or placement through renames, a move to another parent
+    /// and undo, and goes with a deleted placement.
+    #[test]
+    fn display_opacity_follows_renames_moves_and_deletes() {
+        let (mut s, first, second) = placed_twice();
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": [COPY]}));
+        run(&mut s, "browser.opacity", json!({"percent": 60, "bodies": ["Root"], "paths": [first]}));
+        run(&mut s, "body.rename", json!({"body": "Root", "name": "Base"}));
+        run(&mut s, "body.rename", json!({"body": "KB", "name": "Lid"}));
+        assert_eq!(
+            [opacity_of(&s, "Lid"), opacity_of(&s, "Lid (Outer:1/K:2)"), opacity_of(&s, "Base")],
+            [0.6, 0.3, 0.6],
+            "{:?}",
+            s.visibility.opacity
+        );
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [0.6, 0.3, 0.6]);
+        // Out of Outer: the placement's path is new, its percentage is not.
+        run(&mut s, "occurrence.reparent", json!({"occurrence": first[1], "parent": 0}));
+        assert_eq!(s.visibility.opacity.placement(&first[1..]), 60, "{:?}", s.visibility.opacity);
+        assert_eq!(s.visibility.opacity.placement(&first), 100);
+        run(&mut s, "browser.opacity", json!({"percent": 10, "paths": [second]}));
+        run(&mut s, "selection.delete", json!({"occurrences": [second[1]]}));
+        assert_eq!(s.visibility.opacity.placement(&second), 100, "a deleted placement leaves nothing: {:?}", s.visibility.opacity);
+    }
+
+    /// Set while a feature is computed on a copy, the percentage is the one the view has, and the
+    /// computed step's undo keeps it.
+    #[test]
+    fn display_opacity_set_during_a_computation_is_kept() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
+        let mut scratch = s.scratch();
+        run(&mut scratch, "solid.box", json!({"body_name": "Other", "length": 5, "width": 5, "height": 5, "corner": [20, 0, 0]}));
+        run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": ["Block"]}));
+        s.accept_computed(scratch).unwrap();
+        assert_eq!([opacity_of(&s, "Block"), opacity_of(&s, "Other")], [0.4, 1.0]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(opacity_of(&s, "Block"), 0.4);
+    }
+
+    /// Each computed step's undo keeps the percentages set meanwhile, beside what the
+    /// computation's earlier steps set, as it keeps what was hidden meanwhile (#22153).
+    #[test]
+    fn display_opacity_set_meanwhile_survives_undoing_a_computations_later_step() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
+        run(&mut s, "solid.box", json!({"body_name": "Side", "length": 5, "width": 5, "height": 5, "corner": [0, 20, 0]}));
+        let mut scratch = s.scratch();
+        run(&mut scratch, "browser.opacity", json!({"percent": 30, "bodies": ["Block"]}));
+        run(&mut scratch, "solid.box", json!({"body_name": "Other", "length": 5, "width": 5, "height": 5, "corner": [20, 0, 0]}));
+        run(&mut s, "browser.opacity", json!({"percent": 60, "bodies": ["Side"]}));
+        s.accept_computed(scratch).unwrap();
+        assert_eq!([opacity_of(&s, "Block"), opacity_of(&s, "Side"), opacity_of(&s, "Other")], [0.3, 0.6, 1.0]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!([opacity_of(&s, "Block"), opacity_of(&s, "Side")], [0.3, 0.6], "{:?}", s.visibility.opacity);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!([opacity_of(&s, "Block"), opacity_of(&s, "Side")], [1.0, 0.6], "{:?}", s.visibility.opacity);
+    }
+
+    /// A copy's own changes of it are adopted with the copy (a plugin's run): what the copy set, in
+    /// the names its own renames gave, and the placements it moved. What it left alone keeps the
+    /// percentage set meanwhile.
+    #[test]
+    fn display_opacity_a_computation_sets_is_adopted_with_it() {
+        let (mut s, first, second) = placed_twice();
+        run(&mut s, "browser.opacity", json!({"percent": 80, "bodies": ["Root"], "paths": [first, second]}));
+        let mut scratch = s.scratch();
+        run(&mut scratch, "body.rename", json!({"body": "Root", "name": "Base"}));
+        run(&mut scratch, "browser.opacity", json!({"percent": 30, "bodies": ["KB"]}));
+        run(&mut scratch, "browser.opacity", json!({"percent": 100, "paths": [second]}));
+        run(&mut s, "browser.opacity", json!({"percent": 60, "bodies": ["Root"]}));
+        s.accept_computed(scratch).unwrap();
+        let set = s.visibility.opacity.clone();
+        assert_eq!((set.body("Base"), set.body("Root"), set.body("KB")), (60, 100, 30), "{set:?}");
+        assert_eq!((set.placement(&first), set.placement(&second)), (80, 100), "{set:?}");
+        // A placement the copy moved.
+        let mut scratch = s.scratch();
+        run(&mut scratch, "occurrence.reparent", json!({"occurrence": first[1], "parent": 0}));
+        s.accept_computed(scratch).unwrap();
+        assert_eq!(s.visibility.opacity.placement(&first[1..]), 80, "{:?}", s.visibility.opacity);
+        // A copy that touches none of it changes none of it.
+        let before = s.visibility.opacity.clone();
+        let mut scratch = s.scratch();
+        run(&mut scratch, "solid.box", json!({"body_name": "More", "length": 1, "width": 1, "height": 1, "corner": [90, 0, 0]}));
+        s.accept_computed(scratch).unwrap();
+        assert_eq!(s.visibility.opacity.bodies(), before.bodies());
+    }
+
+    /// A body in a moved placement can be told apart from its copies by another name there: its
+    /// percentage follows it, and the copy that stays keeps its own.
+    #[test]
+    fn display_opacity_of_a_body_follows_its_placements_move() {
+        let (mut s, first, second) = placed_twice();
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": [COPY]}));
+        run(&mut s, "browser.opacity", json!({"percent": 70, "bodies": ["KB"]}));
+        run(&mut s, "occurrence.reparent", json!({"occurrence": second[1], "parent": 0}));
+        let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert!(!names.iter().any(|n| n == COPY), "the move changes its name: {names:?}");
+        let of = |s: &Session, path: &[u64]| {
+            let world = s.occurrence_bodies(path, true).unwrap();
+            assert_eq!(world.len(), 1, "{world:?}");
+            s.display_opacity(&world[0])
+        };
+        assert_eq!((of(&s, &first), of(&s, &second[1..])), (0.7, 0.3), "{:?} {names:?}", s.visibility.opacity);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((of(&s, &first), of(&s, &second)), (0.7, 0.3), "{:?}", s.visibility.opacity);
+    }
+
+    /// Renders, exports and modelling do not see it: their scenes and files are the same, and a
+    /// cut still cuts a body at 0%.
+    #[test]
+    fn display_opacity_stays_out_of_renders_exports_and_modelling() {
+        let (mut s, first, _) = placed_twice();
+        run(&mut s, "appearance.assign", json!({"bodies": ["Root"], "color": "#3366cc", "opacity": 0.4}));
+        let dir = std::env::temp_dir().join(format!("sc-display-opacity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outputs = |s: &mut Session| {
+            let scene = crate::product_scene::extract(s).unwrap();
+            let render: Vec<_> = scene.meshes.iter().map(|m| (m.name.clone(), m.color, m.opacity.to_bits(), m.mesh.positions.len())).collect();
+            let painted: Vec<_> = {
+                let world = s.world_state().unwrap();
+                s.doc.painted(&world).bodies.iter().map(|b| format!("{:?}", b.body.paint())).collect()
+            };
+            let files: Vec<Vec<u8>> = ["glb", "stl", "obj", "3mf", "step"]
+                .iter()
+                .map(|ext| {
+                    let path = dir.join(format!("part.{ext}"));
+                    run(s, "file.export", json!({"path": path.to_string_lossy()}));
+                    std::fs::read(&path).unwrap()
+                })
+                .collect();
+            (render, painted, files)
+        };
+        let before = outputs(&mut s);
+        assert!(before.2 == outputs(&mut s).2, "an unchanged design exports the same bytes");
+        for percent in [50, 0] {
+            run(&mut s, "browser.opacity", json!({"percent": percent, "bodies": ["Root"], "paths": [first]}));
+            let after = outputs(&mut s);
+            assert!(before.0 == after.0 && before.1 == after.1, "{percent}%: {:?} {:?}", before.0, after.0);
+            for (i, (a, b)) in before.2.iter().zip(&after.2).enumerate() {
+                assert!(a == b, "{percent}%: export {i} differs");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Root"]}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume(&mut s) - 125.0).abs() < 1e-6);
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 1, "corner": [0, 40, 0], "operation": "cut"}));
+        assert!((volume(&mut s) - 100.0).abs() < 1e-6, "a body at 0% is cut as any shown body");
+    }
+
+    /// The picture of the view fades the body and its edges, times its appearance's opacity, and
+    /// leaves out a body at 0%; a pick goes through that one.
+    #[test]
+    fn display_opacity_is_in_the_picture_of_the_view() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
+        let cam = solidcraft_viewport::Camera::default();
+        let drawn = |s: &Session| {
+            let scene = crate::view::scene(s, &cam).unwrap();
+            let body: Vec<_> = scene.meshes.iter().map(|m| (m.glass(), (m.alpha() * 1000.0).round() / 1000.0)).collect();
+            let edge = scene.lines.iter().filter(|l| l.width == 1.2).map(|l| l.alpha).fold(0.0f32, f32::max);
+            (body, (edge * 1000.0).round() / 1000.0)
+        };
+        assert_eq!(drawn(&s), (vec![(false, 1.0)], 1.0));
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": ["Block"]}));
+        assert_eq!(drawn(&s), (vec![(true, 0.3)], 0.3));
+        run(&mut s, "browser.opacity", json!({"percent": 1, "bodies": ["Block"]}));
+        assert_eq!(drawn(&s), (vec![(true, 0.01)], 0.01), "as faint as asked, below what is left of a clear appearance");
+        run(&mut s, "appearance.assign", json!({"bodies": ["Block"], "color": "#3366cc", "opacity": 0.5}));
+        run(&mut s, "browser.opacity", json!({"percent": 50, "bodies": ["Block"]}));
+        assert_eq!(drawn(&s), (vec![(true, 0.25)], 0.5));
+        let hit = |s: &mut Session| run(s, "view.pick", json!({"rays": [{"origin": [5, 5, 100], "dir": [0, 0, -1]}]}))["hits"][0]["body"].clone();
+        assert_eq!(hit(&mut s), json!("Block"));
+        run(&mut s, "browser.opacity", json!({"percent": 0, "bodies": ["Block"]}));
+        assert_eq!(drawn(&s).0, vec![]);
+        assert_eq!(hit(&mut s), Value::Null);
+        run(&mut s, "inspect.isocurve", json!({"faces": [[5, 5, 10]], "count": 3}));
+        assert!(s.isocurve_lines(solidcraft_doc::display_quality::current()).is_empty(), "nor are its isocurves");
+        run(&mut s, "browser.opacity", json!({"percent": 100, "bodies": ["Block"]}));
+        assert!(!s.isocurve_lines(solidcraft_doc::display_quality::current()).is_empty());
+        assert_eq!(drawn(&s), (vec![(true, 0.5)], 1.0), "the appearance is as it was");
+        // Selected, a body is drawn solid but for its display opacity.
+        run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "Block"}]}));
+        assert_eq!(drawn(&s), (vec![(false, 1.0)], 1.0));
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": ["Block"]}));
+        assert_eq!(drawn(&s), (vec![(true, 0.3)], 0.3));
+    }
+
+    /// #6455: the axes navigator's Set as Front / Top gives the design its own FRONT and TOP. The
+    /// viewport turns to that face, the standard views follow, it is an undo step and it is saved.
+    #[test]
+    fn set_as_front_and_top_give_the_design_its_own_orientation() {
+        use solidcraft_viewport::vec::Vec3Ops;
+        use solidcraft_viewport::{Camera, StandardView};
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        // Looking from the right (+X), a little from above: that face becomes FRONT.
+        let mut cam = Camera::default();
+        cam.set_view(StandardView::Right);
+        cam.pitch = 0.2;
+        let r = run(&mut s, "view.frame", json!({"set": "front", "camera": cam}));
+        assert_eq!((r["front"].clone(), r["top"].clone()), (json!([1.0, 0.0, 0.0]), json!([0.0, 0.0, 1.0])));
+        let f = s.doc.view_frame.expect("the design has its own frame");
+        let viewed = s.camera.expect("the viewport turns to the new front");
+        assert!(viewed.back().dist(f.front()) < 1e-9);
+        // The standard views follow it.
+        run(&mut s, "view.apply", json!({"view": "front"}));
+        assert!(s.camera.unwrap().back().dist(solidcore_record::Vec3::X) < 1e-9);
+        // Saved with the design.
+        let text = s.doc.to_json();
+        assert_eq!(solidcraft_doc::format::read(&text).unwrap().view_frame, Some(f));
+        // Set as Top from the front view: the displaced FRONT goes to the face nearest the screen's up.
+        // (Its own design, with no frame yet: a camera is read in the design's frame.)
+        let mut fresh = Session::default();
+        run(&mut fresh, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let mut front_view = Camera::default();
+        front_view.set_view(StandardView::Front);
+        let r = run(&mut fresh, "view.frame", json!({"set": "top", "camera": front_view}));
+        assert_eq!((r["top"].clone(), r["front"].clone()), (json!([0.0, -1.0, 0.0]), json!([0.0, 0.0, 1.0])));
+        // Set as Top from the top view of the new frame keeps FRONT.
+        let mut top = Camera { frame: Some(f), ..Camera::default() };
+        top.set_view(StandardView::Top);
+        run(&mut s, "view.frame", json!({"set": "top", "camera": top}));
+        assert_eq!(s.doc.view_frame, Some(f));
+        // An undo step; Reset goes back to the preference's.
+        run(&mut s, "view.frame", json!({"reset": true}));
+        assert_eq!(s.doc.view_frame, None);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.view_frame, Some(f));
+        for bad in [json!({}), json!({"set": "left", "camera": cam}), json!({"set": "front"}), json!({"set": "top", "camera": cam, "reset": true})] {
+            assert!(s.execute("view.frame", &bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A saved frame that is not two exact principal axes at right angles reads as no frame.
+    #[test]
+    fn a_bad_saved_frame_reads_as_none() {
+        use solidcraft_viewport::{Camera, StandardView};
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let mut cam = Camera::default();
+        cam.set_view(StandardView::Right);
+        run(&mut s, "view.frame", json!({"set": "front", "camera": cam}));
+        let text = s.doc.to_json();
+        assert!(solidcraft_doc::format::read(&text).unwrap().view_frame.is_some());
+        let mut saved: Value = serde_json::from_str(&text).unwrap();
+        for bad in [
+            json!({"front": [1.0, 0.0, 0.0], "top": [1.0, 0.0, 0.0]}),
+            json!({"front": [0.9, 0.1, 0.0], "top": [0.0, 0.0, 1.0]}),
+            json!("front"),
+            json!({"front": [1.0, 0.0, 0.0]}),
+            json!({"top": [0.0, 0.0, 1.0], "front": 3}),
+        ] {
+            saved["view_frame"] = bad.clone();
+            let read = solidcraft_doc::format::read(&saved.to_string()).unwrap();
+            assert_eq!(read.view_frame, None, "{bad}");
+        }
+    }
+
+    /// A view applied in a design with its own frame keeps that frame, so the navigator does not
+    /// turn the design back to the up axis preference.
+    #[test]
+    fn applying_a_view_keeps_the_design_frame() {
+        use solidcraft_viewport::{Camera, StandardView};
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let mut cam = Camera::default();
+        cam.set_view(StandardView::Right);
+        run(&mut s, "view.frame", json!({"set": "front", "camera": cam}));
+        let frame = s.doc.view_frame.expect("the design has its own frame");
+        run(&mut s, "view.apply", json!({"camera": {"target": [0, 0, 0], "yaw": 1, "pitch": 0.2, "distance": 80, "fov": 0.5}}));
+        assert_eq!(s.camera.expect("the view is applied").frame, Some(frame));
+        run(&mut s, "view.apply", json!({"view": "front"}));
+        assert_eq!(s.camera.expect("the standard view is applied").frame, Some(frame));
+    }
+
+    /// Midway between two faces (the Home view is one) Set as is refused, saying why.
+    #[test]
+    fn set_as_refuses_a_view_midway_between_two_faces() {
+        use solidcraft_viewport::Camera;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let err = s.execute("view.frame", &json!({"set": "top", "camera": Camera::default()})).unwrap_err().to_string();
+        assert!(err.contains("midway"), "{err}");
+        assert_eq!(s.doc.view_frame, None);
+    }
+
+    /// A camera given without a frame is read in the design's own frame, so Set as Top from its top
+    /// view keeps the design's FRONT.
+    #[test]
+    fn view_frame_reads_a_camera_in_the_design_frame() {
+        use solidcraft_viewport::{Camera, StandardView};
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let mut cam = Camera::default();
+        cam.set_view(StandardView::Right);
+        cam.pitch = 0.2;
+        run(&mut s, "view.frame", json!({"set": "front", "camera": cam}));
+        let f = s.doc.view_frame.expect("the design has its own frame");
+        let mut top = Camera::default();
+        top.set_view(StandardView::Top);
+        let r = run(&mut s, "view.frame", json!({"set": "top", "camera": top}));
+        assert_eq!(
+            (r["front"].clone(), r["top"].clone()),
+            (json!([f.front().x, f.front().y, f.front().z]), json!([f.top().x, f.top().y, f.top().z]))
+        );
+        assert_eq!(s.doc.view_frame, Some(f));
+    }
+
+    /// A named view keeps the look it was saved with: applied after Set as Front from another view,
+    /// and after a `view.frame` reset, it still looks where it did.
+    #[test]
+    fn a_named_view_keeps_its_look_under_a_frame() {
+        use solidcraft_viewport::vec::Vec3Ops;
+        use solidcraft_viewport::{Camera, StandardView};
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let mut look = Camera::default();
+        look.set_view(StandardView::Right);
+        run(&mut s, "view.save", json!({"name": "Looking east", "camera": look}));
+        let mut from_right = Camera::default();
+        from_right.set_view(StandardView::Right);
+        from_right.pitch = 0.2;
+        run(&mut s, "view.frame", json!({"set": "front", "camera": from_right}));
+        run(&mut s, "view.apply", json!({"view": "Looking east"}));
+        let east = solidcore_record::Vec3::X;
+        assert!(s.camera.expect("the view is applied").back().dist(east) < 1e-9);
+        run(&mut s, "view.frame", json!({"reset": true}));
+        run(&mut s, "view.apply", json!({"view": "Looking east"}));
+        assert!(s.camera.expect("the view is applied").back().dist(east) < 1e-9);
+    }
+
+    /// `"frame": null` means the design's current frame, as a missing key does (view.apply).
+    #[test]
+    fn a_null_frame_applies_as_the_design_frame() {
+        use solidcraft_viewport::{Camera, StandardView};
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let mut cam = Camera::default();
+        cam.set_view(StandardView::Right);
+        cam.pitch = 0.2;
+        run(&mut s, "view.frame", json!({"set": "front", "camera": cam}));
+        let f = s.doc.view_frame.expect("the design has its own frame");
+        let angles = json!({"target": [0, 0, 0], "yaw": 1, "pitch": 0.2, "distance": 80, "fov": 0.5});
+        let mut with_null = angles.clone();
+        with_null["frame"] = Value::Null;
+        run(&mut s, "view.apply", json!({"camera": with_null}));
+        let null_view = s.camera.expect("the view is applied");
+        run(&mut s, "view.apply", json!({"camera": angles}));
+        let missing_view = s.camera.expect("the view is applied");
+        assert_eq!(null_view, missing_view);
+        assert_eq!(null_view.frame, Some(f));
+        assert_eq!(null_view.yaw, 1.0);
+    }
+
+    /// "Certify geometry" is saved with the design when on, and is off for a new design and for
+    /// one saved before the setting (no field); the command is one undo step.
+    #[test]
+    fn certify_geometry_is_saved_with_the_design_and_older_designs_read_off() {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry, "a new design: off");
+        let off = crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).to_json();
+        assert!(!off.contains("certify_geometry"), "off is not written, as a design before the setting");
+        assert!(!reopen(&s).doc.certify_geometry, "a design without the field reads off");
+        assert_eq!(run(&mut s, "document.certify_geometry", json!({"on": true}))["on"], json!(true));
+        assert!(reopen(&s).doc.certify_geometry, "on is saved and read back");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(!s.doc.certify_geometry, "one undo step");
+        assert!(s.execute("document.certify_geometry", &json!({"on": "yes"})).is_err());
+    }
+
+    /// The round of a spline-sided extrusion (no exact class: a blend by its definition). Built
+    /// where the design's setting is followed (as the app does) with the setting off, its faces
+    /// are marked uncertified, the STEP export writes them as built, a check on request proves
+    /// them, and with the setting on nothing is marked. Built where nobody asked to follow designs
+    /// (tests, the kernel rig), the design certifies whatever its setting says.
+    #[test]
+    fn certify_geometry_off_marks_the_rounds_and_a_check_proves_them() {
+        let script = [
+            ("sketch.create", json!({"plane": "XY"})),
+            ("sketch.line", json!({"points": [[0, 0], [60, 0]]})),
+            ("sketch.line", json!({"points": [[60, 0], [60, 20]]})),
+            ("sketch.spline.fit_point", json!({"points": [[60, 20], [45, 30], [30, 20], [15, 10], [0, 20]]})),
+            ("sketch.line", json!({"points": [[0, 20], [0, 0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 20, "body_name": "S"})),
+            ("solid.fillet", json!({"edges": [[30, 20, 20]], "radius": 2})),
+        ];
+        let build = |s: &mut Session| {
+            for (c, p) in &script {
+                run(s, c, p.clone());
+            }
+        };
+        let marked = |s: &Session| s.model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum::<usize>();
+        let mut certified = Session::default();
+        build(&mut certified);
+        assert_eq!(marked(&certified), 0, "nobody asked to follow designs: every proof");
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut off = Session::default();
+            build(&mut off);
+            assert!(marked(&off) > 0, "built off, the round is marked");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rounded.step");
+            let r = run(&mut off, "file.export", json!({"path": path.to_string_lossy()}));
+            assert!(path.is_file(), "{r}");
+            // Checking the bodies on request proves them first, and says what that gave.
+            let checked = run(&mut off, "diagnostics.validation", json!({"prove": true}));
+            let p = &checked["proved"];
+            assert_eq!(p["bodies"], json!(1), "{checked}");
+            let looked = ["proved", "checked", "unchecked"].iter().map(|k| p[k].as_u64().unwrap()).sum::<u64>();
+            assert_eq!(looked as usize, marked(&off), "each unchecked face is proved or reported: {checked}");
+            let mut on = Session::default();
+            run(&mut on, "document.certify_geometry", json!({"on": true}));
+            build(&mut on);
+            assert_eq!(marked(&on), 0, "built on, nothing is marked");
+            let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            let (a, b) = (volume(&mut off), volume(&mut on));
+            assert!((a - b).abs() < 1e-6 * a, "the same round either way: {a} vs {b}");
+        });
     }
 }

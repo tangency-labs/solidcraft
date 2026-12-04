@@ -2,9 +2,10 @@
 //! status, removing members and whole links, hiding, freezing, pending moves, repair and linked
 //! design files.
 
+use super::Vec2;
 use crate::Session;
-use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{CurveKind, LinkGeom, Sketch};
 
@@ -887,4 +888,494 @@ fn partial_projection_delete_defaults_to_break_and_explicit_preservation_survive
             assert_link(&reopened, true);
         }
     }
+}
+
+/// The radius of the round curve of `link` in `sk`.
+fn hole_radius(sk: &Sketch, link: &str) -> Option<f64> {
+    sk.link_curves(link).into_iter().find_map(|c| match sk.curves[c].kind {
+        CurveKind::Circle { r, .. } => Some(r),
+        _ => None,
+    })
+}
+
+/// [`parametric_plate`] with a hole whose radius is the parameter `r` (5 mm), resized to 6 mm
+/// while the sketch is finished, so the curves the sketch stores are out of date (#24125). The
+/// sketch is open again. Returns (session, sketch, face link, the hole's curves).
+///
+/// Not frozen, `sketch.delete` reads the projection again on its copy of the sketch before it
+/// looks at the curves, so the hole is already 6 mm there: the tests on it are guards of the whole
+/// command, which the delete by names does not change. Frozen, the link is not read again, and the
+/// curves stay the 5 mm ones against the 6 mm source edges `link_pieces` reads: the out-of-date
+/// case the names are for.
+fn plate_with_a_hole_resized_behind_the_sketch(frozen: bool) -> (Session, u64, String, Vec<String>) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"w","expression":"40 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"r","expression":"5 mm"}));
+    let a1 = run(&mut s, "component.create", json!({"name":"A"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":"w","width":40,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius":"r","height":10,"base":[20,20,0],"operation":"cut","targets":["Plate"]}));
+    let a2 = run(&mut s, "occurrence.copy", json!({"occurrence":a1}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence":a2,"translate":[100,0,0]}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.create", json!({"name":"B"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","name":"Receiver"}))["sketch"].as_u64().unwrap();
+    let face = top_face_of_second(&mut s, a2);
+    let hole: Vec<String> = rounds(&s, sketch, &face).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(hole.len(), 1, "the hole comes as one circle");
+    if frozen {
+        run(&mut s, "sketch.freeze_link", json!({"link":face}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name":"r","expression":"6 mm"}));
+    let stored = hole_radius(s.doc.sketch(sketch).unwrap(), &face).unwrap();
+    let shown = {
+        let st = s.model.state();
+        hole_radius(&st.sketch(sketch).unwrap().sketch, &face).unwrap()
+    };
+    let want = if frozen { 5.0 } else { 6.0 };
+    assert!((stored - want).abs() < 1e-6, "premise: the stored hole is {want}: {stored}");
+    assert!((shown - want).abs() < 1e-6, "premise: the model's hole is {want}: {shown}");
+    run(&mut s, "sketch.edit", json!({"sketch":sketch}));
+    (s, sketch, face, hole)
+}
+
+/// A regression guard for #24125 through the whole command: the hole's source was resized behind
+/// the sketch. The projection is read again on the sketch before the delete (so this passes without
+/// the delete by names too: the frozen test below is the one that needs it), and the link stays,
+/// the hole is kept out by its family, the rest follows the source and the hole does not come back.
+#[test]
+fn a_resized_hole_is_deleted_and_the_link_stays() {
+    let (mut s, sketch, face, hole) = plate_with_a_hole_resized_behind_the_sketch(false);
+    let outer: Vec<String> = link_lines(&s, sketch, &face, true).into_iter().map(|(id, ..)| id).collect();
+    let r = run(&mut s, "sketch.delete", json!({"preserve_projection_link":true,"entities":hole}));
+    assert_eq!(broken_because(&r, &face), "", "{r}");
+    assert!(r.get("broken_links").is_none(), "{r}");
+    {
+        let sk = s.doc.sketch(sketch).unwrap();
+        let link = sk.link(&face).expect("the projection is still linked, under its own id");
+        assert!(!link.lost);
+        assert_eq!(link.omit_edges.len(), 1, "the hole's family is kept out: {:?}", link.omit_edges);
+        let mut kept: Vec<String> = sk.link_curves(&face).iter().map(|c| sk.curves[*c].id.clone()).collect();
+        kept.sort();
+        let mut want = outer.clone();
+        want.sort();
+        assert_eq!(kept, want, "the four outer edges still belong to it");
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name":"w","expression":"400 mm"}));
+    let r = run(&mut s, "sketch.update_references", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!s.model.state().sketch(sketch).unwrap().sketch.link(&face).unwrap().lost);
+    assert!(rounds(&s, sketch, &face).is_empty(), "the deleted hole does not come back");
+    let lines = link_lines(&s, sketch, &face, false);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(on_x(&lines, 500.0).is_some(), "the right edge follows the width: {lines:?}");
+}
+
+/// The same delete as a dry run (`selection.delete`) changes nothing and the delete itself then
+/// keeps the link, as above (a guard of the command, like it).
+#[test]
+fn a_dry_run_of_that_delete_changes_nothing_and_the_delete_keeps_the_link() {
+    let (mut s, sketch, face, hole) = plate_with_a_hole_resized_behind_the_sketch(false);
+    let items: Vec<Value> = hole.iter().map(|id| json!({"type":"sketch_curve","id":id})).collect();
+    let before = s.doc.to_json();
+    run(&mut s, "selection.delete", json!({"items":items,"preserve_projection_link":true,"dry_run":true}));
+    assert_eq!(s.doc.to_json(), before, "a dry run keeps the geometry and the link");
+    run(&mut s, "selection.delete", json!({"items":items,"preserve_projection_link":true}));
+    let sk = s.doc.sketch(sketch).unwrap();
+    let link = sk.link(&face).expect("still linked");
+    assert_eq!(link.omit_edges.len(), 1);
+    assert_eq!(sk.link_curves(&face).len(), 4);
+}
+
+/// #24125 end to end: a frozen link is not read again, so its hole stays the 5 mm one while the
+/// source edge, read by `link_pieces`, is 6 mm: no live edge is found under the curve by place. The
+/// curve is told by the name of its source edge: the link stays (same id, still frozen), the hole is
+/// kept out by its family, the dry run leaves the design alone, and the hole does not come back
+/// when the link is resumed.
+#[test]
+fn a_hole_out_of_date_in_a_frozen_link_is_deleted_by_the_name_of_its_source_edge() {
+    let (mut s, sketch, face, hole) = plate_with_a_hole_resized_behind_the_sketch(true);
+    let items: Vec<Value> = hole.iter().map(|id| json!({"type":"sketch_curve","id":id})).collect();
+    let before = s.doc.to_json();
+    run(&mut s, "selection.delete", json!({"items":items,"preserve_projection_link":true,"dry_run":true}));
+    assert_eq!(s.doc.to_json(), before, "a dry run keeps the geometry and the link");
+    let r = run(&mut s, "sketch.delete", json!({"preserve_projection_link":true,"entities":hole}));
+    assert_eq!(broken_because(&r, &face), "", "{r}");
+    {
+        let sk = s.doc.sketch(sketch).unwrap();
+        let link = sk.link(&face).expect("the projection is still linked, under its own id");
+        assert!(link.frozen && !link.lost);
+        assert_eq!(link.omit_edges.len(), 1, "{:?}", link.omit_edges);
+        assert_eq!(sk.link_curves(&face).len(), 4);
+        assert_eq!(link.curve_edges.len(), 4, "its names stay one for one with its curves");
+    }
+    run(&mut s, "sketch.resume_link", json!({"link":face}));
+    assert!(!s.model.state().sketch(sketch).unwrap().sketch.link(&face).unwrap().lost);
+    assert!(rounds(&s, sketch, &face).is_empty(), "the deleted hole does not come back");
+    assert_eq!(link_lines(&s, sketch, &face, false).len(), 4);
+}
+
+/// Two deletes one after the other from one link both hold, and its edge names stay one for one
+/// with its curves between them (so the next delete and the next update still find them).
+#[test]
+fn successive_deletes_from_one_link_keep_its_edge_names_one_for_one() {
+    let (mut s, _, sketch, face) = parametric_plate(true);
+    let sizes = |s: &Session| {
+        let sk = s.doc.sketch(sketch).unwrap();
+        (sk.link_curves(&face).len(), sk.link(&face).unwrap().curve_edges.len())
+    };
+    assert_eq!(sizes(&s), (5, 5), "premise: four edges and the hole, each named");
+    let lines = link_lines(&s, sketch, &face, true);
+    for (x, left) in [(140.0, 4), (100.0, 3)] {
+        let victim = on_x(&lines, x).expect("an outer edge");
+        let r = run(&mut s, "sketch.delete", json!({"preserve_projection_link":true,"entities":[victim]}));
+        assert_eq!(broken_because(&r, &face), "", "{r}");
+        assert_eq!(sizes(&s), (left, left), "the names follow the curves");
+    }
+    assert_eq!(s.doc.sketch(sketch).unwrap().link(&face).unwrap().omit_edges.len(), 2);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name":"w","expression":"400 mm"}));
+    let r = run(&mut s, "sketch.update_references", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(link_lines(&s, sketch, &face, false).len(), 2, "top and bottom stay, the two deleted edges do not come back");
+    assert_eq!(rounds(&s, sketch, &face).len(), 1, "the hole follows");
+}
+
+/// A face link of a sketch (two straight edges and a hole of radius `stored_radius`, each with the
+/// name of its source edge as a saved link keeps them) and the source edges a face has now: the
+/// same, the hole of radius `live_radius`. Returns (sketch, link, the hole's curve, live edges).
+fn named_link_and_live_edges(
+    stored_radius: f64,
+    live_radius: f64,
+) -> (Sketch, String, usize, std::collections::BTreeMap<String, std::result::Result<Vec<solidcraft_doc::project::EdgePieces>, String>>) {
+    let line = |x: f64| LinkGeom::Line(Vec2::new(x, 0.0), Vec2::new(x, 10.0));
+    let centre = Vec2::new(15.0, 5.0);
+    let names = ["F1:left|F1:top", "F1:right|F1:top", "F1:hole|F1:top"].map(String::from).to_vec();
+    let geom = vec![line(0.0), line(30.0), LinkGeom::Circle(centre, stored_radius)];
+    let mut sk = Sketch::new();
+    let source = solidcraft_sketch::LinkSource::Face { body: "Plate".into(), at: crate::Vec3::ZERO };
+    let link = sk.add_link(solidcraft_sketch::LinkKind::Project, source, &geom).unwrap();
+    sk.set_link_curve_edges(&link, &geom, &names);
+    assert_eq!(sk.link(&link).unwrap().curve_edges, names, "premise: the link knows its edges' names");
+    let round = sk.curves.iter().position(|c| matches!(c.kind, CurveKind::Circle { .. })).unwrap();
+    let edge = |name: &str, g: LinkGeom| solidcraft_doc::project::EdgePieces { name: name.to_string(), exact: true, geom: vec![g] };
+    let live = vec![edge(&names[0], line(0.0)), edge(&names[1], line(30.0)), edge(&names[2], LinkGeom::Circle(centre, live_radius))];
+    let mut pieces = std::collections::BTreeMap::new();
+    pieces.insert(link.clone(), Ok(live));
+    (sk, link, round, pieces)
+}
+
+/// What `omit_removed` does with a hole whose stored radius is out of date: by place it matches
+/// no live edge, by the name its link saved for it, it is the hole's edge.
+#[test]
+fn omit_removed_tells_an_out_of_date_curve_by_its_edge_name_and_refuses_what_it_cannot_name() {
+    let omit = solidcraft_doc::project::omit_name;
+    let run_omit = |sk: &mut Sketch, pieces: &_, round: usize| super::omit_removed(sk, pieces, &[round], &[], "sketch.delete").unwrap();
+
+    // The hole was resized: held by the name of its source edge, whose family is kept out.
+    let (mut sk, link, round, pieces) = named_link_and_live_edges(5.0, 6.0);
+    let (kept, broken) = run_omit(&mut sk, &pieces, round);
+    assert!(broken.is_empty(), "{broken:?}");
+    assert!(kept.contains(&link));
+    assert_eq!(sk.link(&link).unwrap().omit_edges, vec![omit("F1:hole|F1:top")]);
+
+    // Not resized: found by place, as before, the same family.
+    let (mut sk, link, round, pieces) = named_link_and_live_edges(5.0, 5.0);
+    let (kept, broken) = run_omit(&mut sk, &pieces, round);
+    assert!(broken.is_empty() && kept.contains(&link), "{broken:?}");
+    assert_eq!(sk.link(&link).unwrap().omit_edges, vec![omit("F1:hole|F1:top")]);
+
+    // The edge is gone from the face: nothing is recorded (a name no edge has would make the link
+    // lost when it is next updated), the link stays.
+    let (mut sk, link, round, mut pieces) = named_link_and_live_edges(5.0, 6.0);
+    if let Some(Ok(edges)) = pieces.get_mut(&link) {
+        edges.retain(|e| e.name != "F1:hole|F1:top");
+    }
+    let (kept, broken) = run_omit(&mut sk, &pieces, round);
+    assert!(broken.is_empty() && kept.contains(&link), "{broken:?}");
+    assert!(sk.link(&link).unwrap().omit_edges.is_empty());
+
+    // No names saved for the curves: out of date and unnamed, the link is broken off, as before.
+    let (mut sk, link, round, pieces) = named_link_and_live_edges(5.0, 6.0);
+    sk.links.iter_mut().for_each(|l| l.curve_edges.clear());
+    let (kept, broken) = run_omit(&mut sk, &pieces, round);
+    assert!(kept.is_empty());
+    assert_eq!(broken, vec![(link.clone(), "a deleted curve is not one of its face's source edges".to_string())]);
+    assert!(sk.link(&link).unwrap().omit_edges.is_empty());
+
+    // The curve's name is empty: the same.
+    let (mut sk, link, round, pieces) = named_link_and_live_edges(5.0, 6.0);
+    sk.links.iter_mut().for_each(|l| l.curve_edges[2].clear());
+    let (kept, broken) = run_omit(&mut sk, &pieces, round);
+    assert!(kept.is_empty());
+    assert_eq!(broken.len(), 1, "{broken:?}");
+    assert_eq!(broken[0].0, link);
+
+    // Another curve that stays has the same source edge: it is not all of the edge that goes.
+    let (mut sk, link, round, pieces) = named_link_and_live_edges(5.0, 6.0);
+    sk.links.iter_mut().for_each(|l| l.curve_edges[0] = "F1:hole|F1:top".to_string());
+    let (kept, broken) = run_omit(&mut sk, &pieces, round);
+    assert!(kept.is_empty());
+    assert_eq!(broken, vec![(link, "one source edge gives more curves than the ones deleted".to_string())]);
+
+    // The edge's name is not exact: broken off, as for a curve found by place.
+    let (mut sk, link, round, mut pieces) = named_link_and_live_edges(5.0, 6.0);
+    if let Some(Ok(edges)) = pieces.get_mut(&link) {
+        edges.iter_mut().filter(|e| e.name == "F1:hole|F1:top").for_each(|e| e.exact = false);
+    }
+    let (kept, broken) = run_omit(&mut sk, &pieces, round);
+    assert!(kept.is_empty());
+    assert_eq!(broken, vec![(link, "its source edge's name is not exact".to_string())]);
+
+    // The edge's name is the older nested spelling of the live one: the same edge, not a gone one.
+    let (old, now) = ("F5:blend:F2:side:l1|F2:top", "F5:blend(F2:side:l1|F2:top)");
+    assert_ne!(solidcraft_doc::persistent_name::written_now(old), old, "premise: the old form is read as the new one");
+    let (mut sk, link, round, mut pieces) = named_link_and_live_edges(5.0, 6.0);
+    sk.links.iter_mut().for_each(|l| l.curve_edges[2] = old.to_string());
+    if let Some(Ok(edges)) = pieces.get_mut(&link) {
+        edges[2].name = now.to_string();
+    }
+    let (kept, broken) = run_omit(&mut sk, &pieces, round);
+    assert!(broken.is_empty() && kept.contains(&link), "{broken:?}");
+    assert_eq!(sk.link(&link).unwrap().omit_edges, vec![omit(now)]);
+
+    // The edge now has another number: it is the edge renumbered, not a gone one, and it is not told
+    // apart from its family. Nothing is recorded and the link is broken off.
+    let (mut sk, link, round, mut pieces) = named_link_and_live_edges(5.0, 6.0);
+    sk.links.iter_mut().for_each(|l| l.curve_edges[2] = "F1:hole|F1:top~1".to_string());
+    if let Some(Ok(edges)) = pieces.get_mut(&link) {
+        edges[2].name = "F1:hole|F1:top~2".to_string();
+    }
+    let (kept, broken) = run_omit(&mut sk, &pieces, round);
+    assert!(kept.is_empty());
+    assert_eq!(broken, vec![(link.clone(), "its source edge is one of several told apart only by number or piece".to_string())]);
+    assert!(sk.link(&link).unwrap().omit_edges.is_empty());
+
+    // The source edge is gone from the face, but another live edge is nobody's (a curve that stays
+    // is on none of it, and none of the names is it): it may be the renamed one, so the link is
+    // broken off, not left to bring the deleted curve back.
+    let (mut sk, link, round, mut pieces) = named_link_and_live_edges(5.0, 6.0);
+    if let Some(Ok(edges)) = pieces.get_mut(&link) {
+        edges.retain(|e| e.name != "F1:hole|F1:top");
+        edges.push(solidcraft_doc::project::EdgePieces {
+            name: "F1:extra|F1:top".to_string(),
+            exact: true,
+            geom: vec![LinkGeom::Line(Vec2::new(50.0, 0.0), Vec2::new(50.0, 10.0))],
+        });
+    }
+    let (kept, broken) = run_omit(&mut sk, &pieces, round);
+    assert!(kept.is_empty());
+    assert_eq!(broken, vec![(link, "a deleted curve's source edge cannot be told apart from the face's edges now".to_string())]);
+
+    // An Include link's names are not kept current by its refresh, so they are not trusted: its
+    // curve is deleted by place, as it always was, whatever the names say (here they are shifted).
+    let (mut sk, link, _, pieces) = named_link_and_live_edges(5.0, 5.0);
+    sk.links.iter_mut().for_each(|l| {
+        l.kind = solidcraft_sketch::LinkKind::Include;
+        l.curve_edges.rotate_left(2);
+    });
+    let left = sk.curves.iter().position(|c| matches!(c.kind, CurveKind::Line { .. })).unwrap();
+    let (kept, broken) = super::omit_removed(&mut sk, &pieces, &[left], &[], "sketch.delete").unwrap();
+    assert!(broken.is_empty() && kept.contains(&link), "{broken:?}");
+    assert_eq!(sk.link(&link).unwrap().omit_edges, vec![omit("F1:left|F1:top")]);
+}
+
+/// A stale deleted line that lies along another live edge's piece is not that edge's: the match by
+/// place is checked against the name recorded for the curve. The left line (stored at x = 0, its
+/// edge now at x = -5) holds the right edge's live piece, which is the one that would be left out.
+#[test]
+fn a_stale_line_along_another_edges_piece_is_told_by_its_own_edge_name() {
+    let (mut sk, link, _, mut pieces) = named_link_and_live_edges(5.0, 5.0);
+    if let Some(Ok(edges)) = pieces.get_mut(&link) {
+        edges[0].geom = vec![LinkGeom::Line(Vec2::new(-5.0, 0.0), Vec2::new(-5.0, 10.0))];
+        edges[1].geom = vec![LinkGeom::Line(Vec2::new(0.0, 2.0), Vec2::new(0.0, 8.0))];
+    }
+    let left = sk.curves.iter().position(|c| matches!(c.kind, CurveKind::Line { .. })).unwrap();
+    let (kept, broken) = super::omit_removed(&mut sk, &pieces, &[left], &[], "sketch.delete").unwrap();
+    assert!(broken.is_empty() && kept.contains(&link), "{broken:?}");
+    assert_eq!(sk.link(&link).unwrap().omit_edges, vec![solidcraft_doc::project::omit_name("F1:left|F1:top")]);
+}
+
+/// A deleted line found on a live edge whose family is not the one recorded for it, when that
+/// recorded family is not on the face any more (renamed upstream), is that edge's by place: the
+/// live family is the one recorded.
+#[test]
+fn a_recorded_edge_that_the_face_no_longer_has_does_not_overrule_the_place() {
+    let (mut sk, link, _, mut pieces) = named_link_and_live_edges(5.0, 5.0);
+    if let Some(Ok(edges)) = pieces.get_mut(&link) {
+        // The left edge is gone from the face; the right edge's live piece lies along the left curve.
+        edges.remove(0);
+        edges[0].geom = vec![LinkGeom::Line(Vec2::new(0.0, 2.0), Vec2::new(0.0, 8.0))];
+    }
+    let left = sk.curves.iter().position(|c| matches!(c.kind, CurveKind::Line { .. })).unwrap();
+    let (kept, broken) = super::omit_removed(&mut sk, &pieces, &[left], &[], "sketch.delete").unwrap();
+    assert!(broken.is_empty() && kept.contains(&link), "{broken:?}");
+    assert_eq!(sk.link(&link).unwrap().omit_edges, vec![solidcraft_doc::project::omit_name("F1:right|F1:top")]);
+}
+
+/// A 40 x 40 x 10 plate with a hole of radius `r` (a parameter, 5 mm) through (20, 20), and a
+/// sketch on its top plane with the top face projected. The sketch is open. Returns
+/// (session, sketch, face link).
+fn plate_with_hole_radius() -> (Session, u64, String) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"r","expression":"5 mm"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius":"r","height":10,"base":[20,20,0],"operation":"cut","targets":["Plate"]}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","offset":10}))["sketch"].as_u64().unwrap();
+    let r = run(&mut s, "sketch.project", json!({"refs":[{"body":"Plate","face":[5,5,10]}]}));
+    let face = r["links"][0]["link"].as_str().unwrap().to_string();
+    (s, sketch, face)
+}
+
+/// The id and radius of the hole's rim in the stored sketch.
+fn stored_rim(s: &Session, sketch: u64, link: &str) -> (String, f64) {
+    let sk = s.doc.sketch(sketch).unwrap();
+    sk.link_curves(link)
+        .into_iter()
+        .find_map(|c| match sk.curves[c].kind {
+            CurveKind::Circle { r, .. } => Some((sk.curves[c].id.clone(), r)),
+            _ => None,
+        })
+        .expect("the hole's rim")
+}
+
+/// The ids of the link's lines in the stored sketch.
+fn stored_line_ids(s: &Session, sketch: u64, link: &str) -> Vec<String> {
+    link_lines(s, sketch, link, true).into_iter().map(|(id, ..)| id).collect()
+}
+
+/// `sketch.references`' entry for `link`.
+fn reference(s: &mut Session, sketch: u64, link: &str) -> Value {
+    let all = run(s, "sketch.references", json!({"sketch":sketch}));
+    all["references"].as_array().unwrap().iter().find(|e| e["link"] == link).cloned().unwrap_or_else(|| panic!("{all}"))
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn a_healthy_projection_reports_not_stale_live_or_frozen() {
+    let (mut s, sketch, face) = plate_with_hole_radius();
+    run(&mut s, "sketch.finish", json!({}));
+    let e = reference(&mut s, sketch, &face);
+    assert_eq!(e["status"], "current", "{e}");
+    assert_eq!((&e["stale"], &e["lost"], &e["frozen"]), (&json!(false), &json!(false), &json!(false)), "{e}");
+    assert!(strings(&e["missing_edges"]).is_empty() && strings(&e["stale_curves"]).is_empty(), "{e}");
+    // Frozen where its source still is: not stale either.
+    run(&mut s, "sketch.freeze_link", json!({"sketch":sketch,"link":face}));
+    let e = reference(&mut s, sketch, &face);
+    assert_eq!(e["status"], "frozen", "{e}");
+    assert_eq!((&e["stale"], &e["frozen"]), (&json!(false), &json!(true)), "{e}");
+    assert!(strings(&e["missing_edges"]).is_empty() && strings(&e["stale_curves"]).is_empty(), "{e}");
+}
+
+#[test]
+fn a_frozen_projection_after_its_hole_is_resized_is_stale_and_reprojects_cleanly() {
+    let (mut s, sketch, face) = plate_with_hole_radius();
+    let (rim, radius) = stored_rim(&s, sketch, &face);
+    assert!((radius - 5.0).abs() < 1e-6);
+    let lines = stored_line_ids(&s, sketch, &face);
+    // A circle of the sketch's own held to the hole's rim: concentric and equal.
+    let own = run(&mut s, "sketch.circle.center", json!({"center":[30,30],"radius":2}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.concentric", json!({"a":own,"b":rim}));
+    run(&mut s, "sketch.constraint.equal", json!({"a":own,"b":rim}));
+    run(&mut s, "sketch.freeze_link", json!({"link":face}));
+    run(&mut s, "sketch.finish", json!({}));
+    let constraints = s.doc.sketch(sketch).unwrap().constraints.len();
+    // sketch.solve works on the sketch being edited only: sketch.inspect reports the same dof of the
+    // evaluated sketch without opening it, so the sketch is never entered and nothing but the
+    // parameter change can move the frozen projection's baseline.
+    assert_eq!(run(&mut s, "sketch.inspect", json!({"sketch":sketch}))["dof"], 0);
+    // 6 mm keeps the hole's change within what a re-read of the face's loops tells apart (a loop
+    // growing by 10 % of the face or more reads as ambiguous and the link as lost).
+    run(&mut s, "parameters.change", json!({"name":"r","expression":"6 mm"}));
+    // The rim of the face is now 12 mm across: the frozen projection is stale, by that curve alone.
+    let e = reference(&mut s, sketch, &face);
+    assert_eq!(e["status"], "frozen", "{e}");
+    assert_eq!(e["stale"], true, "{e}");
+    assert_eq!(strings(&e["stale_curves"]), vec![rim.clone()], "{e}");
+    assert!(strings(&e["missing_edges"]).is_empty(), "the hole has still its edge: {e}");
+    assert!(e["reason"].as_str().is_some_and(|r| r.contains("reproject")), "{e}");
+    // Update References leaves it as it is, unless asked to reproject.
+    let r = run(&mut s, "sketch.update_references", json!({"sketch":sketch}));
+    assert_eq!(r["links"][0]["status"], "frozen", "{r}");
+    assert_eq!(reference(&mut s, sketch, &face)["stale"], true);
+    assert!((stored_rim(&s, sketch, &face).1 - 5.0).abs() < 1e-6, "still 10 mm across in the sketch");
+    let r = run(&mut s, "sketch.update_references", json!({"sketch":sketch,"reproject":true}));
+    assert_eq!(r["links"][0]["status"], "changed", "{r}");
+    assert_eq!(r["ok"], true, "{r}");
+    // The rim keeps its id and the constraints on it; the sketch is still fully defined, the
+    // link is still frozen and no longer stale.
+    let (now, radius) = stored_rim(&s, sketch, &face);
+    assert_eq!(now, rim);
+    assert!((radius - 6.0).abs() < 1e-6, "the curve matches the new edge: {radius}");
+    assert_eq!(stored_line_ids(&s, sketch, &face), lines, "the healthy curves keep their ids");
+    assert_eq!(s.doc.sketch(sketch).unwrap().constraints.len(), constraints);
+    assert_eq!(run(&mut s, "sketch.inspect", json!({"sketch":sketch}))["dof"], 0);
+    let state = s.model.state();
+    let evaluated = &state.sketch(sketch).unwrap().sketch;
+    let CurveKind::Circle { r, .. } = evaluated.curves[evaluated.curve_index(&own).unwrap()].kind else { panic!("own circle") };
+    assert!((r - 6.0).abs() < 1e-6, "the circle held equal to the rim follows it: {r}");
+    let e = reference(&mut s, sketch, &face);
+    assert_eq!((&e["status"], &e["stale"], &e["frozen"]), (&json!("frozen"), &json!(false), &json!(true)), "{e}");
+    assert!(strings(&e["stale_curves"]).is_empty(), "{e}");
+}
+
+#[test]
+fn a_frozen_projection_whose_hole_is_gone_reports_the_missing_edge_and_reprojects_without_it() {
+    let (mut s, sketch, face) = plate_with_hole_radius();
+    let (rim, _) = stored_rim(&s, sketch, &face);
+    let lines = stored_line_ids(&s, sketch, &face);
+    let named = s.doc.sketch(sketch).unwrap().link(&face).unwrap().curve_edges.clone();
+    run(&mut s, "sketch.freeze_link", json!({"link":face}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cylinder = s.doc.features.iter().find(|f| f.name.starts_with("Cylinder")).unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"feature":cylinder,"suppressed":true}));
+    let e = reference(&mut s, sketch, &face);
+    assert_eq!((&e["status"], &e["stale"], &e["lost"]), (&json!("frozen"), &json!(true), &json!(false)), "{e}");
+    assert_eq!(strings(&e["stale_curves"]), vec![rim.clone()], "only the rim lost its edge: {e}");
+    if !named.is_empty() {
+        assert_eq!(strings(&e["missing_edges"]).len(), 1, "{e}");
+    }
+    let r = run(&mut s, "sketch.update_references", json!({"sketch":sketch,"reproject":true}));
+    assert_eq!(r["links"][0]["status"], "changed", "{r}");
+    assert_eq!(stored_line_ids(&s, sketch, &face), lines, "the healthy curves keep their ids");
+    assert!(s.doc.sketch(sketch).unwrap().curve_index(&rim).is_none(), "the rim of the gone hole is not kept");
+    let e = reference(&mut s, sketch, &face);
+    assert_eq!((&e["status"], &e["stale"]), (&json!("frozen"), &json!(false)), "{e}");
+    assert!(strings(&e["missing_edges"]).is_empty() && strings(&e["stale_curves"]).is_empty(), "{e}");
+}
+
+#[test]
+fn a_frozen_edge_projection_whose_edge_is_gone_is_lost_and_reproject_leaves_it_frozen() {
+    let (mut s, sketch, face) = plate_with_hole_radius();
+    // The hole's rim alone, by its edge.
+    run(&mut s, "sketch.remove_link", json!({"link":face}));
+    let r = run(&mut s, "sketch.project", json!({"refs":[{"body":"Plate","edge":[25,20,10]}]}));
+    let edge = r["links"][0]["link"].as_str().unwrap().to_string();
+    assert!(s.doc.sketch(sketch).unwrap().link(&edge).unwrap().edge_name.is_some(), "premise: the link keeps its edge by name");
+    run(&mut s, "sketch.freeze_link", json!({"link":edge}));
+    run(&mut s, "sketch.finish", json!({}));
+    let curves = {
+        let sk = s.doc.sketch(sketch).unwrap();
+        sk.link_curves(&edge).into_iter().map(|c| sk.curves[c].id.clone()).collect::<Vec<_>>()
+    };
+    assert!(!curves.is_empty());
+    let cylinder = s.doc.features.iter().find(|f| f.name.starts_with("Cylinder")).unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"feature":cylinder,"suppressed":true}));
+    // The edge the frozen link was projected from no longer exists: all of it is orphaned.
+    let e = reference(&mut s, sketch, &edge);
+    assert_eq!((&e["status"], &e["stale"], &e["lost"], &e["frozen"]), (&json!("frozen"), &json!(true), &json!(true), &json!(true)), "{e}");
+    assert_eq!(strings(&e["missing_edges"]).len(), 1, "{e}");
+    assert_eq!(strings(&e["stale_curves"]), curves, "{e}");
+    // Reprojecting reports it lost, and leaves it frozen, as it was, not stored as lost.
+    let r = run(&mut s, "sketch.update_references", json!({"sketch":sketch,"reproject":true}));
+    assert_eq!(r["links"][0]["status"], "lost", "{r}");
+    assert_eq!(r["ok"], false, "{r}");
+    let stored = s.doc.sketch(sketch).unwrap().link(&edge).unwrap().clone();
+    assert!(stored.frozen && !stored.lost, "{stored:?}");
+    let e = reference(&mut s, sketch, &edge);
+    assert_eq!((&e["status"], &e["lost"]), (&json!("frozen"), &json!(true)), "{e}");
 }

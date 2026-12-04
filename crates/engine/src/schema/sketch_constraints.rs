@@ -63,14 +63,19 @@ pub struct ToggleDiameterResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A curve's id, as `sketch.constraint.curvature` reads `a` and `b`: text, else its message.
+/// A curve's id or external reference, as `sketch.constraint.curvature` reads `a` and `b`: text or
+/// a model/external reference projected into the sketch first, else its message.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CurveId(pub String);
+pub enum CurveId {
+    Id(String),
+    Model(Value),
+}
 
 impl<'de> Deserialize<'de> for CurveId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(s) => Ok(CurveId(s)),
+            Value::String(s) => Ok(CurveId::Id(s)),
+            v if super::sketch::model_pick(&v) => Ok(CurveId::Model(v)),
             _ => Err(D::Error::custom(whole("expected a curve id"))),
         }
     }
@@ -80,8 +85,12 @@ impl JsonSchema for CurveId {
     fn schema_name() -> Cow<'static, str> {
         "CurveId".into()
     }
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A curve's id in the sketch, such as `c3`.", "type": "string"})
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let model = super::sketch::model_pick_schema(generator);
+        json_schema!({
+            "description": "A curve's id in the sketch, such as `c3`, or a model edge or another sketch's curve projected into the sketch first.",
+            "anyOf": [{"type": "string"}, model]
+        })
     }
 }
 
@@ -110,7 +119,7 @@ impl JsonSchema for DimensionId {
 /// The point of `sketch.snap`'s `at`: `[x, y]` or `{x, y}` of numbers (below 1e9), with
 /// `params::req_vec2`'s message.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ClickPoint(pub solidcore_record::Vec2);
+pub struct ClickPoint(pub solidcraft_kernel::api::record::Vec2);
 
 impl<'de> Deserialize<'de> for ClickPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -287,8 +296,8 @@ pub struct FinishAutoConstrainParams {
     pub sketch: Option<SketchTarget>,
 }
 
-/// Make a dimension driven (it measures, and is no longer a parameter) or driving again (it gets
-/// a parameter holding its current value).
+/// Make a dimension driven (it measures; with `name`, exposes its value as a read-only parameter)
+/// or driving again (it gets a parameter holding its current value).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = driven_required)]
 pub struct ToggleDrivenParams {
@@ -299,6 +308,9 @@ pub struct ToggleDrivenParams {
     /// `true` for driven, `false` for driving. Default: the other one from now.
     #[serde(default)]
     pub driven: Option<bool>,
+    /// Optional read-only parameter name for a driven dimension (#14426).
+    #[serde(default)]
+    pub name: Option<String>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -422,6 +434,9 @@ pub struct ToggleDrivenResult {
     pub constraint: String,
     /// Whether it is driven now.
     pub driven: bool,
+    /// The read-only parameter name when a driven dimension was named (#14426).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// What the command added to its sketch, `{points, curves, constraints, dimensions}` (lists

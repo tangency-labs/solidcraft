@@ -509,13 +509,13 @@ fn browser_move_copy_takes_a_group_or_the_bodies_folder_in_one_click() {
     let group = group["group"].as_u64().unwrap();
     open_move(&mut h);
     h.frames(2);
-    click(&mut h, "row:Pair (2)");
+    click(&mut h, "row:Pair");
     let names = body_names(&h.app);
     assert!(names.contains(&"Left".into()) && names.contains(&"Right".into()), "{names:?}");
     assert!(!h.app.tree.collapsed.contains(&format!("c0/g{group}")), "the group label selects; it does not fold");
-    click(&mut h, "row:Pair (2)");
+    click(&mut h, "row:Pair");
     assert!(body_names(&h.app).is_empty(), "clicking the group again clears those bodies");
-    click(&mut h, "fold:Pair (2)");
+    click(&mut h, "fold:Pair");
     assert!(h.app.tree.collapsed.contains(&format!("c0/g{group}")), "the arrow still folds the group");
     assert!(body_names(&h.app).is_empty());
 
@@ -632,10 +632,69 @@ fn browser_rows_still_fold_or_select_when_move_copy_is_not_open() {
     click(&mut h, "row:Left");
     assert!(h.app.dialog.is_none());
     assert_eq!(h.app.session.selection, vec![Sel::Body { name: "Left".into() }]);
-    click(&mut h, "row:Pair (2)");
+    click(&mut h, "row:Pair");
     assert!(h.app.tree.collapsed.contains(&format!("c0/g{group}")), "a group click folds when no command wants bodies");
     click(&mut h, "row:Bodies");
     assert!(h.app.tree.collapsed.contains("c0/bodies"));
+}
+
+/// A part placed twice lists its features under each placement, and each row is keyed by its
+/// own placement (`o:<id>/f:<feature>`): the eye, a click and a double-click on the second
+/// placement's feature row act on the second placement, not the first. The rows shared one key
+/// `f:<feature>` before, so the second placement's clicks landed on the first's row.
+#[test]
+fn a_part_placed_twice_feature_rows_act_on_the_placement_clicked() {
+    let mut h = crate::scenario::Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    let component = part["component"].as_u64().unwrap();
+    let first = part["occurrence"].as_u64().unwrap();
+    let plate = h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[60,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.ui.show_browser = true;
+    for occurrence in [first, second] {
+        let scope = super::occurrence_key(&[occurrence]);
+        super::open_path(&mut h.app, &[occurrence]);
+        h.app.tree.open_row(&scope);
+        h.app.tree.expanded.insert(format!("{scope}/features"));
+    }
+    h.frames(2);
+    let scope = super::occurrence_key(&[second]);
+    let bodies_of = |h: &Harness, occurrence: u64| h.app.session.feature_bodies(&[plate], Some((component, &[occurrence])));
+    let hidden = |h: &Harness, occurrence: u64| {
+        let names = bodies_of(h, occurrence);
+        assert!(!names.is_empty(), "placement {occurrence} has the plate");
+        names.iter().all(|name| h.app.session.visibility.hidden_bodies.contains(name))
+    };
+    assert_ne!(bodies_of(&h, first), bodies_of(&h, second), "each placement has its own plate");
+
+    // The eye on the second placement's row hides the second plate only.
+    h.step(&json!({"click": {"handle": format!("eye:browser-feature:{scope}:{plate}")}})).unwrap();
+    h.frames(2);
+    assert!(hidden(&h, second), "the second placement's plate is hidden");
+    assert!(!hidden(&h, first), "the first placement's plate stays shown");
+    h.step(&json!({"click": {"handle": format!("eye:browser-feature:{scope}:{plate}")}})).unwrap();
+    h.frames(2);
+    assert!(!hidden(&h, second), "a second eye click shows it again");
+
+    // A click selects the feature from the second placement's row.
+    h.step(&json!({"click": {"handle": format!("row:browser-feature:{scope}:{plate}")}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [Sel::Feature { id: plate }]);
+    assert_eq!(h.app.session.active_component, 0, "a plain click only selects");
+
+    // A double-click edits the feature in the second placement.
+    h.step(&json!({"click": {"handle": format!("row:browser-feature:{scope}:{plate}")}, "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some_and(|(id, _)| id == plate)), "the editor opened");
+    assert_eq!(h.app.session.active_component, component);
+    assert_eq!(h.app.session.active_occurrence_path.as_deref(), Some([second].as_slice()), "the placement clicked, not the first");
+    crate::dialogs::cancel(&mut h.app);
+    h.frames(2);
+
+    // Row keys: a placement's row is `<placement>/f:<id>` and still names the feature.
+    assert_eq!(super::sel_of_key(&format!("{scope}/f:{plate}")), Some(Sel::Feature { id: plate }));
+    assert_eq!(super::sel_of_key(&format!("f:{plate}")), Some(Sel::Feature { id: plate }));
 }
 
 #[test]
@@ -711,7 +770,7 @@ fn a_design_saved_before_nested_groups_keeps_its_browser_order() {
             h.app.run("browser.order", json!({"folder":"bodies","order":saved})).unwrap();
         }
         // The old layout: groups in creation order, then the loose items by their saved place.
-        let mut expected: Vec<String> = groups.iter().map(|(n, items)| format!("{{{n} ({}): {}}}", items.len(), items.join(","))).collect();
+        let mut expected: Vec<String> = groups.iter().map(|(n, items)| format!("{{{n}: {}}}", items.join(","))).collect();
         let mut loose: Vec<&str> = BODIES.into_iter().filter(|b| !groups.iter().any(|(_, items)| items.contains(b))).collect();
         loose.sort_by_key(|b| saved.iter().position(|s| s == b).unwrap_or(usize::MAX));
         expected.extend(loose.into_iter().map(String::from));
@@ -730,6 +789,9 @@ fn placements_start_closed_and_the_preference_opens_them_as_before() {
         super::drawn_occurrences().into_iter().map(|(path, _, _, open)| (path, open)).collect()
     }
     let mut h = crate::scenario::Harness::new();
+    // Tall enough that Expand All, which opens Document Settings and the folders above the
+    // placements too, leaves every placement row on screen (rows out of view are not drawn).
+    h.call("ui.resize", json!({"width": 1600, "height": 1400}));
     h.app.ui.show_browser = true;
     let sub = h.app.run("component.create", json!({"name":"Sub"})).unwrap();
     let outer = vec![sub["occurrence"].as_u64().unwrap()];
@@ -909,9 +971,18 @@ fn a_large_assemblys_placements_are_named_beside_the_window() {
     // One copy keeps the component's bare name; every other is named by its placement.
     let placed = bodies.iter().find(|name| name.as_str() != "Wheel").cloned().expect("a repeated copy, named by its placement");
     drop(world);
+    // Hold the worker before it walks, so "not yet" is the state the frame really sees, not a race
+    // with a fast walk (it flaked when the worker landed before the frame's own poll).
+    let (open, gate) = std::sync::mpsc::channel();
+    super::model::BODY_PATHS_GATE.with(|held| *held.borrow_mut() = Some(gate));
     crate::browser::prepare_body_paths(&mut h.app);
+    assert!(super::model::BODY_PATHS_GATE.with(|held| held.borrow().is_none()), "the walk went to a worker");
     assert!(!h.app.tree.model.as_ref().unwrap().body_paths_ready(), "the frame names nothing: the walk runs beside it");
     assert!(crate::browser::placed_body_path(&h.app, &placed).is_none(), "nothing to mark yet");
+    // Another frame while the walk is still running returns without it.
+    crate::browser::prepare_body_paths(&mut h.app);
+    assert!(!h.app.tree.model.as_ref().unwrap().body_paths_ready(), "a frame never waits for the walk");
+    open.send(()).unwrap();
     // It lands a frame or two later.
     let mut ready = false;
     for _ in 0..2000 {
@@ -926,6 +997,58 @@ fn a_large_assemblys_placements_are_named_beside_the_window() {
     let path = crate::browser::placed_body_path(&h.app, &placed).expect("the placed body's path");
     let placement = h.app.session.occurrence_placement(&path).unwrap();
     assert!(placement.bodies.iter().any(|b| b.world == placed), "{placed} is named at {path:?}");
+}
+
+/// Building the Browser's body-by-component index uses `Document::model_body_components` (one
+/// pass over features and bodies) and groups every body into its exact owning component.
+#[test]
+fn body_rename_reuses_the_browser_history_index() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "base": [20, 0, 0], "operation": "new"})).unwrap();
+    let feature = h.app.session.doc.features[0].id;
+    super::prepare_model(&mut h.app);
+    let model = h.app.tree.model.as_mut().unwrap();
+    assert_eq!(model.position(&h.app.session, feature), Some(0));
+    assert_eq!(model.feature_bodies(feature, Some((0, &[]))), ["Body1"]);
+    let builds = super::model::PLACES_BUILT.with(std::cell::Cell::get);
+
+    for (command, params, name) in
+        [("body.rename", json!({"body": "Body1", "name": "Panel"}), "Panel"), ("edit.undo", json!({}), "Body1"), ("edit.redo", json!({}), "Panel")]
+    {
+        h.app.run(command, params).unwrap();
+        super::prepare_model(&mut h.app);
+        let model = h.app.tree.model.as_mut().unwrap();
+        assert_eq!(model.position(&h.app.session, feature), Some(0));
+        assert_eq!(model.feature_bodies(feature, Some((0, &[]))), [name]);
+        assert_eq!(super::model::PLACES_BUILT.with(std::cell::Cell::get), builds, "{command} rebuilt the history index");
+    }
+}
+
+#[test]
+fn browser_model_groups_multi_component_bodies_identically() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "RootBox"})).unwrap();
+    h.app.run("component.create", json!({"name": "Alpha", "grounded": false})).unwrap();
+    let alpha = h.app.session.active_component;
+    for k in 0..4 {
+        h.app.run("solid.cylinder", json!({"radius": 2, "height": 6, "base": [k * 10, 0, 0], "body_name": format!("A{k}")})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "Beta", "grounded": false})).unwrap();
+    let beta = h.app.session.active_component;
+    for k in 0..3 {
+        h.app.run("solid.cylinder", json!({"radius": 2, "height": 6, "base": [k * 10, 20, 0], "body_name": format!("B{k}")})).unwrap();
+    }
+    let model = super::model::Model::new(&h.app.session);
+    let state = h.app.session.model.state();
+    for (i, body) in state.bodies.iter().enumerate() {
+        let owner = h.app.session.doc.model_body_component(body);
+        assert!(model.bodies.get(&owner).is_some_and(|list| list.contains(&i)), "body {} missing from component {owner}", body.name);
+    }
+    assert_eq!(model.bodies.get(&0).map(Vec::len), Some(1));
+    assert_eq!(model.bodies.get(&alpha).map(Vec::len), Some(4));
+    assert_eq!(model.bodies.get(&beta).map(Vec::len), Some(3));
 }
 
 #[test]

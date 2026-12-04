@@ -182,6 +182,7 @@ fn shell_planar_format13_keeps_v12_documents_and_refuses_future() {
     crate::format::pieces_in_shell_order(&mut legacy["features"]);
     for f in legacy["features"].as_array_mut().into_iter().flatten() {
         f["kernel_piece_order"] = json!(true);
+        f["least_face_piece_order"] = json!(true);
     }
     assert_eq!(legacy, current, "the migration preserves every prior field");
     legacy["format"] = json!(crate::format::format_string(crate::format::FORMAT + 1));
@@ -425,6 +426,7 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
             offset_edges: crate::OffsetEdges::Sharp,
             offset_faces: Vec::new(),
             offset_radius: None,
+            placement: Vec::new(),
         },
         None,
     )
@@ -449,6 +451,7 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
             offset_edges: crate::OffsetEdges::Sharp,
             offset_faces: Vec::new(),
             offset_radius: None,
+            placement: Vec::new(),
         },
         Some("Pocket"),
     )
@@ -522,4 +525,38 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
             assert!((solidcraft_kernel::measure(&case.body).unwrap().volume - expected).abs() < 1e-6);
         }
     }
+}
+
+/// The shell's outer support is its source's original plane. Only the offset
+/// inner support depends on the shell having already run in the timeline.
+#[test]
+fn shell_outer_certificate_resolves_before_shell_but_inner_does_not() {
+    let (mut doc, _, _) = shell_document();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let shelled = model.state();
+    let body = shelled.body("Case").unwrap();
+    let outer_index = face_index(body, false);
+    let outer = doc.strong_face_target(body, outer_index, Vec3::default()).unwrap();
+    let inner = doc.strong_face_target(body, face_index(body, true), Vec3::default()).unwrap();
+    let plane = body.body.face_plane(outer_index).unwrap();
+    doc.marker = Some(1);
+    model.evaluate(&doc);
+    let earlier = model.state();
+    let original = earlier.body("Case").unwrap();
+    let indices = doc.configuration_face_indices(original, &outer).unwrap();
+    assert_eq!(indices.len(), 1);
+    assert_eq!(original.body.face_plane(indices[0]), Some(plane));
+    assert!(doc.configuration_face_indices(original, &inner).is_err());
+    let mut wrong = outer.clone();
+    if let Some(FaceCertificate::ShellPlanar { source, .. }) = &mut wrong.certificate {
+        **source = FaceCertificate::Box { axis: 0, high: false };
+    }
+    // The saved role must agree with the certificate, rather than selecting another side.
+    assert!(doc.configuration_face_indices(original, &wrong).is_err());
+
+    // The same original face is not a substitute for a deliberately suppressed
+    // Shell support. Moving before an enabled Shell must remain distinct.
+    doc.features.iter_mut().find(|feature| feature.id == outer.origin_feature).unwrap().suppressed = true;
+    assert!(doc.configuration_face_indices(original, &outer).is_err());
 }

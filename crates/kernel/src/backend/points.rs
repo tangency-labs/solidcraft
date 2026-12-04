@@ -3,7 +3,8 @@
 
 use solidcore_ops::{measure, pick};
 use solidcore_record::brep::Brep;
-use solidcraft_kernel_api::points::{Distance, PointSetSummary, Points, PointsRefused};
+use solidcore_record::{Plane, Vec3};
+use solidcraft_kernel_api::points::{Distance, EdgeEnd, PointSetSummary, Points, PointsRefused};
 
 use super::Solidcore;
 
@@ -15,6 +16,22 @@ fn refused(e: solidcore_ops::Error) -> PointsRefused {
 impl Points for Solidcore {
     fn point_distance(&self, a: [f64; 3], b: [f64; 3]) -> Result<Distance, PointsRefused> {
         measure::point_distance(a, b).map(|d| Distance { value: d.value, bound: d.bound }).map_err(refused)
+    }
+
+    fn best_fit_plane(&self, points: &[[f64; 3]], tolerance: f64) -> Result<Option<([f64; 3], [f64; 3])>, PointsRefused> {
+        measure::best_fit_plane(points, tolerance).map_err(refused)
+    }
+
+    fn point_bounds_center(&self, points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]> {
+        measure::point_bounds_center(points)
+    }
+
+    fn line_plane_point(&self, plane: &Plane, origin: Vec3, direction: Vec3) -> Option<Vec3> {
+        measure::line_plane_point(plane, origin, direction)
+    }
+
+    fn simplify_polyline(&self, points: &[Vec3], tolerance: f64, min_step: f64) -> Vec<Vec3> {
+        measure::simplify_polyline(points, tolerance, min_step)
     }
 
     fn points_meet(&self, a: [f64; 3], b: [f64; 3], tol: f64) -> Result<bool, PointsRefused> {
@@ -33,6 +50,10 @@ impl Points for Solidcore {
         measure::polyline_2d_closest_point(point, points).map_err(refused)
     }
 
+    fn segment_band_contact(&self, trace: [[f64; 2]; 2], axis: [[f64; 2]; 2], radii: [f64; 2]) -> Option<[f64; 2]> {
+        measure::segment_band_contact(trace, axis, radii)
+    }
+
     fn stored_face(&self, record: &Brep, face: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
         pick::stored_face(record, face, point).map_err(refused)
     }
@@ -41,9 +62,21 @@ impl Points for Solidcore {
         pick::stored_edge(record, edge, point).map_err(refused)
     }
 
+    fn edge_end(&self, record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused> {
+        Ok(match pick::edge_end(record, point, direction, tolerance).map_err(refused)? {
+            pick::EdgeEnd::NotEdge => EdgeEnd::NotEdge,
+            pick::EdgeEnd::Face(face) => EdgeEnd::Face(face),
+            pick::EdgeEnd::Both => EdgeEnd::Both,
+        })
+    }
+
     fn flush_contact_points(&self, target: &Brep, tool: &Brep) -> Option<Vec<[f64; 3]>> {
         let (target, _) = solidcore_ops::Body::from_record(target, true).ok()?;
         let (tool, _) = solidcore_ops::Body::from_record(tool, true).ok()?;
         solidcore_ops::flush_contact_points(&target, &tool).ok()
+    }
+
+    fn unit_direction(&self, direction: [f64; 3]) -> Option<[f64; 3]> {
+        measure::unit_direction(direction)
     }
 }

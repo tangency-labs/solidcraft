@@ -57,6 +57,27 @@ fn body_count(path: &Path) -> Value {
 }
 
 #[test]
+fn run_results_prints_the_copy_link_check_warning() {
+    let dir = Scratch::new();
+    let source = dir.0.join("assembly.sc");
+    let destination = dir.0.join("copy.sc");
+    let script = dir.0.join("copy.json");
+    let mut assembly = solidcraft_engine::doc::Document::new("Assembly");
+    assembly.links =
+        (1..=65_537).map(|id| (id, solidcraft_engine::doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
+    std::fs::write(&source, solidcraft_engine::io::write_design(&assembly).unwrap()).unwrap();
+    std::fs::write(&script, json!({"commands": [{"command": "file.copy", "params": {"path": source, "destination": destination}}]}).to_string())
+        .unwrap();
+
+    let results = json_output(cli().arg("run").arg(&script).arg("--results").output().unwrap());
+    assert!(destination.is_file());
+    assert_eq!(
+        results[0]["warnings"],
+        json!(["The link check for copy.sc reached its limit. No cycle was found in the links checked. You can continue using the design."])
+    );
+}
+
+#[test]
 fn script_relative_keeps_script_files_beside_the_script_and_cli_files_in_the_callers_folder() {
     for (relative_input, reporting) in
         [(false, vec![]), (true, vec!["--results"]), (false, vec!["--timings"]), (true, vec!["--results", "--timings"])]
@@ -166,6 +187,55 @@ fn script_relative_restores_the_callers_folder_for_profiling_even_after_an_error
     }
 }
 
+/// #22473: a profile says which feature and which part of a STEP file each span was for. The
+/// inserted part's feature span names the feature; the spans run on worker threads for it name
+/// the item of the file they read.
+#[cfg(feature = "profile")]
+#[test]
+fn a_profile_names_the_feature_and_step_part_of_each_span() {
+    let dir = Scratch::new();
+    let part = dir.0.join("part.step");
+    let make = dir.0.join("make.json");
+    std::fs::write(
+        &make,
+        json!({"commands": [
+            {"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4}},
+            {"command": "file.export_step", "params": {"path": part.to_string_lossy()}},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let output = cli().current_dir(&dir.0).arg("run").arg(&make).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let insert = dir.0.join("insert.json");
+    std::fs::write(&insert, json!({"commands": [{"command": "file.insert_step", "params": {"path": part.to_string_lossy()}}]}).to_string()).unwrap();
+    let output = cli().current_dir(&dir.0).arg("run").arg(&insert).args(["--profile-out", "trace.json"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.0.join("trace.json")).unwrap()).unwrap();
+    let spans: Vec<&serde_json::Value> = trace["traceEvents"].as_array().unwrap().iter().filter(|e| e["ph"] == "X").collect();
+    let features: Vec<_> = spans.iter().filter(|e| e["cat"] == "feature").collect();
+    assert!(!features.is_empty(), "{trace}");
+    assert!(features.iter().all(|e| e["args"]["feature"].is_string() && e["args"]["name"].is_string()), "{features:?}");
+    let bodies: Vec<_> = spans.iter().filter(|e| e["name"] == "step.body").collect();
+    assert!(!bodies.is_empty(), "{trace}");
+    assert!(bodies.iter().all(|e| e["args"]["item"].as_str().is_some_and(|item| item.starts_with('#'))), "{bodies:?}");
+    let reads: Vec<_> = spans.iter().filter(|e| e["name"] == "step.read_solid").collect();
+    assert!(!reads.is_empty(), "{trace}");
+    assert!(reads.iter().all(|e| e["args"]["item"].as_str().is_some_and(|item| item.starts_with('#'))), "{reads:?}");
+    let meshes: Vec<_> = spans.iter().filter(|e| e["name"] == "step.mesh_check").collect();
+    assert!(!meshes.is_empty(), "{trace}");
+    assert!(meshes.iter().all(|e| e["args"]["item"].as_str().is_some_and(|item| item.starts_with('#'))), "{meshes:?}");
+    for check in spans.iter().filter(|e| e["name"] == "step.check") {
+        assert!(check["args"]["part"].is_string(), "{check}");
+    }
+    for heal in spans.iter().filter(|e| e["name"] == "step.heal") {
+        assert!(heal["args"]["item"].as_str().is_some_and(|item| item.starts_with('#')), "{heal}");
+    }
+    for refused in spans.iter().filter(|e| e["name"] == "step.refused_surfaces") {
+        assert!(refused["args"]["item"].as_str().is_some_and(|item| item.starts_with('#')), "{refused}");
+    }
+}
+
 #[test]
 fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
     let dir = Scratch::new();
@@ -180,6 +250,9 @@ fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
         (&["--quality"][..], "--quality needs a value"),
         (&["--quality", "best"][..], "--quality must be standard, fine or finest, not `best`"),
         (&["--quality", "standard", "--quality", "best"][..], "--quality is given more than once"),
+        (&["second.json"][..], "run takes one script or design, and `second.json` is a second one"),
+        // The second file is named before `--params-file` is read, not a read error about it.
+        (&["second.json", "--params-file", "missing.json"][..], "run takes one script or design, and `second.json` is a second one"),
     ];
     for existing in [false, true] {
         let saved = dir.0.join(format!("{existing}.solidcraft"));
@@ -217,6 +290,12 @@ fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
             }
         }
     }
+    // A short option before the script is refused as one, not taken for the script.
+    let exported = dir.0.join("short.stl");
+    let output = cli().arg("run").arg("-o").arg(&exported).arg(&script).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("run doesn't take -o"), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!script_saved.exists() && !exported.exists());
 }
 
 #[test]
@@ -228,6 +307,9 @@ fn eval_and_inspect_reject_invalid_options_before_script_execution_or_reporting(
         (&["--in", "--quiet"][..], "--in needs a value"),
         (&["--out", "part.step"][..], "doesn't take --out"),
         (&["--unknown"][..], "doesn't take --unknown"),
+        // `eval edit.json part.sc` measured the script on an empty design: the design goes after --in.
+        (&["part.sc"][..], "takes one script or design, and `part.sc` is a second one; to run a script on a design, give the design with --in"),
+        (&["part.sc", "--params-file", "missing.json"][..], "takes one script or design, and `part.sc` is a second one"),
     ];
     for command in ["eval", "inspect"] {
         for existing in [false, true] {
@@ -670,7 +752,11 @@ fn snapshot_runs_its_script_on_the_in_design() {
         }
         Err(e) => panic!("{e}"),
     }
-    for (bad, says) in [(["--frobnicate", "1"], "doesn't take --frobnicate"), (["--width", "wide"], "--width must be 16 to 8192")] {
+    for (bad, says) in [
+        (["--frobnicate", "1"], "doesn't take --frobnicate"),
+        (["--width", "wide"], "--width must be 16 to 8192"),
+        (["second.json", "--no-grid"], "snapshot takes one script or design, and `second.json` is a second one"),
+    ] {
         let output = cli().arg("snapshot").arg(&base).arg("--out").arg(dir.0.join("x.png")).args(bad).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains(says), "{}", String::from_utf8_lossy(&output.stderr));
@@ -1033,6 +1119,14 @@ fn explicit_plugin_host_settings_allow_reviewed_larger_requests_and_reject_bad_p
     assert!(consumed > 0 && remaining < limit);
     assert_eq!(limit, 200_000_000_000);
     assert_eq!(consumed + remaining, limit);
+    // The reply carries the same figures without `--debug`, beside the run's limits (#26189).
+    let usage = serde_json::from_slice::<Value>(&output.stdout).unwrap()["usage"].clone();
+    assert_eq!((&usage["fuel_consumed"], &usage["fuel_limit"]), (&json!(consumed), &json!(limit)), "{usage}");
+    assert_eq!((&usage["host_calls"], &usage["host_calls_limit"]), (&json!(2), &json!(300)), "{usage}");
+    // The fixture grows its memory by 2048 pages, past the 128 MiB default ceiling, of the 256 MiB it asks for.
+    let (peak, memory_limit) = (usage["memory_peak_bytes"].as_u64().unwrap(), usage["memory_limit_bytes"].as_u64().unwrap());
+    assert!(peak > 128 << 20 && peak <= memory_limit && memory_limit == 256 << 20, "{usage}");
+    assert!(usage["running_ms"].as_u64().unwrap() <= 80000 && usage["deadline_ms"] == 80000, "{usage}");
     let mut bom = vec![0xef, 0xbb, 0xbf];
     bom.extend(json!({"max_memory_mib":512}).to_string().as_bytes());
     std::fs::write(&policy, bom).unwrap();
@@ -1218,6 +1312,92 @@ fn run_param_overrides_the_design_given_with_in_before_the_script_runs() {
     .unwrap();
     let out = json_output(cli().arg("run").arg(&script).arg("--in").arg(&design).args(["--param", "width=30mm"]).output().unwrap());
     assert!((volume(&out) - 1501.0).abs() < 1e-6, "{out}");
+}
+
+/// #22309: a plain JSON command script is the template. `--param` (and `--params-file`) give a
+/// parameter the script adds itself, so the script runs with that value instead of its own, on
+/// every path `run` takes and in `eval`, and the script file is left as it was.
+#[test]
+fn run_param_sets_a_parameter_the_script_adds_itself() {
+    let scratch = Scratch::new();
+    let template = scratch.0.join("template.json");
+    let text = json!({"commands": [
+        {"command": "parameters.add", "params": {"name": "width", "expression": "20 mm"}},
+        {"command": "parameters.add", "params": {"name": "depth", "value": "10 mm"}},
+        {"command": "solid.box", "params": {"length": "width", "width": "depth", "height": 5}}
+    ]})
+    .to_string();
+    std::fs::write(&template, &text).unwrap();
+    let run = |extra: &[&str]| json_output(cli().arg("run").arg(&template).args(extra).output().unwrap());
+    assert!((volume(&run(&[])) - 1000.0).abs() < 1e-6);
+    let wider = run(&["--param", "width=30mm"]);
+    assert!((volume(&wider) - 1500.0).abs() < 1e-6, "{wider}");
+    // A `value` in the script is replaced too, and a later override of one name wins.
+    let both = run(&["--param", "depth=20mm", "--param", "width=30mm", "--param", "width=40mm"]);
+    assert!((volume(&both) - 4000.0).abs() < 1e-6, "{both}");
+    let evaluated = json_output(cli().arg("eval").arg(&template).args(["--param", "width=30mm"]).output().unwrap());
+    assert!((volume(&evaluated) - 1500.0).abs() < 1e-6, "{evaluated}");
+    // With --results, the script's own step reports the value given.
+    let results = run(&["--results", "--param", "width=30mm"]);
+    assert!((results[0]["value"].as_f64().unwrap() - 30.0).abs() < 1e-9, "{results}");
+    let file = scratch.0.join("sizes.json");
+    std::fs::write(&file, json!({"width": "30 mm", "depth": 20}).to_string()).unwrap();
+    let from_file = json_output(cli().arg("run").arg(&template).arg("--params-file").arg(&file).output().unwrap());
+    assert!((volume(&from_file) - 3000.0).abs() < 1e-6, "{from_file}");
+    // A design saved from it carries the value given.
+    let saved = scratch.0.join("cabinet.sc");
+    let made = cli().arg("run").arg(&template).args(["--param", "width=30mm", "--quiet", "--save"]).arg(&saved).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    assert!((volume(&json_output(cli().arg("run").arg(&saved).output().unwrap())) - 1500.0).abs() < 1e-6);
+    assert_eq!(std::fs::read_to_string(&template).unwrap(), text);
+}
+
+/// #22309: `--param` replaces the value a script starts a parameter with, at the first step that
+/// sets it; a `parameters.change` later in the script still changes it, as without the override.
+#[test]
+fn run_param_leaves_a_later_change_in_the_script_alone() {
+    let scratch = Scratch::new();
+    let template = scratch.0.join("template.json");
+    let text = json!({"commands": [
+        {"command": "parameters.add", "params": {"name": "width", "expression": "20 mm"}},
+        {"command": "solid.box", "params": {"length": "width", "width": 10, "height": 5}},
+        {"command": "parameters.change", "params": {"name": "width", "expression": "30 mm"}}
+    ]})
+    .to_string();
+    std::fs::write(&template, &text).unwrap();
+    let values = |extra: &[&str]| {
+        let results = json_output(cli().arg("run").arg(&template).arg("--results").args(extra).output().unwrap());
+        (results[0]["value"].as_f64().unwrap(), results[2]["value"].as_f64().unwrap())
+    };
+    let (first, last) = values(&[]);
+    assert!((first - 20.0).abs() < 1e-9 && (last - 30.0).abs() < 1e-9, "{first} {last}");
+    let (first, last) = values(&["--param", "width=100mm"]);
+    assert!((first - 100.0).abs() < 1e-9 && (last - 30.0).abs() < 1e-9, "{first} {last}");
+}
+
+/// #22309: with `--in DESIGN`, an override the design has is set on it before the script runs,
+/// and one only the script adds is given to the script; a name neither has fails, naming it.
+#[test]
+fn run_param_splits_overrides_between_the_design_and_the_script_on_top() {
+    let scratch = Scratch::new();
+    let design = parametric_design(&scratch);
+    let script = scratch.0.join("lid.json");
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command": "parameters.add", "params": {"name": "lid", "expression": "1 mm"}},
+            {"command": "solid.box", "params": {"length": "lid", "width": 1, "height": 1, "corner": [100, 0, 0]}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let run = |extra: &[&str]| cli().arg("run").arg(&script).arg("--in").arg(&design).args(extra).output().unwrap();
+    let out = json_output(run(&["--param", "width=30mm", "--param", "lid=3mm"]));
+    assert!((volume(&out) - 1503.0).abs() < 1e-6, "{out}");
+    let typo = run(&["--param", "lidd=3mm"]);
+    assert!(!typo.status.success());
+    let words = String::from_utf8_lossy(&typo.stderr);
+    assert!(words.contains("lidd") && words.contains("the design has no parameter"), "{words}");
 }
 
 #[test]

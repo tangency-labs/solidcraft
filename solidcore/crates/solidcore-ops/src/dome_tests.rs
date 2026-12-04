@@ -10,10 +10,10 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use crate::dome::{DomeRefusal, DomeShape};
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::face_bounding_box;
-use solidcore::topology::brep::dome::{DomeRefusal, DomeShape};
 
 use crate::boolean::boolean;
 use crate::dome::dome;

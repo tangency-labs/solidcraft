@@ -1,5 +1,7 @@
 //! Change a placed standard part through the existing, undoable `parts.resize` command.
 
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::Field;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -9,7 +11,6 @@ use crate::SolveApp;
 use crate::dialogs::Kind;
 use crate::dialogs_parts::Family;
 use crate::selection::SelInput;
-use crate::ui_kit::{choice_row, row};
 
 /// The active catalogue configuration belongs to the shared part, not its placements.
 pub(crate) fn configuration(app: &SolveApp, component: u64) -> Option<String> {
@@ -177,7 +178,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 /// Change Part Size has no standard part to work on: say what it takes, not the command's
 /// "`component` must be an id or a name" (#8735).
 pub(crate) fn needs_a_part(app: &mut SolveApp) {
-    let hint = app.tr("ui.part_size_needs_a_part").to_owned();
+    let hint = tr!(app, "ui.part_size_needs_a_part").to_owned();
     app.set_status(hint, true);
 }
 
@@ -192,26 +193,23 @@ pub fn open(app: &mut SolveApp, component: u64) {
     app.start("parts.resize");
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Resize) -> bool {
-    row(ui, "Type", |ui| {
-        ui.add(egui::Label::new(format!("{} ({})", crate::dialogs_parts::family_name(&k.family), k.family.standard)).wrap());
-    });
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Resize) -> bool {
+    let family = format!("{} ({})", crate::dialogs_parts::family_name(&k.family), k.family.standard);
+    host.show([Field::value("family", "Type", &family)]);
     let sizes: Vec<&str> = k.family.sizes.iter().map(|s| s.0.as_str()).collect();
-    choice_row(ui, "Size", "part_resize_size", &mut k.size, &sizes);
+    host.show([Field::choice("part_resize_size", "Size", &mut k.size, &sizes)]);
     if let Some(lengths) = k.lengths() {
         let mut index = k.length.and_then(|l| lengths.iter().position(|x| *x == l)).unwrap_or(0);
         let labels: Vec<String> = lengths.iter().map(|l| crate::dialogs_parts::length_label(app, &k.family.id, *l)).collect();
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-        choice_row(ui, "Length", "part_resize_length", &mut index, &labels);
+        host.show([Field::choice("part_resize_length", "Length", &mut index, &labels)]);
         k.length = lengths.get(index).copied();
     }
-    crate::dialogs_parts::thread_row(ui, &k.family, &mut k.modeled);
+    host.show(crate::dialogs_parts::thread_fields(&k.family, &mut k.modeled));
     if let Some((size, _)) = k.family.sizes.get(k.size) {
-        row(ui, "Configuration", |ui| {
-            ui.label(configuration_name(&k.family.id, size, k.length));
-        });
+        host.show([Field::value("configuration", "Configuration", &configuration_name(&k.family.id, size, k.length))]);
     }
-    crate::ui_kit::text(ui, solidcraft_ui_text::tr("ui.part_size_shared"), crate::ui_kit::Text::Hint("part_size_shared"));
+    host.show([Field::hint("part_size_shared", tr!("ui.part_size_shared"))]);
     false
 }
 
@@ -258,6 +256,19 @@ mod tests {
     use solidcore_record::Vec3;
     use solidcraft_engine::Session;
     use solidcraft_engine::geom::MeshGeom;
+
+    /// The placements as they are after a resize (#24143): the ones named `{from}:{n}` follow the part's
+    /// default name to `{to}:{n}`; everything else about them is as it was.
+    fn renamed(occurrences: &[solidcraft_engine::doc::Occurrence], from: &str, to: &str) -> Vec<solidcraft_engine::doc::Occurrence> {
+        let mut out = occurrences.to_vec();
+        for o in &mut out {
+            let n = o.name.strip_prefix(from).and_then(|r| r.strip_prefix(':')).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if let Some(n) = n.map(str::to_string) {
+                o.name = format!("{to}:{n}");
+            }
+        }
+        out
+    }
 
     fn part(family: &str, size: &str, length: Option<f64>) -> (SolveApp, u64) {
         let mut app = SolveApp::new(Session::default(), crate::Services::default());
@@ -371,7 +382,7 @@ mod tests {
         apply(&mut h.app);
         h.frames(3);
         assert_eq!(crate::browser::drawn_rows().iter().filter(|(label, _, _, _)| label.ends_with("[M8×25]")).count(), 2);
-        assert_eq!(h.app.session.doc.occurrences, occurrences);
+        assert_eq!(h.app.session.doc.occurrences, renamed(&occurrences, "SHCS M6x20", "SHCS M8x25"));
         assert_eq!(h.app.session.doc.assembly.joints, joints);
         assert_eq!(h.app.session.undo.len(), undo + 1);
         assert_eq!(h.app.session.active_occurrence_path, Some(vec![second]));
@@ -386,7 +397,7 @@ mod tests {
         reopened.execute("doc.open", &json!({"path":file})).unwrap();
         let reopened = SolveApp::new(reopened, Default::default());
         assert_eq!(configuration(&reopened, component).as_deref(), Some("M8×25"));
-        assert_eq!(reopened.session.doc.occurrences, occurrences);
+        assert_eq!(reopened.session.doc.occurrences, renamed(&occurrences, "SHCS M6x20", "SHCS M8x25"));
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(file.with_extension("solidcraft.bak"));
     }
@@ -419,7 +430,7 @@ mod tests {
         assert_eq!(app.session.undo.len(), undo);
         change(&mut app, "M6", Some(30.0));
         apply(&mut app);
-        assert_eq!(app.session.doc.occurrences, occurrences);
+        assert_eq!(app.session.doc.occurrences, renamed(&occurrences, "SHCS M5x20.5", "SHCS M6x30"));
         assert_eq!(app.session.doc.parts[&id].size, "M6");
         assert_eq!(app.session.doc.parts[&id].length, Some(30.0));
         assert_eq!(app.session.undo.len(), undo + 1);
@@ -444,7 +455,7 @@ mod tests {
         change(&mut app, "M8", Some(25.0));
         apply(&mut app);
         assert_eq!(app.session.doc.assembly.joints, joints);
-        assert_eq!(app.session.doc.occurrences, occurrences);
+        assert_eq!(app.session.doc.occurrences, renamed(&occurrences, "SHCS M6x20", "SHCS M8x25"));
         let state = app.session.world_state().unwrap();
         let body = state.bodies.iter().find(|b| app.session.doc.model_body_component(b) == id).unwrap();
         let bounds = body.mesh().bounds();
@@ -488,7 +499,7 @@ mod tests {
             assert!(app.dialog.is_none());
             let (text, _, error) = app.status.clone().expect("a status message");
             assert!(error);
-            assert_eq!(text, app.tr("ui.part_size_needs_a_part"));
+            assert_eq!(text, tr!(app, "ui.part_size_needs_a_part"));
             // Nothing ran: the design and its history are as they were, and no message carries
             // the command's own error.
             assert_eq!(app.session.doc, doc);

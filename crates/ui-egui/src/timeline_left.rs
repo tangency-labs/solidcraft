@@ -5,9 +5,7 @@ use egui::{Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
 
 use crate::history_rows::{HistoryFeature, HistoryRows};
-use crate::timeline::{
-    TimelineKind, clipboard_buttons, delete_after_marker_button, delete_button, delete_features, message_button, selected_feature_ids,
-};
+use crate::timeline::{TimelineKind, delete_features, selected_feature_ids};
 use crate::{SolveApp, icons};
 use solidcraft_theme::Tokens;
 
@@ -160,9 +158,9 @@ fn vertical_marker(app: &mut SolveApp, ui: &mut egui::Ui, drag: &mut Option<Drag
         *drag = Some(Drag::Marker);
     }
     if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    response.backing_on_hover_text(solidcraft_ui_text::tr("ui.history_marker_tip"));
+    response.backing_on_hover_text(tr!("ui.history_marker_tip"));
     rect.center().y
 }
 
@@ -307,81 +305,110 @@ fn select_item(app: &mut SolveApp, ui: &egui::Ui, item: TimelineItem, order: &[T
     }
 }
 
-pub(crate) fn selection_actions(app: &mut SolveApp, ui: &mut egui::Ui, groups: &[solidcraft_engine::doc::TimelineGroup], feature_menu: bool) {
+pub(crate) fn selection_items(app: &SolveApp, groups: &[solidcraft_engine::doc::TimelineGroup], feature_menu: bool) -> Vec<crate::ui_kit::Item> {
+    use crate::ui_kit::Item;
     let features = selected_feature_ids(app);
     let selected_groups = app.tree.picked_timeline_groups.clone();
-    let has_selection = !features.is_empty() || !selected_groups.is_empty();
-    if has_selection {
-        if crate::ui_kit::menu::button(ui, "Add to New Folder", "feature_group").clicked() {
-            let result = app.run("timeline.group", json!({"features": features, "groups": selected_groups}));
-            if let Ok(result) = result
-                && let Some(group) = result.get("group").and_then(serde_json::Value::as_u64)
-            {
-                crate::timeline_folders::set_open(app, group, true);
-                start_folder_rename(app, group);
-            }
-            ui.close();
-        }
-        let grouped = features.iter().any(|feature| group_for(groups, *feature).is_some()) || !selected_groups.is_empty();
-        if grouped && crate::ui_kit::menu::button(ui, "Remove from Folder", "feature_group").clicked() {
-            let mut params = json!({"group": null});
+    let mut items = Vec::new();
+    if !features.is_empty() || !selected_groups.is_empty() {
+        items.push(
+            Item::action("ui.history.newFolder", "Add to New Folder", "feature_group").with(json!({"features":features,"groups":selected_groups})),
+        );
+        if features.iter().any(|feature| group_for(groups, *feature).is_some()) || !selected_groups.is_empty() {
+            let mut params = json!({"group":null});
             if !features.is_empty() {
                 params["features"] = json!(features);
             }
             if !selected_groups.is_empty() {
                 params["groups"] = json!(selected_groups);
             }
-            let _ = app.run("timeline.move_to_group", params);
-            ui.close();
+            items.push(Item::action("ui.history.removeFromFolder", "Remove from Folder", "feature_group").with(params));
         }
     }
-    if !app.tree.picked_timeline_groups.is_empty() {
-        if !features.is_empty() || !selected_groups.is_empty() {
-            ui.separator();
+    if !selected_groups.is_empty() {
+        if !items.is_empty() {
+            items.push(Item::sep());
         }
-        if crate::ui_kit::menu::button(ui, "Delete Selected Folders", "delete")
-            .backing_on_hover_text(solidcraft_ui_text::tr("timeline.delete_folders_tip"))
-            .clicked()
-        {
-            let ids = app.tree.picked_timeline_groups.clone();
-            let _ = app.run("timeline.ungroup", json!({"groups": ids}));
-            app.tree.picked_timeline_groups.clear();
-            ui.close();
-        }
-        // The folders' own features and those of nested folders, as `timeline.suppress` and
-        // `timeline.delete` take them with `groups` (#7219).
         let contents = folder_features(app, &selected_groups);
+        // Roll the history marker to the end of the folders: after the last feature they hold, in
+        // timeline order, as a feature row's Roll Back Here rolls to after its own feature
+        // (#25954). A folder of joints alone has no feature to stop after. The feature menu is
+        // left out: it already offers Roll Back Here for the feature it was opened on.
+        if !feature_menu {
+            let roll = Item::action("ui.history.rollFolderBack", "Roll Back Here", "rollback")
+                .on_if(!contents.is_empty())
+                .with(json!({"groups":selected_groups}));
+            items.push(roll);
+        }
+        let mut remove = Item::action("ui.history.deleteFolders", "Delete Selected Folders", "delete").with(json!({"groups":selected_groups}));
+        remove.tip = Some(tr!("timeline.delete_folders_tip").to_string());
+        items.push(remove);
         let joints = folder_joints(app, &selected_groups);
         let has_contents = !contents.is_empty() || !joints.is_empty();
         let all_suppressed = has_contents
             && contents.iter().all(|id| app.session.doc.feature(*id).is_some_and(|f| f.suppressed))
             && joints.iter().all(|id| app.session.doc.assembly.joints.iter().any(|joint| joint.id == *id && joint.suppressed));
-        let label = if all_suppressed { "Unsuppress Selected Folders" } else { "Suppress Selected Folders" };
-        if crate::ui_kit::menu::button_enabled(ui, label, "suppress", has_contents)
-            .backing_on_hover_text(solidcraft_ui_text::tr("timeline.suppress_folders_tip"))
-            .clicked()
-        {
-            let _ = app.run_heavy("timeline.suppress", json!({"groups": selected_groups, "suppressed": !all_suppressed}));
-            ui.close();
-        }
-        if crate::ui_kit::menu::button(ui, "Delete Folders and Features…", "delete")
-            .backing_on_hover_text(solidcraft_ui_text::tr("timeline.delete_folders_with_features_tip"))
-            .clicked()
-        {
-            crate::timeline::delete_folders(app, selected_groups.clone(), contents);
-            app.tree.picked_timeline_groups.clear();
-            ui.close();
-        }
+        let mut suppress = Item::action(
+            "ui.history.suppressFolders",
+            if all_suppressed { "Unsuppress Selected Folders" } else { "Suppress Selected Folders" },
+            "suppress",
+        )
+        .on_if(has_contents)
+        .with(json!({"groups":selected_groups,"suppressed":!all_suppressed}));
+        suppress.tip = Some(tr!("timeline.suppress_folders_tip").to_string());
+        items.push(suppress);
+        let mut delete = Item::action("ui.history.deleteFoldersWithFeatures", "Delete Folders and Features…", "delete")
+            .with(json!({"groups":selected_groups,"features":contents}));
+        delete.tip = Some(tr!("timeline.delete_folders_with_features_tip").to_string());
+        items.push(delete);
     }
-    // A feature's menu has its own Delete, which deletes the selection ([`delete_button`]): a
-    // right-click on a feature outside the selection selects that feature first.
     if !features.is_empty() && !feature_menu {
-        ui.separator();
-        if crate::ui_kit::menu::button(ui, "Delete Selected Features…", "delete").clicked() {
-            delete_features(app, features);
-            ui.close();
-        }
+        items.push(Item::sep());
+        items.push(Item::action("ui.history.deleteSelectedFeatures", "Delete Selected Features…", "delete").with(json!({"features":features})));
     }
+    items
+}
+
+pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item) -> bool {
+    let p = item.params.clone().unwrap_or_else(|| json!({}));
+    let ids =
+        |key: &str| p.get(key).and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_u64).collect::<Vec<_>>();
+    match item.id.as_str() {
+        "ui.history.newFolder" => {
+            if let Ok(result) = app.run("timeline.group", p.clone())
+                && let Some(group) = result.get("group").and_then(serde_json::Value::as_u64)
+            {
+                crate::timeline_folders::set_open(app, group, true);
+                start_folder_rename(app, group);
+            }
+        }
+        "ui.history.removeFromFolder" => {
+            let _ = app.run("timeline.move_to_group", p.clone());
+        }
+        "ui.history.rollFolderBack" => {
+            // The last feature the folders and the folders nested in them hold, which is the last
+            // one in timeline order: `timeline.roll_to` keeps that feature and everything before it
+            // active.
+            let groups = ids("groups");
+            if let Some(last) = folder_features(app, &groups).last().copied() {
+                let _ = app.run_heavy("timeline.roll_to", json!({"feature": last}));
+            }
+        }
+        "ui.history.deleteFolders" => {
+            let _ = app.run("timeline.ungroup", p.clone());
+            app.tree.picked_timeline_groups.clear();
+        }
+        "ui.history.suppressFolders" => {
+            let _ = app.run_heavy("timeline.suppress", p.clone());
+        }
+        "ui.history.deleteFoldersWithFeatures" => {
+            crate::timeline::delete_folders(app, ids("groups"), ids("features"));
+            app.tree.picked_timeline_groups.clear();
+        }
+        "ui.history.deleteSelectedFeatures" => delete_features(app, ids("features")),
+        _ => return false,
+    }
+    true
 }
 
 /// Delete selected timeline folders while preserving their features and nested folders.
@@ -641,10 +668,11 @@ fn timeline_group_name(
         if !names {
             return false;
         }
+        let display_name = solidcraft_ui_text::bidi::visual(&group.name);
         ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(
             pos2(rect.left() + 40.0 + offset, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            &group.name,
+            &display_name,
             egui::FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             if faint { t.text.gamma_multiply(0.42) } else { t.text },
         );
@@ -779,15 +807,19 @@ fn vertical_group_row(
     if response.secondary_clicked() && !selected {
         select_only(app, TimelineItem::Group(group.id));
     }
-    crate::ui_kit::Menu::context(&response, |ui| {
-        if crate::ui_kit::menu::button(ui, "Rename Folder", "rename").clicked() {
-            start_folder_rename(app, group.id);
-            ui.close();
+    if crate::ui_kit::Menu::context_active(&response) {
+        let mut menu = vec![crate::ui_kit::Item::action("rename_folder", "Rename Folder", "rename")];
+        menu.extend(crate::timeline::edit_holes_item(app, group.id));
+        menu.push(crate::ui_kit::Item::sep());
+        menu.extend(selection_items(app, &table.groups, false));
+        if let Some(picked) = crate::ui_kit::Menu::context_items(&response, &menu) {
+            if picked.id == "rename_folder" {
+                start_folder_rename(app, group.id);
+            } else if !crate::timeline::run_holes_item(app, &picked) {
+                run_selection_item(app, &picked);
+            }
         }
-        crate::timeline::edit_holes_item(app, ui, group.id);
-        ui.separator();
-        selection_actions(app, ui, &table.groups, false);
-    });
+    }
     open
 }
 
@@ -991,8 +1023,9 @@ pub(crate) fn vertical_features(app: &mut SolveApp, ui: &mut egui::Ui, names: bo
     crate::dialogs_assembly::timeline_joints_vertical(app, ui);
 
     let mut drag = rows.drag.take();
-    if drag.is_some() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    // The marker moves up and down, so it keeps its arrows; dragged rows show the closed hand.
+    if let Some(active) = &drag {
+        ui.ctx().set_cursor_icon(if matches!(active, Drag::Marker) { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::Grabbing });
     }
     // The marker dropped where it already is needs no bar: the marker shows the spot.
     if let (Some(active), Some(pointer)) = (drag.as_ref(), pointer)
@@ -1107,7 +1140,7 @@ fn feature_row(app: &mut SolveApp, ui: &mut egui::Ui, rows: &mut Rows, index: us
         || rows.reveal == Some(id)
         || ui.ctx().is_being_dragged(row_id)
         || ui.memory(|memory| memory.has_focus(row_id))
-        || egui::Popup::is_any_open(ui.ctx())
+        || (egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx()))
         || draw_every_row();
     if shown {
         let sense = if reference { Sense::click() } else { Sense::click_and_drag() };
@@ -1120,6 +1153,7 @@ fn feature_row(app: &mut SolveApp, ui: &mut egui::Ui, rows: &mut Rows, index: us
         let depth = group_id.map_or(1, |group| table.depth_of(group) + 2) + usize::from(row_kind == RowKind::Nested);
         crate::sketch_pattern_tree::rows(app, ui, id, depth, "timeline", None, false);
         crate::sketch_link_tree::rows(app, ui, id, depth, "timeline", false);
+        crate::sketch_group_tree::rows(app, ui, id, depth, "timeline", None, false);
     }
     if let Some(listed) = listed.filter(|_| names && fold_open) {
         for child in listed {
@@ -1200,9 +1234,10 @@ fn feature_row_body(
     // Dragged features take the colour of their drop bar, with the sketches listed under them.
     let dragged = matches!(&rows.drag, Some(Drag::Items(items)) if items.features.contains(&id)
         || (row_kind == RowKind::Nested && plan.host(id).is_some_and(|host| items.features.contains(&host))));
+    let display_name = crate::i18n::tr_name(name);
     crate::ui_kit::HistoryChip {
         icon,
-        name,
+        name: &display_name,
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
         selected,
         hovered: response.hovered() || rows.from_view.contains(&Some(id)) || rows.linked_hover == Some(id),
@@ -1235,7 +1270,8 @@ fn feature_row_body(
         crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
-            let listed = solidcraft_ui_text::format("ui.history_sketch_listed_under", &[("feature", host)]);
+            let host = crate::i18n::tr_name(host);
+            let listed = tr!("ui.history_sketch_listed_under", feature = &host);
             crate::ui_kit::text(ui, &listed, crate::ui_kit::Text::Value("history_listed_under", false));
         }
     });
@@ -1243,76 +1279,49 @@ fn feature_row_body(
         if let Some((key, default)) = fold {
             crate::browser::toggle_fold(app, key, *default);
         }
-    } else if response.clicked() && !crate::timeline::pick_feature_into_dialog(app, id, ui.input(|i| i.modifiers)) {
-        select_item(app, ui, TimelineItem::Feature(id), order);
+    } else if response.clicked() {
+        let modifiers = ui.input(|i| i.modifiers);
+        // A plain click on a sketch gives an open Extrude, Revolve or Emboss its profiles, as
+        // the bottom History and the Browser's Sketches folder do (#23872).
+        if !crate::timeline::pick_feature_into_dialog(app, id, modifiers) && !(!modifiers.any() && crate::browser::pick_sketch_into_dialog(app, id)) {
+            select_item(app, ui, TimelineItem::Feature(id), order);
+        }
     }
     if response.double_clicked() && !on_fold {
         rows.edit = Some(id);
     }
-    let sketch = kind.profile_sketch();
     if response.secondary_clicked() && !selected {
         select_only(app, TimelineItem::Feature(id));
     }
-    let mut edit = false;
-    let (edit_label, edit_icon) = crate::timeline::edit_label(*kind);
-    crate::ui_kit::Menu::context(&response, |ui| {
-        // On several selected features an entry acts on them all or cannot be used; the entries
-        // that take one feature go through `one_row`.
-        let rule = crate::timeline::menu_rule(app, id);
-        if rule.one_row(|on| crate::ui_kit::menu::button_enabled(ui, edit_label, edit_icon, on)).clicked() {
-            edit = true;
-            ui.close();
+    if crate::ui_kit::Menu::context_active(&response) {
+        let mut menu = crate::timeline::feature_items(app, id);
+        // Folder selection actions belong to this History layout; the remaining feature actions
+        // reuse the same definitions as the bottom History and Browser.
+        menu.retain(|item| !matches!(item.id.as_str(), "ui.groupFeatures" | "ui.deleteAfterMarker" | "ui.findBrowser" | "ui.editDimensions"));
+        for item in &mut menu {
+            if item.id == "timeline.suppress" && item.params.as_ref().is_some_and(|p| p.get("feature").is_some()) {
+                item.label = if *suppressed { "Unsuppress Feature" } else { "Suppress Feature" }.into();
+            }
         }
-        crate::timeline::sketch_plane_button(app, ui, id);
-        if let Some(sketch) = sketch
-            && rule
-                .one_row(|on| {
-                    let row = crate::ui_kit::menu::button_enabled(ui, "Edit Profile Sketch", "sketch", on);
-                    // The sketch it opens, on hover (#20405); a reason it is off takes its place.
-                    match crate::timeline::profile_sketch_tip(app, sketch.0).filter(|_| on) {
-                        Some(tip) => {
-                            use crate::ui_kit::BackingTooltipExt as _;
-                            row.backing_on_hover_text(tip)
-                        }
-                        None => row,
-                    }
-                })
-                .clicked()
-        {
-            app.edit_sketch(sketch.0);
-            ui.close();
+        if let Some(rename) = menu.iter_mut().find(|item| item.id == "ui.rename") {
+            rename.label = "Rename Feature".into();
         }
-        if rule.one_row(|on| crate::ui_kit::menu::button_enabled(ui, "Rename Feature", "rename", on)).clicked() {
-            crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::Feature(id), rect.center());
-            ui.close();
+        if let Some(roll) = menu.iter_mut().find(|item| item.id == "timeline.roll_to") {
+            roll.label = "Roll Back Here".into();
         }
-        // The entry for every selected feature takes this one's place. With the rule off it is
-        // an extra entry, and this one still acts on this feature alone.
-        if !rule.many && crate::ui_kit::menu::button(ui, if *suppressed { "Unsuppress Feature" } else { "Suppress Feature" }, "suppress").clicked() {
-            let _ = app.run_heavy("timeline.suppress", json!({"feature": id}));
-            ui.close();
+        let delete_at = menu.iter().position(|item| item.id == "ui.deleteFeatures").unwrap_or(menu.len());
+        let selection = selection_items(app, groups, true);
+        menu.splice(delete_at..delete_at, selection);
+        menu.extend(crate::timeline::delete_after_marker_item(app, id, index, marker, None));
+        if let Some(picked) = crate::ui_kit::Menu::context_items(&response, &menu) {
+            if picked.id == "ui.editFeature" {
+                rows.edit = Some(id);
+            } else if picked.id == "ui.rename" {
+                crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::Feature(id), rect.center());
+            } else if !run_selection_item(app, &picked) {
+                crate::context_menu::run_item(app, &picked, rect.center());
+            }
         }
-        if let Some((label, params)) = crate::timeline::suppress_selected(app, id)
-            && crate::ui_kit::menu::button(ui, &label, "suppress").clicked()
-        {
-            let _ = app.run_heavy("timeline.suppress", params);
-            ui.close();
-        }
-        if rule.one_row(|on| crate::ui_kit::menu::button_enabled(ui, "Roll Back Here", "rollback", on)).clicked() {
-            let _ = app.run_heavy("timeline.roll_to", json!({"feature": id}));
-            ui.close();
-        }
-        ui.separator();
-        clipboard_buttons(app, ui, id);
-        message_button(app, ui, id);
-        ui.separator();
-        selection_actions(app, ui, groups, true);
-        ui.separator();
-        delete_button(app, ui, id);
-        delete_after_marker_button(app, ui, id, index, marker, None);
-    });
-    if edit {
-        rows.edit = Some(id);
     }
 }
 
@@ -1857,6 +1866,50 @@ mod tests {
         assert_eq!(harness.app.session.doc.timeline_groups.len(), 2, "one undo step");
     }
 
+    /// A folder's menu rolls the history marker to the end of the folder, as a feature row's Roll
+    /// Back Here rolls to its own feature: what the folder and the folders nested in it hold stays
+    /// active, and everything after it is rolled back (#25954).
+    #[test]
+    fn folder_menu_rolls_the_history_marker_to_the_end_of_the_folder() {
+        let mut harness = Harness::new();
+        harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        for (name, x) in [("Stock", 0), ("Inside", 20), ("Nested", 40), ("Later", 60)] {
+            let params = json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body", "name": name});
+            harness.app.run("solid.box", params).unwrap();
+        }
+        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "features": ["Nested"]})).unwrap()["group"].as_u64().unwrap();
+        harness.app.run("timeline.group", json!({"name": "Inner", "features": ["Inside"], "parent": outer})).unwrap();
+        harness.frames(4);
+        let drawn = |harness: &Harness| harness.app.session.model.state().bodies.len();
+        assert_eq!(drawn(&harness), 4, "the whole history is active to start with");
+
+        // The nested folder holds one feature: the marker stops after it.
+        folder_menu(&mut harness, "Inner", "Roll Back Here");
+        assert_eq!(harness.app.session.doc.marker, Some(2), "the marker sits after the folder's feature");
+        assert_eq!(drawn(&harness), 2);
+
+        // The outer folder holds its own feature and the nested one, so it ends later: the last
+        // feature in the history, not the last one grouped.
+        folder_menu(&mut harness, "Outer", "Roll Back Here");
+        assert_eq!(harness.app.session.doc.marker, Some(3));
+        assert_eq!(drawn(&harness), 3);
+    }
+
+    /// A folder of joints has no feature to stop after, so its menu's Roll Back Here is off.
+    #[test]
+    fn a_folder_of_joints_alone_cannot_roll_the_history_back() {
+        let mut harness = Harness::new();
+        harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        harness.app.run("component.create", json!({"name":"Part"})).unwrap();
+        let joint = harness.app.run("joint.as_built", json!({"type":"rigid", "a":0, "b":"Part", "name":"Glue"})).unwrap()["joint"].as_u64().unwrap();
+        let group = harness.app.run("timeline.group", json!({"name":"Joints", "joints":[joint]})).unwrap()["group"].as_u64().unwrap();
+        harness.frames(4);
+        harness.app.tree.picked_timeline_groups = vec![group];
+        let groups = harness.app.session.doc.timeline_groups.clone();
+        let roll = selection_items(&harness.app, &groups, false).into_iter().find(|item| item.id == "ui.history.rollFolderBack");
+        assert!(roll.is_some_and(|item| !item.enabled), "a joint folder is not a place to roll back to");
+    }
+
     /// When a feature outside the folder needs one inside, the delete asks first, and its Delete
     /// takes the folder as well (#7219).
     #[test]
@@ -2235,6 +2288,29 @@ mod tests {
     }
 
     #[test]
+    fn a_sketch_clicked_in_the_history_rows_fills_an_open_extrude() {
+        let mut h = nested_history();
+        let profile = square(&mut h, "Profile", 0.0);
+        extrude(&mut h, "Profile", "Block", "new");
+        extrude(&mut h, "Profile", "Copy", "new");
+        h.settle();
+        h.step(&json!({"click": {"handle": "timeline-sketches-fold:Block"}})).unwrap();
+        h.step(&json!({"click": {"handle": "timeline-sketches-fold:Copy"}})).unwrap();
+        h.settle();
+        for row in ["timeline:Profile", "timeline-reference:Copy:Profile"] {
+            h.app.run("select.clear", json!({})).unwrap();
+            h.app.start("solid.extrude");
+            h.frames(2);
+            h.step(&json!({"click": {"handle": row}})).unwrap();
+            h.frames(2);
+            let dialog = h.app.dialog.take().unwrap();
+            let picked = dialog.inputs.iter().any(|input| !input.items.is_empty());
+            assert!(picked, "{row} gives Extrude the profiles of sketch {profile}");
+            assert!(!h.app.session.has_selection(), "{row} is a pick, not a selection");
+        }
+    }
+
+    #[test]
     fn a_sketch_several_features_use_is_listed_under_the_first_and_the_others_select_it() {
         let mut h = nested_history();
         let profile = square(&mut h, "Profile", 0.0);
@@ -2462,7 +2538,10 @@ mod tests {
             let sketch = matches!(feature.5, TimelineKind::Sketch);
             assert_eq!(
                 sketch && table.has_patterns[index],
-                sketch && (crate::sketch_pattern_tree::has_patterns(app, feature.0) || crate::sketch_link_tree::has_links(app, feature.0))
+                sketch
+                    && (crate::sketch_pattern_tree::has_patterns(app, feature.0)
+                        || crate::sketch_link_tree::has_links(app, feature.0)
+                        || crate::sketch_group_tree::has_groups(app, feature.0))
             );
         }
         for (at, group) in groups.iter().enumerate() {
@@ -2862,5 +2941,94 @@ mod tests {
 
         assert!(handle_at("timeline:HiddenExtrude").is_none(), "hidden feature is left out");
         assert!(handle_at("timeline:RootSketch").is_some(), "visible sketch keeps its own row");
+    }
+
+    /// Default auto-generated feature names in Historique (`timeline_left`) localize according to
+    /// the active UI locale while user-renamed features, `timeline:` handles, and underlying
+    /// document feature names remain unchanged.
+    #[test]
+    fn vertical_history_localizes_default_feature_names_while_preserving_handles_and_custom_names() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+        h.app.preferences.language = "fr".into();
+
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 10})).unwrap();
+        h.app.run("solid.chamfer", json!({"edges": [[10, 0, 10]], "distance": 1})).unwrap();
+        h.app.run("solid.mirror", json!({"bodies": ["Body1"], "plane": "YZ"})).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "name": "CustomBox", "body_name": "CustomBody"}),
+            )
+            .unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 5, "width": 5, "height": 5, "corner": [70, 0, 0], "operation": "new_body", "name": "Boss", "body_name": "BossBody"}),
+            )
+            .unwrap();
+        h.app.run("solid.pattern.rectangular", json!({"bodies": ["CustomBody"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20})).unwrap();
+        h.settle();
+        h.frames(4);
+
+        // Underlying document feature names must remain intact for persistence and replay.
+        let doc_names: Vec<&str> = h.app.session.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(doc_names, ["Sketch1", "Extrude1", "Chamfer1", "Mirror1", "CustomBox", "Boss", "RectangularPattern1"]);
+
+        // Scenario handles remain keyed on the stable feature name.
+        for raw in &doc_names {
+            assert!(handle_at(&format!("timeline:{raw}")).is_some(), "missing handle timeline:{raw}");
+        }
+
+        let output = egui::FullOutput { shapes: h.shapes.clone(), ..Default::default() };
+        let painted: Vec<&str> = crate::test_support::text_shapes(&output).map(|t| t.galley.text()).collect();
+
+        for localized in ["Esquisse1", "Extrusion1", "Chanfrein1", "Symétrie1", "Répétition rectangulaire1", "CustomBox", "Boss"] {
+            assert!(painted.contains(&localized), "missing localized/custom feature name {localized:?} in painted texts: {painted:?}");
+        }
+        for untranslated in ["Sketch1", "Extrude1", "Chamfer1", "Mirror1", "RectangularPattern1"] {
+            assert!(!painted.contains(&untranslated), "raw English default name {untranslated:?} should not be painted in French: {painted:?}");
+        }
+
+        // Hovering Extrude1 shows localized feature name and type in tooltip.
+        let extrude_at = handle_at("timeline:Extrude1").unwrap();
+        h.app.synthetic.push(egui::Event::PointerMoved(extrude_at));
+        h.frames(90);
+        let tip_output = egui::FullOutput { shapes: h.shapes.clone(), ..Default::default() };
+        let tip_texts: Vec<&str> = crate::test_support::text_shapes(&tip_output).map(|t| t.galley.text()).collect();
+        assert!(tip_texts.contains(&"Extrusion1  (Extrusion)"), "expected localized tooltip header, got {tip_texts:?}");
+    }
+
+    #[test]
+    fn browser_history_localizes_default_feature_names_while_preserving_handles() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("view.history_layout", json!({"dock": "browser"})).unwrap();
+        h.app.preferences.language = "fr".into();
+
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 10})).unwrap();
+        h.app.run("solid.chamfer", json!({"edges": [[10, 0, 10]], "distance": 1})).unwrap();
+        h.settle();
+        h.frames(4);
+
+        for raw in ["Sketch1", "Extrude1", "Chamfer1"] {
+            assert!(handle_at(&format!("row:{raw}")).is_some(), "missing browser handle row:{raw}");
+        }
+
+        let output = egui::FullOutput { shapes: h.shapes.clone(), ..Default::default() };
+        let painted: Vec<&str> = crate::test_support::text_shapes(&output).map(|t| t.galley.text()).collect();
+        for localized in ["Esquisse1", "Extrusion1", "Chanfrein1"] {
+            assert!(painted.contains(&localized), "missing {localized:?} in browser history: {painted:?}");
+        }
+        for untranslated in ["Sketch1", "Extrude1", "Chamfer1"] {
+            assert!(!painted.contains(&untranslated), "raw {untranslated:?} should not be painted in French browser history: {painted:?}");
+        }
     }
 }

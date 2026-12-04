@@ -45,9 +45,23 @@ macro_rules! unpaged_preferences {
             /// The grid turns to the upright origin plane facing a side view (#1470). Off by default: the
             /// grid stays on the ground plane (XY) whatever the view.
             grid_follows_view: bool = false => check_id("ui.grid_follows_view");
+            /// The settings of the last new Hole applied while `hole_remember` was on, without geometry
+            /// references, for the next new Hole. Set by the app; no page reset discards it.
+            hole_last: crate::hole_presets::LastHole = crate::hole_presets::LastHole::default();
             /// Personal Hole parameter combinations, shared by every design in this profile.
             /// No page reset discards this user-authored library.
             hole_presets: crate::hole_presets::Library = crate::hole_presets::Library::default();
+            /// A new Hole opens with the settings of the last new hole applied (`hole_last`): its type,
+            /// sizes, extent and thread or clearance, never its picks. A mode of the Hole tool, set in
+            /// the Options of a new Hole's dialog and kept for the next time, across restarts too; no
+            /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
+            /// defaults (or the session's, with `remember_dialog_values`).
+            hole_remember: bool = false;
+            /// Read with Modeled as the custom navigator's default texture. Missing (false) only in
+            /// preferences saved before that, which all carry `themed` whether it was chosen or not:
+            /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
+            #[serde(default)]
+            navigator_texture_migrated: bool = true;
             /// The Parameters dialog applies an expression as soon as its field is left (#9279). Off: the
             /// edits wait in the dialog until Apply or OK sets them together, in one rebuild and one undo
             /// step. Its checkbox is in the dialog itself.
@@ -55,6 +69,14 @@ macro_rules! unpaged_preferences {
             /// Model Parameters are listed under the component each feature belongs to (#20648); off keeps
             /// the flat list in listing order. Its check box is in the Parameters window, next to the list.
             params_group_by_component: bool = false;
+            /// What each pen button does, once the user has set any (`pen_buttons`). One set for every
+            /// pen: a browser can't tell two pens apart. Kept, like the 3D mouse's buttons, when settings are reset.
+            #[serde(deserialize_with = "crate::pen_buttons::jobs_that_read")]
+            pen_buttons: std::collections::BTreeMap<crate::pen_buttons::PenButton, crate::pen_buttons::PenJob> = Default::default();
+            /// The first-pen offer of Pencil mode (`pen_offer`) was answered, by its button or its close (×).
+            /// A pen has no identity to remember, so it is offered once. Kept when settings are reset, like
+            /// `space_mouse_offered`.
+            pen_offered: bool = false;
             /// Personal Sheet Metal Rules, offered by the rule manager of every design in this profile
             /// (#9346). No page reset discards this user-authored library.
             personal_sheet_rules: crate::personal_sheet_rules::Library = crate::personal_sheet_rules::Library::default();
@@ -74,8 +96,16 @@ macro_rules! unpaged_preferences {
             save_mesh_format: String = "stl".into();
             /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747).
             save_mesh_quality: String = "standard".into();
+            /// Send to Slicer: the format last sent to each slicer, by its key in the slicer list (`3mf`,
+            /// `stl` or `step`). A slicer that is not in it starts from its own default, 3MF for most.
+            send_formats: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
             /// Send to Slicer: the last slicer used (an installed slicer's id or a program path).
             send_slicer: String = String::new();
+            /// A shape's shortcut (C, R, ...) starts the tool the menu lists it next to (#22247). A mode of
+            /// the shape tools, set in the Sketch Palette's Feature Options while one runs and kept; no
+            /// Preferences page shows or resets it. Off (the default): the key starts the family's tool
+            /// used last, as before (#4308).
+            shortcut_starts_listed_tool: bool = false;
             /// The 3-Point Arc's third point snaps to the arc tangent to the line or arc it starts or ends, or to the arc
             /// whose centre is on a sketch point, and the click adds the Tangent or Coincident constraint (#20719). A mode of the 3-Point Arc tool, set
             /// in the Sketch Palette while it runs and kept for the next time; no Preferences page shows or
@@ -123,6 +153,11 @@ macro_rules! unpaged_preferences {
             space_mouse_offered: std::collections::BTreeSet<String> = Default::default();
             /// Oldest-first bounded file answers; resetting settings preserves user history.
             stand_up_answers: crate::stand_up::Answers = Default::default();
+            /// The user has set touchscreen navigation themselves (in Preferences, or another way
+            /// that changed it). Until they have, the first pen turns it on (`pencil::pen_turns_on_touch`),
+            /// so fingers move the view on a device with a pen; once they have, their choice stays.
+            /// Settings loaded from another tab or an older build are not a change made here.
+            touchscreen_navigation_set_by_user: bool = false;
             /// When the last update check ran, and the versions skipped or put off (`update::Memo`).
             update: crate::update::Memo = crate::update::Memo::default();
             /// URDF export writes motion links as `<mimic>`. Default false: each joint is free, as

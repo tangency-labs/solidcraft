@@ -22,7 +22,84 @@ use solidcore_record::Vec3;
 use solidcraft_doc::FlangeEdge;
 
 use super::check::whole;
-use super::types::{AngleExpr, FaceRef, FeatureCommon, IdOrName, LengthExpr, Point3, ProfilesParam, SketchRef, StringList, feature_common, present};
+use super::types::{
+    AngleExpr, Direction3, FaceRef, FeatureCommon, IdOrName, LengthExpr, Point3, ProfilesParam, SketchRef, StringList, feature_common, present,
+};
+
+/// A persistent central edge name, obtained from the built body's naming engine.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct SheetRimName(pub solidcraft_doc::SheetEdgeName);
+
+impl JsonSchema for SheetRimName {
+    fn schema_name() -> Cow<'static, str> {
+        "SheetRimName".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A central edge name from the built flange: <face>|<face>.",
+            "type": "string",
+            "pattern": "^[^|]+(?:\\|[^|]+)+$"
+        })
+    }
+}
+
+/// The way two flanges meet at a corner.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct CornerJoinType(pub solidcraft_doc::CornerJoinKind);
+
+impl JsonSchema for CornerJoinType {
+    fn schema_name() -> Cow<'static, str> {
+        "CornerJoinType".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "string", "enum": ["butt", "partial_overlap", "full_overlap"]})
+    }
+}
+
+/// Join two edge flanges by their centrally named cap/bend boundaries.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct CornerJoinParams {
+    /// The central edge name of the flange that covers the other.
+    pub covering: SheetRimName,
+    /// The central edge name of the covered flange.
+    pub covered: SheetRimName,
+    /// Butt by default, including an explicit null.
+    #[serde(default)]
+    pub kind: Option<CornerJoinType>,
+    /// Partial overlap's distance. Ignored by Butt and Full Overlap.
+    #[serde(default)]
+    pub overlap: Option<LengthExpr>,
+    /// Clearance between the flanges. Default: the sheet rule's gap.
+    #[serde(default)]
+    pub gap: Option<LengthExpr>,
+    /// Sheet body. Without it, the two source names must identify exactly one sheet.
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
+/// One corner choice made with an edge flange, without a separate feature or body target.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlangeCornerParams {
+    /// The source rim of the flange that covers the other.
+    pub covering: SheetRimName,
+    /// The source rim of the covered flange.
+    pub covered: SheetRimName,
+    /// Butt by default, including an explicit null.
+    #[serde(default)]
+    pub kind: Option<CornerJoinType>,
+    /// Partial overlap's distance. Ignored by Butt and Full Overlap.
+    #[serde(default)]
+    pub overlap: Option<LengthExpr>,
+    /// Clearance between the flanges. Default: the sheet rule's gap.
+    #[serde(default)]
+    pub gap: Option<LengthExpr>,
+}
 
 /// Points on sheet edges, as the `edges` of a hem and the `bends` of a conversion: 1 to 1000
 /// points `[x, y, z]`, `{x, y, z}` or `{point}` (read by `sheet::sheet_points`).
@@ -420,6 +497,30 @@ impl JsonSchema for PerforationPattern {
     }
 }
 
+/// A perforation's `cut` (read by `sheet::perforation_cut`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerforationCutParam(pub String);
+
+impl<'de> Deserialize<'de> for PerforationCutParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let t = v.as_str().unwrap_or_default();
+        crate::cmd::perforation_cut(t).map(|t| PerforationCutParam(t.to_string())).map_err(|why| D::Error::custom(whole(why)))
+    }
+}
+
+impl JsonSchema for PerforationCutParam {
+    fn schema_name() -> Cow<'static, str> {
+        "PerforationCut".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "annotate (the holes in the flat pattern, its DXF and the measured mass) or model (cut into the solid too), lower case.",
+            "enum": ["annotate", "model"]
+        })
+    }
+}
+
 /// Add a sheet metal flange: a base flange from sketch profiles, a contour flange along an open
 /// chain of sketch lines and tangent arcs, or edge flanges on a sheet's edges. Thickness, K-factor, bend radius
 /// and reliefs come from the sheet metal rule (`sheet.manage_rules`), so those keys are refused;
@@ -492,6 +593,24 @@ pub struct FlangeParams {
     /// face; below 90° the bend's end on that face). Default: inside.
     #[serde(default)]
     pub position: Option<FlangePosition>,
+    /// Edge: how far each bend moves out past where `position` starts it, away from the panel it
+    /// stands on, the panel growing by the strip between; negative moves it in. Default: 0.
+    #[serde(default)]
+    pub offset: Option<LengthExpr>,
+    /// Edge: how far each flange, its bend with it, stops short of its edge's start (met first
+    /// walking along the edge with the sheet on the left). Default: 0.
+    #[serde(default)]
+    pub start_setback: Option<LengthExpr>,
+    /// Edge: how far each flange stops short of its edge's end. Default: 0.
+    #[serde(default)]
+    pub end_setback: Option<LengthExpr>,
+    /// Edge: how far each flange's flat runs on past its bend's start; the bend stays as long as
+    /// the edge. Default: 0.
+    #[serde(default)]
+    pub start_extension: Option<LengthExpr>,
+    /// Edge: how far each flange's flat runs on past its bend's end. Default: 0.
+    #[serde(default)]
+    pub end_extension: Option<LengthExpr>,
     /// Edge: the sheet metal body. Default: the sheet with an edge nearest the first point.
     #[serde(default)]
     pub body: Option<String>,
@@ -508,6 +627,11 @@ pub struct FlangeParams {
     /// contour flange.
     #[serde(default)]
     pub bend_relief_shape: Option<BendReliefShapeParam>,
+    /// Edge: corner choices by source rim names, applied after these flanges are made.
+    /// Each corner must include one of this feature's bends. Refused on base and contour flanges.
+    #[serde(default)]
+    #[schemars(length(max = 2000))]
+    pub corners: Option<Vec<FlangeCornerParams>>,
     /// Edge: further bends, each a flange on the far edge of the one before (at most 16). Refused
     /// on a base or contour flange.
     #[serde(default)]
@@ -571,7 +695,7 @@ pub struct HardwareParams {
     pub position: Option<Point3>,
     /// The way into the sheet (single holes and positions). Default: against the face's normal.
     #[serde(default)]
-    pub direction: Option<Point3>,
+    pub direction: Option<Direction3>,
     /// The bodies to drill (as `solid.hole`'s `targets`). Default: the sheet the points lie on.
     #[serde(default)]
     pub targets: Option<StringList>,
@@ -606,8 +730,8 @@ pub struct HardwareInfo {
 }
 
 /// Add a field of round perforations over a whole flat sheet, or inside a sketch's outline: holes
-/// in the flat pattern, the DXF (layer PERFORATION) and the measured volume, not cut into the
-/// solid. `participants` changes nothing.
+/// in the flat pattern, the DXF (layer PERFORATION) and the measured volume, and with `cut: model`
+/// in the solid too. `participants` changes nothing.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PerforateParams {
@@ -622,6 +746,11 @@ pub struct PerforateParams {
     /// How the holes are laid out. Default: staggered.
     #[serde(default)]
     pub pattern: Option<PerforationPattern>,
+    /// `model`: the holes are cut into the solid too, each that lies on a flat panel clear of every
+    /// bend, so interference, STEP and the 3D view see them; it needs a margin of at least
+    /// 0.01 mm. Default `annotate`: the flat pattern, its DXF and the measured mass only.
+    #[serde(default)]
+    pub cut: Option<PerforationCutParam>,
     /// The sheet metal body. Default: the newest sheet.
     #[serde(default)]
     pub body: Option<String>,
@@ -861,6 +990,10 @@ pub struct ConvertParams {
     /// The side of the faces the material lies on: inside (default) or outside.
     #[serde(default)]
     pub direction: Option<MaterialSide>,
+    /// Keep the body as it was and make the sheet a new body beside it, so one body can be the
+    /// template for several sheets. Default: false (the body becomes the sheet).
+    #[serde(default)]
+    pub keep_body: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -955,6 +1088,13 @@ pub struct ManageRulesParams {
     /// How DXF bend notes show angles: bend or included, ignoring case and surrounding blanks.
     /// Ignored when deleting.
     pub angle_display: Option<AngleDisplayParam>,
+    /// Where the bends' K-factor comes from: k_factor (the rule's `k_factor`), or deduction or
+    /// allowance (worked out from `unfold_value`), ignoring case and surrounding blanks.
+    /// Ignored when deleting.
+    pub unfold_method: Option<UnfoldMethodParam>,
+    /// The 90° bend deduction or allowance a press brake chart gives for the rule's thickness and
+    /// bend radius; read only when `unfold_method` is deduction or allowance. Ignored when deleting.
+    pub unfold_value: Option<LengthExpr>,
     /// Make this the active rule. Default: true if there is no saved active rule, otherwise false.
     /// False leaves the active choice unchanged; ignored when deleting.
     pub active: Option<bool>,
@@ -1068,8 +1208,32 @@ impl JsonSchema for AngleDisplayParam {
     }
 }
 
-/// A saved rule's expressions, including the default bend-angle display which the saved
-/// design omits. These are expressions, not evaluated values.
+/// A rule's unfold method, checked by the same parser as the handler.
+#[derive(Debug)]
+pub struct UnfoldMethodParam(pub solidcraft_doc::sheet::UnfoldMethod);
+
+impl<'de> Deserialize<'de> for UnfoldMethodParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?
+            .as_str()
+            .and_then(solidcraft_doc::sheet::UnfoldMethod::parse)
+            .map(UnfoldMethodParam)
+            .ok_or_else(|| D::Error::custom("must be k_factor, deduction or allowance"))
+    }
+}
+
+impl JsonSchema for UnfoldMethodParam {
+    fn schema_name() -> Cow<'static, str> {
+        "SheetUnfoldMethod".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "string", "description": "k_factor, deduction or allowance, ignoring case and surrounding blanks \
+            (also k-factor, k factor, kfactor, bend_deduction and bend_allowance)."})
+    }
+}
+
+/// A saved rule's expressions, including the default bend-angle display and unfold method which
+/// the saved design omits. These are expressions, not evaluated values.
 #[derive(Debug, serde::Serialize, JsonSchema)]
 pub struct RuleReply {
     pub name: String,
@@ -1087,6 +1251,9 @@ pub struct RuleReply {
     /// The material the rule is for; left out when none is set.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub material: String,
+    pub unfold_method: String,
+    /// Empty unless the rule has a 90° bend deduction or allowance.
+    pub unfold_value: String,
 }
 
 impl From<&solidcraft_doc::sheet::SheetRule> for RuleReply {
@@ -1105,11 +1272,14 @@ impl From<&solidcraft_doc::sheet::SheetRule> for RuleReply {
             gap: r.gap.clone(),
             angle_display: r.angle_display.clone(),
             material: r.material.clone(),
+            unfold_method: r.unfold_method.clone(),
+            unfold_value: r.unfold_value.clone(),
         }
     }
 }
 
 /// Evaluated rule values: lengths in millimetres, dimensionless K-factor and canonical choices.
+/// A rule that unfolds by bend deduction or allowance gives the K-factor its 90° value works out to.
 #[derive(Debug, serde::Serialize, JsonSchema)]
 pub struct RuleValuesReply {
     pub thickness: f64,
@@ -1242,6 +1412,9 @@ pub struct FlatPatternParams {
     /// The sheet metal body. Default: the last sheet.
     #[serde(default)]
     pub body: Option<String>,
+    /// Return compact outlines and cut-outs instead of duplicate point lists. Default: false.
+    #[serde(default)]
+    pub summary: bool,
 }
 
 /// Export a sheet's bend table: a row per bend, in mm and degrees, with the rule and the bend's
@@ -1273,6 +1446,11 @@ pub struct ExportDxfParams {
     /// `per_body`, one file per sheet body, `<path>-<body>.dxf`.
     #[serde(default)]
     pub path: Option<String>,
+    /// mm: the drawing in millimetres ($INSUNITS 4). inches: every coordinate, radius and text
+    /// height in inches ($INSUNITS 1, $MEASUREMENT 0), the bend notes' radii and the pocket
+    /// layers' depths in inches too. Default: mm.
+    #[serde(default)]
+    pub units: Option<DxfUnitsParam>,
     /// exact: an ellipse as ELLIPSE, splines, text outlines and the other Béziers as SPLINE.
     /// arcs: tangent arcs and lines within 0.001 mm, for machines that read only those.
     /// Default: exact.
@@ -1299,6 +1477,10 @@ pub struct ExportDxfParams {
     /// a cutter that would cut them.
     #[serde(default)]
     pub bend_lines: Option<bool>,
+    /// The markings: the letters' contours on TEXT/ETCH and the bend notes. Default: true; false
+    /// leaves them out, for a cutter that would etch them.
+    #[serde(default)]
+    pub markings: Option<bool>,
     /// roles: the layer for each role (and, with `hardware_notes`, layer HARDWARE).
     /// single: every entity on layer 0, with no hardware notes. Default: roles.
     #[serde(default)]
@@ -1312,6 +1494,26 @@ pub struct ExportDxfParams {
     /// Default: false.
     #[serde(default)]
     pub per_body: Option<bool>,
+}
+
+/// A DXF export's `units`: millimetres or inches, in any case (read by `sheet::dxf_units`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DxfUnitsParam(pub(crate) crate::cmd::DxfUnits);
+
+impl<'de> Deserialize<'de> for DxfUnitsParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        v.as_str().and_then(crate::cmd::dxf_units).map(DxfUnitsParam).ok_or_else(|| D::Error::custom("must be mm or inches"))
+    }
+}
+
+impl JsonSchema for DxfUnitsParam {
+    fn schema_name() -> Cow<'static, str> {
+        "DxfUnits".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "mm or inches, in any case.", "type": "string", "pattern": "^([Mm][Mm]|[Ii][Nn][Cc][Hh][Ee][Ss])$"})
+    }
 }
 
 /// A DXF export's `curves`: exact or arcs, in any case (read by `sheet::dxf_curves`).
@@ -1559,10 +1761,15 @@ pub enum PocketSide {
 /// A pocket: material machined to a depth, not through the sheet.
 #[derive(Debug, serde::Serialize, JsonSchema)]
 pub struct FlatPocket {
-    /// Its outer contour, as points within 0.001 mm.
-    pub outline: Vec<FlatPoint>,
-    /// Islands inside it that keep their material, as points within 0.001 mm.
-    pub cutouts: Vec<Vec<FlatPoint>>,
+    /// Its outer contour, as points within 0.001 mm (omitted in a summary).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline: Option<Vec<FlatPoint>>,
+    /// Its compact outer contour, in a summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline_shape: Option<FlatShape>,
+    /// Islands inside it that keep their material, as points within 0.001 mm (omitted in a summary).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cutouts: Option<Vec<Vec<FlatPoint>>>,
     /// The same islands exactly, in the same order.
     pub cutout_shapes: Vec<FlatShape>,
     pub side: PocketSide,
@@ -1618,6 +1825,9 @@ pub enum FlatPerforationPattern {
 pub struct FlatHardware {
     /// The hole feature's id (a pattern's or mirror's, for a copy).
     pub feature: u64,
+    /// Which of the feature's holes it is, from 0, as cut: a later cut that removes another of them
+    /// doesn't change it (`drawing.hardware_callout.add` names a hole by it).
+    pub copy: u32,
     /// The kind of hardware.
     pub kind: HardwareKindParam,
     /// The thread (`M3`).
@@ -1696,6 +1906,17 @@ pub struct FlatBead {
     pub end_length: f64,
 }
 
+/// How a flat pattern's own blank axes were chosen (`sheet.flat_pattern`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BlankAxes {
+    /// Aligned to the flat's bend lines.
+    Bends,
+    /// Minimum-area enclosing rectangle around the flat's outer contours (used when there are no
+    /// bend lines).
+    MinArea,
+}
+
 /// What `sheet.flat_pattern` returns: the sheet's flat pattern in flat coordinates (mm, in the
 /// sheet's flat: the plane its surface is laid out in, where the feature that made the sheet put
 /// it, its sketch's plane or the converted face's). The `json` form of `sheet.export_bend_table`
@@ -1712,10 +1933,24 @@ pub struct FlatPatternResult {
     pub k_factor: f64,
     /// The flat pattern's width and height (its bounding box) and its thickness, in mm.
     pub flat_size_mm: [f64; 3],
-    /// The outer contours, one per piece, as points within 0.001 mm.
-    pub outline: Vec<Vec<FlatPoint>>,
-    /// The cut-outs through the sheet, as points within 0.001 mm.
-    pub cutouts: Vec<Vec<FlatPoint>>,
+    /// The blank's own length and width along its own axes (`[length, width]`, `length >= width`),
+    /// in mm.
+    pub blank_size_mm: [f64; 2],
+    /// The counter-clockwise turn in degrees `[0, 360)`, kept to 0.01°, that brings the blank's
+    /// length horizontal.
+    pub blank_angle_deg: f64,
+    /// How the blank's own axes were chosen: `"bends"` when aligned to bend lines, or `"min_area"`
+    /// when taken from the minimum-area enclosing rectangle around the outline.
+    pub blank_axes: BlankAxes,
+    /// The outer contours, one per piece, as points within 0.001 mm (omitted in a summary).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline: Option<Vec<Vec<FlatPoint>>>,
+    /// The compact outer contours, one per piece, in a summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline_shapes: Option<Vec<FlatShape>>,
+    /// The cut-outs through the sheet, as points within 0.001 mm (omitted in a summary).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cutouts: Option<Vec<Vec<FlatPoint>>>,
     /// The same cut-outs exactly, in the same order.
     pub cutout_shapes: Vec<FlatShape>,
     pub pockets: Vec<FlatPocket>,

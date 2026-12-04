@@ -1,10 +1,14 @@
 //! Beads along joints as bodies of their own (#15130), on a tee of two plates: the volumes
-//! against their closed forms, the parts left as they were, the joints' order and faces, and
-//! the refusals.
+//! against their closed forms, the parts left as they were, one body per part, the joints'
+//! faces, beads meeting at a vertex joined, and the refusals.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use solidcore_ops::bead::{beads, Joint};
+use solidcore_ops::bead::{
+    beads, between_angle, inside_corners, pair_angle, weld_among, weld_body, Between, End, Joint,
+    Placed, Run, Size,
+};
 use solidcore_ops::boolean::union_all;
+use solidcore_ops::measure::PointClass;
 use solidcore_ops::{edge_faces_along, make_box, Body, Error, FitKind};
 
 /// The legs of every case.
@@ -32,7 +36,7 @@ fn joint(body: usize, edge: usize, legs: [f64; 2]) -> Joint {
         body,
         edge,
         legs,
-        along: None,
+        faces: None,
     }
 }
 
@@ -78,8 +82,9 @@ fn a_convex_bead_adds_its_segment_and_a_concave_one_takes_it() {
     }
 }
 
+/// Two beads on one part that do not meet: one body, both beads in it.
 #[test]
-fn beads_come_back_in_the_order_of_their_joints() {
+fn beads_on_one_part_are_one_body() {
     let t = tee(0.0);
     let right = edge_at(&t, [55.0, 50.0, 10.0]);
     let left = edge_at(&t, [45.0, 50.0, 10.0]);
@@ -89,24 +94,30 @@ fn beads_come_back_in_the_order_of_their_joints() {
         0.0,
     )
     .unwrap();
-    let (r, l) = (got[0].bounds().unwrap(), got[1].bounds().unwrap());
-    assert!(close(r.0[0], 55.0) && close(r.1[0], 55.0 + LEG), "{r:?}");
-    assert!(close(l.0[0], 45.0 - LEG) && close(l.1[0], 45.0), "{l:?}");
+    assert_eq!(got.len(), 1);
+    got[0].check_solid().unwrap();
+    let (lo, hi) = got[0].bounds().unwrap();
+    assert!(
+        close(lo[0], 45.0 - LEG) && close(hi[0], 55.0 + LEG),
+        "{lo:?} {hi:?}"
+    );
+    let v = got[0].volume(1e-12).unwrap();
+    assert!(close(v, 2.0 * LEG * LEG / 2.0 * LENGTH), "{v}");
 }
 
 #[test]
-fn the_first_leg_runs_along_the_face_named() {
+fn the_first_leg_runs_along_the_first_face_named() {
     let t = tee(0.0);
     let (e, base, web) = left_corner(&t);
-    for (along, reach) in [
-        (base, [45.0 - 4.0, 10.0 + 8.0]),
-        (web, [45.0 - 8.0, 10.0 + 4.0]),
+    for (faces, reach) in [
+        ([base, web], [45.0 - 4.0, 10.0 + 8.0]),
+        ([web, base], [45.0 - 8.0, 10.0 + 4.0]),
     ] {
         let j = Joint::Edge {
             body: 0,
             edge: e,
             legs: [4.0, 8.0],
-            along: Some(along),
+            faces: Some(faces),
         };
         let (lo, hi) = beads(&[&t], &[j], 0.0).unwrap()[0].bounds().unwrap();
         assert!(
@@ -128,8 +139,10 @@ fn one_call_lays_beads_on_two_bodies_and_leaves_both() {
         0.0,
     )
     .unwrap();
-    assert!(close(got[0].bounds().unwrap().0[0], 255.0));
-    assert!(close(got[1].bounds().unwrap().1[0], 45.0));
+    // one body per part, in the order of the parts
+    assert_eq!(got.len(), 2);
+    assert!(close(got[0].bounds().unwrap().1[0], 45.0));
+    assert!(close(got[1].bounds().unwrap().0[0], 255.0));
     for bead in &got {
         assert!(close(bead.volume(1e-12).unwrap(), LEG * LEG / 2.0 * LENGTH));
     }
@@ -152,13 +165,13 @@ fn left_corner(t: &Body) -> (usize, usize, usize) {
 fn a_leg_past_its_face_is_refused_with_the_leg_that_fits_and_its_face() {
     let t = tee(0.0);
     let before = t.to_smb(false).unwrap();
-    let (e, base, _) = left_corner(&t);
+    let (e, base, web) = left_corner(&t);
     // the base reaches 45 from the joint; the web's leg fits
     let along = |legs| Joint::Edge {
         body: 0,
         edge: e,
         legs,
-        along: Some(base),
+        faces: Some([base, web]),
     };
     let got = beads(&[&t], &[along([60.0, LEG])], 0.0);
     let Err(Error::TooLarge {
@@ -187,27 +200,27 @@ fn a_leg_past_its_face_is_refused_with_the_leg_that_fits_and_its_face() {
 }
 
 /// A plate with a block standing on it whose side ends `w` short of the plate's end: the
-/// joint's edge, and the plate's top, which runs only `w` past it.
-fn narrow_top(w: f64) -> (Body, usize, usize) {
+/// joint's edge, the plate's top, which runs only `w` past it, and the block's side.
+fn narrow_top(w: f64) -> (Body, usize, usize, usize) {
     let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
     let block = make_box([40.0, 0.0, 10.0], [60.0 - w, 100.0, 10.0]).unwrap();
     let part = union_all(vec![plate, block]).unwrap();
     let e = edge_at(&part, [100.0 - w, 50.0, 10.0]);
     let faces = edge_faces_along(&part, e, [0.0, 0.0, 1.0]).unwrap();
-    let top = if faces[0].1 > faces[1].1 {
-        faces[0].0
+    let (top, side) = if faces[0].1 > faces[1].1 {
+        (faces[0].0, faces[1].0)
     } else {
-        faces[1].0
+        (faces[1].0, faces[0].0)
     };
-    (part, e, top)
+    (part, e, top, side)
 }
 
-fn along_top(e: usize, top: usize, leg: f64) -> Joint {
+fn along_top(e: usize, top: usize, side: usize, leg: f64) -> Joint {
     Joint::Edge {
         body: 0,
         edge: e,
         legs: [leg, 1.0],
-        along: Some(top),
+        faces: Some([top, side]),
     }
 }
 
@@ -215,8 +228,8 @@ fn along_top(e: usize, top: usize, leg: f64) -> Joint {
 /// with the leg it finds, not the leg asked, so the fit is the face's 0.05, not 0 (#21560).
 #[test]
 fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
-    let (part, e, top) = narrow_top(0.05);
-    let got = beads(&[&part], &[along_top(e, top, 1e6)], 0.0);
+    let (part, e, top, side) = narrow_top(0.05);
+    let got = beads(&[&part], &[along_top(e, top, side, 1e6)], 0.0);
     let Err(Error::TooLarge {
         size,
         kind: FitKind::Leg,
@@ -229,7 +242,7 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
     // toe's limit, 0.05 plus the face's tolerance, which is then taken off
     assert!((0.05 - 1.1e-7..=0.05).contains(&size), "{size}");
     assert_eq!(
-        beads(&[&part], &[along_top(e, top, size)], 0.0)
+        beads(&[&part], &[along_top(e, top, side, size)], 0.0)
             .unwrap()
             .len(),
         1
@@ -241,9 +254,9 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
 /// fits, whatever the leg asked (#21560).
 #[test]
 fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
-    let (part, e, top) = narrow_top(5e-5);
+    let (part, e, top, side) = narrow_top(5e-5);
     for leg in [1.0, 1e6] {
-        let got = beads(&[&part], &[along_top(e, top, leg)], 0.0);
+        let got = beads(&[&part], &[along_top(e, top, side, leg)], 0.0);
         assert!(matches!(got, Err(Error::NoRoom)), "{leg}: {got:?}");
     }
 }
@@ -270,7 +283,7 @@ fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_builds() {
 }
 
 #[test]
-fn each_joint_s_along_orders_its_own_legs_only() {
+fn each_joint_s_faces_order_its_own_legs_only() {
     // a block on a plate: the plate's top runs along both of the block's opposite foot edges
     let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
     let block = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
@@ -287,54 +300,52 @@ fn each_joint_s_along_orders_its_own_legs_only() {
         edge_at(&part, [50.0, 40.0, 10.0]),
         edge_at(&part, [50.0, 60.0, 10.0]),
     );
-    let (top, _) = up(front);
-    let (_, side) = up(back);
-    let j = |edge, along| Joint::Edge {
+    let (top, front_side) = up(front);
+    let (back_top, side) = up(back);
+    let j = |edge, faces| Joint::Edge {
         body: 0,
         edge,
         legs: [4.0, 8.0],
-        along: Some(along),
+        faces: Some(faces),
     };
-    let got = beads(&[&part], &[j(front, top), j(back, side)], 0.0).unwrap();
-    // front: 4 along the plate, 8 up the block; back: 4 up the block, 8 along the plate
+    let got = beads(
+        &[&part],
+        &[j(front, [top, front_side]), j(back, [side, back_top])],
+        0.0,
+    )
+    .unwrap();
+    // front: 4 along the plate, 8 up the block; back: 4 up the block, 8 along the plate (one
+    // body: the front reaches y 36 and z 18, the back y 68 and z 14)
+    assert_eq!(got.len(), 1);
     let (lo, hi) = got[0].bounds().unwrap();
-    assert!(close(lo[1], 36.0) && close(hi[2], 18.0), "{lo:?} {hi:?}");
-    let (_, hi) = got[1].bounds().unwrap();
-    assert!(close(hi[1], 68.0) && close(hi[2], 14.0), "{hi:?}");
+    assert!(
+        close(lo[1], 36.0) && close(hi[1], 68.0) && close(hi[2], 18.0),
+        "{lo:?} {hi:?}"
+    );
+    let v = got[0].volume(1e-12).unwrap();
+    assert!(close(v, 2.0 * 4.0 * 8.0 / 2.0 * 20.0), "{v}");
 }
 
 #[test]
 fn the_kernel_s_refusals_of_its_input_come_through_with_its_reasons() {
     let t = tee(0.0);
-    let (e, _, web) = left_corner(&t);
+    let (e, base, web) = left_corner(&t);
     let right = edge_at(&t, [55.0, 50.0, 10.0]);
     let top = edge_at(&t, [45.0, 50.0, 60.0]);
-    // a face not on the joint's edge
+    // faces not on the joint's edge
     let off = Joint::Edge {
         body: 0,
         edge: right,
         legs: [LEG, LEG],
-        along: Some(web),
+        faces: Some([web, base]),
     };
     for (joints, want) in [
-        (
-            vec![joint(0, e, [LEG, LEG]), joint(0, e, [LEG, LEG])],
-            "each edge is listed once",
-        ),
-        (
-            vec![joint(0, top, [LEG, LEG])],
-            "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge",
-        ),
-        (
-            vec![off],
-            "a bead's first leg runs along one of its edge's two faces",
-        ),
+        (vec![joint(0, e, [LEG, LEG]), joint(0, e, [LEG, LEG])], "each edge is listed once"),
+        (vec![joint(0, top, [LEG, LEG])], "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge"),
+        (vec![off], "a bead's two faces are two different faces of its edge"),
     ] {
         let got = beads(&[&t], &joints, 0.0);
-        assert!(
-            matches!(got, Err(Error::Refused { reason, .. }) if reason == want),
-            "{want}: {got:?}"
-        );
+        assert!(matches!(got, Err(Error::Refused { reason, .. }) if reason == want), "{want}: {got:?}");
     }
     let got = beads(&[&t], &[joint(0, e, [1e-9, LEG])], 0.0);
     let Err(Error::BlendFailed {
@@ -376,15 +387,17 @@ fn a_sagitta_too_large_for_several_joints_is_refused_with_the_smallest_fit() {
     // one body, the wider joint first
     let one = [joint(0, left, [LEG, LEG]), joint(0, right, [4.0, 8.0])];
     assert_eq!(fit_of(&[&a], &one).to_bits(), narrow.to_bits());
-    assert_eq!(beads(&[&a], &one, narrow).unwrap().len(), 2);
+    assert_eq!(beads(&[&a], &one, narrow).unwrap().len(), 1);
     // two bodies, the wider body first
     let two = [joint(0, left, [LEG, LEG]), joint(1, other, [4.0, 8.0])];
     assert_eq!(fit_of(&[&a, &b], &two).to_bits(), narrow.to_bits());
     assert_eq!(beads(&[&a, &b], &two, narrow).unwrap().len(), 2);
 }
 
+/// Beads meeting at an inside corner are joined there (the kernel's corners, #17916): one
+/// body, the part left as it was.
 #[test]
-fn beads_meeting_at_a_vertex_are_refused_and_the_part_left() {
+fn beads_meeting_at_a_vertex_are_one_body_and_the_part_left() {
     // a block on a plate: its four inside corners meet at its foot's corners
     let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
     let block = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
@@ -396,11 +409,14 @@ fn beads_meeting_at_a_vertex_are_refused_and_the_part_left() {
         &[&part],
         &[joint(0, a, [LEG, LEG]), joint(0, b, [LEG, LEG])],
         0.0,
-    );
+    )
+    .unwrap();
+    assert_eq!(got.len(), 1);
+    got[0].check_solid().unwrap();
+    let (lo, hi) = got[0].bounds().unwrap();
     assert!(
-        matches!(&got, Err(Error::BlendFailed { phrase, .. })
-            if phrase.ends_with("weld beads that meet at a vertex are not built yet (their corner, #17916)")),
-        "{got:?}"
+        close(lo[0], 40.0 - LEG) && close(lo[1], 40.0 - LEG) && close(hi[2], 10.0 + LEG),
+        "{lo:?} {hi:?}"
     );
     assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
 }
@@ -424,12 +440,326 @@ fn bad_arguments_are_refused() {
                 body: 0,
                 edge: e,
                 legs: [LEG, LEG],
-                along: Some(usize::MAX),
+                faces: Some([usize::MAX, 0]),
             }],
             0.0,
         ),
     ] {
         let got = beads(&bodies, &joints, h);
+        assert!(matches!(got, Err(Error::Argument)), "{got:?}");
+    }
+}
+
+/// The record index of the edge of `body`'s record through `p`, and the record's order.
+fn record_edge_at(body: &Body, p: [f64; 3]) -> (usize, solidcore_ops::Order) {
+    let (record, order) = body.to_record().unwrap();
+    let e = (0..record.edges.len())
+        .find(|&e| solidcore_ops::pick::stored_edge(&record, e, p).unwrap())
+        .unwrap();
+    (e, order)
+}
+
+/// One weld's beads as one body ([`weld_body`]), by record indices: a throat gives the legs of
+/// its angle (here 90 degrees: `a sqrt 2`), spans lay their share of the edge, shaped ends take
+/// from the spans' ends, and the tee is left as it was whatever is built or refused. The tee's
+/// corner is its one inside corner, at 90 degrees.
+#[test]
+fn one_weld_s_beads_are_one_body_sized_by_legs_or_throat_along_spans() {
+    let t = tee(0.0);
+    // the record names the edges and faces; making it gives the union's edge uses the uv curves
+    // it left out (as every body SolidCraft holds already has), so the bytes are read after it
+    let (e, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let before = t.to_smb(false).unwrap();
+    let corners = inside_corners(&t, &order, e).unwrap();
+    assert_eq!(corners.len(), 1, "{corners:?}");
+    let angle = pair_angle(&t, &order, e, None).unwrap();
+    assert!(
+        (angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12,
+        "{angle}"
+    );
+    let triangle = LEG * LEG / 2.0;
+    let run = |size| Run {
+        edge: e,
+        faces: None,
+        size,
+    };
+    let square = [End::Square; 2];
+    for size in [
+        Size::Legs([LEG, LEG]),
+        Size::Throat(LEG / std::f64::consts::SQRT_2),
+    ] {
+        let bead = weld_body(&t, &order, &[run(size)], 0.0, &[], square).unwrap();
+        bead.check_solid().unwrap();
+        let v = bead.volume(1e-12).unwrap();
+        assert!(close(v, triangle * LENGTH), "{size:?}: {v}");
+    }
+    let spans = [[0.1, 0.4], [0.6, 0.9]];
+    let bead = weld_body(
+        &t,
+        &order,
+        &[run(Size::Legs([LEG, LEG]))],
+        0.0,
+        &spans,
+        square,
+    )
+    .unwrap();
+    let v = bead.volume(1e-12).unwrap();
+    assert!(close(v, triangle * LENGTH * 0.6), "spans: {v}");
+    for ends in [[End::Taper; 2], [End::Round; 2]] {
+        let shaped = weld_body(
+            &t,
+            &order,
+            &[run(Size::Legs([LEG, LEG]))],
+            1.0,
+            &spans,
+            ends,
+        )
+        .unwrap();
+        shaped.check_solid().unwrap();
+        assert!(shaped.volume(1e-12).unwrap() > 0.0, "{ends:?}");
+    }
+    for (runs, sagitta, spans) in [
+        (vec![], 0.0, vec![]),
+        (vec![run(Size::Throat(f64::NAN))], 0.0, vec![]),
+        (vec![run(Size::Legs([LEG, 0.0]))], 0.0, vec![]),
+        (
+            vec![Run {
+                edge: usize::MAX,
+                faces: None,
+                size: Size::Legs([LEG, LEG]),
+            }],
+            0.0,
+            vec![],
+        ),
+        (vec![run(Size::Legs([LEG, LEG]))], f64::INFINITY, vec![]),
+        (
+            vec![run(Size::Legs([LEG, LEG]))],
+            0.0,
+            vec![[0.5, f64::NAN]],
+        ),
+    ] {
+        assert!(
+            matches!(
+                weld_body(&t, &order, &runs, sagitta, &spans, square),
+                Err(Error::Argument)
+            ),
+            "{runs:?} {sagitta} {spans:?}"
+        );
+    }
+    assert_eq!(t.to_smb(false).unwrap(), before, "the tee changed");
+}
+
+/// A weld follows its part: the tee turned by 37 degrees about z and about x (and that turn
+/// about (1, 2, 3) shifted too), each read back from its record as SolidCraft holds a moved
+/// part, takes the bead it takes in place. Read back, the joint's ends sit off their faces by
+/// the turn's rounding (nanometres), past the rounding the feet are otherwise solved to; the
+/// feet are solved to that gap there.
+#[test]
+fn a_bead_on_a_turned_tee_is_the_bead_in_place() {
+    // the turns by 37 degrees about z, about x and about (1, 2, 3), as numbers (rows the images
+    // of x, y and z): written out, so the test turns the part by exactly these
+    let about_z = [
+        [0.7986355100472928, 0.6018150231520483, 0.0],
+        [-0.6018150231520483, 0.7986355100472928, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let about_x = [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.7986355100472928, 0.6018150231520483],
+        [0.0, -0.6018150231520483, 0.7986355100472928],
+    ];
+    let about_123 = [
+        [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
+        [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
+        [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
+    ];
+    let triangle = LEG * LEG / 2.0;
+    for (name, a, shift) in [
+        ("z", about_z, [0.0; 3]),
+        ("x", about_x, [0.0; 3]),
+        ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0]),
+    ] {
+        let t = tee(0.0);
+        let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
+        t.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+            .unwrap();
+        let (record, _) = t.to_record().unwrap();
+        let (moved, _) = Body::from_record(&record, false).unwrap();
+        let p = [45.0, 50.0, 10.0];
+        let q: [f64; 3] =
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j]);
+        let (e, order) = record_edge_at(&moved, q);
+        let run = Run {
+            edge: e,
+            faces: None,
+            size: Size::Legs([LEG, LEG]),
+        };
+        let bead = weld_body(&moved, &order, &[run], 0.0, &[], [End::Square; 2])
+            .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+        bead.check_solid().unwrap();
+        // a foot at the joint's end is taken at its face's edge, within twice the end's gap
+        // (nanometres) of the solved foot, so the volume is the one in place to the bead's area
+        // (about 2000 mm^2) times that: 1e-5 mm^3 holds a gap up to 2.5 nm
+        let v = bead.volume(1e-12).unwrap();
+        assert!((v - triangle * LENGTH).abs() <= 1e-5, "{name}: {v}");
+        // a leg past the base's 45 mm is still refused on the turned part, with a leg that fits:
+        // only a foot past its face's edge by the edge's own rounding is taken at that edge
+        let long = Run {
+            edge: e,
+            faces: None,
+            size: Size::Legs([60.0, 60.0]),
+        };
+        match weld_body(&moved, &order, &[long], 0.0, &[], [End::Square; 2]) {
+            Err(Error::TooLarge { size, .. }) => {
+                assert!(size > 0.0 && size < 60.0, "{name}: fits at {size}");
+            }
+            other => panic!("{name}: a leg of 60 gave {:?}", other.map(|_| "a bead")),
+        }
+    }
+}
+
+/// The record index of the face of `body`'s record through `p`, and the record's order.
+fn record_face_at(body: &Body, p: [f64; 3]) -> (usize, solidcore_ops::Order) {
+    let (record, order) = body.to_record().unwrap();
+    let f = (0..record.faces.len())
+        .find(|&f| solidcore_ops::pick::stored_face(&record, f, p).unwrap())
+        .unwrap();
+    (f, order)
+}
+
+/// One weld between two separate parts ([`weld_among`], T289): a web standing on a base, the
+/// web's side and the base's top welded along the line where they meet, in place and with both
+/// parts turned by 37 degrees about z, about x and about (1, 2, 3) (and moved), each read back
+/// from its record as a saved document holds it (T216). The bead is the triangle along the
+/// joint, the faces meet at 90 degrees, a throat gives the legs of that angle, and neither part
+/// changes, built or refused; a line off the faces is refused.
+#[test]
+fn a_weld_between_two_parts_turned_and_read_back_is_the_weld_in_place() {
+    // as numbers (rows the images of x, y and z), as `a_bead_on_a_turned_tee_is_the_bead_in_place`
+    let none = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let about_z = [
+        [0.7986355100472928, 0.6018150231520483, 0.0],
+        [-0.6018150231520483, 0.7986355100472928, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let about_x = [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.7986355100472928, 0.6018150231520483],
+        [0.0, -0.6018150231520483, 0.7986355100472928],
+    ];
+    let about_123 = [
+        [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
+        [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
+        [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
+    ];
+    let triangle = LEG * LEG / 2.0;
+    for (name, a, shift) in [
+        ("in place", none, [0.0; 3]),
+        ("z", about_z, [0.0; 3]),
+        ("x", about_x, [0.0; 3]),
+        ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0]),
+    ] {
+        let moved = |b: Body| {
+            let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
+            b.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+                .unwrap();
+            let (record, _) = b.to_record().unwrap();
+            Body::from_record(&record, false).unwrap().0
+        };
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j])
+        };
+        let web = moved(make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap());
+        let base = moved(make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap());
+        let before = [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()];
+        let (side, web_order) = record_face_at(&web, at([45.0, 50.0, 35.0]));
+        let (top, base_order) = record_face_at(&base, at([30.0, 50.0, 10.0]));
+        let parts = [(&web, &web_order), (&base, &base_order)];
+        let between = |line: [[f64; 3]; 2], size: Size| Between {
+            parts: [0, 1],
+            faces: [side, top],
+            line,
+            size,
+        };
+        let joint = [at([45.0, 0.0, 10.0]), at([45.0, LENGTH, 10.0])];
+        let legs = between(joint, Size::Legs([LEG, LEG]));
+        let angle = between_angle(&parts, &legs).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(
+            (angle - std::f64::consts::FRAC_PI_2).abs() <= 1e-9,
+            "{name}: {angle}"
+        );
+        for size in [
+            Size::Legs([LEG, LEG]),
+            Size::Throat(LEG / std::f64::consts::SQRT_2),
+        ] {
+            let bead = weld_among(
+                &parts,
+                &[Placed::Between(between(joint, size))],
+                0.0,
+                &[],
+                [End::Square; 2],
+            )
+            .unwrap_or_else(|e| panic!("{name} {size:?}: {e:?}"));
+            bead.check_solid().unwrap();
+            let v = bead.volume(1e-12).unwrap();
+            // as the turned tee's bead: within the feet's nanometre gaps at the joint's ends
+            assert!(
+                (v - triangle * LENGTH).abs() <= 1e-5,
+                "{name} {size:?}: {v}"
+            );
+            // where it lies: the triangular prism in the web's foot, its corners at the joint and
+            // the two toes, a point inside the triangle inside, one past the hypotenuse outside
+            assert_eq!(bead.counts().unwrap(), [5, 9, 6], "{name} {size:?}");
+            let mut on = Vec::new();
+            for y in [0.0, LENGTH] {
+                on.extend([
+                    at([45.0, y, 10.0]),
+                    at([39.0, y, 10.0]),
+                    at([45.0, y, 16.0]),
+                ]);
+            }
+            for (p, got) in on.iter().zip(bead.classify_points(&on).unwrap()) {
+                assert_eq!(
+                    got.unwrap(),
+                    PointClass::OnBoundary,
+                    "{name} {size:?}: {p:?}"
+                );
+            }
+            let [inside, past] = [at([43.0, 50.0, 12.0]), at([40.0, 50.0, 15.0])];
+            let got = bead.classify_points(&[inside, past]).unwrap();
+            assert_eq!(
+                got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                [PointClass::Inside, PointClass::Outside],
+                "{name} {size:?}"
+            );
+        }
+        // the line lifted off the base's top lies on the web's side only
+        let off = [at([45.0, 0.0, 20.0]), at([45.0, LENGTH, 20.0])];
+        let got = weld_among(
+            &parts,
+            &[Placed::Between(between(off, Size::Legs([LEG, LEG])))],
+            0.0,
+            &[],
+            [End::Square; 2],
+        );
+        assert!(got.is_err(), "{name}: a line off the base's top was built");
+        assert_eq!(
+            [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()],
+            before,
+            "{name}: a part changed"
+        );
+    }
+    // the same part twice, and a part past the list, are bad arguments
+    let web = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let (side, order) = record_face_at(&web, [45.0, 50.0, 35.0]);
+    let joint = Placed::Between(Between {
+        parts: [0, 2],
+        faces: [side, side],
+        line: [[45.0, 0.0, 10.0], [45.0, LENGTH, 10.0]],
+        size: Size::Legs([LEG, LEG]),
+    });
+    for parts in [vec![(&web, &order), (&web, &order)], vec![(&web, &order)]] {
+        let got = weld_among(&parts, &[joint], 0.0, &[], [End::Square; 2]);
         assert!(matches!(got, Err(Error::Argument)), "{got:?}");
     }
 }

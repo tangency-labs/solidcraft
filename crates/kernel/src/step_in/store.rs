@@ -1,0 +1,432 @@
+//! Converted STEP imports kept between runs, so a design that holds a STEP file opens without
+//! reading, healing and converting it again when nothing it is made from has changed.
+//!
+//! The application installs a store ([`set_import_store`]): the folder of its cached imports,
+//! and who computes what is kept there (the model cache's key: its format, the kernel and the
+//! source the model is evaluated from). An import is found by the SHA-256 of the STEP text, the
+//! body it selects, the tolerance heal preference, the check mode and rigor it is read under,
+//! and that identity: other bytes, settings, kernel or source are another entry, so the file is
+//! read again. An import is kept once SMLib's check of its parts has ended, unless a token
+//! stopped it: the import as read, with what the check found and the parts it healed. It comes
+//! back as the read did with that check run ended, so the design takes what the check found
+//! and healed as it does when a check ends after a read ([`crate::ImportChecks`]), without
+//! running it again. Bodies are kept in the native B-rep encoding the model cache uses, which
+//! gives back each body number for number, and the copies of a part placed more than once
+//! still share one display. An entry that cannot be read back whole is a miss, and the file is
+//! read.
+
+use std::io::{Read, Write};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::checks::{Ended, HealedBody, ImportChecks};
+use super::{ImportIssue, ImportReport, ImportedBody, StepImport, StepNode};
+use crate::{KernelError, Result};
+
+/// Where converted imports are kept, and who computed them.
+pub trait ImportStore: Send + Sync {
+    /// Who computes what this store keeps: an entry is found only by the same identity.
+    fn identity(&self) -> &str;
+    /// The bytes kept under `key` (64 lowercase hex digits), if any.
+    fn read(&self, key: &str) -> Option<Vec<u8>>;
+    /// Keep `bytes` under `key`; a failure is only an import read again next time.
+    fn write(&self, key: &str, bytes: &[u8]);
+}
+
+static STORE: RwLock<Option<Arc<dyn ImportStore>>> = RwLock::new(None);
+
+/// Keep this process's converted STEP imports in `store` (`None`: none are kept or found).
+pub fn set_import_store(store: Option<Arc<dyn ImportStore>>) {
+    *STORE.write().unwrap_or_else(PoisonError::into_inner) = store;
+}
+
+std::thread_local! {
+    /// [`with_import_store`]'s store on this thread.
+    static ON_THREAD: std::cell::RefCell<Option<Arc<dyn ImportStore>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `store` as the import store of the imports read on this thread, whatever
+/// [`set_import_store`] installed: tests, which share one process, keep their entries apart.
+#[doc(hidden)]
+pub fn with_import_store<R>(store: Arc<dyn ImportStore>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<dyn ImportStore>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            ON_THREAD.with(|s| *s.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(ON_THREAD.with(|s| s.replace(Some(store))));
+    f()
+}
+
+/// The installed store, with the key of `text` read selecting `body_index` and healing or not
+/// (`heal`) under this thread's check mode and rigor.
+pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool) -> Option<(Arc<dyn ImportStore>, String)> {
+    let store = ON_THREAD.with(|s| s.borrow().clone()).or_else(|| STORE.read().unwrap_or_else(PoisonError::into_inner).clone())?;
+    let mode = crate::validation::current_mode().map_or("none", crate::Validation::id);
+    let key = key(store.identity(), text, body_index, heal, mode, &format!("{:?}", crate::rigor::rigor()));
+    Some((store, key))
+}
+
+/// The bytes' format: a reader of another one finds nothing.
+const MAGIC: &[u8; 8] = b"SCSTEPI2";
+
+fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: &str, rigor: &str) -> String {
+    let text = Sha256::digest(text.as_bytes());
+    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, mode, rigor]);
+    format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
+}
+
+/// The import kept under `key`, `None` when there is none or it does not read back whole.
+pub(super) fn load(store: &dyn ImportStore, key: &str) -> Option<StepImport> {
+    let bytes = store.read(key)?;
+    let _span = solidcraft_profile::span("import", "step.stored");
+    decode(&bytes).map_err(|e| log::info!("a kept STEP import is not used: {e}")).ok()
+}
+
+/// Imports waiting to be kept: their check runs, or their entry is being written.
+static PENDING: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// One import waiting to be kept ([`PENDING`]), until dropped.
+struct Pending;
+
+impl Pending {
+    fn new() -> Self {
+        *PENDING.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Pending
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut n = PENDING.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *n = n.saturating_sub(1);
+        PENDING.1.notify_all();
+    }
+}
+
+/// Wait until every import read so far is kept or let go: its check has ended and its entry is
+/// written (or not kept). For a program about to end, such as the CLI's `bench-open`, whose
+/// imports would otherwise be read again by the next run.
+pub fn wait_for_kept_imports() {
+    let mut n = PENDING.0.lock().unwrap_or_else(PoisonError::into_inner);
+    while *n > 0 {
+        n = PENDING.1.wait(n).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// Keep `imp` under `key` once its SMLib check has ended, with what the check found and healed,
+/// unless a token stopped it. Encoded and written on a thread of its own: neither the check nor
+/// the caller waits. What is kept is a copy of the import as read, without its check, held until
+/// the check ends: the design may let go of the read before then (it keeps the bodies, not the
+/// import), and the check still stops when nobody holds the import any more.
+pub(super) fn keep_when_checked(store: Arc<dyn ImportStore>, key: String, imp: &Arc<StepImport>) {
+    let checked = !imp.report.checks.is_empty();
+    let mut read = (**imp).clone();
+    read.report.checks = ImportChecks::default();
+    let pending = Pending::new();
+    imp.report.checks.after_end(Box::new(move |ended| {
+        let Ended::Found { issues, heals } = ended else { return };
+        let write = move || {
+            let _pending = pending;
+            let healed = heals.as_deref().map_or(&[][..], super::ImportHeals::bodies);
+            match encode_with(&read, checked.then_some((&issues[..], healed))) {
+                Ok(bytes) => store.write(&key, &bytes),
+                Err(e) => log::info!("a STEP import was not kept: {e}"),
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(e) = crate::par::kernel_thread("step-store").spawn(write) {
+            log::info!("a STEP import was not kept: {e}");
+        }
+        #[cfg(target_arch = "wasm32")]
+        write();
+    }));
+}
+
+/// What is kept of an import besides its bodies' B-reps.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    bodies: Vec<KeptBody>,
+    /// The parts whose display placed copies share ([`crate::Body::display_share`]), each the
+    /// length of its encoded B-rep, which follows the healed parts' in the bytes.
+    shares: Vec<u64>,
+    tree: Vec<StepNode>,
+    /// The read's own warnings and report: what the check found is in `check`.
+    warnings: Vec<String>,
+    report: ImportReport,
+    /// How the SMLib check of the parts ended, when the read ran one.
+    check: Option<KeptCheck>,
+    schema: String,
+    system: String,
+    preprocessor: String,
+    description: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    organization: String,
+    #[serde(default)]
+    authors: Vec<String>,
+    #[serde(default)]
+    organizations: Vec<String>,
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    time_stamp: String,
+    #[serde(default)]
+    authorization: String,
+}
+
+/// What an import's check found, and the parts it healed (their B-reps follow the bodies').
+#[derive(Serialize, Deserialize)]
+struct KeptCheck {
+    issues: Vec<ImportIssue>,
+    healed: Vec<KeptHeal>,
+}
+
+/// A [`HealedBody`] but its B-rep.
+#[derive(Serialize, Deserialize)]
+struct KeptHeal {
+    index: usize,
+    face_origin: Vec<u64>,
+    face_source: Vec<usize>,
+    bytes: u64,
+    share: Option<(usize, [[f64; 4]; 4])>,
+}
+
+/// An [`ImportedBody`] but its B-rep, which follows the record in the bytes.
+#[derive(Serialize, Deserialize)]
+struct KeptBody {
+    source_item: u64,
+    face_origin: Vec<u64>,
+    name: String,
+    common_face_name: Option<String>,
+    color: Option<[f32; 3]>,
+    path: Vec<String>,
+    instance: Option<String>,
+    closed: bool,
+    file_faces: usize,
+    refused: Option<String>,
+    hidden: bool,
+    layer: Option<String>,
+    /// The length of its encoded B-rep.
+    bytes: u64,
+    /// The shared display it shows (an index into [`Kept::shares`]) and where it places it, when
+    /// it is a placed copy of a part the import read once.
+    share: Option<(usize, [[f64; 4]; 4])>,
+}
+
+fn invalid(detail: impl std::fmt::Display) -> KernelError {
+    KernelError::Invalid(format!("kept STEP import: {detail}"))
+}
+
+/// `imp` as it is, its check (if any) ended: for tests.
+#[cfg(test)]
+pub(super) fn encode(imp: &StepImport) -> Result<Vec<u8>> {
+    let found = imp.report.checks.issues().ok_or_else(|| invalid("its check is still running"))?;
+    let heals = imp.report.checks.heals();
+    let healed = heals.as_deref().map_or(&[][..], super::ImportHeals::bodies);
+    let mut read = imp.clone();
+    read.report.checks = ImportChecks::default();
+    encode_with(&read, (!imp.report.checks.is_empty()).then_some((&found[..], healed)))
+}
+
+/// Shared displays, numbered as first seen.
+#[derive(Default)]
+struct Shares(Vec<crate::DisplayShare>);
+
+impl Shares {
+    fn of(&mut self, body: &crate::Body) -> Option<(usize, [[f64; 4]; 4])> {
+        let (share, t) = body.display_share()?;
+        let index = self.0.iter().position(|s| s.id() == share.id()).unwrap_or_else(|| {
+            self.0.push(share);
+            self.0.len() - 1
+        });
+        Some((index, t))
+    }
+}
+
+/// `read` (the import as read, without its check) and how its check ended (`check`: what it
+/// found and the parts it healed). The magic, the record's length and the record (JSON), then
+/// the native encoding of each body, of each healed part, and of each shared display's part (the
+/// model cache keeps placed copies the same way).
+fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>) -> Result<Vec<u8>> {
+    let _span = solidcraft_profile::span("import", "step.keep");
+    let mut breps = Vec::new();
+    let mut shares = Shares::default();
+    let mut bodies = Vec::with_capacity(read.bodies.len());
+    for b in &read.bodies {
+        let brep = crate::encode_native_body(&b.body)?;
+        bodies.push(KeptBody {
+            source_item: b.source_item,
+            face_origin: b.face_origin.clone(),
+            name: b.name.clone(),
+            common_face_name: b.common_face_name.clone(),
+            color: b.color,
+            path: b.path.clone(),
+            instance: b.instance.clone(),
+            closed: b.closed,
+            file_faces: b.file_faces,
+            refused: b.refused.clone(),
+            hidden: b.hidden,
+            layer: b.layer.clone(),
+            bytes: brep.len() as u64,
+            share: shares.of(&b.body),
+        });
+        breps.push(brep);
+    }
+    let check = match check {
+        Some((issues, healed)) => {
+            let mut kept = Vec::with_capacity(healed.len());
+            for h in healed {
+                let brep = crate::encode_native_body(&h.body)?;
+                kept.push(KeptHeal {
+                    index: h.index,
+                    face_origin: h.face_origin.clone(),
+                    face_source: h.face_source.clone(),
+                    bytes: brep.len() as u64,
+                    share: shares.of(&h.body),
+                });
+                breps.push(brep);
+            }
+            Some(KeptCheck { issues: issues.to_vec(), healed: kept })
+        }
+        None => None,
+    };
+    let mut share_lengths = Vec::with_capacity(shares.0.len());
+    for share in &shares.0 {
+        let brep = crate::encode_native_body(share.original())?;
+        share_lengths.push(brep.len() as u64);
+        breps.push(brep);
+    }
+    let kept = Kept {
+        bodies,
+        shares: share_lengths,
+        tree: read.tree.clone(),
+        warnings: read.warnings.clone(),
+        report: read.report.clone(),
+        check,
+        schema: read.schema.clone(),
+        system: read.system.clone(),
+        preprocessor: read.preprocessor.clone(),
+        description: read.description.clone(),
+        author: read.author.clone(),
+        organization: read.organization.clone(),
+        authors: read.authors.clone(),
+        organizations: read.organizations.clone(),
+        file_name: read.file_name.clone(),
+        time_stamp: read.time_stamp.clone(),
+        authorization: read.authorization.clone(),
+    };
+    let record = serde_json::to_vec(&kept).map_err(invalid)?;
+    let mut out = Vec::with_capacity(16 + record.len() + breps.iter().map(Vec::len).sum::<usize>());
+    out.write_all(MAGIC).map_err(invalid)?;
+    out.write_all(&(record.len() as u64).to_le_bytes()).map_err(invalid)?;
+    out.write_all(&record).map_err(invalid)?;
+    for brep in breps {
+        out.write_all(&brep).map_err(invalid)?;
+    }
+    Ok(out)
+}
+
+/// [`encode_with`]'s bytes as the import they keep, its check (when it ran one) ended as it did.
+/// They come from a file: every length and index is checked against what there is, and each
+/// B-rep is decoded as the model cache decodes its bodies.
+pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
+    let mut rest = bytes;
+    let mut magic = [0u8; 8];
+    rest.read_exact(&mut magic).map_err(invalid)?;
+    if &magic != MAGIC {
+        return Err(invalid("another format"));
+    }
+    let take = |rest: &mut &[u8], len: u64| -> Result<Vec<u8>> {
+        let len = usize::try_from(len).ok().filter(|n| *n <= rest.len()).ok_or_else(|| invalid("cut short"))?;
+        let (head, tail) = rest.split_at(len);
+        *rest = tail;
+        Ok(head.to_vec())
+    };
+    let mut len = [0u8; 8];
+    rest.read_exact(&mut len).map_err(invalid)?;
+    let record = take(&mut rest, u64::from_le_bytes(len))?;
+    let kept: Kept = serde_json::from_slice(&record).map_err(invalid)?;
+    let count = kept.bodies.len();
+    let healed = kept.check.as_ref().map_or(0, |c| c.healed.len());
+    if count > super::MAX_BODIES || healed > count || kept.shares.len() > count + healed {
+        return Err(invalid("too many bodies"));
+    }
+    let mut body_breps = Vec::with_capacity(count);
+    for b in &kept.bodies {
+        body_breps.push(take(&mut rest, b.bytes)?);
+    }
+    let mut heal_breps = Vec::with_capacity(healed);
+    for h in kept.check.iter().flat_map(|c| &c.healed) {
+        heal_breps.push(take(&mut rest, h.bytes)?);
+    }
+    let shares = kept
+        .shares
+        .iter()
+        .map(|len| Ok(crate::DisplayShare::new(crate::decode_native_body(&take(&mut rest, *len)?)?)))
+        .collect::<Result<Vec<_>>>()?;
+    if !rest.is_empty() {
+        return Err(invalid("bytes after the last body"));
+    }
+    let shared = |body: crate::Body, share: Option<(usize, [[f64; 4]; 4])>| -> Result<crate::Body> {
+        Ok(match share {
+            Some((index, t)) => body.with_display_share(shares.get(index).ok_or_else(|| invalid("shared part index"))?, t),
+            None => body,
+        })
+    };
+    let mut bodies = Vec::with_capacity(count);
+    for (b, brep) in kept.bodies.into_iter().zip(body_breps) {
+        let body = shared(crate::decode_native_body(&brep)?, b.share)?;
+        bodies.push(ImportedBody {
+            source_item: b.source_item,
+            face_origin: b.face_origin,
+            name: b.name,
+            common_face_name: b.common_face_name,
+            body,
+            color: b.color,
+            path: b.path,
+            instance: b.instance,
+            closed: b.closed,
+            file_faces: b.file_faces,
+            refused: b.refused,
+            hidden: b.hidden,
+            layer: b.layer,
+        });
+    }
+    let checks = match kept.check {
+        Some(check) => {
+            let mut healed = Vec::with_capacity(check.healed.len());
+            for (h, brep) in check.healed.into_iter().zip(heal_breps) {
+                if h.index >= count {
+                    return Err(invalid("healed body index"));
+                }
+                let body = shared(crate::decode_native_body(&brep)?, h.share)?;
+                healed.push(HealedBody { index: h.index, body, face_origin: h.face_origin, face_source: h.face_source });
+            }
+            ImportChecks::ended(check.issues, healed)
+        }
+        None => ImportChecks::default(),
+    };
+    Ok(StepImport {
+        bodies,
+        tree: kept.tree,
+        warnings: kept.warnings,
+        report: ImportReport { checks, ..kept.report },
+        schema: kept.schema,
+        system: kept.system,
+        preprocessor: kept.preprocessor,
+        description: kept.description,
+        author: kept.author,
+        organization: kept.organization,
+        authors: kept.authors,
+        organizations: kept.organizations,
+        file_name: kept.file_name,
+        time_stamp: kept.time_stamp,
+        authorization: kept.authorization,
+    })
+}

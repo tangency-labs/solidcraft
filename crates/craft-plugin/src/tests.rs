@@ -165,6 +165,26 @@ fn swatch_files_stay_inside_the_resolved_package() {
 }
 
 #[test]
+fn missing_controller_takes_its_default_when_deciding_visibility() {
+    let schema = json!({"type":"object","properties":{
+        "edge":{"type":"string","enum":["border","notched"],"default":"border"},
+        "clip_slots":{"type":"boolean","default":true,"x-solidcraft-visible-when":{"field":"edge","eq":"border"}},
+        "depth":{"type":"number","x-solidcraft-visible-when":{"field":"clip_slots","eq":true}},
+        "gap":{"type":"number","x-solidcraft-visible-when":{"field":"mode","eq":"wide"}},
+        "mode":{"type":"string","x-solidcraft-defaults":[{"when":{"field":"edge","eq":"border"},"value":"wide"}]}
+    }});
+    // The dialog would show `edge` as "border", so `clip_slots` is visible and keeps the caller's value.
+    assert_eq!(prepare_input(&schema, &json!({"clip_slots":false})), Ok(json!({"clip_slots":false})));
+    // A defaulted controller drives the next one: clip_slots defaults to true, so depth is shown.
+    assert_eq!(prepare_input(&schema, &json!({"depth":2})), Ok(json!({"depth":2})));
+    // A conditional default counts too.
+    assert_eq!(prepare_input(&schema, &json!({"gap":1})), Ok(json!({"gap":1})));
+    // A controller the caller sets still wins over its default.
+    assert_eq!(prepare_input(&schema, &json!({"edge":"notched","clip_slots":false,"depth":2})), Ok(json!({"edge":"notched"})));
+    assert_eq!(prepare_input(&schema, &json!({"clip_slots":false,"depth":2})), Ok(json!({"clip_slots":false})));
+}
+
+#[test]
 fn conditional_selection_items_keep_shared_pick_objects() {
     let schema = json!({"type":"object","properties":{
         "has_pick":{"type":"boolean"},
@@ -637,6 +657,23 @@ fn field_order_annotation_only_accepts_declared() {
 }
 
 #[test]
+fn preview_annotation_only_accepts_false() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object"}}]);
+    assert!(parse(&value).unwrap().runtime.unwrap().entries[0].offers_preview(), "a dialog previews by default");
+    value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-preview"] = json!(false);
+    assert!(!parse(&value).unwrap().runtime.unwrap().entries[0].offers_preview(), "false leaves the Preview box out");
+    for preview in [json!(true), json!("false"), json!(0), Value::Null, json!([false]), json!({})] {
+        value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-preview"] = preview.clone();
+        assert!(
+            matches!(parse(&value), Err(HostError::InvalidManifest { field, reason })
+                if field == "runtime.entries.make.input_schema.x-solidcraft-preview" && reason.contains("false")),
+            "invalid preview annotation: {preview}"
+        );
+    }
+}
+
+#[test]
 fn network_permission_is_a_typed_refusal() {
     let mut value = manifest();
     value["runtime"]["permissions"] = json!({"net":true});
@@ -884,7 +921,7 @@ fn host_limits_have_typed_failures() {
         stopped("deadline_ms", 5000),
         "ran longer than its time limit of 5000 ms and was stopped; raise runtime.limits.deadline_ms and, if needed, Max plugin guest time (ms) in Preferences > Plugins (max_deadline_ms in --plugin-limits)"
     );
-    assert_eq!(stopped("design_mib", 256), "made a design larger than 256 MiB, the most an importer may hand over");
+    assert_eq!(stopped("memory_mib", 4096), "needed more than 4 GiB of memory, the most a 32-bit WebAssembly plugin can address, and was stopped");
     assert_eq!(HostError::Unsupported { reason: "no solids".into() }.to_string(), "not supported: no solids");
 }
 
@@ -997,6 +1034,12 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
     let mut bad_zones = valid.clone();
     bad_zones["runtime"]["ui"]["panels"][0]["zones"] = json!(["left", "left"]);
     assert!(parse(&bad_zones).is_err());
+    assert!(declarations.panels[0].initially_visible, "a panel starts visible unless it says otherwise");
+    let mut hidden = valid.clone();
+    hidden["runtime"]["ui"]["panels"][0]["initially_visible"] = json!(false);
+    assert!(!parse(&hidden).unwrap().runtime.unwrap().ui.unwrap().panels[0].initially_visible);
+    hidden["runtime"]["ui"]["panels"][0]["initially_visible"] = json!("false");
+    assert!(parse(&hidden).is_err());
     let mut importing = importer();
     importing["capabilities"] = json!(["formats@0.2", "ui@0.1"]);
     importing["runtime"]["ui"] = json!({"ui_version":1,"panels":[],"workspaces":[]});
@@ -1008,6 +1051,59 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
     future["runtime"]["ui"]["ui_version"] = json!(2);
     future["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"future-widget":{"unfamiliar":"data"}});
     assert!(matches!(parse(&future).unwrap().runtime.unwrap().ui.unwrap().panels[0].layout.nodes[0].widget, ui::Widget::Unknown));
+}
+
+#[test]
+fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
+    let mut valid = panel_manifest();
+    valid["runtime"]["ui"]["ui_version"] = json!(2);
+    valid["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"controls": {"root":
+        {"control": "column", "id": "main", "children": [
+            {"control": "button", "id": "go", "label": "Make", "on_press": "make"},
+            {"control": "slider", "id": "depth", "label": "Depth", "value": {"bind": "/depth"}, "on_change": "make"}
+        ]}
+    }});
+    let parsed = parse(&valid).unwrap();
+    let declarations = parsed.runtime.as_ref().unwrap().ui.as_ref().unwrap();
+    let press = ui::UiEvent { panel: "tools".into(), event: ui::EventKind::Press, path: "go".into(), row: None, value: None };
+    assert_eq!(declarations.action_command("sample", 0, &press).unwrap(), "sample.make");
+    let change = ui::UiEvent { event: ui::EventKind::Change, path: "depth".into(), value: Some(ui::UiValue::Number(3.0)), ..press.clone() };
+    assert_eq!(declarations.action_command("sample", 0, &change).unwrap(), "sample.make");
+    // The entry comes from the declared tree: a node without that event, or no such node, has none.
+    for event in [ui::UiEvent { event: ui::EventKind::Change, ..press.clone() }, ui::UiEvent { path: "main".into(), ..press.clone() }] {
+        assert!(declarations.action_command("sample", 0, &event).is_err(), "{event:?}");
+    }
+    let root = |tree: Value| {
+        let mut value = valid.clone();
+        value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"]["controls"]["root"] = tree;
+        value
+    };
+    for refused in [
+        json!({"control": "button", "id": "go", "label": "Make", "on_press": "undeclared"}),
+        json!({"control": "column", "id": "a", "children": [{"control": "label", "id": "a", "text": "twice"}]}),
+        json!({"control": "button", "id": "Not_An_Id", "label": "Make"}),
+        json!({"control": "button", "label": "Make"}),
+        json!({"control": "label", "id": "a", "text": {"bind": "relative"}}),
+        json!({"control": "label", "id": "a", "Text": "x"}),
+        json!({"control": "label", "id": "a", "text": ["no", "lists"]}),
+        json!("not a node"),
+    ] {
+        assert!(parse(&root(refused.clone())).is_err(), "{refused}");
+    }
+    let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
+    for level in 0..ui::CONTROLS_MAX_DEPTH {
+        deep = json!({"control": "column", "id": format!("c{level}"), "children": [deep]});
+    }
+    assert!(matches!(parse(&root(deep)), Err(HostError::LimitExceeded { .. })));
+    let many: Vec<Value> = (0..ui::MAX_WIDGETS).map(|index| json!({"control": "label", "id": format!("l{index}"), "text": "x"})).collect();
+    assert!(matches!(parse(&root(json!({"control": "column", "id": "all", "children": many}))), Err(HostError::LimitExceeded { .. })));
+    let mut two = valid.clone();
+    let tree = two["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0].clone();
+    two["runtime"]["ui"]["panels"][0]["layout"] = json!({"root": 0, "nodes": [{"widget": {"group": [1, 2]}}, tree.clone(), tree]});
+    assert!(parse(&two).is_err(), "one controls tree per panel");
+    let mut old = valid.clone();
+    old["runtime"]["ui"]["ui_version"] = json!(1);
+    assert!(parse(&old).is_err(), "a controls panel needs ui_version 2");
 }
 
 #[test]
@@ -1376,7 +1472,8 @@ fn an_importer_claims_extensions_needs_formats_and_never_mixes_with_commands() {
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["xb_"]), "extensions");
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["_"]), "extensions");
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["X_B"]), "extensions");
-    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["x-b"]), "extensions");
+    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["-xb"]), "extensions");
+    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["xb-"]), "extensions");
     let mut underscored = importer();
     underscored["runtime"]["entries"][0]["extensions"] = json!(["x_b", "x_t", "xmt_txt"]);
     let u_runtime = parse(&underscored).unwrap().runtime.unwrap();
@@ -1419,6 +1516,20 @@ fn exporter() -> Value {
                     "input_schema":{"type":"object","properties":{"units":{"type":"string","enum":["mm","in"]}}}}],
         "limits":{"fuel":1000,"memory_mib":512,"deadline_ms":300000}
     }})
+}
+
+#[test]
+fn import_and_export_slots_match_hyphenated_extensions() {
+    let file = Path::new("Part.Sample-Bundle");
+    let mut importing = importer();
+    importing["runtime"]["entries"][0]["extensions"] = json!(["sample-bundle"]);
+    let runtime = parse(&importing).unwrap().runtime.unwrap();
+    assert_eq!(runtime.importer_for(file).map(|entry| entry.name.as_str()), Some("convert"));
+
+    let mut exporting = exporter();
+    exporting["runtime"]["entries"][0]["extensions"] = json!(["sample-bundle"]);
+    let runtime = parse(&exporting).unwrap().runtime.unwrap();
+    assert!(runtime.entries[0].writes(file));
 }
 
 #[test]
@@ -1521,6 +1632,25 @@ fn a_command_may_be_a_long_job_and_an_importer_may_not() {
     let mut importing = importer();
     importing["runtime"]["entries"][0]["job"] = json!(true);
     assert!(matches!(parse(&importing), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(".job")));
+}
+
+#[test]
+fn export_output_defaults_to_file_and_only_exporters_may_return_files() {
+    let mut value = exporter();
+    let entry = |v: &Value| parse(v).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(serde_json::to_value(entry(&value)).unwrap()["output"], "file");
+    for output in ["file", "files"] {
+        value["runtime"]["entries"][0]["output"] = json!(output);
+        assert_eq!(serde_json::to_value(entry(&value)).unwrap()["output"], output);
+    }
+    value["runtime"]["entries"][0]["output"] = json!("folder");
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { .. })));
+    let mut command = manifest();
+    command["runtime"]["entries"] = json!([{"name":"make"}]);
+    for mut other in [command, importer()] {
+        other["runtime"]["entries"][0]["output"] = json!("files");
+        assert!(matches!(parse(&other), Err(HostError::InvalidManifest { .. })));
+    }
 }
 
 #[test]
@@ -1987,6 +2117,116 @@ fn schema_composition_does_not_implicitly_close_object_constraints() {
     }
 }
 
+fn workspace_manifest() -> Value {
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+    value["runtime"]["entries"] = json!([{"name":"make"}, {"name":"enter", "effect":"read"}, {"name":"leave", "effect":"read"}]);
+    value["runtime"]["ui"] = json!({
+        "ui_version": 1,
+        "panels": [{"id":"tools", "title":"Tools", "zones":["left","right"], "layout":{
+            "root":0, "nodes":[
+                {"widget":{"group":[1,2]}},
+                {"widget":{"text":"Choose a tool"}},
+                {"widget":{"button":{"label":"Make", "icon":null, "entry":"make"}}}
+            ]
+        }}],
+        "workspaces": [{"id":"cam", "name":"Manufacture", "icon":"gear", "applies_to":["part","assembly"],
+            "ribbon":[{"name":"Tools", "groups":[{"name":"Setup", "entries":["make"]}]}],
+            "panels":[["left",["tools"]]], "builtin_panels":["browser"], "on_enter":"enter", "on_exit":"leave"
+        }]
+    });
+    value
+}
+
+#[test]
+fn workspace_declarations_validate_and_round_trip() {
+    let parsed = parse(&workspace_manifest()).unwrap();
+    let declarations = parsed.runtime.unwrap().ui.unwrap();
+    assert_eq!(declarations.ui_version, 1);
+    assert_eq!(declarations.workspaces[0].applies_to, vec![ui::DesignKind::Part, ui::DesignKind::Assembly]);
+    assert_eq!(declarations.workspaces[0].panels, vec![(ui::DockZone::Left, vec!["tools".into()])]);
+    assert_eq!(declarations.workspaces[0].on_enter.as_deref(), Some("enter"));
+    assert_eq!(declarations.workspaces[0].on_exit.as_deref(), Some("leave"));
+    let encoded = serde_json::to_value(&declarations).unwrap();
+    assert_eq!(serde_json::from_value::<ui::Declarations>(encoded).unwrap(), declarations);
+    assert_eq!(ui::WORKSPACE_HOOK_DEADLINE_MS, 1000);
+}
+
+#[test]
+fn workspace_declarations_require_the_ui_capability_and_a_command_runtime() {
+    let mut missing_capability = workspace_manifest();
+    missing_capability["capabilities"] = json!(["commands@0.2"]);
+    assert!(matches!(parse(&missing_capability), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.ui"));
+
+    let mut importer_value = importer();
+    importer_value["capabilities"] = json!(["formats@0.2", "ui@0.1"]);
+    importer_value["runtime"]["ui"] = workspace_manifest()["runtime"]["ui"].clone();
+    assert!(parse(&importer_value).is_err());
+}
+
+#[test]
+fn workspace_hooks_and_ribbon_only_reference_declared_entries() {
+    for bad_hook in ["make", "missing"] {
+        for field in ["on_enter", "on_exit"] {
+            let mut value = workspace_manifest();
+            value["runtime"]["ui"]["workspaces"][0][field] = json!(bad_hook);
+            assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field.ends_with("hooks")));
+        }
+    }
+    let mut value = workspace_manifest();
+    value["runtime"]["ui"]["workspaces"][0]["ribbon"][0]["groups"][0]["entries"] = json!(["other.make"]);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field.ends_with("ribbon")));
+    value = workspace_manifest();
+    value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][2]["widget"]["button"]["entry"] = json!("missing");
+    assert!(parse(&value).is_err());
+}
+
+#[test]
+fn workspace_panel_placements_require_allowed_zones_and_unique_ids() {
+    for panels in [
+        json!([["bottom", ["tools"]]]),
+        json!([["left", ["missing"]]]),
+        json!([["left", ["tools"]], ["right", ["tools"]]]),
+        json!([["left", []], ["left", ["tools"]]]),
+    ] {
+        let mut value = workspace_manifest();
+        value["runtime"]["ui"]["workspaces"][0]["panels"] = panels;
+        assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field.ends_with("panels")));
+    }
+    let mut value = workspace_manifest();
+    let duplicate = value["runtime"]["ui"]["panels"][0].clone();
+    value["runtime"]["ui"]["panels"].as_array_mut().unwrap().push(duplicate);
+    assert!(parse(&value).is_err());
+    value = workspace_manifest();
+    value["runtime"]["ui"]["workspaces"][0]["applies_to"] = json!(["part", "part"]);
+    assert!(parse(&value).is_err());
+}
+
+#[test]
+fn workspace_ribbon_limits_allow_boundaries_and_refuse_excess() {
+    let mut value = workspace_manifest();
+    let tabs = (0..6).map(|i| json!({"name":format!("Tab {i}"), "groups":[{"name":"Tools", "entries":vec!["make"; 10]}]})).collect::<Vec<_>>();
+    value["runtime"]["ui"]["workspaces"][0]["ribbon"] = json!(tabs);
+    assert!(parse(&value).is_ok());
+    value["runtime"]["ui"]["workspaces"][0]["ribbon"][0]["groups"][0]["entries"] = json!(vec!["make"; 11]);
+    assert!(parse(&value).is_err());
+    value["runtime"]["ui"]["workspaces"][0]["ribbon"][0]["groups"][0]["entries"] = json!(vec!["make"; 10]);
+    value["runtime"]["ui"]["workspaces"][0]["ribbon"].as_array_mut().unwrap().push(json!({"name":"Extra", "groups":[]}));
+    assert!(parse(&value).is_err());
+}
+
+#[test]
+fn workspace_count_limit_allows_the_boundary_and_refuses_excess() {
+    let mut value = workspace_manifest();
+    let mut workspace = value["runtime"]["ui"]["workspaces"][0].clone();
+    workspace["id"] = json!("inspection");
+    value["runtime"]["ui"]["workspaces"].as_array_mut().unwrap().push(workspace.clone());
+    assert!(parse(&value).is_ok());
+    workspace["id"] = json!("extra");
+    value["runtime"]["ui"]["workspaces"].as_array_mut().unwrap().push(workspace);
+    assert!(matches!(parse(&value), Err(HostError::LimitExceeded { .. })));
+}
+
 #[test]
 fn slot_declarations_support_custom_labels_and_model_group_flags() {
     let mut value = manifest();
@@ -2248,4 +2488,97 @@ fn a_manifest_without_themes_reads_and_writes_as_before() {
     assert_eq!(written["capabilities"], json!(["commands@0.1"]));
     assert_eq!(written["runtime"]["module"], "plugin.wasm");
     assert!(parse(&json!({"id":"sample","name":"Sample","version":"1","themes":[{"id":"a","source":"a.json"}]})).is_err());
+}
+
+fn screen_manifest() -> Value {
+    json!({"id":"sample","name":"Sample","version":"1","capabilities":["screen@0.1"],"runtime":{
+        "module":"plugin.wasm","entries":[],"commands":[],
+        "screen":{"title":"Play","width":320,"height":200,"aspect":[4,3],"rate_hz":35,"file":{"label":"Level file","extensions":["wad"]}},
+        "limits":{"fuel":1000000,"memory_mib":64,"deadline_ms":5000}
+    }})
+}
+
+#[test]
+fn a_screen_plugin_declares_its_size_rate_and_file_and_nothing_else() {
+    let parsed = parse(&screen_manifest()).unwrap();
+    let runtime = parsed.runtime.unwrap();
+    let screen = runtime.screen.as_ref().unwrap();
+    assert_eq!((screen.width, screen.height, screen.rate_hz), (320, 200, 35));
+    assert!((screen.display_aspect() - 4.0 / 3.0).abs() < 1e-6);
+    assert_eq!(screen.frame_bytes(), 320 * 200 * 4);
+    assert_eq!(runtime.max_component_bytes(), MAX_IMPORTER_COMPONENT_BYTES, "a screen may carry its own data");
+
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut value = screen_manifest();
+        edit(&mut value);
+        parse(&value).unwrap_err()
+    };
+    refused(&|v| v["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]));
+    refused(&|v| v["runtime"]["commands"] = json!(["app.make"]));
+    refused(&|v| v["runtime"]["permissions"] = json!({"command_groups":["file"]}));
+    refused(&|v| v["runtime"]["screen"]["rate_hz"] = json!(61));
+    refused(&|v| v["runtime"]["screen"]["width"] = json!(1025));
+    refused(&|v| v["runtime"]["screen"]["file"]["extensions"] = json!([".wad"]));
+    refused(&|v| v["capabilities"] = json!(["commands@0.2"]));
+    let mut value = screen_manifest();
+    value["runtime"].as_object_mut().unwrap().remove("screen");
+    assert!(parse(&value).is_err(), "screen@0.1 needs a screen declaration");
+}
+
+/// A screen names one of its own screen shaders to draw its picture, at up to 8 times the frame's
+/// size; a screen without a runtime is drawn by its shader alone.
+#[test]
+fn a_screen_names_its_own_screen_shader_and_one_without_frames_is_drawn_by_it() {
+    let shader = json!({"id":"crt","name":"CRT","kind":"screen","source":"crt.wgsl","animated":true,
+        "settings":[{"id":"scanlines","name":"Scanlines","min":0.0,"max":1.0,"default":0.5}]});
+    let mut value = screen_manifest();
+    value["capabilities"] = json!(["screen@0.1", "shaders@0.2"]);
+    value["shaders"] = json!([shader]);
+    value["runtime"]["screen"]["shader"] = json!("crt");
+    value["runtime"]["screen"]["scale"] = json!(3);
+    let spec = parse(&value).unwrap().runtime.unwrap().screen.unwrap();
+    assert_eq!(spec.picture_size(), [960, 600]);
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut changed = value.clone();
+        edit(&mut changed);
+        parse(&changed).unwrap_err()
+    };
+    refused(&|v| v["runtime"]["screen"]["shader"] = json!("other"));
+    refused(&|v| v["shaders"][0]["kind"] = json!("background"));
+    refused(&|v| v["runtime"]["screen"]["scale"] = json!(4));
+    refused(&|v| v["capabilities"] = json!(["screen@0.1", "shaders@0.1"]));
+    let mut unscaled = value.clone();
+    unscaled["runtime"]["screen"].as_object_mut().unwrap().remove("shader");
+    assert!(parse(&unscaled).is_err(), "a scale scales a shader's picture");
+
+    let alone = json!({"id":"sample","name":"Plasma","version":"1","capabilities":["screen@0.1","shaders@0.2"],
+        "shaders":[{"id":"plasma","name":"Plasma","kind":"screen","source":"plasma.wgsl","animated":true}],
+        "screen":{"title":"Plasma","width":256,"height":192,"rate_hz":30,"shader":"plasma"}});
+    let parsed = parse(&alone).unwrap();
+    assert!(parsed.runtime.is_none());
+    assert_eq!(parsed.screen.as_ref().unwrap().picture_size(), [256, 192]);
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut changed = alone.clone();
+        edit(&mut changed);
+        parse(&changed).unwrap_err()
+    };
+    refused(&|v| {
+        v["screen"].as_object_mut().unwrap().remove("shader");
+    });
+    refused(&|v| v["screen"]["file"] = json!({"label":"Level file","extensions":["wad"]}));
+    refused(&|v| v["capabilities"] = json!(["shaders@0.2"]));
+    refused(&|v| v["screen"]["rate_hz"] = json!(0));
+    let mut both = value.clone();
+    both["screen"] = alone["screen"].clone();
+    both["screen"]["shader"] = json!("crt");
+    assert!(parse(&both).is_err(), "one screen a plugin");
+}
+
+#[test]
+fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
+    let spec = parse(&screen_manifest()).unwrap().runtime.unwrap().screen.unwrap();
+    assert!(screen::Frame { width: 320, height: 200, rgba: vec![0; 320 * 200 * 4] }.check(&spec).is_ok());
+    assert!(screen::Frame { width: 321, height: 200, rgba: vec![0; 321 * 200 * 4] }.check(&spec).is_err());
+    assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
+    assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }

@@ -29,12 +29,12 @@ use std::collections::HashSet;
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
-use solidcore_record::round_face::End;
-use solidcore_record::shaft_spline::{
+use solidcore_record::{Loop2, Seg2};
+use solidcraft_feature_shaft_spline::round_face_data::End;
+use solidcraft_feature_shaft_spline::shaft_spline_data::{
     ChamferSection, ChamferSize, CutterSection, EndChamfer, LoopPiece, OutlinePiece as Piece, RoundFace, SeatFrame, SeatRefusal, SpaceRegion,
     SpaceSection, ToothOutline as Outline, ToothRole as Role,
 };
-use solidcore_record::{Loop2, Seg2};
 
 use super::*;
 use crate::Expr;
@@ -375,6 +375,7 @@ fn for_space(tool: &Traced, k: u32) -> Traced {
             })
             .collect(),
         // The same body, so the same faces: what a feature split them into stays as it is.
+        cap_pieces: l.cap_pieces.clone(),
         pieces: l.pieces.clone(),
     });
     Traced { body: tool.body.clone(), lineage, recipe: None }
@@ -740,7 +741,7 @@ fn also_from(st: &mut ModelState, body: &str, role: &str, face: Option<usize>) {
         return;
     };
     let origin = kernel::history::FaceOrigin::Face { operand: own, face };
-    let crate::lineage::Lineage { history, operands, pieces: _ } = &mut lineage;
+    let crate::lineage::Lineage { history, operands, .. } = &mut lineage;
     let of_role = |operand: usize, tool_face: usize| {
         operands.get(operand).is_some_and(|op| {
             matches!(op.as_ref(), crate::lineage::Operand::Made(roles) if roles.get(tool_face).and_then(|names| names.first()).is_some_and(|name| name == role))
@@ -864,7 +865,7 @@ fn other_end(seat: &Seat) -> Seat {
 /// gone, or that cannot be read, is shut: the tools stop at it.
 fn past_end(st: &ModelState, seat: &Seat, bore: bool, reach: f64) -> End {
     match st.bodies.iter().find(|b| b.name == seat.body) {
-        Some(mb) => kernel::round_face_past_end(&mb.body, &seat.frame(), seat.radius, bore, reach),
+        Some(mb) => solidcraft_feature_shaft_spline::round_face_body::round_face_past_end(&mb.body, &seat.frame(), seat.radius, bore, reach),
         None => shut_end(seat.radius),
     }
 }
@@ -874,7 +875,7 @@ fn past_end(st: &ModelState, seat: &Seat, bore: bool, reach: f64) -> End {
 /// body. None where it cannot be told.
 fn stands_over(st: &ModelState, seat: &Seat, above: f64, from: f64, to: f64) -> Option<f64> {
     let mb = st.bodies.iter().find(|b| b.name == seat.body)?;
-    kernel::round_face_stands_over(&mb.body, &seat.frame(), seat.radius, above, from, to).ok()
+    solidcraft_feature_shaft_spline::round_face_body::round_face_stands_over(&mb.body, &seat.frame(), seat.radius, above, from, to).ok()
 }
 
 /// The radius the rounded ends of the tooth spaces must reach out past, from [`stands_over`]'s reading: a reading
@@ -896,7 +897,7 @@ fn cutter_way_out(over: Option<f64>) -> Result<f64> {
 /// face of it lies on the cylinder.
 fn whole_band(st: &ModelState, seat: &Seat) -> Option<bool> {
     let body = &st.bodies.iter().find(|b| b.name == seat.body)?.body;
-    kernel::round_face_whole_band(body, &seat.frame(), seat.radius).ok()
+    solidcraft_feature_shaft_spline::round_face_body::round_face_whole_band(body, &seat.frame(), seat.radius).ok()
 }
 
 /// Builds a shaft's round face up by `by` where the grown face must pass something larger that stands next to
@@ -912,7 +913,7 @@ fn grow_stretch(st: &mut ModelState, seat: &Seat, by: f64, before: f64, after: f
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid(format!("the body `{body}` is gone"))) };
     let input = mb.traced();
     // A round block over the stretch, wider than the body and than the grown face: the kernel's numbers.
-    let block = kernel::round_face_grow_block(&input.body, &seat.frame(), seat.radius, by, before, after)
+    let block = solidcraft_feature_shaft_spline::round_face_body::round_face_grow_block(&input.body, &seat.frame(), seat.radius, by, before, after)
         .map_err(|_| DocError::Invalid("the shaft's size could not be read".into()))?;
     let slab = Region2 { outer: Loop2::circle(Vec2::ZERO, block.radius), holes: Vec::new() };
     let made = extruded(&block.plane, &slab, block.from, block.to, &Joints::default(), "block over the shaft's round face")?;
@@ -940,10 +941,9 @@ fn grow_stretch(st: &mut ModelState, seat: &Seat, by: f64, before: f64, after: f
 /// Whether the body leaves the stretch just past the seat's end empty within `radius` of the axis: a chamfer
 /// that wide at a bore's step cuts into no wall there.
 fn beside_clear(st: &ModelState, seat: &Seat, radius: f64) -> bool {
-    st.bodies
-        .iter()
-        .find(|b| b.name == seat.body)
-        .is_some_and(|mb| kernel::round_face_beside_clear(&mb.body, &seat.frame(), seat.radius, radius).unwrap_or(false))
+    st.bodies.iter().find(|b| b.name == seat.body).is_some_and(|mb| {
+        solidcraft_feature_shaft_spline::round_face_body::round_face_beside_clear(&mb.body, &seat.frame(), seat.radius, radius).unwrap_or(false)
+    })
 }
 
 /// An angle about the axis that lies in a tooth space of the shaft (`hub`: of the hub), for the seam of a tool

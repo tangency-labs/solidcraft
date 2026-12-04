@@ -58,7 +58,7 @@ pub const PATH_GATES: &[Gate] = &[
 
 /// The checks every run makes, in order, for the report.
 const ALWAYS: &str = "fmt --check, assets, icons, licences --check, lists, skills, layers, shared, ui-containers, \
-mesh-decisions, app-geometry, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
+mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
@@ -211,14 +211,20 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     crate::lists::run(root, false)?;
     crate::skills::run(root)?;
     gate("scripts/test-format-pending.sh")?;
-    crate::cmd_layers()?;
-    crate::shared::run(root)?;
+    // The same base again (#22688): the kernel-coupling ratchet judges what this branch adds to it.
+    crate::cmd_layers(o.base.as_deref())?;
+    crate::package_includes::run(root)?;
+    // Built on their own only when the change can affect them, and their tests only built: the
+    // workspace's test run below runs them (CI's shared-crates job runs them on their own).
+    crate::shared::check(root, paths.as_deref(), crate::shared::Tests::Build)?;
     crate::ui_containers::run(root)?;
     crate::mesh_decisions::run(root)?;
-    crate::app_geometry::run(root, &[])?;
-    let mut c = crate::cargo();
-    c.args(["clippy", "--workspace", "--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
-    crate::run(c, "cargo clippy -D warnings")?;
+    // The same base as the path-picked checks (#22688): a fork clone's `origin/main` may be weeks old.
+    let base: Vec<&str> = o.base.as_deref().map(|b| vec!["--base", b]).unwrap_or_default();
+    crate::app_geometry::run(root, &base)?;
+    crate::ui_text_ids::run(root, &base)?;
+    let (c, what) = crate::clippy_workspace();
+    crate::run(c, what)?;
     let (wasm, n) = crate::wasm_check()?;
     crate::test_nextest::run_selected(vec![(format!("wasm32-unknown-unknown check ({n} crates)"), wasm), crate::test::doc_tests(&[], &[])])?;
     gate("i18n --check")?;

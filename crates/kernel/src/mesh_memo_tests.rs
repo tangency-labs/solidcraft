@@ -103,3 +103,40 @@ fn export_mesh_refuses_a_spec_out_of_range_and_gives_a_mesh_bodys_own_triangles(
     assert_eq!(mesh.triangles.len(), 4);
     assert_eq!(stats, PlanStats::default());
 }
+
+/// Two meshes the same to the bit: points, triangles, edges and every edge flag.
+fn same_mesh(a: &Mesh, b: &Mesh) -> bool {
+    let bits = |p: &[Vec3]| p.iter().flat_map(|q| [q.x.to_bits(), q.y.to_bits(), q.z.to_bits()]).collect::<Vec<u64>>();
+    bits(&a.positions) == bits(&b.positions)
+        && bits(&a.normals) == bits(&b.normals)
+        && a.triangles == b.triangles
+        && a.tri_face == b.tri_face
+        && a.edges.len() == b.edges.len()
+        && a.edges.iter().zip(&b.edges).all(|(x, y)| bits(x) == bits(y))
+        && a.seams == b.seams
+        && a.smooth_edges == b.smooth_edges
+        && a.sharp_edges == b.sharp_edges
+        && a.edge_faces == b.edge_faces
+}
+
+/// The mesh a body's record gave lately (`mesh_cache`) is the mesh made afresh, to the bit, for
+/// the body and every copy sharing its record; a copy with split lines of its own, or another
+/// record, is never given it.
+#[test]
+fn a_mesh_kept_by_record_is_the_mesh_made_afresh() {
+    let body = plate();
+    let t = crate::MeshTolerance::chord((body.size() * 2e-3).max(1e-3));
+    let fresh = body.mesh_of(&body.mesh_plan(&t).unwrap()).unwrap();
+    let first = body.mesh(&t).unwrap();
+    let again = body.clone().mesh(&t).unwrap();
+    assert!(same_mesh(&first, &fresh) && same_mesh(&again, &fresh));
+    // Split along one of its edges on purpose: that edge is kept sharp, so its flags differ.
+    let line = fresh.edges.iter().position(|e| e.len() > 1).unwrap();
+    let split = body.clone().with_split_lines(Some(std::sync::Arc::new(vec![fresh.edges[line].clone()])));
+    let split_fresh = split.mesh_of(&split.mesh_plan(&t).unwrap()).unwrap();
+    assert!(same_mesh(&split.mesh(&t).unwrap(), &split_fresh));
+    assert!(same_mesh(&body.mesh(&t).unwrap(), &fresh), "the split copy's mesh is its own");
+    let other = box_solid(Vec3::ZERO, Vec3::new(300.0, 200.0, 3.0)).unwrap();
+    let ot = crate::MeshTolerance::chord((other.size() * 2e-3).max(1e-3));
+    assert!(same_mesh(&other.mesh(&ot).unwrap(), &other.mesh_of(&other.mesh_plan(&ot).unwrap()).unwrap()));
+}

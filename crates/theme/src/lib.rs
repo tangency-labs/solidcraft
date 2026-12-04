@@ -7,8 +7,10 @@
 
 use std::cell::Cell;
 
+mod accent;
 mod palettes;
 
+pub use accent::{AccentRecipe, Reach, describe as describe_accent, keep_off_error, max_chroma, oklch, solve as solve_accent, to_oklch};
 pub use palettes::icon_strokes;
 
 use egui::{Color32, Stroke};
@@ -40,8 +42,6 @@ thread_local! {
     /// The application bar's logo in the theme's accent instead of its own logo colours
     /// (Preferences › Interface › Logo), per thread like the rest.
     static LOGO_ACCENT: Cell<bool> = const { Cell::new(false) };
-    /// The Preferences accent over the theme's own ([`set_accent`]), per thread; `None`: the theme's.
-    static ACCENT: Cell<Option<Color32>> = const { Cell::new(None) };
     /// The 3D view's own dark or light when Preferences give it one ([`ViewportTheme`], #4146),
     /// per thread like the rest. `None`: the view is as dark as the window.
     static VIEWPORT_DARK: Cell<Option<bool>> = const { Cell::new(None) };
@@ -60,7 +60,6 @@ pub struct Environment {
     pub vision: ColorVision,
     pub custom_generation: u64,
     pub logo: bool,
-    pub accent: Option<Color32>,
     pub viewport: Option<bool>,
     pub background: Option<ViewBackground>,
 }
@@ -73,7 +72,6 @@ impl Environment {
             vision: vision(),
             custom_generation: CUSTOM_GENERATION.get(),
             logo: LOGO_ACCENT.get(),
-            accent: ACCENT.get(),
             viewport: VIEWPORT_DARK.get(),
             background: viewport_background(),
         }
@@ -81,7 +79,6 @@ impl Environment {
 
     /// A window palette with this state's logo accent and colour vision mode on top.
     pub fn window(self, tokens: Tokens) -> Tokens {
-        let tokens = self.accent.map_or(tokens, |a| tokens.with_accent(a, self.dark));
         let tokens = if self.logo { tokens.with_accent_logo() } else { tokens };
         tokens.with_vision(self.dark, self.vision)
     }
@@ -404,20 +401,11 @@ pub fn set_logo_accent(on: bool) -> bool {
     LOGO_ACCENT.with(|c| c.replace(on) != on)
 }
 
-/// Use `accent` (opaque) over the active theme's accent, or the theme's (`None`); returns whether that changed anything.
-pub fn set_accent(accent: Option<Color32>) -> bool {
-    ACCENT.with(|c| c.replace(accent) != accent)
-}
-
-/// The accent [`set_accent`] last set on this thread.
-pub fn accent() -> Option<Color32> {
-    ACCENT.get()
-}
-
 /// `#rrggbb` as an opaque accent; anything else (an empty preference: the theme's) is `None`.
 pub fn parse_accent(s: &str) -> Option<Color32> {
     let hex = s.trim().strip_prefix('#').filter(|h| h.len() == 6)?;
-    Color32::from_hex(&format!("#{hex}")).ok()
+    let ([r, g, b], _) = solidcraft_color::hex::parse_digits(hex)?;
+    Some(Color32::from_rgb(r, g, b))
 }
 
 /// The File view's unset colours follow the theme's panel, border, accent and text, not its base's (#4868).
@@ -1247,6 +1235,9 @@ pub struct Tokens {
     /// A hovered edge in Fillet and Chamfer, whose edge input also takes faces (Preferences ›
     /// Graphics): a colour none of the model's edges have, so the edge a click takes stands out.
     pub hover_edge_lit: Color32,
+    /// The outline of the feature that made the face under the pointer, with nothing running
+    /// (Preferences › Graphics, #10912).
+    pub hover_feature_edge: Color32,
     /// How much lighter a hovered face is (grey levels).
     pub hover_face_lift: u8,
     /// Selected profile fill and outline.
@@ -1268,6 +1259,11 @@ pub struct Tokens {
     pub axis_x: Color32,
     pub axis_y: Color32,
     pub axis_z: Color32,
+    /// The principal axes of inertia the Properties window draws from the centre of mass, in the
+    /// order it lists them: colours of their own, so they never read as X, Y and Z (#24488).
+    pub principal_axis_1: Color32,
+    pub principal_axis_2: Color32,
+    pub principal_axis_3: Color32,
     /// Construction planes.
     pub construction_plane: Color32,
     /// Construction axes and points.
@@ -1364,6 +1360,8 @@ pub struct Tokens {
     pub dialog_label: Color32,
     pub selected_ink: Color32,
     pub selected_bg: Color32,
+    /// Translucent nested content card, lifted from the dialog body.
+    pub card_fill: Color32,
     /// Ground under every Preferences figure.
     pub figure_ground: Color32,
     /// Outlines and reference lines of Preferences figures.
@@ -1430,6 +1428,8 @@ pub struct Tokens {
     pub sketch_lost: Color32,
     pub sketch_construction: Color32,
     pub sketch_centerline: Color32,
+    /// The curves of a sketch group and its axis while the group is not fully constrained.
+    pub sketch_group: Color32,
     /// Sheet metal flat pattern: bend up, bend down.
     pub bend_up: Color32,
     pub bend_down: Color32,
@@ -1469,10 +1469,11 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    /// Neutral light over glass, shared by table cards in built-in and custom themes.
-    /// Keep this translucent so the window beneath the card remains visible.
-    pub fn table_fill(&self) -> Color32 {
-        Color32::from_white_alpha(if is_dark() { 14 } else { 153 })
+    /// Default for theme files that omit card_fill; built-in palettes retain their glass overlays.
+    pub fn derived_card_fill(&self) -> Color32 {
+        let [r, g, b, _] = self.form_ink.to_srgba_unmultiplied();
+        let lift = (f32::from(r) + f32::from(g) + f32::from(b)) / 7650.0;
+        self.dialog_body.lerp_to_gamma(self.form_ink, lift).gamma_multiply(0.6)
     }
 
     /// An expanded outline follows its fill, including a theme's deliberately square corners.
@@ -1488,6 +1489,11 @@ impl Tokens {
     /// The X, Y and Z axis colours, in that order.
     pub const fn axes(&self) -> [Color32; 3] {
         [self.axis_x, self.axis_y, self.axis_z]
+    }
+
+    /// The principal axis colours, first to third.
+    pub const fn principal_axes(&self) -> [Color32; 3] {
+        [self.principal_axis_1, self.principal_axis_2, self.principal_axis_3]
     }
 
     /// The tokens of the current theme and colour vision mode, the colours drawn in the 3D view
@@ -1659,6 +1665,7 @@ impl Tokens {
             hover_edge: view.hover_edge,
             hover_edge_halo: view.hover_edge_halo,
             hover_edge_lit: view.hover_edge_lit,
+            hover_feature_edge: view.hover_feature_edge,
             hover_face_lift: view.hover_face_lift,
             sel_profile: view.sel_profile,
             sel_profile_edge: view.sel_profile_edge,
@@ -1672,6 +1679,9 @@ impl Tokens {
             axis_x: view.axis_x,
             axis_y: view.axis_y,
             axis_z: view.axis_z,
+            principal_axis_1: view.principal_axis_1,
+            principal_axis_2: view.principal_axis_2,
+            principal_axis_3: view.principal_axis_3,
             construction_plane: view.construction_plane,
             construction_geom: view.construction_geom,
             body: view.body,
@@ -1715,6 +1725,7 @@ impl Tokens {
             sketch_lost: view.sketch_lost,
             sketch_construction: view.sketch_construction,
             sketch_centerline: view.sketch_centerline,
+            sketch_group: view.sketch_group,
             bend_up: view.bend_up,
             bend_down: view.bend_down,
             interference: view.interference,
@@ -1742,37 +1753,80 @@ impl Tokens {
     pub fn themed(dark: bool, mode: ColorVision) -> Tokens {
         let custom = CUSTOM.get().filter(|c| c.dark == dark).map(|c| c.tokens);
         let t = custom.unwrap_or(if dark { Tokens::dark() } else { Tokens::light() });
-        let t = ACCENT.get().map_or(t, |a| t.with_accent(a, dark));
         let t = if LOGO_ACCENT.get() { t.with_accent_logo() } else { t };
         t.with_vision(dark, mode)
     }
 
     /// These tokens with `accent` in place of the theme's; the tabs' own accents (Sketch, Surface, …) stay the theme's.
+    /// The icons' base ramp for an accent: lighter, the accent, darker.
+    pub fn accent_ramp(accent: Color32) -> [Color32; 3] {
+        let accent = accent.to_opaque();
+        [accent.lerp_to_gamma(Color32::WHITE, 0.15), accent, accent.lerp_to_gamma(Color32::BLACK, 0.25)]
+    }
+
     pub fn with_accent(self, accent: Color32, dark: bool) -> Tokens {
+        self.with_accent_recipe(accent, dark, &AccentRecipe::default())
+    }
+
+    /// [`Tokens::with_accent`] derived by a theme's `recipe`, driving only the families in its `reach`.
+    pub fn with_accent_recipe(self, accent: Color32, dark: bool, recipe: &AccentRecipe) -> Tokens {
+        let original = self;
         let mut t = self;
         let accent = accent.to_opaque();
         // The panel behind a translucent theme's tint is the theme's own colour, unmultiplied.
         let panel = t.panel.to_opaque();
+        let soft = recipe.soft.unwrap_or(if dark { 0.3 } else { 0.18 }).clamp(0.05, 0.5);
         t.accent = accent;
-        t.accent_soft = panel.lerp_to_gamma(accent, if dark { 0.3 } else { 0.18 });
+        t.accent_soft = panel.lerp_to_gamma(accent, soft);
         t.selected_bg = t.accent_soft;
         // Ink on the soft tint: the accent lifted (dark) or deepened (light) until it reads.
         let (toward, mut k) = if dark { (Color32::WHITE, 0.35) } else { (Color32::BLACK, 0.35) };
         t.selected_ink = accent.lerp_to_gamma(toward, k);
-        while contrast_ratio(t.selected_ink, t.accent_soft) < 4.5 && k < 1.0 {
+        while contrast_ratio(t.selected_ink, t.accent_soft) < recipe.text_floor.max(4.5) && k < 1.0 {
             k += 0.1;
             t.selected_ink = accent.lerp_to_gamma(toward, k.min(1.0));
         }
-        t.on_accent = if contrast_ratio(Color32::BLACK, accent) >= contrast_ratio(Color32::WHITE, accent) { Color32::BLACK } else { Color32::WHITE };
+        t.on_accent = match recipe.dark_on_accent {
+            Some(true) => Color32::BLACK,
+            Some(false) => Color32::WHITE,
+            None if contrast_ratio(Color32::BLACK, accent) >= contrast_ratio(Color32::WHITE, accent) => Color32::BLACK,
+            None => Color32::WHITE,
+        };
+        if recipe.dark_on_accent.is_some() && contrast_ratio(t.on_accent, accent) < 4.5 {
+            t.on_accent =
+                if contrast_ratio(Color32::BLACK, accent) >= contrast_ratio(Color32::WHITE, accent) { Color32::BLACK } else { Color32::WHITE };
+        }
         t.chip = accent;
         t.form_primary = accent;
         t.form_primary_fill = accent;
         t.sel_face = accent;
         t.sel_edge = accent;
+        // The viewport's own manipulation colours follow the accent.
+        t.manipulator = accent;
+        t.joint_manipulator = accent;
+        t.preview_add = accent;
         // The File view's rail and primary action follow the new accent, as they follow a theme's.
         file_view_from_theme(&mut t, dark, |k| {
             !matches!(k, "file_rail" | "file_rail_hover" | "file_rail_ink" | "file_primary" | "file_primary_ink" | "file_primary_border")
         });
+        // A family a theme leaves out of the accent's reach keeps its own colours.
+        let reach = recipe.reach;
+        if !reach.has(Reach::CONTROLS) {
+            (t.accent, t.accent_soft, t.selected_bg, t.selected_ink, t.on_accent) =
+                (original.accent, original.accent_soft, original.selected_bg, original.selected_ink, original.on_accent);
+            (t.chip, t.form_primary, t.form_primary_fill) = (original.chip, original.form_primary, original.form_primary_fill);
+        }
+        if !reach.has(Reach::SELECTION) {
+            (t.sel_face, t.sel_edge) = (original.sel_face, original.sel_edge);
+        }
+        if !reach.has(Reach::VIEWPORT) {
+            (t.manipulator, t.joint_manipulator, t.preview_add) = (original.manipulator, original.joint_manipulator, original.preview_add);
+        }
+        if !reach.has(Reach::FILE) {
+            (t.file_rail, t.file_rail_hover, t.file_rail_ink) = (original.file_rail, original.file_rail_hover, original.file_rail_ink);
+            (t.file_primary, t.file_primary_ink, t.file_primary_border) =
+                (original.file_primary, original.file_primary_ink, original.file_primary_border);
+        }
         t
     }
 
@@ -1877,6 +1931,12 @@ pub fn apply(ctx: &egui::Context) {
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(t.space_6, t.space_4);
         s.spacing.button_padding = egui::vec2(t.space_6, t.space_3);
+        // Tooltips show after a short wait and while the pointer is still moving (#7679): the
+        // egui defaults (still pointer only, half a second) made the first tooltip feel broken
+        // and kept it from appearing while the mouse travelled across a toolbar. The grace
+        // time between tooltips stays, so the following ones still appear without a wait.
+        s.interaction.show_tooltips_only_when_still = false;
+        s.interaction.tooltip_delay = 0.3;
     });
     // The new visuals are painted on the next pass: without a repaint request the widgets
     // keep the previous theme's colours until some other event schedules a pass (#5802).
@@ -2214,6 +2274,22 @@ mod tests {
         }
     }
 
+    /// The Preferences accent reads `#rrggbb` and nothing else, as the colour field's hex box does (#22089).
+    /// A `+` before five hex digits was read as a colour (`#+fffff` as `#0fffff`). The other inputs were
+    /// refused already and stay refused: a short one, a `-`, a space, and non-ASCII digits that are six
+    /// bytes long.
+    #[test]
+    fn an_accent_with_a_sign_or_a_non_hex_digit_after_the_hash_is_refused() {
+        let taken: Vec<_> =
+            ["#+fffff", "#+FFFFF", "#+0000f", "#+ffff", "#-fffff", "# fffff", "#ffff\u{e9}", "#\u{660}\u{660}\u{660}", "#\u{ff10}\u{ff10}"]
+                .into_iter()
+                .filter_map(|s| super::parse_accent(s).map(|c| (s, c)))
+                .collect();
+        assert!(taken.is_empty(), "taken as an accent: {taken:?}");
+        assert_eq!(super::parse_accent("#3B82F6"), Some(egui::Color32::from_rgb(0x3b, 0x82, 0xf6)));
+        assert_eq!(super::parse_accent(""), None);
+    }
+
     #[test]
     fn concurrent_ui_renderers_keep_their_own_theme_and_vision() {
         let barrier = std::sync::Barrier::new(2);
@@ -2316,5 +2392,28 @@ mod tests {
         }
         assert_eq!(Tokens::get(), Tokens::dark());
         assert_eq!(TabAccent::current(&egui::Context::default()), TabAccent::for_ramp(&Tokens::dark(), super::AccentRamp::Main));
+    }
+
+    /// Tooltips show while the pointer is still moving and after a short wait (#7679): the egui
+    /// defaults (still pointer only, half a second) kept the first tooltip from appearing while
+    /// the mouse travelled across a toolbar. The grace time between tooltips stays, so the next
+    /// one after a shown tooltip is instant.
+    #[test]
+    fn tooltips_show_while_moving_and_after_a_short_wait() {
+        for dark in [false, true] {
+            set_dark(dark);
+            let ctx = egui::Context::default();
+            let interaction = |ctx: &egui::Context| {
+                let i = &ctx.global_style().interaction;
+                (i.show_tooltips_only_when_still, i.tooltip_delay, i.tooltip_grace_time)
+            };
+            let (_before_still, before_delay, before_grace) = interaction(&ctx);
+            apply(&ctx);
+            let (still, delay, grace) = interaction(&ctx);
+            assert!(!still, "{dark}: a moving pointer still gets its tooltip");
+            assert!(delay < before_delay, "{dark}: quicker than the egui default");
+            assert_eq!(grace, before_grace, "{dark}: the next tooltip stays instant");
+        }
+        set_dark(true);
     }
 }

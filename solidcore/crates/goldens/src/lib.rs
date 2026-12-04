@@ -1,13 +1,15 @@
 //! `goldens`: runs every unit's cases on solidcore and checks each output against the
 //! unit's golden, its committed expected output ([`golden`]).
 //!
-//! A case passes when its topology, integers and status are identical to the golden's and
-//! every value agrees within [`REL_TOL`] relative (see [`compare`](mod@compare)).
+//! A case passes when its status, integers and topology counts are identical to the golden's
+//! and every float measure agrees within [`golden::TOL`] (see [`golden`]).
 //!
 //! Adding a runner: drop a file in `src/units/<unit_id_with_underscores>.rs`
 //! defining `pub struct Runner;` that implements [`UnitDiff`]. It is
 //! registered automatically by `build.rs`. See `crates/goldens/README.md`.
 
+#[cfg(test)]
+pub(crate) mod as_itself_cert;
 pub mod case;
 /// Input contracts shared by several unit runners' generators.
 pub mod cases {
@@ -22,12 +24,15 @@ mod bstuv_trim_rows;
 pub(crate) mod certify;
 pub mod compare;
 pub mod constructor;
+#[cfg(test)]
+mod copied_trim_rows;
 pub mod dump;
 pub mod fixtures;
 pub mod flat;
 #[cfg(test)]
 pub(crate) mod g1r_cert;
 pub mod golden;
+pub mod golden_format1;
 #[cfg(test)]
 pub(crate) mod interval;
 pub mod jobs;
@@ -41,7 +46,6 @@ mod operand_trim_rows;
 pub mod output;
 pub(crate) mod own_builder;
 pub(crate) mod own_reader;
-pub mod plan;
 pub mod rng;
 pub mod runner;
 pub mod script;

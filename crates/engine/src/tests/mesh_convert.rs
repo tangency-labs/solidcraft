@@ -1,5 +1,6 @@
 use super::*;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, MeshData};
 
 /// A design whose only feature imports a 10 x 20 x 30 mm box as the mesh body `Mesh`. The
@@ -288,6 +289,178 @@ fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
     }
 }
 
+/// A 10 x 20 x 30 mm box mesh with its top missing, one side facet given twice and a stray
+/// facet beside it: what downloaded STL files often look like (#22922).
+fn damaged_box() -> Session {
+    let mut doc = Document::default();
+    let positions = vec![
+        0., 0., 0., 10., 0., 0., 10., 20., 0., 0., 20., 0., 0., 0., 30., 10., 0., 30., 10., 20., 30., 0., 20., 30., 40., 0., 0., 41., 0., 0., 40.,
+        1., 0.,
+    ];
+    // The box's facets without the top ([4, 5, 6], [4, 6, 7]), the side [0, 1, 5] twice, and a
+    // stray facet at x = 40.
+    let triangles = vec![0, 2, 1, 0, 3, 2, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7, 0, 1, 5, 8, 9, 10];
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "public-safe-damaged-box.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+/// The `repair` field the Convert Mesh feature is saved with, if any.
+fn saved_repair(s: &Session) -> Option<serde_json::Value> {
+    let feature = s.doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::MeshConvert { .. })).unwrap();
+    let saved = serde_json::to_value(feature).unwrap();
+    let mut found = None;
+    let mut stack = vec![&saved];
+    while let Some(value) = stack.pop() {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(repair) = map.get("repair") {
+                    found = Some(repair.clone());
+                }
+                stack.extend(map.values());
+            }
+            serde_json::Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    found
+}
+
+#[test]
+fn repair_mesh_first_converts_a_damaged_mesh_that_is_refused_without_it() {
+    let mut s = damaged_box();
+    let before = s.doc.to_json();
+    let refused = s.execute("mesh.convert", &json!({"body": "Mesh"})).unwrap_err().to_string();
+    assert!(refused.contains("closed"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "a refused conversion leaves the design as it was");
+
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true, "name": "Repaired"}));
+    let check = |s: &mut Session| {
+        let feature = s.doc.find_feature("Repaired").unwrap();
+        assert!(matches!(feature.kind, FeatureKind::MeshConvert { repair: true, .. }));
+        {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh());
+            assert!(solid.validity().is_empty());
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        // The hole is filled in the plane of the top; nothing else moved.
+        assert!((volume(s) - 6000.).abs() < 1e-6, "{}", volume(s));
+    };
+    check(&mut s);
+    assert_eq!(saved_repair(&s), Some(serde_json::Value::Bool(true)), "the option is saved with the feature");
+    let mut cold = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&mut cold);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// Repair mesh first and the Reconstruct method together: the damaged box is repaired, then
+/// rebuilt on its six planes, and both options are saved and replay after a cold reopen.
+#[test]
+fn repair_mesh_first_then_reconstruct_rebuilds_a_damaged_box_on_planes() {
+    let mut s = damaged_box();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "tolerance": "0.01 mm", "repair": true, "method": "reconstruct", "name": "Rebuilt"}));
+    let check = |s: &Session| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        assert_eq!(measurement.merged.face_types.get("plane"), Some(&6), "{:?}", measurement.merged.face_types);
+        // The hole is filled in the plane of the top, so the box keeps its 10 x 20 x 30 mm.
+        assert!((measurement.volume - 6000.).abs() < 1e-6, "{}", measurement.volume);
+    };
+    check(&s);
+    assert_eq!(saved_repair(&s), Some(serde_json::Value::Bool(true)));
+    assert!(s.doc.to_json().contains("\"method\": \"reconstruct\"") || s.doc.to_json().contains("\"method\":\"reconstruct\""));
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
+}
+
+/// A 10 mm cube mesh named "Mesh" from `positions` and `triangles` beyond its 8 corners and the
+/// 12 facets of its sides, as `damage` leaves them.
+fn cube_mesh(damage: impl Fn(&mut Vec<f64>, &mut Vec<u32>)) -> Session {
+    let mut positions = vec![0., 0., 0., 10., 0., 0., 10., 10., 0., 0., 10., 0., 0., 0., 10., 10., 0., 10., 10., 10., 10., 0., 10., 10.];
+    let mut triangles = vec![0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7];
+    damage(&mut positions, &mut triangles);
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "public-safe-cube.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+/// The top's facet [4, 5, 6] replaced, per `top`, after the cube's other facets.
+fn replace_top(triangles: &mut Vec<u32>, top: &[u32]) {
+    let at = triangles.chunks(3).position(|t| t == [4, 5, 6]).unwrap() * 3;
+    triangles.drain(at..at + 3);
+    triangles.extend_from_slice(top);
+}
+
+#[test]
+fn repair_mesh_first_keeps_the_shape_of_meshes_whose_facets_have_no_area_or_fold_over() {
+    // The repair takes out a facet of no area and lays a fold flat without moving the surface:
+    // these cubes still convert to the exact box. (The faceted path, which shapes that are no
+    // box take, fails its checks on such facets without the repair; see #25209.)
+    // A facet of no area along the top front edge (#11406, #17885): the top meets a corner
+    // half way along that edge, the front does not.
+    let flat_facet = |p: &mut Vec<f64>, t: &mut Vec<u32>| {
+        p.extend([5., 0., 10.]);
+        replace_top(t, &[4, 8, 6, 8, 5, 6, 4, 5, 8]);
+    };
+    // The top folded back on itself in its plane (#25209): a fan about a corner pushed out past
+    // the right edge, so the fan's facet on that edge looks down under the others.
+    let folded = |p: &mut Vec<f64>, t: &mut Vec<u32>| {
+        p.extend([15., 5., 10.]);
+        let at = t.chunks(3).position(|f| f == [4, 6, 7]).unwrap() * 3;
+        t.drain(at..at + 3);
+        replace_top(t, &[4, 5, 8, 5, 6, 8, 6, 7, 8, 7, 4, 8]);
+    };
+    for (name, damage) in [("flat facet", &flat_facet as &dyn Fn(&mut Vec<f64>, &mut Vec<u32>)), ("fold", &folded)] {
+        let mut s = cube_mesh(damage);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        assert_eq!(solid.faces(0.01).unwrap().len(), 6, "{name}: the repaired cube is a box again");
+        drop(state);
+        assert!((volume(&mut s) - 1000.).abs() < 1e-6, "{name}");
+    }
+}
+
+#[test]
+fn a_convert_without_repair_saves_no_repair_field() {
+    let mut s = imported_box();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh"}));
+    assert_eq!(saved_repair(&s), None, "designs keep the format older builds read");
+}
+
 #[test]
 fn failed_mesh_conversions_leave_the_design_unchanged() {
     let mut s = imported_box();
@@ -354,6 +527,44 @@ fn exported_binary_stl_with_a_bore_reconstructs_analytic_faces() {
     // The L's six sides, the two caps and the bore, one full-turn wall.
     assert_eq!(body.faces(0.01).unwrap().len(), 9);
     std::fs::remove_file(path).unwrap();
+}
+
+/// Convert Mesh's Reconstruct method fits primitives the standard method has none of: a cone
+/// saved as STL comes back as a cone and two planes, with the cone's volume. The method is
+/// saved, reopens the same, and the standard method still writes no `method`.
+#[test]
+fn reconstruct_rebuilds_a_meshed_cone_on_a_cone() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"base":[0,0,0],"axis":[0,0,1],"radius":10,"top_radius":5,"height":12,"operation":"new","body_name":"Cone"}));
+    let path = std::env::temp_dir().join(format!("solidcraft-mesh-reconstruct-{}.stl", std::process::id()));
+    run(&mut s, "file.save_mesh", json!({"path":path}));
+    run(&mut s, "doc.open", json!({"path":path}));
+    std::fs::remove_file(&path).unwrap();
+    let name = s.model.state().bodies[0].name.clone();
+    let before = s.doc.to_json();
+    let mut standard = Session::new(Document::from_json(&before).unwrap());
+    run(&mut standard, "mesh.convert", json!({"body":name,"tolerance":"0.01 mm"}));
+    let feature = standard.doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::MeshConvert { .. })).unwrap();
+    assert!(serde_json::to_value(feature).unwrap().to_string().find("\"method\"").is_none(), "the standard method is not written");
+    assert!(s.execute("mesh.convert", &json!({"body":name,"method":"nonsense"})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "mesh.convert", json!({"body":name,"tolerance":"0.01 mm","method":"reconstruct"}));
+    assert!(s.doc.to_json().contains("\"method\": \"reconstruct\"") || s.doc.to_json().contains("\"method\":\"reconstruct\""));
+    let exact = std::f64::consts::PI * 12. / 3. * (100. + 50. + 25.);
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    for session in [&s, &reopened] {
+        assert!(session.model.results.iter().all(|r| r.error.is_none()), "{:?}", session.model.results);
+        let state = session.model.state();
+        let solid = &state.bodies[0].body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        assert_eq!(measurement.merged.face_types.get("cone"), Some(&1), "{:?}", measurement.merged.face_types);
+        assert_eq!(measurement.merged.face_types.get("plane"), Some(&2), "{:?}", measurement.merged.face_types);
+        assert!((measurement.volume - exact).abs() < 2e-3 * exact, "volume {}, the cone's {exact}", measurement.volume);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.state().bodies[0].body.is_mesh());
 }
 
 /// #784: STL is closed as written where faces meet (a fillet, a bored hole): every edge of the
@@ -659,6 +870,64 @@ fn unsaved_designs_of_one_name_send_to_different_files_and_one_design_to_one() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// `name` is the sent file's name, as given: the slicer and the printer show it. Without it the
+/// file keeps the name made from the design and the bodies.
+#[cfg(unix)]
+#[test]
+fn send_to_slicer_names_the_file_as_asked() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-in-slicer-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake-slicer");
+    std::fs::write(&script, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let spec = script.to_string_lossy().into_owned();
+    let _turn = CHOSEN_PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = imported_box();
+    crate::slicers::set_chosen_programs(std::slice::from_ref(&spec));
+    let mut send = |extra: Value| {
+        let mut p = json!({"slicer": spec, "bodies": ["Mesh"], "wait": "no"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        s.execute("file.send_to_slicer", &p)
+    };
+    let (unnamed, named, again, stl, null) = (
+        send(json!({})),
+        send(json!({"name": "Bracket-Base rev C"})),
+        send(json!({"name": "Bracket-Base rev C"})),
+        send(json!({"name": "Bracket-Base rev C", "format": "stl"})),
+        send(json!({"name": null})),
+    );
+    crate::slicers::set_chosen_programs(&[]);
+    let (unnamed, named, again, stl, null) = (unnamed.unwrap(), named.unwrap(), again.unwrap(), stl.unwrap(), null.unwrap());
+    let file = |r: &Value| std::path::PathBuf::from(r["path"].as_str().unwrap());
+    assert_eq!(file(&named).file_name().unwrap(), "Bracket-Base rev C.3mf");
+    assert_eq!(file(&named).parent(), file(&unnamed).parent(), "in the same private folder");
+    assert!(std::fs::read(file(&named)).unwrap().starts_with(b"PK"));
+    assert_eq!((file(&again), again["numbered"].as_bool()), (file(&named), Some(false)), "sending again replaces the file");
+    assert_eq!(file(&stl).file_name().unwrap(), "Bracket-Base rev C.stl");
+    let old = file(&unnamed).file_stem().unwrap().to_string_lossy().into_owned();
+    let code = old.rsplit_once('-').map(|(_, code)| code).unwrap_or_default();
+    assert!(code.len() == 16 && code.chars().all(|c| c.is_ascii_hexdigit()), "{old}: without `name`, the design's name and its code as before");
+    assert_eq!(file(&null), file(&unnamed), "a null name is no name");
+    std::fs::remove_dir_all(file(&named).parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A `name` that could leave the slicer folder, or that a file system refuses, is turned down
+/// before anything is written or started.
+#[test]
+fn send_to_slicer_refuses_a_name_that_is_not_a_plain_file_name() {
+    let mut s = imported_box();
+    for name in [json!("../up"), json!("a\\b"), json!("C:part"), json!(""), json!("  "), json!("part."), json!(".hidden"), json!(7), json!(["a"])] {
+        let e = s.execute("file.send_to_slicer", &json!({"slicer": "no such slicer anywhere", "bodies": ["Mesh"], "name": name})).unwrap_err();
+        assert!(e.to_string().contains("`name`"), "{name}: {e}");
+    }
+    // A name that passes is not what stops this call: the slicer is.
+    let e = s.execute("file.send_to_slicer", &json!({"slicer": "no such slicer anywhere", "bodies": ["Mesh"], "name": "Bracket"})).unwrap_err();
+    assert!(e.to_string().contains("no slicer"), "{e}");
+}
+
 /// The first Save As gives the design a path, and with it a new file name, once. Later sends keep
 /// the name that comes from the saved path.
 #[cfg(unix)]
@@ -793,6 +1062,46 @@ fn send_to_slicer_can_keep_the_file_in_a_folder_numbered_or_replaced() {
     let plain = plain.unwrap();
     assert!(plain["copy"].is_null() && !plain["path"].as_str().unwrap().starts_with(keep.to_str().unwrap()));
     std::fs::remove_dir_all(std::path::Path::new(plain["path"].as_str().unwrap()).parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A slicer that reads STEP is sent the exact bodies as a `.step` file; one that does not (Cura)
+/// is refused before anything is written. A program the user picked counts as the slicer its name
+/// says, so a build of OrcaSlicer added under Custom… takes STEP too.
+#[cfg(unix)]
+#[test]
+fn send_to_slicer_sends_step_to_the_slicers_that_read_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let _turn = CHOSEN_PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!("solidcraft-send-step-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = |name: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let (orca, cura) = (program("orca-slicer"), program("cura"));
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"}));
+    crate::slicers::set_chosen_programs(&[orca.clone(), cura.clone()]);
+    let step = s.execute("file.send_to_slicer", &json!({"slicer": orca, "bodies": ["Block"], "format": "step"}));
+    let stp = s.execute("file.send_to_slicer", &json!({"slicer": orca, "bodies": ["Block"], "format": "STP"}));
+    let refused = s.execute("file.send_to_slicer", &json!({"slicer": cura, "bodies": ["Block"], "format": "step"}));
+    let unknown = s.execute("file.send_to_slicer", &json!({"slicer": orca, "bodies": ["Block"], "format": "iges"}));
+    crate::slicers::set_chosen_programs(&[]);
+    let (step, stp) = (step.unwrap(), stp.unwrap());
+    let file = step["path"].as_str().unwrap().to_string();
+    assert!(file.ends_with(".step"), "{file}");
+    assert_eq!(step["format"], "step");
+    assert!(std::fs::read(&file).unwrap().starts_with(b"ISO-10303-21;"));
+    assert_eq!(stp["path"], step["path"], "stp names the same format");
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("does not take step"), "{refused}");
+    assert!(unknown.is_err());
+    // Only this test's file: the slicer folder is shared with the other sends.
+    std::fs::remove_file(&file).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1182,6 +1491,43 @@ fn converted_face_extrusion_keeps_its_source_bound_profile_across_reopen_and_und
     check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), false);
 }
 
+/// #22924: opening the lock file SolidCraft keeps beside an open design says what it is and
+/// which design to open, not that an importer could read it.
+#[test]
+fn open_names_the_design_a_lock_file_belongs_to() {
+    use solidcraft_io::design_lock;
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-lock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let design = dir.join("hemisphere.sc");
+    let lock = design_lock::lock_path(&design);
+    let open_any = || Session::default().execute("doc.open", &json!({"path": lock.to_string_lossy()})).unwrap_err().to_string();
+    let open = || {
+        let error = open_any();
+        assert!(error.contains("lock file for hemisphere.sc") && error.contains("Open hemisphere.sc instead"), "{error}");
+        assert!(!error.contains("export STEP") && !error.contains("importer plugin"), "{error}");
+        error
+    };
+    let mut held = design_lock::Lock::mine(design_lock::now_secs());
+    held.host = "workshop-pc".into();
+    design_lock::write(&design, &held).unwrap();
+    let error = open();
+    assert!(error.contains("open in SolidCraft on workshop-pc"), "{error}");
+    // Outside the folders the caller may use, the lock is not read to say who holds it.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), open_any);
+    assert!(!refused.contains("workshop-pc"), "{refused}");
+    // A lock left by a crash says nothing about who has the design open now.
+    held.refreshed = 0;
+    design_lock::write(&design, &held).unwrap();
+    let error = open();
+    assert!(!error.contains("workshop-pc"), "{error}");
+    // Another program's file with such a name is not called SolidCraft's.
+    let other = dir.join(".~report.xlsx.lock");
+    std::fs::write(&other, b"someone").unwrap();
+    let error = Session::default().execute("doc.open", &json!({"path": other.to_string_lossy()})).unwrap_err().to_string();
+    assert!(error.contains("can't open .lock files"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #18465: a file of another CAD program (a zip as a `.f3d`, text as a `.x_t`) is not a design;
 /// Open says it does not open that kind of file, not what the design reader made of it. A design
 /// under its own extension keeps the reader's words, and a design under an odd name still opens.
@@ -1242,6 +1588,18 @@ fn automatic_cut_over_a_solid_and_a_mesh_cuts_the_solid_and_keeps_the_mesh() {
     assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
 }
 
+#[test]
+fn automatic_cut_with_a_hidden_solid_skips_the_visible_mesh() {
+    let mut s = mesh_beside_block([5.0, 5.0], [30.0, 15.0]);
+    run(&mut s, "solid.box", json!({"corner": [12, 5, 0], "length": 5, "width": 5, "height": 10, "body_name": "Hidden"}));
+    run(&mut s, "browser.visibility", json!({"items": ["Hidden"], "visible": false}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut"}));
+    assert_eq!(s.doc.features.last().unwrap().participants, ["Block"]);
+    assert!(rel(body_volume(&mut s, "Block"), 4000.0 - 10.0 * 10.0 * 5.0) < 1e-6);
+    assert!(rel(body_volume(&mut s, "Mesh"), 6000.0) < 1e-6);
+    assert!(rel(body_volume(&mut s, "Hidden"), 250.0) < 1e-6);
+}
+
 /// A mesh body elsewhere in the design does not stop a cut that never meets it (#615).
 #[test]
 fn automatic_cut_clear_of_a_mesh_cuts_the_solid() {
@@ -1261,6 +1619,14 @@ fn automatic_cut_of_only_a_mesh_is_refused_naming_convert_mesh() {
     assert!(error.contains("Convert Mesh"), "{error}");
     assert_eq!(s.doc.to_json(), before);
     assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+#[test]
+fn automatic_cut_names_convert_mesh_when_the_only_solid_is_hidden() {
+    let mut s = mesh_beside_block([5.0, 5.0], [30.0, 15.0]);
+    run(&mut s, "browser.visibility", json!({"items": ["Block"], "visible": false}));
+    let error = s.execute("solid.extrude", &json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut"})).unwrap_err().to_string();
+    assert!(error.contains("Mesh is a mesh body") && error.contains("Convert Mesh"), "{error}");
 }
 
 /// A cut that names a mesh body is refused with the way out: Convert Mesh (#615).

@@ -15,6 +15,12 @@ Every release asset, binary, installer product name and package uses the SolidCr
 copies, the deprecated old-name CLI alias); keep them until that document says they can go. Do not
 rewrite published assets, checksums, tags or historical release notes of earlier versions.
 
+The raw `SolidCraft-<version>-windows-x64.exe` (about 400 MB uncompressed) is still published
+because SolidCraft 0.53 and older update a standalone `.exe` from it. From 0.54 the updater takes
+the same `solidcraft.exe` from `solidcraft-windows-x64-portable.zip` instead and uses the raw
+`.exe` only when a release has no zip. Stop publishing the raw `.exe` two minor releases after
+that updater shipped (from 0.56), and say so in that release's notes.
+
 The main installers (`.msi`, portable `.zip`, `.dmg`, `.AppImage`, `.deb`, `.rpm`, `.flatpak`, `.snap`) are
 also attached without the version in their names, for example `solidcraft-windows-x64.msi` and
 `solidcraft-linux-x86_64.AppImage`, and listed in `SHA256SUMS.txt`. The README's Download section
@@ -113,6 +119,13 @@ specific run. The workflow builds Linux (both architectures, including Flatpak),
 Windows, FreeBSD, and web packages. Once every required job succeeds it creates a draft
 `SolidCraft v<version>` with the artifacts, `SHA256SUMS.txt`, install notes, and generated changes.
 
+The generated changes list is grouped by area: GitHub reads `.github/release.yml`, whose categories
+name the repository's own labels — the `area:*` labels, of which triage gives the ones it knows
+from changed paths, and the labels triage never gives (`accessibility`, `documentation`, `ci`, and
+the `dependencies`, `rust` and `python` labels a dependency update carries) — ending with an "Other
+changes" category that takes every pull request carrying none of the labels the categories name.
+When triage adds an area label, add it to that file or its changes land under "Other changes".
+
 A second push with the same untagged version can rebuild and replace that draft's complete
 asset set. Existing release notes are preserved on rebuild; refresh their changes section if
 new commits were added. An existing tag or published release is never overwritten. Use a new
@@ -178,6 +191,17 @@ change release infrastructure does not itself request publication of the applica
 
 5. Confirm that the release is public and its tag resolves to the recorded SHA. Report the
    release URL, version, checks performed, and any remaining limitations.
+6. When a release becomes Latest (published as one, or a pre-release flipped to a release), update
+   solidcraft.io's download links. The website builds its pages from a checked-in snapshot of the
+   latest release; its Release sync workflow refreshes it on a schedule, but start it right away:
+
+   ```sh
+   gh workflow run release-sync.yml -R tangency-labs/website
+   ```
+
+   When the run has pushed and Cloudflare Pages has deployed, `curl -s https://solidcraft.io/download/`
+   (no JavaScript) shows the new version in its links. A failed run leaves the site on the older
+   release, so check it rather than assume.
 
 ## Dry runs and retries
 
@@ -309,9 +333,85 @@ To enable it once (owner):
 3. Keep the fork `bherbruck/winget-pkgs` (Komac pushes its branches there). Its default branch
    doesn't need syncing.
 
+**Install scope.** The MSI installs for all users by default and just for the user with
+`ALLUSERS=2 MSIINSTALLPERUSER=1`. WinGet doesn't pass either by itself: a manifest that only
+says `Scope: machine` (as the winget-pkgs one does) keeps installing for all users, unchanged.
+To offer `winget install --scope user`, the manifest needs a second installer entry per
+architecture, with the same URL, hash and product code, plus:
+
+```yaml
+  Scope: user
+  InstallerSwitches:
+    Custom: ALLUSERS=2 MSIINSTALLPERUSER=1
+```
+
+and the existing entries `Scope: machine`. That first edit is made by hand in the winget-pkgs
+pull request of the first release with the scope choice. Komac copies the other fields from the
+previous manifest, so later updates should keep both entries; check the next one does.
+
 When the token expires, create a new one the same way and run step 2 again. If a release was
 published while the secret was missing or expired, submit it afterwards with
 `gh workflow run winget.yml -R bherbruck/solidcraft -f tag=v<version>`.
+
+## Python packages
+
+`release.yml`'s `python` job builds the Python client's one wheel (`python/`,
+[python-api.md](python-api.md)), `py3-none-any` with no binary, and the CLI archives the client
+downloads on first use, with `packaging/python/wheels.sh`. Every desktop package carries the
+launcher as `solidcraft-cli` (one engine binary per package), so the package jobs write the real CLI
+alone. On Windows the launcher starts `solidcraft.exe --cli`, which delay-loads `opengl32.dll`, so it
+runs on Server Core too; the real CLI is signed with the other binaries as `solidcraft-cli-full.exe`
+and zipped alone as `solidcraft-cli.exe`.
+
+| Package job | CLI archive |
+|---|---|
+| `packaging/linux/package.sh` | `solidcraft-cli-<version>-linux-<arch>.tar.gz` |
+| `packaging/freebsd/package.sh` | `solidcraft-cli-<version>-freebsd-x86_64.tar.gz` |
+| `packaging/windows/package.ps1` | `solidcraft-cli-<version>-windows-<arch>.zip` |
+| the macOS job | `solidcraft-cli-<version>-macos-universal.zip`, as it is |
+
+`wheels.sh` copies the Linux, FreeBSD and Windows archives and generates the bindings from the
+Linux x86_64 one.
+
+The client finds them by these names in the release `v<version>` and checks each against
+`SHA256SUMS.txt`, so renaming one breaks the download for that platform. The job installs the
+wheel into a clean environment, lets it download the Linux x86_64 archive from a `file://` copy of
+these files and runs the client's tests against it. It then uploads everything as
+`release-python`, so the files are attached to the draft and listed in `SHA256SUMS.txt` like every
+other asset. Wheel versions follow PEP 440: `0.52.0`, `0.52.0rc1`, and
+`0.52.0.dev<date><run><attempt>` for a nightly.
+
+`pypi.yml` uploads the release's wheel with PyPI trusted publishing, so no token is stored.
+Publishing a pre-release sends its wheels to TestPyPI only. The release reaches PyPI when it becomes
+a full release: flipping the pre-release to a release (or publishing one as a release) uploads its
+wheels to PyPI with no manual run, and the flip doesn't upload to TestPyPI again. A pre-release
+never goes to PyPI. Like `winget.yml`, an event made with `GITHUB_TOKEN` (every nightly) doesn't
+trigger it, so flip the release as yourself;
+to upload one by hand, run `gh workflow run pypi.yml -R tangency-labs/solidcraft --ref v<version> -f tag=v<version>`
+(from the tag: the environments deploy from `v*` tags only, step 2).
+A release with no wheels uploads nothing. PyPI refuses to replace a file it already has, so a
+version is uploaded once; the upload skips files PyPI already has, so running it again after a
+partial upload sends only the missing ones.
+
+The workflow does nothing until the owner turns it on, once:
+
+1. Create the `solidcraft` project's trusted publisher on <https://pypi.org/manage/account/publishing/>
+   (a "pending publisher" before the first upload): owner `tangency-labs`, repository `solidcraft`,
+   workflow `pypi.yml`, environment `pypi`. Do the same on <https://test.pypi.org> with environment
+   `testpypi`.
+2. Create the repository environments `pypi` and `testpypi` (Settings > Environments), and under
+   each one's "Deployment branches and tags" choose "Selected branches and tags" with the tag rule
+   `v*` only. PyPI trusts the workflow file name and the environment, not the ref it ran from, and
+   `workflow_dispatch` runs from any ref: without the rule, anyone who can push a branch could
+   dispatch a changed `pypi.yml` from it and publish under the project's name. A release event runs
+   from its tag, so releases are unaffected. Requiring a reviewer on `pypi` adds a manual approval
+   before each upload.
+3. Set the repository variable: `gh variable set PYTHON_PUBLISH -R tangency-labs/solidcraft --body true`.
+
+A platform wheel holds the whole `solidcraft-cli`. PyPI's default limit is 100 MB per file, and the
+universal macOS binary may come close to it: the `python` job's log lists every wheel's size. If one
+is over the limit, ask PyPI for a larger limit for the project
+(<https://github.com/pypi/support>), and upload the wheels again with `pypi.yml` once it is granted.
 
 ## macOS signing and notarization
 
@@ -351,13 +451,38 @@ Signing currently uses a maintainer's **personal** Developer ID, so downloads sh
 name, not an organisation's. Moving to an organisation account means replacing the certificate
 and the API key secrets (`APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`).
 
+## Mac App Store build
+
+The Mac App Store flavour (issue #26091) is built by `.github/workflows/mas-build.yml`, by hand
+only (`gh workflow run mas-build.yml --ref main`), never on a push or a release.
+`packaging/macos/mas.sh` builds the app with the `mas` feature (no updater), signs it sandboxed with
+`packaging/macos/mas-entitlements.plist` (the bundled CLI with `mas-helper-entitlements.plist`),
+embeds the provisioning profiles and wraps it in an installer package with `productbuild`. The
+`upload` input validates the package and uploads it to App Store Connect (TestFlight); the `adhoc`
+input builds an ad-hoc signed sandboxed app to try on a Mac without the store certificates. The DMG
+is not affected.
+
+| Secret | Content |
+| --- | --- |
+| `MAS_APP_CERT_PEM` | the **Mac App Distribution** certificate and its private key, as PEM text |
+| `MAS_INSTALLER_CERT_PEM` | the **Mac Installer Distribution** certificate and its private key, as PEM text |
+| `MAS_API_KEY_ID` | an App Store Connect API key with the App Manager role |
+| `MAS_API_KEY_P8` | the text of that key's `AuthKey_<id>.p8` |
+
+`APPLE_API_ISSUER` and `APPLE_TEAM_ID` are shared with the DMG's signing. Without the four secrets
+the workflow skips and says so. `packaging/macos/mas-signing.sh --setup` downloads the active Mac
+App Store provisioning profiles of `io.tangencylabs.solidcraft` and its two Quick Look extensions
+through the API, so they never go into a secret. Every upload gets the run number as
+`CFBundleVersion`, which App Store Connect requires to grow.
+
 ## Windows signing (SignPath Foundation)
 
 When the `SIGNPATH_API_TOKEN` secret (the API token of the SignPath CI user) exists, the release
 workflow's Windows jobs Authenticode-sign through [SignPath Foundation](https://signpath.org)
 (organization `fa603ff4-c702-404b-8588-a524371c7a4e`, project `solidcraft`). Each architecture
-sends two signing requests: `solidcraft.exe` and `solidcraft-cli.exe` first,
-so the MSI, the portable zip and the plain `.exe` are made from signed binaries, then the MSI. Each
+sends two signing requests: `solidcraft.exe`, `solidcraft-cli.exe` (the launcher) and
+`solidcraft-cli-full.exe` (the real CLI) first, so the MSI, the portable zip, the plain `.exe` and
+the CLI zip are made from signed binaries, then the MSI. Each
 request uploads the files as a workflow artifact, SignPath fetches and signs it, and the job checks
 that every file came back signed. Without the secret (forks) the jobs build unsigned as before.
 

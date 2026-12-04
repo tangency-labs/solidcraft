@@ -33,6 +33,10 @@ pub enum Kind {
 impl Kind {
     /// The limit in force for this kind, in bytes.
     pub fn limit(self) -> u64 {
+        #[cfg(test)]
+        if let (Kind::Design, Some(cap)) = (self, test_cap::get().filter(|_| !is_reading_back())) {
+            return cap as u64;
+        }
         let l = effective();
         match self {
             Kind::Step => l.step,
@@ -122,6 +126,24 @@ static PREFERRED_DESIGN: AtomicU64 = AtomicU64::new(FileLimits::DEFAULT.design);
 /// `--max-file-size` for this run, in bytes; 0 when not given.
 static OVERRIDE: AtomicU64 = AtomicU64::new(0);
 
+thread_local!(static READING_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Run `f` with no file size limits, on this thread only. A save reads back the file it has just
+/// written to check that it opens again; the limits for opening a file don't apply to that, as a
+/// save is never refused for its size (#18686): a design over them opens where the limit is
+/// raised. Not the [`ceiling`] either: in the browser that is the default limit. The bytes are the
+/// ones this save just wrote, so what they expand to is already bounded.
+pub(crate) fn reading_back<T>(f: impl FnOnce() -> T) -> T {
+    let before = READING_BACK.with(|r| r.replace(true));
+    let out = f();
+    READING_BACK.with(|r| r.set(before));
+    out
+}
+
+fn is_reading_back() -> bool {
+    READING_BACK.with(std::cell::Cell::get)
+}
+
 /// Use these limits from now on (the saved preference). Refused, changing nothing, when out of
 /// range, and in the browser for anything but the defaults.
 pub fn set_preferred(limits: FileLimits) -> Result<(), String> {
@@ -154,10 +176,11 @@ pub fn set_override(bytes: Option<u64>) -> Result<(), String> {
     Ok(())
 }
 
-/// Tell the STEP parser the limit now in force: the size check here lets a file through, and
-/// the parser has its own cap, which must not refuse it again (#13329).
+/// Tell the STEP and IGES parsers the limit now in force: the size check here lets a file through, and
+/// the parsers have their own caps, which must not refuse it again (#13329, #20304).
 fn sync_parser() {
     solidcraft_kernel::set_step_max_bytes(max_step_bytes());
+    solidcraft_kernel::set_iges_max_bytes(max_step_bytes());
 }
 
 /// The `--max-file-size` this run started with, in bytes.
@@ -167,6 +190,9 @@ pub fn override_bytes() -> Option<u64> {
 
 /// The limits in force: `--max-file-size` if given, else the preference; the defaults in the browser.
 pub fn effective() -> FileLimits {
+    if is_reading_back() {
+        return FileLimits::both(u64::try_from(usize::MAX).unwrap_or(u64::MAX));
+    }
     resolve(ADJUSTABLE, preferred(), OVERRIDE.load(Ordering::Relaxed))
 }
 
@@ -185,7 +211,7 @@ fn resolve(adjustable: bool, preferred: FileLimits, flag: u64) -> FileLimits {
 /// The largest STEP or import file read now.
 pub fn max_step_bytes() -> usize {
     #[cfg(test)]
-    if let Some(cap) = test_cap::get() {
+    if let Some(cap) = test_cap::get().filter(|_| !is_reading_back()) {
         return cap;
     }
     usize::try_from(effective().step).unwrap_or(usize::MAX)
@@ -194,7 +220,7 @@ pub fn max_step_bytes() -> usize {
 /// The largest design file read (and written) now.
 pub fn max_design_bytes() -> usize {
     #[cfg(test)]
-    if let Some(cap) = test_cap::get() {
+    if let Some(cap) = test_cap::get().filter(|_| !is_reading_back()) {
         return cap;
     }
     usize::try_from(effective().design).unwrap_or(usize::MAX)
@@ -247,7 +273,7 @@ pub fn memory_short(path: &str, size: u64) -> Option<(u64, u64)> {
         return None;
     }
     match solidcraft_kernel::step_check_memory(usize::try_from(size).unwrap_or(usize::MAX)) {
-        Err(solidcore_record::step::p21::Error::NeedsMemory { needed, available }) => Some((needed as u64, available as u64)),
+        Err(solidcraft_kernel::api::record::step::p21::Error::NeedsMemory { needed, available }) => Some((needed as u64, available as u64)),
         _ => None,
     }
 }
@@ -259,7 +285,7 @@ pub fn memory_warning(path: &str, size: u64) -> Option<String> {
     let (needed, available) = memory_short(path, size)?;
     let message = format!(
         "{}; opening it anyway, but SolidCraft may slow down or run out of memory",
-        solidcore_record::step::p21::Error::NeedsMemory { needed: needed as usize, available: available as usize }
+        solidcraft_kernel::api::record::step::p21::Error::NeedsMemory { needed: needed as usize, available: available as usize }
     );
     log::warn!("{path}: {message}");
     Some(message)
@@ -352,6 +378,18 @@ mod tests {
         assert!(FileLimits::DEFAULT.validate().is_ok());
     }
 
+    /// A save reading back what it wrote has no size limit, not even the ceiling (in the browser
+    /// the ceiling is the default limit), and only while it reads back.
+    #[test]
+    fn a_save_reading_back_its_file_has_no_size_limit() {
+        test_cap::set(Some(MB as usize));
+        let limits = || (Kind::Design.limit(), Kind::Step.limit(), max_design_bytes() as u64, max_step_bytes() as u64);
+        let (design, step, design_bytes, step_bytes) = reading_back(limits);
+        assert!([design, step, design_bytes, step_bytes].iter().all(|&l| l > ceiling()), "{:?}", (design, step, design_bytes, step_bytes));
+        assert_eq!((max_design_bytes(), max_step_bytes()), (MB as usize, MB as usize), "the limits are back once it has read");
+        test_cap::set(None);
+    }
+
     #[test]
     fn sizes_parse_with_their_units_and_bad_ones_are_refused() {
         for (text, bytes) in
@@ -423,7 +461,7 @@ mod tests {
     /// measured this way.
     #[test]
     fn a_step_file_that_may_need_more_memory_than_there_is_is_warned_about() {
-        let peak = solidcore_record::step::p21::PEAK_PER_BYTE as u64;
+        let peak = solidcraft_kernel::api::record::step::p21::PEAK_PER_BYTE as u64;
         // As if the machine could spare 64 MB: a 2 MB file is over it.
         solidcraft_kernel::step_with_memory_to_spare(64 << 20, || {
             assert_eq!(memory_short("small.step", MB), None);

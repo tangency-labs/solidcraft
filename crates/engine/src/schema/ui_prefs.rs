@@ -13,6 +13,11 @@ pub enum ThemeOptionValue {
     Bool(bool),
     Choice(String),
     Num(f32),
+    /// A Custom accent: a hue in degrees (0 to 360) and a vividness in percent (0 to 100).
+    Accent {
+        hue: f32,
+        vividness: f32,
+    },
 }
 
 /// Null resets one option; an empty inner map resets that theme.
@@ -52,9 +57,35 @@ pub struct ThemeChoice {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ThemeOptionKind {
-    Bool { default: bool },
-    Choice { default: String, values: Vec<ThemeChoice> },
-    Range { default: f32, min: f32, max: f32, step: f32, unit: Option<String> },
+    Bool {
+        default: bool,
+    },
+    Choice {
+        default: String,
+        values: Vec<ThemeChoice>,
+    },
+    Range {
+        default: f32,
+        min: f32,
+        max: f32,
+        step: f32,
+        unit: Option<String>,
+    },
+    /// The theme's accent: a swatch position (a number) or a Custom hue and vividness. `swatches`
+    /// are the resolved `#rrggbb` of each swatch on this theme; `custom` is absent when the theme
+    /// offers none, else its hue span (it may wrap past 360) and vividness range.
+    Accent {
+        default: ThemeOptionValue,
+        swatches: Vec<String>,
+        custom: Option<ThemeAccentLimits>,
+    },
+}
+
+/// What the Custom accent accepts on one theme.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+pub struct ThemeAccentLimits {
+    pub hue: [f32; 2],
+    pub vividness: [f32; 2],
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -94,6 +125,9 @@ pub struct ThemeOptionsReply {
     pub theme_option_defs: Vec<ThemeOptionDef>,
     pub theme_option_values: BTreeMap<String, ThemeOptionValue>,
     pub theme_option_notices: Vec<ThemeOptionNotice>,
+    /// The accent colour in force as `#rrggbb`: the theme's own, a swatch's or the Custom hue as solved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_accent: Option<String>,
 }
 
 /// Complete control reply: other preferences and dialog state share the outer object.

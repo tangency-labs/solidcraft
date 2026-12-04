@@ -78,12 +78,164 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
     solidcraft_theme::set_vision(original_vision);
 }
 
+/// With a component active, a finished sketch of another component is drawn faded, in the colour
+/// its bodies fade to; the active component's own sketch keeps its colour. With the design itself
+/// active, or with the preference off (the old look), nothing fades (#12896).
+#[test]
+fn sketches_of_other_components_fade_while_a_component_is_active() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+    let sketch_a = app.run("sketch.create", json!({"plane": "XY", "name": "In A"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.line", json!({"points": [[0, 0], [10, 0]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let b = app.run("component.create", json!({"name": "B"})).unwrap()["component"].as_u64().unwrap();
+    let sketch_b = app.run("sketch.create", json!({"plane": "XY", "name": "In B"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.line", json!({"points": [[0, 20], [10, 20]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(app.session.active_component, b);
+    assert!(app.preferences.fade_other_component_sketches, "on by default");
+
+    let faded = |app: &SolveApp, sketch: u64| super::outside_work(app, super::WorkItem::Sketch(sketch));
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let finished = super::c4(solidcraft_theme::Tokens::get().sketch_fixed);
+    let greyed = super::faded_colour(finished);
+    assert_eq!(greyed[..3], finished[..3], "faded keeps the theme's hue");
+    assert!(greyed[3] < finished[3], "and is faint");
+    // Lines in the finished colour and in the faded one.
+    let counts = |app: &SolveApp| {
+        let scene = super::build_sketch_scene(app, &super::projection(app, rect));
+        let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
+        (count(finished), count(greyed))
+    };
+
+    assert!(faded(&app, sketch_a) && !faded(&app, sketch_b));
+    let (full, faint) = counts(&app);
+    assert!(full > 0 && faint > 0, "B's sketch in its colour, A's faded: {full} and {faint}");
+
+    let projection = super::projection(&app, rect);
+    let key = super::sketch_scene_key(&app, &projection);
+    crate::prefs::set(&mut app, &json!({"fade_other_component_sketches": false})).unwrap();
+    assert_ne!(super::sketch_scene_key(&app, &projection), key, "changing the preference rebuilds the sketch scene");
+    assert!(!faded(&app, sketch_a));
+    assert_eq!(counts(&app), (full + faint, 0), "off: every sketch in its own colour, as before");
+    crate::prefs::set(&mut app, &json!({"fade_other_component_sketches": true})).unwrap();
+
+    app.run("component.activate", json!({"component": a})).unwrap();
+    assert!(!faded(&app, sketch_a) && faded(&app, sketch_b), "the fade follows the active component");
+
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    assert!(!faded(&app, sketch_a) && !faded(&app, sketch_b));
+    assert_eq!(counts(&app), (full + faint, 0), "with the design itself active nothing fades");
+}
+
+/// A finished sketch of nothing but points fades with its component too: with B active, the
+/// points of A's sketch are drawn in the faded sketch colour and B's in full; with the preference
+/// off, or the design itself active, every point keeps the sketch colour (#12896 review).
+#[test]
+fn standalone_points_of_other_components_fade_while_a_component_is_active() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+    let sketch_a = app.run("sketch.create", json!({"plane": "XY", "name": "Points in A"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.point", json!({"point": [5, 4]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let b = app.run("component.create", json!({"name": "B"})).unwrap()["component"].as_u64().unwrap();
+    let sketch_b = app.run("sketch.create", json!({"plane": "XY", "name": "Points in B"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.point", json!({"point": [5, 24]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(app.session.active_component, b);
+
+    let points = super::standalone_sketch_points(&app);
+    for sketch in [sketch_a, sketch_b] {
+        assert_eq!(points.iter().filter(|(s, _)| *s == sketch).count(), 1, "one point per sketch: {points:?}");
+    }
+    let full = solidcraft_theme::Tokens::get().sketch;
+    let faint = super::faded_colour(super::c4(full));
+    let colour = |app: &SolveApp, sketch: u64| super::standalone_point_colour(app, sketch);
+    assert_eq!(colour(&app, sketch_a), faint, "A's point fades");
+    assert_eq!(colour(&app, sketch_b), super::c4(full), "B's point keeps the sketch colour");
+
+    crate::prefs::set(&mut app, &json!({"fade_other_component_sketches": false})).unwrap();
+    assert_eq!(colour(&app, sketch_a), super::c4(full), "off: as before");
+    crate::prefs::set(&mut app, &json!({"fade_other_component_sketches": true})).unwrap();
+
+    app.run("component.activate", json!({"component": a})).unwrap();
+    assert_eq!((colour(&app, sketch_a), colour(&app, sketch_b)), (super::c4(full), faint), "the fade follows the active component");
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    assert_eq!((colour(&app, sketch_a), colour(&app, sketch_b)), (super::c4(full), super::c4(full)));
+}
+
+/// Drawing on another component's body keeps that body lit: while a sketch of the active
+/// component is edited on a face of B's box, the box is not faded, though it lies outside the
+/// active component; once the sketch is finished, it fades again (#12896).
+#[test]
+fn the_body_a_sketch_is_drawn_on_stays_lit_while_the_sketch_is_edited() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("component.create", json!({"name": "B"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+    assert_eq!(app.session.active_component, a);
+    let base = |app: &SolveApp| {
+        let world = app.session.world_state().unwrap();
+        let body = world.bodies.iter().find(|b| b.name == "Base").cloned().expect("B's box");
+        super::body_faded(app, &body, &super::active_body_names(app))
+    };
+    assert!(base(&app), "B's box lies outside the active component A");
+
+    let sketch = app.run("sketch.create", json!({"plane": {"face": [10, 10, 10]}, "name": "On B", "project_edges": false})).unwrap()["sketch"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(crate::sketch_view::active_sketch(&app), Some(sketch));
+    assert!(!base(&app), "the body being drawn on stays lit");
+    assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "and so does the sketch being edited");
+
+    app.run("sketch.line", json!({"points": [[2, 2], [8, 2]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert!(base(&app), "finished, the box fades with the rest of B");
+    assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "A's own sketch never fades while A is active");
+}
+
+/// With two placements of B, drawing on the second one's box keeps that box lit and leaves the
+/// first placement's box faded: the host is the placement the sketch sits on, not every body
+/// with its definition name (#12896 review).
+#[test]
+fn only_the_placement_a_sketch_is_drawn_on_stays_lit() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let b = app.run("component.create", json!({"name": "B"})).unwrap()["component"].as_u64().unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    app.run("occurrence.copy", json!({"component": b, "translate": [40, 0, 0]})).unwrap();
+    app.run("component.create", json!({"name": "A"})).unwrap();
+    // B's two boxes, the first at x 0..20 and the copy at x 40..60, each faded or not.
+    let boxes = |app: &SolveApp| {
+        let world = app.session.world_state().unwrap();
+        let active = super::active_body_names(app);
+        let mut found: Vec<(f64, bool)> = world
+            .bodies
+            .iter()
+            .filter(|body| body.definition_name() == "Base")
+            .map(|body| (body.mesh_bounds().min.x, super::body_faded(app, body, &active)))
+            .collect();
+        found.sort_by(|l, r| l.0.total_cmp(&r.0));
+        found.into_iter().map(|(_, faded)| faded).collect::<Vec<_>>()
+    };
+    assert_eq!(boxes(&app), [true, true], "both of B's boxes lie outside the active component A");
+
+    app.run("sketch.create", json!({"plane": {"face": [50, 10, 10]}, "name": "On the copy", "project_edges": false})).unwrap();
+    assert_eq!(boxes(&app), [true, false], "only the copy being drawn on is lit");
+}
+
 #[test]
 fn placed_step_body_uses_imported_opacity_until_a_design_look_overrides_it() {
     let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0))
         .unwrap()
         .with_color(Some([0.2, 0.6, 0.8]))
-        .with_paint(Some(kernel::Paint { opacity: 0.4, faces: Vec::new(), name: None }));
+        .with_paint(Some(kernel::Paint { opacity: 0.4, faces: Vec::new(), name: None, layer: None }));
     let step =
         kernel::step_export_bodies(&[kernel::ExportBody { name: "Imported glass".into(), body: &body, color: body.color() }], &Default::default())
             .unwrap();
@@ -91,7 +243,14 @@ fn placed_step_body_uses_imported_opacity_until_a_design_look_overrides_it() {
     let component = document.add_component(Some("Imported part"), 0).unwrap();
     let feature = document
         .add_feature(
-            doc::FeatureKind::Import { file: "glass.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            doc::FeatureKind::Import {
+                file: "glass.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -145,6 +304,36 @@ fn line_color(scene: &crate::gpu::GpuScene, line: &[u8]) -> [u8; 4] {
     scene.palette.get(crate::gpu::PaletteIndex(index)).unwrap_or([0; 4])
 }
 
+#[test]
+fn projected_centerline_has_the_same_dashes_and_dots_as_a_drawn_centerline() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane":"XY","name":"Guide"})).unwrap();
+    app.run("sketch.line", json!({"points":[[0,0],[40,0]],"ids":["guide"]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sketch.create", json!({"plane":"XY","offset":5})).unwrap();
+    let linked = app.run("sketch.project", json!({"refs":[{"sketch":"Guide","curve":"guide"}]})).unwrap()["links"][0]["curves"][0].clone();
+    app.run("sketch.line", json!({"points":[[0,10],[40,10]],"ids":["drawn"],"infer":false})).unwrap();
+    app.run("sketch.centerline", json!({"curves":[linked,"drawn"],"value":true})).unwrap();
+
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
+    // Both lines span the same x coordinates. Compare the start and end of every painted stroke.
+    let spans = |color| {
+        scene
+            .overlay
+            .as_chunks::<{ crate::gpu::LINE_SIZE }>()
+            .0
+            .iter()
+            .filter(|line| line_color(&scene, &line[..]) == super::c4(color))
+            .map(|line| (f32::from_le_bytes(line[0..4].try_into().unwrap()), f32::from_le_bytes(line[12..16].try_into().unwrap())))
+            .collect::<Vec<_>>()
+    };
+    let tokens = solidcraft_theme::Tokens::get();
+    let drawn = spans(tokens.sketch_centerline);
+    assert!(drawn.len() >= 2 && drawn[0].1 - drawn[0].0 > drawn[1].1 - drawn[1].0, "expected a dash followed by a dot: {drawn:?}");
+    assert_eq!(spans(tokens.sketch_projected), drawn);
+}
+
 /// The first vertex's palette index and its colour.
 fn first_vertex(scene: &crate::gpu::GpuScene, vertices: &[u8]) -> (u32, Option<[u8; 4]>) {
     let index = vertices.get(24..28).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes);
@@ -157,6 +346,9 @@ fn selection_does_not_rebuild_the_model_scene() {
     h.app.home.open = false;
     h.app.ui.ground_shadow = false;
     h.app.set_origin_shown(false);
+    // Refinement follows the wall clock and changes the scene once the camera has rested
+    // (`camera_rested`): this checks what a selection changes, against fixed display geometry.
+    h.app.viewport.suspend_refinement = true;
     h.app.run("solid.box", json!({"length": 20, "width": 15, "height": 10})).unwrap();
     h.app.viewport.gpu =
         Some(super::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
@@ -167,10 +359,85 @@ fn selection_does_not_rebuild_the_model_scene() {
     let _ = h.app.viewport.slot.lock().unwrap().take();
     let name = h.app.session.world_state().unwrap().bodies[0].name.clone();
     h.app.session.selection = vec![solidcraft_engine::Sel::Body { name }];
+    camera_rested(&mut h.app);
     h.frame();
     assert_eq!(h.app.viewport.key, key, "a selection does not change the model scene key");
     assert!(h.app.viewport.slot.lock().unwrap().is_none(), "and does not rebuild it");
     assert_ne!(h.app.viewport.hl_key, highlight, "the highlight scene does rebuild");
+}
+
+/// What a busy test run does between two frames: the camera has stood still for longer than
+/// display refinement waits ([`super::REFINE_STILL_MS`] of wall time), so the next frame chooses
+/// the bodies' refinements and edge steps, which change the model scene's key.
+fn camera_rested(app: &mut SolveApp) {
+    app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
+}
+
+/// The model and highlight scenes follow the display quality this window draws at, not the
+/// process-wide level: another window in the process (every other test's, on a busy test run)
+/// setting its own level inside this window's frame rebuilt the scenes with nothing changed here.
+#[test]
+fn scene_keys_follow_this_windows_display_quality_while_another_window_draws_at_its_own() {
+    use solidcraft_engine::doc::display_quality::DisplayQuality;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.ui.ground_shadow = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 20, "width": 15, "height": 10})).unwrap();
+    h.app.viewport.gpu =
+        Some(super::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: true, oit: false, edges: false });
+    // Only the display quality changes the keys here, not the wall clock (see `camera_rested`).
+    h.app.viewport.suspend_refinement = true;
+    h.frame();
+    let keys = |h: &crate::scenario::Harness| (h.app.viewport.key, h.app.viewport.hl_key);
+    let before = keys(&h);
+    let _ = h.app.viewport.slot.lock().unwrap().take();
+    {
+        let _other = crate::dialogs::other_window_draws_at(DisplayQuality::Fine);
+        h.frame();
+    }
+    assert_eq!(keys(&h), before, "another window's display quality does not change this window's scene keys");
+    assert!(h.app.viewport.slot.lock().unwrap().is_none(), "and does not rebuild the model scene");
+    // This window's own quality still does.
+    h.app.preferences.display_quality = "fine".into();
+    {
+        let _other = crate::dialogs::other_window_draws_at(DisplayQuality::Normal);
+        h.frame();
+    }
+    assert_ne!(keys(&h).0, before.0, "this window's display quality rebuilds its model scene");
+    assert_ne!(keys(&h).1, before.1, "and its highlight scene");
+}
+
+/// Isocurve Analysis draws its curves at the display quality this window draws at, as the scene
+/// key says (#152): another window in the process setting its own level changed how finely the
+/// curves were drawn with the key unchanged, so a cached scene and a rebuilt one disagreed.
+#[test]
+fn isocurves_are_drawn_at_this_windows_display_quality_while_another_window_draws_at_its_own() {
+    use solidcraft_engine::doc::display_quality::{DisplayQuality, current, set_current};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.viewport.suspend_refinement = true;
+    h.app.preferences.display_quality = "coarse".into();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 30})).unwrap();
+    h.app.run("inspect.isocurve", json!({"faces": [[10, 0, 15]]})).unwrap();
+    h.frame();
+    assert_eq!(crate::prefs::drawn_quality(&h.app), DisplayQuality::Coarse);
+    let segments = |app: &SolveApp| {
+        let mut scene = crate::gpu::GpuScene::default();
+        super::isocurves(&mut scene, app);
+        scene.lines.len() / crate::gpu::LINE_SIZE
+    };
+    let (before, key) = (segments(&h.app), super::scene_key(&h.app));
+    assert!(before > 0, "the cylinder's side shows its isocurves");
+    let level = current();
+    let other = crate::dialogs::other_window_draws_at(DisplayQuality::Ultra);
+    crate::dialogs::another_window_sets_quality();
+    let after = segments(&h.app);
+    let key_after = super::scene_key(&h.app);
+    drop(other);
+    set_current(level);
+    assert_eq!(key_after, key, "another window's display quality does not change this window's scene key");
+    assert_eq!(after, before, "nor how finely this window draws its isocurves");
 }
 
 #[test]
@@ -440,6 +707,9 @@ fn theme_switches_refresh_cached_viewport_colours_without_remeshing() {
     h.app.home.open = false;
     h.app.ui.ground_shadow = false;
     h.app.set_origin_shown(false);
+    // Refinement follows the wall clock and changes the scene once the camera has rested
+    // (`camera_rested`): this checks what a theme changes, against fixed display geometry.
+    h.app.viewport.suspend_refinement = true;
     h.app.run("solid.box", json!({"length": 20, "width": 15, "height": 10})).unwrap();
     h.app.viewport.gpu =
         Some(super::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
@@ -467,6 +737,7 @@ fn theme_switches_refresh_cached_viewport_colours_without_remeshing() {
         assert!(vertices.iter().all(|v| vertex_color(&scene, v) == colour), "{theme}: stale body colour");
         assert_eq!(h.app.session.revision, revision, "theme changes must not edit the design");
         assert!(std::sync::Arc::ptr_eq(&mesh, &crate::open_meshing::session_world(&h.app.session).bodies[0].cached_mesh().unwrap()));
+        camera_rested(&mut h.app);
         h.frame();
         assert_eq!((h.app.viewport.key, h.app.viewport.sketch_key, h.app.viewport.hl_key), keys);
         assert!(h.app.viewport.slot.lock().unwrap().is_none(), "an unchanged theme reuses its scene");
@@ -511,7 +782,16 @@ fn cancelling_theme_preview_restores_viewport_palette_keys() {
 /// The on/off state a screen reader hears for the widget labelled `label`.
 fn announced_state(h: &crate::scenario::Harness, label: &str) -> Option<egui::accesskit::Toggled> {
     let tree = h.output.accesskit_update.as_ref().unwrap();
-    tree.nodes.iter().find(|(_, n)| n.label() == Some(label)).and_then(|(_, n)| n.toggled())
+    let row = crate::scenario::rect_of("dropdown:inspect.colored_components").unwrap();
+    tree.nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label() == Some(label)
+                && node
+                    .bounds()
+                    .is_some_and(|bounds| row.contains(egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32)))
+        })
+        .and_then(|(_, node)| node.toggled())
 }
 
 #[test]
@@ -736,6 +1016,29 @@ fn vertex_markers_follow_the_edges_display_mode() {
         let corners: std::collections::HashSet<_> = front.iter().map(|(p, _)| *p).collect();
         assert_eq!(corners.len(), front.len(), "style {style}: each corner once");
         assert!(front.iter().all(|(_, c)| Some(*c) == edge), "style {style}: markers in the edge colour");
+    }
+}
+
+/// #18508: a ball cut through by a slot with walls at x = ±7 and its roof at z = 4.5 is marked at
+/// the roof's four corners alone, two on each wall: not where the ball's seam ends on the +7
+/// wall's rim, which is one edge to the user though the record holds it in two pieces, nor where
+/// the roof's rims run on through a vertex of their own.
+#[test]
+fn vertex_markers_leave_out_where_a_seam_splits_a_rim() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.run("solid.sphere", json!({"center": [0, 0, 12.5], "radius": 12.5})).unwrap();
+    app.run("solid.box", json!({"corner": [-7, -30, -4.5], "length": 14, "width": 60, "height": 9, "operation": "cut"})).unwrap();
+    app.preferences.vertex_markers = true;
+    app.ui.visual_style = 0;
+    let scene = build_scene(&app).merged();
+    let (records, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+    let xs: Vec<f32> =
+        records.iter().filter(|r| r[..12] == r[12..24] && r[31] & 0x80 != 0).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect();
+    assert_eq!(xs.len(), 4, "{xs:?}");
+    for x in [7.0f32, -7.0] {
+        assert_eq!(xs.iter().filter(|m| (**m - x).abs() < 1e-4).count(), 2, "x = {x}: {xs:?}");
     }
 }
 
