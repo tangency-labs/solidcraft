@@ -207,6 +207,10 @@ fn off_message(off: Off, uv: [f64; 2]) -> EvalError {
     }
 }
 
+fn finite_nondecreasing_knots(knots: &[f64]) -> bool {
+    knots.iter().all(|k| k.is_finite()) && knots.is_sorted()
+}
+
 /// Whole-surface certified bounds for [`along`] on a [`super::spline::Nurbs`] net, computed once
 /// when the surface is built.
 ///
@@ -255,17 +259,13 @@ impl CollapseBounds {
             return Self::NONE;
         }
         let valid_knots = |k: &[f64], p: usize, n: usize| -> bool {
-            let finite = k.iter().all(|x| x.is_finite());
-            let mono = k
-                .windows(2)
-                .all(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a <= b));
             let range = match (k.first(), k.get(p), k.get(n - 1), k.get(n), k.last()) {
                 (Some(&first), Some(&lo), Some(&prev), Some(&hi), Some(&last)) => {
                     lo < hi && prev < hi && (hi - lo).is_finite() && (last - first).is_finite()
                 }
                 _ => false,
             };
-            finite && mono && range
+            finite_nondecreasing_knots(k) && range
         };
         if !valid_knots(&knots[0], pu, nu) || !valid_knots(&knots[1], pv, nv) {
             return Self::NONE;
@@ -776,6 +776,11 @@ pub fn iso_within(
             if let Some(boundary) =
                 boundary.filter(|_| a == lo && b == hi && n.nl_surface().is_some())
             {
+                // The original row is a boundary only for finite, ordered knots. Check
+                // them here because this path skips de Boor evaluation and knot insertion.
+                if !(finite_nondecreasing_knots(kd) && finite_nondecreasing_knots(ko)) {
+                    return Err(malformed("knots that are non-finite or decreasing"));
+                }
                 for j in 0..nd {
                     let h = net(j, boundary)
                         .ok_or_else(|| malformed("a net that does not fit its knots"))?;
