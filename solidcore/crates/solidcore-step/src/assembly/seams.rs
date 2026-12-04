@@ -3367,6 +3367,8 @@ mod tests {
             ],
         };
         let eval = SurfaceEval::new(&s).unwrap();
+        let centre = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(eval.iso_reach([0.0, 0.0], 0, (0.0, 1.0), centre, 2e-9).unwrap(), Some(true));
         assert_eq!(spline_axis(&s, &eval).unwrap().unwrap().poles, [Some(Vec3::new(1.0, 0.0, 0.0)), None]);
     }
 }

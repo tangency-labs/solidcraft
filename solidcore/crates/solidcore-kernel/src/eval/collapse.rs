@@ -713,10 +713,11 @@ pub(crate) fn iso_reach(
     if d > 1 {
         return Err(past(d));
     }
-    let (a, b) = (range.0.min(range.1), range.0.max(range.1));
-    if !(a.is_finite() && b.is_finite() && centre.is_finite()) {
+    let (from, to) = range;
+    if !(from.is_finite() && to.is_finite() && centre.is_finite()) {
         return Err(malformed("an iso-line piece or centre that is not finite"));
     }
+    let (a, b) = (from.min(to), from.max(to));
     // Whether a point, `e` from where it is computed, is certified within the reach.
     let inside = |p: Vec3, e: f64| {
         let delta = p - centre;
@@ -747,6 +748,10 @@ pub(crate) fn iso_reach(
                 knots.get(d).map_or(none, Vec::as_slice),
                 knots.get(o).map_or(none, Vec::as_slice),
             );
+            // Neither the direct row nor de Boor visits every knot.
+            if !(finite_nondecreasing_knots(kd) && finite_nondecreasing_knots(ko)) {
+                return Err(malformed("knots that are non-finite or decreasing"));
+            }
             let t0 = q.get(o).copied().unwrap_or(f64::NAN);
             let net = |along: usize, across: usize| -> Option<Hom> {
                 let (i, j) = if d == 0 {
@@ -779,11 +784,6 @@ pub(crate) fn iso_reach(
             if let Some(boundary) = clamped_end(ko, po, no, t0)
                 .filter(|_| a == lo && b == hi && n.nl_surface().is_some())
             {
-                // The original row is a boundary only for finite, ordered knots. Check
-                // them here because this path skips de Boor evaluation and knot insertion.
-                if !(finite_nondecreasing_knots(kd) && finite_nondecreasing_knots(ko)) {
-                    return Err(malformed("knots that are non-finite or decreasing"));
-                }
                 if clamped_end(kd, pd, nd, lo).is_some() && clamped_end(kd, pd, nd, hi).is_some() {
                     // For a degree-one row with positive spans, every control is also a
                     // point on the curve. Only those points can prove an excursion here.
