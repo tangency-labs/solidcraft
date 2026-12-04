@@ -4008,6 +4008,10 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(Outcome::Added(id, before_dof, residual))
     })?;
 
+    // A merge may have dropped a suppressed dimension, as a delete would: its parameter goes too.
+    if matches!(outcome, Outcome::Merged(_)) {
+        s.doc_mut().prune_model_params();
+    }
     match outcome {
         Outcome::Merged(point) => {
             reply(cmd, CoincidentResult { made: CoincidentMade::Merged { point, existing: false, sketch: info }, param_warnings: Vec::new() })

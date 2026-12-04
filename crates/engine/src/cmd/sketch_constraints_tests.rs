@@ -4976,3 +4976,19 @@ fn auto_constrain_leaves_a_suppressed_relation_suppressed() {
     assert!(all[0].id == id && all[0].suppressed, "still suppressed: {all:?}");
     assert!(!r["added"].as_array().is_some_and(|a| a.iter().any(|x| x == id.as_str())), "{r}");
 }
+
+/// The merge that drops a suppressed dimension drops its model parameter too, as deleting the
+/// dimension does (#26053): no parameter is left behind that nothing uses.
+#[test]
+fn a_merge_that_drops_a_suppressed_dimension_drops_its_parameter() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 5], [30, 5]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1.end", "l2.start"], "value": 11}));
+    let id = suppress_first(&mut s, |k| matches!(k, ConstraintKind::Distance { .. }));
+    let param = sketch(&s).constraints.iter().find(|c| c.id == id).and_then(|c| c.param.clone()).unwrap();
+    assert!(s.doc.param(&param).is_some(), "the dimension made {param}");
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.start"}));
+    assert!(sketch(&s).constraints.iter().all(|c| c.id != id), "the suppressed dimension went with the merge");
+    assert!(s.doc.param(&param).is_none(), "{param} went with it: {:?}", s.doc.params);
+}

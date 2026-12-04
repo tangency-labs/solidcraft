@@ -1018,3 +1018,25 @@ fn copy_paste_of_an_external_equal_with_a_suppressed_twin_listed_first_stays_dri
     assert!(!made[0].suppressed, "the pasted Equal drives: {made:?}");
     assert_eq!(listed.iter().filter(|id| **id == made[0].id).count(), 1, "named once: {out}");
 }
+
+/// A hand-edited clip whose geometric constraint carries a parameter makes no parameter: a kind
+/// that takes none has nothing to hold it, so it would be left behind unused (#26053).
+#[test]
+fn paste_of_a_geometric_constraint_carrying_a_parameter_leaves_no_orphan() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let line = strs(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.copy", json!({"entities": [line]}));
+    let before = s.doc.params.len();
+    if let Some(clip) = s.sketch_clipboard.as_mut() {
+        clip.constraints.push(super::ClipConstraint {
+            kind: ConstraintKind::Horizontal { l: 0 },
+            param: Some(("5".into(), "mm".into())),
+            driven: false,
+            suppressed: false,
+            text: None,
+        });
+    }
+    run(&mut s, "sketch.paste", json!({"at": [100, 50]}));
+    assert_eq!(s.doc.params.len(), before, "no parameter for a constraint that takes none: {:?}", s.doc.params);
+}

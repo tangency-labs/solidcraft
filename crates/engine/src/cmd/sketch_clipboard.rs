@@ -656,7 +656,8 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             }
         }
         // Each pasted dimension gets its own parameter, with the same expression.
-        let param = c.param.as_ref().map(|(e, u)| doc.new_model_param(e, u)).transpose()?;
+        // A constraint kind that takes no dimension gets none (a hostile clip may carry one).
+        let param = c.param.as_ref().filter(|_| kind.is_dimension()).map(|(e, u)| doc.new_model_param(e, u)).transpose()?;
         let before = sk.constraints.len();
         let id = sk.add_constraint(kind, param)?;
         // Only a constraint that is really new takes the copied state: one that said the same as

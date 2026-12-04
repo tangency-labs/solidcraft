@@ -3122,6 +3122,8 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok((arcs, cons, pname, kept_json(kept), released))
     })?;
+    // Welding a corner may have dropped a suppressed dimension: its parameter goes too.
+    s.doc_mut().prune_model_params();
     let (curves, constraints, param, (virtual_corners, moved_to_virtual_corner), offset_released) = out;
     reply(
         cmd,
@@ -3625,6 +3627,8 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
         }
         Ok((ids_of(sk, &lines), kept_json(kept), released))
     })?;
+    // Welding a corner may have dropped a suppressed dimension: its parameter goes too.
+    s.doc_mut().prune_model_params();
     let (curves, (virtual_corners, moved_to_virtual_corner), offset_released) = out;
     reply(
         cmd,
