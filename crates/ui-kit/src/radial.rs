@@ -121,9 +121,8 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
             1.0,
         );
         let label = solidcraft_ui_text::tr_command(&item.id, &item.label);
-        let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), FontId::proportional(t.font_small), ink);
-        job.wrap.max_width = 74.0;
-        job.wrap.max_rows = 1;
+        let mut job = egui::text::LayoutJob::simple(label.to_string(), FontId::proportional(t.font_small), ink, 74.0);
+        job.wrap.max_rows = 2;
         let galley = painter.layout_job(job);
         painter.galley(at + vec2(-galley.size().x / 2.0, t.space_10), galley, ink);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
@@ -155,6 +154,27 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_radial_labels_wrap_without_losing_the_action_name() {
+        let ctx = egui::Context::default();
+        let label = "Transform selection";
+        let item = Item::action("test.radial_transform", label, "");
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            radial_menu(ui, egui::pos2(300.0, 300.0), std::slice::from_ref(&item), None);
+        });
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                _ => None,
+            })
+            .expect("the wheel draws the action name");
+        assert_eq!(text.galley.rows.len(), 2, "long action names use the second line");
+        assert!(!text.galley.elided, "the complete action name remains visible");
+        assert!(text.galley.size().x <= 74.5);
+    }
 
     #[test]
     fn radial_clicks_ignore_the_disc_gaps_outside_and_nonfinite_positions() {
