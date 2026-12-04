@@ -198,6 +198,21 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// An estimate of the heap the prepared body holds, its faces' trims counted: what keeping it
+    /// costs. Most of it is the trims' boundaries, sampled per face whatever the face's size.
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.faces
+            .iter()
+            .map(|f| {
+                size_of::<FaceData>()
+                    + f.trim.heap_bytes()
+                    + f.group.capacity() * size_of::<usize>()
+            })
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(self.edges.capacity() * size_of::<EdgeData>())
+    }
+
     /// Leave the named record edges out of the drawing. Their surfaces still trim and occlude
     /// other lines. An omitted edge does not cover any coincident line.
     pub fn omit_edges(&mut self, edges: impl IntoIterator<Item = usize>) {

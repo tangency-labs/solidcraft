@@ -926,7 +926,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let pen = app.pen_seen || app.preferences.pencil_mode;
     let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
         && (pen || (app.tool.is_none() && app.dialog.is_none()))
-        && app.viewport.context_menu.is_none();
+        && app.viewport.context_menu.is_none()
+        // A finger held still selects from then on (`select_other::track_hold`), not orbits.
+        && !crate::select_other::holding(app);
     let had_touch = app.viewport.touch.owned;
     // Pencil mode's palms (a touch that landed while the pen tip was down) stay out of the
     // gesture; palms that a second finger turned into a gesture join it where they are now.

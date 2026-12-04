@@ -8316,6 +8316,9 @@ impl Model {
                         let retry = (first == kernel::rigor::Rigor::Fast).then(|| (next.clone(), warning.clone()));
                         let mut at = first;
                         loop {
+                            // A fast run's refusal is dropped for the certified run: it need not be
+                            // worded beyond its cause (kernel::rigor::CertifiedRetry).
+                            let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
                             let r = kernel::with_rigor(at, || {
                                 kernel::guard(&f.name, || {
                                     let _val_guard = EvalValidationGuard::new(validation);
@@ -8365,6 +8368,7 @@ impl Model {
                                     }
                                 })
                             });
+                            drop(retried);
                             let again =
                                 r.is_err() && at == kernel::rigor::Rigor::Fast && !kernel::watch::cancelled() && !crate::progress::cancelled();
                             match retry.as_ref().filter(|_| again) {
@@ -10795,13 +10799,13 @@ fn apply_traced_with(
         }
         for (k, t) in tools.into_iter().enumerate() {
             let name = new_name(state, f, name_slots.get(k).copied().unwrap_or(k));
-            // A pipe that is a body of its own, and a pattern's or mirror's copy of one, still
-            // answers to the numbered names it was saved under (#12485).
-            let pipe = |id: u64| {
+            // A standalone pipe or sphere, including a patterned or mirrored copy, still answers
+            // to the numbered names used before its faces had roles.
+            let was_numbered = |id: u64| {
                 let g = if id == f.id { Some(f) } else { doc.feature(id) };
-                g.is_some_and(|g| matches!(g.kind, FeatureKind::Pipe { .. }))
+                g.is_some_and(|g| matches!(g.kind, FeatureKind::Pipe { .. } | FeatureKind::Sphere { .. }))
             };
-            let t = t.with_numbered_names(f.id, pipe);
+            let t = t.with_numbered_names(f.id, was_numbered);
             state.bodies.push(ModelBody::traced_new(name, t, f.id));
         }
         return Ok(());
@@ -17354,7 +17358,10 @@ fn feature_tools_with_constructor(
                 .with_recipe(tool_recipe(doc, f, vals)),
             ])
         }
-        FeatureKind::Sphere { center, radius, .. } => Ok(unnamed(vec![kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?])),
+        FeatureKind::Sphere { center, radius, .. } => {
+            let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
+            Ok(vec![crate::lineage::sphere_tool(b)])
+        }
         FeatureKind::Torus { center, major, minor, .. } => {
             Ok(unnamed(vec![kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?]))
         }
@@ -21220,10 +21227,16 @@ fn copy_plan<'a>(
         features.sort_by_cached_key(|id| doc.features.iter().position(|x| x.id == id.0).unwrap_or(usize::MAX));
         features.dedup();
         // A sketch picked with the features built from it is carried along by them, not copied
-        // itself (#24969): it is left out. A pick of sketches alone still fails, naming one.
-        let sketch = |id: &FeatureId| doc.feature(id.0).is_some_and(|x| matches!(x.kind, FeatureKind::Sketch { .. }));
-        if features.iter().any(|id| !sketch(id)) {
-            features.retain(|id| !sketch(id));
+        // itself (#24969): it is left out. A pick of sketches alone is refused, saying what copies
+        // it instead (#26200): a later feature can only be built on a sketch of its own.
+        let sketch = |id: &FeatureId| doc.feature(id.0).filter(|x| matches!(x.kind, FeatureKind::Sketch { .. }));
+        if features.iter().any(|id| sketch(id).is_none()) {
+            features.retain(|id| sketch(id).is_none());
+        } else if let Some(f) = features.first().and_then(sketch) {
+            return Err(DocError::Invalid(format!(
+                "{} is a sketch, which a mirror or pattern cannot copy: pick the features built from it (such as its extrude), or repeat its curves with the sketch's own Mirror or Pattern",
+                f.name
+            )));
         }
         for id in &features {
             if doc.feature(id.0).is_some_and(|x| x.suppressed) {
@@ -23281,7 +23294,7 @@ fn hole_threads(
             return Ok(0);
         }
         if !own.failed
-            && let Some(next) = thread::cut_apart_taps(st, &own.ons)?
+            && let Some(next) = thread::cut_apart_taps(st, &own.ons, false)?
         {
             *st = next;
             return Ok(0);
@@ -23336,7 +23349,7 @@ fn hole_threads_copies(
             }
         }
         if !batch.failed
-            && let Some(next) = thread::cut_apart_taps(st, &batch.ons)?
+            && let Some(next) = thread::cut_apart_taps(st, &batch.ons, false)?
         {
             *st = next;
             return Ok(0);
@@ -26228,7 +26241,12 @@ fn eval_feature_kind(
                 }
                 _ => None,
             };
-            let (targets, on_several, lost_at_body) = blend_bodies(doc, st, f, body, &crate::plain(edges))?;
+            let (targets, on_several, lost_at_body) = if edges.is_empty() && matches!(&f.kind, FeatureKind::Fillet { faces, .. } if !faces.is_empty())
+            {
+                (Vec::new(), Vec::new(), 0)
+            } else {
+                blend_bodies(doc, st, f, body, &crate::plain(edges))?
+            };
             let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
             let mut suppressed_makers: Vec<String> = Vec::new();
             let mut suppressed_count: usize = 0;
@@ -26261,7 +26279,7 @@ fn eval_feature_kind(
                 FeatureKind::Chamfer { tangent_chain, .. } => *tangent_chain,
                 _ => false,
             };
-            let mut picks = Vec::with_capacity(groups.len());
+            let mut picks: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(groups.len());
             // Per-edge radii: each resolved edge point, on its body, keyed (exactly) to its pick and
             // radius. The smooth-edge filter below only drops picks, so the keys survive it.
             let key = |ti: usize, p: &Vec3| (ti, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
@@ -26299,6 +26317,59 @@ fn eval_feature_kind(
                     }
                 }
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
+            }
+            // Face picks retain their intent: cuts earlier in the timeline can add new
+            // boundary edges. Use the current exact topology after persistent face replay.
+            if let FeatureKind::Fillet { faces, .. } = &f.kind {
+                for (slot, face) in faces.iter().enumerate() {
+                    let mut hit = None;
+                    for (ti, mb) in st.bodies.iter().enumerate() {
+                        if body.as_ref().is_some_and(|b| b.0 != mb.name) {
+                            continue;
+                        }
+                        let index = match f.face_names.get(slot).filter(|name| !name.is_empty()) {
+                            Some(name) => crate::name_lookup::locate_face_on_body(st, Some(&mb.name), name, face.0)
+                                .filter(|hit| hit.body == ti)
+                                .map(|hit| hit.face),
+                            None => mb.body.face_at_point(face.0)?,
+                        };
+                        if let Some(fi) = index {
+                            if hit.is_some() {
+                                return Err(DocError::Invalid("fillet face is shared by several bodies: name its body".into()));
+                            }
+                            hit = Some((ti, fi));
+                        }
+                    }
+                    let (ti, fi) = hit.ok_or_else(|| DocError::Invalid("fillet face no longer exists".into()))?;
+                    let mb = st.bodies.get(ti).ok_or_else(|| DocError::Invalid("fillet body".into()))?;
+                    let mut points = Vec::new();
+                    let topology = mb.body.topology();
+                    for edge in 0..topology.edge_count() {
+                        let adjacent = topology.edge_faces(edge);
+                        if adjacent.len() > 1
+                            && adjacent.contains(&fi)
+                            && let Some(p) = kernel::edge_middle(&mb.body, edge)?
+                        {
+                            points.push(p);
+                        }
+                    }
+                    if each_r.is_some() {
+                        for p in &points {
+                            // Explicit picks keep their radius and ordering when also on a face.
+                            let next = edges.len() + radius_of.len();
+                            radius_of.entry(key(ti, p)).or_insert((next, r));
+                        }
+                    }
+                    if let Some((_, old)) = picks.iter_mut().find(|(b, _)| *b == ti) {
+                        for p in points {
+                            if !old.contains(&p) {
+                                old.push(p);
+                            }
+                        }
+                    } else {
+                        picks.push((ti, points));
+                    }
+                }
             }
             if each_r.is_some() && unnamed_lost > 0 {
                 return Err(DocError::Invalid(
@@ -26437,7 +26508,7 @@ fn eval_feature_kind(
         }
         FeatureKind::Sphere { center, radius, operation } => {
             let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
-            apply_op(doc, st, f, vec![b], *operation, &[])
+            apply_traced(doc, st, f, vec![crate::lineage::sphere_tool(b)], *operation, &[])
         }
         FeatureKind::Torus { center, major, minor, operation } => {
             let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
@@ -27844,7 +27915,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
     Ok(pts
         .iter()
         .map(|p| {
-            let hit = fst
+            let mut at: Vec<(f64, usize, usize)> = fst
                 .bodies
                 .iter()
                 .enumerate()
@@ -27853,8 +27924,25 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
                     let (d, fi) = nearest_object_face(b, *p, normal)?;
                     (d <= (b.body.size() * 1e-3).max(1e-3)).then_some((d, bi, fi))
                 })
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            let Some((_, bi, fi)) = hit else { return String::new() };
+                .collect();
+            at.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Faces of several bodies at the point (bodies made from one sketch, a cut that kept its
+            // tool) are all as near as rounding: which is nearest is chance (#26084). The face kept is
+            // the nearest whose name finds it again, as the feature looks it up when it is built; a
+            // name two of them carry (a kept tool's face and the face it cut) finds neither.
+            let found_again = |&&(_, bi, fi): &&(f64, usize, usize)| {
+                let Some(name) = fst.bodies.get(bi).and_then(|b| crate::naming::face_names(b).get(fi).cloned()).filter(|n| !n.is_empty()) else {
+                    return false;
+                };
+                let hit = if matches!(kind, FeatureKind::Extrude { .. }) {
+                    crate::name_lookup::locate_level_face_on_body(&fst, None, &name, *p)
+                } else {
+                    crate::name_lookup::locate_face_on_body(&fst, None, &name, *p)
+                };
+                hit.is_some_and(|hit| (hit.body, hit.face) == (bi, fi))
+            };
+            let hit = if at.len() > 1 { at.iter().find(found_again).or(at.first()) } else { at.first() };
+            let Some(&(_, bi, fi)) = hit else { return String::new() };
             // A vertex or an edge point names no face: the name would move the point onto one of
             // the faces that meet there when the design is rebuilt (#12968).
             if normal.is_some_and(|n| on_edge_without_cap(&fst, (bi, fi), *p, n)) {
@@ -28877,6 +28965,7 @@ mod chain_tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                faces: Vec::new(),
                 edges: vec![crate::Position(Vec3::new(20.0, 0.0, 20.0))],
                 radius: "4".into(),
                 body: None,
@@ -28953,6 +29042,7 @@ mod chain_tests {
 
     fn fillet(at: Vec3, radius: &str, tangent_chain: bool) -> FeatureKind {
         FeatureKind::Fillet {
+            faces: Vec::new(),
             edges: vec![crate::Position(at)],
             radius: radius.into(),
             body: None,

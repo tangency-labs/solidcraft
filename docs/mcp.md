@@ -293,7 +293,11 @@ Tool calls read, write and delete files only inside the server's folders:
   server that decides paths itself (not bridged to the app with `--connect`), a refused path
   under it names that `--allow-path` in the error. A folder that does not exist yet is not
   accepted: create it, then name it. `--require-allow-path` makes the server refuse to start
-  when every `--allow-path` is unusable.
+  when every `--allow-path` is unusable. When bridged with `--connect` and at least one
+  `--allow-path`, commands targeting an active design whose saved file lies outside this session's
+  folders are refused instead of editing another session's design (use `document.list` /
+  `document.activate`, or `doc.open` / `file.new` with `new_tab: true`, to work on a design inside
+  your own folders).
 
 The CLI removes its own scratch folder if it is empty when the MCP command returns, including
 after a startup error. A nonempty scratch folder is kept, so saved files are not deleted.

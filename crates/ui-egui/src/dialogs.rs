@@ -7735,6 +7735,47 @@ fn with_single_body(mut p: Value, picks: &[Sel]) -> Value {
     p
 }
 
+/// Keep face intent in the command instead of the face's current edge expansion.
+fn fillet_face_params(s: &Session, p: &mut Value, picks: &[Sel], owner: Option<&str>) -> Result<(), String> {
+    if let Some(object) = p.as_object_mut() {
+        object.remove("faces");
+    }
+    let selected = |body: &str| owner.is_none_or(|o| o == body);
+    let state = crate::open_meshing::session_world(s);
+    let faces: Result<Vec<Value>, String> = picks
+        .iter()
+        .filter_map(|x| match x {
+            Sel::Face { body, index, .. } if selected(body) => Some(
+                state
+                    .body(body)
+                    .and_then(|b| solidcraft_engine::doc::naming::face_names(b).get(*index).filter(|n| !n.is_empty()).cloned())
+                    .map(Value::String)
+                    .ok_or_else(|| "select faces first".to_string()),
+            ),
+            _ => None,
+        })
+        .collect();
+    let faces = faces?;
+    if !faces.is_empty() {
+        p["faces"] = Value::Array(faces);
+        p["edges"] = Value::Array(
+            picks
+                .iter()
+                .filter_map(|x| match x {
+                    Sel::Edge { body, point, .. } if selected(body) => Some(pt(*point)),
+                    _ => None,
+                })
+                .collect(),
+        );
+        if p["edges"].as_array().is_some_and(Vec::is_empty)
+            && let Some(object) = p.as_object_mut()
+        {
+            object.remove("edges");
+        }
+    }
+    Ok(())
+}
+
 /// The points a fillet or chamfer takes, grouped by the body each lies on, in the order the
 /// bodies were first picked. A picked face stands for its edges. A point is kept once per body (#12453).
 fn edges_by_body(s: &Session, picks: &[Sel]) -> Vec<(String, Vec<Vec3>)> {
@@ -8900,6 +8941,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     json!({"edges": edges, "radius": radius})
                 };
                 let mut p = with_single_body(sizes, sels(d, 0));
+                fillet_face_params(s, &mut p, sels(d, 0), None)?;
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
@@ -10203,7 +10245,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if fillet && (variable || params.get("setbacks").is_some()) {
                 return Err("a variable or spline fillet, or corner setbacks, take edges on one body".into());
             }
-            return Ok(groups
+            return groups
                 .into_iter()
                 .enumerate()
                 .map(|(i, (body, pts))| {
@@ -10216,9 +10258,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     }
                     p["edges"] = Value::Array(pts.into_iter().map(pt).collect());
                     p["body"] = json!(body);
-                    (cmd.to_string(), p)
+                    if fillet {
+                        fillet_face_params(s, &mut p, sels(d, 0), Some(&body))?;
+                    }
+                    Ok((cmd.to_string(), p))
                 })
-                .collect());
+                .collect();
         }
     }
     Ok(vec![(cmd.to_string(), params)])
@@ -11640,6 +11685,21 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     _ => {
                         let saved = setbacks.iter().map(|c| json!({"vertex": pt3(c.vertex.0), "distance": c.distance.to_string()}));
                         d.extra.insert("setbacks".into(), Value::Array(saved.collect()));
+                    }
+                }
+            }
+            if let FeatureKind::Fillet { faces, .. } = &f.kind
+                && let Some(input) = d.inputs.first_mut()
+            {
+                for (i, face) in faces.iter().enumerate() {
+                    if let Some(sel) = f
+                        .face_names
+                        .get(i)
+                        .and_then(|name| named_refill(s, body.as_deref(), name, face.0, false))
+                        .or_else(|| face_sel_on(s, body.as_deref(), face.0))
+                    {
+                        d.picked_edges.push(sel.clone());
+                        input.items.push(sel);
                     }
                 }
             }

@@ -687,6 +687,35 @@ fn representative(h: &Harness, command: &str) -> Dialog {
     d
 }
 
+#[test]
+fn extrude_target_bodies_follow_operation_in_the_form() {
+    for operation in [1, 2, 3] {
+        let mut h = fixture();
+        let mut d = representative(&h, "solid.extrude");
+        if let Kind::Extrude { operation: op, auto_op, .. } = &mut d.kind {
+            *op = operation;
+            *auto_op = false;
+        }
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
+        for _ in 0..2 {
+            scenario::clear_handles();
+            let mut out = h.ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
+                |ui| {
+                    ui_kit::scope(ui, |ui| {
+                        rows(&mut h.app, &h.ctx, &mut d, ui);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let op = scenario::rect_of("dialog:row:Operation").unwrap();
+        let targets = scenario::rect_of(&format!("dialog:row:{}", super::targets::TARGETS)).unwrap();
+        assert!(targets.top() >= op.bottom(), "the target picker follows Operation");
+        assert!(targets.top() - op.bottom() < Tokens::get().control_height, "the rows are adjacent");
+    }
+}
+
 fn check_form(command: &str, labels: &[&str]) {
     check_form_with(command, labels, &[], |_| {});
 }
@@ -1901,6 +1930,7 @@ fn remaining_dialogs_keep_kit_chrome_and_cancel_restores_preview() {
         "parts.insert",
         "joint.drive",
         "inspect.interference",
+        "inspect.socket_reach",
         "file.save_mesh",
         "file.export_view_dxf",
         "sheet.flat_pattern",
@@ -1941,6 +1971,7 @@ fn top_dialog_buttons_keep_every_cards_states_handles_and_close() {
         "parts.insert",
         "joint.drive",
         "inspect.interference",
+        "inspect.socket_reach",
         "file.save_mesh",
         "file.export_view_dxf",
         "sheet.flat_pattern",
@@ -5257,4 +5288,28 @@ fn escape_cancels_blend_dialogs_while_typing_without_applying() {
         assert!(h.app.dialog.is_none(), "one Escape cancels {command}");
         assert_eq!(h.app.session.doc.to_json(), authored, "{command} must not apply");
     }
+}
+
+#[test]
+fn fillet_dialog_accepts_a_curved_display_triangle_hit() {
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Cylinder"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let body = state.body("Cylinder").unwrap();
+    let index = body.body.face_at_point(Vec3::new(10.0, 0.0, 10.0)).unwrap().unwrap();
+    let name = naming::face_names(body)[index].clone();
+    let mesh = body.mesh();
+    let triangle = mesh.triangles.iter().zip(&mesh.tri_face).find_map(|(t, f)| if *f as usize == index { mesh.tri(t) } else { None }).unwrap();
+    let point = Vec3::from(annular_samples::triangle_centroid(triangle.map(|p| [p.x, p.y, p.z])));
+    assert_eq!(body.body.face_at_point(point).unwrap(), None, "the display hit is beyond modelling tolerance");
+    h.app.session.selection = vec![Sel::Face { body: "Cylinder".into(), index, point }];
+    let d = Dialog::for_command(&h.app, "solid.fillet").unwrap();
+
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
+    let (command, params) = &commands[0];
+    assert_eq!(params["faces"], json!([name]));
+    assert_eq!(params["body"], "Cylinder");
+    h.app.run(command, params.clone()).unwrap();
 }

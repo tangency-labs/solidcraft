@@ -100,9 +100,12 @@ for ext in "${EXTENSIONS[@]}"; do
   name="$(tr '[:lower:]' '[:upper:]' <<<"${ext:0:1}")${ext:1}"
   appex="$APP/Contents/PlugIns/SolidCraft$name.appex"
   mkdir -p "$appex/Contents/MacOS"
-  cp "$WORK/bin/solidcraft-$ext-extension" "$appex/Contents/MacOS/solidcraft-$ext-extension"
+  # App Store Connect requires an extension's CFBundleExecutable to match its bundle directory
+  # name minus ".appex" (validation 409 on the first upload), so the store build names it that way.
+  cp "$WORK/bin/solidcraft-$ext-extension" "$appex/Contents/MacOS/SolidCraft$name"
   sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
     "$ROOT/assets/platforms/macos/${name}Extension.Info.plist.in" >"$appex/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable SolidCraft$name" "$appex/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$appex/Contents/Info.plist"
   plutil -lint "$appex/Contents/Info.plist"
 done
@@ -151,7 +154,9 @@ for code in "$APP" "$APP/Contents/MacOS/solidcraft-cli" "$APP"/Contents/PlugIns/
   info="$(codesign --display --entitlements - --xml "$code" 2>/dev/null)"
   grep -q 'com.apple.security.app-sandbox' <<<"$info" || { echo "$code is not sandboxed" >&2; exit 1; }
 done
-"$APP/Contents/MacOS/SolidCraft" --version
+# A store-signed app (distribution certificate + App Store profile) can't launch outside the store:
+# macOS kills it on start (exit 137). Only the ad-hoc build is run as a smoke test.
+if [ "$ADHOC" = 1 ]; then "$APP/Contents/MacOS/SolidCraft" --version; fi
 
 if [ "$ADHOC" = 1 ]; then
   rm -f "$ADHOC_ZIP"
