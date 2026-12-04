@@ -182,4 +182,40 @@ mod tests {
         assert_eq!(app.preferences.nav, TOUCHPAD_NAV);
         assert_eq!(saved_nav(&app), None);
     }
+
+    /// What the dialog found is what Cancel goes back to, so it must hold the preset the user
+    /// chose, never the one the touchpad borrowed: a preset picked in the dialog ends the borrow,
+    /// and a snapshot of the borrowed preset would leave the app on a preset nobody chose, with
+    /// nothing left to give the chosen one back.
+    #[test]
+    fn cancelling_the_preferences_dialog_gives_back_the_chosen_preset_not_the_borrowed_one() {
+        use crate::prefs_window::Host;
+        let mut app = app();
+        follow(&mut app, Some(Device::Touchpad), false);
+        assert_eq!(app.preferences.nav, TOUCHPAD_NAV, "the touchpad has the preset borrowed");
+        crate::prefs::open_at(&mut app, crate::prefs::PAGE_NAVIGATION);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::prefs::show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        let found = app.prefs_window.shell.snapshot().cloned().expect("the dialog holds what it found");
+        assert!(!crate::prefs_window::apply_pending(&app), "a borrow is not a change the dialog has to apply");
+        // A Cancel with nothing edited changes nothing the user sees: the viewport keeps navigating
+        // by touchpad and the file keeps the chosen preset.
+        Host::restore(&mut app, &found).expect("the settings go back");
+        assert_eq!(app.preferences.nav, TOUCHPAD_NAV, "the borrow outlives a Cancel that changed nothing");
+        assert_eq!(saved_nav_in_file(&app), "fusion");
+        // A preset picked in the dialog is a choice: the borrow ends and the dialog sees a change.
+        app.preferences.nav = "blender".into();
+        follow(&mut app, Some(Device::Mouse), false);
+        assert_eq!(app.preferences.nav, "blender");
+        assert_eq!(saved_nav(&app), None, "the borrow is over");
+        assert_eq!(saved_nav_in_file(&app), "fusion", "a change the dialog has not applied never reaches the file");
+        assert!(crate::prefs_window::apply_pending(&app), "a preset chosen in the dialog is a change");
+        // Cancel goes back to the preset chosen before the dialog opened, not to the borrowed one:
+        // the borrowed one would leave the app on a preset nobody chose, with nothing to give the
+        // chosen one back.
+        Host::restore(&mut app, &found).expect("the settings go back");
+        assert_eq!(app.preferences.nav, "fusion", "Cancel gives back the chosen preset");
+        assert_eq!(saved_nav_in_file(&app), "fusion");
+    }
 }
