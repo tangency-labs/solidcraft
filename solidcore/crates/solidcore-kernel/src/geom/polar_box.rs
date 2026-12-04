@@ -155,6 +155,30 @@ impl PolarBox {
         }
     }
 
+    /// Every value of the box bit for bit (basis, domain, state), for a memo that must tell
+    /// apart boxes `==` takes for equal (`0.0` and `-0.0`) and must not miss on a `NaN` box.
+    #[must_use]
+    pub(crate) fn bits(&self) -> [u64; 14] {
+        let [b0, b1, b2] = self.basis;
+        let (lo, hi) = (self.domain.min(), self.domain.max());
+        [
+            b0.x.to_bits(),
+            b0.y.to_bits(),
+            b0.z.to_bits(),
+            b1.x.to_bits(),
+            b1.y.to_bits(),
+            b1.z.to_bits(),
+            b2.x.to_bits(),
+            b2.y.to_bits(),
+            b2.z.to_bits(),
+            lo.x.to_bits(),
+            lo.y.to_bits(),
+            hi.x.to_bits(),
+            hi.y.to_bits(),
+            self.state as u64,
+        ]
+    }
+
     /// The single-point box of `v` (`SmPolarBox(const SmVector3d&)`); uninitialised
     /// when `v` has (near) zero length.
     #[must_use]
