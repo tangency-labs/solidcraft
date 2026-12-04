@@ -7305,7 +7305,7 @@ impl Document {
     /// or placed from a source, keeps the component it was given; any other is
     /// [`Document::legacy_body_component`]'s. `feature_component` finds a feature's component:
     /// the timeline for one body, a map built once for many ([`Document::body_owners`]).
-    fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
+    pub(crate) fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
         if body.transferred || body.source_name.is_some() {
             body.component
         } else {

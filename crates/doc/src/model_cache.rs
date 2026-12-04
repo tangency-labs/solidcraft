@@ -1701,6 +1701,7 @@ impl Model {
         // Populate the evaluation cache in pass 1 while every state is kept and unposed, avoiding
         // a second full timeline/capture-step walk when `unkept == 0 && !posed`.
         let mut pass1_cache = Some(EvalCache::default());
+        let feature_components = super::FeatureComponents::new(doc);
         let component_digests = super::ComponentDigests::of(doc);
         let mut pass1_component_keys = HashMap::new();
         for (i, (f, r)) in doc.features.iter().zip(features).enumerate() {
@@ -1712,8 +1713,11 @@ impl Model {
             // A fingerprint reads the state before its feature (where the bodies it takes lie).
             // After a state the file left out, the saved one is taken: `evaluate` works that state
             // out, checks the fingerprints after it, and evaluates again from one that differs.
-            prev =
-                if exact { chain_fingerprint(eval_doc, &vals, f, prev, i >= marker, &import_digests, Some(&before), &constructions) } else { saved };
+            prev = if exact {
+                chain_fingerprint(eval_doc, &vals, f, prev, i >= marker, &import_digests, Some(&before), &constructions, &feature_components)
+            } else {
+                saved
+            };
             if r.get("id").and_then(Json::as_u64) != Some(f.id) || saved != prev {
                 return Err(bad("saved model: the document changed"));
             }
@@ -1750,7 +1754,7 @@ impl Model {
             if exact
                 && pose_only(f)
                 && let Some(pose) = r.get("pose").map(unhex).transpose()?
-                && pose == placement_digest(eval_doc, f, Some(&before))
+                && pose == placement_digest(eval_doc, f, Some(&before), &feature_components)
             {
                 poses.insert(f.id, pose);
             }
