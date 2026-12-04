@@ -58,7 +58,8 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PartsList {
-    /// The component listed (0: the design).
+    /// The component listed (0: the design). Absent in a template, until its design is chosen.
+    #[serde(default = "unbound", skip_serializing_if = "is_unbound")]
     pub of: SheetComponent,
     #[serde(default, rename = "levels")]
     pub view: View,
@@ -70,6 +71,18 @@ pub struct PartsList {
     pub purchased_contents: bool,
     #[serde(default)]
     pub mass: MassFormat,
+    /// One more row for each kind of press-in hardware (a self-clinching nut, stud or standoff) in
+    /// the parts listed (#20112). A drawing saved without it lists none, as it always did.
+    #[serde(default, rename = "press_in_hardware", skip_serializing_if = "std::ops::Not::not")]
+    pub hardware: bool,
+}
+
+fn unbound() -> SheetComponent {
+    SheetComponent::UNBOUND
+}
+
+fn is_unbound(of: &SheetComponent) -> bool {
+    *of == SheetComponent::UNBOUND
 }
 
 /// How a parts list shows a mass.
@@ -135,6 +148,13 @@ impl PartsList {
     /// values formatted. A length is shown in `units`. A value the row doesn't have is left out, so the
     /// cell shows [`solidcraft_geom::cell::MISSING`]: a mass not weighed or not known, or a quantity that doesn't add up.
     pub fn rows(&self, list: &Bom, units: &str) -> Vec<table::Row> {
+        self.rows_with(list, units, &[])
+    }
+
+    /// [`PartsList::rows`], then, when the list shows press-in hardware, a row for each of
+    /// `hardware` (what [`bom::Tree::press_in_hardware`] counts in the parts listed): a purchased
+    /// part named by its kind and thread, with the catalogue part id as its part number.
+    pub fn rows_with(&self, list: &Bom, units: &str, hardware: &[bom::HardwareCount]) -> Vec<table::Row> {
         let row = |(item, row): (Vec<u32>, &bom::Row)| {
             // Free properties first, so that none takes the place of a value below.
             let mut fields = row.properties.clone();
@@ -148,6 +168,11 @@ impl PartsList {
                 ("count", row.count.to_string()),
             ];
             fields.extend(values.map(|(key, value)| (key.to_string(), value)));
+            // A column named `finish` (a list starts without one; the editor adds it) shows the part's
+            // finish; without one the free property of that name (already in `fields`) shows, as it always did.
+            if !row.finish.is_empty() {
+                fields.insert("finish".to_string(), row.finish.clone());
+            }
             // In one of the row it is listed under, as a list reads; `count` has them all.
             let quantity = match row.quantity {
                 Quantity::Count => Some(row.each.to_string()),
@@ -160,8 +185,45 @@ impl PartsList {
             let kind = if row.assembly { table::RowKind::Assembly } else { table::RowKind::Part };
             table::Row { key: row.key.text(), kind, purchased: row.bom_type == BomType::Purchased, fields }
         };
-        list.rows_deep().into_iter().map(row).collect()
+        let mut rows: Vec<table::Row> = list.rows_deep().into_iter().map(row).collect();
+        if self.hardware {
+            rows.extend(hardware.iter().map(hardware_row));
+        }
+        rows
     }
+}
+
+/// The row of one kind of press-in hardware: its key is stable (`hardware:nut.m5`, a length after a
+/// colon in millimetres), so a row's overrides stay with it.
+fn hardware_row(h: &bom::HardwareCount) -> table::Row {
+    use crate::hardware_catalog::HardwareKind;
+    let shown = match h.kind {
+        HardwareKind::Nut => "Self-clinching nut",
+        HardwareKind::FlushNut => "Flush nut",
+        HardwareKind::Stud => "Stud",
+        HardwareKind::Standoff => "Standoff",
+    };
+    let length = h.length.filter(|_| h.kind.has_length());
+    let description = match length {
+        // The catalogue size is part of the metric designation (M4 × 10 mm), so it reads as the
+        // nominal millimetres whatever the drawing's units, with no trailing zeros.
+        Some(mm) => format!("{} \u{d7} {} mm", h.thread, (mm * 1000.0).round() / 1000.0),
+        None => h.thread.clone(),
+    };
+    let key = match length {
+        // To the micrometre, written the shortest way: 10 mm is `10`.
+        Some(mm) => format!("hardware:{}:{}", h.part, (mm * 1000.0).round() / 1000.0),
+        None => format!("hardware:{}", h.part),
+    };
+    let count = h.count.to_string();
+    let fields = [
+        ("name", format!("{shown} {}", h.thread)),
+        ("description", description),
+        ("part_number", h.part.clone()),
+        ("quantity", count.clone()),
+        ("count", count),
+    ];
+    table::Row { key, kind: table::RowKind::Part, purchased: true, fields: fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect() }
 }
 
 impl MassFormat {
@@ -245,7 +307,8 @@ impl Drawing {
         t.table.validate().map_err(|e| DocError::Invalid(e.to_string()))?;
         if let Kind::PartsList(list) = &t.kind {
             let named = || format!("it lists source {}, which the drawing doesn't have", ids::encode(list.of.source));
-            require(self.sources.iter().any(|s| s.id == list.of.source), named)?;
+            let unbound = self.sources.is_empty() && list.of == SheetComponent::UNBOUND;
+            require(unbound || self.sources.iter().any(|s| s.id == list.of.source), named)?;
             require(list.mass.decimals <= MAX_MASS_DECIMALS, || format!("a mass shows at most {MAX_MASS_DECIMALS} decimals"))?;
         } else {
             require(t.table.filter.ballooned.is_none(), || "only a parts list has rows a balloon reads".to_string())?;

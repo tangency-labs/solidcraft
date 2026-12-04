@@ -48,6 +48,7 @@ use std::marker::PhantomData;
 use coset::{CoseSign1, CoseSign1Builder, HeaderBuilder, TaggedCborSerializable, iana};
 use ed25519_dalek::{Signature, VerifyingKey};
 use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
+use pgp::crypto::hash::HashAlgorithm;
 use pgp::types::KeyDetails;
 use serde::de::{DeserializeOwned, Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -848,9 +849,22 @@ fn read_openpgp_record(bytes: &[u8]) -> std::result::Result<(ProvenanceRecord, M
 /// The embedded key's self-signatures and a signing subkey's binding (and back-signature) are
 /// checked; whether the primary key belongs to the person it names is the reader's trust
 /// decision.
+///
+/// The key's own state is checked too (#15722): a key that has expired, or that has been
+/// revoked, is not a signer to trust, and its signature used to be reported as valid.
 fn verify_openpgp(key: &[u8], signature: &[u8], message: &[u8]) -> std::result::Result<(String, Option<String>), String> {
     let (key, _) = SignedPublicKey::from_reader_single(Cursor::new(key)).map_err(|error| format!("public key: {error}"))?;
     let (signature, _) = DetachedSignature::from_reader_single(Cursor::new(signature)).map_err(|error| format!("signature: {error}"))?;
+    // The key's own paperwork: how long it is good for, and whether it was revoked. Read
+    // BEFORE the bindings: a key that was revoked does not get to be valid because its
+    // bindings verify.
+    check_key_state(&key)?;
+    // RFC 9580 section 9.5: no signature that the result depends on may use a weak hash. rPGP
+    // verifies MD5, SHA-1 and RIPEMD-160 with RSA and DSA keys, so the check is here.
+    if let Some(why) = refused_hash(signature.signature.hash_alg()) {
+        return Err(format!("the signature uses {why}"));
+    }
+    check_key_hashes(&key)?;
     // The embedded key must be internally coherent: its self-signatures, and a signing subkey's
     // binding to the primary key (and back-signature), have to verify. A signature is reported
     // under the primary key's fingerprint, so trusting the primary covers its bound subkeys.
@@ -873,12 +887,132 @@ fn verify_openpgp(key: &[u8], signature: &[u8], message: &[u8]) -> std::result::
     Ok((fingerprint, user_id))
 }
 
+/// Why a hash is not accepted in a signature, or `None` when it is.
+///
+/// RFC 9580 section 9.5: a signature that depends on MD5, SHA-1 or RIPEMD-160 must not
+/// validate, and section 5.2.5 treats one with a weak hash as malformed. rPGP verifies
+/// them with RSA and DSA keys and leaves the policy to the application. The SHA-2 and
+/// SHA-3 hashes are accepted; anything else (unknown, private or none) is not.
+fn refused_hash(hash: Option<HashAlgorithm>) -> Option<String> {
+    match hash {
+        Some(
+            HashAlgorithm::Sha224
+            | HashAlgorithm::Sha256
+            | HashAlgorithm::Sha384
+            | HashAlgorithm::Sha512
+            | HashAlgorithm::Sha3_256
+            | HashAlgorithm::Sha3_512,
+        ) => None,
+        Some(HashAlgorithm::Md5) => Some("MD5, a hash that is no longer accepted".into()),
+        Some(HashAlgorithm::Sha1) => Some("SHA-1, a hash that is no longer accepted".into()),
+        Some(HashAlgorithm::Ripemd160) => Some("RIPEMD-160, a hash that is no longer accepted".into()),
+        Some(other) => Some(format!("hash algorithm {}, which is not accepted", u8::from(other))),
+        None => Some("an unknown hash algorithm".into()),
+    }
+}
+
+/// The hashes of the signatures that bind the key together: the self-signatures of its
+/// user IDs and attributes, its direct-key signatures, and each subkey's binding and
+/// back-signature (RFC 9580 section 9.5). These are the signatures `verify_bindings`
+/// checks; rPGP accepts a weak hash in them. Revocations are not looked at here: any
+/// revocation already makes the key invalid in `check_key_state`, whatever its hash.
+fn check_key_hashes(key: &SignedPublicKey) -> std::result::Result<(), String> {
+    // GnuPG 2.2 and 2.4 write a new SHA-2 self-signature when the key's expiry is renewed.
+    const RENEW: &str = "renew the key's expiry with GnuPG 2.2 or later and sign the design again";
+    let details = &key.details;
+    let self_signatures = details
+        .users
+        .iter()
+        .flat_map(|user| &user.signatures)
+        .chain(details.user_attributes.iter().flat_map(|attribute| &attribute.signatures))
+        .chain(&details.direct_signatures);
+    for signature in self_signatures {
+        if let Some(why) = refused_hash(signature.hash_alg()) {
+            return Err(format!("the signing key's self-signature uses {why}; {RENEW}"));
+        }
+    }
+    for subkey in &key.public_subkeys {
+        for binding in &subkey.signatures {
+            if let Some(why) = refused_hash(binding.hash_alg()) {
+                return Err(format!("the signing key's subkey binding uses {why}"));
+            }
+            if let Some(why) = binding.embedded_signature().and_then(|back| refused_hash(back.hash_alg())) {
+                return Err(format!("the signing key's subkey back-signature uses {why}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the key that signed is good for: not expired, not revoked (#15722).
+///
+/// The key's self-signature says how long the key is good for (the expiry is the day it
+/// was signed plus the time it carries), and a revocation signature says the key is not
+/// good any more. Neither was read before: a signature made by a key that had expired, or
+/// that had been revoked, was still reported as valid.
+fn check_key_state(key: &SignedPublicKey) -> std::result::Result<(), String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
+    // The primary key's revocation: the parser puts the revocation signatures (the 0x20
+    // ones) there and nothing else.
+    if !key.details.revocation_signatures.is_empty() {
+        return Err("the signing key was revoked".into());
+    }
+    // The primary key's expiry: the self-signature says when the key stops being good.
+    // A renewed key keeps the old self-signature next to the new one, so the newest
+    // self-signature of each user ID is the one that counts (#15722).
+    let expiry = key.details.users.iter().filter_map(|user| expiry_at(user.signatures.iter())).min();
+    if let Some(expiry) = expiry
+        && expiry <= now
+    {
+        return Err(format!("the signing key expired on {}", day(expiry)));
+    }
+    // The signing subkey: its own revocation and its own expiry. A subkey that is bound to
+    // a live primary key can still be revoked on its own.
+    for subkey in &key.public_subkeys {
+        if subkey.signatures.iter().any(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyRevocation)) {
+            return Err("the signing key's subkey was revoked".into());
+        }
+        let bindings = subkey.signatures.iter().filter(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyBinding));
+        if let Some(expiry) = expiry_at(bindings)
+            && expiry <= now
+        {
+            return Err(format!("the signing key's subkey expired on {}", day(expiry)));
+        }
+    }
+    Ok(())
+}
+
+/// The day the key stops being good for, in seconds since the epoch.
+///
+/// The expiry is the day the self-signature was made plus the time it carries. A key
+/// that was renewed keeps the older self-signature next to the newer one, and it is
+/// the newer one that says how long the key is good for, so the self-signature with
+/// the latest creation time is the one that counts (#15722).
+fn expiry_at<'a>(signatures: impl Iterator<Item = &'a pgp::packet::Signature>) -> Option<u64> {
+    let newest = signatures
+        .filter_map(|signature| signature.created().map(|created| (created.as_secs(), signature)))
+        .max_by_key(|(created, _)| *created)
+        .map(|(_, signature)| signature);
+    newest.and_then(|signature| expiry_of(signature.created().map(|created| created.as_secs()), signature.key_expiration_time()))
+}
+
+/// The day a key stops being good for: the day its self-signature was made plus the
+/// time that self-signature carries.
+fn expiry_of(created: Option<u32>, expiry: Option<pgp::types::Duration>) -> Option<u64> {
+    Some(u64::from(created?) + u64::from(expiry?.as_secs()))
+}
+
+/// The day a time is, as `YYYY-MM-DD`.
+fn day(secs: u64) -> String {
+    let (year, month, day, _, _, _) = crate::civil(secs);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{read_design, write_design_container};
     use ed25519_dalek::Signer as DalekSigner;
-    use pgp::crypto::hash::HashAlgorithm;
     use pgp::ser::Serialize as PgpSerialize;
     use rand::SeedableRng;
     use solidcraft_doc::Document;
@@ -918,6 +1052,8 @@ mod tests {
         key: pgp::composed::SignedSecretKey,
         public: Vec<u8>,
         sign_with_subkey: bool,
+        /// The hash the signature over the manifest is made with.
+        hash: HashAlgorithm,
     }
 
     impl TestPgpSigner {
@@ -930,15 +1066,24 @@ mod tests {
             TestPgpSigner::build(seed, true, unbound)
         }
 
+        /// An RSA key, the kind old GnuPG versions made. rPGP refuses MD5 and SHA-1 with
+        /// Ed25519 and ECDSA keys on its own (their digest is too short for the curve), but
+        /// it verifies them with RSA and DSA keys.
+        fn rsa(seed: u64, subkey: bool) -> TestPgpSigner {
+            TestPgpSigner::build_with(seed, pgp::composed::KeyType::Rsa(2048), subkey, false)
+        }
+
         fn build(seed: u64, subkey: bool, unbound: bool) -> TestPgpSigner {
+            TestPgpSigner::build_with(seed, pgp::composed::KeyType::Ed25519Legacy, subkey, unbound)
+        }
+
+        fn build_with(seed: u64, key_type: pgp::composed::KeyType, subkey: bool, unbound: bool) -> TestPgpSigner {
             let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
             let mut params = pgp::composed::SecretKeyParamsBuilder::default();
-            params.key_type(pgp::composed::KeyType::Ed25519Legacy).can_certify(false).can_sign(true);
+            params.key_type(key_type.clone()).can_certify(false).can_sign(true);
             params.primary_user_id("SolidCraft Test <test@solidcraft.invalid>".into());
             if subkey {
-                params.subkey(
-                    pgp::composed::SubkeyParamsBuilder::default().key_type(pgp::composed::KeyType::Ed25519Legacy).can_sign(true).build().unwrap(),
-                );
+                params.subkey(pgp::composed::SubkeyParamsBuilder::default().key_type(key_type).can_sign(true).build().unwrap());
             }
             let key = params.build().unwrap().generate(&mut rng).unwrap();
             let mut public_key = key.to_public_key();
@@ -948,7 +1093,46 @@ mod tests {
                 }
             }
             let public = PgpSerialize::to_bytes(&public_key).unwrap();
-            TestPgpSigner { key, public, sign_with_subkey: subkey }
+            TestPgpSigner { key, public, sign_with_subkey: subkey, hash: HashAlgorithm::Sha256 }
+        }
+
+        /// The same key with its user ID's self-signature made with `hash`.
+        fn self_signed_with(&self, hash: HashAlgorithm) -> Vec<u8> {
+            let mut public_key = self.key.to_public_key();
+            let id = public_key.details.users[0].id.clone();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
+            public_key.details.users[0].signatures = vec![self.self_certification_with(&id, now, 3_650 * 86_400, hash)];
+            PgpSerialize::to_bytes(&public_key).unwrap()
+        }
+
+        /// The same key with its signing subkey bound by a binding signature made with
+        /// `binding` and a back-signature made with `back`.
+        fn subkey_bound_with(&self, binding: HashAlgorithm, back: HashAlgorithm) -> Vec<u8> {
+            let mut public_key = self.key.to_public_key();
+            let password = pgp::types::Password::empty();
+            let primary = &self.key.primary_key;
+            let secret_subkey = &self.key.secret_subkeys[0].key;
+            let now = pgp::types::Timestamp::now();
+            let mut back_config = pgp::packet::SignatureConfig::v4(pgp::packet::SignatureType::KeyBinding, secret_subkey.algorithm(), back);
+            back_config.hashed_subpackets = vec![
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::SignatureCreationTime(now)).unwrap(),
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::IssuerFingerprint(secret_subkey.fingerprint())).unwrap(),
+            ];
+            let backsig = back_config.sign_primary_key_binding(secret_subkey, secret_subkey.public_key(), &password, primary.public_key()).unwrap();
+            let mut flags = pgp::packet::KeyFlags::default();
+            flags.set_sign(true);
+            let mut config = pgp::packet::SignatureConfig::v4(pgp::packet::SignatureType::SubkeyBinding, primary.algorithm(), binding);
+            config.hashed_subpackets = vec![
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::SignatureCreationTime(now)).unwrap(),
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::KeyFlags(flags)).unwrap(),
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::EmbeddedSignature(Box::new(backsig))).unwrap(),
+            ];
+            config.unhashed_subpackets =
+                vec![pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::IssuerKeyId(primary.legacy_key_id())).unwrap()];
+            let signature = config.sign_subkey_binding(primary, primary.public_key(), &password, &public_key.public_subkeys[0].key).unwrap();
+            public_key.public_subkeys[0].signatures = vec![signature];
+            PgpSerialize::to_bytes(&public_key).unwrap()
         }
 
         /// The same key's public form with the signing subkey's bindings removed.
@@ -959,6 +1143,77 @@ mod tests {
             }
             PgpSerialize::to_bytes(&public_key).unwrap()
         }
+
+        /// The same key with its expiry extended: an older self-signature with a short
+        /// expiry and a newer one with a longer expiry, the way GnuPG leaves a renewed
+        /// key (#15722).
+        fn renewed_public(&self) -> Vec<u8> {
+            let mut public_key = self.key.to_public_key();
+            let id = public_key.details.users[0].id.clone();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
+            let older = self.self_certification(&id, now - 30 * 86_400, 86_400);
+            let newer = self.self_certification(&id, now, 3_650 * 86_400);
+            public_key.details.users[0].signatures = vec![older, newer];
+            PgpSerialize::to_bytes(&public_key).unwrap()
+        }
+
+        /// The same key with a self-signature that has already run out: the key stops
+        /// being good for on the day the self-signature was made plus the time it
+        /// carries, and that day is in the past.
+        fn expired_public(&self) -> Vec<u8> {
+            let mut public_key = self.key.to_public_key();
+            let id = public_key.details.users[0].id.clone();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
+            public_key.details.users[0].signatures = vec![self.self_certification(&id, now - 30 * 86_400, 86_400)];
+            PgpSerialize::to_bytes(&public_key).unwrap()
+        }
+
+        /// A self-signature over the key's user ID, made on a given day and carrying a
+        /// given expiry.
+        fn self_certification(&self, id: &pgp::packet::UserId, created: u32, expiry: u32) -> pgp::packet::Signature {
+            self.self_certification_with(id, created, expiry, HashAlgorithm::Sha256)
+        }
+
+        /// A self-signature like [`Self::self_certification`], made with `hash`.
+        fn self_certification_with(&self, id: &pgp::packet::UserId, created: u32, expiry: u32, hash: HashAlgorithm) -> pgp::packet::Signature {
+            let mut config = pgp::packet::SignatureConfig::v4(pgp::packet::SignatureType::CertPositive, self.key.primary_key.algorithm(), hash);
+            config.hashed_subpackets = vec![
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::SignatureCreationTime(pgp::types::Timestamp::from_secs(created)))
+                    .unwrap(),
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::KeyExpirationTime(pgp::types::Duration::from_secs(expiry))).unwrap(),
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::IssuerFingerprint(self.key.primary_key.fingerprint())).unwrap(),
+            ];
+            config.unhashed_subpackets =
+                vec![pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::IssuerKeyId(self.key.primary_key.legacy_key_id())).unwrap()];
+            config
+                .sign_certification(
+                    &self.key.primary_key,
+                    self.key.primary_key.public_key(),
+                    &pgp::types::Password::empty(),
+                    pgp::types::Tag::UserId,
+                    id,
+                )
+                .unwrap()
+        }
+
+        /// The same key with a revocation on it: the parser puts the revocation
+        /// signatures there and nothing else, so one is enough to say the key was
+        /// revoked (#15722).
+        fn revoked_public(&self) -> Vec<u8> {
+            self.revoked_public_with(HashAlgorithm::Sha256)
+        }
+
+        /// The same key with a revocation made with `hash`.
+        fn revoked_public_with(&self, hash: HashAlgorithm) -> Vec<u8> {
+            let mut public_key = self.key.to_public_key();
+            let config = pgp::packet::SignatureConfig::v4(pgp::packet::SignatureType::KeyRevocation, self.key.primary_key.algorithm(), hash);
+            let revocation = config
+                .sign_key(&self.key.primary_key, &pgp::types::Password::empty(), &self.key.primary_key)
+                .map_err(|error| format!("test revocation: {error}"))
+                .unwrap();
+            public_key.details.revocation_signatures.push(revocation);
+            PgpSerialize::to_bytes(&public_key).unwrap()
+        }
     }
 
     impl OpenPgpSigner for TestPgpSigner {
@@ -966,9 +1221,9 @@ mod tests {
             let mut rng = rand::thread_rng();
             let password = pgp::types::Password::empty();
             let signature = if self.sign_with_subkey {
-                DetachedSignature::sign_binary_data(&mut rng, &self.key.secret_subkeys[0].key, &password, HashAlgorithm::Sha256, manifest)
+                DetachedSignature::sign_binary_data(&mut rng, &self.key.secret_subkeys[0].key, &password, self.hash, manifest)
             } else {
-                DetachedSignature::sign_binary_data(&mut rng, &self.key.primary_key, &password, HashAlgorithm::Sha256, manifest)
+                DetachedSignature::sign_binary_data(&mut rng, &self.key.primary_key, &password, self.hash, manifest)
             }
             .map_err(|error| invalid(format!("test signature: {error}")))?;
             let signature = PgpSerialize::to_bytes(&signature).map_err(|error| invalid(format!("test signature: {error}")))?;
@@ -1011,6 +1266,37 @@ mod tests {
 
     fn unsigned_save(doc: &Document, chain: &ProvenanceChain) -> Vec<u8> {
         crate::write_design_container_with_provenance(doc, crate::DesignCompression::Fast, None, None, None, &save(None, chain, None, None)).unwrap()
+    }
+
+    /// A save over the open limit keeps the history it wrote: the bytes just written are read back
+    /// without that limit, while opening such a file still needs it raised (#18686). A 1 MB limit for
+    /// this thread stands in for the real one.
+    #[test]
+    fn a_chain_written_over_the_open_limit_is_read_back_from_the_save() {
+        let first = signed(&Document::new("Plate"), &TestSigner::new(7), &ProvenanceChain::default());
+        let chain = crate::read_design_provenance_chain(&first).expect("the signed file has a chain");
+        let mut doc = Document::new("Noisy import");
+        doc.add_feature(
+            solidcraft_doc::FeatureKind::Import {
+                file: "noisy.step".into(),
+                step: crate::design::tests::noise(2_600_000).into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
+            None,
+        )
+        .unwrap();
+        crate::limits::test_cap::set(Some(1 << 20));
+        let big = unsigned_save(&doc, &chain);
+        let over = big.len() > crate::limits::max_design_bytes();
+        let opened = crate::read_design_provenance_chain(&big);
+        let kept = crate::written_design_provenance_chain(&big);
+        crate::limits::test_cap::set(None);
+        assert!(over, "{} bytes is not past the limit", big.len());
+        assert!(opened.is_none(), "opening still keeps to the limit");
+        assert_eq!(kept.expect("the save's own chain is read back").records.len(), chain.records.len());
     }
 
     fn report(bytes: &[u8]) -> Option<ProvenanceReport> {
@@ -1174,6 +1460,46 @@ mod tests {
         assert!(reader.provenance_chain().is_none(), "a chain that cannot validate must not be appended to");
     }
 
+    /// A design read from memory with its model gives no model when the container is signed (the
+    /// signature does not cover the cache), and the model when it is not.
+    #[test]
+    fn a_signed_container_read_from_memory_gives_no_model() {
+        let mut doc = Document::new("Plate");
+        doc.add_feature(
+            solidcraft_doc::FeatureKind::Box {
+                corner: solidcraft_doc::point_expr(solidcraft_kernel::api::record::Vec3::ZERO),
+                length: "10".into(),
+                width: "20".into(),
+                height: "5".into(),
+                operation: solidcraft_doc::Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).unwrap();
+        let unsigned = crate::write_design_container_with_cache(&doc, crate::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        assert!(crate::read_design_with_model(&unsigned).unwrap().1.is_some(), "an unsigned design keeps its model");
+        let signer = TestSigner::new(7);
+        let chain = ProvenanceChain::default();
+        let signed = crate::write_design_container_with_provenance(
+            &doc,
+            crate::DesignCompression::Fast,
+            None,
+            Some(&saved),
+            None,
+            &save(Some(SignatureSource::Cose(&signer)), &chain, None, None),
+        )
+        .unwrap();
+        assert!(crate::DesignContainerReader::new(Cursor::new(&signed[..])).unwrap().has_model_cache(), "the signed file keeps the cache");
+        let (read, model) = crate::read_design_with_model(&signed).unwrap();
+        assert!(model.is_none(), "a signed design is evaluated from its timeline");
+        assert_eq!(read.name, "Plate");
+    }
+
     #[test]
     fn a_signed_container_reports_its_provenance_entry_without_reading_it() {
         let path = std::env::temp_dir().join(format!("solidcraft-signed-entry-{}.sc", std::process::id()));
@@ -1183,6 +1509,31 @@ mod tests {
         let unsigned = std::env::temp_dir().join(format!("solidcraft-unsigned-entry-{}.sc", std::process::id()));
         std::fs::write(&unsigned, write_design_container(&Document::new("Plate")).unwrap()).unwrap();
         assert!(!crate::has_design_provenance(&unsigned.to_string_lossy()));
+        let _ = std::fs::remove_file(&unsigned);
+    }
+
+    /// Reading a design for opening gives its document, model, signature presence, provenance
+    /// records and signature check from one reading: a signed file gives no model, its records and
+    /// (when asked) its check, which matches the check of the file on its own.
+    #[test]
+    fn reading_a_design_once_gives_its_model_signature_records_and_check() {
+        let path = std::env::temp_dir().join(format!("solidcraft-read-once-signed-{}.sc", std::process::id()));
+        let bytes = signed(&Document::new("Plate"), &TestSigner::new(7), &ProvenanceChain::default());
+        std::fs::write(&path, &bytes).unwrap();
+        let shown = path.to_string_lossy().into_owned();
+        let file = crate::read_design_file_once(&shown, None::<fn(crate::DesignPreview)>, true).unwrap();
+        assert!(file.signed && file.model.is_none(), "a signed file is evaluated from its timeline");
+        assert_eq!(file.doc.name, "Plate");
+        assert_eq!(file.chain, crate::read_design_provenance_chain(&bytes));
+        assert_eq!(file.report, report(&bytes), "the check is the check of these bytes");
+        assert!(file.report.is_some());
+        let quiet = crate::read_design_file_once(&shown, None::<fn(crate::DesignPreview)>, false).unwrap();
+        assert!(quiet.signed && quiet.report.is_none(), "no check unless asked");
+        let _ = std::fs::remove_file(&path);
+        let unsigned = std::env::temp_dir().join(format!("solidcraft-read-once-unsigned-{}.sc", std::process::id()));
+        std::fs::write(&unsigned, write_design_container(&Document::new("Plate")).unwrap()).unwrap();
+        let file = crate::read_design_file_once(&unsigned.to_string_lossy(), None::<fn(crate::DesignPreview)>, true).unwrap();
+        assert!(!file.signed && file.chain.is_none() && file.report.is_none());
         let _ = std::fs::remove_file(&unsigned);
     }
 
@@ -1250,6 +1601,189 @@ mod tests {
         assert_eq!(read_design(&tampered).unwrap().name, "Plate");
     }
 
+    /// #15722: a signature made by a key that was revoked is not a valid signature. The
+    /// revocation used to be ignored, and the record was reported as valid.
+    #[test]
+    fn a_revoked_signing_key_is_not_valid() {
+        let signer = TestPgpSigner::new(31);
+        let bytes = signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default());
+        let entries = read_entries(&bytes);
+        let mut envelope = envelope(entries.get(ENTRY).unwrap());
+        let mut wire: OpenPgpWire = decode(&envelope.records[0]).unwrap();
+        wire.key = signer.revoked_public().into();
+        let mut encoded = Vec::new();
+        ciborium::ser::into_writer(&wire, &mut encoded).unwrap();
+        *envelope.records.last_mut().unwrap() = serde_bytes::ByteBuf::from(encoded);
+        let revoked = replace_entry(&bytes, ENTRY, &encode(&envelope));
+        let report = self::report(&revoked).unwrap();
+        assert!(matches!(&report.status, ProvenanceStatus::Invalid(reason) if reason.contains("revoked")), "{:?}", report.status);
+        assert_eq!(read_design(&revoked).unwrap().name, "Plate");
+    }
+
+    /// #15722: extending the expiry of a key adds a newer self-signature and leaves the
+    /// older, shorter one in the key. The most recent self-signature is the one that says
+    /// how long the key is good for, so a renewed key is not reported as expired.
+    #[test]
+    fn a_renewed_key_is_not_expired() {
+        let signer = TestPgpSigner::new(32);
+        let bytes = signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default());
+        let entries = read_entries(&bytes);
+        let mut envelope = envelope(entries.get(ENTRY).unwrap());
+        let mut wire: OpenPgpWire = decode(&envelope.records[0]).unwrap();
+        wire.key = signer.renewed_public().into();
+        let mut encoded = Vec::new();
+        ciborium::ser::into_writer(&wire, &mut encoded).unwrap();
+        *envelope.records.last_mut().unwrap() = serde_bytes::ByteBuf::from(encoded);
+        let renewed = replace_entry(&bytes, ENTRY, &encode(&envelope));
+        let report = self::report(&renewed).unwrap();
+        assert!(matches!(report.status, ProvenanceStatus::Valid), "{:?}", report.status);
+        assert_eq!(read_design(&renewed).unwrap().name, "Plate");
+    }
+
+    /// #15722: a key whose only self-signature has already run out is still reported
+    /// as expired: the newest self-signature counts, and here it says the key is past
+    /// its expiry.
+    #[test]
+    fn an_expired_key_is_still_expired() {
+        let signer = TestPgpSigner::new(33);
+        let bytes = signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default());
+        let entries = read_entries(&bytes);
+        let mut envelope = envelope(entries.get(ENTRY).unwrap());
+        let mut wire: OpenPgpWire = decode(&envelope.records[0]).unwrap();
+        wire.key = signer.expired_public().into();
+        let mut encoded = Vec::new();
+        ciborium::ser::into_writer(&wire, &mut encoded).unwrap();
+        *envelope.records.last_mut().unwrap() = serde_bytes::ByteBuf::from(encoded);
+        let expired = replace_entry(&bytes, ENTRY, &encode(&envelope));
+        let report = self::report(&expired).unwrap();
+        assert!(matches!(&report.status, ProvenanceStatus::Invalid(reason) if reason.contains("expired")), "{:?}", report.status);
+        assert_eq!(read_design(&expired).unwrap().name, "Plate");
+    }
+
+    /// A signed design with its OpenPGP record changed by `change`.
+    fn with_record(bytes: &[u8], change: impl FnOnce(&mut OpenPgpWire)) -> Vec<u8> {
+        let entries = read_entries(bytes);
+        let mut envelope = envelope(entries.get(ENTRY).unwrap());
+        let mut wire: OpenPgpWire = decode(&envelope.records[0]).unwrap();
+        change(&mut wire);
+        let mut encoded = Vec::new();
+        ciborium::ser::into_writer(&wire, &mut encoded).unwrap();
+        *envelope.records.last_mut().unwrap() = serde_bytes::ByteBuf::from(encoded);
+        replace_entry(bytes, ENTRY, &encode(&envelope))
+    }
+
+    /// A signed design with the record's embedded key replaced by `key`.
+    fn with_key(bytes: &[u8], key: Vec<u8>) -> Vec<u8> {
+        with_record(bytes, |wire| wire.key = key.into())
+    }
+
+    /// The hashes RFC 9580 section 9.5 says a signature must not depend on, and the name the
+    /// reason gives for each.
+    const WEAK_HASHES: [(HashAlgorithm, &str); 3] =
+        [(HashAlgorithm::Md5, "MD5"), (HashAlgorithm::Sha1, "SHA-1"), (HashAlgorithm::Ripemd160, "RIPEMD-160")];
+
+    fn assert_refused(bytes: &[u8], name: &str) {
+        let report = self::report(bytes).unwrap();
+        assert!(matches!(&report.status, ProvenanceStatus::Invalid(reason) if reason.contains(name)), "{name}: {:?}", report.status);
+        assert_eq!(read_design(bytes).unwrap().name, "Plate", "{name}: the design still opens");
+    }
+
+    /// RFC 9580 section 9.5: a signature over the design that depends on MD5, SHA-1 or
+    /// RIPEMD-160 is not valid. rPGP verifies these hashes with an RSA key, so such a
+    /// design used to be reported as validly signed. A save reads its own record back, so
+    /// signing with such a hash is refused when the design is saved.
+    #[test]
+    fn a_signature_made_with_a_weak_hash_is_not_valid() {
+        let mut signer = TestPgpSigner::rsa(41, false);
+        let bytes = signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default());
+        for (hash, name) in WEAK_HASHES {
+            signer.hash = hash;
+            let weak = with_record(&bytes, |wire| wire.signature = signer.sign(&wire.manifest).unwrap().signature.into());
+            assert_refused(&weak, name);
+            let save = crate::write_design_container_with_provenance(
+                &Document::new("Plate"),
+                crate::DesignCompression::Fast,
+                None,
+                None,
+                None,
+                &save(Some(SignatureSource::OpenPgp(&signer)), &ProvenanceChain::default(), None, None),
+            );
+            assert!(save.as_ref().is_err_and(|error| error.to_string().contains(name)), "{name}: {:?}", save.map(|_| ()));
+        }
+    }
+
+    /// The SHA-2 and SHA-3 hashes still verify, with an RSA key as with an Ed25519 one.
+    #[test]
+    fn a_signature_made_with_sha2_or_sha3_is_valid() {
+        let mut signer = TestPgpSigner::rsa(42, false);
+        let strong = [
+            HashAlgorithm::Sha224,
+            HashAlgorithm::Sha256,
+            HashAlgorithm::Sha384,
+            HashAlgorithm::Sha512,
+            HashAlgorithm::Sha3_256,
+            HashAlgorithm::Sha3_512,
+        ];
+        for hash in strong {
+            signer.hash = hash;
+            let report = report(&signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default())).unwrap();
+            assert_eq!(report.status, ProvenanceStatus::Valid, "{hash:?}");
+        }
+    }
+
+    /// The key's self-signature decides that the key is the one its user ID names; one that
+    /// depends on a weak hash makes the key's own paperwork unverifiable (RFC 9580 section 9.5).
+    #[test]
+    fn a_key_self_signed_with_a_weak_hash_is_not_valid() {
+        let signer = TestPgpSigner::rsa(43, false);
+        let bytes = signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default());
+        assert_eq!(report(&with_key(&bytes, signer.self_signed_with(HashAlgorithm::Sha256))).unwrap().status, ProvenanceStatus::Valid);
+        for (hash, name) in WEAK_HASHES {
+            assert_refused(&with_key(&bytes, signer.self_signed_with(hash)), name);
+        }
+    }
+
+    /// A signing subkey's binding and its back-signature decide which key signed; either one
+    /// made with a weak hash leaves the subkey unbound (RFC 9580 section 9.5).
+    #[test]
+    fn a_subkey_bound_with_a_weak_hash_is_not_valid() {
+        let signer = TestPgpSigner::rsa(44, true);
+        let bytes = signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default());
+        let strong = HashAlgorithm::Sha256;
+        assert_eq!(report(&with_key(&bytes, signer.subkey_bound_with(strong, strong))).unwrap().status, ProvenanceStatus::Valid);
+        for (hash, name) in WEAK_HASHES {
+            assert_refused(&with_key(&bytes, signer.subkey_bound_with(hash, strong)), name);
+            assert_refused(&with_key(&bytes, signer.subkey_bound_with(strong, hash)), name);
+        }
+    }
+
+    /// A revocation counts whatever hash it was made with: a weak hash in a revocation must
+    /// not make a revoked key look good.
+    #[test]
+    fn a_revocation_made_with_a_weak_hash_still_revokes() {
+        let signer = TestPgpSigner::rsa(45, false);
+        let bytes = signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default());
+        for (hash, _) in WEAK_HASHES {
+            assert_refused(&with_key(&bytes, signer.revoked_public_with(hash)), "revoked");
+        }
+    }
+
+    /// #15722: a key stops being good for on the day its self-signature was made plus the
+    /// time that self-signature carries.
+    #[test]
+    fn a_key_expires_on_the_day_it_was_signed_plus_its_time() {
+        assert_eq!(expiry_of(Some(1_000), Some(pgp::types::Duration::from_secs(86_400))), Some(87_400));
+        assert_eq!(expiry_of(Some(1_000), None), None, "a key with no expiry never expires");
+        assert_eq!(expiry_of(None, Some(pgp::types::Duration::from_secs(1))), None, "a key with no creation day has no expiry");
+    }
+
+    /// The day a time is, the way the message about an expired key says it.
+    #[test]
+    fn a_day_is_written_as_year_month_day() {
+        let (year, month, day, _, _, _) = crate::civil(0);
+        assert_eq!(format!("{year:04}-{month:02}-{day:02}"), "1970-01-01");
+    }
+
     #[test]
     fn a_tampered_openpgp_manifest_is_invalid() {
         let bytes = signed_pgp(&Document::new("Plate"), &TestPgpSigner::new(11), &ProvenanceChain::default());
@@ -1289,7 +1823,7 @@ mod tests {
         let id = drawing.allocate_id(&mut ids).unwrap();
         drawing.sources.push(Source { id, path: None });
         doc.drawings.push(std::sync::Arc::new(drawing));
-        doc.plugin_data.insert("demo/state.bin".into(), solidcraft_doc::canvas::base64_encode(b"state"));
+        doc.plugin_data.insert("demo/state.bin".into(), b"state".into());
         let bytes = signed(&doc, &TestSigner::new(7), &ProvenanceChain::default());
         assert_eq!(report(&bytes).unwrap().status, ProvenanceStatus::Valid);
         let entries = read_entries(&bytes);

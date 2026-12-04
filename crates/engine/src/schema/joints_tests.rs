@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::joints::JointKind;
 
 use super::{
@@ -17,11 +18,44 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<EditJointParams>(),
-        &["a", "angle", "b", "flip", "joint", "name", "offset", "offset_x", "offset_y", "quiet", "suppressed", "type"],
+        &[
+            "a",
+            "a_alignment",
+            "angle",
+            "b",
+            "b_alignment",
+            "flip",
+            "joint",
+            "keep_in_place",
+            "name",
+            "offset",
+            "offset_x",
+            "offset_y",
+            "quiet",
+            "suppressed",
+            "translate_world",
+            "type",
+        ],
     );
     assert_keys(
         input_schema_for::<CreateJointParams>(),
-        &["a", "angle", "b", "flip", "limits", "name", "offset", "offset_x", "offset_y", "quiet", "type", "value", "values"],
+        &[
+            "a",
+            "a_alignment",
+            "angle",
+            "b",
+            "b_alignment",
+            "flip",
+            "limits",
+            "name",
+            "offset",
+            "offset_x",
+            "offset_y",
+            "quiet",
+            "type",
+            "value",
+            "values",
+        ],
     );
     assert_keys(input_schema_for::<EditConstraintParams>(), &["angle", "constraint", "flip", "name", "offset", "quiet", "suppressed", "type"]);
     assert_keys(input_schema_for::<CreateConstraintParams>(), &["a", "angle", "b", "flip", "name", "offset", "quiet", "type"]);
@@ -29,20 +63,196 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DriveJointParams>(), &["continuous", "index", "joint", "quiet", "stop_at_budget", "value", "values"]);
     assert_keys(input_schema_for::<JointLimitsParams>(), &["index", "joint", "max", "min", "quiet"]);
     assert_keys(input_schema_for::<DeleteJointParams>(), &["joint", "link", "origin", "quiet"]);
-    assert_keys(input_schema_for::<ListJointsParams>(), &["quiet"]);
-    assert_keys(input_schema_for::<InspectJointParams>(), &["joint"]);
-    assert_keys(input_schema_for::<SolveJointsParams>(), &["quiet"]);
+    assert_keys(
+        input_schema_for::<ListJointsParams>(),
+        &["dof_free_only", "exclude_rigid", "exclude_rigid_groups", "kinds", "moving_only", "occurrences", "quiet", "summary"],
+    );
+    assert_keys(input_schema_for::<InspectJointParams>(), &["exclude_rigid", "exclude_rigid_groups", "joint", "kinds", "moving_only", "occurrences"]);
+    assert_keys(input_schema_for::<SolveJointsParams>(), &["dof_free_only", "quiet"]);
     assert_keys(
         input_schema_for::<MakeJointOriginParams>(),
-        &["axis", "body", "circle", "corner", "edge", "end", "face", "frame", "name", "occurrence", "on", "path", "plane", "point", "x", "z"],
+        &[
+            "axis",
+            "body",
+            "circle",
+            "corner",
+            "curve",
+            "edge",
+            "end",
+            "export_frame",
+            "face",
+            "faces",
+            "frame",
+            "name",
+            "occurrence",
+            "on",
+            "path",
+            "plane",
+            "point",
+            "sketch",
+            "snap",
+            "x",
+            "z",
+        ],
     );
     assert_keys(input_schema_for::<RigidGroupParams>(), &["occurrences"]);
-    assert_keys(input_schema_for::<ReachParams>(), &["at", "axis", "continuous", "joints", "occurrence", "point", "quiet", "z"]);
+    assert_keys(input_schema_for::<ReachParams>(), &["at", "axis", "continuous", "from", "joints", "occurrence", "path", "point", "quiet", "z"]);
     assert_keys(input_schema_for::<MotionLinkParams>(), &["a", "b", "ia", "ib", "link", "offset", "quiet", "ratio"]);
     assert_keys(input_schema_for::<GearParams>(), &["a", "b", "internal", "link", "quiet", "ra", "rb", "reverse"]);
     assert_keys(input_schema_for::<RackPinionParams>(), &["a", "b", "link", "quiet", "radius", "reverse"]);
     assert_keys(input_schema_for::<ScrewParams>(), &["a", "b", "joint", "link", "pitch", "quiet", "reverse"]);
     assert_keys(input_schema_for::<CamParams>(), &["a", "b", "flip", "follower", "link", "profile", "quiet", "radius", "tip"]);
+}
+
+#[test]
+fn center_rule_wall_pairs_have_two_world_points_in_both_schemas() {
+    let named = serde_json::to_value(input_schema_for::<MakeJointOriginParams>()).unwrap();
+    let constraint = serde_json::to_value(input_schema_for::<CreateConstraintParams>()).unwrap();
+    for (faces, valid) in [
+        (json!([[1, 2, 3], {"x": 4, "y": 5, "z": 6}]), true),
+        (json!([[1, 2, 3]]), false),
+        (json!([[1, 2, 3], [4, 5, 6], [7, 8, 9]]), false),
+        (json!([[1, 2, 3], "F1:+x"]), false),
+        (json!(null), false),
+    ] {
+        let origin = json!({"occurrence": "Slot:1", "faces": faces});
+        let center = json!({"type": "center", "a": origin, "b": {"plane": "YZ"}});
+        assert_eq!(conforms(&named, &named, &origin), valid, "{origin}");
+        assert_eq!(conforms(&constraint, &constraint, &center), valid, "{center}");
+        assert_eq!(serde_json::from_value::<MakeJointOriginParams>(origin).is_ok(), valid);
+        assert_eq!(serde_json::from_value::<CreateConstraintParams>(center).is_ok(), valid);
+    }
+}
+
+#[test]
+fn between_faces_schema_treats_null_axes_as_omitted() {
+    let named = serde_json::to_value(input_schema_for::<MakeJointOriginParams>()).unwrap();
+    let joint = serde_json::to_value(input_schema_for::<CreateJointParams>()).unwrap();
+    let constraint = serde_json::to_value(input_schema_for::<CreateConstraintParams>()).unwrap();
+    let faces = json!([[1, 2, 3], [4, 5, 6]]);
+    for (axes, valid) in [
+        (json!({"x": null}), true),
+        (json!({"z": null}), true),
+        (json!({"x": null, "z": null}), true),
+        (json!({"x": [1, 0, 0]}), false),
+        (json!({"z": [0, 0, 1]}), false),
+        (json!({"face": [1, 2, 3]}), false),
+    ] {
+        let mut origin = json!({"occurrence": "Slot:1", "faces": faces});
+        origin.as_object_mut().unwrap().extend(axes.as_object().unwrap().clone());
+        let paired = |kind| json!({"type": kind, "a": origin, "b": {"plane": "YZ"}});
+        let planar = paired("planar");
+        let center = paired("center");
+        assert_eq!(conforms(&named, &named, &origin), valid, "{origin}");
+        assert_eq!(conforms(&joint, &joint, &planar), valid, "{planar}");
+        assert_eq!(conforms(&constraint, &constraint, &center), valid, "{center}");
+        assert_eq!(serde_json::from_value::<MakeJointOriginParams>(origin).is_ok(), valid);
+        assert_eq!(serde_json::from_value::<CreateJointParams>(planar).is_ok(), valid);
+        assert_eq!(serde_json::from_value::<CreateConstraintParams>(center).is_ok(), valid);
+    }
+}
+
+#[test]
+fn between_faces_snap_schema_and_contract() {
+    let named = serde_json::to_value(input_schema_for::<MakeJointOriginParams>()).unwrap();
+    let joint = serde_json::to_value(input_schema_for::<CreateJointParams>()).unwrap();
+    let edit = serde_json::to_value(input_schema_for::<EditJointParams>()).unwrap();
+    let constraint = serde_json::to_value(input_schema_for::<CreateConstraintParams>()).unwrap();
+    let faces = json!([[1, 2, 3], [4, 5, 6]]);
+    for (snap, valid) in [
+        (json!(null), true),
+        (json!({"circle": [2, 3, 4]}), true),
+        (json!({"face": [2, 3, 4]}), true),
+        (json!({"point": [2, 3, 4]}), true),
+        (json!({"sketch": "Sk1", "point": "c1.center"}), true),
+        (json!("HoleCenter"), true),
+        (json!(""), false),
+        (json!(42), false),
+        (json!({"faces": [[1, 2, 3], [4, 5, 6]]}), false),
+        (json!({"snap": {"point": [1, 2, 3]}}), false),
+    ] {
+        let origin = json!({"occurrence": "Slot:1", "faces": faces, "snap": snap});
+        let create = json!({"type": "revolute", "a": origin, "b": {"plane": "YZ"}});
+        let edit_p = json!({"joint": 1, "a": origin});
+        let center = json!({"type": "center", "a": origin, "b": {"plane": "YZ"}});
+        assert_eq!(conforms(&named, &named, &origin), valid, "{origin}");
+        assert_eq!(conforms(&joint, &joint, &create), valid, "{create}");
+        assert_eq!(conforms(&edit, &edit, &edit_p), valid, "{edit_p}");
+        assert_eq!(conforms(&constraint, &constraint, &center), valid, "{center}");
+        assert_eq!(serde_json::from_value::<MakeJointOriginParams>(origin).is_ok(), valid);
+        assert_eq!(serde_json::from_value::<CreateJointParams>(create).is_ok(), valid);
+        assert_eq!(serde_json::from_value::<EditJointParams>(edit_p).is_ok(), valid);
+        assert_eq!(serde_json::from_value::<CreateConstraintParams>(center).is_ok(), valid);
+    }
+    // `snap` without `faces` is refused (except null, treated as omitted).
+    let no_faces = json!({"occurrence": "Slot:1", "face": [1, 2, 3], "snap": {"point": [1, 2, 3]}});
+    assert!(!conforms(&named, &named, &no_faces));
+    assert!(serde_json::from_value::<MakeJointOriginParams>(no_faces.clone()).is_err());
+    assert!(serde_json::from_value::<CreateJointParams>(json!({"type": "rigid", "a": no_faces, "b": {"plane": "XY"}})).is_err());
+    assert!(serde_json::from_value::<EditJointParams>(json!({"joint": 1, "a": no_faces})).is_err());
+    let null_snap = json!({"occurrence": "Slot:1", "face": [1, 2, 3], "snap": null});
+    assert!(conforms(&named, &named, &null_snap));
+    assert!(serde_json::from_value::<MakeJointOriginParams>(null_snap).is_ok());
+}
+
+#[test]
+fn secondary_construction_axis_x_is_in_the_origin_contract() {
+    let p = json!({"occurrence": 0, "plane": "XY", "x": {"reference": {"type": "construction", "feature": 17}}});
+    assert!(serde_json::from_value::<MakeJointOriginParams>(p.clone()).is_ok());
+    let schema = serde_json::to_value(input_schema_for::<MakeJointOriginParams>()).unwrap();
+    assert!(conforms(&schema, &schema, &p));
+    for x in [
+        json!({"reference": {"type": "construction", "feature": 0}}),
+        json!({"reference": {"type": "construction", "feature": 17}, "face": "F1"}),
+        json!({"reference": {"type": "construction", "feature": 17, "extra": true}}),
+    ] {
+        let bad = json!({"occurrence": 0, "plane": "XY", "x": x});
+        assert!(serde_json::from_value::<MakeJointOriginParams>(bad.clone()).is_err());
+        assert!(!conforms(&schema, &schema, &bad));
+    }
+}
+
+#[test]
+fn secondary_alignment_edit_contract_distinguishes_omission_reference_and_clear() {
+    let omitted: EditJointParams = serde_json::from_value(json!({"joint":1})).unwrap();
+    assert!(omitted.a_alignment.is_none());
+    for value in [Value::Null, json!({"face":"F1:+x","reverse":true}), json!({"reference":{"type":"construction","feature":17},"occurrence":2})] {
+        let wire = json!({"joint":1,"a_alignment":value});
+        let parsed: EditJointParams = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(parsed.a_alignment.unwrap().0, value);
+        let schema = serde_json::to_value(input_schema_for::<EditJointParams>()).unwrap();
+        assert!(conforms(&schema, &schema, &wire), "{wire}");
+    }
+    for value in [
+        json!({"reference":{"type":"construction","feature":0}}),
+        json!({"face":"F1","reference":{"type":"origin_axis","axis":"X"}}),
+        json!({"face":"F1","reverse":1}),
+    ] {
+        let wire = json!({"joint":1,"a_alignment":value});
+        assert!(serde_json::from_value::<EditJointParams>(wire.clone()).is_err());
+        let schema = serde_json::to_value(input_schema_for::<EditJointParams>()).unwrap();
+        assert!(!conforms(&schema, &schema, &wire), "{wire}");
+    }
+}
+
+#[test]
+fn secondary_construction_axis_contract_refuses_unsupported_primaries() {
+    let schema = serde_json::to_value(input_schema_for::<MakeJointOriginParams>()).unwrap();
+    let x = json!({"reference": {"type": "construction", "feature": 17}});
+    for mut p in [json!({"frame": {"origin": [0, 0, 0], "z": [0, 0, 1]}}), json!({"edge": [1, 2, 3], "z": [0, 0, 1]}), json!({"edge": [1, 2, 3]})] {
+        p["occurrence"] = json!(0);
+        p["x"] = x.clone();
+        assert!(serde_json::from_value::<MakeJointOriginParams>(p.clone()).is_err(), "{p}");
+        assert!(!conforms(&schema, &schema, &p), "{p}");
+        assert!(serde_json::from_value::<CreateJointParams>(json!({"type": "rigid", "a": p, "b": {"occurrence": 2, "plane": "XY"}})).is_err());
+        assert!(serde_json::from_value::<EditJointParams>(json!({"joint": 1, "a": p})).is_err());
+    }
+    let p = json!({"occurrence": 0, "point": [0, 0, 0],
+        "x": {"x": 1, "y": 0, "z": 0, "reference": {"type": "construction", "feature": 17}}});
+    assert!(serde_json::from_value::<MakeJointOriginParams>(p.clone()).is_err());
+    assert!(!conforms(&schema, &schema, &p));
+    assert!(serde_json::from_value::<CreateJointParams>(json!({"type": "rigid", "a": p, "b": {"occurrence": 2, "plane": "XY"}})).is_err());
+    assert!(serde_json::from_value::<EditJointParams>(json!({"joint": 1, "a": p})).is_err());
 }
 
 #[test]
@@ -198,6 +408,9 @@ fn strict_keeps_todays_errors() {
         ("joint.reach", json!({"occurrence": 0, "point": [0, 0, 0], "joints": null})),
         ("joint.reach", json!({"occurrence": 0, "point": [0, 0, 0], "joints": [true]})),
         ("joint.reach", json!({"occurrence": 0, "point": [0, 0, 0], "joints": vec![1; 1001]})),
+        ("joint.reach", json!({"occurrence": 0, "point": [0, 0, 0], "from": null})),
+        ("joint.reach", json!({"occurrence": 0, "point": [0, 0, 0], "from": {"joint": 1, "values": [0]}})),
+        ("joint.reach", json!({"occurrence": 0, "point": [0, 0, 0], "from": vec![json!({"joint": 1, "values": [0]}); 1001]})),
         // joint.motion_link, joint.gear, joint.rack_pinion, joint.screw and joint.cam
         ("joint.motion_link", json!({})),
         ("joint.motion_link", json!({"a": true, "b": 1, "ratio": 1})),
@@ -527,7 +740,14 @@ fn the_schemas_take_what_the_handlers_read() {
     );
     takes(
         input_schema_for::<InspectJointParams>(),
-        &[(json!({}), true), (json!({"joint": "J"}), true), (json!({"joint": 4}), true), (json!({"joint": true}), false)],
+        &[
+            (json!({}), true),
+            (json!({"joint": "J"}), true),
+            (json!({"joint": 4}), true),
+            (json!({"joint": true}), false),
+            (json!({"exclude_rigid_groups": true, "kinds": ["ball"]}), true),
+            (json!({"moving_only": "yes"}), false),
+        ],
     );
     takes(
         input_schema_for::<CreateConstraintParams>(),
@@ -553,8 +773,24 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"constraint": "Mate1", "joint": "Mate1"}), false),
         ],
     );
-    takes(input_schema_for::<ListJointsParams>(), &[(json!({}), true), (json!({"quiet": false}), true), (json!({"quiet": 1}), false)]);
-    takes(input_schema_for::<SolveJointsParams>(), &[(json!({}), true), (json!({"quiet": false}), true), (json!({"quiet": 1}), false)]);
+    takes(
+        input_schema_for::<ListJointsParams>(),
+        &[
+            (json!({}), true),
+            (json!({"quiet": false}), true),
+            (json!({"quiet": 1}), false),
+            (json!({"kinds": ["revolute", "slider"], "exclude_rigid": true, "moving_only": false, "summary": true}), true),
+            (json!({"occurrences": ["Arm", 4], "exclude_rigid_groups": true, "dof_free_only": true}), true),
+            (json!({"kinds": "revolute"}), false),
+            (json!({"kinds": [3]}), false),
+            (json!({"occurrences": [true]}), false),
+            (json!({"exclude_rigid": 1}), false),
+        ],
+    );
+    takes(
+        input_schema_for::<SolveJointsParams>(),
+        &[(json!({}), true), (json!({"quiet": false}), true), (json!({"quiet": 1}), false), (json!({"dof_free_only": true}), true)],
+    );
 }
 
 fn matches(schema: schemars::Schema, id: &str, reply: &Value) {
@@ -634,6 +870,16 @@ fn replies_match_the_output_schema() {
     let quiet = run("joint.list", json!({"quiet": true}));
     matches(output_schema_for::<ListJointsResult>(), "joint.list", &quiet);
     assert!(quiet.get("dof").is_none(), "{quiet}");
+    // Filtered and summarised, the reply still matches, and says what it left out.
+    let filtered = run("joint.list", json!({"exclude_rigid": true, "summary": true, "dof_free_only": true, "kinds": ["slider", "revolute"]}));
+    matches(output_schema_for::<ListJointsResult>(), "joint.list", &filtered);
+    assert!(filtered["omitted"]["joints"].as_u64().is_some_and(|n| n > 0) && filtered["summary"]["joints"] == 4, "{filtered}");
+    let narrowed = run("joint.list", json!({"occurrences": ["LeafC"], "moving_only": true, "exclude_rigid_groups": true}));
+    matches(output_schema_for::<ListJointsResult>(), "joint.list", &narrowed);
+    let solved = run("joint.solve", json!({"dof_free_only": true}));
+    matches(output_schema_for::<SolveResult>(), "joint.solve", &solved);
+    let inspected = run("joint.inspect", json!({"moving_only": true}));
+    matches(output_schema_for::<InspectJointResult>(), "joint.inspect", &inspected);
 
     for p in [json!({}), json!({"joint": "Slide"}), json!({"joint": null}), json!({"joint": made["joint"]})] {
         let inspected = run("joint.inspect", p);
@@ -1356,6 +1602,7 @@ fn the_remaining_schemas_take_what_the_handlers_read() {
             (json!({"circle": [1, 2, 3], "z": [0, 0, 1], "x": null}), true),
             (json!({"edge": [1, 2, 3], "on": [0, 0, 0], "corner": {"x": 1, "y": 2, "z": 3}, "z": [1, 0, 0]}), true),
             (json!({"point": [1, 2, 3], "z": [0, 0, 1], "x": [1, 0, 0]}), true),
+            (json!({"face": [1, 2, 3], "export_frame": true}), true),
             (json!({"frame": {"origin": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]}}), true),
             (json!({"plane": "XY"}), true),
             (json!({"plane": "o:2/origin/XY"}), true),
@@ -1374,6 +1621,7 @@ fn the_remaining_schemas_take_what_the_handlers_read() {
             (json!({"face": [1, 2, 3], "path": null}), true),
             (json!({"face": [1, 2, 3], "path": []}), false),
             (json!({"face": [1, 2, 3], "path": (0..65).collect::<Vec<u64>>()}), false),
+            (json!({"face": [1, 2, 3], "export_frame": "yes"}), false),
         ],
     );
     takes(
@@ -1474,8 +1722,15 @@ fn the_remaining_schemas_take_what_the_handlers_read() {
     let screw = input_schema_for::<ScrewParams>();
     assert_eq!(screw.as_value()["anyOf"], json!([{"required": ["joint"]}, {"required": ["a", "b"]}]));
     assert_eq!(input_schema_for::<ReachParams>().as_value()["dependentRequired"], json!({"axis": ["z"]}));
-    // face, circle, edge, point, plane, axis and frame: the forms the handler reads.
-    assert_eq!(input_schema_for::<MakeJointOriginParams>().as_value()["anyOf"].as_array().map(Vec::len), Some(7));
+    // The eight existing origin forms and the new pair of distinct parallel faces.
+    assert_eq!(
+        input_schema_for::<MakeJointOriginParams>().as_value()["anyOf"],
+        json!([
+            {"required": ["face"]}, {"required": ["circle"]}, {"required": ["edge"]},
+            {"required": ["point"]}, {"required": ["sketch"]}, {"required": ["plane"]},
+            {"required": ["axis"]}, {"required": ["frame"]}, {"required": ["faces"]}
+        ])
+    );
 }
 
 /// A design with the pieces the couplings join, and a tray with a hole for the joint origins by
@@ -1734,4 +1989,51 @@ fn strict_refuses_wrong_types_the_handlers_ignore_in_the_rest() {
     let cam = json!({"a": "Cam", "b": "Tappet", "profile": {"sketch": "CamSketch"}, "follower": 5});
     let works = |level| cam_rig(level).execute("joint.cam", &cam).is_ok();
     assert!(works(ParamCheck::Off) && !works(ParamCheck::Strict), "{cam}");
+}
+
+/// A conflict reply carries the loop behind it (kind, message, joints, occurrences), declared by
+/// the output types of joint.solve and joint.inspect.
+#[test]
+fn a_conflict_with_its_loop_matches_the_output_schemas() {
+    let mut s = Session::default();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    for (name, x) in [("A", 0), ("B", 20), ("C", 40)] {
+        run("component.activate", json!({"component": "root"}));
+        let made = run("component.create", json!({"name": name, "grounded": false}));
+        run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+        if name == "A" {
+            run("occurrence.ground", json!({"occurrence": made["occurrence"], "grounded": true}));
+        }
+    }
+    run("component.activate", json!({"component": "root"}));
+    run("joint.as_built", json!({"type": "rigid", "a": "A", "b": "B", "name": "AB"}));
+    run("joint.as_built", json!({"type": "rigid", "a": "B", "b": "C", "name": "BC"}));
+    let none = run("joint.solve", json!({}));
+    matches(output_schema_for::<SolveResult>(), "joint.solve", &none);
+    assert_eq!(none["conflicts"], json!([]), "{none}");
+    run(
+        "joint.create",
+        json!({"type": "rigid", "a": {"occurrence": "A", "point": [0, 0, 0]}, "b": {"occurrence": "C", "point": [40, 0, 0]}, "name": "CA"}),
+    );
+    let solved = run("joint.solve", json!({}));
+    matches(output_schema_for::<SolveResult>(), "joint.solve", &solved);
+    assert!(solved["conflicts"][0]["joints"].as_array().is_some_and(|j| j.len() == 3), "{solved}");
+    let listed = run("joint.list", json!({}));
+    matches(output_schema_for::<ListJointsResult>(), "joint.list", &listed);
+    let inspected = run("joint.inspect", json!({}));
+    matches(output_schema_for::<InspectJointResult>(), "joint.inspect", &inspected);
+    assert!(inspected["joints"].as_array().is_some_and(|j| j.iter().any(|j| j.get("conflict_details").is_some())), "{inspected}");
+}
+
+#[test]
+fn joint_edit_keep_in_place_schema_and_contract() {
+    let schema = serde_json::to_value(input_schema_for::<EditJointParams>()).unwrap();
+    for valid in [json!({"joint": 1}), json!({"joint": 1, "keep_in_place": false}), json!({"joint": 1, "keep_in_place": true})] {
+        assert!(conforms(&schema, &schema, &valid), "{valid}");
+        assert!(serde_json::from_value::<EditJointParams>(valid).is_ok());
+    }
+    for invalid in [json!({"joint": 1, "keep_in_place": null}), json!({"joint": 1, "keep_in_place": "true"})] {
+        assert!(!conforms(&schema, &schema, &invalid), "{invalid}");
+        assert!(serde_json::from_value::<EditJointParams>(invalid).is_err());
+    }
 }

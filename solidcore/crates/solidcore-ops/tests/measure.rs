@@ -10,8 +10,9 @@ use solidcore_ops::surface::ruled;
 use solidcore_ops::sweep::{planar_faces, Curve as SweepCurve};
 use solidcore_ops::{
     make_box, make_cylinder, make_sphere, make_torus, Body, Error, Order, PointClass,
+    EDGE_POINTS_MAX,
 };
-use solidcore_record::brep::{Brep, Curve};
+use solidcore_record::brep::{Brep, Curve, Surface};
 
 fn all_fixes() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
@@ -19,6 +20,63 @@ fn all_fixes() {
 
 fn near(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol * b.abs().max(1.0)
+}
+
+/// #25627 (stress corpus S3569): the cylinder r 20 x 60, its top rim rounded 2, a notch r 2.4
+/// cut down through the round, and an unequal chamfer (4 by 2) on the notch's edge, as
+/// SolidCraft 0.54.0 builds it (its exact B-rep, exported with `export-snapshot --record`).
+/// A translation changes no volume, area or inertia about the centroid, and moves the
+/// centroid by itself, so the body measures the same wherever it is moved: at 0, 1000, 5000
+/// and 10000 along x, to the integration's accuracy. Moved 10000, the mass properties
+/// failed with a bare status 1001. By hand, the volume lies between 74428.2 and 75292.8: the
+/// cylinder pi 20^2 60 = 75398.224, less the rim round's ring r^2 (1 - pi/4) 2 pi (20 -
+/// r (10 - 3 pi) / (3 (4 - pi))) = 105.461 (Pappus), less at most the notch pi 2.4^2 20 =
+/// 361.911 and the chamfer's 2 x 4 triangle all round, 4 2 pi 20 = 502.655.
+#[test]
+fn a_notched_rim_chamfered_body_measures_the_same_moved_far_from_the_origin() {
+    use std::io::Read as _;
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/issue_25627_notched_rim_chamfer.record.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let record: Brep = serde_json::from_str(&text).unwrap();
+    let (at_origin, _) = Body::from_record(&record, true).unwrap();
+    let here = at_origin.mass_properties(1e-8).unwrap();
+    assert!(
+        here.volume > 74428.2 && here.volume < 75292.8,
+        "volume {}",
+        here.volume
+    );
+    for x in [1000.0, 5000.0, 10000.0] {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        b.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let m = b
+            .mass_properties(1e-8)
+            .unwrap_or_else(|e| panic!("moved {x}: {e:?} ({:?})", session::take_failure_detail()));
+        assert!(
+            near(m.volume, here.volume, 1e-8),
+            "moved {x}: volume {} at the origin {}",
+            m.volume,
+            here.volume
+        );
+        assert!(near(m.area, here.area, 1e-8), "moved {x}: area {}", m.area);
+        assert!(
+            near(m.centroid[0], here.centroid[0] + x, 1e-8),
+            "moved {x}: centroid {:?}",
+            m.centroid
+        );
+    }
 }
 
 #[test]
@@ -117,6 +175,109 @@ fn a_box_classifies_many_points_as_each_alone() {
         .classify_points(&[[f64::NAN, 0.0, 0.0], [0.0, f64::INFINITY, 0.0]])
         .unwrap();
     assert!(refused.len() == 2 && refused.iter().all(Result::is_err));
+}
+
+/// Located points are the classified points, each a location where the class names one; an
+/// unsure region never arises on a box, whose regions the kernel knows.
+#[test]
+fn a_box_locates_points_as_it_classifies_them() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
+    let points = [
+        [0.5, 1.0, 1.5],
+        [f64::INFINITY, 0.0, 0.0],
+        [5.0, 1.0, 1.5],
+        [1.0, 1.0, 1.5],
+    ];
+    let located = b.locate_points(&points).unwrap();
+    let classified = b.classify_points(&points).unwrap();
+    assert_eq!(located.len(), classified.len());
+    for (l, c) in located.iter().zip(&classified) {
+        let as_class = l.as_ref().ok().map(|l| match l {
+            solidcore_ops::PointLocation::OnBoundary => PointClass::OnBoundary,
+            solidcore_ops::PointLocation::Inside => PointClass::Inside,
+            solidcore_ops::PointLocation::Outside => PointClass::Outside,
+            solidcore_ops::PointLocation::Unsure { .. } => panic!("a box has no unsure region"),
+        });
+        assert_eq!(as_class, c.as_ref().ok().copied());
+        assert_eq!(l.is_err(), c.is_err());
+    }
+    assert_eq!(located[1], Err(Error::Argument));
+}
+
+/// A body's own order is its lists as the kernel holds them: a box's 6 faces, 12 edges and 8
+/// vertices, and an edge picked by a point is the one at that index of the own order (the
+/// nearest edge to a point on it is at distance 0).
+#[test]
+fn a_box_own_order_names_its_picked_edges() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
+    let order = b.own_order();
+    assert_eq!(
+        (order.faces.len(), order.edges.len(), order.vertices.len()),
+        (6, 12, 8)
+    );
+    assert_eq!(order.split_edges, 0);
+    let at = [0.5, 0.0, 0.0];
+    let Ok(picked) = solidcore_ops::pick::edges(&b, &[at], 1e-6).unwrap() else {
+        panic!("a point on an edge picks it")
+    };
+    let p = b
+        .edge_closest_point(&order, picked[0], at)
+        .unwrap()
+        .unwrap();
+    assert!(p.distance <= 1e-12, "{p:?}");
+}
+
+/// The largest gap sample of an edge against each face of a box is the largest of the gap
+/// samples, and an edge lies on the faces it bounds: its largest gap to them is nothing.
+#[test]
+fn a_box_edge_largest_gap_is_its_largest_sample() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
+    let order = b.own_order();
+    let mut bounded = 0;
+    for face in 0..order.faces.len() {
+        let largest = b.edge_face_largest_gap(&order, 0, face).unwrap();
+        let samples = b.edge_face_gap_samples(&order, 0, face).unwrap();
+        let most = samples
+            .iter()
+            .map(|s| s.distance.value)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            (largest - most).abs() <= 1e-12,
+            "face {face}: {largest} against {most}"
+        );
+        if largest <= 1e-12 {
+            bounded += 1;
+        }
+    }
+    assert!(bounded >= 2, "an edge lies on the two faces it bounds");
+    assert!(b.edge_face_largest_gap(&order, 99, 0).is_err());
+}
+
+/// A check scoped to the whole body is the plain check; a valid box is valid in either scope.
+#[test]
+fn a_box_checks_the_same_in_either_scope() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
+    let plain = b.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert_eq!(
+        b.check_scoped(
+            solidcore_ops::check::CheckLevel::All,
+            solidcore_ops::check::ValidityScope::Body
+        )
+        .unwrap(),
+        plain
+    );
+    assert!(plain.is_valid(), "{plain}");
+    assert!(b
+        .check_scoped(
+            solidcore_ops::check::CheckLevel::All,
+            solidcore_ops::check::ValidityScope::Stitched
+        )
+        .unwrap()
+        .is_valid());
 }
 
 #[test]
@@ -305,6 +466,297 @@ fn a_ray_through_a_tube_hits_its_nearer_side_with_the_face_and_uv() {
             "{origin:?} {direction:?}"
         );
     }
+}
+
+/// Every point where the ray meets a face, nearest first: along +x at y = 3, z = 4 the tube's
+/// one face gives (-4, 3, 4) at 16 and (4, 3, 4) at 24, the first where `face_hit_by_ray` lands;
+/// at y = 0 the far crossing, (5, 0, 4), is on the seam and still one hit; from inside, only the
+/// far side; facing away, none.
+/// What is no ray is refused as `face_hit_by_ray` refuses it.
+#[test]
+fn a_ray_through_a_tube_hits_both_sides_nearest_first() {
+    all_fixes();
+    let (b, _, order) = tube();
+    let hits = b
+        .face_hits_by_ray(&order, [-20.0, 3.0, 4.0], [1.0, 0.0, 0.0])
+        .unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    for (hit, (at, distance)) in hits
+        .iter()
+        .zip([([-4.0, 3.0, 4.0], 16.0), ([4.0, 3.0, 4.0], 24.0)])
+    {
+        assert!(close(hit.point, at), "{hits:?}");
+        assert!(near(hit.distance, distance, 1e-6), "{hits:?}");
+    }
+    let first = b
+        .face_hit_by_ray(&order, [-20.0, 3.0, 4.0], [1.0, 0.0, 0.0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.face, hits[0].face);
+    assert!(close(first.point, hits[0].point), "{first:?} {hits:?}");
+    // through the seam: the tube's rings start at (5, 0), so x = 5 is one hit, not two
+    let seam = b
+        .face_hits_by_ray(&order, [-20.0, 0.0, 4.0], [1.0, 0.0, 0.0])
+        .unwrap();
+    assert_eq!(seam.len(), 2, "{seam:?}");
+    assert!(close(seam[0].point, [-5.0, 0.0, 4.0]), "{seam:?}");
+    assert!(close(seam[1].point, [5.0, 0.0, 4.0]), "{seam:?}");
+    let inside = b
+        .face_hits_by_ray(&order, [0.0, 3.0, 4.0], [1.0, 0.0, 0.0])
+        .unwrap();
+    assert_eq!(inside.len(), 1, "{inside:?}");
+    assert!(close(inside[0].point, [4.0, 3.0, 4.0]), "{inside:?}");
+    assert_eq!(
+        b.face_hits_by_ray(&order, [20.0, 3.0, 4.0], [1.0, 0.0, 0.0]),
+        Ok(vec![])
+    );
+    assert_eq!(
+        b.face_hits_by_ray(&order, [-20.0, 3.0, 4.0], [0.0, 0.0, 0.0]),
+        Err(Error::Argument)
+    );
+}
+
+/// What, the body, the line's point and direction, and the parameters it meets faces at.
+type LineCase = (&'static str, Body, [f64; 3], [f64; 3], Vec<f64>);
+
+/// Where a whole line meets a body's faces, both ways from its point, on each face's exact
+/// surface, in closed form:
+/// - the 10 mm cube at the origin, slanted along (0.6, 0, 0.8) through its centre (5, 5, 5): its
+///   top z = 10 at x = 8.75 and its bottom z = 0 at x = 1.25, parameters -6.25 and 6.25; the
+///   planes x = 0 and x = 10 it meets at z = -1.67 and 11.67, outside their trims;
+/// - the radius-5 cylinder about +Z (z 0..20), along x through (0, 3, 10): its side at x = -4 and
+///   4 (a 3-4-5 triangle), parameters -4 and 4, and neither end;
+/// - the cone of base radius 6 and top radius 2 over height 8, radius 6 - z/2, along x through
+///   (0, 0, 4): its side where the radius is 4, parameters -4 and 4;
+/// - the radius-2 sphere about (1, 2, 3), along z through (1.72, 2.96, 3): 1.2 off its axis
+///   (0.24 times a 3-4-5 triangle), at z = 3 -+ 1.6, parameters -1.6 and 1.6;
+/// - the torus of radii 10 and 2 about +Z, along x through (0, 0, 0): x = -12, -8, 8 and 12;
+/// - the rational B-spline tube of radius 5 (z 0..10), along x through (-20, 3, 4): x = -4 and 4,
+///   parameters 16 and 24.
+///
+/// The cone meets the line on its seam (+x) once. Each point is the line's at its parameter. A
+/// face index past the faces and a direction of no length are refused.
+#[test]
+fn a_line_meets_each_kind_of_face_on_its_exact_surface_both_ways() {
+    all_fixes();
+    let (tube_body, _, _) = tube();
+    let cases: Vec<LineCase> = vec![
+        (
+            "cube",
+            make_box([0.0; 3], [10.0; 3]).unwrap(),
+            [5.0; 3],
+            [0.6, 0.0, 0.8],
+            vec![-6.25, 6.25],
+        ),
+        (
+            "cylinder",
+            make_cylinder([0.0; 3], 5.0, 20.0).unwrap(),
+            [0.0, 3.0, 10.0],
+            [1.0, 0.0, 0.0],
+            vec![-4.0, 4.0],
+        ),
+        (
+            "cone",
+            solidcore_ops::make_cone([0.0; 3], 6.0, 2.0, 8.0).unwrap(),
+            [0.0, 0.0, 4.0],
+            [1.0, 0.0, 0.0],
+            vec![-4.0, 4.0],
+        ),
+        (
+            "sphere",
+            make_sphere([1.0, 2.0, 3.0], 2.0).unwrap(),
+            [1.72, 2.96, 3.0],
+            [0.0, 0.0, 1.0],
+            vec![-1.6, 1.6],
+        ),
+        (
+            "torus",
+            make_torus([0.0; 3], 10.0, 2.0).unwrap(),
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            vec![-12.0, -8.0, 8.0, 12.0],
+        ),
+        (
+            "B-spline tube",
+            tube_body,
+            [-20.0, 3.0, 4.0],
+            [1.0, 0.0, 0.0],
+            vec![16.0, 24.0],
+        ),
+    ];
+    for (what, b, through, direction, expected) in cases {
+        let (record, order) = b.to_record().unwrap();
+        let mut hits = Vec::new();
+        for f in 0..record.faces.len() {
+            hits.extend(b.face_line_hits(&order, f, through, direction).unwrap());
+        }
+        hits.sort_by(|x, y| x.parameter.total_cmp(&y.parameter));
+        let got: Vec<f64> = hits.iter().map(|h| h.parameter).collect();
+        assert_eq!(got.len(), expected.len(), "{what}: {got:?}");
+        for (h, t) in hits.iter().zip(&expected) {
+            assert!(near(h.parameter, *t, 1e-9), "{what}: {got:?}");
+            let on_line = [0, 1, 2].map(|i| through[i] + direction[i] * t);
+            assert!(close(h.point, on_line), "{what}: {h:?}");
+        }
+        assert_eq!(
+            b.face_line_hits(&order, record.faces.len(), through, direction),
+            Err(Error::Argument),
+            "{what}"
+        );
+        assert_eq!(
+            b.face_line_hits(&order, 0, through, [0.0; 3]),
+            Err(Error::Argument),
+            "{what}"
+        );
+    }
+}
+
+/// A line lying on a face is no single place on it: the face leaves it out and answers, it does
+/// not fail (a hole on a cylinder's side drilled along its axis). The radius-5 cylinder about +Z
+/// (z 0..20), along z through its side at (3, 4) and on its seam (+x), at z = 10: its side
+/// holds the whole line, which meets the body only where it leaves through its ends, z = 0 and
+/// z = 20, parameters -10 and 10 (each end face once, on its rim). The 10 mm cube, along x through
+/// (5, 5, 10) on its top: the top holds the line, which meets the body where it crosses x = 0 and
+/// x = 10, parameters -5 and 5. Every face answers; no face fails.
+#[test]
+fn a_line_lying_on_a_face_is_left_out_of_its_hits() {
+    all_fixes();
+    let cases: Vec<LineCase> = vec![
+        (
+            "cylinder side at (3, 4)",
+            make_cylinder([0.0; 3], 5.0, 20.0).unwrap(),
+            [3.0, 4.0, 10.0],
+            [0.0, 0.0, -1.0],
+            vec![-10.0, 10.0],
+        ),
+        (
+            "cylinder seam",
+            make_cylinder([0.0; 3], 5.0, 20.0).unwrap(),
+            [5.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0],
+            vec![-10.0, 10.0],
+        ),
+        (
+            "cube top",
+            make_box([0.0; 3], [10.0; 3]).unwrap(),
+            [5.0, 5.0, 10.0],
+            [1.0, 0.0, 0.0],
+            vec![-5.0, 5.0],
+        ),
+    ];
+    for (what, b, through, direction, expected) in cases {
+        let (record, order) = b.to_record().unwrap();
+        let mut hits = Vec::new();
+        for f in 0..record.faces.len() {
+            let found = b.face_line_hits(&order, f, through, direction);
+            let Ok(found) = found else {
+                panic!("{what}: face {f}: {found:?}")
+            };
+            hits.extend(found);
+        }
+        hits.sort_by(|x, y| x.parameter.total_cmp(&y.parameter));
+        let got: Vec<f64> = hits.iter().map(|h| h.parameter).collect();
+        assert_eq!(got.len(), expected.len(), "{what}: {got:?}");
+        for (h, t) in hits.iter().zip(&expected) {
+            assert!(near(h.parameter, *t, 1e-9), "{what}: {got:?}");
+            let on_line = [0, 1, 2].map(|i| through[i] + direction[i] * t);
+            assert!(close(h.point, on_line), "{what}: {h:?}");
+        }
+    }
+}
+
+/// The one cylindrical side: a cylinder, or a cone of no half angle (a cylinder, as
+/// `Cone::is_cylinder` reads a vanishing semi-angle).
+fn cylindrical_side(record: &Brep) -> usize {
+    let sides: Vec<usize> = record
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, face)| match &face.surface {
+            Surface::Cylinder { .. } => true,
+            Surface::Cone { half_angle, .. } => half_angle.abs() <= 1e-12,
+            _ => false,
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(sides.len(), 1, "one cylindrical side, got {sides:?}");
+    sides.first().copied().unwrap()
+}
+
+/// A near-axial line through a cylinder's seam meets the side once, at the point it is given.
+///
+/// Radius 20, height 40, axis +Z, base at the origin (`make_cylinder([0.0; 3], 20.0, 40.0)`),
+/// seam on +X. Closed form: on x^2 + y^2 = 400 the line (20 + t sin phi, 0, 20 + t cos phi)
+/// meets the infinite cylinder at t = 0 and at t = -40/sin phi. t = 0 is on the side (z = 20).
+/// The other root has |t| = 40/|sin phi|, which for phi <= 1e-3 is at least about 40000, so z
+/// is far outside [0, 40]. The finite side therefore meets the line once, at t = 0. The same
+/// line rotated 33 degrees off the seam, through (20 cos 33 degrees, 20 sin 33 degrees, 20) in
+/// direction (sin phi cos 33 degrees, sin phi sin 33 degrees, cos phi), is that same one
+/// meeting. Exactly along the axis (phi = 0) the line lies on the face and is left out on
+/// purpose ([`a_line_lying_on_a_face_is_left_out_of_its_hits`]); it is not a case here. A range
+/// is not a meeting: the side must answer one single hit, within 1e-6 of t = 0, whose point is
+/// that parameter on the line.
+#[test]
+fn a_near_axial_line_through_a_cylinders_seam_meets_the_side() {
+    all_fixes();
+    let body = make_cylinder([0.0; 3], 20.0, 40.0).unwrap();
+    let (record, order) = body.to_record().unwrap();
+    let side = cylindrical_side(&record);
+    // (place, azimuth off the +X seam in degrees, tilt phi off +Z in radians).
+    let cases: [(&str, f64, f64); 9] = [
+        ("seam", 0.0, 1e-6),
+        ("seam", 0.0, 5e-6),
+        ("seam", 0.0, 1e-4),
+        ("seam", 0.0, 1e-3),
+        ("off seam", 33.0, 1e-7),
+        ("off seam", 33.0, 1e-6),
+        ("off seam", 33.0, 5e-6),
+        ("off seam", 33.0, 1e-4),
+        ("off seam", 33.0, 1e-3),
+    ];
+    let mut report = Vec::new();
+    let mut failed = false;
+    for (place, azimuth_deg, phi) in cases {
+        // The azimuth's sine and cosine (33 degrees, written out: this crate computes no geometry),
+        // and the tilt's: sin phi = phi to 1e-9 for phi <= 1e-3, cos phi = 1 - phi^2/2 to 5e-14 (the next term is phi^4/24).
+        let (sin_a, cos_a) = if azimuth_deg == 0.0 {
+            (0.0, 1.0)
+        } else {
+            (0.544_639_035_015_027, 0.838_670_567_945_424)
+        };
+        let (sin_p, cos_p) = (phi, 1.0 - phi * phi / 2.0);
+        let through = [20.0 * cos_a, 20.0 * sin_a, 20.0];
+        let direction = [sin_p * cos_a, sin_p * sin_a, cos_p];
+        let line = match body.face_line_hits(&order, side, through, direction) {
+            Err(error) => {
+                failed = true;
+                format!("FAIL {place} phi={phi:.1e}: error {error:?}")
+            }
+            Ok(hits) => {
+                let parameters: Vec<f64> = hits.iter().map(|hit| hit.parameter).collect();
+                let one = match hits.as_slice() {
+                    [hit] => {
+                        let on_line = [0, 1, 2].map(|i| through[i] + direction[i] * hit.parameter);
+                        hit.parameter.abs() <= 1e-6 && close(hit.point, on_line)
+                    }
+                    _ => false,
+                };
+                if !one {
+                    failed = true;
+                }
+                format!(
+                    "{} {place} phi={phi:.1e}: parameters {parameters:?}",
+                    if one { "PASS" } else { "FAIL" }
+                )
+            }
+        };
+        report.push(line);
+    }
+    assert!(
+        !failed,
+        "a near-axial line through a cylinder seam:\n{}",
+        report.join("\n")
+    );
 }
 
 /// A doubly curved face: a ray along +z through (1.72, 2.96) runs (0.72, 0.96) off the axis of
@@ -497,6 +949,72 @@ fn a_ray_through_a_box_edge_hits_one_of_its_two_faces_on_the_edge() {
         .point(hit.uv)
         .unwrap();
     assert!(close(on, [0.0, 0.0, 1.0]), "{hit:?} evaluates to {on:?}");
+}
+
+/// Every face at an edge or a corner, once, at one point and distance, in the record's face order:
+/// on the box [0, 2]^3 the ray from (-3, -4, 1) along (3, 4, 0) meets the faces x = 0 and y = 0
+/// on their edge at (0, 0, 1), 5 along it, then leaves through y = 2 at 7.5; the ray from
+/// (-1, -1, -1) along (1, 1, 1) meets the three faces x = 0, y = 0, z = 0 at the corner (0, 0, 0),
+/// sqrt 3 along it, and x = 2, y = 2, z = 2 at (2, 2, 2), 3 sqrt 3 along it (compared squared:
+/// ops takes no square roots). `face_hit_by_ray` names one of the first.
+#[test]
+fn a_ray_through_a_box_edge_or_corner_hits_every_face_there_once() {
+    all_fixes();
+    let b = make_box([0.0; 3], [2.0; 3]).unwrap();
+    let (record, order) = b.to_record().unwrap();
+    // each group: its distance squared and its faces
+    let cases = [
+        (
+            [-3.0, -4.0, 1.0],
+            [3.0, 4.0, 0.0],
+            vec![(25.0, vec![(X, 0.0), (Y, 0.0)]), (56.25, vec![(Y, 2.0)])],
+        ),
+        (
+            [-1.0; 3],
+            [1.0; 3],
+            vec![
+                (3.0, vec![(X, 0.0), (Y, 0.0), (Z, 0.0)]),
+                (27.0, vec![(X, 2.0), (Y, 2.0), (Z, 2.0)]),
+            ],
+        ),
+    ];
+    for (origin, direction, groups) in cases {
+        let hits = b.face_hits_by_ray(&order, origin, direction).unwrap();
+        let mut rest = hits.as_slice();
+        for (squared, planes) in &groups {
+            let mut faces: Vec<usize> = planes
+                .iter()
+                .map(|&(axis, at)| box_face(&record, &order, axis, at))
+                .collect();
+            faces.sort_unstable();
+            assert!(rest.len() >= faces.len(), "{hits:?}");
+            let (here, after) = rest.split_at(faces.len());
+            assert_eq!(
+                here.iter().map(|h| h.face).collect::<Vec<_>>(),
+                faces,
+                "{hits:?}"
+            );
+            for hit in here {
+                assert_eq!((hit.point, hit.distance), (here[0].point, here[0].distance));
+                assert!(
+                    near(hit.distance * hit.distance, *squared, 1e-9),
+                    "{hits:?}"
+                );
+            }
+            rest = after;
+        }
+        assert!(rest.is_empty(), "{hits:?}");
+        let first = b
+            .face_hit_by_ray(&order, origin, direction)
+            .unwrap()
+            .unwrap();
+        assert!(
+            hits.iter()
+                .take_while(|h| h.distance == hits[0].distance)
+                .any(|h| h.face == first.face),
+            "{first:?} {hits:?}"
+        );
+    }
 }
 
 #[test]
@@ -814,4 +1332,644 @@ fn a_fired_ray_meets_the_exact_face_edge_or_nothing() {
         near(20.0 - hit.distance, 3.0 + 1.732_050_807_568_877_2, 1e-9),
         "{hit:?}"
     );
+}
+
+/// Rays fired together, over the search structure the body keeps, answer each as `fire_ray`
+/// answers it alone, in order: a face, an edge, misses, a ray that is no ray (its own error,
+/// the others still answered), on a box and on a sphere; no rays, no answers.
+#[test]
+fn rays_fired_together_answer_each_as_fired_alone() {
+    all_fixes();
+    let rays = [
+        ([3.0, 4.0, 20.0], [0.0, 0.0, -2.0]),
+        ([10.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([30.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([f64::NAN, 4.0, 20.0], [0.0, 0.0, -1.0]),
+        ([3.0, 4.0, 20.0], [0.0, 0.0, 1.0]),
+        ([3.0, 4.0, 20.0], [0.0; 3]),
+        ([1.0, 3.0, 20.0], [0.0, 0.0, -1.0]),
+        ([5.0, -20.0, 5.0], [0.0, 1.0, 0.0]),
+        ([1.0, 2.0, -20.0], [0.0, 0.0, 1.0]),
+    ];
+    for b in [
+        make_box([0.0; 3], [10.0; 3]).unwrap(),
+        make_sphere([1.0, 2.0, 3.0], 2.0).unwrap(),
+    ] {
+        let (_, order) = b.to_record().unwrap();
+        let together = b.fire_rays(&order, &rays).unwrap();
+        let alone: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| b.fire_ray(&order, o, d))
+            .collect();
+        assert_eq!(together, alone);
+        assert_eq!(together[3], Err(Error::Argument));
+        assert_eq!(together[5], Err(Error::Argument));
+        assert!(together.iter().any(|r| matches!(r, Ok(Some(_)))));
+        assert_eq!(b.fire_rays(&order, &[]).unwrap(), Vec::new());
+    }
+}
+
+/// #24499: a body built from a record has no UV trims yet (each ray's solve prepares the ones
+/// it reaches) and its first ray makes the search structure the body then keeps. Rays fired at
+/// it one after another, over that kept structure, answer as each ray fired at a body of its
+/// own, fresh from the record (no trims, no kept structure): also after a ray that fails part
+/// way (one starting on the box's top face, whose call puts the body back), and again on a
+/// second pass over the same body.
+#[test]
+fn rays_over_a_kept_structure_answer_as_on_a_fresh_body() {
+    all_fixes();
+    let rays = [
+        ([3.0, 4.0, 20.0], [0.0, 0.0, -1.0]),
+        ([3.0, 4.0, 10.0], [0.0, 0.0, -1.0]),
+        ([10.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([5.0, -20.0, 5.0], [0.0, 1.0, 0.0]),
+        ([1.0, 3.0, 20.0], [0.0, 0.0, -1.0]),
+        ([1.0, 2.0, -20.0], [0.0, 0.0, 1.0]),
+        ([30.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+    ];
+    for made in [
+        make_box([0.0; 3], [10.0; 3]).unwrap(),
+        make_sphere([1.0, 2.0, 3.0], 2.0).unwrap(),
+    ] {
+        let (record, _) = made.to_record().unwrap();
+        let (b, order) = Body::from_record(&record, true).unwrap();
+        let kept = b.fire_rays(&order, &rays).unwrap();
+        let fresh: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| {
+                let (f, f_order) = Body::from_record(&record, true).unwrap();
+                f.fire_ray(&f_order, o, d)
+            })
+            .collect();
+        assert_eq!(kept, fresh);
+        assert!(kept.iter().any(|r| matches!(r, Ok(Some(_)))));
+        let again: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| b.fire_ray(&order, o, d))
+            .collect();
+        assert_eq!(again, kept);
+    }
+}
+
+/// Along each straight edge of a 1 x 2 x 3 box, `edge_points` gives `n` points evenly inside
+/// the edge: one point is `edge_middle`'s, and of three points the middle one is at the edge's
+/// middle and each is a quarter of the edge's length from its neighbours, so none is at an end.
+/// `EDGE_POINTS_MAX` points all lie inside the edge. A count of 0 or past `EDGE_POINTS_MAX`,
+/// and an edge the body does not have, are refused.
+#[test]
+fn edge_points_spread_evenly_inside_an_edge_and_refuse_a_bad_count() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    // Squared distances: each check below compares them with a squared length.
+    let dist2 =
+        |p: [f64; 3], q: [f64; 3]| p.iter().zip(q).map(|(a, b)| (a - b) * (a - b)).sum::<f64>();
+    let most = EDGE_POINTS_MAX as usize;
+    for edge in 0..12 {
+        let middle = b.edge_middle(&order, edge).unwrap();
+        let length = b.edge_length(&order, edge, 1e-9).unwrap();
+        let one = b.edge_points(&order, edge, 1).unwrap();
+        assert_eq!(one.len(), 1);
+        assert!(close(one[0], middle), "{one:?} vs {middle:?}");
+        let three = b.edge_points(&order, edge, 3).unwrap();
+        assert_eq!(three.len(), 3);
+        assert!(close(three[1], middle), "{three:?} vs {middle:?}");
+        for w in three.windows(2) {
+            assert!(
+                near(dist2(w[0], w[1]), length * length / 16.0, 1e-9),
+                "{three:?}"
+            );
+        }
+        let many = b.edge_points(&order, edge, most).unwrap();
+        assert_eq!(many.len(), most);
+        for p in &many {
+            // Inside the edge: nearer the middle than half its length, never at an end.
+            let reach = length / 2.0 - length / 200.0;
+            assert!(
+                dist2(*p, middle) < reach * reach,
+                "{p:?} is at or past an end"
+            );
+        }
+        for bad in [0, most + 1, usize::MAX] {
+            assert!(
+                matches!(b.edge_points(&order, edge, bad), Err(Error::Argument)),
+                "a count of {bad}"
+            );
+        }
+    }
+    assert!(matches!(b.edge_points(&order, 12, 3), Err(Error::Argument)));
+}
+
+/// On a cylinder of radius 5 and height 10 about the z axis, every edge lies on its side: each
+/// point `edge_points` gives is 5 from the axis and between z 0 and 10. On each rim circle (an
+/// edge whose points share one z) the points are all different, none is at the rim's ends, and
+/// the one point of a count of 1, and the middle one of 3, are `edge_middle`'s.
+#[test]
+fn edge_points_lie_on_the_circles_of_a_cylinder() {
+    all_fixes();
+    let c = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let (record, order) = c.to_record().unwrap();
+    let mut rims = 0;
+    for edge in 0..record.edges.len() {
+        let points = c.edge_points(&order, edge, 9).unwrap();
+        assert_eq!(points.len(), 9);
+        for p in &points {
+            assert!(near(p[0] * p[0] + p[1] * p[1], 25.0, 1e-9), "{p:?}");
+            assert!(p[2] > -1e-9 && p[2] < 10.0 + 1e-9, "{p:?}");
+        }
+        if !points.iter().all(|p| (p[2] - points[0][2]).abs() <= 1e-9) {
+            continue;
+        }
+        rims += 1;
+        for (i, p) in points.iter().enumerate() {
+            for q in points.iter().skip(i + 1) {
+                assert!(!close(*p, *q), "{points:?}");
+            }
+        }
+        let middle = c.edge_middle(&order, edge).unwrap();
+        assert!(close(c.edge_points(&order, edge, 1).unwrap()[0], middle));
+        assert!(close(c.edge_points(&order, edge, 3).unwrap()[1], middle));
+    }
+    assert_eq!(rims, 2, "the cylinder's two rims");
+}
+
+/// The line helpers the app's hole start uses: a direction made unit (and refused when it has no
+/// length or a bad coordinate), the nearer of two meetings with ties going ahead, a point along a
+/// line, and a distance measured across a surface.
+#[test]
+fn line_helpers_make_unit_choose_the_nearer_meeting_and_measure_across() {
+    assert_eq!(
+        solidcore_ops::unit_direction([0.0, 0.0, 5.0]),
+        Some([0.0, 0.0, 1.0])
+    );
+    assert_eq!(solidcore_ops::unit_direction([0.0; 3]), None);
+    assert_eq!(solidcore_ops::unit_direction([f64::NAN, 0.0, 1.0]), None);
+    assert_eq!(
+        solidcore_ops::nearer_line_meeting(Some(3.0), Some(2.0)),
+        Some(-2.0)
+    );
+    assert_eq!(
+        solidcore_ops::nearer_line_meeting(Some(2.0), Some(2.0)),
+        Some(2.0)
+    );
+    assert_eq!(
+        solidcore_ops::nearer_line_meeting(None, Some(4.0)),
+        Some(-4.0)
+    );
+    assert_eq!(solidcore_ops::nearer_line_meeting(None, None), None);
+    assert_eq!(
+        solidcore_ops::point_along_line([1.0, 2.0, 3.0], [0.0, 0.0, 1.0], -2.0),
+        Some([1.0, 2.0, 1.0])
+    );
+    // Off a surface along its normal (z): only the z gap counts across it; on it, plain distance.
+    let across =
+        solidcore_ops::distance_across_surface([0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [3.0, 0.0, 3.0])
+            .unwrap();
+    assert!((across - 2.0).abs() < 1e-12, "{across}");
+    let plain =
+        solidcore_ops::distance_across_surface([0.0; 3], [0.0; 3], [3.0, 4.0, 0.0]).unwrap();
+    assert!((plain - 5.0).abs() < 1e-12, "{plain}");
+}
+
+/// A body that names its geometry owners by keys the check cannot know (its naming scheme
+/// `Unknown`) is refused by the check, scoped or not: the check runs on a copy, named afresh,
+/// and the refusal reads the body's own scheme. A body named by its maker is checked.
+#[test]
+fn a_body_of_unknown_naming_is_refused_by_the_check() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
+    b.kernel()
+        .set_naming(solidcore::topology::NamingScheme::Unknown);
+    assert!(matches!(
+        b.check(solidcore_ops::check::CheckLevel::All),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        b.check_scoped(
+            solidcore_ops::check::CheckLevel::All,
+            solidcore_ops::check::ValidityScope::Stitched
+        ),
+        Err(Error::Unsupported(_))
+    ));
+    b.kernel()
+        .set_naming(solidcore::topology::NamingScheme::Caller);
+    assert!(b.check(solidcore_ops::check::CheckLevel::All).is_ok());
+}
+
+/// The proved normal angle interval, each against its closed form:
+/// - a box's top: `[0, 0]` from `+z`, `pi / 2` from `+x`, `pi` from `-z`;
+/// - the convex side of a strip of a radius-40 cylinder across `y` in `[-10, 10]`: from
+///   `+x` its normals turn up to `asin(10 / 40)`, so the interval starts at 0 and ends at or
+///   past that, within 0.03 (whole or split at the seam);
+/// - the concave side of the same strip (the box less the cylinder), whose outward normals
+///   point back at the axis: from `+x` the interval ends at pi and starts at or below
+///   `pi - asin(10 / 40)`, within 0.03;
+/// - a cap of a radius-5 sphere (`|y|, |z| <= 1`): from `+x` its normals turn up to
+///   `acos(sqrt(23) / 5)` at its corners, the end within 0.06 of it (whole, or split in two
+///   at the sphere's seam, each half bounded over its own wider ball);
+/// - a whole tube and a whole sphere prove nothing; a bad index or direction is refused.
+#[test]
+fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let top = (0..order.faces.len())
+        .find(|&f| b.face_plane_normal(&order, f).unwrap().unwrap().value[2] > 0.99)
+        .unwrap();
+    let at = |d: [f64; 3]| {
+        b.face_normal_angle_interval(&order, top, d)
+            .unwrap()
+            .unwrap()
+    };
+    let [lo, hi] = at([0.0, 0.0, 2.0]);
+    assert!(lo <= 0.0 && (0.0..=1e-9).contains(&hi), "{lo} {hi}");
+    let [lo, hi] = at([1.0, 0.0, 0.0]);
+    assert!(lo <= PI / 2.0 && near(lo, PI / 2.0, 1e-9), "{lo}");
+    assert!(hi >= PI / 2.0 && near(hi, PI / 2.0, 1e-9), "{hi}");
+    let [lo, hi] = at([0.0, 0.0, -1.0]);
+    assert!(near(lo, PI, 1e-9) && hi >= PI, "{lo} {hi}");
+    assert_eq!(
+        b.face_normal_angle_interval(&order, top, [0.0; 3]).unwrap(),
+        None
+    );
+    assert!(matches!(
+        b.face_normal_angle_interval(&order, top, [f64::NAN, 0.0, 1.0]),
+        Err(Error::Argument)
+    ));
+    assert!(matches!(
+        b.face_normal_angle_interval(&order, order.faces.len(), [0.0, 0.0, 1.0]),
+        Err(Error::Argument)
+    ));
+
+    // asin(10 / 40) and acos(sqrt(23) / 5), written out: ops tests compute no geometry
+    let strip_turn = 0.252_680_255_142_078_65;
+    let cap_turn = 0.286_756_552_211_548_67;
+    let curved = |body: &Body| -> Vec<[f64; 2]> {
+        let (_, order) = body.to_record().unwrap();
+        (0..order.faces.len())
+            .filter(|&f| body.face_plane_normal(&order, f).unwrap().is_none())
+            .map(|f| {
+                body.face_normal_angle_interval(&order, f, [1.0, 0.0, 0.0])
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect()
+    };
+    let block = || make_box([30.0, -10.0, -1.0], [20.0, 20.0, 4.0]).unwrap();
+    let tube = || make_cylinder([0.0; 3], 40.0, 2.0).unwrap();
+    let convex = solidcore_ops::boolean::boolean(
+        tube(),
+        block(),
+        solidcore_ops::boolean::BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let got = curved(&convex);
+    assert!(!got.is_empty());
+    let hi = got.iter().fold(0.0_f64, |m, i| m.max(i[1]));
+    assert!(got.iter().all(|i| i[0] <= 0.0), "{got:?}");
+    assert!(
+        (strip_turn..strip_turn + 0.03).contains(&hi),
+        "{hi} against {strip_turn}"
+    );
+    let concave = solidcore_ops::boolean::boolean(
+        block(),
+        tube(),
+        solidcore_ops::boolean::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let got = curved(&concave);
+    assert!(!got.is_empty());
+    let lo = got.iter().fold(PI, |m, i| m.min(i[0]));
+    assert!(got.iter().all(|i| i[1] >= PI), "{got:?}");
+    assert!(
+        (PI - strip_turn - 0.03..=PI - strip_turn).contains(&lo),
+        "{lo} against {}",
+        PI - strip_turn
+    );
+    let cap = solidcore_ops::boolean::boolean(
+        make_sphere([0.0; 3], 5.0).unwrap(),
+        make_box([3.0, -1.0, -1.0], [5.0, 2.0, 2.0]).unwrap(),
+        solidcore_ops::boolean::BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    // the sphere's seam may split the cap in two, each half in a wider ball
+    let got = curved(&cap);
+    assert!((1..=2).contains(&got.len()), "{got:?}");
+    let hi = got.iter().fold(0.0_f64, |m, i| m.max(i[1]));
+    assert!(got.iter().all(|i| i[0] <= 0.0), "{got:?}");
+    assert!(
+        (cap_turn..cap_turn + 0.06).contains(&hi),
+        "{hi} against {cap_turn}"
+    );
+
+    for whole in [
+        make_cylinder([0.0; 3], 5.0, 20.0).unwrap(),
+        make_sphere([0.0; 3], 5.0).unwrap(),
+    ] {
+        let (_, order) = whole.to_record().unwrap();
+        for f in 0..order.faces.len() {
+            if whole.face_plane_normal(&order, f).unwrap().is_none() {
+                let got = whole
+                    .face_normal_angle_interval(&order, f, [1.0, 0.0, 0.0])
+                    .unwrap();
+                assert_eq!(got, None, "face {f}");
+            }
+        }
+    }
+}
+
+/// `Body::curve_face_gap_bound` bounds a spline and a conic on a face near 0, bounds a lifted
+/// spline at its shift, rejects out-of-range face indices, returns `None` for invalid interval
+/// or floor, and honours cancellation.
+#[test]
+fn curve_face_gap_bound_bounds_splines_and_conics_and_honours_cancel() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::curve_gap::GapCurve;
+    use solidcore_record::brep::Frame;
+
+    all_fixes();
+    let b = make_box([1.0, -2.0, 3.0], [10.0, 20.0, 30.0]).unwrap();
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    let order = b.own_order();
+    assert_eq!(order.faces.len(), 6);
+
+    let on_top = GapCurve::new(&Curve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[2.0, 0.0, 33.0], [10.0, 16.0, 33.0]],
+    })
+    .unwrap();
+    let bounds_all: Vec<f64> = (0..6)
+        .map(|f| {
+            b.curve_face_gap_bound(&order, f, &on_top, [0.0, 1.0], 1e-9)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let zero_faces: Vec<usize> = bounds_all
+        .iter()
+        .enumerate()
+        .filter_map(|(f, &d)| (d < 1e-9).then_some(f))
+        .collect();
+    assert_eq!(zero_faces.len(), 1, "exactly the top face: {bounds_all:?}");
+    let top = zero_faces[0];
+
+    let lifted = GapCurve::new(&Curve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[2.0, 0.0, 35.5], [10.0, 16.0, 35.5]],
+    })
+    .unwrap();
+    let gap = b
+        .curve_face_gap_bound(&order, top, &lifted, [0.0, 1.0], 1e-9)
+        .unwrap()
+        .unwrap();
+    assert!((2.5..=2.5 + 1e-6).contains(&gap), "lifted gap {gap}");
+
+    // Bisection stops once a piece's remainder is at most `floor`, so `floor = 1e-10` proves a
+    // zero-gap quarter circle within 1e-9 (remainder <= 1e-10 plus evaluation rounding).
+    let circle = Curve::Circle {
+        frame: Frame {
+            origin: [6.0, 8.0, 33.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        },
+        radius: 2.0,
+    };
+    let (arc, arc_ivl) = GapCurve::of_conic(&circle, [0.0, std::f64::consts::FRAC_PI_2])
+        .unwrap()
+        .unwrap();
+    let arc_gap = b
+        .curve_face_gap_bound(&order, top, &arc, arc_ivl, 1e-10)
+        .unwrap()
+        .unwrap();
+    assert!(arc_gap < 1e-9, "quarter circle on top face: {arc_gap}");
+
+    // A quarter circle rising off the top face to z = 35 at theta = pi/2 proves the full
+    // converted spline interval is measured (not truncated to `[0, pi/2]` in degree domain,
+    // which would give ~0.055 mm). Pieces close at `CLOSE_RELATIVE = 1e-3` of end distance,
+    // so the proved upper bound lies in `[2.0, 2.0 * (1 + 2e-3)]`.
+    let vertical_circle = Curve::Circle {
+        frame: Frame {
+            origin: [6.0, 8.0, 33.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 0.0, 1.0],
+        },
+        radius: 2.0,
+    };
+    let (v_arc, v_arc_ivl) =
+        GapCurve::of_conic(&vertical_circle, [0.0, std::f64::consts::FRAC_PI_2])
+            .unwrap()
+            .unwrap();
+    let v_gap = b
+        .curve_face_gap_bound(&order, top, &v_arc, v_arc_ivl, 1e-9)
+        .unwrap()
+        .unwrap();
+    assert!(
+        (2.0..=2.0 * (1.0 + 2.0e-3)).contains(&v_gap),
+        "vertical arc {v_gap}"
+    );
+
+    assert_eq!(
+        b.curve_face_gap_bound(&order, 6, &on_top, [0.0, 1.0], 1e-9),
+        Err(Error::Argument)
+    );
+    assert_eq!(
+        b.curve_face_gap_bound(&order, usize::MAX, &on_top, [0.0, 1.0], 1e-9),
+        Err(Error::Argument)
+    );
+    for bad_ivl in [
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [f64::NAN, 1.0],
+        [f64::NEG_INFINITY, 1.0],
+    ] {
+        assert_eq!(
+            b.curve_face_gap_bound(&order, top, &on_top, bad_ivl, 1e-9),
+            Err(Error::Argument),
+            "interval {bad_ivl:?}"
+        );
+    }
+    for bad_floor in [-1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            b.curve_face_gap_bound(&order, top, &on_top, [0.0, 1.0], bad_floor),
+            Err(Error::Argument),
+            "floor {bad_floor}"
+        );
+    }
+
+    let token = CancelToken::new();
+    token.cancel();
+    assert_eq!(
+        cancel::within(&token, || {
+            b.curve_face_gap_bound(&order, top, &on_top, [0.0, 1.0], 1e-9)
+        }),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+}
+
+/// `Body::face_internal_point` and `Body::face_internal_points` return a point strictly inside
+/// each face of a box and of a holed plate, match per-face calls bit for bit, reject bad indices,
+/// handle empty orders, and stop mid-loop when cancelled.
+#[test]
+fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
+    use solidcore_ops::cancel::{self, CancelToken};
+
+    all_fixes();
+    let b = make_box([1.0, -2.0, 3.0], [10.0, 20.0, 30.0]).unwrap();
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    let order = b.own_order();
+    let pts = b.face_internal_points(&order).unwrap();
+    assert_eq!(pts.len(), 6);
+
+    let lo = [1.0, -2.0, 3.0];
+    let hi = [11.0, 18.0, 33.0];
+    let mut sides = std::collections::BTreeSet::new();
+    for (f, &p) in pts.iter().enumerate() {
+        assert_eq!(b.face_internal_point(&order, f).unwrap(), p, "face {f}");
+        assert!(p.iter().all(|x| x.is_finite()), "{p:?}");
+        assert_eq!(
+            b.classify_point(p).unwrap(),
+            PointClass::OnBoundary,
+            "{p:?}"
+        );
+        assert!(
+            b.point_on_face(&order, f, p, 1e-9).unwrap().is_some(),
+            "face {f} point {p:?}"
+        );
+        let mut on = None;
+        for axis in 0..3 {
+            assert!(
+                (lo[axis] - 1e-9..=hi[axis] + 1e-9).contains(&p[axis]),
+                "{p:?}"
+            );
+            if (p[axis] - lo[axis]).abs() < 1e-9 {
+                assert!(on.replace((axis, false)).is_none(), "edge/corner {p:?}");
+            } else if (p[axis] - hi[axis]).abs() < 1e-9 {
+                assert!(on.replace((axis, true)).is_none(), "edge/corner {p:?}");
+            } else {
+                assert!(
+                    p[axis] > lo[axis] + 1e-6 && p[axis] < hi[axis] - 1e-6,
+                    "too close to edge: {p:?}"
+                );
+            }
+        }
+        assert!(
+            sides.insert(on.expect("point on a box face")),
+            "duplicate face"
+        );
+    }
+    assert_eq!(sides.len(), 6);
+
+    assert_eq!(b.face_internal_point(&order, 6), Err(Error::Argument));
+    assert_eq!(
+        b.face_internal_point(&order, usize::MAX),
+        Err(Error::Argument)
+    );
+    let mut empty = order.clone();
+    empty.faces.clear();
+    assert_eq!(
+        b.face_internal_points(&empty).unwrap(),
+        Vec::<[f64; 3]>::new()
+    );
+
+    // Pre-cancelled token refuses both single and batch queries.
+    let token = CancelToken::new();
+    token.cancel();
+    assert_eq!(
+        cancel::within(&token, || b.face_internal_point(&order, 0)),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(
+        cancel::within(&token, || b.face_internal_points(&order)),
+        Err(Error::Cancelled)
+    );
+    // Mid-loop cancellation: count exact polls on the warmed box to prove `face_internal_points`
+    // polls once per face inside its loop (beyond `run_with` entry and `kept` exit) and stops
+    // before face 1 when cancelled at that poll.
+    let mut single_kernel_polls = 0u64;
+    let mut first_face_polls = 0u64;
+    for f in 0..6 {
+        let p = CancelToken::after_polls(u64::MAX);
+        cancel::within(&p, || b.face_internal_point(&order, f)).unwrap();
+        let k_polls = p.polls().unwrap().saturating_sub(2);
+        if f == 0 {
+            first_face_polls = k_polls;
+        }
+        single_kernel_polls += k_polls;
+    }
+    let probe = CancelToken::after_polls(u64::MAX);
+    cancel::within(&probe, || b.face_internal_points(&order)).unwrap();
+    let whole = probe.polls().unwrap();
+    assert_eq!(whole, 8 + single_kernel_polls, "batch polls {whole}");
+    let cut = 3 + first_face_polls;
+    assert!(cut + 1 < whole, "cut {cut} vs whole {whole}");
+    let limited = CancelToken::after_polls(cut);
+    assert_eq!(
+        cancel::within(&limited, || b.face_internal_points(&order)),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(limited.polls(), Some(cut + 1));
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+
+    // Holed plate (20 x 20 x 5 box minus radius-3 cylinder): 7 faces, 15 edges, 10 vertices.
+    let block = make_box([0.0; 3], [20.0, 20.0, 5.0]).unwrap();
+    let pin = make_cylinder([10.0, 10.0, -1.0], 3.0, 7.0).unwrap();
+    let plate = solidcore_ops::boolean::boolean(block, pin, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plate.counts().unwrap(), [7, 15, 10]);
+    let plate_order = plate.own_order();
+    let plate_pts = plate.face_internal_points(&plate_order).unwrap();
+    assert_eq!(plate_pts.len(), 7);
+    let mut plate_faces = std::collections::BTreeSet::new();
+    for (f, &p) in plate_pts.iter().enumerate() {
+        assert_eq!(plate.face_internal_point(&plate_order, f).unwrap(), p);
+        assert!(p.iter().all(|x| x.is_finite()), "{p:?}");
+        assert_eq!(
+            plate.classify_point(p).unwrap(),
+            PointClass::OnBoundary,
+            "{p:?}"
+        );
+        // Strictly inside face `f` alone: not on any edge or vertex shared with another face.
+        let matching: Vec<usize> = (0..7)
+            .filter(|&other| {
+                plate
+                    .point_on_face(&plate_order, other, p, 1e-6)
+                    .unwrap()
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(matching, vec![f], "face {f} point {p:?}");
+        let [x, y, z] = p;
+        let dx = x - 10.0;
+        let dy = y - 10.0;
+        let r2 = dx * dx + dy * dy;
+        let hole_lo = (3.0 - 1e-6) * (3.0 - 1e-6);
+        let hole_hi = (3.0 + 1e-6) * (3.0 + 1e-6);
+        let in_x = x > 1e-6 && x < 20.0 - 1e-6;
+        let in_y = y > 1e-6 && y < 20.0 - 1e-6;
+        let in_z = z > 1e-6 && z < 5.0 - 1e-6;
+        let tag = if x.abs() < 1e-6 && in_y && in_z {
+            0
+        } else if (x - 20.0).abs() < 1e-6 && in_y && in_z {
+            1
+        } else if y.abs() < 1e-6 && in_x && in_z {
+            2
+        } else if (y - 20.0).abs() < 1e-6 && in_x && in_z {
+            3
+        } else if z.abs() < 1e-6 && in_x && in_y && r2 > hole_hi {
+            4
+        } else if (z - 5.0).abs() < 1e-6 && in_x && in_y && r2 > hole_hi {
+            5
+        } else if (hole_lo..=hole_hi).contains(&r2) && in_z {
+            6
+        } else {
+            panic!("point {p:?} not strictly inside any face of the holed plate");
+        };
+        assert!(plate_faces.insert(tag), "duplicate plate face {tag}: {p:?}");
+    }
+    assert_eq!(plate_faces.len(), 7);
 }

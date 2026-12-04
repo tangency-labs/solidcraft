@@ -42,7 +42,7 @@ fn probe(os: &str, release: bool, env: &[(&str, &str)], exe: &str, files: &[&str
     let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
     let get = |k: &str| env.get(k).cloned();
     let exists = |p: &Path| files.iter().any(|f| f == p);
-    detect(&Probe { os, release_build: release, env: &get, exe: Some(PathBuf::from(exe)), exists: &exists, msi_dir: None })
+    detect(&Probe { os, release_build: release, env: &get, exe: Some(PathBuf::from(exe)), exists: &exists, msi_dir: None, msi_user_dir: None })
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn portable_windows_layout_is_recognised() {
     let get = |k: &str| (k == "ProgramFiles").then(|| "C:\\Program Files".to_string());
     let exists = |p: &Path| p == Path::new("/portable/solidcraft-cli.exe");
     assert_eq!(
-        detect(&Probe { os: "windows", release_build: true, env: &get, exe: Some(exe), exists: &exists, msi_dir: None }),
+        detect(&Probe { os: "windows", release_build: true, env: &get, exe: Some(exe), exists: &exists, msi_dir: None, msi_user_dir: None }),
         InstallKind::WindowsPortable
     );
 }
@@ -121,7 +121,15 @@ fn an_msi_install_outside_program_files_is_recognised() {
     // solidcraft-cli.exe is beside it.
     let exists = |_: &Path| true;
     let kind = |msi_dir: Option<&str>| {
-        detect(&Probe { os: "windows", release_build: true, env: &get, exe: Some(exe.clone()), exists: &exists, msi_dir: msi_dir.map(PathBuf::from) })
+        detect(&Probe {
+            os: "windows",
+            release_build: true,
+            env: &get,
+            exe: Some(exe.clone()),
+            exists: &exists,
+            msi_dir: msi_dir.map(PathBuf::from),
+            msi_user_dir: None,
+        })
     };
     // The installer records [INSTALLFOLDER], which ends in a backslash; Windows paths ignore case.
     assert_eq!(kind(Some(r"D:\Program Files\SolidCraft\")), InstallKind::WindowsMsi);
@@ -130,6 +138,40 @@ fn an_msi_install_outside_program_files_is_recognised() {
     assert_eq!(kind(None), InstallKind::WindowsPortable);
     assert_eq!(kind(Some("")), InstallKind::WindowsPortable);
     assert_eq!(kind(Some(r"D:\Program Files\SolidCraft2\")), InstallKind::WindowsPortable, "a folder whose name only starts the same");
+}
+
+/// A "just for me" MSI install (`%LocalAppData%\Programs\SolidCraft`, recorded under HKCU) is
+/// updated by the MSI in the per-user context, not swapped like the portable zip beside which it
+/// looks the same; an all-users record of the same folder wins.
+#[test]
+fn per_user_msi_install_is_told_apart() {
+    let exe = PathBuf::from(r"C:\Users\a b\AppData\Local\Programs\SolidCraft\solidcraft.exe");
+    let get = |k: &str| match k {
+        "ProgramFiles" | "ProgramW6432" => Some(r"C:\Program Files".to_string()),
+        "LOCALAPPDATA" => Some(r"C:\Users\a b\AppData\Local".to_string()),
+        _ => None,
+    };
+    let exists = |_: &Path| true;
+    let kind = |machine: Option<&str>, user: Option<&str>| {
+        detect(&Probe {
+            os: "windows",
+            release_build: true,
+            env: &get,
+            exe: Some(exe.clone()),
+            exists: &exists,
+            msi_dir: machine.map(PathBuf::from),
+            msi_user_dir: user.map(PathBuf::from),
+        })
+    };
+    let here = r"c:\users\a b\appdata\local\programs\solidcraft\";
+    assert_eq!(kind(None, Some(here)), InstallKind::WindowsMsiPerUser);
+    assert_eq!(kind(Some(r"C:\Program Files\SolidCraft\"), Some(here)), InstallKind::WindowsMsiPerUser, "an all-users install elsewhere");
+    assert_eq!(kind(Some(here), Some(here)), InstallKind::WindowsMsi);
+    // One recorded folder inside the other: the deeper one is the install.
+    assert_eq!(kind(Some(r"C:\Users\a b\AppData\Local\Programs\"), Some(here)), InstallKind::WindowsMsiPerUser);
+    assert_eq!(kind(Some(here), Some(r"C:\Users\a b\AppData\Local\Programs")), InstallKind::WindowsMsi);
+    assert_eq!(kind(None, None), InstallKind::WindowsPortable);
+    assert_eq!(asset_name(&InstallKind::WindowsMsiPerUser, "x86_64", "0.51.0").as_deref(), Some("solidcraft-windows-x64.msi"));
 }
 
 /// The assets of v0.10.0, as published.
@@ -168,6 +210,16 @@ fn release() -> Release {
 }
 
 #[test]
+fn a_lone_exe_falls_back_to_the_raw_exe_when_a_release_has_no_portable_zip() {
+    let mut r = release();
+    r.assets.retain(|a| !a.name.ends_with("-portable.zip"));
+    let name = |arch: &str| r.asset_for(&InstallKind::WindowsExe, arch).map(|a| a.name.clone());
+    assert_eq!(name("x86_64").as_deref(), Some("SolidCraft-0.10.0-windows-x64.exe"));
+    // Only x64 ever had the raw .exe.
+    assert_eq!(name("aarch64"), None);
+}
+
+#[test]
 fn each_installation_gets_its_own_file() {
     let r = release();
     let name = |k: InstallKind, arch: &str| r.asset_for(&k, arch).map(|a| a.name.clone());
@@ -180,7 +232,8 @@ fn each_installation_gets_its_own_file() {
     assert_eq!(name(InstallKind::WindowsMsi, "aarch64").as_deref(), Some("solidcraft-windows-arm64.msi"));
     assert_eq!(name(InstallKind::WindowsMsi, "x86").as_deref(), Some("solidcraft-windows-x86.msi"));
     assert_eq!(name(InstallKind::WindowsPortable, "x86_64").as_deref(), Some("solidcraft-windows-x64-portable.zip"));
-    assert_eq!(name(InstallKind::WindowsExe, "x86_64").as_deref(), Some("SolidCraft-0.10.0-windows-x64.exe"));
+    // The lone .exe updates from the portable zip (the same app, compressed).
+    assert_eq!(name(InstallKind::WindowsExe, "x86_64").as_deref(), Some("solidcraft-windows-x64-portable.zip"));
     assert_eq!(name(InstallKind::WindowsExe, "aarch64").as_deref(), Some("solidcraft-windows-arm64-portable.zip"));
     assert_eq!(name(InstallKind::MacApp("/A.app".into()), "aarch64").as_deref(), Some("solidcraft-macos-universal.dmg"));
     assert_eq!(name(InstallKind::Other, "x86_64"), None);
@@ -274,6 +327,62 @@ fn every_launch_checks_and_the_open_app_checks_daily() {
 }
 
 #[test]
+fn the_policy_interval_sets_the_hours_between_automatic_checks() {
+    let now = 1_800_000_000.0;
+    // Unset, and every value outside 1 to 168, is today's day.
+    assert_eq!(check_interval_s(None), CHECK_INTERVAL_S);
+    assert_eq!(check_interval_s(Some(24)), CHECK_INTERVAL_S);
+    for bad in [0, 169, u32::MAX] {
+        assert_eq!(check_interval_s(Some(bad)), CHECK_INTERVAL_S, "{bad}");
+    }
+    assert_eq!(check_interval_s(Some(1)), 3600.0);
+    assert_eq!(check_interval_s(Some(168)), 168.0 * 3600.0);
+    // A policy of 6 hours: the next check is six hours after a success, the start still checks.
+    let six = check_interval_s(Some(6));
+    let mut m = Memo::default();
+    m.checked_every(now, &Ok(release()), six);
+    assert_eq!(m.next_check, now + 6.0 * 3600.0);
+    assert!(!m.due_every(now + 5.0 * 3600.0, false, six));
+    assert!(m.due_every(now + 6.0 * 3600.0, false, six));
+    assert!(m.due_every(now + 60.0, true, six), "the check at start stays");
+    // Unset: exactly the day that checked() and due() always used.
+    let mut unset = Memo::default();
+    unset.checked_every(now, &Ok(release()), check_interval_s(None));
+    let mut plain = Memo::default();
+    plain.checked(now, &Ok(release()));
+    assert_eq!(unset.next_check, plain.next_check);
+    assert!(!unset.due_every(now + CHECK_INTERVAL_S - 1.0, false, check_interval_s(None)));
+    assert!(unset.due_every(now + CHECK_INTERVAL_S, false, check_interval_s(None)));
+    // A failure retries after an hour and a rate limit waits as GitHub says, whatever the interval.
+    let week = check_interval_s(Some(168));
+    m.checked_every(now, &Err(FetchError::Failed("offline".into())), week);
+    assert_eq!(m.next_check, now + RETRY_AFTER_FAILURE_S);
+    m.checked_every(now, &Err(FetchError::RateLimited { retry_after_s: 1800 }), week);
+    assert_eq!(m.next_check, now + 1800.0);
+    assert!(!m.due_every(now + 1700.0, true, week), "the rate limit holds at launch");
+    // A next check further off than the interval (an earlier run's day, then a policy of 2 hours) is due.
+    let mut old = Memo { next_check: now + CHECK_INTERVAL_S, ..Memo::default() };
+    assert!(old.due_every(now, false, check_interval_s(Some(2))));
+    old.next_check = now + 3600.0;
+    assert!(!old.due_every(now, false, check_interval_s(Some(2))));
+}
+
+#[test]
+fn the_policy_interval_reaches_the_scheduler_in_the_app() {
+    let dir = scratch();
+    let (feed, _version) = next_release_feed(&dir.0);
+    let mut h = crate::scenario::Harness::new();
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateCheckInterval": 6}"#);
+    h.app.updater.feed = Some(feed);
+    let now = unix_now();
+    h.frame();
+    assert_eq!(h.app.updater.status, Status::Checking, "the launch checks at once");
+    wait_for_check(&mut h);
+    let next = h.app.preferences.update.next_check;
+    assert!(next > now + 6.0 * 3600.0 - 60.0 && next < now + 6.0 * 3600.0 + 600.0, "six hours later, not a day");
+}
+
+#[test]
 fn the_rate_limit_holds_at_launch_too() {
     let mut m = Memo::default();
     let now = 1_800_000_000.0;
@@ -356,6 +465,25 @@ fn a_new_launch_checks_even_when_the_last_check_was_today() {
     assert!(h.app.updater.rx.is_none() && h.app.updater.status == Status::Idle);
 }
 
+/// The window froze for good when the check's thread asked for a repaint while a frame read egui's
+/// context inside its own read of it (the tab strip's `ctx.viewport_id()` inside `ctx.data`): the
+/// inner read waited on the repaint, which waited on the outer read (#21091). No frame nests them.
+#[test]
+fn the_window_never_locks_its_context_inside_its_own_lock_while_a_check_runs() {
+    let dir = scratch();
+    let (feed, version) = next_release_feed(&dir.0);
+    let (release, nested) = egui::Context::record_nested_locks(|| {
+        let mut h = crate::scenario::Harness::new();
+        h.app.updater.feed = Some(feed);
+        h.frame();
+        wait_for_check(&mut h);
+        h.frames(3);
+        h.app.updater.release.as_ref().map(|r| r.version().to_string())
+    });
+    assert_eq!(release, Some(version), "the check ran");
+    assert!(nested.is_empty(), "{} nested context locks, the first:\n{}", nested.len(), nested.first().map_or("", String::as_str));
+}
+
 #[test]
 fn turning_off_automatic_checks_stops_the_launch_check() {
     let dir = scratch();
@@ -370,7 +498,12 @@ fn turning_off_automatic_checks_stops_the_launch_check() {
 
 /// A computer whose administrator set `CheckForUpdates` to `on` (#10260).
 fn update_policy(on: bool) -> crate::policy::Policy {
-    crate::policy::Policy { mandatory: crate::policy::Layer { check_for_updates: Some(on), ..Default::default() }, ..Default::default() }
+    crate::policy::Policy::from_json(&format!(r#"{{"CheckForUpdates": {}}}"#, u8::from(on)))
+}
+
+/// The person's own `check_updates`, as the preferences file keeps it under a policy.
+fn saved_check_updates(app: &SolveApp) -> Option<bool> {
+    serde_json::from_str::<serde_json::Value>(&app.prefs()).ok()?["preferences"]["check_updates"].as_bool()
 }
 
 #[test]
@@ -390,7 +523,8 @@ fn an_organizations_policy_turns_update_checks_off_whatever_the_preference_says(
     check_now(&mut h.app, &ctx);
     h.frames(3);
     assert!(h.app.updater.rx.is_none() && h.app.updater.release.is_none());
-    assert!(h.app.preferences.check_updates, "the person's own choice is kept for when the policy goes");
+    assert!(!h.app.preferences.check_updates, "the policy's value is in force");
+    assert_eq!(saved_check_updates(&h.app), Some(true), "the person's own choice is kept for when the policy goes");
 }
 
 #[test]
@@ -404,7 +538,7 @@ fn an_organizations_policy_keeps_update_checks_on_whatever_the_preference_says()
     h.frame();
     wait_for_check(&mut h);
     assert_eq!(h.app.updater.release.as_ref().map(|r| r.version().to_string()), Some(version));
-    assert!(!h.app.preferences.check_updates);
+    assert_eq!(saved_check_updates(&h.app), Some(false), "the person's own choice is kept");
 }
 
 #[test]
@@ -421,7 +555,11 @@ fn a_setting_under_policy_shows_the_organizations_value_and_cannot_be_changed() 
         h.app.updater.feed = Some(feed);
         h.app.policy = update_policy(on);
         let reply = h.call("ui.prefs", json!({"open":"General"}));
-        assert_eq!(reply["result"]["policy"], json!({"locked": ["check_updates"], "check_updates": on}), "{reply}");
+        assert_eq!(
+            reply["result"]["policy"],
+            json!({"locked": ["check_updates"], "check_updates": on, "settings": {"check_updates": on}, "off": []}),
+            "{reply}"
+        );
         assert_eq!(reply["result"]["check_updates"], json!(!on), "the stored preference is reported as stored");
         crate::prefs::reveal_preference(&mut h, "prefs:check_updates");
         let tree = h.output.accesskit_update.as_ref().unwrap();
@@ -437,10 +575,12 @@ fn a_setting_under_policy_shows_the_organizations_value_and_cannot_be_changed() 
         assert_eq!(refused["ok"], json!(false), "{refused}");
         assert!(refused["error"].as_str().unwrap().contains("set by your organization's policy"), "{refused}");
         assert_eq!(h.call("ui.prefs", json!({"check_updates": !on}))["ok"], json!(true));
-        assert_eq!(h.app.preferences.check_updates, !on);
+        assert_eq!(h.app.preferences.check_updates, on, "the policy's value stays in force");
+        assert_eq!(saved_check_updates(&h.app), Some(!on));
         // Restore page defaults leaves it too: the person's choice outlives the policy.
         assert_eq!(h.call("ui.prefs", json!({"button":"defaults"}))["ok"], json!(true));
-        assert_eq!(h.app.preferences.check_updates, !on, "policy {on}: defaults keep the stored choice");
+        assert_eq!(h.app.preferences.check_updates, on);
+        assert_eq!(saved_check_updates(&h.app), Some(!on), "policy {on}: defaults keep the stored choice");
     }
     // Without a policy the reply names none, and the setting changes as before.
     let mut h = crate::scenario::Harness::new();
@@ -506,7 +646,7 @@ fn help_check_shows_progress_and_up_to_date_then_closes() {
     h.frames(2);
     assert_eq!(h.app.updater.status, Status::UpToDate);
     assert!(h.widget("SolidCraft is up to date.").is_some());
-    assert!(h.widget("Download").is_none() && h.widget("Update now").is_none());
+    assert!(h.widget("Download in web browser").is_none() && h.widget("Update now").is_none());
     let [x, y] = h.widget("Close").unwrap();
     h.call("ui.click", json!({"x": x, "y": y}));
     assert!(!h.app.updater.open);
@@ -604,15 +744,17 @@ fn the_title_bar_offers_the_new_version_and_opens_the_update_window() {
     h.frame();
     wait_for_check(&mut h);
     h.frames(2);
-    // An accent pill reading "Update to <version>", left of the Settings/Help/Report cluster.
+    // The transient Update pill follows the saved End items, rather than preceding Assistant.
     let label = format!("Update to {version}");
     let at = h.widget(&label).unwrap_or_else(|| panic!("no `{label}` in the title bar"));
     let pill = crate::scenario::rect_of("titlebar:update").unwrap();
     assert!(pill.contains(egui::pos2(at[0] as f32, at[1] as f32)));
-    let assistant = crate::scenario::rect_of("titlebar:assistant").unwrap();
-    assert!(pill.right() < assistant.left() && assistant.left() - pill.right() < 12.0, "beside Assistant: {pill:?} {assistant:?}");
+    let version_rect = crate::scenario::rect_of("titlebar:version").unwrap();
+    assert!((pill.left() - version_rect.right() - crate::ui_kit::app_bar_layout::application::GAP).abs() < 0.5);
     assert!((pill.center().y - report.center().y).abs() < 1.0 && pill.height() <= report.height());
-    assert_eq!(crate::scenario::rect_of("titlebar:report"), Some(report), "Report a bug stays where it was");
+    let shifted_report = crate::scenario::rect_of("titlebar:report").unwrap();
+    assert_eq!(shifted_report.size(), report.size(), "adding a transient keeps the Report control's size");
+    assert!(!shifted_report.intersects(pill), "End-stack neighbours move aside for the update pill");
     assert!(!h.app.updater.open, "no window pops up by itself");
     assert!(crate::scenario::rect_of("update:window").is_none());
     // Clicking it opens the Update window (not a modal: the bar stays usable).
@@ -628,6 +770,116 @@ fn the_title_bar_offers_the_new_version_and_opens_the_update_window() {
     assert!(h.widget(&label).is_none(), "Remind me later hides it");
 }
 
+/// #18688: the first update offer and the community links have distinct hit
+/// regions in the measured application-bar layout, including at narrower widths.
+#[test]
+fn an_update_notice_never_overlaps_community_links_or_document_tabs() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.check_updates = false;
+    h.app.preferences.show_donate_button = true;
+    h.app.preferences.show_discord_button = true;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.call("ui.resize", json!({"width":1920,"height":720}));
+    assert!(crate::scenario::rect_of("titlebar:update").is_none());
+
+    h.app.updater.release = Some(Release::parse(br#"{"tag_name":"v999.0.0","assets":[]}"#).unwrap());
+    assert!(offered(&h.app).is_some());
+    // Check the first actual update-offer frame; the registry is reset each frame.
+    h.frame();
+
+    for width in [1920.0, 1500.0, 1280.0, 1200.0, 1000.0, 850.0] {
+        if width != 1920.0 {
+            h.call("ui.resize", json!({"width":width,"height":720}));
+        }
+        let rect = crate::scenario::rect_of;
+        if width == 1920.0 {
+            assert!(rect("titlebar:update").is_some(), "wide title bar has a visible update offer");
+        }
+        let visible: Vec<_> = ["titlebar:kofi", "titlebar:discord", "titlebar:update", "titlebar:report", "titlebar:version", "titlebar:assistant"]
+            .into_iter()
+            .filter_map(|id| rect(id).map(|bounds| (id, bounds)))
+            .collect();
+        for (i, (a, ra)) in visible.iter().enumerate() {
+            for (b, rb) in visible.iter().skip(i + 1) {
+                assert!(!ra.intersects(*rb), "{width}: {a} overlaps {b}: {ra:?}, {rb:?}");
+            }
+        }
+        if let Some(tab) = rect("tab:design:0") {
+            for (id, bounds) in &visible {
+                assert!(!tab.intersects(*bounds), "{width}: document tab overlaps {id}: {tab:?}, {bounds:?}");
+            }
+        }
+    }
+}
+
+fn windows_update_offer(notes: &str) -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.check_updates = false;
+    h.app.updater.kind = Some(InstallKind::WindowsMsi);
+    h.app.updater.managed = Some(None);
+    h.app.services.http_get = Some(Arc::new(|_| panic!("the offer must not fetch anything")));
+    h.app.services.http_download = Some(Arc::new(|_, _, _| panic!("do not install in this test")));
+    h.app.updater.release = Some(Release::parse(json!({"tag_name":"v999.0.0","body":notes,"assets":[]}).to_string().as_bytes()).unwrap());
+    h.app.updater.open = true;
+    h
+}
+
+#[test]
+fn russian_update_actions_fit_when_the_window_is_narrow() {
+    let notes = "- Confirm the full footer stays visible even with a long list of release notes.\n".repeat(28);
+    for (width, action) in [(449, "cancel"), (220, "apply")] {
+        let mut h = windows_update_offer(&notes);
+        h.app.preferences.language = "ru".into();
+        h.call("ui.resize", json!({"width":width,"height":365}));
+        h.frames(3);
+        let footer = crate::scenario::rect_of("dialog:footer").unwrap();
+        let window = crate::scenario::rect_of("update:window").unwrap();
+        let screen = h.ctx.content_rect();
+        assert!(screen.contains_rect(footer) && window.contains_rect(footer), "{width}: footer {footer:?} is visible in {window:?}");
+        for (key, label) in
+            [("dialog:ok", "Установить (закроет SolidCraft)"), ("dialog:apply", "Пропустить эту версию"), ("dialog:cancel", "Напомнить позже")]
+        {
+            let target = crate::scenario::rect_of(key).unwrap();
+            assert!(footer.contains_rect(target), "{width}: {label} target {target:?} in {footer:?}");
+            let paint = h.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => Some((shape.clip_rect, text.visual_bounding_rect())),
+                _ => None,
+            });
+            let (clip, label_rect) = paint.unwrap_or_else(|| panic!("{width}: {label} is painted"));
+            assert!(clip.contains_rect(label_rect) && footer.contains_rect(label_rect), "{width}: {label} {label_rect:?} clipped to {clip:?}");
+        }
+        let point = crate::scenario::rect_of(&format!("dialog:{action}")).unwrap().center();
+        h.call("ui.click", json!({"x":point.x,"y":point.y}));
+        assert!(!h.app.updater.open);
+        if action == "apply" {
+            assert_eq!(h.app.preferences.update.skipped, "999.0.0");
+        } else {
+            assert!(h.app.preferences.update.remind_after > 0.0);
+            assert!(h.app.preferences.update.skipped.is_empty());
+        }
+    }
+}
+
+#[test]
+fn release_note_pr_numbers_are_painted_once_and_keep_their_link() {
+    let target = "https://github.com/tangency-labs/solidcraft/pull/16906";
+    let mut h = windows_update_offer(&format!("- Faster rebuilds by somebody in {target}."));
+    h.frames(3);
+    let mut labels = h.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text.contains("#16906") => Some(&text.galley.job),
+        _ => None,
+    });
+    let label = labels.next().expect("the release note shows its PR number");
+    assert!(labels.next().is_none(), "the PR number is painted only once");
+    assert_eq!(label.text, "#16906");
+    assert!(label.sections.iter().all(|section| section.format.color == Tokens::get().accent), "the link uses the theme accent");
+    let [x, y] = h.widget("#16906").expect("the visible PR number is a native link");
+    h.call("ui.click", json!({"x":x,"y":y}));
+    assert_eq!(h.take_opened(), [target]);
+}
+
 #[test]
 fn the_pill_shortens_in_a_narrow_title_bar() {
     let dir = scratch();
@@ -639,27 +891,72 @@ fn the_pill_shortens_in_a_narrow_title_bar() {
     let wide = crate::scenario::rect_of("titlebar:update").unwrap();
     let label = format!("Update to {version}");
     assert!(h.widget(&label).is_some());
-    // Narrower and narrower: the pill never grows, never reaches Report a bug, and its label gives
+    // Narrower and narrower: the pill never grows or overlaps Report a bug, and its label gives
     // way (to "Update", then the icon alone) before the document tabs run out of room.
     let mut last = wide.width();
     let mut shortened = false;
     for width in [1000.0, 800.0, 700.0, 600.0, 520.0, 440.0] {
         h.call("ui.resize", json!({"width": width, "height": 600}));
         h.frames(3);
-        let report = crate::scenario::rect_of("titlebar:report").unwrap();
+        // Report a bug itself may now sit behind the More menu in a very narrow bar.
+        let report = crate::scenario::rect_of("titlebar:report");
         // Icon alone, it keeps the full text for screen readers.
         let pill = crate::scenario::rect_of("titlebar:update").filter(|_| h.widget(&label).is_some() || h.widget("Update").is_some());
         if let Some(p) = pill {
             assert!(p.width() <= last + 0.5, "at {width}: {p:?} grew from {last}");
-            assert!(p.right() <= report.left(), "at {width}: {p:?} overlaps Report a bug {report:?}");
+            if let Some(report) = report {
+                // Saved-list End order puts the transient after Report, so check separation in either direction.
+                assert!(!p.intersects(report), "at {width}: {p:?} overlaps Report a bug {report:?}");
+            }
             last = p.width();
         }
         shortened |= pill.is_none_or(|p| p.width() < wide.width());
         if width == 1000.0 {
-            assert!(h.widget("Update").is_some() && h.widget(&label).is_none(), "the short label keeps room for the tabs");
+            // The bar now gives parts up only when they do not fit: at 1000 the full label still has room.
+            assert!(h.widget(&label).is_some(), "the full label still fits at 1000");
         }
     }
     assert!(shortened, "the long label gives way in a narrow bar");
+}
+
+/// Update, Donate and Discord are one kind of chip: the same height in both panel layouts, never
+/// crossing each other or Report a bug, at a wide and at narrow window widths.
+#[test]
+fn the_update_chip_matches_the_link_chips_in_both_layouts() {
+    let dir = scratch();
+    let (feed, _) = next_release_feed(&dir.0);
+    let mut h = crate::scenario::Harness::new();
+    h.app.updater.feed = Some(feed);
+    h.frame();
+    wait_for_check(&mut h);
+    let mut seen = Vec::new();
+    for layout in ["floating", "docked"] {
+        h.call("ui.set", json!({"layout": layout}));
+        for width in [1920.0, 1280.0, 1024.0, 900.0] {
+            h.call("ui.resize", json!({"width": width, "height": 720}));
+            h.frames(3);
+            let chips: Vec<_> = ["titlebar:update", "titlebar:kofi", "titlebar:discord", "titlebar:report"]
+                .into_iter()
+                .filter_map(|name| crate::scenario::rect_of(name).map(|r| (name, r)))
+                .collect();
+            assert!(chips.iter().any(|(n, _)| *n == "titlebar:update"), "{layout} {width}: Update is on the bar");
+            if width == 1920.0 {
+                for name in ["titlebar:kofi", "titlebar:discord"] {
+                    assert!(chips.iter().any(|(n, _)| *n == name), "{layout} {width}: {name} is on the bar");
+                }
+            }
+            for (name, r) in &chips {
+                assert_eq!(r.height(), solidcraft_ui_kit::app_bar::PILL_HEIGHT, "{layout} {width}: {name} {r:?}");
+                for (other, o) in &chips {
+                    assert!(name == other || !r.intersects(*o), "{layout} {width}: {name} {r:?} crosses {other} {o:?}");
+                }
+            }
+            seen.push((width as u32, chips));
+        }
+    }
+    // The bar draws the chips the same way in either panel layout.
+    let (floating, docked) = seen.split_at(4);
+    assert_eq!(floating, docked);
 }
 
 #[test]
@@ -707,6 +1004,20 @@ fn release_notes_read_as_markdown() {
         ))
     );
     assert_eq!(b.get(5), Some(&Block::Paragraph(vec![Span::Text("See https://example.com/x.".into())])));
+    assert_eq!(
+        parse_markdown("<details>\n<summary>Install</summary>\n\nText\n\n</details>"),
+        vec![Block::Heading(vec![Span::Text("Install".into())]), Block::Paragraph(vec![Span::Text("Text".into())])]
+    );
+    assert_eq!(
+        parse_markdown("Before\n<details>\n<summary> **Install** </summary>  \n- Text\n</details>\n## Changes\nAfter"),
+        vec![
+            Block::Paragraph(vec![Span::Text("Before".into())]),
+            Block::Heading(vec![Span::Strong("Install".into())]),
+            Block::Item(0, vec![Span::Text("Text".into())]),
+            Block::Heading(vec![Span::Text("Changes".into())]),
+            Block::Paragraph(vec![Span::Text("After".into())]),
+        ]
+    );
     // Unclosed markers and odd input show as written, without panicking.
     for s in ["**open", "`tick", "[a](b", "[a]", "#", "- ", "é**", "https://github.com/", "**[x](y)**"] {
         let _ = parse_markdown(s);
@@ -827,7 +1138,7 @@ fn unavailable_preferences_show_disabled_update_controls_and_real_values() {
                     assert_eq!(controls[0].1.toggled(), Some(if checked { Toggled::True } else { Toggled::False }));
                 }
             }
-            let reason = solidcraft_ui_text::tr("update.check_unavailable");
+            let reason = solidcraft_ui_text::tr_by_id("update.check_unavailable");
             assert_eq!(tree.nodes.iter().filter(|(_, node)| node.role() == Role::Label && node.value() == Some(reason)).count(), 1);
             let texts: Vec<_> = h
                 .shapes
@@ -837,12 +1148,9 @@ fn unavailable_preferences_show_disabled_update_controls_and_real_values() {
             assert!(texts.contains(&reason), "{kind:?}: the unavailable reason is painted");
             assert!(h.widget("Up to date").is_none(), "unavailability is not a successful check");
             let note = match &kind {
-                InstallKind::Web => solidcraft_ui_text::tr("update.prefs_web").to_string(),
-                InstallKind::Flatpak(id) => solidcraft_ui_text::format(
-                    "update.prefs_flatpak",
-                    &[("version", current_version()), ("command", &format!("flatpak update {id}"))],
-                ),
-                _ => solidcraft_ui_text::format("update.prefs_dev", &[("version", current_version())]),
+                InstallKind::Web => solidcraft_ui_text::tr_by_id("update.prefs_web").to_string(),
+                InstallKind::Flatpak(id) => tr!("update.prefs_flatpak", version = current_version(), command = &format!("flatpak update {id}")),
+                _ => tr!("update.prefs_dev", version = current_version()),
             };
             assert!(
                 tree.nodes.iter().any(|(_, node)| node.role() == Role::Button && node.label() == Some(note.as_str()) && !node.is_disabled()),
@@ -887,7 +1195,7 @@ fn general_updates_show_real_status_and_time_and_check_now_uses_the_existing_fee
             assert_eq!(controls[0].1.toggled(), Some(egui::accesskit::Toggled::False));
         }
     }
-    let checked = solidcraft_ui_text::format("prefs.general.last_check", &[("time", &solidcraft_engine::crash::utc(1_700_000_000))]);
+    let checked = tr!("prefs.general.last_check", time = &solidcraft_engine::crash::utc(1_700_000_000));
     assert!(h.widget(&checked).is_some(), "the persisted check time is shown");
     let button = crate::scenario::rect_of("prefs:check_now").unwrap();
     h.step(&json!({"click":[button.center().x, button.center().y]})).unwrap();
@@ -1019,7 +1327,7 @@ fn a_managed_install_points_to_its_manager_instead_of_updating_itself() {
     let (mut h, _dir) = open_update_window(Some("ArtCraft Launcher"));
     assert_eq!(install_method(&mut h.app), None, "no AppImage self-replace");
     assert!(h.widget("Update available: update SolidCraft in ArtCraft Launcher").is_some());
-    for gone in ["Update now", "Download", "Open release page"] {
+    for gone in ["Update now", "Download in web browser", "Open release page"] {
         assert!(h.widget(gone).is_none(), "{gone} is not offered");
     }
     assert!(h.widget("Skip this version").is_some() && h.widget("Remind me later").is_some());
@@ -1033,7 +1341,9 @@ fn an_unmanaged_install_updates_itself_as_before() {
     let (mut h, _dir) = open_update_window(None);
     assert_eq!(install_method(&mut h.app), Some(install::Method::AppImage("/home/me/SolidCraft.AppImage".into())));
     assert!(h.widget("Update now").is_some());
-    assert!(h.widget("Download").is_some());
+    // Next to the one-click update, the other button only opens the file's link in the web browser,
+    // and its label says so (#22585).
+    assert!(h.widget("Download in web browser").is_some());
     assert!(h.widget("Update available: update SolidCraft in ArtCraft Launcher").is_none());
 }
 
@@ -1319,4 +1629,122 @@ fn graphics_restart_without_a_native_host_never_closes_the_app() {
     assert!(!h.app.quit_requested && h.app.docs.quitting.is_none());
     assert!(take_launch(&mut h.app).is_none());
     assert!(!take_graphics_restart(&mut h.app));
+}
+
+const FEED: &str = "https://updates.example.org/solidcraft/latest.json";
+
+/// The least a feed has to say: a tag, the checksum list and one package, on the organization's server.
+fn feed_json(with_sums: bool) -> Vec<u8> {
+    let mut assets = vec![
+        json!({"name": "solidcraft-linux-x86_64.AppImage", "browser_download_url": "https://updates.example.org/solidcraft/1.2.3/solidcraft-linux-x86_64.AppImage", "size": 3}),
+    ];
+    if with_sums {
+        assets.push(json!({"name": "SHA256SUMS.txt", "browser_download_url": "https://updates.example.org/solidcraft/1.2.3/SHA256SUMS.txt"}));
+    }
+    json!({"tag_name": "v1.2.3", "prerelease": false, "draft": false, "assets": assets}).to_string().into_bytes()
+}
+
+/// A network that records what it was asked and answers `feed` at [`FEED`] and `github` at GitHub.
+fn fetcher(feed: Result<Vec<u8>, FetchError>, github: Vec<u8>, asked: Arc<std::sync::Mutex<Vec<String>>>) -> HttpGet {
+    Arc::new(move |url: &str| {
+        asked.lock().unwrap().push(url.to_string());
+        match url {
+            FEED => feed.clone(),
+            LATEST_API => Ok(github.clone()),
+            other => Err(FetchError::Failed(format!("unexpected {other}"))),
+        }
+    })
+}
+
+#[test]
+fn a_feed_answers_with_the_least_github_does_and_its_packages_may_live_on_its_own_server() {
+    let r = Release::parse_feed(&feed_json(true)).unwrap();
+    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v1.2.3", "1.2.3", 2));
+    assert!(r.assets.iter().all(|a| a.url.starts_with("https://updates.example.org/")));
+    assert_eq!(r.page, RELEASES_PAGE, "no page given: the releases page");
+    // GitHub's own parser still takes only GitHub's links.
+    assert!(Release::parse(&feed_json(true)).unwrap().assets.is_empty());
+    // Not https, or not a release: refused.
+    let http =
+        json!({"tag_name": "v1.2.3", "assets": [{"name": "SHA256SUMS.txt", "browser_download_url": "http://updates.example.org/SHA256SUMS.txt"}]});
+    assert!(Release::parse_feed(http.to_string().as_bytes()).is_err(), "an http asset is dropped, leaving no checksum list");
+    assert!(Release::parse_feed(json!({"tag_name": "v1.2.3", "prerelease": true}).to_string().as_bytes()).is_err());
+    assert!(Release::parse_feed(json!({"tag_name": "v1.2.3", "draft": true}).to_string().as_bytes()).is_err());
+    assert!(Release::parse_feed(b"<html>").is_err());
+}
+
+#[test]
+fn a_feed_without_the_checksum_list_or_any_assets_is_a_failed_feed() {
+    assert!(Release::parse_feed(&feed_json(false)).is_err());
+    assert!(Release::parse_feed(br#"{"tag_name":"v1.2.3"}"#).is_err());
+    assert!(Release::parse_feed(br#"{"tag_name":"v1.2.3","assets":[]}"#).is_err());
+}
+
+#[test]
+fn a_feed_may_spell_https_in_any_case() {
+    let upper = String::from_utf8(feed_json(true)).unwrap().replace("https://", "HTTPS://");
+    let r = Release::parse_feed(upper.as_bytes()).unwrap();
+    assert!(r.from_feed && r.assets.iter().all(|a| a.url.starts_with("HTTPS://")), "{r:?}");
+    let github = br#"{"tag_name":"v1.2.3","assets":[{"name":"a","browser_download_url":"HTTPS://example.org/a"}]}"#;
+    assert!(Release::parse(github).unwrap().assets.is_empty(), "GitHub's allowlist is unchanged");
+}
+
+#[test]
+fn the_check_asks_the_feed_and_never_github_while_the_feed_works() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let get = fetcher(Ok(feed_json(true)), br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
+    let r = fetch_latest(None, Some(&get), Some(FEED)).unwrap();
+    assert_eq!(r.tag, "v1.2.3");
+    assert_eq!(*asked.lock().unwrap(), [FEED]);
+}
+
+#[test]
+fn without_a_feed_the_check_asks_github_exactly_as_before() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let get = fetcher(Ok(feed_json(true)), br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
+    assert_eq!(fetch_latest(None, Some(&get), None).unwrap().tag, "v9.9.9");
+    assert_eq!(*asked.lock().unwrap(), [LATEST_API]);
+}
+
+#[test]
+fn a_failed_feed_fails_the_check_and_github_is_never_asked() {
+    for (case, feed) in [
+        ("network error", Err(FetchError::Failed("no route".into()))),
+        ("not 200", Err(FetchError::Failed("HTTP 503".into()))),
+        ("rate limited", Err(FetchError::RateLimited { retry_after_s: 60 })),
+        ("unparsable", Ok(b"<html>not json</html>".to_vec())),
+        ("not a version", Ok(br#"{"tag_name":"latest","assets":[]}"#.to_vec())),
+        ("no assets", Ok(br#"{"tag_name":"v1.2.3"}"#.to_vec())),
+        ("no checksum list", Ok(feed_json(false))),
+    ] {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let get = fetcher(feed, br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
+        assert!(fetch_latest(None, Some(&get), Some(FEED)).is_err(), "{case}: the feed's failure is reported");
+        assert_eq!(*asked.lock().unwrap(), [FEED], "{case}: GitHub is never asked");
+    }
+}
+
+#[test]
+fn the_test_feed_file_wins_over_the_policy_feed() {
+    let dir = scratch();
+    let file = dir.0.join("feed.json");
+    std::fs::write(&file, br#"{"tag_name":"v3.0.0","assets":[]}"#).unwrap();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let get = fetcher(Ok(feed_json(true)), Vec::new(), asked.clone());
+    assert_eq!(fetch_latest(Some(&file), Some(&get), Some(FEED)).unwrap().tag, "v3.0.0");
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_check_started_by_the_app_reads_the_policy_feed() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut h = crate::scenario::Harness::new();
+    h.app.services.http_get = Some(fetcher(Ok(feed_json(true)), Vec::new(), asked.clone()));
+    h.app.policy = crate::policy::Policy::from_json(&format!(r#"{{"UpdateFeedUrl": "{FEED}"}}"#));
+    assert_eq!(h.app.policy.update_feed_url(), Some(FEED));
+    let ctx = egui::Context::default();
+    start(&mut h.app, &ctx, true);
+    wait_for_check(&mut h);
+    assert_eq!(*asked.lock().unwrap(), [FEED]);
+    assert_eq!(h.app.updater.release.as_ref().map(|r| r.tag.as_str()), Some("v1.2.3"));
 }

@@ -11,14 +11,22 @@
     clippy::redundant_closure,
     clippy::panic
 )] // a test's fixtures
+use solidcore::eval::Frame;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::Point2;
+use solidcore::offset::offset_executive::p1::OffsetExecutive;
+use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
 use solidcore::primitive::api_primitives as primitives;
+use solidcore::prism::extrude::extrude_region;
+use solidcore::prism::profile::{Loop2, Region2, Seg2};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+use solidcore::topology::edge::NotificationStores;
+use solidcore::topology::integrity;
 use solidcore::{Brep, Vec3};
-use solidcore_convert::brep::{to_kernel, to_record, Order, Unsupported};
+use solidcore_convert::brep::{to_kernel, to_kernel_body, to_record, Order, Unsupported};
 use solidcore_record::brep::{
     Brep as Record, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace,
     Region, Shell, Surface, Vertex, VERSION,
@@ -41,7 +49,11 @@ fn volume(k: &Kernel, b: &mut Brep) -> f64 {
 
 fn valid(k: &mut Kernel, b: &mut Brep) {
     let c = check_brep(k, b, CheckLevel::Level2).unwrap();
-    assert_eq!(c.pointers_status, 1000, "pointers");
+    assert_eq!(
+        c.pointers,
+        solidcore::topology::brep::validation::PointerCheck::Passed,
+        "pointers"
+    );
     assert_eq!(
         c.assert_valid,
         Some(true),
@@ -247,6 +259,54 @@ fn a_pcurve_support_may_extend_past_its_edge_interval() {
         saved.faces.iter().map(|f| &f.loops).collect::<Vec<_>>(),
         original.iter().map(|f| &f.loops).collect::<Vec<_>>()
     );
+}
+
+/// A pcurve whose last span is shorter than the kernel's zero for its knots
+/// (`EFF_ZERO (1 + |t|)`, the scaled zero of its end knots) goes round: the kernel takes knots
+/// that close as one, so the span is empty and its control point bears on no parameter of the
+/// curve's domain. It is dropped, so no knot of the record repeats more than degree + 1 times.
+/// The span is the one a STEP import cut onto the parameter it computed for a vertex at a knot
+/// of a circle's form (NIST `nist_ftc_09_asme1_rd.stp` #5384: edge end `2 + 1.2785e-12` on the
+/// form's knot 2; solidcore#3387).
+#[test]
+fn a_pcurve_span_shorter_than_the_kernels_knot_zero_goes_round() {
+    let d = 2.000_000_000_001_278_5 - 2.0;
+    let mut record = square(1.0);
+    record.edges[0].interval = [0.0, 1.0 + d];
+    record.faces[0].loops = match &record.faces[0].loops[..] {
+        [Loop::Edges { edges }] => {
+            let mut edges = edges.clone();
+            edges[0].pcurve = Curve2::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d],
+                points: vec![[0.0, 0.0], [1.0, 0.0], [1.0 + d, 0.0]],
+            };
+            vec![Loop::Edges { edges }]
+        }
+        _ => panic!("square loop"),
+    };
+    record.validate().unwrap();
+    let mut k = kernel();
+    let (mut body, _) = to_kernel(&mut k, &record, true).unwrap();
+    let (saved, _) = to_record(&mut k, &mut body).unwrap();
+    assert_eq!(
+        [saved.faces.len(), saved.edges.len(), saved.vertices.len()],
+        [1, 4, 4]
+    );
+    let [Loop::Edges { edges }] = &saved.faces[0].loops[..] else {
+        panic!("saved loop")
+    };
+    let pcurve = &edges.iter().find(|u| u.edge == 0).unwrap().pcurve;
+    assert_eq!(
+        *pcurve,
+        Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [1.0, 0.0]],
+        }
+    );
+    let (mut back, _) = to_kernel(&mut k, &saved, true).unwrap();
+    valid(&mut k, &mut back);
+    let (again, _) = to_record(&mut k, &mut back).unwrap();
+    assert_eq!(again, saved);
 }
 
 #[test]
@@ -489,6 +549,298 @@ fn an_untrusted_record_is_healed_into_the_same_body() {
     valid(&mut k, &mut b);
 }
 
+/// A body built from a record has its cached topology current (each face's shell, each loop's
+/// edges), so the integrity check passes with no refresh by the caller, from either entry point
+/// and whether or not the record is healed (solidcore#3257: every STEP import failed it).
+#[test]
+fn a_built_body_passes_the_integrity_check_as_it_comes() {
+    for trusted in [true, false] {
+        let mut k = kernel();
+        let b = to_kernel_body(&mut k, &cube(10.0), trusted).unwrap();
+        integrity::check(&b).unwrap_or_else(|e| panic!("to_kernel_body, trusted {trusted}: {e:?}"));
+        let (b, _) = to_kernel(&mut k, &cube(10.0), trusted).unwrap();
+        integrity::check(&b).unwrap_or_else(|e| panic!("to_kernel, trusted {trusted}: {e:?}"));
+    }
+}
+
+/// A closed polyhedron record whose faces lie on axis planes: each a cycle of `corners`
+/// counter-clockwise from outside, its plane's axes along its first side and towards its last
+/// corner; straight edges and pcurves; every edge and vertex at `tol`, the body at `body_tol`.
+fn polyhedron(corners: &[[f64; 3]], cycles: &[&[usize]], tol: f64, body_tol: f64) -> Record {
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    // an axis vector's length is its largest component (no square root in this crate)
+    let unit = |a: [f64; 3]| {
+        let l = a[0].abs().max(a[1].abs()).max(a[2].abs());
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let mut ends: Vec<(usize, usize)> = Vec::new();
+    let mut uses: Vec<Vec<EdgeUseRef>> = Vec::new();
+    let mut faces = Vec::new();
+    for (fi, cycle) in cycles.iter().enumerate() {
+        let o = corners[cycle[0]];
+        let u = unit(sub(corners[cycle[1]], o));
+        let v = cross(unit(cross(u, sub(corners[cycle[cycle.len() - 1]], o))), u);
+        let uv = |p: [f64; 3]| [dot(sub(p, o), u), dot(sub(p, o), v)];
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        let mut edges = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let b = cycle[(k + 1) % cycle.len()];
+            let (e, forward) = match ends.iter().position(|&(s, t)| (s, t) == (b, a)) {
+                Some(e) => (e, false),
+                None => {
+                    ends.push((a, b));
+                    uses.push(Vec::new());
+                    (ends.len() - 1, true)
+                }
+            };
+            uses[e].push(EdgeUseRef {
+                face: fi as u32,
+                r#loop: 0,
+                position: k as u32,
+                upper: !forward,
+            });
+            let (s, t) = ends[e];
+            for p in [uv(corners[s]), uv(corners[t])] {
+                for i in 0..2 {
+                    lo[i] = lo[i].min(p[i]);
+                    hi[i] = hi[i].max(p[i]);
+                }
+            }
+            edges.push(OrientedEdge {
+                edge: e as u32,
+                forward,
+                pcurve: Curve2::Spline {
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points: vec![uv(corners[s]), uv(corners[t])],
+                },
+            });
+        }
+        faces.push(Face {
+            nurbs: None,
+            surface: Surface::Plane {
+                origin: o,
+                u_axis: u,
+                v_axis: v,
+            },
+            domain: [[lo[0], hi[0]], [lo[1], hi[1]]],
+            loops: vec![Loop::Edges { edges }],
+        });
+    }
+    let mut vertex_of: Vec<Option<u32>> = vec![None; corners.len()];
+    let mut vertices = Vec::new();
+    let mut number = |i: usize, vertices: &mut Vec<Vertex>| {
+        *vertex_of[i].get_or_insert_with(|| {
+            vertices.push(Vertex {
+                point: corners[i],
+                tolerance: tol,
+            });
+            vertices.len() as u32 - 1
+        })
+    };
+    let edges = ends
+        .iter()
+        .zip(uses)
+        .map(|(&(s, t), uses)| Edge {
+            nurbs: None,
+            curve: Curve::Line {
+                start: corners[s],
+                end: corners[t],
+            },
+            interval: [0.0, 1.0],
+            vertices: [number(s, &mut vertices), number(t, &mut vertices)],
+            tolerance: tol,
+            uses,
+        })
+        .collect();
+    Record {
+        version: VERSION,
+        tolerance: body_tol,
+        regions: vec![
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+        ],
+        shells: vec![Shell::Faces {
+            faces: (0..cycles.len() as u32)
+                .map(|face| OrientedFace {
+                    face,
+                    forward: true,
+                })
+                .collect(),
+            wires: vec![],
+        }],
+        faces,
+        edges,
+        vertices,
+    }
+}
+
+/// The healer leaves a vertex a tolerance that covers its gaps (#17739). The body is a 10 mm box
+/// whose top steps up 3e-4 along y = 5, every edge and vertex at 1e-3 and the body at 1e-5, with
+/// the corner (10, 0, 0) moved 2e-4 up off its three edges and the bottom. The healer resets the
+/// tolerances from the model size and the gaps; it shrank the corner's under twice its gap, and
+/// the check (a vertex's gaps within half its tolerance) then failed the gap it had covered. With
+/// the corner stated at 3e-4, under what its gap needs, the healer raises it to that need.
+#[test]
+fn the_healer_keeps_a_vertex_tolerance_that_covers_its_gaps() {
+    let (gap, h) = (2e-4, 10.0 + 3e-4);
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 5.0, 10.0],
+        [0.0, 5.0, 10.0],
+        [0.0, 5.0, h],
+        [10.0, 5.0, h],
+        [10.0, 10.0, h],
+        [0.0, 10.0, h],
+    ];
+    let cycles: [&[usize]; 8] = [
+        &[0, 3, 2, 1],        // bottom
+        &[4, 5, 6, 7],        // front half of the top
+        &[7, 6, 9, 8],        // riser
+        &[8, 9, 10, 11],      // back half of the top
+        &[0, 1, 5, 4],        // front
+        &[2, 3, 11, 10],      // back
+        &[1, 2, 10, 9, 6, 5], // right
+        &[0, 4, 7, 8, 11, 3], // left
+    ];
+    // the corner's stated tolerance, and whether it covers its gap before the heal
+    for (corner_tol, covered) in [(1e-3, true), (3e-4, false)] {
+        let mut r = polyhedron(&corners, &cycles, 1e-3, 1e-5);
+        let corner = r
+            .vertices
+            .iter()
+            .position(|v| v.point == [10.0, 0.0, 0.0])
+            .unwrap();
+        r.vertices[corner].point = [10.0, 0.0, gap];
+        r.vertices[corner].tolerance = corner_tol;
+        let mut k = kernel();
+        let (b, order) = to_kernel(&mut k, &r, true).unwrap();
+        let stated = solidcore::topology::vertex::tolerance(&b, order.vertices[corner]).unwrap();
+        assert_eq!(stated >= 2.0 * gap, covered, "{stated}");
+        let (mut b, order) = to_kernel(&mut k, &r, false).unwrap();
+        order_is_total(&order, &r, &b);
+        assert_eq!(
+            [
+                b.face_list().len(),
+                b.edge_list().len(),
+                b.vertex_list().len()
+            ],
+            [8, 18, 12]
+        );
+        // the floor, the gap gain times twice the gap, whatever the stated tolerance
+        let healed = solidcore::topology::vertex::tolerance(&b, order.vertices[corner]).unwrap();
+        let floor = 2.0 * solidcore::geom::tol::gap_gain(&k) * gap;
+        assert!(
+            (healed - floor).abs() <= 4.0 * f64::EPSILON * floor,
+            "stated {stated}: {healed} against {floor}"
+        );
+        valid(&mut k, &mut b);
+    }
+}
+
+/// The healer covers a vertex's gaps past Test #82's ratio limit only where the check accepts
+/// the cover. The body is a 10 mm square plate of thickness `t`, every edge and vertex at 1e-3
+/// and the body at 1e-5 (Test #82's limit 1000 x 1e-5 = 1e-2), with the corner (10, 0, 0) moved
+/// 5e-3 up off its three edges and the bottom. Covering twice that gap with the gap gain takes
+/// the corner to 1.1 x 2 x 5e-3 = 1.1e-2, past the limit, where Test #82 keeps a vertex only if
+/// its ball reaches no face or edge it does not bound. In a plate 1 thick the ball is clear and
+/// the corner takes the cover. In a plate 1.2e-2 thick the top is 1.2e-2 - 5e-3 = 7e-3 from the
+/// corner, inside the ball: the cover would fail Test #82 (pointers invalid), so the corner keeps
+/// the formula's 1.1 x 5e-3 - 1e-5 = 5.49e-3, under the limit and clear of the top, and the body
+/// is a valid solid (its gap is left to the level 2 gap tests, as before the cover).
+#[test]
+fn the_healer_covers_a_vertex_gap_past_the_limit_only_where_its_ball_is_clear() {
+    let gap = 5e-3;
+    for (t, clear) in [(1.0, true), (1.2e-2, false)] {
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, t],
+            [10.0, 0.0, t],
+            [10.0, 10.0, t],
+            [0.0, 10.0, t],
+        ];
+        let cycles: [&[usize]; 6] = [
+            &[0, 3, 2, 1], // bottom
+            &[4, 5, 6, 7], // top
+            &[0, 1, 5, 4], // front
+            &[2, 3, 7, 6], // back
+            &[1, 2, 6, 5], // right
+            &[0, 4, 7, 3], // left
+        ];
+        let mut r = polyhedron(&corners, &cycles, 1e-3, 1e-5);
+        let corner = r
+            .vertices
+            .iter()
+            .position(|v| v.point == [10.0, 0.0, 0.0])
+            .unwrap();
+        r.vertices[corner].point = [10.0, 0.0, gap];
+        let mut k = kernel();
+        let (mut b, order) = to_kernel(&mut k, &r, false).unwrap();
+        order_is_total(&order, &r, &b);
+        // as `check_solid`: no pointer report fails, `AssertValid` passes, the body faces out
+        let c = check_brep(&mut k, &mut b, CheckLevel::Level0).unwrap();
+        let refused: Vec<_> = c
+            .pointer_reports
+            .reports()
+            .iter()
+            .filter(|r| !r.ok)
+            .map(|r| r.format_log_message())
+            .collect();
+        assert!(refused.is_empty(), "thickness {t}: {refused:?}");
+        assert!(
+            solidcore::topology::brep::outward_solid_failure(&mut k, &mut b)
+                .unwrap()
+                .is_none(),
+            "thickness {t}"
+        );
+        let healed = solidcore::topology::vertex::tolerance(&b, order.vertices[corner]).unwrap();
+        let cover = 2.0 * solidcore::geom::tol::gap_gain(&k) * gap;
+        let limit = 1000.0 * b.tolerance();
+        assert!(
+            cover > limit && cover < 2.0 * limit,
+            "{cover} against {limit}"
+        );
+        if clear {
+            assert!(
+                (healed - cover).abs() <= 4.0 * f64::EPSILON * cover,
+                "thickness {t}: {healed} against {cover}"
+            );
+        } else {
+            // the formula's `gain * gap - def` term (def the body's 1e-5): 1.1 x 5e-3 - 1e-5
+            let formula = solidcore::geom::tol::gap_gain(&k) * gap - b.tolerance();
+            assert!(
+                (healed - formula).abs() <= 4.0 * f64::EPSILON * formula,
+                "thickness {t}: {healed} against {formula}"
+            );
+            assert!(
+                healed < limit && healed < t - gap,
+                "thickness {t}: {healed}"
+            );
+        }
+    }
+}
+
 /// A body goes to the record, validates, comes back to the kernel as the same body (counts,
 /// volume, valid) and gives the same record again. Returns the record and the body back.
 fn round_trip(k: &mut Kernel, name: &str, b: &mut Brep) -> (Record, Brep) {
@@ -651,6 +1003,70 @@ fn analytic_records_carry_labels_on_their_forms() {
             }
             other => panic!("a {other:?} edge"),
         }
+    }
+}
+
+/// A circle or ellipse edge whose label is off its NURBS form is read as that form, and the body
+/// is still read (#23062): the rims of the cylinder above, labelled as circles and as ellipses
+/// of equal radii, read back as those labels; with each label made 1e-9 larger than its form,
+/// each rim reads as its form with no label, and the record is otherwise the same.
+#[test]
+fn a_conic_edge_off_its_form_reads_as_its_nurbs() {
+    let mut k = kernel();
+    let mut b = primitives::create_cylinder(&mut k, Vec3::new(0.0, 0.0, 0.0), 2.0, 5.0).unwrap();
+    // the cylinder of radius 2 and height 5
+    let solid = 20.0 * core::f64::consts::PI;
+    let v = volume(&k, &mut b);
+    assert!((v - solid).abs() <= 1e-9 * solid, "{v}");
+    let (circles, _) = to_record(&mut k, &mut b).unwrap();
+    let rims: Vec<usize> = (0..circles.edges.len())
+        .filter(|&i| {
+            matches!(circles.edges[i].curve, Curve::Circle { .. })
+                && circles.edges[i].nurbs.is_some()
+        })
+        .collect();
+    assert_eq!(rims.len(), 2);
+    let mut ellipses = circles.clone();
+    for &i in &rims {
+        if let Curve::Circle { frame, radius } = &circles.edges[i].curve {
+            ellipses.edges[i].curve = Curve::Ellipse {
+                frame: frame.clone(),
+                radii: [*radius; 2],
+            };
+        }
+    }
+    // the rims as their forms, under no label
+    let mut forms = circles.clone();
+    for &i in &rims {
+        let e = &mut forms.edges[i];
+        e.curve = e.nurbs.take().unwrap();
+    }
+    let read = |k: &mut Kernel, name: &str, r: &Record| {
+        r.validate_built().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (mut back, order) = to_kernel(k, r, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+        order_is_total(&order, r, &back);
+        valid(k, &mut back);
+        let v = volume(k, &mut back);
+        assert!((v - solid).abs() <= 1e-9 * solid, "{name}: {solid} -> {v}");
+        to_record(k, &mut back)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .0
+    };
+    for (name, r) in [("circles", &circles), ("ellipses", &ellipses)] {
+        assert_eq!(read(&mut k, name, r), *r, "{name}: on their forms");
+        let mut off = r.clone();
+        for &i in &rims {
+            match &mut off.edges[i].curve {
+                Curve::Circle { radius, .. } => *radius += 1e-9,
+                Curve::Ellipse { radii, .. } => {
+                    for x in radii {
+                        *x += 1e-9;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(read(&mut k, name, &off), forms, "{name}: off their forms");
     }
 }
 
@@ -1258,4 +1674,126 @@ fn a_tolerance_whose_zone_underflows_is_refused() {
         to_kernel(&mut k, &r, true),
         Err(Unsupported::Invalid(_))
     ));
+}
+
+/// An elliptic cylinder: the extrusion of a 2a by 2b ellipse (four conic walls), `h` high.
+fn elliptic_cylinder(k: &mut Kernel, a: f64, b: f64, h: f64) -> Brep {
+    let q = Point2::new;
+    let corners = [q(a, 0.0), q(0.0, b), q(-a, 0.0), q(0.0, -b)];
+    let outer = Loop2 {
+        segs: (0..4)
+            .map(|i| Seg2::Conic {
+                a: corners[i],
+                apex: corners[i] + corners[(i + 1) % 4],
+                b: corners[(i + 1) % 4],
+                w: std::f64::consts::FRAC_1_SQRT_2,
+            })
+            .collect(),
+    };
+    let frame = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    extrude_region(
+        k,
+        &frame,
+        &Region2 {
+            outer,
+            holes: Vec::new(),
+        },
+        0.0,
+        h,
+    )
+    .unwrap()
+}
+
+/// An elliptic cylinder (40 by 15, 10 high) offset as a whole body by 2 out and by 2 in, under its
+/// least radius of curvature (b^2 / a = 5.6): the kernel's offset keeps each wall as an implicit
+/// offset surface, which the record writes as its certified net within the face's approximation
+/// tolerance, keeping the offset as its definition, and reads back to the same record.
+#[test]
+fn an_implicit_offset_wall_goes_round_as_its_certified_net() {
+    for d in [2.0, -2.0] {
+        let mut k = kernel();
+        let mut body = elliptic_cylinder(&mut k, 40.0, 15.0, 10.0);
+        let options = OffsetOptions {
+            distance: d,
+            extend_convex_edges: true,
+            merge_results: true,
+        };
+        let mut offset = offset_brep_simple(&mut k, &mut body, options).unwrap();
+        let (record, _) = to_record(&mut k, &mut offset).unwrap_or_else(|e| panic!("d = {d}: {e}"));
+        let definitions = record
+            .faces
+            .iter()
+            .filter(|f| {
+                matches!(&f.surface, Surface::Blend { definition }
+                if matches!(
+                    definition.as_ref(),
+                    solidcore_record::brep::blend::BlendDefinition::Offset(_)
+                ))
+            })
+            .count();
+        assert!(definitions > 0, "d = {d}: the walls keep their offset");
+        let (mut back, _) =
+            to_kernel(&mut k, &record, true).unwrap_or_else(|e| panic!("d = {d}: {e}"));
+        let (again, _) = to_record(&mut k, &mut back).unwrap_or_else(|e| panic!("d = {d}: {e}"));
+        // the faces' surfaces, definitions and nets, bit for bit: the part this change is about.
+        // The edges' fitted pcurves are the kernel's own trims and move by rounding on a second
+        // write (SolidCraft #21927: a record that does not settle on a second write); that is
+        // outside the offset definition and is not compared here.
+        let faces = |r: &solidcore_record::brep::Brep| {
+            r.faces
+                .iter()
+                .map(|f| (f.surface.clone(), f.nurbs.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(faces(&again), faces(&record), "d = {d}");
+    }
+}
+
+/// A face whose tolerance is below the certified bound of its offset net is refused by name: the
+/// net is within its bound of the definition, and the record states no bound above the face's own
+/// tolerance.
+#[test]
+fn an_offset_net_with_a_bound_above_the_face_tolerance_is_refused_by_name() {
+    let mut k = kernel();
+    let mut body = elliptic_cylinder(&mut k, 40.0, 15.0, 10.0);
+    let options = OffsetOptions {
+        distance: 2.0,
+        extend_convex_edges: true,
+        merge_results: true,
+    };
+    let mut offset = offset_brep_simple(&mut k, &mut body, options).unwrap();
+    // the walls become their certified nets, as a shell or a thicken leaves them
+    let (mut records, mut attributes) = (
+        solidcore::topology::topology::NotifyRecords::new(),
+        AttributeStore::default(),
+    );
+    OffsetExecutive::replace_implicit_offsets(
+        &mut k,
+        &mut offset,
+        1e-5,
+        &mut NotificationStores {
+            records: &mut records,
+            attributes: &mut attributes,
+            key_of: &solidcore::topology::loopuse::notify_ref,
+        },
+    )
+    .unwrap();
+    let faces = solidcore::topology::brep::p1::faces(&offset, None).unwrap();
+    for &f in &faces {
+        solidcore::topology::face::p3::set_tolerance(&mut offset, f, 1e-5, false, false).unwrap();
+    }
+    // a face tolerance at the operation's, the bound's: the walls are written
+    to_record(&mut k, &mut offset).unwrap();
+    for &f in &faces {
+        solidcore::topology::face::p3::set_tolerance(&mut offset, f, 1e-12, false, false).unwrap();
+    }
+    let error = to_record(&mut k, &mut offset).unwrap_err().to_string();
+    assert!(
+        error.contains("an offset's certified bound is above the face's tolerance"),
+        "{error}"
+    );
 }

@@ -2,8 +2,8 @@
 //! while `solidcraft-cli snapshot`, MCP screenshots and thumbnails keep [`Palette::DEFAULT`].
 
 use super::*;
-use serde_json::json;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_sketch::{LinkGeom, LinkKind, LinkSource};
 
 /// #4214: the grid's fade is at full strength in the middle of the view, and gone before the
@@ -193,6 +193,7 @@ fn the_grid_never_draws_two_levels_that_do_not_nest_at_once() {
 /// No colour here is one of [`colors`] or an appearance below, and each field has its own.
 const MARK: Palette = Palette {
     background: (Rgb(1, 2, 3), Rgb(4, 5, 6)),
+    background_middle: None,
     grid: Rgb(7, 8, 9),
     grid_major: Rgb(10, 11, 12),
     edge: Rgb(13, 14, 15),
@@ -206,6 +207,7 @@ const MARK: Palette = Palette {
     sketch_lost: Rgb(37, 38, 39),
     sketch_construction: Rgb(40, 41, 42),
     sketch_centerline: Rgb(43, 44, 45),
+    sketch_group: Rgb(67, 68, 69),
     axes: [Rgb(46, 47, 48), Rgb(49, 50, 51), Rgb(52, 53, 54)],
     cap: Rgb(55, 56, 57),
     hatch: [Rgb(61, 62, 63), Rgb(64, 65, 66)],
@@ -303,6 +305,30 @@ fn each_sketch_state_takes_its_palette_colour() {
     );
 }
 
+/// A sketch group's curves and its axis take the group colour while the group is not fully
+/// constrained, the fully constrained colour once they are, and the finished sketch's colour
+/// outside the sketch; other curves keep theirs.
+#[test]
+fn a_groups_curves_take_the_group_colour_until_they_are_determined() {
+    let line = |sk: &mut Sketch, y: f64| sk.add_line(Vec2::new(0., y), Vec2::new(2., y), None, None, None).unwrap();
+    let mut sk = Sketch::new();
+    let member = line(&mut sk, 0.);
+    let plain = line(&mut sk, 3.);
+    let id = sk.curves[member].id.clone();
+    sk.make_group(&[id], solidcraft_sketch::GroupScale::Fixed, None, None).unwrap();
+    let axis = sk.curve_index(&sk.groups[0].axis).unwrap();
+    let colour = |active: bool, determined: bool, i: usize| {
+        let flags = vec![determined; sk.curves.len()];
+        let lines = sketch_lines_in(&sk, &Plane::XY, active, &flags, by_index, &MARK);
+        lines.iter().find(|(pts, _, _)| pts.first().is_some_and(|p| p.x == i as f64)).map(|(_, c, dashed)| (*c, *dashed))
+    };
+    assert_eq!(colour(true, false, member), Some((MARK.sketch_group, false)));
+    assert_eq!(colour(true, false, axis), Some((MARK.sketch_group, true)), "the axis is dashed in the group colour");
+    assert_eq!(colour(true, false, plain), Some((MARK.sketch, false)));
+    assert_eq!(colour(true, true, member), Some((MARK.sketch_fixed, false)));
+    assert_eq!(colour(false, false, member), Some((MARK.sketch_done, false)));
+}
+
 /// Every colour of a scene comes from its palette, except what the design says: a body's
 /// appearance (even one equal to the default grey) and a face's own colour.
 #[test]
@@ -348,6 +374,7 @@ fn every_scene_colour_comes_from_its_palette_and_appearances_stay() {
         MARK.sketch_lost,
         MARK.sketch_construction,
         MARK.sketch_centerline,
+        MARK.sketch_group,
         MARK.isocurve,
     ];
     let all_lines = || marked.grid.iter().chain(&marked.lines);
@@ -361,7 +388,7 @@ fn every_scene_colour_comes_from_its_palette_and_appearances_stay() {
     assert_eq!(mesh(&marked, "Picked").0, MARK.body_selected);
     let (plain, faces) = mesh(&marked, "Plain");
     assert_eq!(plain, MARK.body);
-    assert!(!faces.is_empty() && faces.iter().all(|(_, c)| *c == Rgb(0, 255, 0)), "face colours are the design's: {faces:?}");
+    assert!(!faces.is_empty() && faces.iter().all(|(_, c, _)| *c == Rgb(0, 255, 0)), "face colours are the design's: {faces:?}");
 
     // The default palette is the scene everyone else gets, line for line.
     let default = scene_with_palette(&s, &cam, &s.section, world_curve_parts, &Palette::DEFAULT).unwrap();

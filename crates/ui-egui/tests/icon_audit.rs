@@ -1,4 +1,7 @@
 //! Runtime icon discovery: use the same headless UI and requests as control clients.
+// Test helpers outside #[test] functions print what they skip or measure; clippy.toml
+// `allow-print-in-tests` covers only #[test] functions and #[cfg(test)] code.
+#![allow(clippy::print_stderr)]
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -338,7 +341,14 @@ fn assistant(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
     use solidcraft_ui_egui::agent_chat::{Item, backend::ToolStatus};
     h.call("ui.agent_chat", json!({"features":true,"open":true,"picker":false,"width":440}));
     h.app.agent_chat.items = vec![
-        Item::User { text: "Round the plate edges".into(), image: false, pictures: vec![], context: Default::default(), files: vec![] },
+        Item::User {
+            text: "Round the plate edges".into(),
+            image: false,
+            pictures: vec![],
+            context: Default::default(),
+            files: vec![],
+            quotes: vec![],
+        },
         Item::Tool {
             id: "audit".into(),
             title: "solid.fillet".into(),
@@ -418,10 +428,16 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     }
     h.call("ui.status_fixture", json!({"preset":"off"}));
     collect(&mut h, "initial browser and timeline", &mut requested);
+    // The Browser's search field in its header, with its kind filter (#1634).
+    click(&mut h, "browser:magnifier");
+    h.frames(3);
+    collect(&mut h, "browser search field", &mut requested);
+    click(&mut h, "browser:magnifier");
+    h.frames(2);
     assistant(&mut h, &mut requested);
 
     let navigation = h.app.preferences.navigation_bar.clone();
-    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
+    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
     collect(&mut h, "navigation catalogue", &mut requested);
     let size = h.ctx.content_rect().size();
     h.call("ui.resize", json!({"width":500,"height":800}));
@@ -434,7 +450,11 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     h.call("ui.prefs", json!({"navigation_bar":navigation}));
     h.frames(3);
 
-    for (handle, surface) in [("nav:slot:visual_style", "navigation visual styles"), ("nav:view", "navigation display")] {
+    for (handle, surface) in [
+        ("nav:slot:selection_mode", "navigation selection modes"),
+        ("nav:slot:visual_style", "navigation visual styles"),
+        ("nav:view", "navigation display"),
+    ] {
         click(&mut h, handle);
         h.frames(3);
         collect(&mut h, surface, &mut requested);
@@ -464,8 +484,24 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     escape(&mut h);
     h.app.start("inspect.colored_components");
     click(&mut h, "appbar:file");
-    assert!(h.widget("Export Current View as DXF…").is_some(), "painted File rows retain accessible action labels");
     collect(&mut h, "File", &mut requested);
+    for (group, category) in [
+        ("Insert", None),
+        ("Export", Some("CAD & 2D")),
+        ("Export", Some("Mesh")),
+        ("Export", Some("Scene")),
+        ("Export", Some("Simulation & Robotics")),
+        ("Settings", None),
+    ] {
+        escape(&mut h);
+        click(&mut h, "appbar:file");
+        click(&mut h, &format!("menu:{group}"));
+        if let Some(category) = category {
+            click(&mut h, &format!("menu:{category}"));
+        }
+        collect(&mut h, group, &mut requested);
+    }
+    assert!(requested.contains_key("mesh_import"));
     escape(&mut h);
     click(&mut h, "appbar:help");
     collect(&mut h, "Help", &mut requested);
@@ -483,7 +519,6 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
         drawing.app.home.open = false;
         // This scene audits the retained legacy management and docking controls.
         drawing.app.preferences.drawing_sheets_visibility = "legacy".into();
-        drawing.app.preferences.drawings_preview = true;
         workspace::enter(&mut drawing.app, "drawing").unwrap();
         drawing.frames(3);
         collect(&mut drawing, "Drawing sheet strip and browser", &mut requested);
@@ -529,8 +564,10 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     png.extend(400u32.to_be_bytes());
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
-    let data = solidcraft_engine::doc::canvas::base64_encode(&png);
-    let canvas = h.app.run("canvas.insert", json!({"data": data, "plane": "XY", "width": 80})).unwrap()["canvas"].clone();
+    let data = std::env::temp_dir().join(format!("solidcraft-icon-audit-{}.png", std::process::id()));
+    std::fs::write(&data, &png).unwrap();
+    let data = data.to_string_lossy().into_owned();
+    let canvas = h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].clone();
     menu(&mut h, json!({"type":"canvas","id":canvas}), "canvas", &mut requested);
     h.app.run("selection.delete", json!({"canvases": [canvas]})).unwrap();
     for selection in [
@@ -635,10 +672,13 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
         h.call("ui.selectOther", json!({"close":true}));
     }
 
-    // Search every command by its full label so results beyond the first page are painted.
+    // Search every command by its full label so results beyond the first page are painted. Search
+    // leaves a script-only command out of a search by name and lists it for its exact id (#9734),
+    // so such a command is searched by its id and its icon is painted too.
     for command in solidcraft_engine::command_specs() {
+        let by_label = solidcraft_ui_egui::shortcut_box::search(&h.app, command.label).iter().any(|row| row.0 == command.id);
         solidcraft_ui_egui::shortcut_box::open(&mut h.app, None);
-        h.app.sbox.text = command.label.to_owned();
+        h.app.sbox.text = if by_label { command.label } else { command.id }.to_owned();
         h.frames(2);
         collect(&mut h, command.id, &mut requested);
         escape(&mut h);
@@ -716,9 +756,9 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     geometry.frames(3);
     context_rows(&mut geometry, "home:recent:", &mut requested);
     click(&mut geometry, "appbar:file");
-    geometry.step(&json!({"widget":geometry.app.tr("ui.open_recent")})).expect("click Open Recent submenu");
+    geometry.step(&json!({"widget":geometry.app.tr_by_id("ui.open_recent")})).expect("click Open Recent submenu");
     geometry.frames(20);
-    assert!(geometry.widget(geometry.app.tr("ui.clear_recent")).is_some(), "the recent-design submenu must be open");
+    assert!(geometry.widget(geometry.app.tr_by_id("ui.clear_recent")).is_some(), "the recent-design submenu must be open");
     collect(&mut geometry, "File recent designs", &mut requested);
     escape(&mut geometry);
     // Populate actual document slots, then click the same overflow launcher as a person.
@@ -755,6 +795,7 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     for (name, source) in [
         ("dimensions and constraints", include_str!("scenarios/s11_sketch_constraints.json")),
         ("corner popup", include_str!("scenarios/sketch_corner_window.json")),
+        ("flange corner cards", include_str!("scenarios/sheet_flange_corner_cards.json")),
         ("sketch palette", include_str!("scenarios/sketch_palette_linetype_icons.json")),
         ("sketch Select Other", include_str!("scenarios/select_other_coincident_lines.json")),
         ("canvas calibration", include_str!("scenarios/s19_canvas_calibrate.json")),
@@ -819,7 +860,17 @@ fn audit_is_opt_in_drains_and_records_resolved_aliases() {
 #[test]
 fn offset_mode_artwork_review() {
     use solidcraft_theme::{ColorVision, Tokens};
-    let names = ["offset", "offset_two_sides", "offset_symmetric", "sketch_chamfer", "sketch_chamfer_two_distances", "split_body"];
+    let names = [
+        "offset",
+        "offset_two_sides",
+        "offset_symmetric",
+        "sketch_chamfer",
+        "sketch_chamfer_two_distances",
+        "split_body",
+        "gusset_side_negative",
+        "gusset_side_center",
+        "gusset_side_positive",
+    ];
     let mut sheet = tiny_skia::Pixmap::new(400, names.len() as u32 * 88).unwrap();
     for (row, name) in names.iter().enumerate() {
         let resolved = icon_svg::resolve(name);

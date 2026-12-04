@@ -6,10 +6,14 @@ use std::time::{Duration, Instant};
 /// Every command the CLI takes, with the name its own usage names: `inspect` is `eval`, and
 /// `licenses` is `licences`.
 const COMMANDS: &[(&str, &str)] = &[
+    ("skill", "skill"),
     ("run", "run"),
     ("eval", "eval"),
     ("inspect", "eval"),
+    ("check", "check"),
     ("script", "script"),
+    ("textconv", "textconv"),
+    ("export-snapshot", "export-snapshot"),
     ("bench-open", "bench-open"),
     ("bench-agent", "bench-agent"),
     ("snapshot", "snapshot"),
@@ -33,9 +37,13 @@ const COMMANDS: &[(&str, &str)] = &[
 
 /// The commands the usage lists: the aliases answer to another command's name.
 const LISTED: &[&str] = &[
+    "skill",
     "run",
     "eval",
+    "check",
     "script",
+    "textconv",
+    "export-snapshot",
     "bench-open",
     "bench-agent",
     "snapshot",
@@ -60,6 +68,11 @@ fn mentioned(text: &str) -> Vec<&str> {
     names.dedup();
     names
 }
+
+/// How long `fuzz` may run before it counts as a fuzz run, which goes on for minutes. Usage or
+/// a refusal takes well under a second alone, but the whole test suite on all cores can hold a
+/// freshly built binary's start for tens of seconds.
+const FUZZ_RUN: Duration = Duration::from_secs(120);
 
 /// Runs the binary and waits at most `limit` for it to finish. `None` means it was still
 /// running and was killed: the fuzz run `fuzz --help` used to start goes on for minutes.
@@ -125,9 +138,49 @@ fn the_top_level_usage_still_lists_every_command() {
     }
 }
 
+/// `skill` (#26027): an agent that reads the usage from the top meets the guides first, and can
+/// print each one without an MCP session.
+#[test]
+fn skill_prints_the_built_in_guides_and_the_usage_names_it_first() {
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(args).output().unwrap();
+        (output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    let (ok, usage, _) = run(&["--help"]);
+    assert!(ok);
+    assert!(usage.starts_with("usage:\n  solidcraft-cli skill "), "{usage}");
+
+    let (ok, list, stderr) = run(&["skill"]);
+    assert!(ok, "{stderr}");
+    for (name, files) in solidcraft_mcp::skills() {
+        assert!(list.contains(&format!("\n{name}\n")), "{name}: {list}");
+        assert!(list.contains(&format!("  files: {}\n", files.join(", "))), "{name}: {list}");
+    }
+    assert!(list.contains("\nsolidcraft-modeling\n  Use when building a new part"), "{list}");
+
+    let (ok, guide, stderr) = run(&["skill", "solidcraft-modeling"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(guide, solidcraft_mcp::skill_file("solidcraft-modeling", "SKILL.md").unwrap());
+    let (ok, reference, stderr) = run(&["skill", "solidcraft-modeling", "reference.md"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(reference, solidcraft_mcp::skill_file("solidcraft-modeling", "reference.md").unwrap());
+
+    for (args, said) in [
+        (vec!["skill", "no-such-guide"], "Available skills: solidcraft-checking"),
+        (vec!["skill", "solidcraft-modeling", "../SKILL.md"], "Available files: SKILL.md, reference.md"),
+        (vec!["skill", "solidcraft-modeling", "reference.md", "more"], "at most"),
+        (vec!["skill", "--all"], "skill doesn't take --all"),
+    ] {
+        let (ok, stdout, stderr) = run(&args);
+        assert!(!ok, "{args:?} succeeded");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        assert!(stderr.contains(said), "{args:?}: {stderr}");
+    }
+}
+
 #[test]
 fn fuzz_help_does_not_start_a_fuzz_run() {
-    let Some((code, stdout, stderr)) = run_within(Duration::from_secs(20), &["fuzz", "--help"]) else {
+    let Some((code, stdout, stderr)) = run_within(FUZZ_RUN, &["fuzz", "--help"]) else {
         panic!("`fuzz --help` kept running: it started a fuzz run instead of printing the usage");
     };
     assert_eq!(code, Some(0), "{stderr}");
@@ -139,7 +192,7 @@ fn fuzz_help_does_not_start_a_fuzz_run() {
 #[test]
 fn fuzz_refuses_an_argument_it_does_not_take() {
     for arg in ["--not-a-flag", "stray"] {
-        let Some((code, _stdout, stderr)) = run_within(Duration::from_secs(20), &["fuzz", arg]) else {
+        let Some((code, _stdout, stderr)) = run_within(FUZZ_RUN, &["fuzz", arg]) else {
             panic!("`fuzz {arg}` kept running: it started a fuzz run instead of refusing the argument");
         };
         assert_ne!(code, Some(0), "`fuzz {arg}` succeeded");

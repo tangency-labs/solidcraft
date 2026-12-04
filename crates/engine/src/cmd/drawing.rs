@@ -45,7 +45,7 @@ const TEMPLATE_SAVE_CONTRACT: TypedContract<TemplateSaveParams> = TypedContract:
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.create", "Create Drawing", crate::checked!("drawing.create", create)).any_part().icon("new").doc_only().contract(&CREATE_CONTRACT).params(
-        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .json template file (drawing.template.save); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model) → as drawing.inspect",
+        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .json or .scdwg template file (drawing.template.save); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model) → as drawing.inspect",
     ),
     CommandSpec::new("drawing.template.apply", "Apply Drawing Template", crate::checked!("drawing.template.apply", template_apply))
         .in_drawing()
@@ -54,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TEMPLATE_APPLY_CONTRACT)
         .output(output_schema_for::<TemplateApplyResult>)
         .params(
-            "template: a built-in's name (drawing.template.list) or a .json template file (drawing.template.save); dry_run?: true to answer without changing anything. Each sheet takes the paper, drawing border and title block of the template's sheet in its place (its last for sheets past its own); text typed over a cell stays while the new block has a text cell of that name. Nothing moves → changed: [{sheet, paper, border, title_block, lost: [cells whose typed text is dropped]}] for each sheet that changes, outside: the views on a restyled sheet that fall outside its drawing space or over its title block (as drawing.sheet.set lists them), dry_run. One undo step, none when nothing changes.",
+            "template: a built-in's name (drawing.template.list) or a .json or .scdwg template file (drawing.template.save); dry_run?: true to answer without changing anything. Each sheet takes the paper, drawing border and title block of the template's sheet in its place (its last for sheets past its own); text typed over a cell stays while the new block has a text cell of that name. Nothing moves → changed: [{sheet, paper, border, title_block, lost: [cells whose typed text is dropped]}] for each sheet that changes, outside: the views on a restyled sheet that fall outside its drawing space or over its title block (as drawing.sheet.set lists them), dry_run. One undo step, none when nothing changes.",
         ),
     CommandSpec::new("drawing.template.save", "Save as Drawing Template", crate::checked!("drawing.template.save", template_save))
         .in_drawing()
@@ -64,7 +64,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TEMPLATE_SAVE_CONTRACT)
         .output(output_schema_for::<TemplateSaveResult>)
         .params(
-            "path: a .json file → {path, bytes}. Writes the drawing open as a template: its sheets, borders, title blocks and the text typed over their cells, its projection, units, language and properties but its number, and nothing it draws or documents (its sources, views, dimensions, balloons, revision rows, and the component each sheet documents). drawing.create and drawing.template.apply take the file as their template; a drawing made from it keeps its own copy, so a later save changes no drawing.",
+            "path: a .scdwg file (a .json path gets a .scdwg file beside it with the same stem) → {path: the file written, bytes, renamed_from?: the requested .json path}. Saves the open drawing as a template with its sheets, borders, title blocks with their logos and plain-text overrides, sheet notes and sketches with fills, table layouts and symbol definitions, projection, units, language, revision numbering, and drawing properties. It clears the drawing number, sources, views and their notes, dimensions, balloons, placed images, revision rows, table row overrides, and the component each sheet documents. A parts list reads the current design's root when a drawing is created from the template. drawing.create and drawing.template.apply accept the template file. A drawing made from the template gets its own copy.",
         ),
     CommandSpec::new("drawing.template.list", "List Drawing Templates", crate::checked!("drawing.template.list", template_list))
         .any_part()
@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("open")
         .noundo()
         .doc_only()
-        .params("drawing: id (from drawing.list) → as drawing.inspect. The drawing commands then change it; the model's wait until drawing.close"),
+        .params("drawing: id (from drawing.list) or name (one only one drawing has) → as drawing.inspect. The drawing commands then change it; the model's wait until drawing.close"),
     CommandSpec::new("drawing.close", "Close Drawing", close)
         .any_part()
         .icon("close")
@@ -95,10 +95,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .params("→ closed: the drawing's id, or null when none was open"),
     CommandSpec::new("drawing.delete", "Delete Drawing", delete).any_part().icon("delete").doc_only().params(
-        "drawing: id → deleted: its id; closed when it was open (one undo step of the model)",
+        "drawing: id or name (one only one drawing has) → deleted: its id; closed when it was open (one undo step of the model)",
     ),
     CommandSpec::new("drawing.inspect", "Inspect Drawing", inspect).in_drawing().icon("inspect").noundo().doc_only().params(
-        "→ {id, name, units, projection, updates: automatic or deferred, language, font, line_group, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides, dpi, line_group (its own, or null for the drawing's), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id: what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
+        "→ {id, name, units, projection, updates: automatic or deferred, language, font, line_group, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides, dpi, line_group (its own, or null for the drawing's), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id: what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], placed_symbols: [each as saved: {id, symbol, anchor, at, scale, angle in radians, answers?}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
     ),
     CommandSpec::new("drawing.set", "Drawing Settings", crate::checked!("drawing.set", set))
         .in_drawing()
@@ -107,7 +107,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SET_CONTRACT)
         .params("name?, language?: a BCP 47 tag, units?: \"follow_model\" or one length unit such as \"mm\", projection?: first or third (angle), which every projected view follows, updates?: automatic, or deferred: its views follow a changed model only on drawing.update, font?: the font family its text is set in, by name, never a file (\"\": the built-in font). line_group?: the ISO 128 line group its lines are drawn in, by its wide line: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2; a sheet or a view may choose another. revision_numbering?: {start: 0 or 1}, the number new revisions count from: rows already there stay as typed. view_letters_reuse?: whether a deleted view's letter is given again (true, the default) or never (false). One undo step."),
     CommandSpec::new("drawing.properties", "Drawing Properties", properties).in_drawing().icon("settings").noundo().doc_only().params(
-        "→ metadata: the drawing's properties as saved (other tools' keys too); properties: project, part_number, revision, author, organization, description and license, each its text or null. The design properties' rules (document.metadata).",
+        "→ metadata: the drawing's properties as saved (other tools' keys too); properties: project, part_number, revision, author, organization, description, material, finish and license, each its text or null. The design properties' rules (document.metadata).",
     ),
     CommandSpec::new("drawing.properties.set", "Change Drawing Properties", properties_set).in_drawing().icon("settings").doc_only().params(
         "key and value, or values: {key: value, …} (all or nothing, one undo step), as document.metadata.set takes them → metadata, changed: [keys]",
@@ -143,10 +143,23 @@ fn text<'a>(cmd: &str, p: &'a Value, key: &str) -> Result<Option<&'a str>> {
     }
 }
 
-/// The design's drawing `p.drawing` names, by id.
+/// The design's drawing `p.drawing` names, refused as `cmd`: by its id (drawing.list) first, else
+/// by a name only one drawing has, as a sheet is named. A name two drawings share is refused,
+/// naming their ids.
 fn named(cmd: &str, s: &Session, p: &Value) -> Result<u64> {
-    let id = str_(p, "drawing").and_then(ids::decode).ok_or_else(|| bad(cmd, "`drawing` must be a drawing's id (drawing.list)"))?;
-    s.doc.drawing(id).map(|d| d.id).ok_or_else(|| bad(cmd, format!("the design has no drawing {}", ids::encode(id))))
+    let given = str_(p, "drawing").ok_or_else(|| bad(cmd, "`drawing` must be a drawing's id or name (drawing.list)"))?;
+    if let Some(d) = ids::decode(given).and_then(|id| s.doc.drawing(id)) {
+        return Ok(d.id);
+    }
+    let called: Vec<u64> = s.doc.drawings.iter().filter(|d| d.name == given).map(|d| d.id).collect();
+    match called.as_slice() {
+        [id] => Ok(*id),
+        [] => Err(bad(cmd, format!("the design has no drawing `{given}`, by id or by name (drawing.list)"))),
+        many => {
+            let listed: Vec<String> = many.iter().map(|id| ids::encode(*id)).collect();
+            Err(bad(cmd, format!("{} drawings are called `{given}`: give one's id ({})", many.len(), listed.join(", "))))
+        }
+    }
 }
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
@@ -197,6 +210,14 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     // The design it is in, unless it draws another design's file.
     let source = d.allocate_id(&mut s.ids).map_err(fail)?;
     d.sources.push(Source { id: source, path: linked });
+    if d.tables.iter().any(|table| matches!(table.kind, Kind::PartsList(_))) {
+        s.drawn(&d, source).map_err(|why| bad(cmd, why.to_string()))?;
+    }
+    for table in d.tables.iter_mut() {
+        if let Kind::PartsList(list) = &mut Arc::make_mut(table).kind {
+            list.of = drawing::SheetComponent { source, component: 0 };
+        }
+    }
     if let Some(units) = request.units {
         d.units = units;
     }
@@ -207,8 +228,20 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if request.standard_views {
         d = super::drawing_view::first_standard_views(s, &d)?;
     }
+    let lists: Vec<_> = d
+        .tables
+        .iter()
+        .filter_map(|table| match &table.kind {
+            Kind::PartsList(list) => Some(list.request()),
+            _ => None,
+        })
+        .collect();
     s.open_drawing = Some(d.id);
     s.doc_mut().put_drawing(Arc::new(d));
+    for request in &lists {
+        // As drawing.table.add does: what is printed doesn't move when the design changes.
+        let _ = super::bom::keep_shown_numbers(s, request);
+    }
     inspect(s, &Value::Null)
 }
 
@@ -278,27 +311,48 @@ fn template_named(cmd: &str, from: &str) -> Result<Drawing> {
         return made.map_err(|e| bad(cmd, e.to_string()));
     }
     if !template_path(from) {
-        return Err(bad(cmd, format!("no template `{from}`: a built-in's name (drawing.template.list) or a .json template file")));
+        return Err(bad(cmd, format!("no template `{from}`: a built-in's name (drawing.template.list) or a .json or .scdwg template file")));
     }
-    let text = solidcraft_io::vfs::read_to_string(from, drawing::MAX_DRAWING_BYTES).map_err(|e| bad(cmd, format!("template `{from}`: {e}")))?;
-    template::read(&text).map_err(|e| bad(cmd, format!("template `{from}`: {e}")))
+    // A container holds its images beside the record, up to a design file's size.
+    let bytes = solidcraft_io::vfs::read(from, solidcraft_io::MAX_DESIGN_BYTES).map_err(|e| bad(cmd, format!("template `{from}`: {e}")))?;
+    // A container (a template with a logo keeps its image as a part), or JSON text.
+    let read = if solidcraft_io::is_design_container(&bytes) {
+        solidcraft_io::read_drawing(&bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|made| template::check(&made).map(|()| made).map_err(|e| e.to_string()))
+    } else {
+        std::str::from_utf8(&bytes).map_err(|e| e.to_string()).and_then(|text| template::read(text).map_err(|e| e.to_string()))
+    };
+    read.map_err(|e| bad(cmd, format!("template `{from}`: {e}")))
 }
 
-/// Whether `path` can be a template file's: a .json file, at most [`MAX_PATH_BYTES`] long.
+/// Whether `path` can be a template file's: a .json or .scdwg file, at most [`MAX_PATH_BYTES`] long.
 fn template_path(path: &str) -> bool {
-    path.len() <= MAX_PATH_BYTES && Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    path.len() <= MAX_PATH_BYTES && (json_path(path) || solidcraft_io::is_drawing_path(path))
+}
+
+fn json_path(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))
 }
 
 fn template_save(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "drawing.template.save";
-    let path = text(cmd, p, "path")?.filter(|path| template_path(path)).ok_or_else(|| bad(cmd, "`path` must be a .json file"))?;
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
+    let asked = text(cmd, p, "path")?.filter(|path| template_path(path)).ok_or_else(|| bad(cmd, "`path` must be a .json or .scdwg file"))?;
+    // A template is one container file, its images (a logo) parts of it, never text. A .json name,
+    // as templates had, gets the container beside it with the same stem; the reply names it.
+    let path =
+        if json_path(asked) { Path::new(asked).with_extension(solidcraft_io::DRAWING_EXT).to_string_lossy().into_owned() } else { asked.to_string() };
+    solidcraft_io::vfs::check(&path).map_err(|e| EngineError::Other(e.to_string()))?;
     let made = template::from_drawing(s.drawing(cmd)?).map_err(|e| bad(cmd, e.to_string()))?;
-    let text = made.to_json().map_err(|e| bad(cmd, e.to_string()))?;
+    let bytes = solidcraft_io::write_drawing_container(&made).map_err(|e| bad(cmd, e.to_string()))?;
+    if bytes.len() > solidcraft_io::MAX_DESIGN_BYTES {
+        return Err(bad(cmd, format!("the template is over {} MiB, more than a template file may be", solidcraft_io::MAX_DESIGN_BYTES >> 20)));
+    }
     // Checked again just before writing, as the sheet export does.
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
-    solidcraft_io::write_atomic(Path::new(path), text.as_bytes(), false).map_err(|e| EngineError::Other(e.to_string()))?;
-    let reply = TemplateSaveResult { path: path.into(), bytes: text.len(), param_warnings: Vec::new() };
+    solidcraft_io::vfs::check(&path).map_err(|e| EngineError::Other(e.to_string()))?;
+    solidcraft_io::write_atomic(Path::new(&path), &bytes, false).map_err(|e| EngineError::Other(e.to_string()))?;
+    let renamed_from = (path != asked).then(|| asked.to_string());
+    let reply = TemplateSaveResult { path, bytes: bytes.len(), renamed_from, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -345,7 +399,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 /// What view `view` is called until views have saved names: which way it looks, where it sits of
 /// the view it is made from, or what it is a section of (`Front`, `Right of Front`, `Section of
 /// Front`, `Pictorial above right of Front`, `Auxiliary of Right of Front`).
-fn view_label(d: &Drawing, view: &View) -> String {
+pub(super) fn view_label(d: &Drawing, view: &View) -> String {
     let mut label = String::new();
     let mut at = view;
     for _ in 0..MAX_VIEW_DEPTH {
@@ -381,7 +435,7 @@ fn view_label(d: &Drawing, view: &View) -> String {
                 let Some(next) = d.view(*parent) else { break };
                 at = next;
             }
-            ViewKind::Pictorial { parent, diagonal } => {
+            ViewKind::Pictorial { parent, diagonal, .. } => {
                 label.push_str(match diagonal {
                     Diagonal::AboveRight => "Pictorial above right of ",
                     Diagonal::AboveLeft => "Pictorial above left of ",
@@ -393,6 +447,11 @@ fn view_label(d: &Drawing, view: &View) -> String {
             }
             ViewKind::Auxiliary { parent, .. } => {
                 label.push_str("Auxiliary of ");
+                let Some(next) = d.view(*parent) else { break };
+                at = next;
+            }
+            ViewKind::Detail { parent, .. } => {
+                label.push_str("Detail of ");
                 let Some(next) = d.view(*parent) else { break };
                 at = next;
             }
@@ -522,6 +581,7 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
         "sheets": sheets,
         "parts_lists": parts_lists,
         "symbols": d.symbols.iter().map(|symbol| json!({"id": ids::encode(symbol.id), "name": symbol.name, "prompts": symbol.prompts()})).collect::<Vec<_>>(),
+        "placed_symbols": d.placed_symbols.iter().map(|placed| &**placed).collect::<Vec<_>>(),
         "revisions": {
             "numbering": d.revisions.numbering,
             "rows": super::drawing_revision::rows(&d.revisions),
@@ -587,6 +647,7 @@ fn title_block_cells(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -
         Note::Fit(Warning::Chars { count, max }) => json!({"fit": "chars", "count": count, "max": max}),
         Note::Fit(Warning::Height) => json!({"fit": "height"}),
         Note::Fit(Warning::Width) => json!({"fit": "width"}),
+        Note::Fit(Warning::Clipped) => json!({"fit": "clipped"}),
         Note::Refused(why) => json!({"refused": why}),
     };
     let cell = |shown: &CellText| {
@@ -655,6 +716,9 @@ fn keep_properties(s: &mut Session, cmd: &str, next: solidcraft_doc::Metadata) -
 fn properties_set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "drawing.properties.set";
     let (next, changed) = super::metadata::setting(cmd, &s.drawing(cmd)?.properties, p)?;
+    if changed.iter().any(|k| k == solidcraft_doc::metadata::PART_NUMBER_EXPRESSION) {
+        return Err(crate::params::bad(cmd, "a drawing's number is text: part_number_expression is a design's or a component's"));
+    }
     let metadata = keep_properties(s, cmd, next)?;
     Ok(json!({"metadata": metadata, "changed": changed}))
 }

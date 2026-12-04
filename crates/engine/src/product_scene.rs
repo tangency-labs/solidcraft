@@ -93,8 +93,8 @@ mod tests {
     use crate::Sel;
     use crate::render::*;
     use serde_json::json;
-    use solidcore_record::Vec3;
     use solidcraft_geom::Vec3Geom;
+    use solidcraft_kernel::api::record::Vec3;
     use solidcraft_viewport::{Camera, UpAxis};
     use std::sync::Arc;
 
@@ -247,7 +247,7 @@ mod tests {
         let body = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0))
             .unwrap()
             .with_color(Some([0.2, 0.6, 0.8]))
-            .with_paint(Some(crate::kernel::Paint { opacity: 0.4, faces: Vec::new(), name: None }));
+            .with_paint(Some(crate::kernel::Paint { opacity: 0.4, faces: Vec::new(), name: None, layer: None }));
         let step = crate::kernel::step_export_bodies(
             &[crate::kernel::ExportBody { name: "Imported glass".into(), body: &body, color: body.color() }],
             &Default::default(),
@@ -261,6 +261,8 @@ mod tests {
                     step: step.into(),
                     components: Vec::new(),
                     skip: Vec::new(),
+                    records: None,
+                    body_index: None,
                 },
                 None,
             )
