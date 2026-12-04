@@ -894,7 +894,7 @@ fn bounded(v: Vec3) -> Result<V3> {
 }
 /// Deliberately narrow geometry contract: one outward axis-aligned, 12-triangle cuboid.
 /// Corner codes weld CAD's duplicated face-corner vertices exactly in GPU space.
-fn certify_glass_box(vertices: &[[V3; 3]], eye: V3, expected_lo: V3, expected_hi: V3) -> Result<()> {
+fn certify_glass_box(vertices: &[[V3; 3]], eye: V3, expected_lo: V3, expected_hi: V3, extent: f32) -> Result<()> {
     let bad_box = || scene_error("experimental smooth glass requires one outward axis-aligned 12-triangle box with camera outside");
     if vertices.len() != 12 {
         return Err(bad_box());
@@ -907,7 +907,7 @@ fn certify_glass_box(vertices: &[[V3; 3]], eye: V3, expected_lo: V3, expected_hi
             hi[k] = hi[k].max(v[k]);
         }
     }
-    if (0..3).any(|k| hi[k] - lo[k] < 0.25 || lo[k] < -256.0 || hi[k] > 256.0) || !(0..3).any(|k| eye[k] < lo[k] - 0.01 || eye[k] > hi[k] + 0.01) {
+    if (0..3).any(|k| hi[k] - lo[k] < 0.25 || hi[k] - lo[k] > 512.0 || lo[k] < -extent || hi[k] > extent) || !(0..3).any(|k| eye[k] < lo[k] - 0.01 || eye[k] > hi[k] + 0.01) {
         return Err(bad_box());
     }
     if lo != expected_lo || hi != expected_hi { return Err(bad_box()); }
@@ -966,6 +966,7 @@ struct OpticalVolume {
     finite_slab: bool,
     authored_large: bool,
     extended_placement: bool,
+    tiled_placement: bool,
 }
 // Keep in lockstep with the WGSL uniform array and six reserved hit IDs per slot.
 const NORMAL_OPTICAL_VOLUME_CAP: usize = 4;
@@ -1088,6 +1089,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         finite_slab,
         authored_large,
         extended_placement,
+        tiled_placement: workload == Workload::TiledFinal,
     })
 }
 /// A rare F32 cross product can become zero by subtracting two long
@@ -1210,7 +1212,9 @@ fn lower_scene_profile(
         if let Some(glass) = glass_here {
             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
             if glass.mesh {
-                let plane_ids = if glass.extended_placement {
+                let plane_ids = if glass.tiled_placement {
+                    closed_mesh::certify_tiled_placement(&vertices,glass.eye,glass.lo,glass.hi,cancel)?
+                } else if glass.extended_placement {
                     closed_mesh::certify_extended_placement(&vertices,glass.eye,glass.lo,glass.hi,cancel)?
                 } else if glass.authored_large {
                     closed_mesh::certify_authored_large_mesh(&vertices,glass.eye,glass.lo,glass.hi,cancel)?
@@ -1230,7 +1234,8 @@ fn lower_scene_profile(
                     .ok_or_else(|| scene_error("Penumbra requires a certified outward triangular prism with camera outside"))?;
                 optical[glass_slot.expect("selected optical body")].prism_planes = Some(planes);
             } else {
-                certify_glass_box(&vertices, glass.eye, glass.lo, glass.hi)?;
+                let extent = if glass.tiled_placement { closed_mesh::TILED_PLACEMENT_EXTENT_MM } else { 256.0 };
+                certify_glass_box(&vertices, glass.eye, glass.lo, glass.hi, extent)?;
             }
         }
     }
@@ -1250,7 +1255,7 @@ fn certify_ideal_contact(scene:&ProductScene, geometry:&mut [Triangle],
     let hi=bounded(b.max-origin)?;
     let occurrence=(idx+1) as u32;
     let vertices:Vec<_>=geometry.iter().filter(|t|t.occurrence==occurrence).map(|t|t.vertices).collect();
-    certify_glass_box(&vertices,g.eye,lo,hi)?;
+    certify_glass_box(&vertices,g.eye,lo,hi,256.0)?;
     const CLEARANCE:f32=0.25;
     let inset=|k:usize| lo[k]-g.lo[k]>=CLEARANCE && g.hi[k]-hi[k]>=CLEARANCE;
     let enclosed=(0..3).all(inset);
@@ -1437,6 +1442,46 @@ fn camera(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_r
     camera_window(request, o, studio, sun, sun_rgb, glass, [request.width, request.height, 0, 0])
 }
 
+/// A rectangle lies in its support plane. If the entire retained glass AABB
+/// is provably on one side, their overlapping axis-aligned bounds cannot
+/// indicate contact. Refuse nearly touching cases, invalid bases and points.
+fn rectangle_plane_separates_box(
+    position: V3, half_u: V3, half_v: V3, lo: V3, hi: V3,
+) -> bool {
+    let v = |[x,y,z]: V3| Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+    let (p,u,w)=(v(position),v(half_u),v(half_v));
+    let Some(n)=u.cross(w).normalized() else { return false; };
+    let (lo,hi)=(v(lo),v(hi));
+    let center=(lo+hi)*0.5;
+    let extent=(hi-lo)*0.5;
+    // The projected radius is the support function of an axis-aligned box.
+    let radius=extent.x*n.x.abs()+extent.y*n.y.abs()+extent.z*n.z.abs();
+    let distance=(center-p).dot(n).abs();
+    let scale=[p,lo,hi,u,w].into_iter().flat_map(|x| [x.x.abs(),x.y.abs(),x.z.abs()])
+        .fold(1.0_f64,f64::max);
+    // Geometry and light data are represented in f32 on the GPU. Keep a
+    // conservative margin for constructing a point from center and bases.
+    let clearance=(64.*f64::from(f32::EPSILON)*scale).max(0.001);
+    distance - radius > clearance
+}
+
+#[cfg(test)]
+mod rectangle_clearance_tests {
+    use super::*;
+    #[test]
+    fn rotated_rectangle_plane_separates_overlapping_aabbs() {
+        let q = |lo,hi| rectangle_plane_separates_box(
+            [0.;3],[5.,5.,0.],[0.,0.,4.],lo,hi);
+        assert!(q([3.,-4.,-1.],[4.,-3.,1.]));
+        assert!(q([-4.,3.,-1.],[-3.,4.,1.]));
+        assert!(!q([0.,0.,-1.],[1.,1.,1.]));
+        assert!(!q([0.,-0.01,-1.],[1.,0.00001,1.]));
+        assert!(!q([0.,-0.001,-1.],[1.,-0.0001,1.]));
+        assert!(!rectangle_plane_separates_box(
+            [0.;3],[1.,1.,1.],[2.,2.,2.],[3.;3],[4.;3]));
+    }
+}
+
 fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_rgb: V3, glass: &[OpticalVolume], film: [u32; 4]) -> Result<Vec<u8>> {
     if glass.iter().any(|g| g.straight_shadow) && (!studio.lights.is_empty() || !sun_rgb.iter().any(|c| *c > 0.0)) {
         return Err(invalid("Penumbra straight-shadow compatibility is directional only; rectangular emitters need a non-overlapping estimator"));
@@ -1447,9 +1492,15 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
                 Light::Rectangle{position,half_u,half_v,..}=>(position,std::array::from_fn::<_,3,_>(|k|half_u[k].abs()+half_v[k].abs())),
                 Light::Punctual{position,..}=>(position,[0.0;3]),
             };
-            if !(0..3).any(|k| position[k]+extent[k]<g.lo[k] || position[k]-extent[k]>g.hi[k]) {
-                return Err(scene_error("Penumbra requires finite emitter bounds disjoint from the glass volume"));
+            if (0..3).any(|k| position[k]+extent[k]<g.lo[k] || position[k]-extent[k]>g.hi[k]) {
+                continue;
             }
+            if let Light::Rectangle {position,half_u,half_v,..} = *light
+                && rectangle_plane_separates_box(position,half_u,half_v,g.lo,g.hi)
+            {
+                continue;
+            }
+            return Err(scene_error("Penumbra requires finite emitter bounds disjoint from the glass volume"));
         }
     }
     let c = &request.camera;
@@ -1532,7 +1583,7 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
     for value in film { b.extend_from_slice(&value.to_le_bytes()); }
     let aging = if o.aging.active() { o.aging.gpu_layers([c.target.x,c.target.y,c.target.z])? } else { [[0.0;20]; solidcraft_render::job::aging::MAX_AGING_LAYERS] };
     for value in aging.into_iter().flatten() { b.extend_from_slice(&value.to_le_bytes()); }
-    for value in [shadow_slots[1],0,0,0] { b.extend_from_slice(&value.to_le_bytes()); }
+    for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),0,0] { b.extend_from_slice(&value.to_le_bytes()); }
     Ok(b)
 }
 
