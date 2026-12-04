@@ -1477,7 +1477,9 @@ that placement. Changing the allowed zones or initial zone opens a new section i
 Limits are eight panels per plugin, 512 widgets per layout, 1 MiB of data per panel and 100,000
 rows. The widget count includes every layout node, toolbar button, form field and table column.
 Lists and tables scroll virtually. A list or table leaves room for the controls laid out after it
-in its group or vertical split, so a button below a long table stays in the panel at any size.
+in its group or vertical split and scrolls in the height that is left, so a button below a long
+table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
+controls after it can still hide them.
 
 ### Panels from the UI kit's own controls (preview)
 
