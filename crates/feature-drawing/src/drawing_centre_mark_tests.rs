@@ -130,10 +130,30 @@ fn a_malformed_obstacle_is_refused_outside_the_stroke_bounds() {
 }
 
 #[test]
+fn dense_strokes_keep_both_pieces_within_the_gap_budget() {
+    // Distinct dimension strokes all cross x = 2 across the full height of the test.
+    let obstacles = GapObstacles {
+        lines: (0..9600).map(|i| (Vec2::new(2.0, -10.0 - f64::from(i) * 0.001), Vec2::new(2.0, 10.0))).collect(),
+        boxes: Vec::new(),
+    };
+    let mut cutter = GapCutter::new(&obstacles, 1.0);
+    for i in 0..100 {
+        let y = f64::from(i) * 0.05;
+        let pieces = cutter.cut(Vec2::new(0.0, y), Vec2::new(10.0, y)).unwrap_or_else(|error| panic!("stroke {i}: {error}"));
+        assert_eq!(pieces.len(), 2, "stroke {i}");
+        for ((segment, distance), (start, end)) in pieces.iter().zip([(0.0, 1.0), (3.0, 10.0)]) {
+            assert!(segment.start().dist(Vec2::new(start, y)) < EPS, "stroke {i}");
+            assert!(segment.end().dist(Vec2::new(end, y)) < EPS, "stroke {i}");
+            assert!((distance - start).abs() < EPS, "stroke {i}");
+        }
+    }
+}
+
+#[test]
 fn the_gap_budget_bounds_dense_queries() {
     let obstacles = GapObstacles { lines: vec![(Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0)); 100], boxes: Vec::new() };
     let mut cutter = GapCutter::new(&obstacles, 1.0);
-    cutter.remaining = 110;
+    cutter.remaining = 100;
     let a = Vec2::ZERO;
     let b = Vec2::new(10.0, 0.0);
     assert_eq!(cutter.cut(a, b).unwrap().len(), 2);

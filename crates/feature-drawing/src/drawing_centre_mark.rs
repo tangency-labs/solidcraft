@@ -97,8 +97,8 @@ impl<'a> GapCutter<'a> {
         Self { obstacles, index: obstacle_index(obstacles, margin), margin, remaining: MAX_GAP_WORK }
     }
 
-    /// Cut one stroke using only the obstacles that can reach it. Charge both tree visits and
-    /// leaf items against the sheet's budget so heavily overlapping obstacles are bounded too.
+    /// Cut one stroke using only the obstacles that can reach it. Charge each candidate
+    /// obstacle tested at a leaf against the sheet's budget.
     pub fn cut(&mut self, a: Vec2, b: Vec2) -> Result<Vec<(Seg2, f64)>, Invalid> {
         let (tree, bounds) = self.index.as_ref().map_err(Clone::clone)?;
         if bounds.is_empty() {
@@ -113,7 +113,7 @@ impl<'a> GapCutter<'a> {
         };
         let mut nearby = Vec::new();
         tree.visit(
-            |node| spend() && node.meets(&stroke),
+            |node| remaining.get().is_some() && node.meets(&stroke),
             |id| {
                 let id = id as usize;
                 if spend() && bounds.get(id).is_some_and(|obstacle| obstacle.meets(&stroke)) {
