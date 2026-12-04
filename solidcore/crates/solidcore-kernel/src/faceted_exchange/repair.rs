@@ -2614,16 +2614,18 @@ fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> us
 /// its material; a shell inside others keeps the way the file gave it, so a cavity stays a
 /// cavity and a solid given inside another (material over material) stays a solid. The way a
 /// shell was given is the way most of its given facets run: each counts once, against the
-/// shell's facet in its plane at one of its corners whose centre lies within it, so a facet
-/// split at T-junctions, on any of its sides, still counts, and copies given both ways cancel. Only a nested shell with no
-/// given facet left to count, or a tie, is turned by parity: inside an odd number of shells it
-/// looks in. Whether one shell
-/// lies inside another is its [`winding`] number at a point of the first.
+/// shell's facet in its plane at one of its corners that is the facet or a piece of it: its
+/// corners all lie round the facet's edge and go round it one way (a piece of a narrow facet
+/// may have its centre outside it), or else its centre lies within the facet. So a facet split
+/// at T-junctions, on any of its sides, still counts, and copies given both ways cancel. Only a
+/// nested shell with no given facet left to count, or a tie, is turned by parity: inside an odd
+/// number of shells it looks in. Whether one shell lies inside another is its [`winding`]
+/// number at a point of the first.
 ///
 /// A shell can lie inside another only within its bounds, so the shells that could hold one are
 /// found in a tree of bounds over all ([`ShellTree`]), by the shell's lowest corner; only those
-/// are weighed. Every candidate weighed and every facet a winding number reads is
-/// charged to the work, polled for `cancelled`, and held to [`MOST_FILL_WORK`]: past it the
+/// are weighed. Every candidate weighed and every facet a winding number reads is charged to
+/// the work, polled for `cancelled`, and held to [`MOST_FILL_WORK`]: past it the
 /// repair refuses ([`RepairError::Limit`]) rather than return shells it did not turn. Gives the
 /// work it charged.
 fn by_nesting(
@@ -2645,28 +2647,26 @@ fn by_nesting(
         .iter()
         .map(|(k, m)| (*k, m.iter().filter_map(|i| tris.get(*i).copied()).collect()))
         .collect();
-    let bounds: Vec<(V3, V3)> = shell_tris
-        .iter()
-        .map(|(_, mine)| {
-            let mut lo = [f64::INFINITY; 3];
-            let mut hi = [f64::NEG_INFINITY; 3];
-            for p in mine
-                .iter()
-                .flatten()
-                .filter_map(|i| points.get(*i as usize))
-            {
+    let mut work = 0u64;
+    // Each shell's bounds; every facet read is charged to the work, and so polled.
+    let mut bounds: Vec<(V3, V3)> = Vec::new();
+    for (_, mine) in &shell_tris {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for t in mine {
+            charge(&mut work, 1, cancelled)?;
+            for p in t.iter().filter_map(|i| points.get(*i as usize)) {
                 for ((l, h), v) in lo.iter_mut().zip(hi.iter_mut()).zip(p) {
                     *l = l.min(*v);
                     *h = h.max(*v);
                 }
             }
-            (lo, hi)
-        })
-        .collect();
+        }
+        bounds.push((lo, hi));
+    }
     let within = |a: &(V3, V3), b: &(V3, V3)| {
         a.0.iter().zip(&b.0).all(|(x, lo)| lo <= x) && a.1.iter().zip(&b.1).all(|(x, hi)| x <= hi)
     };
-    let mut work = 0u64;
     // Each shell's vote on the way it was given: every given facet counts once, + where it
     // runs as the shell runs now (outward after `orient`) over it, - where it runs against it.
     // What lies over a given facet is a present facet at one of its corners, whose corners lie
@@ -2765,7 +2765,14 @@ fn by_nesting(
         };
         // Whether a place round the edge lies on side `k` (its two ends included).
         let on_side = |at: f64, k: f64| (at - k).rem_euclid(3.0) <= 1.0 + 1e-12;
-        let mut found = None;
+        // Every candidate is weighed, so the vote does not hang on the order they are met in:
+        // those whose corners go round the edge one way are pieces of the facet, and when there
+        // are any, they alone vote; a facet of the shell that only lies over the facet (one
+        // corner inside it, within the weld of its plane) does not. Only with none of those do
+        // the candidates judged by their normals vote. Either way, the vote counts only when
+        // they agree on the shell and the way.
+        let mut round_way: Vec<(usize, bool)> = Vec::new();
+        let mut normal_way: Vec<(usize, bool)> = Vec::new();
         for (me, t) in g.iter().filter_map(|k| by_corner.get(k)).flatten() {
             charge(&mut work, 1, cancelled)?;
             let corners_on = t
@@ -2803,20 +2810,25 @@ fn by_nesting(
                     }
                 }
             }
-            let along = match ways {
-                (true, false) => 1.0,
-                (false, true) => -1.0,
-                _ if within(centre(t)) => dot(n, normal(t)),
-                _ => continue,
-            };
-            found = Some((*me, along));
-            break;
+            match ways {
+                (true, false) => round_way.push((*me, true)),
+                (false, true) => round_way.push((*me, false)),
+                _ if within(centre(t)) => normal_way.push((*me, dot(n, normal(t)) > 0.0)),
+                _ => {}
+            }
         }
-        if let Some(slot) =
-            found.and_then(|(me, along)| given_votes.get_mut(me).map(|s| (s, along)))
-        {
-            let (slot, along) = slot;
-            *slot += if along > 0.0 { 1 } else { -1 };
+        let ways = if round_way.is_empty() {
+            normal_way
+        } else {
+            round_way
+        };
+        let Some(first) = ways.first().copied() else {
+            continue;
+        };
+        if ways.iter().all(|w| *w == first) {
+            if let Some(slot) = given_votes.get_mut(first.0) {
+                *slot += if first.1 { 1 } else { -1 };
+            }
         }
     }
     // Every shell given looking out, as `orient` has turned it: none is turned, wherever it

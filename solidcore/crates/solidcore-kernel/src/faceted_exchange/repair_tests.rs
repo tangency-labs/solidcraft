@@ -1950,6 +1950,98 @@ fn a_narrow_facet_split_across_its_edge_keeps_its_way() {
 }
 
 #[test]
+fn reading_the_shells_bounds_is_charged_and_polled() {
+    // Two cubes apart, given looking out: nothing to search for, yet each of the 24 facets is
+    // read three times, for its shell's bounds, for the index of facets and for its vote, and
+    // each read is charged (so polled).
+    let (mut points, mut triangles) = cuboid([0.0; 3], [1.0; 3]);
+    let (far_points, far_triangles) = cuboid([5.0; 3], [6.0; 3]);
+    let base = points.len() as u32;
+    points.extend(far_points);
+    triangles.extend(far_triangles.iter().map(|t| t.map(|c| c + base)));
+    let mut tris = triangles.clone();
+    assert_eq!(
+        by_nesting(&points, &mut tris, &triangles, NEVER).unwrap(),
+        72
+    );
+    // 400 cubes apart, 4,800 facets: 14,400 units, so the cancel is asked at 4,096, 8,192 and
+    // 12,288, the first while the bounds are read (a cancel there stops the pass before any
+    // facet is indexed). Without the bounds charged it would be asked twice.
+    let (mut points, mut triangles) = (Vec::new(), Vec::new());
+    for i in 0..400u32 {
+        let (p, t) = cuboid(
+            [f64::from(i) * 2.0, 0.0, 0.0],
+            [f64::from(i) * 2.0 + 1.0, 1.0, 1.0],
+        );
+        let base = points.len() as u32;
+        points.extend(p);
+        triangles.extend(t.iter().map(|t| t.map(|c| c + base)));
+    }
+    let asked = std::cell::Cell::new(0);
+    let count = || {
+        asked.set(asked.get() + 1);
+        false
+    };
+    let mut tris = triangles.clone();
+    assert_eq!(
+        by_nesting(&points, &mut tris, &triangles, &count).unwrap(),
+        14_400
+    );
+    assert_eq!(asked.get(), 3);
+}
+
+#[test]
+fn a_flat_facet_over_a_split_one_does_not_vote_for_it_in_any_order() {
+    // CodeRabbit's case: a flat tetrahedron (apex D 1.5 µm over its base) in a box, its base
+    // A-C-B split at M. The side A-M-D lies within the weld of the base's plane and over it,
+    // and runs against it; the piece A-C-M runs its way. Only the piece votes for the base,
+    // whichever facet is met first: with A-M-D and C-A-D given reversed, the base is one of
+    // three votes out of five, and the tetrahedron stays a solid, in either order.
+    let (mut points, box_tris) = cuboid([0.0; 3], [20.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, d, m) = (base, base + 1, base + 2, base + 3, base + 4);
+    points.extend([
+        [5.0, 5.0, 5.0],
+        [15.0, 5.0, 5.0],
+        [5.0, 15.0, 5.0],
+        [7.0, 7.0, 5.0015],
+        [10.0, 5.0, 5.0],
+    ]);
+    let mut closed = vec![
+        [a, m, d],
+        [m, b, d],
+        [b, c, d],
+        [c, a, d],
+        [a, c, m],
+        [m, c, b],
+    ];
+    let mut tetra = vec![[a, c, b], [a, m, d], [m, b, d], [b, c, d], [c, a, d]];
+    if volume(&points, &closed) < 0.0 {
+        for t in closed.iter_mut().chain(tetra.iter_mut()) {
+            t.swap(1, 2);
+        }
+    }
+    let solid = volume(&points, &closed);
+    for t in tetra.iter_mut().skip(1).step_by(3) {
+        t.swap(1, 2);
+    }
+    let mut given = box_tris.clone();
+    given.extend(&tetra);
+    for order in [closed.clone(), closed.iter().rev().copied().collect()] {
+        let mut tris = box_tris.clone();
+        tris.extend(&order);
+        // `by_nesting` turns each shell out first, whatever way it is passed in.
+        by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+        let v = volume(&points, &tris);
+        assert!(
+            (v - (8000.0 + solid)).abs() < 1e-9,
+            "{v} vs {}",
+            8000.0 + solid
+        );
+    }
+}
+
+#[test]
 fn a_narrow_facet_split_off_its_plane_keeps_its_way() {
     // CodeRabbit's case: the base A-C-B is 0.2 µm wide (C 0.2 µm off A-B) and is split at M,
     // half the weld above A-B. Its pieces lean far off its plane, yet they run its way, so it
