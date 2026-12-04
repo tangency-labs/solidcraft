@@ -750,11 +750,11 @@ impl Writer {
 
 impl FeatureResult {
     /// Whether a saved model keeps this failing feature's outcome (its error, code, warning and
-    /// the state it left), so opening the design takes the failure as it was instead of running
-    /// the feature again. A kernel panic is no outcome to keep (the kernel was replaced after
-    /// it), and a sketch's lost projections and a repair's report are not recorded.
+    /// the state it left, and a sketch's lost projections), so opening the design takes the
+    /// failure as it was instead of running the feature again. A kernel panic is no outcome to
+    /// keep (the kernel was replaced after it), and a repair's report is not recorded.
     pub fn failure_saved(&self) -> bool {
-        self.error.is_some() && !self.internal && self.repair.is_none() && self.lost_projections.is_none()
+        self.error.is_some() && !self.internal && self.repair.is_none()
     }
 }
 
@@ -762,9 +762,9 @@ impl Model {
     /// The model as a design file keeps it: `None` unless it is `doc`'s evaluation with at least
     /// one valid non-skipped feature (when any feature has an error) and `doc` keeps no names
     /// saved before format 14. A failing feature keeps its error and the state it left, so
-    /// opening with this build shows the same failure without running it again; the few whose
-    /// failure holds more than the records keep ([`FeatureResult::failure_saved`]) are left out,
-    /// and opening evaluates only them again (#18815). Works out the face names
+    /// opening with this build shows the same failure without running it again; a kernel panic
+    /// and a repair ([`FeatureResult::failure_saved`]) are left out, and opening evaluates only
+    /// them again (#18815). Works out the face names
     /// not asked for yet (a saved model keeps them as worked out).
     ///
     /// An import whose SMLib check of its parts is still running is saved with what the check
@@ -852,9 +852,9 @@ impl Model {
                     // warning and the state it left (the one before it), so opening the design
                     // with this build shows the same failure without running the feature again
                     // (fast, then certified). Its fingerprint is its inputs: a design changed
-                    // since, or another build, evaluates it as before. A kernel panic, a sketch's
-                    // lost projections and a repair's report hold more than these records keep:
-                    // those still leave the state out, and opening evaluates them again (#18815).
+                    // since, or another build, evaluates it as before. A kernel panic and a
+                    // repair's report are not kept: those still leave the state out, and opening
+                    // evaluates them again (#18815).
                     if r.failure_saved() {
                         let state = w.state(&r.state).ok_or_else(|| kernel::KernelError::Invalid("not kept".into()))?;
                         f["state"] = json!(state);
@@ -867,6 +867,9 @@ impl Model {
                         }
                         if let Some(report) = &r.import_report {
                             f["import_report"] = serde_json::to_value(report.as_ref()).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
+                        }
+                        if let Some(lost) = &r.lost_projections {
+                            f["lost_projections"] = lost_records(lost);
                         }
                     }
                     features.push(f);
@@ -1768,8 +1771,8 @@ impl Model {
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;
             // A file without room for every state keeps some features without one (#3220). A
             // failing feature is saved with its error and the state it left, and is taken as it
-            // failed; one saved without them (a kernel panic, lost projections, a repair's
-            // report, or a state a thinned file left out) is evaluated again (#18815).
+            // failed; one saved without them (a kernel panic, a repair's report, or a state a
+            // thinned file left out) is evaluated again (#18815).
             let errored = match r.get("errored") {
                 None => false,
                 Some(v) => v.as_bool().ok_or_else(|| bad("saved model: errored"))?,
@@ -1827,7 +1830,11 @@ impl Model {
                     .map(|v| serde_json::from_value::<kernel::ImportReport>(v.clone()).map(Arc::new).map_err(|_| bad("saved model: import report")))
                     .transpose()?,
                 repair: None,
-                lost_projections: None,
+                lost_projections: match r.get("lost_projections") {
+                    Some(_) if !failed => return Err(bad("saved model: lost projections")),
+                    Some(v) => Some(Arc::new(lost_from(v)?)),
+                    None => None,
+                },
                 ms,
                 skipped: r.get("skipped").and_then(Json::as_bool).ok_or_else(|| bad("saved model: skipped"))?,
                 stale: false,
@@ -1977,6 +1984,38 @@ impl Model {
     }
 }
 
+/// A failing sketch's lost projections as its record keeps them.
+fn lost_records(lost: &[crate::LostProjection]) -> Json {
+    Json::Array(
+        lost.iter()
+            .map(|l| json!({"link": l.link, "what": l.what, "curves": l.curves, "points": l.points, "name": l.name, "from": l.from}))
+            .collect(),
+    )
+}
+
+/// [`lost_records`] read back.
+fn lost_from(v: &Json) -> Result<Vec<crate::LostProjection>> {
+    let refused = || bad("saved model: lost projections");
+    let text = |v: Option<&Json>| v.and_then(Json::as_str).filter(|s| s.len() <= MAX_TEXT).map(str::to_owned).ok_or_else(refused);
+    let texts = |v: Option<&Json>| -> Result<Vec<String>> {
+        let list = v.and_then(Json::as_array).filter(|l| l.len() <= MAX_ITEMS).ok_or_else(refused)?;
+        list.iter().map(|t| text(Some(t))).collect()
+    };
+    let list = v.as_array().filter(|l| l.len() <= MAX_ITEMS).ok_or_else(refused)?;
+    list.iter()
+        .map(|l| {
+            Ok(crate::LostProjection {
+                link: text(l.get("link"))?,
+                what: text(l.get("what"))?,
+                curves: texts(l.get("curves"))?,
+                points: texts(l.get("points"))?,
+                name: text(l.get("name"))?,
+                from: texts(l.get("from"))?,
+            })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cache_adopted_result(
     cache: &mut EvalCache,
@@ -2035,6 +2074,33 @@ mod tests {
     use super::*;
     use solidcore_record::Vec2;
     use solidcraft_sketch::Sketch;
+
+    /// A failing sketch's lost projections read back as they were saved, so a design opened
+    /// from its cache names them as the evaluation did.
+    #[test]
+    fn lost_projections_read_back_as_saved() {
+        let lost = vec![
+            crate::LostProjection {
+                link: "k1".into(),
+                what: "projected face of Tray".into(),
+                curves: vec!["l1".into(), "l2".into()],
+                points: Vec::new(),
+                name: "F3:side".into(),
+                from: vec!["Extrude1".into()],
+            },
+            crate::LostProjection {
+                link: "k2".into(),
+                what: "projected vertex of Tray".into(),
+                curves: Vec::new(),
+                points: vec!["p4".into()],
+                name: "V1".into(),
+                from: Vec::new(),
+            },
+        ];
+        assert_eq!(lost_from(&lost_records(&lost)).unwrap(), lost);
+        assert!(lost_from(&json!([{"link": "k1"}])).is_err(), "a record missing its fields is refused");
+        assert!(lost_from(&json!({"link": "k1"})).is_err());
+    }
 
     #[test]
     fn surface_sheet_writer_distinguishes_signed_zero() {

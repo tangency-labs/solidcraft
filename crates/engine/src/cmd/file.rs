@@ -2909,7 +2909,7 @@ fn partial_save_cache_note(s: &Session, cache: bool, reader: Option<&DesignConta
 
 /// The part of [`partial_save_cache_note`] for features with errors left out of the cache: a
 /// failing feature is kept with its error ([`solidcraft_doc::FeatureResult::failure_saved`]), except
-/// a kernel panic, a sketch's lost projections and a repair's report.
+/// a kernel panic and a repair's report.
 fn errored_cache_note(s: &Session) -> Option<String> {
     let mut errored = s.model.results.iter().filter(|r| r.error.is_some() && !r.failure_saved());
     let first = errored.next()?;
