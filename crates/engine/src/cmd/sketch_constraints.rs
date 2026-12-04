@@ -719,12 +719,38 @@ fn anchor(sk: &Sketch, k: &ConstraintKind) -> Option<Vec2> {
     }
 }
 
+fn wire_anchor(
+    sk: &Sketch,
+    plane: &solidcraft_kernel::api::record::Plane,
+    k: &solidcraft_sketch::WireConstraintKind,
+) -> Option<solidcraft_kernel::api::record::Vec3> {
+    use solidcraft_sketch::WireConstraintKind::*;
+    let mid = |id: &str| sk.wire_curve_mid_world_at(id, plane).map(|(p, _)| p);
+    let pt = |p: &solidcraft_sketch::WirePoint| sk.wire_operand_world_at(p, plane);
+    match k {
+        Coincident { a, b } => pt(a).or_else(|| pt(b)),
+        PointOnLine { p, .. } | PointOnCurve { p, .. } | Fix { p, .. } | OnPlane { p, .. } | PlaneDistance { p, .. } => pt(p),
+        AlongAxis { line, .. }
+        | Parallel { a: line, .. }
+        | Perpendicular { a: line, .. }
+        | Collinear { a: line, .. }
+        | Equal { a: line, .. }
+        | ParallelToPlane { line, .. }
+        | PlaneAngle { line, .. }
+        | Angle { a: line, .. }
+        | Tangent { line, .. } => mid(line),
+        Distance { a, b, .. } | AxisDistance { a, b, .. } => pt(a).zip(pt(b)).map(|(x, y)| (x + y) * 0.5),
+        Radius { arc, .. } => mid(arc),
+    }
+}
+
 fn glyphs(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::target(s, p, "sketch.glyphs")?;
     let st = s.model.state();
     let ss = st.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
     let failing = &ss.report.failing;
-    let glyphs: Vec<Glyph> = ss
+    let wire_failing = ss.report.wires.as_ref().map(|w| w.failing.as_slice()).unwrap_or(&[]);
+    let mut glyphs: Vec<Glyph> = ss
         .sketch
         .constraints
         .iter()
@@ -736,18 +762,37 @@ fn glyphs(s: &mut Session, p: &Value) -> Result<Value> {
             value: c.kind.value(),
             param: c.param.clone().or_else(|| c.driven_param.clone()),
             at: anchor(&ss.sketch, &c.kind).map(|a| [a.x, a.y]),
+            at_3d: None,
             failing: failing.contains(&c.id),
             // Implied by the others (it removes no freedom) but holding: shown dimmed.
             redundant: ss.report.redundant.contains(&c.id),
         })
         .collect();
+    for c in &ss.sketch.wire_constraints {
+        let world = wire_anchor(&ss.sketch, &ss.plane, &c.kind);
+        let at_2d = world.map(|w| ss.plane.to_local(w));
+        glyphs.push(Glyph {
+            id: c.id.clone(),
+            name: c.kind.name().to_string(),
+            dimension: c.kind.is_dimension(),
+            driven: c.driven,
+            value: c.kind.value(),
+            param: c.param.clone().or_else(|| c.driven_param.clone()),
+            at: at_2d.map(|a| [a.x, a.y]),
+            at_3d: world.map(|w| [w.x, w.y, w.z]),
+            failing: wire_failing.contains(&c.id),
+            redundant: false,
+        });
+    }
+    let mut conflicts = failing.clone();
+    conflicts.extend(wire_failing.iter().cloned());
     let result = GlyphsResult {
         sketch: id,
         glyphs,
         dof: ss.report.shown_dof(),
         planar_dof: ss.report.dof,
         fully_constrained: ss.report.shown_dof() == 0,
-        conflicts: failing.clone(),
+        conflicts,
         param_warnings: Vec::new(),
     };
     reply("sketch.glyphs", result)

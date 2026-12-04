@@ -308,6 +308,7 @@ pub use wire_solve::WireConstraint;
 pub use wire_solve::WireConstraintKind;
 pub use wire_solve::WirePoint;
 pub use wire_solve::WireReport;
+pub use wire_solve::strip_sketch_wire_prefix;
 
 #[cfg(test)]
 mod circle_edge_tests;

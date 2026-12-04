@@ -26,9 +26,29 @@ fn own_curve(sel: &Sel, active: Option<u64>) -> Option<&str> {
     }
 }
 
-/// Whether `sel` belongs to the active sketch (a point, curve or line midpoint).
-fn is_own_entity(sel: &Sel, active: Option<u64>) -> bool {
-    own_curve(sel, active).is_some() || matches!(sel, Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. })
+/// Whether `sel` belongs to the active sketch (a planar or 3D point, curve, wire or line midpoint).
+fn is_own_entity(sel: &Sel, sketch: Option<&Sketch>, active: Option<u64>) -> bool {
+    if own_curve(sel, active).is_some() || matches!(sel, Sel::SketchMidpoint { .. }) {
+        return true;
+    }
+    let Sel::SketchPoint { id } = sel else { return false };
+    let Some(sk) = sketch else { return true };
+    if sk.point_index(id).is_some() {
+        return true;
+    }
+    if sk.wire_point_operand_ref(active, id).is_some() {
+        return true;
+    }
+    solidcraft_sketch::strip_sketch_wire_prefix(active, id).is_some()
+}
+
+/// Whether `sel` names a 3D wire or 3D wire point in the active sketch.
+fn is_3d_sel(sketch: &Sketch, sel: &Sel, active: Option<u64>) -> bool {
+    match sel {
+        _ if own_curve(sel, active).is_some_and(|id| sketch.wire_index(id).is_some()) => true,
+        Sel::SketchPoint { id } => sketch.wire_point_operand_ref(active, id).is_some(),
+        _ => false,
+    }
 }
 
 /// An external model edge/vertex or another sketch's curve/point as the JSON reference constraint
@@ -44,6 +64,25 @@ fn external_ref(sel: &Sel, active: Option<u64>) -> Option<(Value, bool)> {
     }
 }
 
+fn plane_operand(sel: &Sel) -> Option<Value> {
+    match sel {
+        Sel::Plane { name } => {
+            if let Some(origin) = solidcraft_sketch::OriginPlane::from_name(name) {
+                let word = match origin {
+                    solidcraft_sketch::OriginPlane::Xy => "xy",
+                    solidcraft_sketch::OriginPlane::Yz => "yz",
+                    solidcraft_sketch::OriginPlane::Xz => "xz",
+                };
+                Some(json!(word))
+            } else {
+                Some(json!(name))
+            }
+        }
+        Sel::Face { body, point, .. } => Some(json!({"face": [point.x, point.y, point.z], "body": body})),
+        _ => None,
+    }
+}
+
 fn curve_operand(sel: &Sel, active: Option<u64>) -> Option<Value> {
     if let Some(id) = own_curve(sel, active) {
         return Some(json!(id));
@@ -51,9 +90,19 @@ fn curve_operand(sel: &Sel, active: Option<u64>) -> Option<Value> {
     external_ref(sel, active).and_then(|(v, is_curve)| is_curve.then_some(v))
 }
 
-fn point_operand(sel: &Sel, active: Option<u64>) -> Option<Value> {
+fn point_operand_in(sel: &Sel, sketch: Option<&Sketch>, active: Option<u64>) -> Option<Value> {
     match sel {
-        Sel::SketchPoint { id } => Some(json!(id)),
+        Sel::SketchPoint { id } => {
+            if let Some(sk) = sketch
+                && let Some(canonical) = sk.wire_point_operand_ref(active, id)
+            {
+                return Some(json!(canonical));
+            }
+            if sketch.is_some_and(|sk| sk.point_index(id).is_none()) && solidcraft_sketch::strip_sketch_wire_prefix(active, id).is_none() {
+                return None;
+            }
+            Some(json!(id))
+        }
         _ => external_ref(sel, active).and_then(|(v, is_curve)| (!is_curve).then_some(v)),
     }
 }
@@ -85,13 +134,14 @@ fn params_with_axes(
         return Some(params);
     }
     if command == "sketch.constraint.fix" {
-        return fix_preselection(selection).map(|ids| json!({"entities":ids}));
+        return fix_preselection(selection, sketch, active).map(|ids| json!({"entities":ids}));
     }
     // External references alone are fixed by their sources and cannot be constrained to each other
     // (#25898); at least one operand must belong to the active sketch.
-    if !selection.iter().any(|s| is_own_entity(s, active)) {
+    if !selection.iter().any(|s| is_own_entity(s, sketch, active)) {
         return None;
     }
+    let has_3d = sketch.is_some_and(|sk| selection.iter().any(|s| is_3d_sel(sk, s, active)));
     let selected_ids = |curves_only: bool, minimum: usize| -> Option<Vec<&str>> {
         if !(minimum..=MOST).contains(&selection.len()) {
             return None;
@@ -125,45 +175,135 @@ fn params_with_axes(
         }
         Some(operands)
     };
+    let selected_drawn_3d_lines = || -> Option<Vec<&str>> {
+        let sk = sketch?;
+        if !(1..=1000).contains(&selection.len()) {
+            return None;
+        }
+        let mut ids = Vec::with_capacity(selection.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for s in selection {
+            let id = own_curve(s, active).filter(|id| sk.is_drawn_line(id))?;
+            if seen.insert(id) {
+                ids.push(id);
+            } else {
+                return None;
+            }
+        }
+        Some(ids)
+    };
     let rule = match (command, selection) {
-        ("sketch.constraint.polygon", _) => selected_ids(true, 3).map(|ids| json!({"lines":ids})),
+        ("sketch.constraint.along_x" | "sketch.constraint.along_y" | "sketch.constraint.along_z", _) => {
+            let lines = selected_drawn_3d_lines()?;
+            if let [line] = lines.as_slice() { Some(json!({"line": line})) } else { Some(json!({"lines": lines})) }
+        }
+        ("sketch.constraint.along_axis", [a, b]) => {
+            let sk = sketch?;
+            let (line, axis) = match (own_curve(a, active).filter(|id| sk.is_drawn_line(id)), b) {
+                (Some(line), Sel::Axis { name }) => (line, name.as_str()),
+                (None, Sel::Axis { name }) => (own_curve(b, active).filter(|id| sk.is_drawn_line(id))?, name.as_str()),
+                _ => match (a, own_curve(b, active).filter(|id| sk.is_drawn_line(id))) {
+                    (Sel::Axis { name }, Some(line)) => (line, name.as_str()),
+                    _ => return None,
+                },
+            };
+            matches!(axis, "X" | "Y" | "Z").then(|| json!({"line": line, "axis": axis.to_ascii_lowercase()}))
+        }
+        ("sketch.constraint.on_plane", _) => {
+            let sk = sketch?;
+            let mut pts = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            let mut plane = None;
+            for s in selection {
+                if let Sel::SketchPoint { id } = s
+                    && let Some((_, canon)) = sk.resolve_wire_point_ref(active, id)
+                {
+                    if seen.insert(canon.clone()) {
+                        pts.push(canon);
+                    } else {
+                        return None;
+                    }
+                } else if let Some(pl) = plane_operand(s)
+                    && plane.is_none()
+                {
+                    plane = Some(pl);
+                } else {
+                    return None;
+                }
+            }
+            let plane = plane?;
+            if !(1..=1000).contains(&pts.len()) {
+                return None;
+            }
+            if let [point] = pts.as_slice() { Some(json!({"point": point, "plane": plane})) } else { Some(json!({"points": pts, "plane": plane})) }
+        }
+        ("sketch.constraint.parallel", [a, b]) if has_3d => {
+            let sk = sketch?;
+            if let Some((line, plane)) = own_curve(a, active)
+                .filter(|id| sk.is_drawn_line(id))
+                .zip(plane_operand(b))
+                .or_else(|| own_curve(b, active).filter(|id| sk.is_drawn_line(id)).zip(plane_operand(a)))
+            {
+                Some(json!({"a": line, "b": plane}))
+            } else {
+                None
+            }
+        }
+        ("sketch.constraint.polygon", _) if !has_3d => selected_ids(true, 3).map(|ids| json!({"lines":ids})),
         // Three or more curves: all of them equal, in pick order (#4985). Two keep the `a, b` form.
         ("sketch.constraint.equal", _) if selection.len() >= 3 => selected_curve_operands(3).map(|curves| json!({"curves":curves})),
-        ("sketch.constraint.curvature", [a, b]) => {
+        ("sketch.constraint.curvature", [a, b]) if !has_3d => {
             let (a, b) = (curve_operand(a, active)?, curve_operand(b, active)?);
             (a != b).then(|| json!({"a": a, "b": b}))
         }
-        ("sketch.constraint.horizontal_vertical", [a]) => own_curve(a, active).map(|id| json!({"line": id})),
+        ("sketch.constraint.horizontal_vertical", [a]) if !has_3d => own_curve(a, active).map(|id| json!({"line": id})),
         // A point and a straight line (a circle's centre and a square's edge, #617): align the
         // point with the line, in the mode the line's own axis suggests. When the line is external,
         // align with its projected midpoint (Horizontal/Vertical picks the nearer axis after
         // projection).
-        ("sketch.constraint.horizontal_vertical", [a, b]) => {
+        ("sketch.constraint.horizontal_vertical", [a, b]) if !has_3d => {
             // A fit spline selected together with one of its own tangent handle lines (#25717):
             // the spline cannot be horizontal or vertical itself, so constrain the handle line.
             if let Some(id) = sketch.and_then(|sketch| own_spline_handle_line(selection, sketch, active)) {
                 Some(json!({"line": id}))
-            } else if let Some((pt, line)) =
-                point_operand(a, active).zip(own_curve(b, active)).or_else(|| point_operand(b, active).zip(own_curve(a, active)))
+            } else if let Some((pt, line)) = point_operand_in(a, sketch, active)
+                .zip(own_curve(b, active))
+                .or_else(|| point_operand_in(b, sketch, active).zip(own_curve(a, active)))
             {
                 point_line_alignment(sketch?, &pt, line)
-            } else if let Some((pt, ext_line)) = point_operand(a, active)
+            } else if let Some((pt, ext_line)) = point_operand_in(a, sketch, active)
                 .zip(external_ref(b, active).and_then(|(v, is_curve)| is_curve.then_some(v)))
-                .or_else(|| point_operand(b, active).zip(external_ref(a, active).and_then(|(v, is_curve)| is_curve.then_some(v))))
+                .or_else(|| point_operand_in(b, sketch, active).zip(external_ref(a, active).and_then(|(v, is_curve)| is_curve.then_some(v))))
             {
                 Some(json!({"points": [pt, {"midpoint": ext_line}]}))
             } else {
-                alignment_points_in(selection, active).map(|points| json!({"points": points}))
+                alignment_points_in(selection, sketch, active).map(|points| json!({"points": points}))
             }
         }
-        ("sketch.constraint.coincident", [_, _]) => coincident_operands_in(selection, active),
-        ("sketch.constraint.concentric", [a, b]) => curve_operand(a, active)
-            .zip(point_operand(b, active))
-            .or_else(|| point_operand(a, active).zip(curve_operand(b, active)))
+        ("sketch.constraint.coincident", [_, _])
+            if !has_3d
+                || selection.iter().any(|s| {
+                    matches!(
+                        s,
+                        Sel::SketchPoint { .. }
+                            | Sel::PlacedSketchPoint { .. }
+                            | Sel::SketchMidpoint { .. }
+                            | Sel::ExternalSketchPoint { .. }
+                            | Sel::Vertex { .. }
+                            | Sel::ConstructionPoint { .. }
+                    )
+                }) =>
+        {
+            coincident_operands_in(selection, sketch, active)
+        }
+        ("sketch.constraint.concentric", [a, b]) if !has_3d => curve_operand(a, active)
+            .zip(point_operand_in(b, sketch, active))
+            .or_else(|| point_operand_in(a, sketch, active).zip(curve_operand(b, active)))
             .and_then(|(a, b)| (a != b).then(|| json!({"a": a, "b": b}))),
-        ("sketch.constraint.midpoint", [a, b]) => {
-            if let Some((point, line)) =
-                point_operand(a, active).zip(curve_operand(b, active)).or_else(|| point_operand(b, active).zip(curve_operand(a, active)))
+        ("sketch.constraint.midpoint", [a, b]) if !has_3d => {
+            if let Some((point, line)) = point_operand_in(a, sketch, active)
+                .zip(curve_operand(b, active))
+                .or_else(|| point_operand_in(b, sketch, active).zip(curve_operand(a, active)))
             {
                 Some(json!({"point": point, "line": line}))
             } else {
@@ -171,7 +311,7 @@ fn params_with_axes(
                 (a != b).then(|| json!({"a": a, "b": b}))
             }
         }
-        ("sketch.constraint.symmetry", [a, b, c]) => {
+        ("sketch.constraint.symmetry", [a, b, c]) if !has_3d => {
             let picks = [a, b, c]
                 .into_iter()
                 .map(|entity| match entity {
@@ -185,27 +325,50 @@ fn params_with_axes(
         }
         _ => None,
     };
-    rule.or_else(|| curve_pair(command, selection, active))
+    rule.or_else(|| {
+        (!has_3d
+            || matches!(
+                command,
+                "sketch.constraint.parallel"
+                    | "sketch.constraint.perpendicular"
+                    | "sketch.constraint.collinear"
+                    | "sketch.constraint.equal"
+                    | "sketch.constraint.tangent"
+            ))
+        .then(|| curve_pair(command, selection, active))
+        .flatten()
+    })
 }
 
 /// The sketch points and curves Fix takes from a selection (#11663). A box drawn over a sketch
 /// also takes its dimensions and constraint icons; those cannot be fixed and are passed over, so
 /// the geometry boxed with them is still fixed at once. Anything else selected (a body, a
 /// midpoint, a curve of another sketch) leaves the choice to the pick tool. As many entities as the command takes.
-fn fix_preselection(selection: &[Sel]) -> Option<Vec<&str>> {
+fn fix_preselection(selection: &[Sel], sketch: Option<&Sketch>, active: Option<u64>) -> Option<Vec<String>> {
     use Sel::{SketchConstraint, SketchCurve, SketchPoint};
     const MAX_ENTITIES: usize = 10_000;
     let mut ids = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for s in selection {
         let id = match s {
-            SketchCurve { id, sketch: None } | SketchPoint { id } => id.as_str(),
+            SketchCurve { id, sketch: None } => id.clone(),
+            SketchPoint { id } => {
+                if let Some(sk) = sketch
+                    && let Some(canon) = sk.wire_point_operand_ref(active, id)
+                {
+                    canon
+                } else if sketch.is_none_or(|sk| sk.point_index(id).is_some()) {
+                    id.clone()
+                } else {
+                    return None;
+                }
+            }
             // A curve of another sketch: its id alone would name a curve of this one (#3726).
             SketchCurve { .. } => return None,
             SketchConstraint { .. } => continue,
             _ => return None,
         };
-        if seen.insert(id) {
+        if seen.insert(id.clone()) {
             ids.push(id);
         }
     }
@@ -244,17 +407,36 @@ enum Kind {
     /// An external edge or curve of another sketch: its projected curve kind is known only after
     /// projection, so the command validates it (#25898).
     ExternalCurve,
+    /// A plane (origin plane, construction plane, or planar model face) for 3D constraints.
+    Plane,
 }
 
 fn kind(sketch: &Sketch, sel: &Sel, active: Option<u64>) -> Option<Kind> {
     use crate::sketch::CurveKind;
     if let Some(id) = own_curve(sel, active) {
-        return Some(match sketch.curves.get(sketch.curve_index(id)?)?.kind {
-            CurveKind::Line { .. } => Kind::Line,
-            CurveKind::Circle { .. } | CurveKind::Arc { .. } => Kind::Round,
-            CurveKind::Ellipse { .. } => Kind::Ellipse,
-            _ => Kind::Curve,
-        });
+        if let Some(ci) = sketch.curve_index(id) {
+            return Some(match sketch.curves.get(ci)?.kind {
+                CurveKind::Line { .. } => Kind::Line,
+                CurveKind::Circle { .. } | CurveKind::Arc { .. } => Kind::Round,
+                CurveKind::Ellipse { .. } => Kind::Ellipse,
+                _ => Kind::Curve,
+            });
+        }
+        if let Some(w) = sketch.wire_index(id).and_then(|i| sketch.wires.get(i)) {
+            if w.ink_diameter.is_some() {
+                return None;
+            }
+            if sketch.is_drawn_line(id) || (w.link.is_some() && sketch.is_line_operand(id)) {
+                return Some(Kind::Line);
+            }
+            if sketch.is_drawn_arc(id) {
+                return Some(Kind::Round);
+            }
+            if !w.fit.is_empty() || sketch.is_curve_operand(id) {
+                return Some(Kind::Curve);
+            }
+        }
+        return None;
     }
     match sel {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } => Some(Kind::Point),
@@ -262,6 +444,7 @@ fn kind(sketch: &Sketch, sel: &Sel, active: Option<u64>) -> Option<Kind> {
         // with a point, and Symmetry as the symmetry line when it is the sketch's own x or y. The
         // other constraints' own rules take no axis from a selection yet.
         Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
+        Sel::Plane { .. } | Sel::Face { .. } => Some(Kind::Plane),
         s => external_ref(s, active).map(|(_, is_curve)| if is_curve { Kind::ExternalCurve } else { Kind::Point }),
     }
 }
@@ -277,10 +460,69 @@ pub fn kinds_fit(command: &str, selection: &[Sel], sketch: &Sketch) -> bool {
 }
 
 fn kinds_fit_in(command: &str, selection: &[Sel], sketch: &Sketch, active: Option<u64>) -> bool {
+    let has_3d = selection.iter().any(|s| is_3d_sel(sketch, s, active));
     let Some(kinds) = selection.iter().map(|s| kind(sketch, s, active)).collect::<Option<Vec<Kind>>>() else { return false };
     let count = |k: Kind| kinds.iter().filter(|x| **x == k).count();
-    let (n, p, l, r, e, ec) =
-        (kinds.len(), count(Kind::Point), count(Kind::Line), count(Kind::Round), count(Kind::Ellipse), count(Kind::ExternalCurve));
+    let (n, p, l, r, e, ec, pl) = (
+        kinds.len(),
+        count(Kind::Point),
+        count(Kind::Line),
+        count(Kind::Round),
+        count(Kind::Ellipse),
+        count(Kind::ExternalCurve),
+        count(Kind::Plane),
+    );
+    if has_3d {
+        let drawn_3d_line = |s: &Sel| own_curve(s, active).is_some_and(|id| sketch.is_drawn_line(id));
+        let drawn_3d_arc = |s: &Sel| own_curve(s, active).is_some_and(|id| sketch.is_drawn_arc(id));
+        let line_op = |s: &Sel| own_curve(s, active).is_some_and(|id| sketch.is_line_operand(id));
+        let ext_curve = |s: &Sel| external_ref(s, active).is_some_and(|(_, is_c)| is_c);
+        return match command.strip_prefix("sketch.constraint.").unwrap_or_default() {
+            "along_x" | "along_y" | "along_z" => n >= 1 && selection.iter().all(drawn_3d_line),
+            "along_axis" => {
+                n == 2
+                    && selection.iter().filter(|s| drawn_3d_line(s)).count() == 1
+                    && selection.iter().any(|s| matches!(s, Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z")))
+            }
+            "on_plane" => {
+                pl == 1
+                    && n >= 2
+                    && selection
+                        .iter()
+                        .filter(|s| !matches!(s, Sel::Plane { .. } | Sel::Face { .. }))
+                        .all(|s| matches!(s, Sel::SketchPoint { id } if sketch.resolve_wire_point_ref(active, id).is_some()))
+            }
+            "parallel" => {
+                (n == 2 && selection.iter().any(drawn_3d_line) && selection.iter().all(|s| line_op(s) || ext_curve(s)))
+                    || (n == 2 && pl == 1 && selection.iter().any(drawn_3d_line))
+            }
+            "perpendicular" | "collinear" => n == 2 && selection.iter().any(drawn_3d_line) && selection.iter().all(|s| line_op(s) || ext_curve(s)),
+            "equal" => n >= 2 && (selection.iter().all(drawn_3d_line) || selection.iter().all(drawn_3d_arc)),
+            "tangent" => {
+                if let [a, b] = selection
+                    && let (Some(ka), Some(kb)) = (own_curve(a, active), own_curve(b, active))
+                {
+                    sketch.tangent_kind(ka, kb).is_some() || sketch.tangent_kind(kb, ka).is_some()
+                } else {
+                    false
+                }
+            }
+            "coincident" => {
+                if selection.iter().any(|s| matches!(s, Sel::SketchMidpoint { .. })) {
+                    return false;
+                }
+                let pt_count = selection.iter().filter(|s| point_operand_in(s, Some(sketch), active).is_some()).count();
+                let line_count = selection.iter().filter(|s| line_op(s) || ext_curve(s)).count();
+                let curve_count =
+                    selection.iter().filter(|s| own_curve(s, active).is_some_and(|id| sketch.is_curve_operand(id)) || ext_curve(s)).count();
+                n == 2 && (pt_count == 2 || (pt_count == 1 && curve_count == 1) || line_count == 2)
+            }
+            _ => false,
+        };
+    }
+    if pl > 0 {
+        return false;
+    }
     // Free-form curves, the ellipses among them.
     let c = count(Kind::Curve) + e;
     match command.strip_prefix("sketch.constraint.").unwrap_or_default() {
@@ -304,6 +546,7 @@ fn kinds_fit_in(command: &str, selection: &[Sel], sketch: &Sketch, active: Optio
         // any curve (a spline or ellipse too).
         "coincident" => n == 2 && (p == 2 || l + ec == 2 || r + ec == 2 || (p == 1 && (l + r + c + ec == 1))),
         "polygon" => l == n,
+        "along_x" | "along_y" | "along_z" | "along_axis" | "on_plane" => false,
         _ => true,
     }
 }
@@ -324,7 +567,9 @@ pub fn params_for(command: &str, s: &Session, selection: &[Sel]) -> Option<Value
     let sketch = &solved.sketch;
     // A selected curve the sketch no longer has says nothing of its kind: the command names it
     // in its error, where a pick tool would start over a selection that cannot be completed.
-    let stale = selection.iter().any(|sel| own_curve(sel, Some(active)).is_some_and(|id| sketch.curve_index(id).is_none()));
+    let stale = selection
+        .iter()
+        .any(|sel| own_curve(sel, Some(active)).is_some_and(|id| sketch.curve_index(id).is_none() && sketch.wire_index(id).is_none()));
     // Fix reads its own selection: a box's dimensions and constraint icons come along (#11663).
     if command != "sketch.constraint.fix" && !stale && !kinds_fit_in(command, selection, sketch, Some(active)) {
         return None;
@@ -373,6 +618,10 @@ macro_rules! takes {
 }
 
 takes! {
+    along_axis => "sketch.constraint.along_axis",
+    along_x => "sketch.constraint.along_x",
+    along_y => "sketch.constraint.along_y",
+    along_z => "sketch.constraint.along_z",
     coincident => "sketch.constraint.coincident",
     collinear => "sketch.constraint.collinear",
     concentric => "sketch.constraint.concentric",
@@ -382,6 +631,7 @@ takes! {
     horizontal => "sketch.constraint.horizontal",
     horizontal_vertical => "sketch.constraint.horizontal_vertical",
     midpoint => "sketch.constraint.midpoint",
+    on_plane => "sketch.constraint.on_plane",
     parallel => "sketch.constraint.parallel",
     perpendicular => "sketch.constraint.perpendicular",
     polygon => "sketch.constraint.polygon",
@@ -416,19 +666,19 @@ fn own_spline_handle_line<'a>(selection: &'a [Sel], sketch: &Sketch, active: Opt
 
 /// Two distinct point intents for the alignment command, without creating sketch points.
 pub fn alignment_points(selection: &[Sel]) -> Option<[Value; 2]> {
-    alignment_points_in(selection, None)
+    alignment_points_in(selection, None, None)
 }
 
-fn alignment_points_in(selection: &[Sel], active: Option<u64>) -> Option<[Value; 2]> {
+fn alignment_points_in(selection: &[Sel], sketch: Option<&Sketch>, active: Option<u64>) -> Option<[Value; 2]> {
     let [a, b] = selection else { return None };
-    if !selection.iter().any(|s| is_own_entity(s, active)) {
+    if !selection.iter().any(|s| is_own_entity(s, sketch, active)) {
         return None;
     }
     let point = |s: &Sel| match s {
-        Sel::SketchPoint { id } => Some(json!(id)),
+        Sel::SketchPoint { .. } => point_operand_in(s, sketch, active),
         Sel::SketchMidpoint { id } => Some(json!({"midpoint": id})),
         // Horizontal/Vertical takes no origin axis yet: a selection with one isn't consumed.
-        s => point_operand(s, active),
+        s => point_operand_in(s, sketch, active),
     };
     let (a, b) = (point(a)?, point(b)?);
     (a != b).then_some([a, b])
@@ -438,16 +688,16 @@ fn alignment_points_in(selection: &[Sel], active: Option<u64>) -> Option<[Value;
 /// midpoint as `{midpoint: line}`, which the command ties a point to (#10311), or an external
 /// edge, vertex or other sketch's geometry, which the command projects into the sketch (#25898).
 pub fn coincident_operands(selection: &[Sel]) -> Option<Value> {
-    coincident_operands_in(selection, None)
+    coincident_operands_in(selection, None, None)
 }
 
-fn coincident_operands_in(selection: &[Sel], active: Option<u64>) -> Option<Value> {
+fn coincident_operands_in(selection: &[Sel], sketch: Option<&Sketch>, active: Option<u64>) -> Option<Value> {
     let [a, b] = selection else { return None };
-    if !selection.iter().any(|s| is_own_entity(s, active)) {
+    if !selection.iter().any(|s| is_own_entity(s, sketch, active)) {
         return None;
     }
     let operand = |s: &Sel| match s {
-        Sel::SketchPoint { id } => Some(json!(id)),
+        Sel::SketchPoint { .. } => point_operand_in(s, sketch, active),
         Sel::SketchMidpoint { id } => Some(json!({"midpoint": id})),
         // An origin axis, either operand: the command projects it into the sketch.
         Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(json!({"axis": name})),

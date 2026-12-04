@@ -21,11 +21,11 @@ use super::sketch::edit;
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, vec3};
-use crate::schema::sketch::Constrained;
+use crate::schema::sketch::{Constrained, EqualMade, EqualResult};
 use crate::schema::sketch_3d::{
-    AlongAxisParams, AlongAxisResult, Arc3dParams, AxisName, BlendCurve3dParams, CURVE_END_MUST, ControlSpline3dParams, Create3dParams,
-    Create3dResult, CurveEnd, Curves3dResult, Line3dParams, Move3dParams, Move3dResult, OnPlaneParams, OnPlaneResult, POINT3_MUST, Point3dParams,
-    Point3dResult, Spline3dParams, point3_coordinates,
+    AlongAxisParams, AlongAxisResult, AlongSingleAxisParams, Arc3dParams, AxisName, BlendCurve3dParams, CURVE_END_MUST, ControlSpline3dParams,
+    Create3dParams, Create3dResult, CurveEnd, Curves3dResult, Line3dParams, Move3dParams, Move3dResult, OnPlaneParams, OnPlaneResult, POINT3_MUST,
+    Point3dParams, Point3dResult, Spline3dParams, point3_coordinates,
 };
 use crate::schema::sketch_dimension::DimensionResult;
 use crate::schema::sketch_modify::{FilletResult, TrimOutcome};
@@ -41,7 +41,20 @@ const BLEND_CURVE3D_CONTRACT: TypedContract<BlendCurve3dParams> = TypedContract:
 const POINT3D_CONTRACT: TypedContract<Point3dParams> = TypedContract::new();
 const MOVE3D_CONTRACT: TypedContract<Move3dParams> = TypedContract::new();
 const ALONG_AXIS_CONTRACT: TypedContract<AlongAxisParams> = TypedContract::new();
+const ALONG_SINGLE_AXIS_CONTRACT: TypedContract<AlongSingleAxisParams> = TypedContract::new();
 const ON_PLANE_CONTRACT: TypedContract<OnPlaneParams> = TypedContract::new();
+
+/// Commands shown only while editing a 3D sketch.
+pub fn is_3d_constraint_command(id: &str) -> bool {
+    matches!(
+        id,
+        "sketch.constraint.along_axis"
+            | "sketch.constraint.along_x"
+            | "sketch.constraint.along_y"
+            | "sketch.constraint.along_z"
+            | "sketch.constraint.on_plane"
+    )
+}
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("sketch.create3d", "3D Sketch", crate::checked!("sketch.create3d", create3d))
@@ -105,14 +118,46 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<Move3dResult>)
         .params("wire: drawn 3D curve or point id, index?: fit point, or control point of a control point spline (default 0) | point: a point on the sketch plane (`l1.end`, `p3`: a line's end, a fit point of a spline, a lone point; needs 3D Sketch on); to: [x,y,z] | by: [dx,dy,dz] (world); points joined to it move too, and the sketch's 3D constraints are solved with the moved point held where it was put (refused when they cannot hold it there, or when it is fixed). A `point` on the plane first turns the lines and fit-point splines through it (or the lone point) into drawn 3D curves through the same places, which `curves` lists (`wire` and `index` say where the point is now); their constraints and dimensions go. Arcs, circles, ellipses, conics and control-point or closed splines through it are refused"),
     CommandSpec::new("sketch.constraint.along_axis", "Along Axis", crate::checked!("sketch.constraint.along_axis", along_axis))
+        .in_sketch_part()
         .icon("c_hv")
         .enabled(in_sketch)
+        .from_selection(super::sketch_selection::along_axis)
         .contract(&ALONG_AXIS_CONTRACT)
         .output(output_schema_for::<AlongAxisResult>)
         .params("line: a drawn 3D line's id | lines: [ids]; axis: x|y|z (the axes of the sketch's 3D space: its component's, for a sketch in a component); sketch?: id|name. Holds each line parallel to the axis; refused when that conflicts with the sketch's other 3D constraints. Returns one constraint id per line"),
-    CommandSpec::new("sketch.constraint.on_plane", "On Plane", crate::checked!("sketch.constraint.on_plane", on_plane))
-        .icon("c_coincident")
+    CommandSpec::new("sketch.constraint.along_x", "Along X", crate::checked!("sketch.constraint.along_x", along_x))
+        .in_sketch_part()
+        .at("SKETCH", "CONSTRAINTS")
+        .icon("c_along_x")
         .enabled(in_sketch)
+        .from_selection(super::sketch_selection::along_x)
+        .contract(&ALONG_SINGLE_AXIS_CONTRACT)
+        .output(output_schema_for::<AlongAxisResult>)
+        .params("line: a drawn 3D line's id | lines: [ids]; sketch?: id|name. Holds each line parallel to the X axis of the sketch's 3D space"),
+    CommandSpec::new("sketch.constraint.along_y", "Along Y", crate::checked!("sketch.constraint.along_y", along_y))
+        .in_sketch_part()
+        .at("SKETCH", "CONSTRAINTS")
+        .icon("c_along_y")
+        .enabled(in_sketch)
+        .from_selection(super::sketch_selection::along_y)
+        .contract(&ALONG_SINGLE_AXIS_CONTRACT)
+        .output(output_schema_for::<AlongAxisResult>)
+        .params("line: a drawn 3D line's id | lines: [ids]; sketch?: id|name. Holds each line parallel to the Y axis of the sketch's 3D space"),
+    CommandSpec::new("sketch.constraint.along_z", "Along Z", crate::checked!("sketch.constraint.along_z", along_z))
+        .in_sketch_part()
+        .at("SKETCH", "CONSTRAINTS")
+        .icon("c_along_z")
+        .enabled(in_sketch)
+        .from_selection(super::sketch_selection::along_z)
+        .contract(&ALONG_SINGLE_AXIS_CONTRACT)
+        .output(output_schema_for::<AlongAxisResult>)
+        .params("line: a drawn 3D line's id | lines: [ids]; sketch?: id|name. Holds each line parallel to the Z axis of the sketch's 3D space"),
+    CommandSpec::new("sketch.constraint.on_plane", "On Plane", crate::checked!("sketch.constraint.on_plane", on_plane))
+        .in_sketch_part()
+        .at("SKETCH", "CONSTRAINTS")
+        .icon("c_on_plane")
+        .enabled(in_sketch)
+        .from_selection(super::sketch_selection::on_plane)
         .contract(&ON_PLANE_CONTRACT)
         .output(output_schema_for::<OnPlaneResult>)
         .params("point: a 3D point ref (`w1.start`, `.end`, `.through`, `.<n>`, or a 3D point's id) | points: [refs]; plane: xy|yz|xz (the origin planes of the sketch's 3D space), a construction plane's name, or {face: [x,y,z], body?} (the planar model face through that point, kept by its face name); sketch?: id|name. Holds each point on the plane; refused when that conflicts with the sketch's other 3D constraints. Returns one constraint id per point"),
@@ -690,7 +735,7 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
     if s.sheet_sketching() {
         return Ok(None);
     }
-    let pick = |key| p.get(key).filter(|v| v.is_string() || v.get("edge").is_some() || v.get("vertex").is_some());
+    let pick = |key| p.get(key).filter(|v| v.is_string() || super::sketch_project::model_ref(v));
     let (Some(a), Some(b)) = (pick("a"), pick("b")) else { return Ok(None) };
     let id = sketch_store::target(s, p, cmd)?;
     let sk = sketch_store::read(&s.doc, id)?;
@@ -828,7 +873,22 @@ pub(super) fn fix_3d(s: &mut Session, p: &Value, cmd: &str, refs: &[String], wan
 }
 
 fn along_axis(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sketch.constraint.along_axis";
+    along_axis_with(s, p, "sketch.constraint.along_axis", None)
+}
+
+fn along_x(s: &mut Session, p: &Value) -> Result<Value> {
+    along_axis_with(s, p, "sketch.constraint.along_x", Some(Axis::X))
+}
+
+fn along_y(s: &mut Session, p: &Value) -> Result<Value> {
+    along_axis_with(s, p, "sketch.constraint.along_y", Some(Axis::Y))
+}
+
+fn along_z(s: &mut Session, p: &Value) -> Result<Value> {
+    along_axis_with(s, p, "sketch.constraint.along_z", Some(Axis::Z))
+}
+
+fn along_axis_with(s: &mut Session, p: &Value, cmd: &str, fixed: Option<Axis>) -> Result<Value> {
     let mut lines: Vec<String> =
         p.get("lines").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
     if let Some(l) = p.get("line").and_then(Value::as_str) {
@@ -837,11 +897,14 @@ fn along_axis(s: &mut Session, p: &Value) -> Result<Value> {
     if lines.is_empty() || lines.len() > 1000 {
         return Err(bad(cmd, "`line` or `lines` must name 1 to 1000 drawn 3D lines"));
     }
-    let axis = match serde_json::from_value::<AxisName>(p.get("axis").cloned().unwrap_or(Value::Null)) {
-        Ok(AxisName::X) => Axis::X,
-        Ok(AxisName::Y) => Axis::Y,
-        Ok(AxisName::Z) => Axis::Z,
-        Err(_) => return Err(bad(cmd, "`axis` must be x, y or z")),
+    let axis = match fixed {
+        Some(axis) => axis,
+        None => match serde_json::from_value::<AxisName>(p.get("axis").cloned().unwrap_or(Value::Null)) {
+            Ok(AxisName::X) => Axis::X,
+            Ok(AxisName::Y) => Axis::Y,
+            Ok(AxisName::Z) => Axis::Z,
+            Err(_) => return Err(bad(cmd, "`axis` must be x, y or z")),
+        },
     };
     let kinds = lines.into_iter().map(|line| WireConstraintKind::AlongAxis { line, axis }).collect();
     let (ids, info) = add_3d(s, p, cmd, kinds)?;
@@ -1022,6 +1085,14 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         Some(v) if !three(plane_key) => plane_target(s, id, v, cmd)?,
         _ => None,
     };
+    let projected;
+    let use_params = if plane.is_none() && [p.get("a"), p.get("b")].into_iter().flatten().any(super::sketch_project::model_ref) {
+        projected = super::sketch_project::project_3d_coincident_operands(s, p, cmd)?;
+        &projected
+    } else {
+        p
+    };
+    let text = |k: &str| use_params.get(k).and_then(Value::as_str).map(str::to_string);
     let sk = sketch_store::read(&s.doc, id)?;
     let line_of = text(line_key).unwrap_or_default();
     let other = p.get(plane_key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
@@ -1062,6 +1133,46 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
     let (ids, info) = add_3d(s, p, cmd, vec![kind])?;
     let constraint = ids.into_iter().next().ok_or_else(|| bad(cmd, "no 3D constraint was added"))?;
     Ok(Some(Constrained { constraint, sketch: info, redundant: None, determined_by: None }))
+}
+
+/// `sketch.constraint.equal` over a `curves` list containing 3D lines or arcs.
+/// `None` when none of the entries are 3D curves, so the planar handler runs.
+pub(super) fn equal_curves_3d(s: &mut Session, p: &Value) -> Result<Option<Value>> {
+    let Some(items) = p.get("curves").and_then(Value::as_array) else { return Ok(None) };
+    if s.sheet_sketching() {
+        return Ok(None);
+    }
+    let cmd = "sketch.constraint.equal";
+    let Ok(id) = sketch_store::target(s, p, cmd) else { return Ok(None) };
+    let Ok(sk) = sketch_store::read(&s.doc, id) else { return Ok(None) };
+    if !items.iter().filter_map(Value::as_str).any(|r| is_3d(sk, r)) {
+        return Ok(None);
+    }
+    if items.len() > crate::params::MAX_STRING_LIST {
+        return Err(bad(cmd, format!("`curves` may list at most {}", crate::params::MAX_STRING_LIST)));
+    }
+    if !(2..=200).contains(&items.len()) {
+        return Err(bad(cmd, "`curves` must list 2 to 200 drawn 3D lines or arcs"));
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let Some(name) = item.as_str() else {
+            return Err(bad(cmd, format!("`curves` entry {} is not a 3D curve id", i + 1)));
+        };
+        if ids.iter().any(|x: &String| x == name) {
+            return Err(bad(cmd, format!("`{name}` is listed twice")));
+        }
+        ids.push(name.to_string());
+    }
+    let Some((first, rest)) = ids.split_first() else { return Ok(None) };
+    let kinds = rest
+        .iter()
+        .map(|other| sk.equal_kind(first, other).ok_or_else(|| bad(cmd, "Equal takes drawn 3D lines or drawn 3D arcs of one kind")))
+        .collect::<Result<Vec<_>>>()?;
+    let (constraints, info) = add_3d(s, p, cmd, kinds)?;
+    let out = serde_json::to_value(EqualResult { made: EqualMade::Curves { constraints, sketch: info }, param_warnings: Vec::new() })
+        .map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(Some(out))
 }
 
 fn on_plane(s: &mut Session, p: &Value) -> Result<Value> {

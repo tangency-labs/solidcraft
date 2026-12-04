@@ -4207,11 +4207,9 @@ fn c_equal(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(made) = super::sketch_3d::relation_3d(s, p, "sketch.constraint.equal")? {
         return reply("sketch.constraint.equal", EqualResult { made: EqualMade::Pair(made), param_warnings: Vec::new() });
     }
-    if let Some(list) = p.get("curves") {
-        let cmd = "sketch.constraint.equal";
-        let sk = sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?;
-        if list.as_array().into_iter().flatten().filter_map(Value::as_str).any(|id| sk.wire_index(id).is_some()) {
-            return Err(bad(cmd, "3D curves take Equal a pair at a time: give `a` and `b`"));
+    if p.get("curves").is_some() {
+        if let Some(res) = super::sketch_3d::equal_curves_3d(s, p)? {
+            return Ok(res);
         }
         return equal_curves(s, p);
     }
@@ -5831,6 +5829,7 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Default::default()
     };
+    let target_id = sketch_store::target(s, p, cmd).ok();
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
         let mut curves = Vec::new();
         let mut points = Vec::new();
@@ -5858,7 +5857,19 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             } else if sk.wire_constraints.iter().any(|c| &c.id == id) {
                 wire_cons.push(id.clone());
             } else if sk.wire_index(id).is_some() {
-                wires.push(id.clone());
+                if !wires.contains(id) {
+                    wires.push(id.clone());
+                }
+            } else if let Some((wp, _)) = sk.resolve_wire_point_ref(target_id, id) {
+                if !wires.contains(&wp.wire) {
+                    wires.push(wp.wire);
+                }
+            } else if let Some(w_ref) = sk.wire_point_operand_ref(target_id, id)
+                && sk.wire_index(&w_ref).is_some()
+            {
+                if !wires.contains(&w_ref) {
+                    wires.push(w_ref);
+                }
             } else if sk.link(id).is_some() {
                 curves.extend(sk.link_curves(id));
                 points.extend(sk.link_points(id));
