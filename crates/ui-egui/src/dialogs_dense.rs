@@ -691,9 +691,6 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     } else {
         body(ui);
     }
-    if matches!(d.kind, Kind::Lighten { .. }) {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-    }
     error_rows(app, ctx, d, ui);
     enter
 }
