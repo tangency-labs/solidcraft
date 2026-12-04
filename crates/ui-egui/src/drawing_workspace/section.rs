@@ -8,12 +8,12 @@
 
 use egui::Stroke;
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::SheetObject;
 use solidcraft_engine::geom::cell::Projection;
 use solidcraft_engine::geom::paper::ObjectKind;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
