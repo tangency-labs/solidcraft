@@ -500,7 +500,19 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                     .all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Fillet { edges: _, radius: _, body, style: _, fit: _, corner: _, setbacks: _, turn: _, tangent_chain: _, edge_radii: _ }
+        FeatureKind::Fillet {
+            faces: _,
+            edges: _,
+            radius: _,
+            body,
+            style: _,
+            fit: _,
+            corner: _,
+            setbacks: _,
+            turn: _,
+            tangent_chain: _,
+            edge_radii: _,
+        }
         | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _ } => {
             no_face_attachments(f)
                 && match body {
@@ -896,6 +908,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::BoundingSolid { .. }
         | FeatureKind::FrameGusset { .. }
         | FeatureKind::FrameEndCap { .. }
+        | FeatureKind::FrameEndPlate { .. }
         | FeatureKind::FramePlate { .. }
         | FeatureKind::Emboss { .. }
         | FeatureKind::Rib { .. }
@@ -992,6 +1005,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         timeline_groups,
         browser_order,
         named_views,
+        // What is selected again never feeds geometry (#18716).
+        named_selections: _,
         home_view,
         saved_sections,
         visibility,

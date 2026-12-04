@@ -115,12 +115,12 @@ pub(super) fn add_ifc(s: &mut Session, path: &str, bodies: IfcBodies) -> Result<
                 records: None,
                 body_index: None,
             };
-            let (id, placed) = import::add_in_component(s, kind, &feature_name, Vec::new(), &[], &[], &component_name, tree)?;
+            let (id, placed) = import::add_in_component(s, kind, &feature_name, Vec::new(), &[], &[], &component_name, tree, false)?;
             let built = super::file::created_bodies(s, id);
             (id, placed, Vec::new(), built)
         }
         (_, step) => {
-            let (id, placed) = import::add_in_component(s, feature.kind, &feature_name, feature.body_names, &[], &[], &component_name, tree)?;
+            let (id, placed) = import::add_in_component(s, feature.kind, &feature_name, feature.body_names, &[], &[], &component_name, tree, false)?;
             let meshes = super::file::created_bodies(s, id);
             let built = match step {
                 Some(step) => {

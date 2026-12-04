@@ -289,13 +289,13 @@ impl Traced {
         self
     }
 
-    /// This tool, the named faces a pipe made also answering to their place in its body
+    /// This tool, its named faces also answering to their place in its body
     /// (`face:<k>`), as a linked tool's do ([`linked_tool_from`]): a design saved before the faces
     /// had roles refers to them so (#12485). The faces `feature` made, and those of a copy of what
-    /// another feature made, get them when `pipe` says that feature (by id) is a pipe. For a tool
+    /// another feature made, get them when that feature used numbered names before it had roles. For a tool
     /// that is a body of its own; one joined to or cut from a body was numbered by its faces'
     /// places in the result, which its own faces don't tell.
-    pub fn with_numbered_names(mut self, feature: u64, pipe: impl Fn(u64) -> bool) -> Traced {
+    pub fn with_numbered_names(mut self, feature: u64, was_numbered: impl Fn(u64) -> bool) -> Traced {
         let numbered = |roles: &[Vec<String>]| -> Vec<Vec<String>> {
             roles
                 .iter()
@@ -313,9 +313,9 @@ impl Traced {
         if let Some(lineage) = self.lineage.as_mut() {
             for operand in &mut lineage.operands {
                 let renamed = match operand.as_ref() {
-                    Operand::Made(roles) if pipe(feature) => Operand::Made(numbered(roles)),
+                    Operand::Made(roles) if was_numbered(feature) => Operand::Made(numbered(roles)),
                     // A copy's faces were numbered as its source's, after the copy (`@F<pattern>.<k>`).
-                    Operand::CopiedTool { roles, feature, instance } if pipe(*feature) => {
+                    Operand::CopiedTool { roles, feature, instance } if was_numbered(*feature) => {
                         Operand::CopiedTool { roles: numbered(roles), feature: *feature, instance: *instance }
                     }
                     _ => continue,
@@ -615,14 +615,26 @@ pub(crate) fn box_tool(body: Body) -> Traced {
     Traced::made(body, roles)
 }
 
-/// A cylinder primitive: its wall `side`, its caps `bottom` (at the base) and `top`.
+/// The profile of a cylinder makes its `side` and the caps are its `bottom` and `top`.
 pub(crate) fn cylinder_tool(body: Body) -> Traced {
+    round_primitive_tool(body, &["side"])
+}
+
+/// The sphere's profile makes its `side`. Its second role records the spherical origin even in
+/// a saved model without feature history, so an older numbered pick can find that sphere again.
+pub(crate) fn sphere_tool(body: Body) -> Traced {
+    round_primitive_tool(body, &["side", "sphere"])
+}
+
+fn round_primitive_tool(body: Body, profile_roles: &[&str]) -> Traced {
     let roles = body.history().filter(|h| h.operands == 0).map(|h| {
         h.faces
             .iter()
             .map(|f| match f.origins.as_slice() {
                 [FaceOrigin::Cap { end }] => vec![if *end { "top" } else { "bottom" }.to_string()],
-                origins if !origins.is_empty() && origins.iter().all(|o| matches!(o, FaceOrigin::Profile { .. })) => vec!["side".to_string()],
+                origins if !origins.is_empty() && origins.iter().all(|o| matches!(o, FaceOrigin::Profile { .. })) => {
+                    profile_roles.iter().map(|role| (*role).to_string()).collect()
+                }
                 _ => Vec::new(),
             })
             .collect()
@@ -709,14 +721,27 @@ pub(crate) fn part_role(origins: &[FaceOrigin], part: &str) -> Option<String> {
 /// count, xyz f64 bit patterns, u64 triangle count, then each triangle's u32 indices.
 /// The producer versions face ordering; bump this domain when the input encoding changes.
 pub(crate) fn reconstructed_tool(body: Body, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, kind: ReconstructionKind) -> Traced {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(b"solidcraft-mesh-reconstruction-v6");
-    hash.update([match kind {
+    let kind = match kind {
         ReconstructionKind::Analytic => 0,
         ReconstructionKind::Faceted => 1,
-    }]);
-    hash.update(FACE_ORDER_VERSION.to_le_bytes());
+    };
+    mesh_faces_named(body, b"solidcraft-mesh-reconstruction-v6", FACE_ORDER_VERSION, kind, positions, triangles, tolerance)
+}
+
+/// A mesh rebuilt by Convert Mesh's Reconstruct method (crates/feature-mesh-fit/src/untessellator), its faces named
+/// like [`reconstructed_tool`]'s, under a prefix of their own: the face order is untessellator's.
+pub(crate) fn reconstructed_primitives_tool(body: Body, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Traced {
+    mesh_faces_named(body, b"solidcraft-mesh-untessellate-v1", 1, 0, positions, triangles, tolerance)
+}
+
+/// Each face of a body rebuilt from a mesh named `mesh:<digest>:face:<k>`, the digest of the
+/// method (`prefix`, `order` and `kind`), the tolerance and the mesh.
+fn mesh_faces_named(body: Body, prefix: &[u8], order: u32, kind: u8, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Traced {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(prefix);
+    hash.update([kind]);
+    hash.update(order.to_le_bytes());
     hash.update(tolerance.to_le_bytes());
     hash.update((positions.len() as u64).to_le_bytes());
     for p in positions {

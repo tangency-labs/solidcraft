@@ -1144,7 +1144,7 @@ pub fn kicad_open_properties() -> Map<String, Value> {
         "representation": {
             "type": "string",
             "enum": ["mesh", "brep"],
-            "description": "IFC: mesh (default) or brep (supported elements as exact solids, others as meshes). KiCad: mesh only; a B-rep board is not supported yet and is refused",
+            "description": "IFC: mesh (default) or brep (supported elements as exact solids, others as meshes). KiCad board: brep (the default: the board as a solid whose faces and edges can be picked) or mesh (the board as a mesh body)",
         },
     }) else {
         return Map::new();
@@ -1237,9 +1237,10 @@ pub struct OpenParams {
     /// box is centred on X and Y with its base on Z = 0. Default: false.
     #[serde(default)]
     pub origin: Option<bool>,
-    /// For an IFC file (refused for any other but a KiCad board): mesh makes every element a
-    /// mesh body; brep makes an element that is one straight extrusion (a wall, a slab, a beam)
-    /// an exact solid with its openings cut, and every other a mesh body. Default: mesh.
+    /// For an IFC file or a KiCad board (refused for any other file). IFC: mesh makes every
+    /// element a mesh body; brep makes an element that is one straight extrusion (a wall, a slab,
+    /// a beam) an exact solid with its openings cut, and every other a mesh body. Default: mesh.
+    /// KiCad: brep (the default) opens the board as a solid, mesh as a mesh body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_representation_schema")]
     pub representation: Option<String>,

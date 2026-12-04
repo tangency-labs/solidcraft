@@ -292,6 +292,16 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   padded content and optional 48 pt footer. `show_with_left` pins a left action beside
   the right-aligned buttons. `show_pages` accepts declarative `WindowPage` entries
   (icon, i18n label key, optional group heading, stable handle, scroll policy and draw callback).
+  Every window drawn through `show_pages` / `show_pages_with_header` folds: the frame keeps
+  the fold state per window (in egui's memory, under the window's Id) and its title bar
+  draws a `dialog:collapse` chevron left of the close button, so the caller passes nothing.
+  While folded the window is its title bar — the search strip, the page list, the pages and
+  the footer stay hidden — with the window's width, its top-left corner and no rule under
+  the bar. `Window::unfold` expands a window again; a page opened programmatically (the
+  control channel, a search result) and a window opened again come back unfolded. Every
+  `Window` keeps its top-left when its content size changes: egui anchors a window at its
+  pivot point, which the opening placement centres, so a card that grew or shrank would
+  otherwise slide to keep its old centre.
   Its 188 pt soft page list (150 pt below a 700 pt window width) has 32 pt icon/label rows,
   selected tint/ink and a divider. Page windows use the navigation board's border/radius
   and the shared menu shadow; other windows retain their shared card surface.
@@ -398,7 +408,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `section`, `section_count`, `section_method`, `search_fold`, `divider` | Persisted small-caps disclosure with chevron, optional count or method tag and trailing hairline; `search_fold` is that row for shortcut matches during Preferences search, closed until opened; full-width rule | `control_height`, `dialog_rule`, `font_caption`, tracking, spacing |
 | `card_section` | Bordered disclosure for repeated form groups. Remembers open state and shows an optional palette-colored icon while closed. Publishes `dialog:card:{title}` and `dialog:card_header:{title}`. | `control_height`, `dialog_rule`, `control_radius`, `space_6/8`, `form_ink/dim` |
 | `icon_action` | Icon-only action with an accessible name, tooltip, enabled state and danger variant | Shared icon-label action geometry and ink tokens |
-| `list_row` | Picked item with a remove target | `control_height`, `font_label`, icon/spacing tokens |
+| `list_row`, `list_row_inked` | Picked item with a remove target; `list_row_inked` draws its text in another ink, `form_error` for a saved pick that no longer finds its geometry | `control_height`, `font_label`, `form_ink/error`, icon/spacing tokens |
 | `text`, `Text` | Hint, note, report, inline or cell text; see variants below | `font_small/label`, `text/dim/error`, `control_height`, `space_4` |
 | `text_lines` | Virtualized read-only licence/report lines, horizontal overflow | `font_small`, `text`, `control_height` |
 | fields: `field`, `hint_field`, `focused_field`, `checked_field` | Expression editors, optional empty hint or retained focus, or outlined in the warning colour when flagged; returns accepted Enter | `control_height/fill`, `form_inset`, `font_label`, `warning` |

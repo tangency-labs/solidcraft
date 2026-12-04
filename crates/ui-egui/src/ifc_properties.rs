@@ -569,6 +569,26 @@ mod tests {
         assert!(h.app.ifc_properties.is_none());
     }
 
+    /// With "Keep dialogs and tools open when switching designs" the inspector stays with its
+    /// design, as Parameters and Design Properties do (#26352); without it a switch closes it.
+    #[test]
+    fn the_inspector_stays_with_its_design_with_the_preference() {
+        let mut h = Harness::new();
+        h.app.preferences.keep_work_on_tab_switch = true;
+        let id = GlobalId::from_u128(43);
+        let id_text = id.as_str().to_owned();
+        h.app.session.doc_mut().ifc = IfcData::new(IfcModel { elements: vec![Element::new(id, "Wall", ElementClass::Wall)], ..Default::default() });
+        open(&mut h.app, &json!({"id": id_text}));
+        crate::documents::new_design(&mut h.app);
+        assert!(h.app.ifc_properties.is_none(), "the inspector stays with the first design");
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.ifc_properties.as_ref().map(|i| i.id.as_str()), Some(id_text.as_str()));
+        h.app.preferences.keep_work_on_tab_switch = false;
+        crate::documents::switch(&mut h.app, 1);
+        crate::documents::switch(&mut h.app, 0);
+        assert!(h.app.ifc_properties.is_none(), "without the preference a switch closes it");
+    }
+
     #[test]
     fn editing_preserves_measure_units_padded_names_and_concurrent_changes() {
         let mut h = Harness::new();

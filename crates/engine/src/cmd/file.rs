@@ -33,9 +33,11 @@ use crate::schema::file::{
     RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
 };
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
-use crate::schema::insert_step::{InsertStepParams, StepInserted, SurfaceBody};
+use crate::schema::insert_step::{InsertStepParams, StepImportHeader, StepInserted, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
-use crate::schema::save::{PackageParams, PackageResult, SaveAsParams, SaveParams, SaveResult, SignedSave};
+use crate::schema::save::{
+    PackageParams, PackageResult, SaveAllParams, SaveAllResult, SaveAllSkipped, SaveAsParams, SaveParams, SaveResult, SignedSave,
+};
 use crate::schema::save_mesh::{SaveMeshResult, SlicerDelivery};
 use crate::schema::slicers::{SlicerInfo, SlicersParams, SlicersResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -192,6 +194,17 @@ pub static COMMANDS: &[CommandSpec] = &[
             "format?: container|json (default: json for .json, otherwise container); compression?: fast|compact (default: compact); ",
             "keep_history?: bool (default true; false: the bodies only, with no timeline, each exact B-rep or, named in as_mesh?: [body names], a mesh; quality?/chord? as the mesh exports take them) ",
             "→ path, bytes, brought_in, not_included, notices, breps?, meshes?, left_out?, warnings",
+        )),
+    CommandSpec::new("file.save_all", "Save All", crate::checked!("file.save_all", save_all)).any_part()
+        .icon("save")
+        .key("Ctrl+Alt+S")
+        .noundo()
+        .contract(&SAVE_ALL_CONTRACT)
+        .output(output_schema_for::<SaveAllResult>)
+        .params(concat!(
+            "no parameters → {saved, skipped, saved_count, skipped_count}: saves every open design tab that has unsaved changes ",
+            "and a writable file path, without prompting for untitled tabs or overwriting read-only or externally changed files; ",
+            "clean tabs are ignored and ineligible dirty tabs are reported in `skipped`",
         )),
     CommandSpec::new("file.verify", "Verify Signature", crate::checked!("file.verify", verify)).any_part()
         .icon("shield")
@@ -482,6 +495,7 @@ const EXPORT_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportP
 const SAVE_CONTRACT: TypedContract<SaveParams> = TypedContract::new();
 const SAVE_AS_CONTRACT: TypedContract<SaveAsParams> = TypedContract::new();
 const PACKAGE_CONTRACT: TypedContract<PackageParams> = TypedContract::new();
+const SAVE_ALL_CONTRACT: TypedContract<SaveAllParams> = TypedContract::new();
 const VERIFY_CONTRACT: TypedContract<VerifyParams> = TypedContract::new();
 const GPG_KEYS_CONTRACT: TypedContract<GpgKeysParams> = TypedContract::new();
 const EXPORT_STEP_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportStepParams> = crate::schema::TypedContract::new();
@@ -573,6 +587,9 @@ pub(super) struct StepOptions {
     split_folder: Option<String>,
     /// Optional stem for a single-part split (from `name`).
     split_name: Option<String>,
+    /// Seed each imported component with the product metadata the file gives it (split only;
+    /// ordinary import leaves the design's and components' metadata alone).
+    seed_metadata: bool,
 }
 
 fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
@@ -616,7 +633,19 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, BODY_INDEX_NUMBER_MESSAGE))?),
     };
-    Ok(StepOptions { y_up, names, folder, history, flatten: false, reader, body_index, split_to_files: false, split_folder: None, split_name: None })
+    Ok(StepOptions {
+        y_up,
+        names,
+        folder,
+        history,
+        flatten: false,
+        reader,
+        body_index,
+        split_to_files: false,
+        split_folder: None,
+        split_name: None,
+        seed_metadata: false,
+    })
 }
 
 const BODY_INDEX_NUMBER_MESSAGE: &str = "`body_index` must be a whole number, 0 or more";
@@ -834,7 +863,7 @@ fn add_read_step(
     // The file's layers, by body, become folders.
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
     let surface_bodies = surfaced_bodies(&sf.import, &body_names);
-    let (id, placed) = import::add_in_component(s, sf.kind, &fname, body_names, &sf.invisible, &layers, &cname, tree)?;
+    let (id, placed) = import::add_in_component(s, sf.kind, &fname, body_names, &sf.invisible, &layers, &cname, tree, options.seed_metadata)?;
     let content_sha256 = unchanged
         .then(|| {
             s.model.state().bodies.iter().filter(|b| b.feature == id).find_map(|b| {
@@ -885,6 +914,17 @@ fn add_read_step(
         split_root: None,
         split_files: None,
         surface_bodies,
+        step_import: matches!(options.reader, solidcraft_io::StepReader::SolidCraft).then(|| StepImportHeader {
+            file_name: sf.import.file_name.clone(),
+            time_stamp: sf.import.time_stamp.clone(),
+            authors: sf.import.authors.clone(),
+            organizations: sf.import.organizations.clone(),
+            authorization: sf.import.authorization.clone(),
+            schema: sf.import.schema.clone(),
+            originating_system: sf.import.system.clone(),
+            preprocessor_version: sf.import.preprocessor.clone(),
+            description: sf.import.description.clone(),
+        }),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1058,6 +1098,7 @@ fn add_rebuilt(
         split_root: None,
         split_files: None,
         surface_bodies: Vec::new(),
+        step_import: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1133,7 +1174,7 @@ fn add_mesh(
         Some(p) if !p.places.is_empty() => import::Tree::Mesh(p),
         _ => import::Tree::Flat(prepared),
     };
-    let (id, placed) = import::add_in_component(s, mf.kind, &fname, mf.body_names, &[], &[], &cname, tree)?;
+    let (id, placed) = import::add_in_component(s, mf.kind, &fname, mf.body_names, &[], &[], &cname, tree, false)?;
     let bodies = created_bodies(s, id);
     // The materials' looks, body by body (the bodies are built in the file's order).
     if looks.iter().any(Option::is_some) && bodies.len() == looks.len() {
@@ -1214,6 +1255,7 @@ fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<b
         split_to_files: false,
         split_folder: None,
         split_name: None,
+        seed_metadata: false,
     };
     let mut out = add_read_step(s, path, name, &options, sf, &bytes, profiled)?;
     if origin {
@@ -1569,11 +1611,8 @@ fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::KicadOptions> {
         options.color = Some(parse_kicad_color(v).ok_or_else(|| bad(cmd, "`color` must be \"#rrggbb\" or [r, g, b] with values 0-255"))?);
     }
     if let Some(v) = p.get("representation").or(p.get("mode")).filter(|v| !v.is_null()) {
-        let name = v.as_str().ok_or_else(|| bad(cmd, "`representation` must be \"mesh\""))?;
-        options.representation = solidcraft_io::KicadRepresentation::parse(name).ok_or_else(|| bad(cmd, "`representation` must be \"mesh\""))?;
-        if options.representation == solidcraft_io::KicadRepresentation::Brep {
-            return Err(EngineError::Other("not supported yet: B-rep KiCad imports (choose mesh)".into()));
-        }
+        let refused = || bad(cmd, "`representation` must be \"brep\" or \"mesh\"");
+        options.representation = solidcraft_io::KicadRepresentation::parse(v.as_str().ok_or_else(refused)?).ok_or_else(refused)?;
     }
     Ok(options)
 }
@@ -1705,7 +1744,7 @@ fn add_kicad_with(
     let component_name = import::component_name(path, name);
     let tree = if imported.plan.places.is_empty() { import::Tree::Flat(None) } else { import::Tree::Mesh(&imported.plan) };
     // A board hides none of its own bodies; its layers are all wanted.
-    let (id, placed) = import::add_in_component(s, feature.kind, &feature_name, feature.body_names, &[], &[], &component_name, tree)?;
+    let (id, placed) = import::add_in_component(s, feature.kind, &feature_name, feature.body_names, &[], &[], &component_name, tree, false)?;
     // The board stands at the origin: its lower-left outline corner goes to X = Y = 0, not to the
     // coordinates KiCad stores, which put a board anywhere on the project sheet.
     if let Some(corner) = imported.corner {
@@ -1786,7 +1825,7 @@ pub(super) fn replace_kicad(s: &mut Session, comp: u64, board: &str, bytes: Vec<
         let feature = imported.feature;
         let feature_name = old_name.filter(|n| !n.trim().is_empty()).unwrap_or(feature.name);
         let tree = if imported.plan.places.is_empty() { import::Tree::Flat(None) } else { import::Tree::Mesh(&imported.plan) };
-        let (id, _) = import::add_into_component(s, comp, top_occ, feature.kind, &feature_name, feature.body_names, &[], &[], tree)?;
+        let (id, _) = import::add_into_component(s, comp, top_occ, feature.kind, &feature_name, feature.body_names, &[], &[], tree, false)?;
         if let Some(step) = imported.board_step {
             import::add_step_in_component(s, comp, "board.step", step, &feature_name)?;
         }
@@ -3863,6 +3902,71 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     .map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// Why `file.save_all` skips a dirty session without writing or prompting (`None`: eligible to save).
+pub fn save_all_skip_reason(s: &Session) -> Option<&'static str> {
+    let Some(path) = s.path.as_deref() else {
+        return Some("untitled");
+    };
+    if solidcraft_io::vfs::check(path).is_err() {
+        return Some("outside_allowed_paths");
+    }
+    if s.read_only {
+        return Some("read_only");
+    }
+    if s.disk_changed() {
+        return Some("changed_on_disk");
+    }
+    if s.forms_prototype.is_some() {
+        return Some("active_form");
+    }
+    if s.moved_uncaptured() {
+        return Some("uncaptured_position");
+    }
+    None
+}
+
+fn save_all(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.save_all";
+    if !p.is_null() && !p.is_object() {
+        return Err(bad(cmd, "parameters must be a JSON object"));
+    }
+    let p = if p.is_null() { Value::Object(Default::default()) } else { p.clone() };
+    let SaveAllParams {} = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    let mut saved = Vec::new();
+    let mut skipped = Vec::new();
+    if s.is_dirty() && !s.unchanged_import() {
+        if let Some(reason) = save_all_skip_reason(s) {
+            let path = s.path.clone().filter(|path| solidcraft_io::vfs::check(path).is_ok());
+            skipped.push(SaveAllSkipped {
+                document_id: s.document_id.clone(),
+                name: s.doc.name.clone(),
+                path,
+                reason: reason.to_owned(),
+                error: None,
+            });
+        } else {
+            match save(s, &json!({})) {
+                Ok(v) => {
+                    let result: SaveResult = serde_json::from_value(v).map_err(|e| bad(cmd, e.to_string()))?;
+                    saved.push(result);
+                }
+                Err(e) => {
+                    let path = s.path.clone().filter(|path| solidcraft_io::vfs::check(path).is_ok());
+                    skipped.push(SaveAllSkipped {
+                        document_id: s.document_id.clone(),
+                        name: s.doc.name.clone(),
+                        path,
+                        reason: "error".to_owned(),
+                        error: Some(e.to_string()),
+                    });
+                }
+            }
+        }
+    }
+    let reply = SaveAllResult { saved_count: saved.len(), skipped_count: skipped.len(), saved, skipped, param_warnings: Vec::new() };
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
 /// A mesh export's `quality`: standard (as every export was) unless asked for (#4747), or one
 /// chord tolerance in mm for every body when `chord` is given (#20393). Both given are refused.
 fn mesh_quality(p: &Value, cmd: &str) -> Result<solidcraft_io::MeshQuality> {
@@ -4964,6 +5068,9 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     for (t, _) in &targets {
         solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
     }
+    if !pkg.meshes.is_empty() && solidcraft_io::safe_write::is_document_portal_grant_parent(&folder) {
+        return Err(bad(cmd, "Save the URDF in Documents or give SolidCraft access to the export folder so it can write the meshes."));
+    }
     if folder != dir && !pkg.meshes.is_empty() {
         let at = folder.to_string_lossy();
         solidcraft_io::vfs::create_dir_all(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))?;
@@ -5264,6 +5371,44 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(s.execute("file.revert_saved", &json!({})).is_err());
         assert_eq!(s.doc.features.len(), before, "a failed revert keeps the design");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_all_saves_dirty_saved_session_and_skips_untitled_read_only_and_changed() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-all-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("part.sc").to_string_lossy().to_string();
+
+        // Clean untitled session: nothing saved, nothing skipped.
+        let mut s = Session::default();
+        let reply = s.execute("file.save_all", &json!({})).unwrap();
+        assert_eq!((reply["saved_count"].as_u64(), reply["skipped_count"].as_u64()), (Some(0), Some(0)));
+
+        // Dirty untitled session: skipped as untitled.
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let reply = s.execute("file.save_all", &json!({})).unwrap();
+        assert_eq!(reply["saved_count"], 0);
+        assert_eq!(reply["skipped_count"], 1);
+        assert_eq!(reply["skipped"][0]["reason"], "untitled");
+
+        // Saved, then modified: save_all writes it and leaves it clean.
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        s.execute("solid.sphere", &json!({"diameter": 5})).unwrap();
+        assert!(s.is_dirty());
+        let reply = s.execute("file.save_all", &json!({})).unwrap();
+        assert_eq!((reply["saved_count"].as_u64(), reply["skipped_count"].as_u64()), (Some(1), Some(0)));
+        assert!(!s.is_dirty());
+        assert_eq!(solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap().features.len(), 2);
+
+        // Read-only session: skipped cleanly.
+        s.read_only = true;
+        s.execute("solid.sphere", &json!({"diameter": 3})).unwrap();
+        let reply = s.execute("file.save_all", &json!({})).unwrap();
+        assert_eq!(reply["saved_count"], 0);
+        assert_eq!(reply["skipped"][0]["reason"], "read_only");
+        assert!(s.is_dirty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

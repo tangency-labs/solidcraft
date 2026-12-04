@@ -828,9 +828,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
             "solid.offset_face" => &["distance"],
             "solid.transform_face" => &["translate", "angle"],
-            // A radius dragged or typed: each result shows while the next computes, rather than
-            // the preview holding still until the input stops changing.
-            "solid.fillet" => &["radius", "radius2", "mid"],
+            // Each size change can show its result while the next computes. A side
+            // swap has its own setup, so the previous side's result is discarded.
+            "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
             "solid.chamfer" => &["distance", "distance2", "angle"],
             // Every value is its own setup: a count, spacing or extent typed on the way to
             // another (a spacing of 1 on the way to 15 over an 80 mm extent makes 81 copies) is
@@ -1254,14 +1254,24 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
                     b.flange_faces = flange_faces(&p.after, &b.flange_corners);
                 }
             }
-            b.report = cmds.iter().zip(&p.replies).find(|((c, _), _)| REPORTS.contains(&c.as_str())).map(|(_, r)| r.clone());
+            b.report = report(cmds, &p.replies);
             Ok(b)
         }
     }
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
-const REPORTS: &[&str] = &["solid.tab_slot"];
+const REPORTS: &[&str] = &["solid.tab_slot", "frame.end_plate.inspect"];
+
+/// The reply a dialog reports on. An Endplate Connector's inspect reply also carries the ends
+/// its feature command (the first) left out.
+fn report(cmds: &[(String, Value)], replies: &[Value]) -> Option<Value> {
+    let mut r = cmds.iter().zip(replies).find(|((c, _), _)| REPORTS.contains(&c.as_str())).map(|(_, r)| r.clone())?;
+    if let (Some(o), Some(left_out)) = (r.as_object_mut(), replies.first().and_then(|f| f.get("left_out"))) {
+        o.insert("left_out".into(), left_out.clone());
+    }
+    Some(r)
+}
 
 /// The tool body of a feature that adds or removes one, built on its own (as a new body): what
 /// its live preview shows, without the boolean. When even the tool fails, the feature's own

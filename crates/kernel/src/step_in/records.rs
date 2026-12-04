@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 
 use super::parallel::{Part, placed, record_part, workers};
-use super::{ImportIssue, ImportReport, ImportedBody, IssueKind, LeftOut, M4, StepImport, StepNode};
+use super::{ImportIssue, ImportReport, ImportedBody, IssueKind, LeftOut, M4, StepImport, StepMetadata, StepNode};
 use crate::{Body, KernelError, Result};
 
 /// Cached hash, serialised byte length and SHA-256 digest of [`ImportRecords`], computed once by
@@ -468,6 +468,13 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         system: records.system.clone(),
         preprocessor: String::new(),
         description: String::new(),
+        author: String::new(),
+        organization: String::new(),
+        authors: Vec::new(),
+        organizations: Vec::new(),
+        file_name: String::new(),
+        time_stamp: String::new(),
+        authorization: String::new(),
     })
 }
 
@@ -500,7 +507,15 @@ fn renumbered(nodes: &[StepNode], kept: &[Option<usize>], made: &[ImportedBody])
                 at = at.saturating_add(1);
             }
             left_out.sort_by_key(|l| l.at);
-            StepNode { name: n.name.clone(), transform: n.transform, bodies, items, left_out, children: renumbered(&n.children, kept, made) }
+            StepNode {
+                name: n.name.clone(),
+                transform: n.transform,
+                metadata: n.metadata.clone(),
+                bodies,
+                items,
+                left_out,
+                children: renumbered(&n.children, kept, made),
+            }
         })
         .collect()
 }
@@ -594,6 +609,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let tree = vec![StepNode {
         name: product_name.to_string(),
         transform: super::IDENTITY,
+        metadata: StepMetadata::default(),
         bodies: (0..imported_bodies.len()).collect(),
         items: (0..imported_bodies.len()).map(|k| k as u64).collect(),
         left_out: Vec::new(),
@@ -619,6 +635,13 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         system: String::new(),
         preprocessor: String::new(),
         description: String::new(),
+        author: String::new(),
+        organization: String::new(),
+        authors: Vec::new(),
+        organizations: Vec::new(),
+        file_name: String::new(),
+        time_stamp: String::new(),
+        authorization: String::new(),
     });
     super::remember(key, false, &imp, digest.bytes <= super::KEEP_SMALL_BYTES);
     Ok((records, imp))

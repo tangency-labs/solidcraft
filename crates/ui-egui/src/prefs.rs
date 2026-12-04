@@ -3357,7 +3357,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 /// What a button job is called in its picker. No job on a long press means the short press's job.
-fn button_job_label(app: &SolveApp, long: bool, job: Option<&crate::space_mouse::ButtonJob>) -> String {
+pub fn button_job_label(app: &SolveApp, long: bool, job: Option<&crate::space_mouse::ButtonJob>) -> String {
     use crate::space_mouse::{ButtonJob, ButtonKey};
     match job {
         None if long => tr!("ui.3d_mouse_button_as_short").to_string(),
@@ -8107,8 +8107,7 @@ mod tests {
     /// The desktop app reads no pens yet, so its Pen & Touch card says so instead of asking for
     /// a pen touch that could never arrive; once a pen has been heard, the card shows it.
     /// The readout shows the pen's raw button bits, a 0.5 pressure as maybe a stand-in, and the
-    /// fingers down; until a pen touches with an eraser, the card says how the eraser button
-    /// shows up.
+    /// fingers down. Discovery instructions stay visible after an eraser report.
     #[test]
     fn pen_readout_shows_what_the_pen_reports() {
         use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
@@ -8128,7 +8127,7 @@ mod tests {
         assert!(h.widget("5 = 1 + 4").is_some(), "the raw bits");
         assert!(h.widget("0.50, exactly 0.5: maybe a stand-in, not a reading").is_some());
         assert!(h.widget("Touching").is_some());
-        assert!(h.widget("A button that turns the tip into an eraser shows up once you touch the screen with it held.").is_some());
+        assert!(h.widget("Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.").is_some());
         let mut frame = PointerFrame::default();
         frame.push(PointerEvent {
             buttons: 32,
@@ -8138,8 +8137,8 @@ mod tests {
         });
         h.app.pointers.begin_frame(frame, &[]);
         h.frames(4);
-        assert!(h.widget("Eraser (end or button)").is_some(), "the eraser shows once it touches");
-        assert!(h.widget("A button that turns the tip into an eraser shows up once you touch the screen with it held.").is_none());
+        assert!(h.widget("Eraser (end or button)").is_some(), "the eraser appears once reported");
+        assert!(h.widget("Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.").is_some());
     }
 
     #[test]
