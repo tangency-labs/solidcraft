@@ -9885,3 +9885,71 @@ fn shared_session_open_document_on_blank_other_tab_preserves_busy_turn() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// External MCP `doc.open` (`new_tab: true`) and `document.activate` while the built-in Assistant
+/// has an active turn must complete cleanly without cancelling or dropping that Assistant turn.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn external_mcp_doc_open_and_document_activate_keep_busy_assistant_turn_alive() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-open-activate-keep-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("mcp_part.solidcraft");
+    save_box_design(&doc_path, 90.0);
+
+    for shared in [false, true] {
+        let (mut app, script, ctx) = app_with_script();
+        let (agent_tx, agent_rx) = channel();
+        let (mcp_tx, mcp_rx) = channel();
+        app.agent_chat.tools_rx = Some(agent_rx);
+        app.control_rx = Some(mcp_rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+
+        let origin_id = app.session.document_id.clone();
+        send(&mut app, &ctx, "keep working during external mcp".into());
+        assert_eq!(app.agent_chat.state(), State::Busy);
+        let turn_active = app.agent_chat.active_turn().expect("turn is active");
+
+        let path_str = doc_path.to_string_lossy().into_owned();
+        let open_reply = ask(&mcp_tx, "engine.execute", json!({"command": "doc.open", "params": {"path": path_str, "new_tab": true}}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let opened = loop {
+            crate::file_load::tick(&mut app, &ctx);
+            app.poll_control_jobs(&ctx);
+            app.drain_control(&ctx);
+            poll(&mut app, &ctx);
+            if let Ok(v) = open_reply.try_recv() {
+                break v;
+            }
+            assert!(std::time::Instant::now() < deadline, "MCP doc.open timed out (shared={shared})");
+            std::thread::yield_now();
+        };
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1), "opened in new tab (shared={shared})");
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed), "Assistant turn must remain alive (shared={shared})");
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        // Assistant tool mutation lands on Tab 0 cleanly even while Tab 1 is foreground.
+        let added = ask(&agent_tx, "engine.execute", boxed(30.0));
+        frame(&mut app);
+        assert_eq!(added.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), 1);
+        assert_eq!(app.session.doc.features.len(), 1);
+
+        // External MCP activates Tab 0 again; turn still must not be cancelled.
+        let activate_reply = ask(&mcp_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": origin_id}}));
+        frame(&mut app);
+        assert_eq!(activate_reply.try_recv().unwrap()["ok"], true);
+        assert_eq!(app.docs.active, 0);
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!script.calls().iter().any(|c| c == "cancel"));
+
+        ended(&script, "");
+        frame(&mut app);
+        assert!(!turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(app.session.doc.features.len(), 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

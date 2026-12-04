@@ -169,6 +169,10 @@ pub enum ObjectKind {
     Sketch,
     /// A drawing-owned sketch fill, solid or expanded hatch marks.
     Fill,
+    /// A GD&T feature control frame, with its leader to what it controls.
+    FeatureFrame,
+    /// A GD&T datum feature: its boxed letters, with the leader to its filled triangle.
+    DatumFeature,
 }
 
 impl ObjectKind {
@@ -192,6 +196,8 @@ impl ObjectKind {
             ObjectKind::RevisionTag => "REVISION_TAG",
             ObjectKind::Sketch => "SKETCH",
             ObjectKind::Fill => "FILL",
+            ObjectKind::FeatureFrame => "FEATURE_FRAME",
+            ObjectKind::DatumFeature => "DATUM_FEATURE",
         }
     }
 
@@ -205,7 +211,13 @@ impl ObjectKind {
             ObjectKind::SheetBorder | ObjectKind::DrawingBorder => 0,
             ObjectKind::SheetImage => 1,
             ObjectKind::View => 2,
-            ObjectKind::Dimension | ObjectKind::CentreMark | ObjectKind::CentreLine | ObjectKind::ViewLabel | ObjectKind::Balloon => 3,
+            ObjectKind::Dimension
+            | ObjectKind::CentreMark
+            | ObjectKind::CentreLine
+            | ObjectKind::ViewLabel
+            | ObjectKind::Balloon
+            | ObjectKind::FeatureFrame
+            | ObjectKind::DatumFeature => 3,
             ObjectKind::Note => match of {
                 DrawnFor::View => 3,
                 DrawnFor::Sheet => 5,
