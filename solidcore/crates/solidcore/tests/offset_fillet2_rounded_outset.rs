@@ -100,6 +100,7 @@ fn rounded_outsets_past_face_2s_radius_are_refused_naming_it() {
             face,
             distance: d,
             largest,
+            ..
         })) = e.failure().map(|f| &f.reason)
         else {
             panic!("{e}");

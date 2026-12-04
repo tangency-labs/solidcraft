@@ -337,6 +337,8 @@ pub struct Assembly<'t> {
     pub(crate) sense_mismatches: usize,
     /// Line edges whose vertices lie off their line, read as the segment between the vertices.
     pub(crate) lines_between_vertices: usize,
+    /// Edges the file gives no curve, their curve traced where their two faces' surfaces meet.
+    pub(crate) curves_rebuilt: usize,
     /// Inner loops written running the way the outer loop runs, run the other way.
     pub(crate) inner_loops_turned: usize,
     /// Loops that touched another loop of their face at one vertex, made one loop with it
@@ -382,6 +384,7 @@ impl<'t> Assembly<'t> {
             faces: Vec::new(),
             sense_mismatches: 0,
             lines_between_vertices: 0,
+            curves_rebuilt: 0,
             inner_loops_turned: 0,
             loops_joined: 0,
             loops_left_touching: Vec::new(),
@@ -1040,7 +1043,10 @@ impl<'t> Assembly<'t> {
         }
         self.reduce_pole_closed_seams()?;
         self.start_splines_clear_of_faces()?;
-        let seams = self.add_seams()?;
+        let (seams, split_bands) = self.add_seams(&mut shells)?;
+        if split_bands > 0 {
+            notes.push(format!("{split_bands} faces on a periodic surface with several bands split into one face per band"));
+        }
         if seams > 0 {
             notes.push(format!("{seams} seam edges added to faces that wind around their surface"));
         }
@@ -1065,6 +1071,9 @@ impl<'t> Assembly<'t> {
                 "{} sides of spline surfaces that close to a point within {} mm made exact poles (their control points made one)",
                 self.poles_made_exact, self.tol
             ));
+        }
+        if self.curves_rebuilt > 0 {
+            notes.push(format!("{} edges with no curve rebuilt from their faces' intersection", self.curves_rebuilt));
         }
         if self.lines_between_vertices > 0 {
             notes.push(format!("{} line edges whose vertices lie off their LINE read as the segment between them", self.lines_between_vertices));
@@ -1103,6 +1112,15 @@ impl<'t> Assembly<'t> {
             let (label, interval, form) = crate::kernel::form::edge_on(&edge.curve, edge.interval, fr, tr, self.tol)
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
+        }
+        // A face between two edges that run alongside each other within the tolerance is left
+        // out, where the read's own pcurves take it so, decided before it is made.
+        let lenses = self.collapse_coincident_pairs(&mut shells)?;
+        if lenses > 0 {
+            notes.push(format!(
+                "{lenses} faces between two edges that lie within {} mm of each other left out, the two edges made one (SMLib's check fails such a face)",
+                self.tol
+            ));
         }
         // Each face's pcurves; a face whose loops disagree with its same_sense is turned over.
         let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(self.faces.len());

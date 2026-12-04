@@ -575,10 +575,12 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 let ss = st
                     .sketch(sec.sketch.0)
                     .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
-                let regions = solidcraft_sketch::merge_regions(&super::select_profiles(ss, &sec.profiles)?);
+                let ss = super::sketch_in_feature_frame(doc, ss, component)?;
+                let regions = solidcraft_sketch::merge_regions(&super::select_profiles(&ss, &sec.profiles)?);
                 let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
                 holes |= !r.holes.is_empty();
-                found.push((ss, r.outer.segs.clone()));
+                let segs = r.outer.segs.clone();
+                found.push((ss, segs));
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();

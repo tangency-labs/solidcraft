@@ -249,6 +249,14 @@ pub struct SelectionDeleteResult {
     /// A drawing's delete: the ids of the placed symbols that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_symbols: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the feature control frames that went, with their views or
+    /// dimensions or on their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_frames: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the datum features that went. Frames naming their letters stay
+    /// and need attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_features: Option<Vec<String>>,
     /// A drawing's delete: the ids of the sketches that went with their views.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketches: Option<Vec<String>>,
@@ -258,6 +266,9 @@ pub struct SelectionDeleteResult {
     /// A drawing's delete: ids of placed images that went, when any were selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
+    /// For each Delete Face it made that deleted faces beyond its pick, which (`GrownFaces::notice`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

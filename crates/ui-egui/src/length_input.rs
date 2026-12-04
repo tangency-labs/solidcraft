@@ -218,7 +218,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             [distance, distance2, distance3].into_iter().filter(|text| !text.trim().is_empty()).collect()
         }
         D::TransformFace { translate, origin, .. } => translate.iter_mut().chain(origin).collect(),
-        D::MeshConvert { tolerance } => vec![tolerance],
+        D::MeshConvert { tolerance, .. } => vec![tolerance],
         D::MeshSectionStack { from, to, spacing, .. } => vec![spacing, from, to],
         D::Thread { length, options, .. } => {
             // An offset not typed (or emptied) stays so: the command leaves it out.
@@ -340,6 +340,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Asm::Coupling(f) => f.sizes.iter_mut().collect(),
             Asm::Cam(f) => vec![&mut f.radius],
             Asm::Interference { clearance, .. } => vec![clearance],
+            Asm::SocketReach { diameter, length, .. } => vec![diameter, length],
             Asm::Trace(f) => f.length_fields(doc),
             _ => vec![],
         },

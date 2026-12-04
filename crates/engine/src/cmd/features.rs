@@ -91,11 +91,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "start_offset?: expr (along the sketch normal, also with direction: negative); ",
             "symmetric_offset?: bool (with direction: symmetric and start_offset: offset both sides symmetrically away from the sketch plane, leaving a clearance gap); ",
             "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or construction point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} (ends on the plane through it, parallel to the sketch); ",
-            "to_body_apart?: bool (Join To Object: keep the bodies the To Object picks (`to`, and `to2` on the second side) are on apart, so the join changes only the bodies in `targets`; a call that names its targets keeps them apart, and `false` takes them too); ",
+            "to_body_apart?: bool (kept for older designs: a Join To Object joins the bodies `to` and the second side's `to2` lie on only when they are among the targets; false, which designs saved before that keep, joins them whatever the targets say; an edit that leaves it out keeps the extrude's own); ",
             "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or a plane or construction point, as for `to`; ",
             "operation?: new|join|cut|intersect|auto (cut into a body, otherwise join existing solids; new in an empty component); ",
             "touching?: separate|one_body (what a join makes of pieces that share no face: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); ",
-            "targets?: [body] (Join from a face, or from a sketch on a body's face, defaults to that face's body; explicit targets or participants override); ",
+            "targets?: [body] (Join from a face, or from a sketch on a body's face, defaults to that face's body and, To Object, the body `to` lies on; explicit targets or participants override); ",
+            "all_bodies_touched?: bool (true with no targets: every body it touches, at each rebuild, hidden or not, without that default or the shown bodies as participants); ",
             "name?; ",
             "body_name?; ",
             "thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside); ",
@@ -201,10 +202,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FilletResult>)
         .params(concat!(
             "edges: [[x,y,z] point on edge | {body, index}] ; ",
-            "radius: expr; ",
+            "radius: expr (required except with type: two_distance); ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
-            "type?: constant|curvature (alias g2: curvature-continuous quintic between planar faces along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
+            "type?: constant|curvature (alias g2: curvature-continuous quintic between planar faces along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
+            "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
             "radius2?; ",
             "start?: [x,y,z]; ",
             "radii?: [expr, …]; ",
@@ -472,7 +474,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_AT_ANGLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?} (omitted with a body edge as axis: a flat face that meets the edge, so the plane goes through it); ",
+            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?} (omitted with a body edge as axis: a flat face that meets the edge, so the plane goes through it; omitted with a sketch line {sketch, curve} as axis: the plane goes through the line, square at 0 to its sketch, followed as it changes); ",
             "axis: X|Y|Z|construction axis name (followed: the plane moves with the axis)|{origin, dir} (origin: [x,y,z] of numbers or length expressions, followed as the parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); ",
             "angle: expr; ",
             "direction_only?: bool (default false: turn about the axis as a line; true: project the axis direction onto base and turn about the line through pivot, or the base origin); ",
@@ -1333,9 +1335,13 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     };
     // An extrude's Join, Cut or Intersect with no bodies picked changes the bodies of the active
     // component that are shown, never a hidden one (#2464). The shown ones are kept as its
-    // participants, so showing or hiding bodies later doesn't change the model.
+    // participants, so showing or hiding bodies later doesn't change the model. Not with
+    // `all_bodies_touched`, the Extrude window's All: every body, hidden or not.
+    let all_touched = p.get("all_bodies_touched").and_then(Value::as_bool) == Some(true);
     let participants = match &kind {
-        FeatureKind::Extrude { operation, targets, .. } if *operation != Operation::NewBody && participants.is_empty() && targets.is_empty() => {
+        FeatureKind::Extrude { operation, targets, .. }
+            if *operation != Operation::NewBody && participants.is_empty() && targets.is_empty() && !all_touched =>
+        {
             match shown_scope_for(s, *operation) {
                 // An empty list would mean every body, hidden ones included.
                 Some(shown) if shown.is_empty() => {
@@ -1592,21 +1598,27 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
     } else {
         operation(p, cmd)?
     };
-    let mut targets = string_list(cmd, p, "targets")?;
-    // Only a Join takes the body it runs to, so only a Join can keep it apart (#19671). Either
-    // side can run to one: `to`, or the second side's `to2`, and the choice is for both.
+    // A Join To Object joins the bodies it runs to only as its targets, where the dialog shows
+    // them and they can be taken out (#6424, #18428). Either side can run to one: `to`, or the
+    // second side's `to2` (#24929). `to_body_apart: false` is not a choice for new work: it is
+    // the value designs saved before this keep, where those bodies joined whatever the targets
+    // said, and a redefine of one of them may pass it along.
     let to_object = extent.to.is_some() || extent.to2.is_some();
+    if operation == Operation::Join && to_object {
+        extent.to_body_apart = match p.get("to_body_apart") {
+            None => true,
+            Some(Value::Bool(apart)) => *apart,
+            Some(_) => return Err(bad(cmd, "`to_body_apart` must be true or false")),
+        };
+    }
+    let mut targets = string_list(cmd, p, "targets")?;
+    let all_touched = all_bodies_touched(p, cmd)?;
+    // Only a Join takes the bodies it runs to, so only a Join can keep them apart (#19671).
     if extent.to_body_apart && (operation != Operation::Join || !to_object) {
         return Err(bad(cmd, "`to_body_apart: true` needs a Join that runs to an object (`to` or `to2`)"));
     }
-    // A Join To Object joins the bodies named in Target Bodies, and no other: the bodies it runs
-    // to stay their own bodies, unless the call names no targets at all (then it is the scope the
-    // app picks, as it was since 0.24.1, #6424) or asks for them (#19671).
-    if to_object && operation == Operation::Join && p.get("to_body_apart").is_none() {
-        extent.to_body_apart = named;
-    }
     let mut p = std::borrow::Cow::Borrowed(p);
-    if operation == Operation::Join && targets.is_empty() && string_list(cmd, &p, "participants")?.is_empty() {
+    if operation == Operation::Join && targets.is_empty() && !all_touched && string_list(cmd, &p, "participants")?.is_empty() {
         // A face's outward extension joins that body, and so does a profile sketched on a body's
         // face. Assembly neighbours can touch only an edge of the tool: trying to join them
         // first fails, or absorbs unrelated parts (#226). A profile drawn past the face can lie
@@ -1617,7 +1629,17 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
             Some(body) => Some(body),
             None => shown_face_body(s, sketch, cmd)?,
         });
-    } else if let Some(hidden) = auto_hidden.filter(|_| operation == Operation::Cut) {
+        // To Object, the bodies it runs to join too (#6424). With no face's body, the automatic
+        // scope already joins every body the tool meets, those among them.
+        if extent.to_body_apart && !targets.is_empty() {
+            for body in to_object_targets(s, sketch, &extent) {
+                if !targets.contains(&body) {
+                    targets.push(body);
+                }
+            }
+        }
+    } else if let Some(hidden) = auto_hidden.filter(|_| operation == Operation::Cut && !all_touched) {
+        // All (`all_bodies_touched`) takes hidden bodies too: only the probe goes by the shown ones.
         let st = s.model.state();
         let shown = shown_targets(s, active_scope(s, &st), operation);
         if shown.is_empty() {
@@ -1644,6 +1666,74 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         thin,
     };
     add_feature(s, &p, kind)
+}
+
+/// The bodies an extrude To Object from `sketch` runs to ([`solidcraft_doc::to_object_body`]),
+/// as a Join's default targets: the first side's, then the second side's (Two Sides), each when
+/// it is one of the active component's shown solid bodies, once. `extent` is in world
+/// coordinates, as the command took it.
+pub(crate) fn to_object_targets(s: &Session, sketch: u64, extent: &Extent) -> Vec<String> {
+    if extent.to.is_none() && extent.to2.is_none() {
+        return Vec::new();
+    }
+    // The picks are put in the active component's frame as the feature will keep them.
+    let mut kind = FeatureKind::Extrude {
+        sketch: SketchId(sketch),
+        profiles: ProfileSel::All,
+        extent: extent.clone(),
+        operation: Operation::Join,
+        targets: Vec::new(),
+        thin: None,
+    };
+    super::component::to_active_frame(s, &mut kind);
+    let FeatureKind::Extrude { extent, .. } = &kind else { return Vec::new() };
+    let st = s.model.state();
+    let mut out: Vec<String> = Vec::new();
+    for second in [false, true] {
+        if let Some(name) = solidcraft_doc::to_object_body(&s.doc, &st, s.active_component, sketch, extent, &[], second)
+            && joinable_in(s, &st, &name)
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Whether `name` can be a Join's default target: one of the active component's shown solid
+/// bodies. A hidden body is left alone (#2464), a surface is no solid to join.
+pub fn joinable_body(s: &Session, name: &str) -> bool {
+    joinable_in(s, &s.model.state(), name)
+}
+
+/// [`joinable_body`] among the bodies of `st`.
+fn joinable_in(s: &Session, st: &solidcraft_doc::ModelState, name: &str) -> bool {
+    solid_in(s, st, name) && s.body_visible(name)
+}
+
+/// Whether `name` is one of the active component's solid bodies in `st`, shown or not.
+fn solid_in(s: &Session, st: &solidcraft_doc::ModelState, name: &str) -> bool {
+    active_scope(s, st).into_iter().any(|b| b.name == name && !b.is_surface())
+}
+
+/// The body one side of the extrude `feature` runs To Object to (the second side's when
+/// `second`), as its evaluation finds it in the model before it, when that body could be a
+/// Join's default target ([`joinable_body`]). An older Join To Object (`to_body_apart` unset)
+/// joins that body whatever its targets say, hidden or not: a hidden one is named too, so its
+/// edit keeps joining it.
+pub fn feature_to_object_target(s: &Session, feature: u64, second: bool) -> Option<String> {
+    let f = s.doc.feature(feature)?;
+    let FeatureKind::Extrude { sketch, extent, .. } = &f.kind else { return None };
+    let st = s.model.state_before(feature);
+    let name = solidcraft_doc::to_object_body(&s.doc, &st, f.component, sketch.0, extent, &f.face_names, second)?;
+    let joined = if extent.to_body_apart { joinable_in(s, &st, &name) } else { solid_in(s, &st, &name) };
+    joined.then_some(name)
+}
+
+/// The target a Join from a profile of `sketch` takes when it names none: the body whose face
+/// the sketch is on ([`face_body_reached`]), else none (the automatic scope).
+pub fn sketch_join_target(s: &Session, sketch: u64) -> Option<String> {
+    face_body_reached(s, sketch).ok().flatten()
 }
 
 /// The bodies a cut or intersect from a profile on a body's face takes part in when it names
@@ -1857,10 +1947,10 @@ fn shown_face_body(s: &Session, sketch: u64, cmd: &str) -> Result<Option<String>
 /// The bodies a Join named none for: the body whose face a profile sketch is on (the first
 /// sketch that is on one), as for an extrude, also in a component inside the active one, moved
 /// or turned (#5679; refused as [`shown_face_body`] says). Explicit `targets` or
-/// `participants` keep theirs.
+/// `participants` keep theirs, and `all_bodies_touched` takes no default.
 fn face_join_targets(s: &Session, p: &Value, operation: Operation, sketches: &[u64], cmd: &str) -> Result<Vec<BodyName>> {
     let mut targets = string_list(cmd, p, "targets")?;
-    if operation == Operation::Join && targets.is_empty() && string_list(cmd, p, "participants")?.is_empty() {
+    if operation == Operation::Join && targets.is_empty() && !all_bodies_touched(p, cmd)? && string_list(cmd, p, "participants")?.is_empty() {
         for sketch in sketches {
             if let Some(body) = shown_face_body(s, *sketch, cmd)? {
                 targets.push(body);
@@ -1869,6 +1959,17 @@ fn face_join_targets(s: &Session, p: &Value, operation: Operation, sketches: &[u
         }
     }
     Ok(targets.into_iter().map(BodyName).collect())
+}
+
+/// `all_bodies_touched`, the window's All: with no `targets`, a Join, Cut or Intersect takes every
+/// body it touches, at each rebuild, hidden or not, with no default of its own (no body a
+/// profile's face is on, no shown bodies kept as participants).
+pub(crate) fn all_bodies_touched(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("all_bodies_touched") {
+        None => Ok(false),
+        Some(Value::Bool(all)) => Ok(*all),
+        Some(_) => Err(bad(cmd, "`all_bodies_touched` must be true or false")),
+    }
 }
 
 /// The bodies a Join, Cut or Intersect that names none may change, less the hidden ones, when
@@ -2202,7 +2303,7 @@ fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let operation = operation(p, cmd)?;
     let mut targets = face_join_targets(s, p, operation, &[sketch], cmd)?;
-    let unnamed = targets.is_empty() && string_list(cmd, p, "participants")?.is_empty();
+    let unnamed = targets.is_empty() && !all_bodies_touched(p, cmd)? && string_list(cmd, p, "participants")?.is_empty();
     if let Some(body) = face_body.as_deref().filter(|_| unnamed && operation != Operation::NewBody) {
         // A cut changes the picked body only inside the active component (`cut_scope`).
         let st = s.model.state();
@@ -2686,7 +2787,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // Per pick: the body it was found on, where it was picked, and how far from that body's edge.
     let mut found: Vec<(usize, String, Vec3, Vec3, f64)> = Vec::new();
     let mut seen: Vec<Vec3> = Vec::new();
-    for e in a {
+    for (entry, e) in a.iter().enumerate() {
         let pt = match edge_ref_form(e).map_err(|why| bad(cmd, why))? {
             EdgeRefForm::Point(pt) => pt,
             EdgeRefForm::Index { body, index } => {
@@ -2801,7 +2902,9 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                 nearest = edges.iter().map(|points| polyline_dist(points, q)).fold(nearest, f64::min);
             }
             let far = if nearest.is_finite() { format!("the nearest edge is {nearest:.3} mm away") } else { "there is no edge".to_string() };
-            return Err(bad(cmd, format!("no edge at [{}, {}, {}]: {far}", shown.x, shown.y, shown.z)));
+            // In a long list, which entry it is (#26245): the point alone leaves it to be found.
+            let which = if a.len() > 1 { format!("edge pick {} of {}: ", entry + 1, a.len()) } else { String::new() };
+            return Err(bad(cmd, format!("{which}no edge at [{}, {}, {}]: {far}", shown.x, shown.y, shown.z)));
         }
         // A body with only a seam there has no edge to blend, where another body has one.
         if hits.iter().any(|h| h.edge_like) {
@@ -3071,7 +3174,12 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
-    let picks = edge_points(s, p, cmd)?;
+    let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
+    let picks = if p.get("edges").is_none() && !faces.is_empty() {
+        EdgePicks { points: Vec::new(), body: str_(p, "body").map(str::to_string) }
+    } else {
+        edge_points(s, p, cmd)?
+    };
     // Each picked edge's own radius, in the order of `edges` (all rounded in one blend).
     let mut edge_radii = Vec::new();
     if let Some(list) = p.get("edge_radii") {
@@ -3097,11 +3205,18 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // `radius` stays the fillet's nominal radius (the first edge's, with `edge_radii`).
-    let radius = req_expr(cmd, p, "radius")?;
-    check_expr(s, &radius, Kind::Length, cmd, "radius")?;
-    let style = match str_(p, "type").map(str::to_ascii_lowercase).as_deref() {
+    let kind = str_(p, "type").map(str::to_ascii_lowercase);
+    let size_key = if kind.as_deref() == Some("two_distance") { "distance" } else { "radius" };
+    let radius = req_expr(cmd, p, size_key)?;
+    check_expr(s, &radius, Kind::Length, cmd, size_key)?;
+    let style = match kind.as_deref() {
         None | Some("constant") | Some("rolling_ball") => solidcraft_doc::FilletStyle::Constant,
         Some("chord") | Some("chord_length") => solidcraft_doc::FilletStyle::Chord,
+        Some("two_distance") => {
+            let distance2 = req_expr(cmd, p, "distance2")?;
+            check_expr(s, &distance2, Kind::Length, cmd, "distance2")?;
+            solidcraft_doc::FilletStyle::TwoDistance { distance2, flip: bool_(p, "flip").unwrap_or(false) }
+        }
         Some("curvature") | Some("g2") => solidcraft_doc::FilletStyle::Curvature,
         Some("variable") => {
             let radius2 = req_expr(cmd, p, "radius2")?;
@@ -3152,7 +3267,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             }
             solidcraft_doc::FilletStyle::Spline { start: Position(start), knots, radii }
         }
-        Some(o) => return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, variable, spline or curvature)"))),
+        Some(o) => return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, two_distance, variable, spline or curvature)"))),
     };
     let fit = match str_(p, "fit").map(str::to_ascii_lowercase).as_deref() {
         // `keep_edge`, from older scripts, is the default fit now: it builds that round.
@@ -3211,6 +3326,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         s,
         p,
         FeatureKind::Fillet {
+            faces: faces.into_iter().map(FacePick).collect(),
             edges: picks.points.into_iter().map(Position).collect(),
             radius,
             body: picks.body.map(BodyName::from),
@@ -3762,10 +3878,25 @@ fn copy_keeps_appearance(s: &mut Session, reply: &Value, sources: &[String], cmd
     copy_keeps_appearance_for(s, id, sources, None, cmd)
 }
 
+/// Seed bodies whose copies inherit body-level appearance, edge visibility, and collision shape
+/// from a copy feature (`Pattern`, `Mirror`, or `Move` copy).
+pub(crate) fn copy_sources_of(kind: &FeatureKind) -> Option<Vec<String>> {
+    match kind {
+        FeatureKind::Pattern { bodies, components, occurrences, join, .. }
+            if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() && (!*join || bodies.len() == 1) =>
+        {
+            Some(solidcraft_doc::plain(bodies))
+        }
+        FeatureKind::Mirror { bodies, combine: false, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
+        FeatureKind::Move { bodies, copy: true, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
+        _ => None,
+    }
+}
+
 /// Pair each copy body made by feature `id` with its seed body name in `sources`, reading the
 /// feature's own evaluation result (so later features that consume or join a copy do not break
 /// alignment) and skipping sources the pattern left out.
-pub(super) fn copy_pairs_for(s: &Session, id: u64, sources: &[String]) -> Option<Vec<(String, String)>> {
+pub(crate) fn copy_pairs_for(s: &Session, id: u64, sources: &[String]) -> Option<Vec<(String, String)>> {
     let state = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped).map(|r| r.state.clone()).unwrap_or_else(|| s.model.state());
     let left_out = state.pattern_left_out(id);
     let active_sources: Vec<&String> = sources.iter().enumerate().filter(|(i, _)| !left_out.contains(i)).map(|(_, src)| src).collect();
@@ -5362,6 +5493,13 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.at_angle";
+    // A sketch line places the plane alone (#17274); a body edge alone is read below (#20233).
+    if p.get("axis").is_some_and(super::construct::is_sketch_curve_ref) {
+        if p.get("base").is_none_or(Value::is_null) {
+            return plane_angle_from_line(s, p, cmd);
+        }
+        return Err(bad(cmd, "a sketch line as `axis` places the plane alone, square to its sketch: leave out `base`"));
+    }
     // The plane follows the edge, face or construction axis it turns about, or the length
     // expressions of an `{origin, dir}` axis's origin.
     let (axis_origin, axis_dir, line, axis_feature) = axis_line_exprs(s, p, cmd)?;
@@ -5425,6 +5563,27 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let base = plane_param(s, Some(base), cmd)?;
     add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base) })
+}
+
+/// Plane at Angle from one sketch line, with no `base` (#17274): through the line, square at 0
+/// degrees to the line's sketch (`sketch_line_plane`), turned about the line by `angle`. Saved as
+/// a perpendicular plane through the line, turned about the line, so both follow it.
+fn plane_angle_from_line(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
+    let found = |e: solidcraft_doc::DocError| bad(cmd, format!("`axis`: {e}"));
+    // The line as it is drawn now.
+    let line = super::construct::geo(s, p.get("axis"), cmd, "axis")?;
+    let (axis_origin, axis_dir) = solidcraft_doc::construct::model_axis_in(Some(&s.doc), &*s.world_state()?, &line, 0).map_err(found)?;
+    for key in ["direction_only", "pivot"] {
+        if p.get(key).is_some_and(|v| !v.is_null() && v != &Value::Bool(false)) {
+            return Err(bad(cmd, format!("`{key}` needs `base`: a plane from one line turns about the line itself")));
+        }
+    }
+    let angle = req_expr(cmd, p, "angle")?;
+    check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
+    let reference = solidcraft_doc::construct::sketch_line_plane(&*s.world_state()?, &line).map_err(found)?;
+    let axis_origin = solidcraft_doc::point_expr(axis_origin);
+    let plane = solidcraft_doc::PlaneRef::from_one_line(reference, line, axis_origin, axis_dir, angle);
+    add_feature(s, p, FeatureKind::ConstructionPlane { plane })
 }
 
 fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6731,7 +6890,7 @@ fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let operation = operation(p, cmd)?;
     let mut targets = face_join_targets(s, p, operation, &[sketch], cmd)?;
     // A sweep from a face joins the body the face is on, as a revolve's does (#2747).
-    if targets.is_empty() && operation == Operation::Join && string_list(cmd, p, "participants")?.is_empty() {
+    if targets.is_empty() && operation == Operation::Join && !all_bodies_touched(p, cmd)? && string_list(cmd, p, "participants")?.is_empty() {
         targets.extend(face_body.clone().map(BodyName));
     }
     let profiles = match face_profile {
@@ -7200,7 +7359,11 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     let operation = operation(p, cmd)?;
     let sketches: Vec<u64> = sections.iter().map(|sec| sec.sketch.0).collect();
     let mut targets = face_join_targets(s, p, operation, &sketches, cmd)?;
-    if operation == Operation::Join && string_list(cmd, p, "targets")?.is_empty() && string_list(cmd, p, "participants")?.is_empty() {
+    if operation == Operation::Join
+        && string_list(cmd, p, "targets")?.is_empty()
+        && !all_bodies_touched(p, cmd)?
+        && string_list(cmd, p, "participants")?.is_empty()
+    {
         let st = s.model.state();
         let candidates: Vec<_> = st
             .bodies
@@ -7628,11 +7791,12 @@ fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {
     let faces = face_points(s, p, "face.delete")?;
     let picked = faces_body(s, p, &faces);
     let heal = bool_(p, "heal").unwrap_or(true);
+    let grow = bool_(p, "grow").unwrap_or(true);
     add_face_feature(
         &picked,
         s,
         p,
-        FeatureKind::DeleteFace { faces: faces.into_iter().map(FacePick).collect(), body: picked.body.clone().map(BodyName), heal },
+        FeatureKind::DeleteFace { faces: faces.into_iter().map(FacePick).collect(), body: picked.body.clone().map(BodyName), heal, grow },
     )
 }
 

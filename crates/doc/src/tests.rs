@@ -422,6 +422,79 @@ fn model_parameters_respect_the_document_limit() {
     }
 }
 
+/// A design at the parameter limit whose parameters each read the next one: a change to the last
+/// reaches a feature that reads the first. Walking the whole list once per link took minutes
+/// here (#23823), so the limit could not be raised.
+#[test]
+fn a_chain_of_parameters_at_the_document_limit_finds_its_feature() {
+    let mut doc = Document::new("Chain");
+    doc.params = (0..MAX_PARAMS)
+        .map(|i| {
+            let expr = if i + 1 < MAX_PARAMS { format!("p{}", i + 1) } else { "1 mm".into() };
+            Param { name: format!("p{i}"), expr, unit: "mm".into(), comment: String::new(), model: false }
+        })
+        .collect();
+    let kind = serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "p0", "width": "30", "height": "5", "operation": "new_body"});
+    let id = doc.add_feature(serde_json::from_value(kind).unwrap(), Some("Plate")).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(doc.features_using_param(&format!("p{}", MAX_PARAMS - 1)), [id]);
+    assert_eq!(doc.features_using_param("p0"), [id]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+/// A design whose first feature reads `late_dim` (a driven dimension of a later sketch) through
+/// `links` parameters, each reading the next.
+fn forward_reference_through_a_chain(links: usize, readers: usize) -> Document {
+    let mut doc = Document::new("Forward");
+    for _ in 0..readers {
+        let kind =
+            serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "p0", "width": "30", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+    }
+    let mut sketch = Sketch::new();
+    let a = sketch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let b = sketch.add_point(Vec2::new(25.0, 0.0), None).unwrap();
+    let l = sketch.add_line_pts(a, b, None).unwrap();
+    let length = sketch.add_constraint(ConstraintKind::Length { l, value: 25.0 }, None).unwrap();
+    sketch.constraints.iter_mut().find(|c| c.id == length).unwrap().driven = true;
+    let late = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    doc.set_driven_dimension_param(late, &length, Some("late_dim")).unwrap();
+    doc.params = (0..links)
+        .map(|i| {
+            let expr = if i + 1 < links { format!("p{}", i + 1) } else { "late_dim".into() };
+            Param { name: format!("p{i}"), expr, unit: "mm".into(), comment: String::new(), model: false }
+        })
+        .collect();
+    doc
+}
+
+/// A feature that reads a later sketch's driven dimension through more than 10,000 parameters
+/// is still refused: the walk used to stop looking after 10,000 names, which no design could
+/// hold before the limit rose (#23823).
+#[test]
+fn a_forward_reference_through_a_long_chain_of_parameters_is_still_found() {
+    let doc = forward_reference_through_a_chain(10_050, 1);
+    let why = doc.driven_timeline_violations().1.unwrap_or_default();
+    assert!(why.contains("forward reference") && why.contains("late_dim"), "{why}");
+}
+
+/// The checks that walk the parameters' references stay fast at the limit: the forward-reference
+/// check for 1,000 features took 96 s here, and the search for loops 740 s (#23823).
+#[test]
+fn the_reference_walks_stay_fast_for_a_chain_at_the_document_limit() {
+    let mut doc = forward_reference_through_a_chain(MAX_PARAMS, 1000);
+    let started = std::time::Instant::now();
+    let why = doc.driven_timeline_violations().1.unwrap_or_default();
+    assert!(why.contains("forward reference") && why.contains("late_dim"), "{why}");
+    assert!(crate::cycles(&doc.all_param_exprs()).is_empty());
+    // Closing the chain makes every parameter part of one loop.
+    doc.params[MAX_PARAMS - 1].expr = "p0".into();
+    let looped = crate::cycles(&doc.all_param_exprs());
+    assert_eq!(looped.len(), MAX_PARAMS);
+    assert!(looped.contains("p0") && looped.contains(&format!("p{}", MAX_PARAMS - 1)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
 /// 40 x 30 rectangle with its width and height driven by `width` / d2.
 fn plate_doc() -> (Document, u64) {
     let mut doc = Document::new("plate");
@@ -2255,6 +2328,7 @@ fn box_fillet_cut_timeline() {
     let (mut doc, _) = plate_doc();
     doc.add_feature(
         FeatureKind::Fillet {
+            faces: Vec::new(),
             edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))],
             radius: "3".into(),
             body: None,
@@ -2350,6 +2424,7 @@ fn errors_are_reported_not_fatal() {
     .unwrap();
     doc.add_feature(
         FeatureKind::Fillet {
+            faces: Vec::new(),
             edges: vec![Position(Vec3::new(500.0, 0.0, 0.0))],
             radius: "1".into(),
             body: None,
@@ -3057,6 +3132,56 @@ fn a_design_saved_before_the_midplane_frame_change_keeps_its_old_frame() {
     );
 }
 
+/// #17274: a plane through a sketch line, square to the plane its sketch lies on (`sketch_plane`),
+/// turned about the line, saves and opens as it was. It is the shape `PlaneRef::from_one_line`
+/// builds, and `one_line` reads its line back; a plane turned from a picked plane about the same
+/// line, or one that uses only the line's direction, is not one.
+#[test]
+fn a_plane_square_to_a_sketch_plane_round_trips() {
+    let saved = serde_json::json!({"type": "sketch_plane", "sketch": 7});
+    let g: construct::GeoRef = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(g, construct::GeoRef::SketchPlane { sketch: 7 });
+    assert_eq!(serde_json::to_value(&g).unwrap(), saved);
+    let line = Box::new(construct::GeoRef::SketchCurve { sketch: 7, curve: "l1".into() });
+    let plane = PlaneRef::AtAngle {
+        base: Box::new(PlaneRef::Perpendicular { plane: Box::new(g), line: line.clone() }),
+        axis_origin: crate::point_expr(Vec3::ZERO),
+        axis_dir: Vec3::X,
+        angle: "30 deg".into(),
+        line: Some(line.clone()),
+        direction_only: false,
+        pivot: None,
+        through_axis: false,
+    };
+    let built = PlaneRef::from_one_line(
+        construct::GeoRef::SketchPlane { sketch: 7 },
+        (*line).clone(),
+        crate::point_expr(Vec3::ZERO),
+        Vec3::X,
+        "30 deg".into(),
+    );
+    assert_eq!((&built, built.one_line()), (&plane, Some(&*line)));
+    let PlaneRef::AtAngle { base, .. } = &plane else { panic!("{plane:?}") };
+    let turned = |base: PlaneRef, direction_only: bool| PlaneRef::AtAngle {
+        base: Box::new(base),
+        axis_origin: crate::point_expr(Vec3::ZERO),
+        axis_dir: Vec3::X,
+        angle: "30 deg".into(),
+        line: Some(line.clone()),
+        direction_only,
+        pivot: None,
+        through_axis: false,
+    };
+    assert_eq!(turned(PlaneRef::Origin { name: "XY".into() }, false).one_line(), None, "turned from a picked plane");
+    assert_eq!(turned((**base).clone(), true).one_line(), None, "the line's direction only");
+    let mut doc = Document::new("one line");
+    doc.add_feature(FeatureKind::ConstructionPlane { plane: plane.clone() }, Some("P")).unwrap();
+    let saved = doc.to_json();
+    let opened = Document::from_json(&saved).unwrap();
+    assert_eq!(opened.features.last().map(|f| &f.kind), Some(&FeatureKind::ConstructionPlane { plane }));
+    assert_eq!(opened.to_json(), saved);
+}
+
 /// A rigid translation, the way the evaluation moves an occurrence.
 fn translation(t: Vec3) -> crate::Mat {
     [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [t.x, t.y, t.z, 1.0]]
@@ -3594,6 +3719,7 @@ fn fillet_setbacks_default_to_none_and_round_trip() {
     assert!(setbacks.is_empty());
     assert!(serde_json::to_value(&kind).unwrap().get("setbacks").is_none());
     let set = FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: vec![Position(Vec3::new(30.0, 40.0, 20.0))],
         radius: "5".into(),
         body: None,
@@ -3690,6 +3816,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
     assert!(edge_radii.is_empty());
     assert!(serde_json::to_value(&kind).unwrap().get("edge_radii").is_none());
     let fillet = |radii: &[&str], tangent_chain: bool, fit: crate::FilletFit| FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: vec![Position(Vec3::new(20.0, 0.0, 10.0)), Position(Vec3::new(20.0, 30.0, 10.0))],
         radius: "1".into(),
         body: None,
@@ -4165,7 +4292,9 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
         None,
     )
     .unwrap();
-    let conversion = doc.add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into() }, None).unwrap();
+    let conversion = doc
+        .add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), method: Default::default(), repair: false }, None)
+        .unwrap();
     let mut expected = None;
     for obsolete in [
         serde_json::json!({}),

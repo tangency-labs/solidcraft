@@ -152,6 +152,9 @@ pub struct Tool {
     pub preselected: bool,
     /// Signals `on_click` not to re-store the tool (used by `Kind::Ext` entity constraints).
     pub finished: bool,
+    /// Fit-point splines whose tangent handles were shown when a constraint or dimension tool
+    /// started, kept visible after starting the tool clears the selection (#25717).
+    pub(crate) spline_handles: Vec<String>,
     pub(crate) brush: crate::brush_3d::Brush,
 }
 
@@ -221,6 +224,7 @@ impl Tool {
             spline_degree: 3,
             preselected: false,
             finished: false,
+            spline_handles: Vec::new(),
             brush: Default::default(),
         })
     }
@@ -389,7 +393,7 @@ fn horizontal_vertical_cursor_icon(app: &SolveApp, tool: &Tool, proj: &Proj, pos
     let Some(sid) = app.session.active_sketch else { return "c_hv" };
     let state = crate::open_meshing::session_world(&app.session);
     let Some(ss) = state.sketch(sid) else { return "c_hv" };
-    let hits = pick(app, proj, pos);
+    let hits = crate::viewport::pick_with_tool(app, Some(tool), proj, pos);
     let hit = active_hit(&hits, app);
     let picked = !tool.point_picks.is_empty();
     let midpoint = if shift {
@@ -422,12 +426,18 @@ fn horizontal_vertical_cursor_icon(app: &SolveApp, tool: &Tool, proj: &Proj, pos
         {
             return axis_icon(mode);
         }
-    } else if !shift
-        && midpoint.is_none()
-        && let Some(Hit::SketchCurve { id, straight: true, .. }) = hit
-        && let Some(mode) = line_axis_mode(&ss.sketch, id)
-    {
-        return axis_icon(mode);
+        if !shift && let Some((_, _, a, b)) = crate::viewport::preview_handle_line_at(app, Some(tool), proj, pos) {
+            return axis_icon(solidcraft_engine::sketch::axis_mode_between(a, b));
+        }
+    } else if !shift && midpoint.is_none() {
+        if let Some(Hit::SketchCurve { id, straight: true, .. }) = hit
+            && let Some(mode) = line_axis_mode(&ss.sketch, id)
+        {
+            return axis_icon(mode);
+        }
+        if let Some((_, _, a, b)) = crate::viewport::preview_handle_line_at(app, Some(tool), proj, pos) {
+            return axis_icon(solidcraft_engine::sketch::axis_mode_between(a, b));
+        }
     }
     "c_hv"
 }
@@ -543,7 +553,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             }
         }
         Kind::HorizontalVertical => {
-            let hits = pick(app, proj, pos);
+            let hits = crate::viewport::pick_with_tool(app, Some(&tool), proj, pos);
             let hit = active_hit(&hits, app);
             // A line's middle is a point the tool takes, the way it takes the line's ends: with
             // Shift held, from anywhere on the line; with a point already picked, where the
@@ -572,39 +582,58 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 } else {
                     tool.point_picks.push(point);
                 }
-            } else if !shift && let Some(Hit::SketchCurve { id, straight: true, .. }) = hit {
-                // A line picked on its own is made horizontal/vertical; a line picked after a
-                // point aligns that point with the line (a circle's centre with a square's
-                // edge, #617).
+            } else if !shift {
                 let first = tool.point_picks.first().cloned();
-                let params = match first {
-                    None => Some(json!({"line": id})),
-                    // Horizontal and Vertical on their own say which way: no `mode` is sent.
-                    Some(point) if axis_of_tool(tool.cmd).is_some() => {
-                        let state = crate::open_meshing::session_world(&app.session);
-                        app.session
-                            .active_sketch
-                            .and_then(|sid| state.sketch(sid))
-                            .and_then(|ss| point_line_points(&ss.sketch, &point, id))
-                            .map(|points| json!({"points": points}))
-                    }
-                    Some(point) => {
-                        let state = crate::open_meshing::session_world(&app.session);
-                        app.session.active_sketch.and_then(|sid| state.sketch(sid)).and_then(|ss| point_line_alignment(&ss.sketch, &point, id))
-                    }
+                let (line_id, undo_before) = match hit {
+                    Some(Hit::SketchCurve { id, straight: true, .. }) => (Some(id.clone()), None),
+                    _ => match crate::viewport::preview_handle_line_at(app, Some(&tool), proj, pos) {
+                        Some((spline, k, _, _)) => {
+                            let before = app.session.undo.len();
+                            (crate::viewport::store_preview_handle_line(app, &spline, k), Some(before))
+                        }
+                        None => (None, None),
+                    },
                 };
-                if let Some(params) = params
-                    && app.run(tool.cmd, params).is_ok()
-                {
-                    tool.point_picks.clear();
-                    if tool.preselected {
-                        return;
+                if let Some(id) = line_id {
+                    // A line picked on its own is made horizontal/vertical; a line picked after a
+                    // point aligns that point with the line (a circle's centre with a square's
+                    // edge, #617).
+                    let params = match first {
+                        None => Some(json!({"line": id})),
+                        // Horizontal and Vertical on their own say which way: no `mode` is sent.
+                        Some(point) if axis_of_tool(tool.cmd).is_some() => {
+                            let state = crate::open_meshing::session_world(&app.session);
+                            app.session
+                                .active_sketch
+                                .and_then(|sid| state.sketch(sid))
+                                .and_then(|ss| point_line_points(&ss.sketch, &point, &id))
+                                .map(|points| json!({"points": points}))
+                        }
+                        Some(point) => {
+                            let state = crate::open_meshing::session_world(&app.session);
+                            app.session.active_sketch.and_then(|sid| state.sketch(sid)).and_then(|ss| point_line_alignment(&ss.sketch, &point, &id))
+                        }
+                    };
+                    if let Some(params) = params
+                        && app.run(tool.cmd, params).is_ok()
+                    {
+                        if let Some(before) = undo_before {
+                            app.session.undo.truncate(before + 1);
+                        }
+                        tool.point_picks.clear();
+                        if tool.preselected {
+                            return;
+                        }
+                    } else if let Some(before) = undo_before
+                        && app.session.undo.len() > before
+                    {
+                        let _ = app.session.execute("edit.undo", &json!({}));
                     }
                 }
             }
         }
         Kind::Pick(n) => {
-            let mut hits = curve_operands(tool.cmd, pick(app, proj, pos));
+            let mut hits = curve_operands(tool.cmd, crate::viewport::pick_with_tool(app, Some(&tool), proj, pos));
             // Another sketch's point is not one of this sketch's, whatever its id: it is
             // projected here when nothing of this sketch is picked (#25579).
             let active = app.session.active_sketch;
@@ -682,7 +711,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             }
         }
         Kind::Dimension => {
-            let hits = pick(app, proj, pos);
+            let hits = crate::viewport::pick_with_tool(app, Some(&tool), proj, pos);
             // The snap identifies the intended line even when another (projected) edge
             // overlaps it and wins the ordinary curve hit. Both picks can be midpoints.
             let snapped = sketch_point_at(app, proj, pos);
@@ -1089,7 +1118,16 @@ fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -
     sketch.and_then(|sk| sk.curve_index(id).and_then(|ci| sk.shape(ci))).is_some_and(|sh| matches!(sh, solidcraft_engine::sketch::Shape::Line { .. }))
 }
 
+/// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
+/// to another line (`relation_3d`) for Parallel and Perpendicular only.
+pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
+    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+}
+
 pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
+    if sketch.is_some_and(|sk| sk.is_drawn_line(id)) {
+        return takes_drawn_3d_line(cmd);
+    }
     match cmd {
         "sketch.constraint.horizontal"
         | "sketch.constraint.vertical"

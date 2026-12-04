@@ -1,0 +1,10 @@
+{
+  "ar": { "cmd.parameters.name_driven": "تسمية البُعد المُقاد", "parameters.redesign.unnamed_driven": "(بلا اسم)" },
+  "de": { "cmd.parameters.name_driven": "Gesteuerte Bemaßung benennen", "parameters.redesign.unnamed_driven": "(unbenannt)" },
+  "en": { "cmd.parameters.name_driven": "Name Driven Dimension", "parameters.redesign.unnamed_driven": "(unnamed)" },
+  "he": { "cmd.parameters.name_driven": "מתן שם למידה מונעת", "parameters.redesign.unnamed_driven": "(ללא שם)" },
+  "ja": { "cmd.parameters.name_driven": "従動寸法に名前を付ける", "parameters.redesign.unnamed_driven": "(名前なし)" },
+  "ko": { "cmd.parameters.name_driven": "종속 치수 이름 지정", "parameters.redesign.unnamed_driven": "(이름 없음)" },
+  "vi": { "cmd.parameters.name_driven": "Đặt tên kích thước bị dẫn", "parameters.redesign.unnamed_driven": "(chưa đặt tên)" },
+  "zh": { "cmd.parameters.name_driven": "为从动尺寸命名", "parameters.redesign.unnamed_driven": "(未命名)" }
+}

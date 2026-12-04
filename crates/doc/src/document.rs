@@ -12,7 +12,7 @@ use crate::points::{Dir, FacePick, Position};
 use crate::{DocError, Result};
 
 pub const MAX_FEATURES: usize = 10_000;
-pub const MAX_PARAMS: usize = 10_000;
+pub const MAX_PARAMS: usize = 100_000;
 /// Limit the quadratic number of pair checks in a finger-joint feature.
 pub const MAX_FINGER_JOINT_BODIES: usize = 32;
 /// Largest feature id a replayed feature may keep (`Document::insert_feature`): exact in JSON
@@ -371,6 +371,25 @@ impl Touching {
     }
 }
 
+/// How Convert Mesh finds a mesh's faces (`mesh.convert`'s `method`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshConvertMethod {
+    /// Certified planes and cylinders where the kernel can prove them, else the mesh's facets.
+    #[default]
+    Standard,
+    /// The mesh painted into face groups, each fitted a plane, cylinder, cone, sphere or torus,
+    /// and the solid rebuilt on those surfaces (crates/feature-mesh-fit/src/untessellator). Faces no primitive holds
+    /// stay planar facets.
+    Reconstruct,
+}
+
+impl MeshConvertMethod {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Standard
+    }
+}
+
 /// What a cell grid does with its cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -663,8 +682,11 @@ pub struct Extent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_curved_level: bool,
     /// A Join To Object leaves the body it runs to as its own body, joining only its targets.
-    /// Designs saved before a Join also took that body (format 39 and older, #8151) open with
-    /// it set, so they keep the bodies they were built with.
+    /// Unset, that body joins too, as every Join To Object did from format 40 (#6424) until the
+    /// commands began putting it in the targets instead, where it can be seen and taken out:
+    /// they set this on every Join To Object they make. Designs saved before a Join also took
+    /// that body (format 39 and older, #8151) open with it set, so they keep the bodies they
+    /// were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_body_apart: bool,
     /// Where each other component stood, relative to this extrude's own, when To / From Object
@@ -1304,6 +1326,9 @@ pub enum FeatureKind {
         to: Option<FacePick>,
     },
     Fillet {
+        /// Faces whose current boundary edges are rounded on every replay. Empty in older designs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        faces: Vec<FacePick>,
         /// Reference points on the edges to round (each re-finds the nearest edge).
         edges: Vec<Position>,
         #[walk(length = style.radius_label())]
@@ -2062,6 +2087,11 @@ pub enum FeatureKind {
         /// open, the faces left a surface body.
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
         heal: bool,
+        /// Where the healer refuses the pick, also delete the faces a larger selection that heals
+        /// needs (`kernel::delete_faces_grown`). Off in a feature saved without it, so a Delete
+        /// Face in error in an old design does not start removing faces after an update.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        grow: bool,
     },
     /// A box around bodies, grown by a margin.
     BoundingSolid {
@@ -3036,6 +3066,10 @@ pub enum FeatureKind {
         /// inside (default) | outside: the side of the faces the material lies on.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         direction: String,
+        /// When set, the body stays as it was and the sheet is a new body beside it, so one body
+        /// can be the template for several sheets.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_body: bool,
     },
     /// Convert a body to sheet metal (#6748): every face of the body, a solid's or a surface
     /// body's, less the faces at `skip`, each a panel of the rule's thickness, however thin the
@@ -3063,6 +3097,10 @@ pub enum FeatureKind {
         /// inside (default) | outside: the side of the faces the material lies on.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         direction: String,
+        /// When set, the body stays as it was and the sheet is a new body beside it, so one body
+        /// can be the template for several sheets.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_body: bool,
     },
     /// Recognize sheet metal (#6748): a body that is sheet metal already (a shell, a plate, an
     /// imported part) becomes the rule's sheet. Its surface is the side of the face at `face`, or
@@ -3799,6 +3837,16 @@ pub enum FeatureKind {
         body: BodyName,
         #[walk(length = "Tolerance")]
         tolerance: Expr,
+        /// How the faces are found; designs from before `format/pending/mesh-convert-method.rs`
+        /// have none, the standard conversion.
+        #[serde(default, skip_serializing_if = "MeshConvertMethod::is_default")]
+        method: MeshConvertMethod,
+        /// Repair the mesh first, without moving it: holes filled over their own corners, doubled,
+        /// flipped and stray facets put right, edges of more than two facets left with two
+        /// (`format/pending/mesh-convert-repair.rs`). Off in designs from before it, which convert
+        /// the mesh as it is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repair: bool,
     },
     /// Derive a reduced mesh without changing its upstream source.
     MeshReduce {
@@ -4015,6 +4063,14 @@ pub enum FilletStyle {
     Constant,
     /// `radius` is the chord: the width across the blend.
     Chord,
+    /// The feature's `radius` stores Distance 1. Both distances are measured along
+    /// their faces from the edge. Flipping swaps which face receives each distance.
+    TwoDistance {
+        #[walk(length = "Distance 2")]
+        distance2: Expr,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip: bool,
+    },
     /// G2 quintic blend of planar faces along a straight edge. `radius` sets the
     /// equivalent circular setback, not a constant curvature radius.
     Curvature,
@@ -4077,6 +4133,7 @@ impl FilletStyle {
             FilletStyle::Constant => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
+            FilletStyle::TwoDistance { .. } => "Distance 1",
             FilletStyle::Variable { .. } | FilletStyle::Spline { .. } => "Start radius",
         }
     }
