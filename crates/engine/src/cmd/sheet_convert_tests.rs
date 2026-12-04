@@ -2422,11 +2422,11 @@ fn collar_solid(s: &mut Session, walls: &[&str], closed: bool) -> Vec<[f64; 3]> 
 }
 
 /// #11903's Convert route: walls standing on the edges of an opening convert as flanges laid flat
-/// in it, a wall on one edge or on two opposite ones, the sheet in one piece. Two walls at a
-/// corner of the opening, apart there or a closed ring (B_SOLID), would run into each other in
-/// the opening's corner when laid flat: Convert refuses them, as Unfold of such a sheet did,
-/// saying so (a ring's corners would have to be cut on the diagonal), and makes no sheet. Before,
-/// the ring converted into a body of 8 shells, its corners' reliefs parting the plate.
+/// in it, a wall on one edge or on two opposite ones, the sheet in one piece. Two walls standing
+/// apart at a corner of the opening would run into each other in the opening's corner when laid
+/// flat: Convert refuses them, as Unfold of such a sheet did, saying so, and makes no sheet. A
+/// closed ring of walls converts with its corners cut on the diagonal (see
+/// `a_ring_of_walls_round_an_opening_converts_with_its_corners_cut_on_the_diagonal`).
 #[test]
 fn walls_round_an_opening_convert_as_flanges_laid_in_it_and_two_meeting_at_its_corner_are_refused() {
     for walls in [&["S"][..], &["S", "N"][..]] {
@@ -2438,16 +2438,48 @@ fn walls_round_an_opening_convert_as_flanges_laid_in_it_and_two_meeting_at_its_c
         assert_eq!(flat(&mut s)["bends"].as_array().map_or(0, Vec::len), walls.len(), "{walls:?}");
         run(&mut s, "sheet.unfold", json!({}));
     }
-    for (walls, closed, says) in [
-        (&["S", "W"][..], false, "two flanges at a corner of a hole run into each other when laid flat"),
-        (&["S", "N", "W", "E"][..], true, "would have to be cut on the diagonal"),
-    ] {
-        let mut s = Session::default();
-        let bends = collar_solid(&mut s, walls, closed);
-        let e = s.execute("sheet.convert", &json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends})).unwrap_err().to_string();
-        assert!(e.contains(says), "{walls:?}: {e}");
-        assert!(s.model.state().surface_sheets.is_empty(), "{walls:?}: no sheet");
-    }
+    let mut s = Session::default();
+    let bends = collar_solid(&mut s, &["S", "W"], false);
+    let e = s.execute("sheet.convert", &json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends})).unwrap_err().to_string();
+    assert!(e.contains("two flanges at a corner of a hole run into each other when laid flat"), "{e}");
+    assert!(s.model.state().surface_sheets.is_empty(), "no sheet");
+}
+
+/// #11903's B_SOLID: a ring of walls 0.8 thick and 20 high round the 100 x 80 opening, closed
+/// where they meet, read from the plate's top face (GI_0.8T: R 0.5, K 0.44, gap 0.5). Laid flat in
+/// the opening, the walls would both take the square at each corner: each corner is cut on its
+/// diagonal. The plate is slit along it, the rule's gap wide and 2 δ cos 45° wider, δ = BA − 2 R =
+/// 0.338318 how much further out a wall lies laid flat than unfolded about its sharp (BA = (π/2)
+/// (R + K T) = 1.338318); each bend ends where the slit's side crosses it, a = 0.5 / √2 + δ =
+/// 0.691872 from the corner, so the bends are 101.6 − 2 a = 100.216256 and 81.6 − 2 a = 80.216256
+/// long; and each wall's end is cut at 45° from there, carried on across its bend, giving up 8 T
+/// (20 a + 20² / 2) = 1368.560 mm³, as the note says. One shell. Laid flat, each bend's zone is BA
+/// long where folded it is (π/2)(R + T/2) at mid-thickness: the flat is (π/2) T² (½ − K) of the
+/// bends' length less, 21.766866 mm³; it folds back as it was. Before, Convert refused the ring
+/// (its corners "would have to be cut on the diagonal"), and earlier still built it in 8 shells.
+#[test]
+fn a_ring_of_walls_round_an_opening_converts_with_its_corners_cut_on_the_diagonal() {
+    let mut s = Session::default();
+    let bends = collar_solid(&mut s, &["S", "N", "W", "E"], true);
+    let r = run(&mut s, "sheet.convert", json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends}));
+    let note = r["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("4 corners where walls round an opening meet") && note.contains("1368.560 mm³ less"), "{r}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
+    let folded = volume(&mut s);
+    let f = flat(&mut s);
+    let num = |b: &Value, k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+    let made = f["bends"].as_array().cloned().unwrap_or_default();
+    assert!(made.iter().all(|b| (num(b, "angle_deg") - 90.0).abs() < 1e-6 && (num(b, "radius") - 0.5).abs() < 1e-9), "{made:?}");
+    let mut lengths: Vec<f64> = made.iter().map(|b| num(b, "length")).collect();
+    lengths.sort_by(f64::total_cmp);
+    let want = [80.216256277955, 80.216256277955, 100.216256277955, 100.216256277955];
+    assert!(lengths.len() == 4 && lengths.iter().zip(want).all(|(l, w)| (l - w).abs() < 1e-6), "{lengths:?}");
+    run(&mut s, "sheet.unfold", json!({}));
+    let laid = volume(&mut s);
+    assert!((folded - laid - 21.766865507).abs() < 1e-6, "folded {folded}, flat {laid}");
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((volume(&mut s) - folded).abs() < 1e-6, "{} vs {folded}", volume(&mut s));
 }
 
 /// Sheet metal on a plate with a modelled thread through it (#24786): Recognize, Convert and
