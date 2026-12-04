@@ -40,5 +40,17 @@
     "shadow_flag_changed_pixels_gt_0_01": 10206,
     "maximum_linear_difference": 0.5528189539909363,
     "unchanged_alpha": true
+  },
+  "same_backend_previous_fixture_byte_identical_exports": {
+    "radeon": {
+      "tiles": 5,
+      "aging": 32,
+      "hdri": 10
+    },
+    "software": {
+      "tiles": 5,
+      "aging": 32,
+      "hdri": 10
+    }
   }
 }

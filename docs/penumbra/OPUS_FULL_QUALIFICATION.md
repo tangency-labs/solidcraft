@@ -137,6 +137,12 @@ not refracted shadowing or caustics in the authored mixed light rig.
 
 ![Actual largest authored glass shell, native Radeon isolated witness](gallery/authored-large-glass-native.jpg)
 
+Normal-path regression: rebuilt the 8K tiled producer's small seam fixture,
+the seven-layer aging suite and the HDRI suite against the new GPU layout.
+All 94 archived fixture exports (47 per backend) were byte-identical to their
+respective previous same-backend references. This is not a full app or
+large-resolution regression sweep.
+
 [Native large-shell evidence](../../tools/penumbra/evidence/authored-large-glass-native.json).
 Run `penumbra_authoring_scale_glass SOURCE.tri SOURCE_OPTICS.json NEW_OUT`
 using the private single-body output of the hash-verified preparer and its
