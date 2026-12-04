@@ -148,6 +148,35 @@ Run `penumbra_authoring_scale_glass SOURCE.tri SOURCE_OPTICS.json NEW_OUT`
 using the private single-body output of the hash-verified preparer and its
 exact saved optical record; no source payloads are redistributed.
 
+### Native retained-coordinate separation witness
+
+The hidden optical-array host can now accept a certified polished mesh next
+to opaque geometry or another certified mesh even when their body bounds
+overlap. This is a separate, bounded fixture, not admission for the full Opus
+scene. It rechecks the final camera-relative Float32 triangle positions
+before accepting the job and again before dispatch. A Morton contact index
+enumerates conservative candidates; exact contact, unresolved separation, or
+insufficient clearance are refusals. The clearance floor is 0.001 mm and
+rises with Float32 coordinate magnitude. For bodies with verified surface
+clearance, exact parity must place every connected subject component outside
+the dielectric. Mesh/mesh optics are checked in both directions. Analytic
+optical bodies retain the original bounds check.
+
+On the Radeon RX 9070 XT and software Vulkan, the synthetic diagonally
+separated glass/opaque and glass/glass fixtures completed at 280 × 218 and
+24 samples with PNG and linear EXR unchanged by reversing capture order.
+Intersecting, too-close, enclosed opaque and nested optical bodies were
+refused. All 36 prior native image exports (18 per backend) remained
+byte-identical to their archived counterparts. The normal application path,
+source assets and shadow restrictions are unchanged. Stage this check for
+the original Opus retained capture next; the earlier 129 noncontact pairs
+were an archive audit, not a certificate for this new clearance policy.
+
+![Radeon output from the synthetic diagonal optical separation test](gallery/optical-clearance-native.png)
+
+[Native retained-coordinate evidence](../../tools/penumbra/evidence/optical-clearance-native.json).
+Run `cargo run -p solidcraft-gpu --example penumbra_optical_slots -- NEW_OUTPUT_DIRECTORY`.
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

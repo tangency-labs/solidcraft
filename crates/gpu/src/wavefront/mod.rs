@@ -1,6 +1,8 @@
 //! Opt-in Render v2 image executor. Not registered by any app or used as a fallback.
 mod caustic_receiver;
 mod closed_mesh;
+mod optical_components;
+mod retained_separation;
 pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod core;
 mod film;
@@ -192,6 +194,8 @@ pub fn disjoint_polished_glass_benchmark_host() -> Result<ImageHost> {
 
 /// Qualification only: a bounded array of independently certified bodies.
 /// The application does not register this host. Never admits nested media.
+/// Overlapping body bounds only proceed after retained-coordinate clearance
+/// and exterior-only component checks for closed meshes.
 #[doc(hidden)]
 pub fn many_polished_optics_benchmark_host() -> Result<ImageHost> {
     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
@@ -873,7 +877,9 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         // Certify separation in exactly the coordinate system/precision the GPU traverses.
         let other_lo = bounded(other_bounds.min - target)?;
         let other_hi = bounded(other_bounds.max - target)?;
-        if !(0..3).any(|k| other_lo[k] - hi[k] > 0.001 || lo[k] - other_hi[k] > 0.001) {
+        let exact_mesh_gate = workload == Workload::ManyPolishedOptics && mesh
+            && (other.transmission.is_none() || other.mesh.triangles.len() >= 13);
+        if !exact_mesh_gate && !(0..3).any(|k| other_lo[k] - hi[k] > 0.001 || lo[k] - other_hi[k] > 0.001) {
             return Err(scene_error("experimental smooth glass rejects touching or overlapping body bounds"));
         }
     }
@@ -1351,6 +1357,7 @@ impl ImageExecutor for Executor {
         let adaptive_bytes=if self.caustic.as_ref().and_then(|f| f.adaptive()).is_some() {pixels*5} else {0};
         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
             else if self.workload == Workload::AuthoredLargeOpticalMesh { 128 << 20 }
+            else if self.workload == Workload::ManyPolishedOptics { 2 * closed_mesh::LARGE_PREPARATION_BYTES + (8 << 20) }
             else if self.workload.disjoint_meshes() { 2 * closed_mesh::LARGE_PREPARATION_BYTES }
             else if matches!(self.workload, Workload::LargePolishedGlass | Workload::DispersiveClosedMesh | Workload::RoughClosedMesh) { closed_mesh::LARGE_PREPARATION_BYTES } else { 0 };
         let texture_bytes = if let Some(maps)=request.textures.as_deref() {
@@ -1393,8 +1400,11 @@ impl ImageExecutor for Executor {
         let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, &request), request.camera.target, &self.gpu)?;
         let mut glass = optical_volumes(scene, request, o, self.workload)?;
         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
-        let _ = lower_scene_profile(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
+        let geometry = lower_scene_profile(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
             &mut glass, cancel, self.workload.recover_opaque_triangle())?;
+        if self.workload == Workload::ManyPolishedOptics && glass.iter().any(|g| g.mesh) {
+            retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
+        }
         let _ = camera(request, o, &studio, d, rgb, &glass)?;
         if let Some(hdr)=request.environment.as_deref() { let _=hdr_environment::pack(hdr,cancel)?; }
         cancel.check()
@@ -1407,6 +1417,9 @@ impl ImageExecutor for Executor {
         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
             &mut glass, &cancel, self.workload.recover_opaque_triangle())?;
+        if self.workload == Workload::ManyPolishedOptics && glass.iter().any(|g| g.mesh) {
+            retained_separation::validate(&geometry, &glass, scene.meshes.len(), &cancel)?;
+        }
         for brush in &self.brush { brush.lower(&mut geometry,request.camera.target)?; }
         let camera = camera(&request, o, &studio, d, rgb, &glass)?;
         let texture_data=request.textures.as_deref().map(|maps|textured::pack(&self.gpu,maps,scene.meshes.len(),request.camera.target,&cancel,self.workload.atlas())).transpose()?;
