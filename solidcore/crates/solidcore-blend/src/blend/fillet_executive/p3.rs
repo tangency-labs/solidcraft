@@ -2845,11 +2845,14 @@ pub trait SolverGeometryAccess<O: ClassObject + SolutionObject + Ord> {
     }
     /// The fork's `SmFilletSolver::EndSectionsFitTheirFaces` for `solver` (WR-631,
     /// tangency-labs/smlib `a307480`): whether its fillet's
-    /// end section at each Nx1 end lies on its end face, and the other blended
-    /// edge where a convex planar section runs past that edge's corner.
+    /// end section at each Nx1 end lies on its end face. An accessor may also name
+    /// the other blended edge whose corner a convex planar section runs past; the
+    /// session does so only in an overflow-first call and for exactly one such edge,
+    /// every other accessor names none.
     ///
     /// # Errors
-    /// [`SolidError::Unported`] without live context; the classification's errors.
+    /// [`SolidError::Unported`] without live context; the classification's errors and
+    /// those of the topology lookups for the other edge.
     fn geometry_end_sections_fit(
         &mut self,
         k: &mut Kernel,

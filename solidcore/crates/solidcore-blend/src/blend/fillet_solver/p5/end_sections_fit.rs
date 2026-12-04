@@ -543,8 +543,10 @@ fn fold_factors_beyond(
 impl FilletSolver {
     /// The fork's `SmFilletSolver::EndSectionsFitTheirFaces` (tangency-labs/smlib
     /// `a307480`): whether the fillet's end section at each Nx1 end lies on the end
-    /// face (`false` when it runs off it). A convex planar end that runs past a
-    /// second blend's corner also returns that vertex and the common rail face.
+    /// face (`false` when it runs off it). Where a convex blend's section leaves a
+    /// planar end face past a side run's far vertex that has a corner, and the
+    /// boundary there needs the cut, it also returns that vertex and the rail's face:
+    /// the first such end only, the other end's is not reported.
     ///
     /// At a vertex of three edges where only this edge is filleted (an Nx1 corner) the
     /// fillet ends on the third face E, the end face: its end section is where the
@@ -835,7 +837,8 @@ impl FilletSolver {
                                         tangency_tol,
                                     )? {
                                         fit = false;
-                                        if end_normal.is_some()
+                                        if past_corner.is_none()
+                                            && end_normal.is_some()
                                             && convex_off_face
                                             && context.corner_of_vertex(far)?.is_some()
                                         {

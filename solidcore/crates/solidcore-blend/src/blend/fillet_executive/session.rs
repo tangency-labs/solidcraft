@@ -7305,7 +7305,10 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let incident = vertex::edges(self.target, at, None)?;
         let mut partner = None;
         for &other in executive.solvers.iter().filter(|&&other| other != object) {
-            let candidate = self.geometry_edge(other)?;
+            // a solver without a first edge use has no edge to pair, as in the overflow list
+            let Some(candidate) = self.geometry_overflow_edge(other)? else {
+                continue;
+            };
             let FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e)) = candidate else {
                 continue;
             };
