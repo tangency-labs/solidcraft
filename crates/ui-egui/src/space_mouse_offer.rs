@@ -30,7 +30,7 @@ pub fn swap_offered(device: &str, drivers: Option<crate::space_mouse::DriversPre
 pub(crate) const SHOW_SECONDS: f64 = 30.0;
 
 /// A longer gap than this between two looks at the offer means it was not on screen meanwhile.
-const AWAY_SECONDS: f64 = 2.0;
+pub(crate) const AWAY_SECONDS: f64 = 2.0;
 
 /// Whether the notice, first shown or last pointed at `since`, has been up long enough at `now`.
 pub fn expired(since: f64, now: f64) -> bool {
@@ -179,7 +179,7 @@ pub(crate) fn offerable(app: &SolveApp) -> Option<String> {
 /// Whether something else has the input or the screen: the window is in the background, a file is
 /// being picked or loaded, an issue report takes input, Preferences or the calibration window is up, or
 /// the start page is. No side effects.
-fn input_blocked(app: &SolveApp, ctx: &egui::Context) -> bool {
+pub(crate) fn input_blocked(app: &SolveApp, ctx: &egui::Context) -> bool {
     !ctx.input(|i| i.focused)
         || app.file_picker_busy()
         || app.file_load_holds()
@@ -190,7 +190,7 @@ fn input_blocked(app: &SolveApp, ctx: &egui::Context) -> bool {
 }
 
 /// A status or computing toast is up. No side effects.
-fn status_up(app: &SolveApp) -> bool {
+pub(crate) fn status_up(app: &SolveApp) -> bool {
     app.status.is_some() || app.computing_since().is_some()
 }
 
@@ -651,7 +651,7 @@ mod preferences_tests {
         let mut h = spacenavd_harness();
         run(&mut h, 3.0);
         assert!(card_up(&h));
-        h.app.status = Some(("Done".into(), crate::now_ms(), false));
+        h.app.status = Some(("Done".into(), h.app.status_now_ms(), false));
         run(&mut h, 1.0);
         assert!(!card_up(&h), "the offer went");
         assert!(h.app.preferences.space_mouse_offered.is_empty() && !h.app.preferences.space_mouse_offer_never, "nothing recorded");
@@ -662,7 +662,7 @@ mod preferences_tests {
         // A status already up when the offer would first show keeps it away too.
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.status = Some(("Opened".into(), crate::now_ms(), false));
+        h.app.status = Some(("Opened".into(), h.app.status_now_ms(), false));
         h.app.space_mouse.device = Some("hid 046d:c62b".into());
         run(&mut h, 3.0);
         assert!(!card_up(&h));
@@ -686,7 +686,7 @@ mod preferences_tests {
             let (card, picture) = (rect("toast:space_mouse_offer"), rect("space_mouse:corner"));
             eprintln!("RECTS {width} {position:?} card {card:?} picture {picture:?}");
             assert!(!card.intersects(picture), "{position:?}: the picture {picture:?} overlaps the card {card:?}");
-            h.app.status = Some(("Done".into(), crate::now_ms(), false));
+            h.app.status = Some(("Done".into(), h.app.status_now_ms(), false));
             run(&mut h, 1.0);
             assert!(!card_up(&h), "{position:?}: the offer went");
             assert!(crate::scenario::rect_of("toast:space_mouse_offer").is_none());
@@ -780,7 +780,7 @@ mod preferences_tests {
                 ("the device went", |h| h.app.space_mouse.device = None),
                 ("an issue report took the input", |_| crate::ui_kit::set_input_blocked(true)),
                 ("Preferences opened", |h| h.app.prefs_window.shell.open = true),
-                ("a status toast is up", |h| h.app.status = Some(("Done".into(), crate::now_ms(), false))),
+                ("a status toast is up", |h| h.app.status = Some(("Done".into(), h.app.status_now_ms(), false))),
                 ("the device was dismissed elsewhere", |h| {
                     h.app.preferences.space_mouse_offered.insert("spacenavd".into());
                 }),
@@ -859,7 +859,7 @@ mod preferences_tests {
         assert!(card_up(&h), "the first record shows the offer");
         assert!(h.widget("Use Direct Driver").is_some(), "with a direct device there, Swap shows");
         // Hidden for the run (a status toast), it stays hidden when the device is seen again.
-        h.app.status = Some(("Done".into(), crate::now_ms(), false));
+        h.app.status = Some(("Done".into(), h.app.status_now_ms(), false));
         run(&mut h, 1.0);
         h.app.status = None;
         h.app.space_mouse.device = None;

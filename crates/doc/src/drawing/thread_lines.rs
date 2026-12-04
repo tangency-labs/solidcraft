@@ -63,18 +63,17 @@ pub struct ThreadLines {
 
 impl Thread {
     /// A cosmetic thread as a view draws it: its crest is the threaded face's own radius; its root
-    /// is the major radius for a tapped hole, and for a screw the minor radius a modelled thread is
-    /// cut to ([`crate::thread_forms::ThreadForm::groove_of`]), so the two draw alike. A taper thread
-    /// draws none: its lines are not parallel to its axis. No limit lines: [`on_paper`] finds them.
+    /// is the major radius for a tapped hole, and for a screw the root radius of the groove a
+    /// modelled thread is cut to, the thread service's ([`crate::ScrewThread::root_radius`]), so
+    /// the two draw alike. A taper thread draws none: its lines are not parallel to its axis; nor
+    /// does a thread the service doesn't read or gives no root. No limit lines: [`on_paper`] finds
+    /// them.
     pub fn of(info: &ThreadInfo) -> Option<Thread> {
-        if info.form.is_taper() {
+        let thread = crate::read_thread(&info.designation).ok()?;
+        if thread.taper.is_some() {
             return None;
         }
-        let root_radius = if info.internal {
-            info.major_diameter / 2.0
-        } else {
-            info.form.groove_of(&info.designation, info.major_diameter, info.pitch, false).ok()?.root_r
-        };
+        let root_radius = if info.internal { info.major_diameter / 2.0 } else { thread.root_radius().ok()? };
         Some(Thread {
             axis_point: info.axis_point,
             axis: info.axis,

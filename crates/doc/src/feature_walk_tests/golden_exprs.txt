@@ -7,10 +7,50 @@ frame_end_cap
     Inset Ratio = cap.ratio (Unitless)
     Corner Chamfer = cap.chamfer (Length)
   expressions: cap1.angle, cap1.offset, cap.thickness, cap.ratio, cap.chamfer, 0, 0, 0
+frame_end_plate
+  inputs:
+    Angle = ep1.angle (Angle)
+    Offset = ep1.offset (Length)
+    X0 = ep.x0 (Length)
+    X1 = ep.x1 (Length)
+    Y0 = ep.y0 (Length)
+    Y1 = ep.y1 (Length)
+    Thickness = ep.thickness (Length)
+    Hole Diameter = ep.hole (Length)
+    Hole Edge Limit = ep.edge_limit (Length)
+    Corner Chamfer = ep.corner (Length)
+    Top Chamfer = ep.top (Length)
+    Bottom Chamfer = ep.bottom (Length)
+    Hole Top Chamfer = ep.hole_top (Length)
+    Hole Bottom Chamfer = ep.hole_bottom (Length)
+    Hole X = ep.hole1.x (Length)
+    Hole Y = ep.hole1.y (Length)
+    Hole X = ep.hole2.x (Length)
+    Hole Y = ep.hole2.y (Length)
+    Bolt = ep.bolt (Length)
+    Slot = ep.slot (Length)
+    X0 = fp.x0 (Length)
+    X1 = fp.x1 (Length)
+    Y0 = fp.y0 (Length)
+    Y1 = fp.y1 (Length)
+    Thickness = fp.thickness (Length)
+    Hole Diameter = fp.hole (Length)
+    Hole Edge Limit = fp.edge_limit (Length)
+    Corner Chamfer = fp.corner (Length)
+    Top Chamfer = fp.top (Length)
+    Bottom Chamfer = fp.bottom (Length)
+    Hole Top Chamfer = fp.hole_top (Length)
+    Hole Bottom Chamfer = fp.hole_bottom (Length)
+    Slot = fp.slot (Length)
+  expressions: ep1.angle, ep1.offset, ep.x0, ep.x1, ep.y0, ep.y1, ep.thickness, ep.hole, ep.edge_limit, ep.corner, ep.top, ep.bottom, ep.hole_top, ep.hole_bottom, ep.hole1.x, ep.hole1.y, ep.hole2.x, ep.hole2.y, ep.bolt, ep.slot, fp.x0, fp.x1, fp.y0, fp.y1, fp.thickness, fp.hole, fp.edge_limit, fp.corner, fp.top, fp.bottom, fp.hole_top, fp.hole_bottom, fp.slot, 0, 0, 0
 frame_member_turn
   inputs:
     Angle = turn.angle (Angle)
   expressions: turn.angle
+form
+  inputs:
+    Fit tolerance = form.tolerance (Length)
+  expressions: form.tolerance
 dogbone
   inputs:
     Bit Diameter = dogbone.diameter (Length)
@@ -96,6 +136,12 @@ chamfer
     Distance 2 = chamfer.distance2 (Length)
     Angle = chamfer.angle (Angle)
   expressions: chamfer.distance, chamfer.distance2, chamfer.angle
+vertex_chamfer
+  inputs:
+    Distance = vchamfer.distance (Length)
+    Distance 2 = vchamfer.distance2 (Length)
+    Distance 3 = vchamfer.distance3 (Length)
+  expressions: vchamfer.distance, vchamfer.distance2, vchamfer.distance3
 box
   inputs:
     Length = box.length (Length)
@@ -129,6 +175,14 @@ cone
     Top radius = cone.top_radius (Length)
     Height = cone.height (Length)
   expressions: cone.radius, cone.top_radius, cone.height, cone.x, cone.y, cone.z, 0, 0, 1
+cone_references
+  inputs:
+    Radius = cone.radius (Length)
+    Top radius = cone.top_radius (Length)
+    Height = cone.height (Length)
+    Reference distance = cone.reference1 (Length)
+    Reference distance = cone.reference2 (Length)
+  expressions: cone.radius, cone.top_radius, cone.height, cone.reference1, cone.reference2, 0, 0, 0, 0, 0, 1
 combine
 finger_joint
   inputs:
@@ -181,7 +235,8 @@ hole_countersink
     Depth = hole.depth (Length)
     Countersink diameter = hole.cs_diameter (Length)
     Countersink angle = hole.cs_angle (Angle)
-  expressions: hole.diameter, hole.depth, hole.cs_diameter, hole.cs_angle, 0, 0, 1
+    Head clearance = hole.head_clearance (Length)
+  expressions: hole.diameter, hole.depth, hole.cs_diameter, hole.cs_angle, hole.head_clearance, 0, 0, 1
 hole_references
   inputs:
     Diameter = hole.diameter (Length)
@@ -391,6 +446,20 @@ cell_grid
     Margin = cell_grid.margin (Length)
     Depth = cell_grid.depth (Length)
   expressions: cell_grid.sides, cell_grid.size, cell_grid.web, cell_grid.angle, cell_grid.margin, cell_grid.depth, cell_grid.x, cell_grid.y, cell_grid.z
+tab_slot
+  inputs:
+    Tabs Per Stretch = tab_slot.count (Unitless)
+    Spacing = tab_slot.spacing (Length)
+    Tab Width = tab_slot.tab_width (Length)
+    End Distance = tab_slot.end_distance (Length)
+    Clearance = tab_slot.clearance (Length)
+    Thickness Clearance = tab_slot.thickness_clearance (Length)
+    Protrusion = tab_slot.protrusion (Length)
+    Seed = tab_slot.seed (Unitless)
+    Width Jitter = tab_slot.width_jitter (Length)
+    Tip Chamfer = tab_slot.tip_chamfer (Length)
+    Bit Diameter = tab_slot.bit_diameter (Length)
+  expressions: tab_slot.count, tab_slot.spacing, tab_slot.tab_width, tab_slot.end_distance, tab_slot.clearance, tab_slot.thickness_clearance, tab_slot.protrusion, tab_slot.seed, tab_slot.width_jitter, tab_slot.tip_chamfer, tab_slot.bit_diameter
 sheet_base
 sheet_contour
   inputs:
@@ -539,6 +608,16 @@ surface_midsurface
     Min thickness = smid.min_thickness (Length)
     Fill holes below = smid.suppress_holes_below (Length)
   expressions: smid.max_thickness, smid.min_thickness, smid.suppress_holes_below
+surface_fillet
+  inputs:
+    Radius = sfil.radius (Length)
+  expressions: sfil.radius
+surface_chamfer
+  inputs:
+    Distance = schm.distance (Length)
+    Distance 2 = schm.distance2 (Length)
+    Angle = schm.angle (Angle)
+  expressions: schm.distance, schm.distance2, schm.angle
 surface_blend
 surface_boundary
 surface_network
