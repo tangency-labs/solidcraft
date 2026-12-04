@@ -1685,16 +1685,17 @@ pub fn pair_angle(
 /// foot on the plate and the plate's edge against it. (not upstream, #15130: a joint between two
 /// parts, curved or straight, found from the parts rather than passed in.)
 ///
-/// shortcut: an edge of one face that overlaps an edge of the other only in part is taken as well
-/// as it (both lie on the joint), so its stretch is welded twice; parts placed that way are not
-/// read yet.
+/// An edge of one face that overlaps an edge of the other only in part (an end of one on the other
+/// off its ends) is refused rather than welded twice over the shared stretch.
 ///
 /// # Errors
 ///
-/// Those of reading the faces' edges, their intervals and their points; a cancellation or fuel
-/// running out in a trim; any error of [`FootBlend::of_faces`] but its native invalid input (the
-/// statement that the edge is not a joint). An edge with no curve, one whose curve does not trim
-/// to its interval and one that is not a joint are skipped.
+/// Those of reading the faces' edges, their intervals and their points; any error trimming an
+/// edge's curve to the edge's interval (as the kernel's own trimmed edge curves take it: a curve
+/// that does not trim to its edge's interval is a fault of the part, not a missing joint); any
+/// error of [`FootBlend::of_faces`] but its native invalid input (the statement that the edge is
+/// not a joint); native invalid input for joints that overlap only in part; those of the closest
+/// points read for that. An edge with no curve and one that is not a joint are skipped.
 ///
 /// [`FootBlend::of_faces`]: crate::blend::foot_blend::FootBlend::of_faces
 pub fn joints_between(k: &Kernel, a: &Brep, f: FaceId, b: &Brep, g: FaceId) -> Result<Vec<Curve>> {
@@ -1710,14 +1711,7 @@ pub fn joints_between(k: &Kernel, a: &Brep, f: FaceId, b: &Brep, g: FaceId) -> R
             };
             let mut interval = edge::interval(on, e)?;
             if curve.natural_interval() != interval {
-                match curve.trim(k, &mut interval, TrimMode::Silent) {
-                    Ok(()) => {}
-                    Err(err @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
-                        return Err(err)
-                    }
-                    // the curve does not trim to its edge's interval: not read as a joint
-                    Err(_) => continue,
-                }
+                curve.trim(k, &mut interval, TrimMode::Silent)?;
             }
             match FootBlend::of_faces(k, a, f, b, g, &curve) {
                 Ok(_) => {}
@@ -1736,12 +1730,54 @@ pub fn joints_between(k: &Kernel, a: &Brep, f: FaceId, b: &Brep, g: FaceId) -> R
                     && ((p.distance(*p2) <= tol && q.distance(*q2) <= tol)
                         || (p.distance(*q2) <= tol && q.distance(*p2) <= tol))
             });
-            if !again {
-                found.push((curve, ends));
+            if again {
+                continue;
             }
+            for (other, at) in &found {
+                if overlap_in_part(k, (&curve, ends), (other, *at), tol)? {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "joints of the two faces that overlap only in part",
+                    ));
+                }
+            }
+            found.push((curve, ends));
         }
     }
     Ok(found.into_iter().map(|(curve, _)| curve).collect())
+}
+
+/// Whether two joints, each its curve over its natural interval with its start, middle and end,
+/// share a stretch without being the same joint: an end of either lies on the other (within
+/// `tol`) away from both of the other's ends. Joints that only touch at an end, or lie apart,
+/// do not. Symmetric in the two joints.
+///
+/// # Errors
+///
+/// Those of the closest points.
+fn overlap_in_part(
+    k: &Kernel,
+    (c, [p, _, q]): (&Curve, [Point3; 3]),
+    (d, [p2, _, q2]): (&Curve, [Point3; 3]),
+    tol: f64,
+) -> Result<bool> {
+    for (end, on, [s, e]) in [
+        (p, d, [p2, q2]),
+        (q, d, [p2, q2]),
+        (p2, c, [p, q]),
+        (q2, c, [p, q]),
+    ] {
+        if end.distance(s) > tol
+            && end.distance(e) > tol
+            && crate::query::api_queries::curve_closest_point(k, on, end)?
+                .closest
+                .distance
+                <= tol
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The inside corners at `edge_id` of `target` a bead can lie in: every two different faces of the edge that bound an inside corner
@@ -2351,7 +2387,7 @@ fn wall_block(k: &mut Kernel, cut: &WallCut) -> Result<Brep> {
 
 #[cfg(test)]
 mod tests {
-    use super::{turned_gap, Profile};
+    use super::{overlap_in_part, turned_gap, Profile};
     use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
     use crate::geom::vector3d::{Point3, Vec3};
 
@@ -2417,5 +2453,35 @@ mod tests {
         let gap = turned_gap(&turned, &receiving).unwrap_or(0.0);
         assert!(gap > WELD_FIT_TOLERANCE, "{gap}");
         assert!((gap - 0.0131).abs() < 1e-4, "{gap}");
+    }
+
+    /// Two joints on one line, each over its own stretch: one along 0..60 and one along 0..100
+    /// share 0..60 and overlap in part in either order (#26408); 0..50 and 50..100 only touch,
+    /// and 0..40 and 60..100 lie apart: neither overlaps.
+    #[test]
+    fn joints_on_one_line_overlap_in_part_only_where_they_share_a_stretch() {
+        use crate::curve::curve::Curve;
+        use crate::kernel::Kernel;
+        use crate::primitive::api_curves::create_line_segment;
+        let k = Kernel::default();
+        let joint = |a: f64, b: f64| {
+            let c = Curve::from(
+                create_line_segment(Point3::new(45.0, a, 10.0), Point3::new(45.0, b, 10.0))
+                    .unwrap(),
+            );
+            let i = c.natural_interval();
+            let ends =
+                [i.min(), i.evaluate(0.5), i.max()].map(|t| c.evaluate_point(&k, t).unwrap());
+            (c, ends)
+        };
+        let overlap = |(c, x): &(Curve, [Point3; 3]), (d, y): &(Curve, [Point3; 3])| {
+            overlap_in_part(&k, (c, *x), (d, *y), 1e-6).unwrap()
+        };
+        let (short, long) = (joint(0.0, 60.0), joint(0.0, 100.0));
+        assert!(overlap(&short, &long) && overlap(&long, &short));
+        let (first, second) = (joint(0.0, 50.0), joint(50.0, 100.0));
+        assert!(!overlap(&first, &second) && !overlap(&second, &first));
+        let (near, far) = (joint(0.0, 40.0), joint(60.0, 100.0));
+        assert!(!overlap(&near, &far) && !overlap(&far, &near));
     }
 }

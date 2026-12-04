@@ -701,3 +701,55 @@ fn parts_made_by_booleans_are_only_read_whether_the_bead_is_built_or_refused() {
         "a part changed in a refused of_faces: {got:?}"
     );
 }
+
+/// A fault reading a face's edge is `joints_between`'s error in either order, not fewer joints or
+/// none (#26408): the tee's web foot given a B-spline line and a zero-length interval, which the
+/// curve does not trim to. Both orders give the trim's own error.
+#[test]
+fn a_fault_trimming_a_face_s_edge_is_the_joints_error_in_either_order() {
+    use solidcore::blend::weld_bead::joints_between;
+    use solidcore::error::EntityRef;
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::geom::object::ObjectRef;
+    use solidcore::nurbs::b_spline_curve::BSplineCurve;
+    use solidcore::nurbs::b_spline_curve_n_lib::TrimMode;
+    use solidcore::topology::edge::NotifyEnv;
+
+    let mut k = kernel();
+    let (mut web, side, base, top) = tee(&mut k);
+    let foot = edge_at(&k, &web, [45.0, 50.0, 10.0]);
+    let curve = Curve::from(
+        BSplineCurve::create_line_segment(
+            3,
+            Point3::new(45.0, 0.0, 10.0),
+            Point3::new(45.0, 100.0, 10.0),
+        )
+        .unwrap(),
+    );
+    let middle = curve.natural_interval().evaluate(0.5);
+    let point = Extent1d::from_min_max(middle, middle);
+    let mut records = NotifyRecords::new();
+    let mut attributes = AttributeStore::default();
+    let key_of = |_: EntityRef| ObjectRef {
+        type_code: 0,
+        key: ObjectKey(1),
+    };
+    let mut env = NotifyEnv {
+        records: &mut records,
+        attributes: &mut attributes,
+        context: None,
+        key_of: &key_of,
+    };
+    edge::replace_3d_curve(&mut web, foot, Some(curve.clone()), &mut env).unwrap();
+    edge::set_interval(&mut web, foot, &point).unwrap();
+    let (mut trimmed, mut asked) = (curve, point);
+    let want = trimmed.trim(&k, &mut asked, TrimMode::Silent).unwrap_err();
+    assert_eq!(
+        joints_between(&k, &web, side, &base, top).unwrap_err(),
+        want
+    );
+    assert_eq!(
+        joints_between(&k, &base, top, &web, side).unwrap_err(),
+        want
+    );
+}
