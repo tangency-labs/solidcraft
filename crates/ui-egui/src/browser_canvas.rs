@@ -63,13 +63,10 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             if m.trace {
                 ui_kit::text(ui, &hint_text(&m), ui_kit::Text::Note("trace_hint"));
                 sync_trace_regions(&mut m);
+                store_shared_tolerance(&mut m);
                 trace_rows(ui, &mut m);
-                let label = m
-                    .trace_active
-                    .map(|i| tr!("browser.trace_active_tolerance", number = &(i + 1).to_string()).to_string())
-                    .unwrap_or_else(|| tr!("browser.trace_tolerance").to_string());
-                ui_kit::row(ui, &label, |ui| ui_kit::slider(ui, &mut m.tolerance, 0.0..=100.0, Default::default()));
-                store_active_tolerance(&mut m);
+                ui_kit::row(ui, tr!("browser.trace_tolerance"), |ui| ui_kit::slider(ui, &mut m.tolerance, 0.0..=100.0, Default::default()));
+                store_shared_tolerance(&mut m);
             } else if picks {
                 ui_kit::text(ui, solidcraft_ui_text::tr_by_id(hint(&m)), ui_kit::Text::Note("calibrate_hint"));
                 for (label, p) in [("Point A", &mut m.a), ("Point B", &mut m.b)] {
@@ -215,24 +212,21 @@ fn finite_tolerance(value: f64) -> f64 {
     if value.is_finite() { value.clamp(0.0, 100.0) } else { 20.0 }
 }
 
-fn store_active_tolerance(panel: &mut crate::browser::CanvasPanel) {
+fn store_shared_tolerance(panel: &mut crate::browser::CanvasPanel) {
     panel.tolerance = finite_tolerance(panel.tolerance);
-    if let Some(value) = panel.trace_active.and_then(|i| panel.trace_tolerances.get_mut(i)) {
-        *value = panel.tolerance;
-    }
+    panel.trace_tolerances.fill(panel.tolerance);
 }
 
 fn activate_region(panel: &mut crate::browser::CanvasPanel, index: usize) {
-    store_active_tolerance(panel);
-    if let Some(value) = panel.trace_tolerances.get(index).copied() {
+    store_shared_tolerance(panel);
+    if index < panel.points.len() {
         panel.trace_active = Some(index);
-        panel.tolerance = value;
     }
 }
 
 fn remove_region(panel: &mut crate::browser::CanvasPanel, index: usize) {
     sync_trace_regions(panel);
-    store_active_tolerance(panel);
+    store_shared_tolerance(panel);
     if index >= panel.points.len() {
         return;
     }
@@ -241,18 +235,16 @@ fn remove_region(panel: &mut crate::browser::CanvasPanel, index: usize) {
     panel.picked_both = !panel.points.is_empty();
     if panel.points.is_empty() {
         panel.trace_active = None;
-        panel.tolerance = 20.0;
     } else {
         let active = panel.trace_active.unwrap_or(0);
         let next = if active > index { active - 1 } else { active.min(panel.points.len() - 1) };
         panel.trace_active = Some(next);
-        panel.tolerance = panel.trace_tolerances.get(next).copied().unwrap_or(20.0);
     }
 }
 
 fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: u64) -> Value {
     sync_trace_regions(panel);
-    store_active_tolerance(panel);
+    store_shared_tolerance(panel);
     let regions: Vec<_> =
         panel.points.iter().zip(&panel.trace_tolerances).map(|(at, tolerance)| json!({ "at": at, "tolerance": tolerance })).collect();
     json!({ "canvas": canvas, "regions": regions })
@@ -359,12 +351,12 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool) ->
             return true;
         }
         sync_trace_regions(&mut panel);
-        store_active_tolerance(&mut panel);
+        store_shared_tolerance(&mut panel);
         if !add || !panel.picked_both {
             panel.points.clear();
             panel.trace_tolerances.clear();
         }
-        let tolerance = if add && panel.picked_both { 20.0 } else { panel.tolerance };
+        let tolerance = panel.tolerance;
         panel.points.push(point);
         panel.trace_tolerances.push(tolerance);
         panel.tolerance = tolerance;
@@ -538,34 +530,36 @@ mod tests {
     }
 
     #[test]
-    fn trace_region_tolerances_follow_the_active_row_and_survive_removal() {
+    fn trace_region_shared_tolerance_survives_row_selection_and_removal() {
         let h = crate::scenario::Harness::new();
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
         panel.points = vec![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
         panel.picked_both = true;
         super::sync_trace_regions(&mut panel);
         panel.tolerance = 35.0;
-        super::store_active_tolerance(&mut panel);
+        super::store_shared_tolerance(&mut panel);
+        assert_eq!(panel.trace_tolerances, vec![35.0; 3]);
         super::activate_region(&mut panel, 0);
+        assert_eq!(panel.tolerance, 35.0);
         panel.tolerance = 7.0;
         super::activate_region(&mut panel, 1);
-        assert_eq!(panel.tolerance, 20.0);
-        assert_eq!(panel.trace_tolerances, vec![7.0, 20.0, 35.0]);
+        assert_eq!(panel.tolerance, 7.0);
+        assert_eq!(panel.trace_tolerances, vec![7.0; 3]);
         super::remove_region(&mut panel, 0);
         assert_eq!(panel.points, vec![[3.0, 4.0], [5.0, 6.0]]);
         assert_eq!(panel.trace_active, Some(0));
-        assert_eq!(panel.trace_tolerances, vec![20.0, 35.0]);
+        assert_eq!(panel.trace_tolerances, vec![7.0; 2]);
         super::remove_region(&mut panel, 0);
-        assert_eq!(panel.tolerance, 35.0);
+        assert_eq!(panel.tolerance, 7.0);
         super::remove_region(&mut panel, 0);
         assert!(panel.points.is_empty() && panel.trace_tolerances.is_empty());
         assert!(!panel.picked_both);
         assert_eq!(panel.trace_active, None);
-        assert_eq!(panel.tolerance, 20.0);
+        assert_eq!(panel.tolerance, 7.0);
     }
 
     #[test]
-    fn trace_region_command_carries_each_tolerance_without_legacy_global_fields() {
+    fn trace_region_command_carries_the_shared_tolerance_for_every_region() {
         let h = crate::scenario::Harness::new();
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
         panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
@@ -576,25 +570,29 @@ mod tests {
         assert_eq!(
             params,
             json!({"canvas":7,"regions":[
-                {"at":[1.0,2.0],"tolerance":8.0}, {"at":[3.0,4.0],"tolerance":40.0}
+                {"at":[1.0,2.0],"tolerance":40.0}, {"at":[3.0,4.0],"tolerance":40.0}
             ]})
         );
         assert!(params.get("at").is_none() && params.get("tolerance").is_none() && params.get("resolution").is_none());
     }
 
     #[test]
-    fn trace_region_row_switch_keeps_values_and_ignores_invalid_rows() {
+    fn trace_region_shared_tolerance_clamps_and_ignores_invalid_rows() {
         let h = crate::scenario::Harness::new();
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
         panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
         super::sync_trace_regions(&mut panel);
         panel.tolerance = f64::NAN;
-        super::store_active_tolerance(&mut panel);
+        super::store_shared_tolerance(&mut panel);
         assert_eq!(panel.tolerance, 20.0);
         super::activate_region(&mut panel, 0);
         panel.tolerance = -2.0;
         super::activate_region(&mut panel, 1);
-        assert_eq!(panel.trace_tolerances, vec![0.0, 20.0]);
+        assert_eq!(panel.trace_tolerances, vec![0.0; 2]);
+        panel.tolerance = 101.0;
+        super::store_shared_tolerance(&mut panel);
+        assert_eq!(panel.tolerance, 100.0);
+        assert_eq!(panel.trace_tolerances, vec![100.0; 2]);
         super::activate_region(&mut panel, usize::MAX);
         super::remove_region(&mut panel, usize::MAX);
         assert_eq!(panel.trace_active, Some(1));
@@ -602,8 +600,9 @@ mod tests {
     }
 
     #[test]
-    fn trace_region_clicks_preserve_independent_values_when_adding_and_reset_on_plain_click() {
+    fn trace_region_additions_inherit_the_shared_tolerance_and_plain_click_starts_over() {
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
         h.app.home.open = false;
         let id = canvas(&mut h);
         h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::trace(&h.app, id));
@@ -613,14 +612,23 @@ mod tests {
         let (vals, _) = h.app.session.doc.param_values();
         let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
         let first = proj.to_screen(plane.to_world(super::Vec2::new(c.center.x - 20.0, c.center.y))).unwrap();
-        let second = proj.to_screen(plane.to_world(super::Vec2::new(c.center.x + 20.0, c.center.y))).unwrap();
         assert!(super::click(&mut h.app, &proj, first, false));
         h.app.tree.canvas_panel.as_mut().unwrap().tolerance = 4.0;
-        assert!(super::click(&mut h.app, &proj, second, true));
-        let panel = h.app.tree.canvas_panel.as_ref().unwrap();
-        assert_eq!(panel.trace_tolerances, vec![4.0, 20.0]);
-        assert_eq!(panel.trace_active, Some(1));
+        for (i, [x, y]) in [[20.0, 0.0], [0.0, 10.0], [0.0, -10.0], [-10.0, 10.0]].into_iter().enumerate() {
+            let screen = proj.to_screen(plane.to_world(super::Vec2::new(c.center.x + x, c.center.y + y))).unwrap();
+            assert!(super::click(&mut h.app, &proj, screen, true));
+            let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+            assert_eq!(panel.points.len(), i + 2);
+            assert_eq!(panel.tolerance, 4.0);
+            assert_eq!(panel.trace_tolerances, vec![4.0; i + 2]);
+            assert_eq!(panel.trace_active, Some(i + 1));
+        }
         h.app.tree.canvas_panel.as_mut().unwrap().tolerance = 12.0;
+        h.frames(2);
+        let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+        assert_eq!(panel.trace_tolerances, vec![12.0; 5]);
+        assert!(h.widget("Tolerance").is_some());
+        assert!(h.widget("Tolerance — Region 5").is_none());
         assert!(super::click(&mut h.app, &proj, first, false));
         let panel = h.app.tree.canvas_panel.as_ref().unwrap();
         assert_eq!(panel.points.len(), 1);

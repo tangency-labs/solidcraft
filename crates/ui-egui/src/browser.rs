@@ -3025,9 +3025,9 @@ pub struct CanvasPanel {
     pub points: Vec<[f64; 2]>,
     /// Trace Region: how far a colour may differ from the clicked one (percent, 0 to 100).
     pub tolerance: f64,
-    /// Trace Region: one tolerance per picked point, kept only while the card is open.
+    /// Trace Region: transient command values, synchronised with the shared interactive tolerance.
     pub(crate) trace_tolerances: Vec<f64>,
-    /// Trace Region: the row whose tolerance the slider edits.
+    /// Trace Region: the highlighted row; selecting it does not change the shared tolerance.
     pub(crate) trace_active: Option<usize>,
     /// Undo depth when the panel opened.
     pub(crate) depth: usize,

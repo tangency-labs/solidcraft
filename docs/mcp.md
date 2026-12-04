@@ -1197,3 +1197,7 @@ Do not combine `regions` with `at` or the top-level `tolerance`. Existing single
 and point-list `at` calls keep their global tolerance and existing behaviour. The
 working resolution remains 512 pixels on the longest side. Programmatic calls do
 not open the Trace Region card.
+
+The interactive Trace Region card keeps its shared slider: edits apply to all
+selected regions, and additional picks inherit the current tolerance. Independent
+tolerances in this version are supplied programmatically through `regions`.

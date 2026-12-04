@@ -1,56 +1,47 @@
 {
   "en": {
-    "browser.trace_active_tolerance": "Tolerance — Region {number}",
     "browser.trace_region": "Region {number}",
     "browser.trace_remove": "Remove",
-    "browser.trace_tolerance_rows_hint": "Select a region row to adjust only its tolerance."
+    "browser.trace_tolerance_rows_hint": "Tolerance applies to all selected regions."
   },
   "ar": {
-    "browser.trace_active_tolerance": "التفاوت — المنطقة {number}",
     "browser.trace_region": "المنطقة {number}",
     "browser.trace_remove": "إزالة",
-    "browser.trace_tolerance_rows_hint": "اختر صف منطقة لضبط تفاوتها وحده."
+    "browser.trace_tolerance_rows_hint": "يُطبَّق التفاوت على جميع المناطق المحددة."
   },
   "de": {
-    "browser.trace_active_tolerance": "Toleranz — Bereich {number}",
     "browser.trace_region": "Bereich {number}",
     "browser.trace_remove": "Entfernen",
-    "browser.trace_tolerance_rows_hint": "Wählen Sie eine Bereichszeile, um nur deren Toleranz anzupassen."
+    "browser.trace_tolerance_rows_hint": "Die Toleranz gilt für alle ausgewählten Bereiche."
   },
   "fr": {
-    "browser.trace_active_tolerance": "Tolérance — Région {number}",
     "browser.trace_region": "Région {number}",
     "browser.trace_remove": "Retirer",
-    "browser.trace_tolerance_rows_hint": "Sélectionnez une ligne de région pour ajuster uniquement sa tolérance."
+    "browser.trace_tolerance_rows_hint": "La tolérance s’applique à toutes les régions sélectionnées."
   },
   "he": {
-    "browser.trace_active_tolerance": "סבולת — אזור {number}",
     "browser.trace_region": "אזור {number}",
     "browser.trace_remove": "הסרה",
-    "browser.trace_tolerance_rows_hint": "בחר שורת אזור כדי לכוון רק את הסבילות שלו."
+    "browser.trace_tolerance_rows_hint": "הסבולת חלה על כל האזורים שנבחרו."
   },
   "ja": {
-    "browser.trace_active_tolerance": "許容差 — 領域 {number}",
     "browser.trace_region": "領域 {number}",
     "browser.trace_remove": "削除",
-    "browser.trace_tolerance_rows_hint": "領域の行を選択すると、その領域の許容差だけを調整できます。"
+    "browser.trace_tolerance_rows_hint": "許容差は選択したすべての領域に適用されます。"
   },
   "ko": {
-    "browser.trace_active_tolerance": "허용 오차 — 영역 {number}",
     "browser.trace_region": "영역 {number}",
     "browser.trace_remove": "제거",
-    "browser.trace_tolerance_rows_hint": "영역 행을 선택하면 해당 영역의 허용 오차만 조정합니다."
+    "browser.trace_tolerance_rows_hint": "허용 오차는 선택한 모든 영역에 적용됩니다."
   },
   "vi": {
-    "browser.trace_active_tolerance": "Dung sai — Vùng {number}",
     "browser.trace_region": "Vùng {number}",
     "browser.trace_remove": "Loại bỏ",
-    "browser.trace_tolerance_rows_hint": "Chọn hàng vùng để chỉ điều chỉnh dung sai của vùng đó."
+    "browser.trace_tolerance_rows_hint": "Dung sai áp dụng cho tất cả các vùng đã chọn."
   },
   "zh": {
-    "browser.trace_active_tolerance": "容差 — 区域 {number}",
     "browser.trace_region": "区域 {number}",
     "browser.trace_remove": "移除",
-    "browser.trace_tolerance_rows_hint": "选择区域行，仅调整该区域的容差。"
+    "browser.trace_tolerance_rows_hint": "容差适用于所有选中的区域。"
   }
 }
