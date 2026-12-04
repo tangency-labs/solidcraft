@@ -141,6 +141,9 @@ impl HomeState {
 
     /// Put a design at the top of the recent list.
     pub fn add_recent(&mut self, path: &str) {
+        // Opened or saved just now, so reachable: the Mac App Store build keeps a bookmark to
+        // reopen it after a relaunch (#26091). A no-op in every other build.
+        solidcraft_bookmarks::remember(std::path::Path::new(path));
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_string());
         self.recent.truncate(MAX_RECENT);
@@ -161,6 +164,7 @@ impl HomeState {
     /// Drop a design from the recent list and remember that the user did so, so a host that
     /// rebuilds the list from its stored designs (the web build) does not add it back.
     pub fn forget(&mut self, path: &str) {
+        solidcraft_bookmarks::forget(std::path::Path::new(path));
         self.recent.retain(|p| p != path);
         self.opened_at.remove(path);
         self.thumbs.remove(path);

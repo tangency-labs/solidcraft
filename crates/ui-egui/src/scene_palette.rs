@@ -84,6 +84,19 @@ impl PaletteArena {
         self.generation
     }
 
+    /// Keep a drawn body's slots and motion when its name changes.
+    pub fn rename_body(&mut self, old: &str, new: &str) {
+        if let Some(slots) = self.bodies.remove(old) {
+            self.bodies.insert(new.to_owned(), slots);
+            for names in [&mut self.shared, &mut self.unmoved] {
+                names.remove(new);
+                if names.remove(old) {
+                    names.insert(new.to_owned());
+                }
+            }
+        }
+    }
+
     /// The slots of `name`, allocating them (and `face_count` face slots) the first time. A body
     /// that shared another key's slots until now ([`Self::shared`]) gets its own.
     pub fn body(&mut self, name: &str, face_count: usize) -> BodySlots {

@@ -2274,7 +2274,6 @@
   "dialog.new_sketch_hint": "Desenhe um novo esboço para este recurso: escolha um plano ou uma face plana. Concluir Esboço volta aqui, com o perfil escolhido quando o esboço tiver apenas um; com mais, você escolhe os que quiser.",
   "dialog.new_sketch_return": "Termine o esboço para voltar a {command}",
   "dialog.no_cut_body": "Nenhum corpo marcado para cortar: marque um, ou escolha outra operação",
-  "dialog.no_shown_body": "Nenhum corpo visível para alterar: mostre um ou escolha Novo corpo",
   "dialog.no_shown_body_show_one": "Nenhum corpo visível para mudar: mostre um",
   "dialog.pattern_sketch_not_object": "Escolha corpos ou recursos: um esboço não é nenhum dos dois. Repita suas curvas com o Padrão ou Espelhar do próprio esboço, ou extrude-o primeiro.",
   "dialog.places_cleared": "Escape limpou o que você havia selecionado. Pressione Escape novamente para fechar.",

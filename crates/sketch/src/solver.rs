@@ -408,21 +408,51 @@ impl State<'_> {
                     let delta = q - Vec2::new(hit.point[0], hit.point[1]);
                     return delta.len().copysign(Vec2::new(tangent.x, tangent.y).cross(delta));
                 }
+                if *control
+                    && let Some(hit) = solidcraft_kernel::curves::bspline_closest(
+                        &p,
+                        *degree,
+                        *periodic,
+                        nurbs.as_ref().map(|n| n.knots.as_slice()),
+                        nurbs.as_ref().map(|n| n.weights.as_slice()),
+                        q,
+                    )
+                {
+                    return hit.signed_dist;
+                }
                 self.segs(c)
             }
             Some(CurveKind::Conic { .. }) => self.segs(c),
             _ => Vec::new(),
         };
-        segs.iter()
-            .map(|seg| {
-                let t = seg.closest_param(q);
-                let delta = q - seg.point_at(t);
-                let d = delta.len();
-                (d, if seg.derivative(t).cross(delta) >= 0.0 { d } else { -d })
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, signed)| signed)
-            .unwrap_or_else(|| crate::curves::polyline_signed_dist(&self.poly(c), q))
+        if segs.is_empty() {
+            return crate::curves::polyline_signed_dist(&self.poly(c), q);
+        }
+        let mut order: Vec<(f64, usize)> =
+            segs.iter().enumerate().map(|(i, seg)| (solidcraft_kernel::curves::seg_ctrl_aabb_dist2(seg, q), i)).collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut best_d = f64::INFINITY;
+        let mut best_signed = f64::INFINITY;
+        let mut best_idx = usize::MAX;
+        for (lb2, idx) in order {
+            if best_d.is_finite() {
+                let tol = best_d + 1e-12 * (1.0 + best_d);
+                if lb2 > tol * tol {
+                    break;
+                }
+            }
+            let Some(seg) = segs.get(idx) else { continue };
+            let t = seg.closest_param(q);
+            let delta = q - seg.point_at(t);
+            let d = delta.len();
+            let signed = if seg.derivative(t).cross(delta) >= 0.0 { d } else { -d };
+            if d < best_d || (d == best_d && idx < best_idx) {
+                best_d = d;
+                best_signed = signed;
+                best_idx = idx;
+            }
+        }
+        if best_d.is_finite() { best_signed } else { crate::curves::polyline_signed_dist(&self.poly(c), q) }
     }
     /// The exact pieces of any curve with trial values, from its start: a circle from sketch +X
     /// and an ellipse from its major-axis end, both counter-clockwise, an ellipse as four exact
@@ -915,15 +945,26 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
         }
         Smooth { a, b } => {
             let Some((pa, pb)) = s.sk.smooth_ends(a, b) else {
-                out.extend([0.0, 0.0, 0.0]);
+                out.extend([0.0, 0.0]);
                 return;
             };
-            match (s.tangent_at(a, pa), s.tangent_at(b, pb)) {
-                (Some(u), Some(v)) => out.push(u.cross(v) * 10.0),
-                _ => out.push(0.0),
-            }
+            let (u, v) = (s.tangent_at(a, pa), s.tangent_at(b, pb));
+            // The curvature vectors of two curves tangent at their joint both lie across the
+            // tangent, so only their difference across it is asked for: their difference along
+            // it is zero once the tangent holds. Asked for as well, it is not quite zero (each
+            // curvature is measured with a finite step), so the three rows had no common zero,
+            // and a tightly curved pair stopped short of the acceptance and was refused as
+            // over-constrained. Neither curve has a tangent there when both end legs have no
+            // length: then there is no direction to measure across, and both components are
+            // asked for, so the curvatures still have to match.
             let k = s.curvature_at(a, pa) - s.curvature_at(b, pb);
-            out.extend([k.x * 100.0, k.y * 100.0]);
+            match u.or(v) {
+                Some(t) => {
+                    out.push(u.zip(v).map_or(0.0, |(u, v)| u.cross(v) * 10.0));
+                    out.push(k.dot(t.perp()) * 100.0);
+                }
+                None => out.extend([k.x * 100.0, k.y * 100.0]),
+            }
         }
         ArcLength { c, value } => out.push(s.arc_length(c) - value),
         LinearDiameter { p, l, value } => {
@@ -1367,6 +1408,54 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
     }
 }
 
+/// Analytic envelope-theorem residual and gradient `(var, derivative)` for a `PointOnCurve`
+/// constraint on a non-rational control B-spline, when the closest point is interior,
+/// non-degenerate, and unambiguous. Returns `None` at open endpoints, near branch ties, or for
+/// other curve types so callers fall back to central finite differences.
+fn point_on_bspline_gradient(s: &State<'_>, b: &Block<'_>) -> Option<(f64, Vec<(usize, f64)>)> {
+    let Block::User(_, ConstraintKind::PointOnCurve { p, c }) = b else { return None };
+    let CurveKind::Spline { pts, control: true, periodic, degree, nurbs, .. } = &s.sk.curves.get(*c)?.kind else {
+        return None;
+    };
+    let ctrl = s.spline_points(pts, false);
+    let hit = solidcraft_kernel::curves::bspline_closest(
+        &ctrl,
+        *degree,
+        *periodic,
+        nurbs.as_ref().map(|n| n.knots.as_slice()),
+        nurbs.as_ref().map(|n| n.weights.as_slice()),
+        s.p(*p),
+    )?;
+    if !hit.analytic_grad_ok {
+        return None;
+    }
+    let mut grad: Vec<(usize, f64)> = Vec::with_capacity(2 * (hit.degree + 2));
+    let mut add = |var: usize, val: f64| {
+        if val == 0.0 {
+            return;
+        }
+        if let Some((_, existing)) = grad.iter_mut().find(|(v, _)| *v == var) {
+            *existing += val;
+        } else {
+            grad.push((var, val));
+        }
+    };
+    if let Some(vx) = s.lay.pvar.get(*p).copied().flatten() {
+        add(vx, hit.normal.x);
+        add(vx + 1, hit.normal.y);
+    }
+    for r in 0..=hit.degree {
+        let &cp_local = hit.cp_indices.get(r)?;
+        let &pt_idx = pts.get(cp_local)?;
+        let &weight = hit.basis.get(r)?;
+        if let Some(vx) = s.lay.pvar.get(pt_idx).copied().flatten() {
+            add(vx, -weight * hit.normal.x);
+            add(vx + 1, -weight * hit.normal.y);
+        }
+    }
+    Some((hit.signed_dist, grad))
+}
+
 /// Residual vector and Jacobian (rows × all n vars) for the given blocks.
 fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f64], with_j: bool) -> (Vec<f64>, Option<Mat>, Vec<usize>) {
     #[cfg(feature = "solver-profiling")]
@@ -1395,6 +1484,15 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
     let mut plus = Vec::new();
     let mut minus = Vec::new();
     for (b, vars) in blocks {
+        if let Some((_, grad)) = point_on_bspline_gradient(&State { sk, lay, x }, b) {
+            for (v, d) in grad {
+                if vars.contains(&v) {
+                    j.set(row, v, d);
+                }
+            }
+            row += 1;
+            continue;
+        }
         plus.clear();
         block_residuals(&State { sk, lay, x }, b, &mut plus);
         let rows = plus.len();
@@ -1446,6 +1544,15 @@ fn local_system(
     let mut plus = Vec::new();
     let mut minus = Vec::new();
     for (b, vars) in blocks {
+        if let Some((_, grad)) = point_on_bspline_gradient(&State { sk, lay, x }, b) {
+            for (v, d) in grad {
+                if let Some(c) = col.get(v).copied().filter(|c| *c < ncols) {
+                    j.set(row, c, d);
+                }
+            }
+            row += 1;
+            continue;
+        }
         plus.clear();
         block_residuals(&State { sk, lay, x }, b, &mut plus);
         let rows = plus.len();
@@ -1532,36 +1639,50 @@ impl SparseSystem {
         let mut row = 0;
         let mut whole = true;
         for ((b, _), cols) in blocks.iter().zip(&self.blocks) {
-            plus.clear();
-            block_residuals(&State { sk, lay, x }, b, &mut plus);
-            let rows = plus.len();
             let m = cols.vars.len();
-            self.jac.clear();
-            self.jac.resize(rows * m, 0.0);
-            for (i, &(v, _)) in cols.vars.iter().enumerate() {
-                let Some(x0) = x.get(v).copied() else { continue };
-                let opening = distance_opening_slope(&State { sk, lay, x }, b, v);
-                let h = direction_difference_step(&State { sk, lay, x }, b, v, x0);
-                if let Some(xv) = x.get_mut(v) {
-                    *xv = x0 + h;
-                }
-                plus.clear();
-                block_residuals(&State { sk, lay, x }, b, &mut plus);
-                if let Some(xv) = x.get_mut(v) {
-                    *xv = x0 - h;
-                }
-                minus.clear();
-                block_residuals(&State { sk, lay, x }, b, &mut minus);
-                if let Some(xv) = x.get_mut(v) {
-                    *xv = x0;
-                }
-                for k in 0..rows {
-                    let d = (plus.get(k).copied().unwrap_or(0.0) - minus.get(k).copied().unwrap_or(0.0)) / (2.0 * h);
-                    if let Some(slot) = self.jac.get_mut(k * m + i) {
-                        *slot = if k == 0 { opening.unwrap_or(d) } else { d };
+            let rows = if let Some((_, grad)) = point_on_bspline_gradient(&State { sk, lay, x }, b) {
+                self.jac.clear();
+                self.jac.resize(m, 0.0);
+                for (gv, d) in grad {
+                    if let Some(i) = cols.vars.iter().position(|&(v, _)| v == gv)
+                        && let Some(slot) = self.jac.get_mut(i)
+                    {
+                        *slot = d;
                     }
                 }
-            }
+                1
+            } else {
+                plus.clear();
+                block_residuals(&State { sk, lay, x }, b, &mut plus);
+                let rows = plus.len();
+                self.jac.clear();
+                self.jac.resize(rows * m, 0.0);
+                for (i, &(v, _)) in cols.vars.iter().enumerate() {
+                    let Some(x0) = x.get(v).copied() else { continue };
+                    let opening = distance_opening_slope(&State { sk, lay, x }, b, v);
+                    let h = direction_difference_step(&State { sk, lay, x }, b, v, x0);
+                    if let Some(xv) = x.get_mut(v) {
+                        *xv = x0 + h;
+                    }
+                    plus.clear();
+                    block_residuals(&State { sk, lay, x }, b, &mut plus);
+                    if let Some(xv) = x.get_mut(v) {
+                        *xv = x0 - h;
+                    }
+                    minus.clear();
+                    block_residuals(&State { sk, lay, x }, b, &mut minus);
+                    if let Some(xv) = x.get_mut(v) {
+                        *xv = x0;
+                    }
+                    for k in 0..rows {
+                        let d = (plus.get(k).copied().unwrap_or(0.0) - minus.get(k).copied().unwrap_or(0.0)) / (2.0 * h);
+                        if let Some(slot) = self.jac.get_mut(k * m + i) {
+                            *slot = if k == 0 { opening.unwrap_or(d) } else { d };
+                        }
+                    }
+                }
+                rows
+            };
             for k in 0..rows {
                 let ri = r.get(row + k).copied().unwrap_or(0.0);
                 let Some(jrow) = self.jac.get(k * m..(k + 1) * m) else { continue };
@@ -2311,6 +2432,15 @@ fn pinned(
 /// `gram` (their AᵀA: [a00, a01, a11]), with the same differences as [`local_system`]; returns
 /// the block's largest residual.
 fn accumulate(sk: &Sketch, lay: &Layout, b: &Block, unit: &[usize], x: &mut [f64], gram: &mut [f64; 3]) -> f64 {
+    if let Some((res, grad)) = point_on_bspline_gradient(&State { sk, lay, x }, b) {
+        let at = |v: usize| grad.iter().find(|(gv, _)| *gv == v).map_or(0.0, |(_, d)| *d);
+        let a = unit.first().copied().map_or(0.0, at);
+        let b_val = unit.get(1).copied().map_or(0.0, at);
+        gram[0] += a * a;
+        gram[1] += a * b_val;
+        gram[2] += b_val * b_val;
+        return res.abs();
+    }
     let mut r = Vec::new();
     block_residuals(&State { sk, lay, x }, b, &mut r);
     let mut d = [Vec::new(), Vec::new()];
