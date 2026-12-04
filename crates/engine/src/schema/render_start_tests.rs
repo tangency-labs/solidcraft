@@ -57,6 +57,7 @@ fn schemas_and_the_key_check_agree() {
             "denoise_diagnostics",
             "denoise_settings",
             "environment",
+            "experimental_executor",
             "finishing",
             "integrator",
             "led_samples",

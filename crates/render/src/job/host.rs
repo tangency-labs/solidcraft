@@ -1147,6 +1147,16 @@ fn validate_denoise_mask(bytes: &Vec<u8>, request: &ImageRequest, scale: u32, re
     Ok(())
 }
 
+// Keep the same bounded checkpoint accounting for sparse or dense producer
+// schedules. No skipping is accepted unless an executor declared exact passes.
+fn checkpoint_slots(target: u32, sparse: Option<[u32; 2]>) -> Result<u32> {
+    match sparse {
+        None => Ok(target.saturating_sub(1).min(2)),
+        Some([a, b]) if a > 0 && a < target && (b == 0 || (b > a && b < target)) => Ok(1 + u32::from(b != 0)),
+        Some(_) => Err(JobError::new(ErrorCode::InvalidRequest, "invalid sparse checkpoint schedule")),
+    }
+}
+
 struct Running {
     source_master: Option<Arc<RenderFrame>>,
     task: Option<WorkTask>,
@@ -1156,6 +1166,7 @@ struct Running {
     next_preview_sequence: u32,
     next_checkpoint_pass: u32,
     checkpoint_target: u32,
+    sparse_checkpoint_passes: Option<[u32; 2]>,
     checkpoints: Option<Arc<CheckpointCredits>>,
     // Must remain last: see WorkRelease.
     _work_release: WorkRelease,
@@ -1361,8 +1372,13 @@ impl Running {
         } else {
             0
         };
+        let sparse_checkpoint_passes = if work.regrade.is_none() {
+            work.executor.as_ref().and_then(|executor| executor.sparse_preview_passes(options))
+        } else {
+            None
+        };
         let checkpoints = (|| {
-            let slots = checkpoint_target.saturating_sub(1).min(2);
+            let slots = checkpoint_slots(checkpoint_target, sparse_checkpoint_passes)?;
             if slots == 0 {
                 return Ok(None);
             }
@@ -1421,6 +1437,7 @@ impl Running {
                 next_preview_sequence: 1,
                 next_checkpoint_pass: 1,
                 checkpoint_target,
+                sparse_checkpoint_passes,
                 checkpoints,
                 _work_release: work._work_release,
             }),
@@ -1561,7 +1578,11 @@ impl Running {
         if let Some(samples_per_pixel) = preview_samples {
             let target_samples = self.checkpoint_target;
             let frame_sequence = self.next_preview_sequence;
-            let expected = Some(self.next_checkpoint_pass);
+            let expected = if let Some(passes) = self.sparse_checkpoint_passes {
+                passes.get((frame_sequence - 1) as usize).copied().filter(|pass| *pass != 0)
+            } else {
+                Some(self.next_checkpoint_pass)
+            };
             if expected != Some(samples_per_pixel) || samples_per_pixel >= target_samples || self.task.is_none() {
                 return Err(JobError::new(ErrorCode::Internal, "invalid progressive checkpoint sequence"));
             }
@@ -2057,7 +2078,7 @@ impl ImageHost {
                 if !(1..=options.preview_target()?).contains(&samples) {
                     return Err(JobError::new(ErrorCode::InvalidRequest, "executor preview target exceeds captured sampling passes"));
                 }
-                let slots = samples.saturating_sub(1).min(2);
+                let slots = checkpoint_slots(samples, executor.sparse_preview_passes(options))?;
                 if slots != 0 {
                     let previews = admission
                         .encoded_limit

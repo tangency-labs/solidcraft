@@ -172,20 +172,7 @@ pub(super) fn perform_job(app: &mut SolveApp, id: &str) -> Result<(), String> {
             }
             _ => super::image_params(app)?,
         };
-        let pending = PendingFinal {
-            action: id.into(),
-            params,
-            document: std::sync::Arc::downgrade(&app.session.doc),
-            revision: app.session.revision,
-            model: std::sync::Arc::downgrade(&app.session.model.state()),
-            moves: app.session.pending_moves.clone(),
-            shot: app.render_workspace.view.name.clone(),
-            visual: final_visual(app),
-        };
-        if super::live::defer_final(app, pending.clone()) {
-            return Ok(());
-        }
-        return submit_deferred(app, pending);
+        return submit_final(app, id, params);
     }
     match id {
         "render.preflight" => {
@@ -237,6 +224,28 @@ pub(super) fn perform_job(app: &mut SolveApp, id: &str) -> Result<(), String> {
         _ => return Err(tr!("render.error_job_action").into()),
     }
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn submit_explicit_final(app: &mut SolveApp, params: serde_json::Value) -> Result<(), String> {
+    if !super::prepare::enabled(app) || busy(app) {
+        return Err(tr!(app, "render.ribbon_job_active").into());
+    }
+    submit_final(app, "render.start", params)
+}
+
+fn submit_final(app: &mut SolveApp, action: &str, params: serde_json::Value) -> Result<(), String> {
+    let pending = PendingFinal {
+        action: action.into(), params,
+        document: std::sync::Arc::downgrade(&app.session.doc),
+        revision: app.session.revision,
+        model: std::sync::Arc::downgrade(&app.session.model.state()),
+        moves: app.session.pending_moves.clone(),
+        shot: app.render_workspace.view.name.clone(),
+        visual: final_visual(app),
+    };
+    if super::live::defer_final(app, pending.clone()) { return Ok(()); }
+    submit_deferred(app, pending)
 }
 
 #[derive(Clone)]
