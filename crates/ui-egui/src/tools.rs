@@ -1900,7 +1900,8 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         && let Some(sp) = to(*hp)
     {
         if !is_constraint_pick_tool(t) && pointer_ring_shown(t, sp) {
-            painter.circle_stroke(sp, if snap.is_some() { 6.0 } else { 3.0 }, stroke);
+            let cursor_stroke = if crate::sketch_tools::reference_snap_at(*hp) { Stroke::new(stroke.width, tk.sketch_projected) } else { stroke };
+            painter.circle_stroke(sp, if snap.is_some() { 6.0 } else { 3.0 }, cursor_stroke);
         }
         if snap.as_deref() == Some("Midpoint") && t.kind == Kind::HorizontalVertical {
             painter.circle_stroke(sp, 8.0, Stroke::new(2.0, tk.accent));

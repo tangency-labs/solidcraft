@@ -1542,8 +1542,9 @@ pub(crate) enum WorkItem<'a> {
 /// is: the view draws such bodies and sketches faded ([`faded_colour`]) and the Browser dims
 /// their rows. With a placement active, bodies and placements outside that placement are. What
 /// you work on always stays lit: the sketch being edited, and the body whose face it sits on,
-/// even when that body belongs to another component. Sketches fade only with the
-/// `fade_other_component_sketches` preference (on by default).
+/// even when that body belongs to another component. While editing a sketch, the other sketches
+/// in the working component fade so the geometry being edited stands out. Sketches outside the
+/// working component follow the `fade_other_component_sketches` preference (on by default).
 pub(crate) fn outside_work(app: &SolveApp, item: WorkItem) -> bool {
     let s = &app.session;
     let outside_component = |component: u64| s.active_component != 0 && !s.doc.component_within(component, s.active_component);
@@ -1559,9 +1560,13 @@ pub(crate) fn outside_work(app: &SolveApp, item: WorkItem) -> bool {
             outside && !edited_sketch_host(app, b)
         }
         WorkItem::Sketch(sid) => {
-            app.preferences.fade_other_component_sketches
-                && crate::sketch_view::active_sketch(app) != Some(sid)
-                && s.doc.feature(sid).is_some_and(|f| outside_component(f.component))
+            let active = crate::sketch_view::active_sketch(app);
+            active != Some(sid)
+                && if s.doc.feature(sid).is_some_and(|f| outside_component(f.component)) {
+                    app.preferences.fade_other_component_sketches
+                } else {
+                    active.is_some()
+                }
         }
     }
 }
@@ -10091,6 +10096,7 @@ pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Opt
 /// points within a few pixels and otherwise to a fine grid. Returns the snapped point and the
 /// id of the sketch point it snapped to.
 pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, Option<String>)> {
+    crate::sketch_tools::clear_reference_snap();
     let sid = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(sid)?;
@@ -13113,11 +13119,17 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         return;
     }
     let previewed = crate::dim_view::previewed_sketch(app);
-    let col = Tokens::get().hover_profile_edge;
+    let t = Tokens::get();
     let st = crate::open_meshing::shown_world(app);
     let hover = app.viewport.hover.as_ref().filter(|h| {
         !matches!(h, Hit::SketchCurve { sketch, .. } | Hit::SketchMidpoint { sketch, .. } | Hit::SketchPoint { sketch, .. } if previewed == Some(*sketch))
     });
+    // Geometry from another sketch is a reference while drawing in this one. Its hover marks
+    // the source in the projected-reference colour without creating a projection.
+    let external = crate::sketch_view::active_sketch(app).is_some_and(|active| {
+        matches!(hover, Some(Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::SketchMidpoint { sketch, .. } | Hit::SketchPoint3d { sketch, .. } | Hit::PlacedSketchPoint { sketch, .. }) if *sketch != active)
+    });
+    let col = if external { t.sketch_projected } else { t.hover_profile_edge };
     match hover {
         Some(Hit::SketchPoint3d { at, .. } | Hit::PlacedSketchPoint { at, .. }) => {
             if let Some(p) = proj.to_screen(*at) {

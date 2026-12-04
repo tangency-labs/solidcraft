@@ -663,13 +663,28 @@ enum SnapTarget {
 #[derive(Clone, Debug)]
 struct SnapState {
     at: Vec2,
+    reference: bool,
     labels: Vec<&'static str>,
     targets: Vec<SnapTarget>,
 }
 
+/// Clear the source cue before a new drawing-point query, including a direct own-point hit.
+pub(crate) fn clear_reference_snap() {
+    SNAP.with(|snap| {
+        if let Some(snap) = snap.borrow_mut().as_mut() {
+            snap.reference = false;
+        }
+    });
+}
+
+/// The actual drawing snap at `at` came from a point woken on another sketch.
+pub(crate) fn reference_snap_at(at: Vec2) -> bool {
+    SNAP.with(|snap| snap.borrow().as_ref().is_some_and(|snap| snap.reference && snap.at == at))
+}
+
 impl SnapState {
     fn new(at: Vec2) -> Self {
-        Self { at, labels: Vec::new(), targets: Vec::new() }
+        Self { at, reference: false, labels: Vec::new(), targets: Vec::new() }
     }
 
     fn push_label(&mut self, label: &'static str) {
@@ -847,6 +862,7 @@ pub fn refine_snap(
 
     // 1. Locked positional snaps: model/sketch vertices, curve crossings, midpoints, recent tracking
     // crossings, off-circle tangent points, and circle centers/rims.
+    let mut reference_point = false;
     let mut locked: Option<(Vec2, &'static str, Option<String>, Vec<SnapTarget>, Option<crate::inference::Inference>)> = None;
     for h in pick(app, proj, a) {
         if let Hit::Vertex { point, body } = h {
@@ -860,6 +876,8 @@ pub fn refine_snap(
                 Some(SnapKind::Vertex) | None => ("Pt", vertex),
             };
             let local = plane.to_local(point);
+            reference_point = matches!(app.viewport.woken.item.as_ref(), Some(solidcraft_engine::Sel::ExternalSketchCurve { sketch, .. }) if Some(*sketch) != active_sketch(app))
+                && crate::snap_wake::woken_at(app, point).is_some();
             locked = Some((local, label, arg, vec![SnapTarget::Point(local)], None));
             break;
         }
@@ -952,6 +970,7 @@ pub fn refine_snap(
     }
     if let Some((p, label, arg, lock_targets, inf)) = locked {
         let mut state = SnapState::new(p);
+        state.reference = reference_point && !arc_locked;
         state.push_label(label);
         for t in lock_targets {
             match t {
@@ -3406,7 +3425,13 @@ fn snap_hint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             }
             SnapTarget::Point(pt) => {
                 if let Some(pt_sp) = proj.to_screen(ss.plane.to_world(*pt)) {
-                    crate::tools::highlight_point(painter, pt_sp);
+                    if snap.reference && *pt == snap.at {
+                        let t = solidcraft_theme::Tokens::view();
+                        painter.circle_filled(pt_sp, 4.0, t.sketch_projected);
+                        painter.circle_stroke(pt_sp, 6.0, Stroke::new(2.0, t.sketch_projected));
+                    } else {
+                        crate::tools::highlight_point(painter, pt_sp);
+                    }
                 }
             }
             SnapTarget::Curve(_) => {}
