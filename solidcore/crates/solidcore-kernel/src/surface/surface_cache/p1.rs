@@ -1807,7 +1807,10 @@ const POLAR_MEMO_BOXES: usize = 1 << 16;
 type PolarMemoKey = ([u64; 4], Option<[u64; 14]>);
 
 /// The polar boxes kept under one set of kernel inputs.
-type PolarMemoBoxes = Vec<(LazyPolarInputs, std::collections::BTreeMap<PolarMemoKey, PolarBox>)>;
+type PolarMemoBoxes = Vec<(
+    LazyPolarInputs,
+    std::collections::BTreeMap<PolarMemoKey, PolarBox>,
+)>;
 
 /// Not upstream: the polar boxes of a surface's value ([`SurfaceCache`]'s
 /// `compute_polar_box`, `CalculateBoundingBox` asked for the polar box alone), by the
