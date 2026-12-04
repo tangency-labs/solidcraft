@@ -5,7 +5,10 @@
 //! Standard `ext_surface_rebuild` subtracts each neighbour face from its extended surface
 //! (`manifold_xor(extended, face)`), which punches a hole out of any shrinking neighbour so
 //! adjacent extended faces leak through it and the overhanging flare on the base is never
-//! trimmed away. Merging each neighbour's full extended surface with its original face
+//! trimmed away. [`has_shrinking_neighbour`] detects that geometric condition upfront (an exact
+//! 3-plane corner of three planar neighbours lying strictly inside a shared side edge incident to
+//! the feature loop), so [`remove`] is selected directly from the geometry instead of falling back
+//! after patch failure. Merging each neighbour's full extended surface with its original face
 //! (`piecewise_merge`), merging the neighbours together, peeling faces with lamina edges off the
 //! untouched outer rim, and stitching the surviving neighbour shell back onto the untouched base
 //! handles both growing and shrinking neighbours in one pass without splitting untouched base
@@ -21,6 +24,7 @@ use crate::geom::tol::{self, SmallTopoType};
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::brep_volume_default;
+use crate::math::{Point3, Vec3};
 use crate::query::api_queries::brep_is_manifold_solid;
 use crate::surface::extend::Continuity;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
@@ -29,25 +33,154 @@ use crate::surface::side::BoxSide;
 use crate::surface::surface::Surface;
 use crate::topology::brep::validation::assert_valid;
 use crate::topology::edgeuse::p1::edge_is_lamina;
-use crate::topology::{edge, Brep, EdgeId, FaceId};
-use std::collections::BTreeSet;
+use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Try to remove `feature` from `base` (which must be in its pre-partition state) by rebuilding
-/// the faces bordering its single `ExtendSurface` loop from their extended surfaces and trimming
-/// both growing and shrinking neighbours together.
+/// Decide from the pre-partition geometry whether `feature` is a single-loop `ExtendSurface`
+/// feature whose removal must shrink at least one planar neighbour face.
+///
+/// A planar neighbour `p3` must shrink when two planar neighbours `(p1, p3)` share a side edge
+/// `e_side` incident to a vertex of `feature`'s loop and a third planar neighbour `p2` meets them
+/// at an exact 3-plane corner `C = plane(p1) ∩ plane(p2) ∩ plane(p3)` lying strictly in the
+/// interior of `e_side` (away from both endpoints by more than tolerance). Every neighbour must
+/// also border the feature on its outer loop and have a supported planar or ruled conical surface.
+pub(super) fn has_shrinking_neighbour(k: &Kernel, base: &Brep, feature: &Feature) -> Result<bool> {
+    let [the_loop] = feature.loops.as_slice() else {
+        return Ok(false);
+    };
+    if the_loop.base_rb_type != RebuildBrepType::ExtendSurface
+        || feature.faces.is_empty()
+        || the_loop.base_edges.is_empty()
+    {
+        return Ok(false);
+    }
+
+    let feature_set: BTreeSet<FaceId> = feature.faces.iter().copied().collect();
+    let loop_set: BTreeSet<EdgeId> = the_loop.base_edges.iter().copied().collect();
+    let mut neighbours: Vec<FaceId> = Vec::new();
+    let mut loop_verts: BTreeSet<VertexId> = BTreeSet::new();
+    for &e in &the_loop.base_edges {
+        for f in edge::faces(base, e, None)? {
+            if !feature_set.contains(&f) && !neighbours.contains(&f) {
+                neighbours.push(f);
+            }
+        }
+        let (va, vb) = edge::start_end_vertices(base, e)?;
+        if let Some(v) = va {
+            loop_verts.insert(v);
+        }
+        if let Some(v) = vb {
+            loop_verts.insert(v);
+        }
+    }
+    if neighbours.len() < 3 {
+        return Ok(false);
+    }
+
+    let mut planar: Vec<(FaceId, Vec3, f64)> = Vec::new();
+    for &n in &neighbours {
+        let outer = face_edges(base, n, true)?;
+        if !the_loop.base_edges.iter().any(|e| outer.contains(e)) {
+            return Ok(false);
+        }
+        let Some(surface) = base.face(n)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        if extension_sides(k, surface)?.is_none() {
+            return Ok(false);
+        }
+        if let Some(AnalyticSupport::Plane { placement, .. }) = AnalyticSupport::of(surface) {
+            let normal = placement.z_axis();
+            let offset = normal.dot(placement.origin());
+            if normal.x.is_finite()
+                && normal.y.is_finite()
+                && normal.z.is_finite()
+                && offset.is_finite()
+            {
+                planar.push((n, normal, offset));
+            }
+        }
+    }
+    if planar.len() < 3 {
+        return Ok(false);
+    }
+
+    let tol = tol::brep_zone_tol_3d(k, base, SmallTopoType::default());
+    let margin = tol.max(1e-5);
+    let planar_set: BTreeSet<FaceId> = planar.iter().map(|&(f, _, _)| f).collect();
+
+    for &(p1, n1, d1) in &planar {
+        for e_side in face_edges(base, p1, false)? {
+            if loop_set.contains(&e_side) {
+                continue;
+            }
+            let (Some(va), Some(vb)) = edge::start_end_vertices(base, e_side)? else {
+                continue;
+            };
+            if !loop_verts.contains(&va) && !loop_verts.contains(&vb) {
+                continue;
+            }
+            let ef = edge::faces(base, e_side, None)?;
+            let Some(&p3) = ef.iter().find(|&&f| f != p1 && planar_set.contains(&f)) else {
+                continue;
+            };
+            let Some(&(_, n3, d3)) = planar.iter().find(|&&(f, _, _)| f == p3) else {
+                continue;
+            };
+            let pa = base.vertex(va)?.point;
+            let pb = base.vertex(vb)?.point;
+            let seg = pb - pa;
+            let len = seg.length();
+            if !len.is_finite() || len <= 2.0 * margin {
+                continue;
+            }
+            for &(p2, n2, d2) in &planar {
+                if p2 == p1 || p2 == p3 {
+                    continue;
+                }
+                let n2xn3 = n2.cross(n3);
+                let det = n1.dot(n2xn3);
+                if !det.is_finite() || det.abs() <= 1e-6 {
+                    continue;
+                }
+                let c_vec = (n2xn3 * d1 + n3.cross(n1) * d2 + n1.cross(n2) * d3) / det;
+                let c = Point3::new(c_vec.x, c_vec.y, c_vec.z);
+                if !c.x.is_finite() || !c.y.is_finite() || !c.z.is_finite() {
+                    continue;
+                }
+                let rel = c - pa;
+                let line_dist = rel.cross(seg).length() / len;
+                let s = rel.dot(seg) / len;
+                if line_dist <= margin && s > margin && (len - s) > margin {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Remove `feature` from `base` (in its pre-partition state) by rebuilding the faces bordering its
+/// single `ExtendSurface` loop from their extended surfaces and trimming both growing and shrinking
+/// neighbours together.
+///
+/// When `pending` features follow in the same batch, every pending feature must lie wholly on
+/// untouched `keep_faces` (disjoint from `feature` and its rebuilt neighbours); its face and
+/// loop-edge IDs are translated into the rebuilt base before `*base` is replaced.
 ///
 /// Returns `Ok(true)` and replaces `*base` only when the rebuilt body is a valid, positive-volume
-/// closed manifold solid; returns `Ok(false)` (leaving `base` unchanged) otherwise.
-pub(super) fn try_remove(
+/// closed manifold solid (and all pending features translate cleanly); returns `Ok(false)` leaving
+/// `base` and `pending` unchanged otherwise.
+pub(super) fn remove(
     k: &mut Kernel,
     base: &mut Brep,
-    feature_faces: &[FaceId],
     feature: &mut Feature,
+    pending: &mut [Feature],
 ) -> Result<bool> {
     let [the_loop] = feature.loops.as_slice() else {
         return Ok(false);
     };
-    if the_loop.base_rb_type != RebuildBrepType::ExtendSurface || feature_faces.is_empty() {
+    if the_loop.base_rb_type != RebuildBrepType::ExtendSurface || feature.faces.is_empty() {
         return Ok(false);
     }
 
@@ -56,7 +189,7 @@ pub(super) fn try_remove(
         return Ok(false);
     }
 
-    let feature_set: BTreeSet<FaceId> = feature_faces.iter().copied().collect();
+    let feature_set: BTreeSet<FaceId> = feature.faces.iter().copied().collect();
     let mut neighbours: Vec<FaceId> = Vec::new();
     for &e in &loop_edges {
         for f in edge::faces(base, e, None)? {
@@ -69,8 +202,7 @@ pub(super) fn try_remove(
         return Ok(false);
     }
 
-    // Only apply when every neighbour meets the feature loop on its outer loop (an inner-loop
-    // hole is already handled by standard `ext_surface_rebuild`).
+    // Only apply when every neighbour meets the feature loop on its outer loop.
     for &n in &neighbours {
         let outer = face_edges(base, n, true)?;
         if !loop_edges.iter().any(|e| outer.contains(e)) {
@@ -88,6 +220,35 @@ pub(super) fn try_remove(
     if keep_faces.is_empty() {
         return Ok(false);
     }
+    let keep_set: BTreeSet<FaceId> = keep_faces.iter().copied().collect();
+
+    // Pending features in the same batch must be wholly disjoint from the removed feature and its
+    // rebuilt neighbours so their references can be translated cleanly via `keep_faces`.
+    let mut pending_edge_keys: Vec<Vec<Vec<(FaceId, Point3, Point3)>>> = Vec::new();
+    for pf in pending.iter() {
+        if pf.faces.iter().any(|f| !keep_set.contains(f)) {
+            return Ok(false);
+        }
+        let mut loop_keys = Vec::new();
+        for l in &pf.loops {
+            let mut edge_keys = Vec::new();
+            for &e in &l.base_edges {
+                let ef = edge::faces(base, e, None)?;
+                let Some(&host_face) = ef.iter().find(|f| keep_set.contains(f)) else {
+                    return Ok(false);
+                };
+                if ef.iter().any(|f| !keep_set.contains(f)) {
+                    return Ok(false);
+                }
+                let (Some(va), Some(vb)) = edge::start_end_vertices(base, e)? else {
+                    return Ok(false);
+                };
+                edge_keys.push((host_face, base.vertex(va)?.point, base.vertex(vb)?.point));
+            }
+            loop_keys.push(edge_keys);
+        }
+        pending_edge_keys.push(loop_keys);
+    }
 
     // Outer rim edges: edges between `keep_faces` and `neighbours`. These never change and anchor
     // the rebuilt neighbour shell back onto the untouched part of the base.
@@ -95,9 +256,7 @@ pub(super) fn try_remove(
     for &n in &neighbours {
         for e in face_edges(base, n, false)? {
             let ef = edge::faces(base, e, None)?;
-            let touches_keep = ef
-                .iter()
-                .any(|f| !feature_set.contains(f) && !neighbour_set.contains(f));
+            let touches_keep = ef.iter().any(|f| keep_set.contains(f));
             if touches_keep && !rim_edges.contains(&e) {
                 rim_edges.push(e);
             }
@@ -114,12 +273,6 @@ pub(super) fn try_remove(
 
     // 1. Build each neighbour's extended surface carrying all of the neighbour's copyable
     //    attributes, then merge all neighbour sheets together in one `piecewise_merge`.
-    //    - Planar neighbours extend on all four sides and are partitioned into their original face
-    //      plus its disjoint exterior (`manifold_xor(extended, original)`) so every outer rim edge
-    //      is imprinted without touching `keep_faces`.
-    //    - Ruled curved neighbours (such as a cylindrical root round mitred against the removed
-    //      round) extend only along their linear ruling direction so their curved rails stay exact
-    //      and unsplit; non-ruled curved neighbours decline cleanly.
     let mut temp_patch = new_brep(k)?;
     crate::topology::brep::p2::set_tolerance(k, &mut temp_patch, tol, true, true)?;
     for &n in &neighbours {
@@ -157,8 +310,10 @@ pub(super) fn try_remove(
         if split_original {
             let mut remove_brep = new_brep(k)?;
             crate::topology::brep::p2::set_tolerance(k, &mut remove_brep, tol, true, true)?;
-            if copy_faces_carrying(k, base, &[n], &mut remove_brep, true).is_err() {
-                return Ok(false);
+            match copy_faces_carrying(k, base, &[n], &mut remove_brep, true) {
+                Ok((_, true)) => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok((_, false)) | Err(_) => return Ok(false),
             }
             let mut ext_ring = match manifold_xor(k, ext_face_brep, remove_brep) {
                 Ok(b) => b,
@@ -166,16 +321,22 @@ pub(super) fn try_remove(
                 Err(_) => return Ok(false),
             };
             let ring_faces = bp1::faces(&ext_ring, None)?;
-            if copy_faces_carrying(k, &mut ext_ring, &ring_faces, &mut temp_patch, true).is_err() {
-                return Ok(false);
+            match copy_faces_carrying(k, &mut ext_ring, &ring_faces, &mut temp_patch, true) {
+                Ok((_, true)) => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok((_, false)) | Err(_) => return Ok(false),
             }
-            if copy_faces_carrying(k, base, &[n], &mut temp_patch, true).is_err() {
-                return Ok(false);
+            match copy_faces_carrying(k, base, &[n], &mut temp_patch, true) {
+                Ok((_, true)) => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok((_, false)) | Err(_) => return Ok(false),
             }
-        } else if copy_faces_carrying(k, &mut ext_face_brep, &[new_face], &mut temp_patch, true)
-            .is_err()
-        {
-            return Ok(false);
+        } else {
+            match copy_faces_carrying(k, &mut ext_face_brep, &[new_face], &mut temp_patch, true) {
+                Ok((_, true)) => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok((_, false)) | Err(_) => return Ok(false),
+            }
         }
     }
 
@@ -187,14 +348,21 @@ pub(super) fn try_remove(
         }
         return Ok(false);
     }
-    let _ = stitch_and_orient(k, &mut merged_neighbours);
+    // Stitch coincident edges on the merged (not yet peeled, potentially non-manifold) neighbour
+    // sheets; orientation runs on the closed manifold `candidate` below after peeling.
+    if let Err(e) =
+        crate::topology::brep::p4::stitch_faces(k, &mut merged_neighbours, tol, None, false)
+    {
+        if e.is_unported_or_cancelled() {
+            return Err(e);
+        }
+        return Ok(false);
+    }
     merged_neighbours.refresh_cached_topology();
 
     // 2. Drop extension pieces that neither border the feature loop nor belong to any original
-    //    neighbour face (for example, an extended base plane capping the interior footprint of a
-    //    gusset), then iteratively peel faces that carry a lamina edge not lying on the untouched
-    //    outer rim. Pass 1 removes the outer extension sheets; subsequent passes remove any
-    //    shrinking overhanging flares whose feature-loop edges are now exposed as lamina edges.
+    //    neighbour face, then iteratively peel faces that carry a lamina edge not lying on the
+    //    untouched outer rim.
     merged_neighbours.set_editing_enabled(true);
     {
         let mut extraneous = Vec::new();
@@ -209,25 +377,23 @@ pub(super) fn try_remove(
             if touches_loop {
                 continue;
             }
-            let in_original =
+            let pts =
                 match crate::topology::face::p2::points_in_face(k, &mut merged_neighbours, f, 1) {
-                    Ok(pts) => {
-                        if let (Some(&uv), Some(&pt)) = (pts.uv.first(), pts.pv.first()) {
-                            let mut found = false;
-                            for &n in &neighbours {
-                                if point_in_face(k, base, n, pt, tol, uv)? {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            found
-                        } else {
-                            false
-                        }
-                    }
+                    Ok(pts) => pts,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => false,
+                    // Do not delete a face whose interior point query failed.
+                    Err(_) => return Ok(false),
                 };
+            let (Some(&uv), Some(&pt)) = (pts.uv.first(), pts.pv.first()) else {
+                return Ok(false);
+            };
+            let mut in_original = false;
+            for &n in &neighbours {
+                if point_in_face(k, base, n, pt, tol, uv)? {
+                    in_original = true;
+                    break;
+                }
+            }
             if !in_original {
                 extraneous.push(f);
             }
@@ -279,7 +445,6 @@ pub(super) fn try_remove(
         return Ok(false);
     }
 
-    // Every non-rim edge inside the rebuilt neighbour shell must be manifold (2 faces).
     for e in bp1::edges(&merged_neighbours, None)? {
         let ef = edge::faces(&merged_neighbours, e, None)?;
         if ef.len() > 2 {
@@ -287,9 +452,6 @@ pub(super) fn try_remove(
         }
     }
 
-    // Coalesce internal redundant edges between coplanar/same-surface pieces of the same
-    // neighbour (for example, old feature-loop seams or split lines where an extended face
-    // crossed a neighbour) before stitching onto the untouched base.
     if let Err(e) = crate::topology::brep::p5::remove_topological_edges_and_vertices(
         k,
         &mut merged_neighbours,
@@ -306,28 +468,31 @@ pub(super) fn try_remove(
         return Ok(false);
     }
 
-    // 3. Copy the untouched base faces (`keep_faces`) and the rebuilt neighbour shell into a
-    //    candidate B-rep, stitch and orient, shrink surfaces, and validate thoroughly.
+    // 3. Copy untouched `keep_faces` and the rebuilt neighbour shell into `candidate`, stitch and
+    //    orient, shrink geometry, validate, and translate any disjoint pending batch features.
     let mut candidate = new_brep(k)?;
     crate::topology::brep::p2::set_tolerance(k, &mut candidate, tol, true, true)?;
     candidate.set_editing_enabled(true);
-    if let Err(e) = copy_faces_carrying(k, base, &keep_faces, &mut candidate, true) {
-        if e.is_unported_or_cancelled() {
-            return Err(e);
-        }
-        return Ok(false);
-    }
-    if let Err(e) = copy_faces_carrying(
+    let copied_keep = match copy_faces_carrying(k, base, &keep_faces, &mut candidate, true) {
+        Ok((copied, true)) if copied.len() == keep_faces.len() => copied,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(_) | Err(_) => return Ok(false),
+    };
+    let keep_face_map: BTreeMap<FaceId, FaceId> = keep_faces
+        .iter()
+        .copied()
+        .zip(copied_keep.iter().copied())
+        .collect();
+    match copy_faces_carrying(
         k,
         &mut merged_neighbours,
         &kept_neighbour_faces,
         &mut candidate,
         true,
     ) {
-        if e.is_unported_or_cancelled() {
-            return Err(e);
-        }
-        return Ok(false);
+        Ok((_, true)) => {}
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok((_, false)) | Err(_) => return Ok(false),
     }
 
     if let Err(e) = stitch_and_orient(k, &mut candidate) {
@@ -363,11 +528,64 @@ pub(super) fn try_remove(
         Ok(_) | Err(_) => return Ok(false),
     }
 
+    // Translate all disjoint pending features into `candidate` before committing the replacement.
+    let match_tol = tol.max(1e-5);
+    let mut translated_pending: Vec<(Vec<FaceId>, Vec<Vec<EdgeId>>)> = Vec::new();
+    for (pf, loop_keys) in pending.iter().zip(pending_edge_keys.iter()) {
+        let mut new_faces = Vec::new();
+        for old_f in &pf.faces {
+            let Some(&new_f) = keep_face_map.get(old_f) else {
+                return Ok(false);
+            };
+            new_faces.push(new_f);
+        }
+        let mut new_loops = Vec::new();
+        for edge_keys in loop_keys {
+            let mut new_edges = Vec::new();
+            for &(old_host, pa, pb) in edge_keys {
+                let Some(&new_host) = keep_face_map.get(&old_host) else {
+                    return Ok(false);
+                };
+                let mut matched: Option<EdgeId> = None;
+                for ce in face_edges(&candidate, new_host, false)? {
+                    let (Some(cva), Some(cvb)) = edge::start_end_vertices(&candidate, ce)? else {
+                        continue;
+                    };
+                    let ca = candidate.vertex(cva)?.point;
+                    let cb = candidate.vertex(cvb)?.point;
+                    let same = (ca.distance(pa) <= match_tol && cb.distance(pb) <= match_tol)
+                        || (ca.distance(pb) <= match_tol && cb.distance(pa) <= match_tol);
+                    if same {
+                        if matched.is_some() {
+                            return Ok(false);
+                        }
+                        matched = Some(ce);
+                    }
+                }
+                let Some(ce) = matched else {
+                    return Ok(false);
+                };
+                new_edges.push(ce);
+            }
+            new_loops.push(new_edges);
+        }
+        translated_pending.push((new_faces, new_loops));
+    }
+
     candidate.set_editing_enabled(base.editing_enabled());
     *base = candidate;
+    for (pf, (new_faces, new_loops)) in pending.iter_mut().zip(translated_pending) {
+        pf.faces = new_faces;
+        for (l, new_edges) in pf.loops.iter_mut().zip(new_loops) {
+            l.base_edges = new_edges;
+        }
+    }
+    feature.fbrep = None;
     feature.is_partitioned = true;
     feature.base_rebuilt = true;
     feature.base_was_applied = true;
+    feature.feat_rebuilt = false;
+    feature.feat_was_applied = false;
     feature.can_restore = false;
     Ok(true)
 }

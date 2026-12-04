@@ -740,7 +740,9 @@ impl<'a> FeatureExecutive<'a> {
             }
         }
         for i in 0..self.features.len() {
-            let Some(feature) = self.features.get_mut(i) else {
+            let Some((feature, pending)) =
+                self.features.get_mut(i..).and_then(<[_]>::split_first_mut)
+            else {
                 continue;
             };
             // The base already carries its cut and no extracted patch is
@@ -765,20 +767,27 @@ impl<'a> FeatureExecutive<'a> {
                 }
                 continue;
             }
+            // Select whole-neighbour reconstruction directly from the pre-partition geometry
+            // when a planar neighbour must shrink (e.g. an oblique face flared out by a concave
+            // root round): `ext_surface_rebuild`'s `manifold_xor` punches a hole out of shrinking
+            // neighbours, so this branch handles that geometric class directly without attempting
+            // and catching the growing-neighbour patch builder.
+            if trim_neighbours::has_shrinking_neighbour(k, self.base, feature)? {
+                if trim_neighbours::remove(k, self.base, feature, pending)? {
+                    off += 1;
+                } else {
+                    untouched.push(i);
+                    kept.push(KeptFeature {
+                        feature: i,
+                        open_loop: open_loop_edge(feature),
+                        limit: None,
+                    });
+                }
+                continue;
+            }
             // Partition cuts the selected faces out even when no patch can be built.
-            // Keep a pre-partition snapshot when either a batch annular closure needs it or a
-            // single-loop ExtendSurface feature may need whole-neighbour fallback trimming.
-            let can_trim_neighbours = feature.loops.len() == 1
-                && feature
-                    .loops
-                    .first()
-                    .is_some_and(|l| l.base_rb_type == RebuildBrepType::ExtendSurface);
-            let orig_feature_faces = if can_trim_neighbours {
-                feature.faces.clone()
-            } else {
-                Vec::new()
-            };
-            let mut before = if batch_has_annular_closure || can_trim_neighbours {
+            // Only a batch with a joint patch needs the original arena ids put back here.
+            let before = if batch_has_annular_closure {
                 Some(self.base.snapshot()?)
             } else {
                 None
@@ -807,25 +816,6 @@ impl<'a> FeatureExecutive<'a> {
                 if feature.base_rebuilt {
                     off += 1;
                     continue;
-                }
-            }
-            if can_trim_neighbours && !feature.base_rebuilt {
-                if let Some(pre) = before.take() {
-                    let after_failed = self.base.snapshot()?;
-                    self.base.restore(pre);
-                    let rebuilt =
-                        trim_neighbours::try_remove(k, self.base, &orig_feature_faces, feature)?;
-                    if rebuilt {
-                        off += 1;
-                        continue;
-                    }
-                    let pre_again = if batch_has_annular_closure {
-                        Some(self.base.snapshot()?)
-                    } else {
-                        None
-                    };
-                    self.base.restore(after_failed);
-                    before = pre_again;
                 }
             }
             // Its unfilled hole stays open until RestoreFeature puts it back below.

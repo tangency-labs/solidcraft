@@ -9281,3 +9281,111 @@ fn gusset_bracket_with_root_rounds_drafts_all_configurations() {
         volume(&oracle_with_wall)
     );
 }
+
+/// Whole-neighbour shrinking defeaturing (`trim_neighbours`) in a multi-feature `FeatureExecutive`
+/// batch leaves no uncapped `fbrep` on the rebuilt feature and translates disjoint pending
+/// features' face and loop-edge IDs so subsequent features in the same batch still defeature
+/// cleanly.
+#[test]
+fn trim_neighbours_batch_defeature_translates_pending_feature_ids() {
+    use solidcore::blend::feature_executive::{FeatureExecutive, RebuildBrepType};
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+
+    let build_sharp = || -> Body {
+        let base = make_box([-60.0, -40.0, 0.0], [120.0, 80.0, 10.0]).unwrap();
+        let wall = make_box([-60.0, -40.0, 10.0], [10.0, 80.0, 80.0]).unwrap();
+        let bw = crate::boolean::boolean(base, wall, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let plane = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::X,
+            y: Vec3::Z,
+        };
+        let tri = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(-50.0, 10.0),
+                Vec2::new(20.0, 10.0),
+                Vec2::new(-50.0, 80.0),
+            ]),
+            holes: vec![],
+        };
+        let gusset = crate::prism::extrude_planar_regions(&plane, &[tri], -4.0, 4.0).unwrap();
+        crate::boolean::boolean(bw, gusset, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+
+    let sharp = build_sharp();
+    let pocket = make_box([40.0, 20.0, -1.0], [10.0, 10.0, 5.0]).unwrap();
+    let body = crate::boolean::boolean(build_sharp(), pocket, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let e_base = edge_at(&body, [-15.0, 4.0, 10.0]);
+    blend(&body, Blend::Round, &[e_base], &[4.0], &[], Corners::Filled).unwrap();
+
+    let o = order(&body);
+    let (rec, _) = body.to_record().unwrap();
+    let mut k = Kernel::default();
+    let mut round_faces = Vec::new();
+    let mut pocket_faces = Vec::new();
+    {
+        let b = body.lock();
+        for (idx, f) in rec.faces.iter().enumerate() {
+            let fid = o.faces[idx];
+            if !matches!(f.surface, solidcore_record::brep::Surface::Plane { .. }) {
+                round_faces.push(fid);
+                continue;
+            }
+            let bx = face_bounding_box(&k, &b, fid, true).unwrap();
+            if bx.min().x >= 39.5
+                && bx.max().x <= 50.5
+                && bx.min().y >= 19.5
+                && bx.max().y <= 30.5
+                && bx.min().z >= -0.1
+                && bx.max().z <= 4.5
+            {
+                pocket_faces.push(fid);
+            }
+        }
+    }
+    assert_eq!(round_faces.len(), 1);
+    assert_eq!(pocket_faces.len(), 5);
+
+    {
+        let mut b = body.lock();
+        let mut ex = FeatureExecutive::new(&mut k, &mut b).unwrap();
+        ex.add_feature(
+            &mut k,
+            &round_faces,
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::FromOtherBrep,
+        )
+        .unwrap()
+        .unwrap();
+        ex.add_feature(
+            &mut k,
+            &pocket_faces,
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::FromOtherBrep,
+        )
+        .unwrap()
+        .unwrap();
+        let kept = ex.do_defeature(&mut k).unwrap();
+        assert!(kept.is_empty(), "both features must be removed: {kept:?}");
+        let fbreps = ex.into_feature_breps();
+        assert!(
+            fbreps[0].is_none(),
+            "whole-neighbour rebuild must not expose an uncapped feature B-rep"
+        );
+    }
+
+    assert!(body.is_manifold_solid().unwrap());
+    assert_eq!(body.check(crate::CheckLevel::All).unwrap().failures, 0);
+    assert!(
+        rel(volume(&body), volume(&sharp)) < 1e-9,
+        "batch defeature volume: {} vs {}",
+        volume(&body),
+        volume(&sharp)
+    );
+}

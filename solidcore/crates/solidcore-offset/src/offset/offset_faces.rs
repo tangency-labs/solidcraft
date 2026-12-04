@@ -2132,29 +2132,38 @@ impl OffsetFacesExecutive {
         // (not in the fork, #18252) a feature the move passes whole (a notch through a drafted
         // side's rim, past which the side leans in): off first, for good. Tangent blends that
         // follow the moved faces (such as concave root rounds, which lie on the outward side of
-        // an inward-leaning draft face) are never passed features (#26102).
-        let followed_blends: Vec<FaceId> = match self.collect(k, b, faces, tol) {
-            Ok(blends) => blends.into_iter().filter_map(|rb| rb.blend).collect(),
+        // an inward-leaning draft face) are never passed features (#26102). If `collect` fails
+        // with an ordinary error, skip the passed-feature pass rather than risking removal of a
+        // tangent blend, letting the main `collect` call below handle the error.
+        let followed_blends = match self.collect(k, b, faces, tol) {
+            Ok(blends) => Some(
+                blends
+                    .into_iter()
+                    .filter_map(|rb| rb.blend)
+                    .collect::<Vec<_>>(),
+            ),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => Vec::new(),
+            Err(_) => None,
         };
         self.refusal = OffsetFacesRefusal::None;
         self.reason.clear();
         self.followed = 0;
-        let passed = passed_features(k, b, faces, &surfaces, &followed_blends, tol)?;
-        if let Some(feature) = passed.first() {
-            let tried = b.with_rollback(
-                |b| self.move_onto_past(k, b, faces, &surfaces, feature),
-                Result::is_ok,
-            );
-            match tried {
-                Ok(()) => return Ok(()),
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                // not taken off, or the move without it failed: the move as before
-                Err(_) => {
-                    self.refusal = OffsetFacesRefusal::None;
-                    self.reason.clear();
-                    self.followed = 0;
+        if let Some(excluded) = followed_blends {
+            let passed = passed_features(k, b, faces, &surfaces, &excluded, tol)?;
+            if let Some(feature) = passed.first() {
+                let tried = b.with_rollback(
+                    |b| self.move_onto_past(k, b, faces, &surfaces, feature),
+                    Result::is_ok,
+                );
+                match tried {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    // not taken off, or the move without it failed: the move as before
+                    Err(_) => {
+                        self.refusal = OffsetFacesRefusal::None;
+                        self.reason.clear();
+                        self.followed = 0;
+                    }
                 }
             }
         }
