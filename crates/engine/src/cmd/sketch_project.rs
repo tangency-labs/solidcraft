@@ -274,12 +274,15 @@ fn axis_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
 
 /// Whether `component` has exactly one reachable placement path from the root (`0`).
 /// Walks ancestor occurrences instead of enumerating every placement in the design (#24011).
+/// Counts the paths [`Document::placements`] gives: active occurrences only (not the copies of
+/// a component pattern the timeline has rolled back or suppressed), down to paths of
+/// `MAX_PLACEMENT_DEPTH + 1` occurrences.
 fn is_singly_placed(doc: &Document, component: u64) -> bool {
-    fn count(doc: &Document, c: u64, depth: usize, seen: &mut Vec<u64>, steps: &mut usize) -> usize {
+    fn count(doc: &Document, inactive: &std::collections::BTreeSet<u64>, c: u64, depth: usize, seen: &mut Vec<u64>, steps: &mut usize) -> usize {
         if c == 0 {
             return 1;
         }
-        if depth >= solidcraft_doc::MAX_PLACEMENT_DEPTH || seen.contains(&c) {
+        if depth > solidcraft_doc::MAX_PLACEMENT_DEPTH || seen.contains(&c) {
             return 0;
         }
         if *steps >= 10_000 {
@@ -289,8 +292,8 @@ fn is_singly_placed(doc: &Document, component: u64) -> bool {
         seen.push(c);
         let mut total = 0usize;
         for o in &doc.occurrences {
-            if o.component == c {
-                total += count(doc, o.parent, depth + 1, seen, steps);
+            if o.component == c && !inactive.contains(&o.id) {
+                total += count(doc, inactive, o.parent, depth + 1, seen, steps);
                 if total >= 2 {
                     break;
                 }
@@ -299,7 +302,7 @@ fn is_singly_placed(doc: &Document, component: u64) -> bool {
         seen.pop();
         total
     }
-    component != 0 && count(doc, component, 0, &mut Vec::new(), &mut 0) == 1
+    component != 0 && count(doc, &doc.inactive_pattern_occurrences(), component, 0, &mut Vec::new(), &mut 0) == 1
 }
 
 /// A body as the world shows it, by its world name ("Body1", "Body1 (A:2)"), or by its own name
