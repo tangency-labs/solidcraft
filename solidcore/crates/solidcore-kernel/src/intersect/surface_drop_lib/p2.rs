@@ -1414,7 +1414,9 @@ pub(crate) fn flush_curve_with_policy(
 /// `ctrl_poly` and breakpoints `knots` (`sm_AddToCurve`). A span that is not
 /// continuous with the growing curve (in parameter or in UV) or of zero length first
 /// flushes it ([`flush_curve`]); a zero length span is then skipped. At a pole, a
-/// dog-legged span is straightened along the singular boundary. A flush that changes
+/// dog-legged span is straightened along the singular boundary, as is a span whose
+/// polygon an end on a collapsed side takes out of the domain along it
+/// ([`runaway_pole_end`]). A flush that changes
 /// the polygon sets `fix_bc_change` (`rbFixBCChange`, only ever set).
 ///
 /// # Errors
@@ -1451,6 +1453,42 @@ pub fn add_to_curve(
         fix_bc_change,
         None,
     )
+}
+
+/// The end of the Hermite span `p1 p2 p3 p4` to straighten along a collapsed side as
+/// [`add_span_with_policy`] straightens a pole's dog-leg (not upstream, B13): `(true, _)` for
+/// the start, `(false, _)` for the end, with the singular direction there. An end qualifies
+/// when [`Surface::is_singularity`] finds it on a collapsed side running in one parameter
+/// direction and the span's inner control point on its side (`p2` for the start, `p3` for
+/// the end) lies outside `uv_domain` in that direction. A side collapsed within the
+/// tolerance but not to one point has a tiny, nonzero derivative along it, which the drop's
+/// pole test (exact singular sides only) does not zero, so the UV tangent's component along
+/// the side is unbounded there and puts the inner control point any distance outside the
+/// domain: only the span's ends are clamped into it. Every point of the side is the same 3D
+/// point within the tolerance, so the end may move along it.
+fn runaway_pole_end(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    [p1, p2, p3, p4]: [Point2; 4],
+    approx_tol_3d: f64,
+) -> Result<Option<(bool, SurfParamType)>> {
+    let (min, max) = (uv_domain.min(), uv_domain.max());
+    for (at_start, end_pt, inner) in [(true, p1, p2), (false, p4, p3)] {
+        if uv_domain.contains_point(inner, 0.0) {
+            continue;
+        }
+        let (singular, direction) = is_singularity(k, surface, end_pt, approx_tol_3d)?;
+        let out_along = match direction {
+            SurfParamType::U => inner.x < min.x || inner.x > max.x,
+            SurfParamType::V => inner.y < min.y || inner.y > max.y,
+            _ => false,
+        };
+        if singular && out_along {
+            return Ok(Some((at_start, direction)));
+        }
+    }
+    Ok(None)
 }
 
 /// [`add_to_curve`] whose flush fixes the polygon up as [`flush_curve_bounded`] does with
@@ -1572,14 +1610,20 @@ pub(crate) fn add_span_with_policy(
     } else {
         false
     };
-    if dog_leg {
+    let straighten = if dog_leg {
         // fetch the singularity direction
         let (_, singular_direction) = if start_on_pole {
             is_singularity(k, surface, p1, approx_tol_3d)?
         } else {
             is_singularity(k, surface, p4, approx_tol_3d)?
         };
-
+        Some((start_on_pole, singular_direction))
+    } else if preserve {
+        None
+    } else {
+        runaway_pole_end(k, surface, uv_domain, [p1, p2, p3, p4], approx_tol_3d)?
+    };
+    if let Some((start_on_pole, singular_direction)) = straighten {
         // straighten out pole by moving Pt on Singularity in line with End of segment
         // not on singularity
         if singular_direction == SurfParamType::U {

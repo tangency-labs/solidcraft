@@ -5279,4 +5279,96 @@ mod tests {
         }
         assert!(worst.0 <= tol, "{} off the curve at {}", worst.0, worst.1);
     }
+
+    /// A rational patch that runs out to a point: cubic in u over `[0, 1]`, a rational
+    /// quadratic in v over `[0, 1]`, its column at `u = 0` collapsed to `(0, 0, 5)` but for
+    /// a spread of `2 * spread` across v (the rounding a fillet that runs out to a point
+    /// keeps in its control points), so its first v derivative there is tiny but not zero.
+    /// Its side `v = 0` is the straight line `(2 u, -u, 5)` from the collapsed side.
+    fn run_out_patch(spread: f64) -> Surface {
+        let w = 0.8;
+        let net: Vec<Vec<CPoint>> = (0..4)
+            .map(|i| {
+                let s = f64::from(i) / 3.0;
+                let x = 2.0 * s;
+                let (a, h) = if i == 0 { (spread, 0.0) } else { (s, 0.3 * s) };
+                vec![
+                    CPoint::new(x, -a, 5.0, 1.0),
+                    CPoint::new(x * w, 0.0, (5.0 + h) * w, w),
+                    CPoint::new(x, a, 5.0, 1.0),
+                ]
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let v = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let nurb = crate::nurbs::srf_basic::Surface::new(net, 3, 2, u, v).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// A trim edge into a collapsed side that is not exactly one point (B13). The side
+    /// `v = 0` of [`run_out_patch`], as the straight line from the collapsed point
+    /// `(0, 0, 5)` to `(2, -1, 5)`, is dropped both ways. At the collapsed side every v is
+    /// the same point within the spread, and the v component of the UV tangent there is
+    /// unbounded (`S_v` is about the spread), so a span's Hermite polygon at that end ran
+    /// hundreds of domains out in v while only its ends were clamped. Every control point
+    /// of the dropped UV curve lies in the domain, and the curve maps onto the line within
+    /// the tolerance.
+    #[test]
+    fn a_drop_from_a_nearly_collapsed_side_keeps_its_polygon_in_the_domain() {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let k = Kernel::default();
+        let tol = 1e-6;
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let pole = Point3::new(0.0, 0.0, 5.0);
+        let far = Point3::new(2.0, -1.0, 5.0);
+        let surface = run_out_patch(2e-12);
+        for (what, a, b) in [("from the side", pole, far), ("into the side", far, pole)] {
+            let line = Curve::from(
+                BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 3,
+                    degree: 1,
+                    control_points: &[a, b],
+                    form: BSplineCurveForm::Unspecified,
+                    knot_multiplicities: &[2, 2],
+                    knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights: None,
+                    trim: None,
+                })
+                .unwrap(),
+            );
+            let dropped = surface
+                .drop_curve::<NoObject>(&k, &domain, &line, &interval, tol, true, None, true)
+                .unwrap();
+            assert!(!dropped.uv_curves.is_empty(), "{what}: {dropped:?}");
+            for uv in &dropped.uv_curves {
+                let crate::curve::curve::CurveKind::BSpline(bsp) = uv.kind() else {
+                    panic!("{what}: {uv:?}");
+                };
+                for p in bsp.control_points().unwrap() {
+                    let w = if p.w == NOW { 1.0 } else { p.w };
+                    let (u, v) = (p.x / w, p.y / w);
+                    assert!(
+                        (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v),
+                        "{what}: control point ({u}, {v}) outside the domain"
+                    );
+                }
+                let (t0, t1) = {
+                    let (knots, _) = uv.knots(&k, None).unwrap();
+                    (knots[0], knots[knots.len() - 1])
+                };
+                for i in 0..=1000 {
+                    let t = t0 + (t1 - t0) * f64::from(i) / 1000.0;
+                    let q = uv.evaluate_point(&k, t).unwrap();
+                    let s = surface.evaluate_point(&k, Point2::new(q.x, q.y)).unwrap();
+                    // distance to the segment a b
+                    let ab = b - a;
+                    let f = ((s - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
+                    let off = s.distance(a + ab * f);
+                    assert!(off <= tol, "{what}: {off} off the line at t = {t} ({q:?})");
+                }
+            }
+        }
+    }
 }
