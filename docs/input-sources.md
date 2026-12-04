@@ -29,6 +29,7 @@ The desktop app gets every main-window event from eframe (`App::repaint_on_windo
 
 - Pencil mode (web): a pen selects, fingers move the view (`pencil.rs`). Pen presses and lifts, fingers going down and Apple Pencil touches all come from the stream.
 - Palm rejection (Pencil mode only): one touch that lands while the pen tip is down is a palm. It doesn't click, it doesn't move the view, and it isn't a finger tap, until it lifts. If a second touch lands while that palm is still down, both become fingers of one gesture, so two fingers still pan and pinch-zoom the view while the pen stays down. A palm that landed on a panel can't take the view this way. With Pencil mode off nothing changes.
+- Sketch entry (`pencil::sketch_stroke`): with no tool or sketch open, a bare pen tip can start drawing on a picked planar face or visible plane. The pen must move at least 24 screen points from its press, matching the existing drag-to-draw minimum. A tap within the 12-point pen click allowance still selects. The first stroke becomes a line, and the view turns to face the sketch after lift. A stroke that starts in empty space still box-selects, even if it crosses a face later. This works without Pencil mode.
 - Mouse behaviour is the same as before. egui's events for the mouse are untouched.
 
 ## Adding a platform (iOS, Android, a native pen)
