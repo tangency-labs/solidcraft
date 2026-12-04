@@ -106,6 +106,26 @@ pub struct FacePlate {
     pub slot: Expr,
 }
 
+/// The mating surface: holes through the member face each end plate bolts to (found at each
+/// evaluation, never stored), at the type's hole positions, with their own diameter, slot length
+/// (0 = round holes) and chamfers. Never set together with a face plate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(deny_unknown_fields)]
+pub struct Mating {
+    /// The hole diameter. None: the end plate's hole diameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Hole Diameter")]
+    pub hole: Option<Expr>,
+    #[walk(length = "Slot")]
+    pub slot: Expr,
+    /// The chamfer on the face against the end plate.
+    #[walk(length = "Hole Top Chamfer")]
+    pub hole_top: Expr,
+    /// The chamfer where the hole leaves the member (a tube: the far wall's outside).
+    #[walk(length = "Hole Bottom Chamfer")]
+    pub hole_bottom: Expr,
+}
+
 /// The profile axis an end's cut tilts about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
@@ -663,9 +683,12 @@ pub fn fresh_marks(doc: &mut Document, ids: &[u64]) {
 /// longer fits is skipped and named in `warning`; the feature fails only when every end is.
 pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     let invalid = DocError::Invalid;
-    let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, direction } = &f.kind else {
+    let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, direction } = &f.kind else {
         return Err(invalid("not an Endplate Connector".into()));
     };
+    if face.is_some() && mating.is_some() {
+        return Err(invalid("an Endplate Connector has a face plate or a mating surface, not both".into()));
+    }
     if ends.is_empty() {
         return Err(invalid("pick at least one member end".into()));
     }
@@ -1395,7 +1418,7 @@ mod tests {
         direction: crate::end_cap::Direction,
     ) -> FeatureKind {
         let variant = end_frame(doc, &doc.evaluation_values(), 0, st, ends.first().unwrap()).unwrap().variant;
-        FeatureKind::FrameEndPlate { mark: "EP-1".into(), variant, ends, plate, holes, bolt: e("16"), slot: e("0"), face, direction }
+        FeatureKind::FrameEndPlate { mark: "EP-1".into(), variant, ends, plate, holes, bolt: e("16"), slot: e("0"), face, mating: None, direction }
     }
 
     /// Evaluates `doc`; the end plate feature `fid` must not fail. Its warning and the state.
@@ -1798,6 +1821,46 @@ mod tests {
         assert!(err.contains("isn't flat"), "{err}");
     }
 
+    fn mating() -> Mating {
+        Mating { hole: Some(e("18")), slot: e("6"), hole_top: e("1"), hole_bottom: e("0.5") }
+    }
+
+    #[test]
+    fn a_connector_with_mating_round_trips_through_the_format() {
+        let (mut doc, st) = tube_doc();
+        let ends = vec![end_at(&doc, &st, "T", Vec3::X, 0.0, 1)];
+        let mut kind = connector(&doc, &st, ends, rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], None, crate::end_cap::Direction::Outward);
+        let FeatureKind::FrameEndPlate { mating: m, .. } = &mut kind else { panic!() };
+        *m = Some(mating());
+        let fid = doc.add_feature(kind.clone(), None).unwrap();
+        let back = Document::from_json(&doc.to_json_checked().unwrap()).unwrap();
+        assert_eq!(back.feature(fid).unwrap().kind, kind);
+    }
+
+    #[test]
+    fn a_connector_with_both_face_and_mating_is_an_error_on_the_feature() {
+        let (mut doc, st) = tube_doc();
+        let end = |n| end_at(&doc, &st, "T", Vec3::X, if n == 1 { 0.0 } else { 600.0 }, n);
+        let face = FacePlate { plate: rect(-50.0, 50.0, -50.0, 50.0, 12.0), slot: e("0") };
+        let mut both =
+            connector(&doc, &st, vec![end(1)], rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], Some(face), crate::end_cap::Direction::Outward);
+        let FeatureKind::FrameEndPlate { mating: m, .. } = &mut both else { panic!() };
+        *m = Some(mating());
+        let mut good = connector(&doc, &st, vec![end(2)], rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], None, crate::end_cap::Direction::Outward);
+        let FeatureKind::FrameEndPlate { mark, .. } = &mut good else { panic!() };
+        *mark = "EP-2".into();
+        let bad = doc.add_feature(both, None).unwrap();
+        let good = doc.add_feature(good, None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let err = model.results.iter().find(|r| r.id == bad).unwrap().error.clone().unwrap_or_default();
+        assert!(err.contains("a face plate or a mating surface, not both"), "{err}");
+        // The rest of the design still evaluates.
+        assert!(model.results.iter().find(|r| r.id == good).unwrap().error.is_none());
+        let st = model.state();
+        assert!(st.body("EP-2.2").is_some() && st.body("T").is_some() && st.body("EP-1.1").is_none());
+    }
+
     #[test]
     fn end_plate_feature_round_trips() {
         let top = Plane::new(Vec3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y).unwrap();
@@ -1820,6 +1883,7 @@ mod tests {
             bolt: e("16"),
             slot: e("0"),
             face: Some(FacePlate { plate: Plate { hole: Some(e("20")), edge_limit: Some(e("6")), ..plate() }, slot: e("10") }),
+            mating: None,
             direction: crate::end_cap::Direction::Inward,
         };
         let json = serde_json::to_value(&kind).unwrap();

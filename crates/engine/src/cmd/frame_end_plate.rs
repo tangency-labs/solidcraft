@@ -412,6 +412,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         bolt: len(args.bolt, "16 mm"),
         slot: len(args.slot, "0 mm"),
         face,
+        mating: None,
         direction: match args.direction {
             Some(Direction::Outward) => end_cap::Direction::Outward,
             Some(Direction::Inward) | None => end_cap::Direction::Inward,
