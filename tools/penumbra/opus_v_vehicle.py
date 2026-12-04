@@ -69,23 +69,23 @@ def loop(x, y, radius, drift):
     return curve
 
 
-def turn(x, y, radius, start):
+def turn(x, y, radius, start, radius_x=None):
     def curve(u):
         a = start + pi * u
-        return (x + radius * cos(a), y + radius * sin(a), BASE)
+        return (x + (radius if radius_x is None else radius_x) * cos(a), y + radius * sin(a), BASE)
     return curve
 
 
-def ramp(x, falling):
+def ramp(x, falling, y=285.0):
     def curve(u):
         q = 1 - u if falling else u
-        return x - RAMP * u, 285.0, BASE + (JUMP_Z - BASE) * q * q
+        return x - RAMP * u, y, BASE + (JUMP_Z - BASE) * q * q
     return curve
 
 
-def jump(u):
+def jump(u, y=285.0):
     t = u * BALLISTIC_DURATION
-    return (132.0 - TRACK_SPEED * t, 285.0,
+    return (132.0 - TRACK_SPEED * t, y,
             JUMP_Z + GRAVITY * t * (BALLISTIC_DURATION - t) / 2)
 
 
@@ -131,10 +131,10 @@ class Segment:
         return self.curve(u), forward, lateral, cross(forward, lateral)
 
 
-def optical_chicane(u):
+def optical_chicane(u, lane_y=-221.0, amplitude=48.0):
     # A C1 join at either end of the former straight keeps both loops and
     # jump unchanged and gives the track a full lateral S-bend.
-    return (-320.0 + 500.0 * u, -221.0 + 48.0 * sin(2 * pi * u) * sin(pi * u)**2, BASE)
+    return (-320.0 + 500.0 * u, lane_y + amplitude * sin(2 * pi * u) * sin(pi * u)**2, BASE)
 
 
 def optic_markers(segment):
@@ -177,22 +177,37 @@ def chicane_clearance(segments, markers):
     return result
 
 
-def circuit():
+def circuit(layout="perimeter"):
+    if layout == "perimeter":
+        # Runs outside the CAD assembly's silhouette and inside the
+        # individual benchmark islands. Only the two loops and jump rise
+        # away from the floor. All coordinates remain on the same lap.
+        fore, bridge, rear, amplitude = -510.0, -445.0, 423.0, 28.0
+        copper_drift = 65.0
+        east_radius, west_radius, turn_nodes, east_x = 174.0, 154.0, 66, 634.0
+    elif layout == "overhead":
+        fore, bridge, rear, amplitude = -285.0, -221.0, 285.0, 48.0
+        copper_drift = 64.0
+        east_radius, west_radius, turn_nodes, east_x = 285.0, 285.0, 48, 575.0
+    else:
+        raise ValueError(f"unknown route layout: {layout}")
+    mid_y, ry = (fore + rear) * 0.5, (rear - fore) * 0.5
     return [
-        Segment("launch_straight", straight(-575, -370, -285), 14),
-        Segment("loop_copper", loop(-370, -285, 116, 64), 74),
-        Segment("optical_chicane", optical_chicane, 56, speed=2100.0),
-        Segment("loop_violet", loop(180, -221, 152, -64), 86),
-        Segment("ridge_straight", straight(230, 575, -285), 18),
-        Segment("sunset_banked_turn", turn(575, 0, 285, -pi / 2), 48, bank=-0.59),
-        Segment("jump_approach", straight(575, 268, 285), 16),
-        Segment("takeoff_ramp", ramp(268, False), 14),
-        Segment("ballistic_jump", jump, 16, airborne=True),
-        Segment("landing_ramp", ramp(-132, True), 14),
-        Segment("recovery_straight", straight(-268, -575, 285), 16),
-        Segment("midnight_banked_turn", turn(-575, 0, 285, pi / 2), 48, bank=-0.59),
+        Segment("launch_straight", straight(-575, -370, fore), 14),
+        Segment("loop_copper", loop(-370, fore, 116, copper_drift), 74),
+        Segment("optical_chicane", lambda u: optical_chicane(u, bridge, amplitude), 56, speed=2100.0),
+        Segment("loop_violet", loop(180, bridge, 152, -copper_drift), 86),
+        Segment("ridge_straight", straight(230, east_x, fore), 18),
+        Segment("sunset_banked_turn", turn(east_x, mid_y, ry, -pi / 2, east_radius), turn_nodes,
+                speed=1800.0 if layout == "perimeter" else TRACK_SPEED, bank=-0.59),
+        Segment("jump_approach", straight(east_x, 268, rear), 16),
+        Segment("takeoff_ramp", ramp(268, False, rear), 14),
+        Segment("ballistic_jump", lambda u: jump(u, rear), 16, airborne=True),
+        Segment("landing_ramp", ramp(-132, True, rear), 14),
+        Segment("recovery_straight", straight(-268, -575, rear), 16),
+        Segment("midnight_banked_turn", turn(-575, mid_y, ry, pi / 2, west_radius), turn_nodes,
+                speed=1800.0 if layout == "perimeter" else TRACK_SPEED, bank=-0.59),
     ]
-
 
 def sample(segments, times, time):
     i = min(len(segments) - 1, bisect_right(times, time) - 1)
@@ -201,8 +216,8 @@ def sample(segments, times, time):
     return segment, u, segment.pose(u)
 
 
-def build(fps=120):
-    segments = circuit()
+def build(fps=120, layout="perimeter"):
+    segments = circuit(layout)
     times = [0.0]
     for segment in segments:
         times.append(times[-1] + segment.duration)
@@ -266,7 +281,8 @@ def build(fps=120):
                            speed_mm_s=speed))
         prev_time = t
     markers = optic_markers(segments[2])
-    return dict(track=track, frames=frames, schema="opus-v-vehicle-v2",
+    return dict(track=track, frames=frames, schema="opus-v-vehicle-v3" if layout == "perimeter" else "opus-v-vehicle-v2",
+                layout=layout,
                 optic_markers=markers, optic_clearance=chicane_clearance(segments, markers),
                 wheel_radius_mm=WHEEL_RADIUS, ride_height_mm=RIDE_HEIGHT,
                 track_width_mm=62, closed=True, duration_s=times[-1],
@@ -275,7 +291,7 @@ def build(fps=120):
 
 
 def verify(model):
-    segments = circuit()
+    segments = circuit(model["layout"])
     assert len(model["track"]) <= 500
     for i, segment in enumerate(segments):
         nxt = segments[(i + 1) % len(segments)]
@@ -315,8 +331,9 @@ def verify(model):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--layout", choices=("perimeter", "overhead"), default="perimeter")
     args = parser.parse_args()
-    model = build()
+    model = build(layout=args.layout)
     verify(model)
     args.output.write_text(json.dumps(model, allow_nan=False, separators=(",", ":")) + "\n",
                            encoding="utf-8")

@@ -1,13 +1,13 @@
 # Opus V: additive Penumbra benchmark
 
-Opus V is the active acceptance scene; Opus IV remains the preserved historical control. The composition command creates a new native design and a new saved render setup. It retains all 511 original bodies, 729,874 triangles, original appearance assignments and render setup. The derivative reopens with 98 additional bodies and 798,044 triangles. The source design is not modified or distributed with the example.
+Opus V is the active acceptance scene; Opus IV remains the preserved historical control. The composition command creates a new native design and a new saved render setup. It retains all 511 original bodies, 729,874 triangles, original appearance assignments and render setup. The current perimeter derivative reopens with 190 additional bodies and 799,032 triangles. The road is split into local capture bodies; original geometry is unchanged. The source design is not modified or distributed with the example.
 
 | Chapter | What it exercises |
 | --- | --- |
 | Optical bench | Animated polished prism, spherical biconvex lens, moving absorptive filter and resolution bars. This is a geometry/transmission fixture; no full-spectrum or projected caustics result is claimed. |
 | Material archive | Oak relief, molded ABS, PETG print lines, siped rubber, coated enamel and machined aluminum, with authored PBR parameters and physical-scale geometry. These are controlled procedural fixtures, not measured scans or claims that all stock catalog maps are bound. |
 | Exploded finale | Tilting studio view, layered rotors, swept impeller and captive fasteners. Phases 0 and 1 return to the same mechanical pose. |
-| Miniature circuit | Two loops, banked turns, a ballistic jump and an optical S-chicane flanked by polished prism, spherical lens and absorptive filter; wheel roll, compliant suspension and tread. A deterministic track-constrained model, not an unconstrained tire/contact solver. |
+| Miniature circuit | Ground-level perimeter routing between the original assembly and the optical, material and mechanical benches; two loops, banked turns, a ballistic jump and an optical S-chicane flanked by polished prism, spherical lens and absorptive filter; wheel roll, compliant suspension and tread. A deterministic track-constrained model, not an unconstrained tire/contact solver. |
 | Stage backdrop | Scene-wide graphite/slate matte checkerboard to expose perspective and contact shadows without dominating the products. |
 
 ![Native Radeon preview of the material, mechanical and vehicle additions](gallery/opus-v-first-native-scenes.png)
@@ -71,3 +71,27 @@ quality. Wider raster and higher sample-count runs remain acceptance tests.
 The subsequent private 1280×720, 24-sample frame also completed on the
 RX 9070 XT, with all 609 bodies and 11 lights admitted, no trajectory errors,
 and decoded PNG and finite raw linear EXR. This is not a final denoised master.
+
+## Current ground-level perimeter route
+
+The default timeline stays 21 mm above the stage for ordinary track and
+uses height only for the two loops and jump. The route runs in the spaces
+between the preserved central assembly and the surrounding stations. It
+keeps the optical S-chicane, suspension, road materials and graphite/slate
+floor. Each span has separate capture bounds, so an optic is no longer
+tested against one box spanning the entire circuit. The historical overhead
+layout is still reproducible with `--layout overhead`.
+
+The native derivative preserved all 511 original bodies. The ground route
+passed a conservative static clearance check and 344 adjacent-pose car
+envelopes against the real CAD body bounds and the added station bounds.
+Minimum measured separations were 12.6 mm for static vehicle geometry and
+12.5 mm for the sampled car. This is a conservative AABB audit, not a
+continuous tire or collision model.
+
+Radeon completed the first full ground-route compatibility preview at
+768×432, 8 samples, with all 701 captured bodies, 11 authored lights and a
+finite raw EXR. It uses the same separate M2 and optical-contact trial
+options as the earlier overhead compatibility passes. The previously
+attempted 4K overhead view reached the render stage but failed the strict
+optical trajectory check. That run does not qualify the new perimeter.

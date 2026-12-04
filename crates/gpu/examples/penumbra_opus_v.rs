@@ -10,7 +10,7 @@ use solidcraft_engine::{
     Session,
     doc::{FeatureKind, MeshData, appearance::Look, pbr_appearance::PbrParameters},
 };
-use solidcraft_geom::Vec3Geom;
+use solidcraft_geom::{MeshGeom, Vec3Geom};
 use solidcraft_gpu::wavefront;
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
@@ -81,7 +81,11 @@ fn chicane_parts(v: &Value) -> R<Vec<ProductMesh>> {
     let markers = v["optic_markers"]
         .as_array()
         .ok_or("missing chicane markers")?;
-    if v["schema"] != "opus-v-vehicle-v2" || markers.len() != 3 {
+    if !matches!(
+        v["schema"].as_str(),
+        Some("opus-v-vehicle-v2" | "opus-v-vehicle-v3")
+    ) || markers.len() != 3
+    {
         return Err("regenerate Opus V vehicle telemetry for the optical chicane".into());
     }
     let mut parts = Vec::new();
@@ -151,12 +155,37 @@ fn chicane_shot(v: &Value, through_glass: bool) -> R<(ProductScene, Camera, JobO
     Ok((vehicle::scene(scene.meshes), camera, options))
 }
 
+fn ground_route(v: &Value) -> bool {
+    v["schema"] == "opus-v-vehicle-v3" && v["layout"] == "perimeter"
+}
+
+fn race_translation(v: &Value, floor: f64) -> Vec3 {
+    // All non-acrobatic road sections use BASE = 52 mm in the timeline.
+    // On the stage they sit 21 mm above the floor, not 550 mm in the air.
+    Vec3::new(
+        -90.,
+        0.,
+        if ground_route(v) {
+            floor + 21. - 52.
+        } else {
+            550.
+        },
+    )
+}
+
 fn style_groups(v: &Value, phase: f64, floor_z: f64) -> R<Vec<(String, ProductScene)>> {
     let mut groups = Vec::new();
+    let ground = ground_route(v);
     for (name, offset) in [
         ("optical", Vec3::new(-1040., -105., 15.)),
-        ("materials", Vec3::new(-18., 440., 12.)),
-        ("mechanical", Vec3::new(774., 105., 15.)),
+        (
+            "materials",
+            Vec3::new(-18., if ground { 530. } else { 440. }, 12.),
+        ),
+        (
+            "mechanical",
+            Vec3::new(if ground { 872. } else { 774. }, 105., 15.),
+        ),
     ] {
         let (s, _, _) = stations::station(name, phase)?;
         let bodies = s
@@ -170,14 +199,34 @@ fn style_groups(v: &Value, phase: f64, floor_z: f64) -> R<Vec<(String, ProductSc
             .collect();
         groups.push((name.into(), vehicle::scene(bodies)));
     }
-    let (race, _, _) = vehicle::station(v, generic_frame(v, "overview")?, true, false)?;
-    // The race deck spans above the original assembly's projections. New
-    // geometry does not occupy its existing body's Z range (top < 500 mm).
+    let shift = race_translation(v, floor_z);
+    let frame = if ground {
+        let candidates = v["frames"]
+            .as_array()
+            .ok_or("missing perimeter frames")?
+            .iter()
+            .enumerate()
+            .filter(|(_, pose)| pose["phase"] == "optical_chicane")
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        *candidates
+            .get(candidates.len() / 2)
+            .ok_or("missing perimeter chicane pose")?
+    } else {
+        generic_frame(v, "overview")?
+    };
+    let (race, _, _) = vehicle::station_on_floor(
+        v,
+        frame,
+        true,
+        false,
+        ground.then_some(floor_z - shift.z + 0.1),
+    )?;
     let race = vehicle::scene(
         race.meshes
             .into_iter()
             .chain(chicane_parts(v)?)
-            .map(|p| vehicle::translate(p, Vec3::new(-90., 0., 550.)))
+            .map(|p| vehicle::translate(p, shift))
             .collect(),
     );
     groups.push(("vehicle".into(), race));
@@ -356,6 +405,122 @@ fn without_new_looks(base: &Value, next: &Value, p: &BTreeSet<String>) -> R<bool
     }
     Ok(*base == after)
 }
+type BoundsPair = ([f64; 3], [f64; 3]);
+fn bound_point([x, y, z]: [f64; 3]) -> R<Vec3> {
+    if [x, y, z].into_iter().all(f64::is_finite) {
+        Ok(Vec3::new(x, y, z))
+    } else {
+        Err("nonfinite perimeter clearance point".into())
+    }
+}
+fn bounds_from_points(positions: impl IntoIterator<Item = Vec3>) -> BoundsPair {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in positions {
+        for (i, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+            lo[i] = lo[i].min(c);
+            hi[i] = hi[i].max(c);
+        }
+    }
+    (lo, hi)
+}
+fn axis_gap(a: BoundsPair, b: BoundsPair) -> f64 {
+    (0..3)
+        .map(|i| (b.0[i] - a.1[i]).max(a.0[i] - b.1[i]))
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// Conservative CAD-specific audit: original body AABBs and each station,
+/// individual vehicle triangles and the union of adjacent pose envelopes.
+/// The benchmark does not claim a continuous dynamics collision solver.
+fn check_perimeter(
+    v: &Value,
+    input: &Value,
+    additions: &[(String, ProductScene)],
+    floor: f64,
+) -> R<Value> {
+    if !ground_route(v) {
+        return Ok(Value::Null);
+    }
+    let rows = input["bodies"]
+        .as_array()
+        .ok_or("missing obstacle bodies")?;
+    let mut obstacles: Vec<BoundsPair> = rows
+        .iter()
+        .map(|body| {
+            let lo = serde_json::from_value(body["bounds"]["min"].clone())?;
+            let hi = serde_json::from_value(body["bounds"]["max"].clone())?;
+            Ok::<_, serde_json::Error>((lo, hi))
+        })
+        .collect::<Result<_, _>>()?;
+    for (label, m) in additions {
+        if label == "vehicle" || label == "backdrop" {
+            continue;
+        }
+        for p in &m.meshes {
+            let b = p.mesh.bounds();
+            obstacles.push(([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]));
+        }
+    }
+    let measured_gap = |bounds| {
+        obstacles
+            .iter()
+            .copied()
+            .enumerate()
+            .fold((f64::INFINITY, 0), |best, (index, b)| {
+                let d = axis_gap(bounds, b);
+                if d < best.0 { (d, index) } else { best }
+            })
+    };
+    let race = additions
+        .iter()
+        .find(|(name, _)| name == "vehicle")
+        .ok_or("missing vehicle stage")?;
+    let mut static_clearance = f64::INFINITY;
+    for m in &race.1.meshes {
+        for t in &m.mesh.triangles {
+            static_clearance = static_clearance
+                .min(measured_gap(bounds_from_points(t.map(|i| m.mesh.positions[i as usize]))).0);
+        }
+    }
+    let mut wheel_clearance = f64::INFINITY;
+    let mut limiting = (0, 0);
+    let frames = v["frames"].as_array().ok_or("missing vehicle timeline")?;
+    let shift = race_translation(v, floor);
+    let swept_frame = |f: &Value| -> R<[Vec3; 8]> {
+        let at = bound_point(serde_json::from_value(f["position_mm"].clone())?)? + shift;
+        let x = bound_point(serde_json::from_value(f["forward"].clone())?)?;
+        let z = bound_point(serde_json::from_value(f["up"].clone())?)?;
+        let y = z.cross(x);
+        Ok(std::array::from_fn(|i| {
+            at + x * if i & 1 != 0 { 46. } else { -46. }
+                + y * if i & 2 != 0 { 30. } else { -30. }
+                + z * if i & 4 != 0 { 27. } else { -22. }
+        }))
+    };
+    for (frame, (a, b)) in frames.iter().zip(frames.iter().cycle().skip(1)).enumerate() {
+        let (x, y) = (swept_frame(a)?, swept_frame(b)?);
+        let (mut lo, mut hi) = bounds_from_points(x.into_iter().chain(y));
+        for k in 0..3 {
+            lo[k] -= 2.;
+            hi[k] += 2.;
+        }
+        let (gap, obstacle) = measured_gap((lo, hi));
+        if gap < wheel_clearance {
+            wheel_clearance = gap;
+            limiting = (frame, obstacle);
+        }
+    }
+    if static_clearance < 3. || wheel_clearance < 3. {
+        return Err(format!("ground circuit clearance requires 3 mm: static {static_clearance:.3} mm; sampled car {wheel_clearance:.3} mm at {limiting:?}").into());
+    }
+    Ok(
+        json!({"layout":"perimeter","static_aabb_gap_mm":static_clearance,"sampled_car_aabb_gap_mm":wheel_clearance,
+        "source_bodies":rows.len(),"station_and_source_bounds":obstacles.len(),
+        "car_intervals":frames.len(),"normal_road_above_floor_mm":21.}),
+    )
+}
+
 fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     // Do not save anything to the input path. Create one distinct derivative,
     // verify it reopens, then attempt the official saved setup.
@@ -380,6 +545,7 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     // must not cover lower native parts or create a synthetic intersection.
     let floor_z = (-47.0_f64).min(base_floor - 2.0);
     let additions = style_groups(v, 0.35, floor_z)?;
+    let route_audit = check_perimeter(v, &source_scene, &additions, floor_z)?;
     let mut extra_names = BTreeSet::new();
     let mut optical_new = BTreeMap::new();
     let mut coatings = BTreeMap::new();
@@ -441,7 +607,8 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     assert!(rows.iter().all(|(id, row)| new_rows.get(id) == Some(row)));
     assert_eq!(new_rows.len(), rows.len() + extra_names.len());
     let mut setup = source_setup["setup"].clone();
-    setup["camera"] = serde_json::to_value(camera_overview(Vec3::new(-90., 22., 310.)))?;
+    let camera_z = if ground_route(v) { 150. } else { 310. };
+    setup["camera"] = serde_json::to_value(camera_overview(Vec3::new(-90., 22., camera_z)))?;
     setup["width"] = 3840.into();
     setup["height"] = 2160.into();
     setup["job"]["options"]["samples"] = 24.into();
@@ -519,7 +686,7 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
         serde_json::to_vec_pretty(&json!({
             "name":"Opus V","base_bodies":rows.len(),"base_triangles":729874,"added_bodies":extra_names.len(),
             "total_triangles":body_count(&saved)?,"groups":GROUPS,"original_unchanged":true,
-            "original_saved_setup_unchanged":true,"phase":0.35,"whole_scene_check":attempted
+            "original_saved_setup_unchanged":true,"phase":0.35,"road_clearance":route_audit,"whole_scene_check":attempted
         }))?,
     )?;
     Ok(())
