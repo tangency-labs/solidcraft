@@ -1820,6 +1820,28 @@ fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
 }
 
 #[test]
+fn a_mixed_number_typed_into_a_track_field_is_stored_as_its_value() {
+    for (typed, expected) in [("1 1/2", 1.5), ("3/4", 0.75), ("1 000", 1000.0)] {
+        let ctx = context();
+        let value = std::cell::Cell::new(7.0);
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut draw = |ui: &mut Ui| {
+            let mut v = value.get();
+            rect.set(super::track_number(ui, &mut v, 0.1, 2).rect);
+            value.set(v);
+        };
+        frame(&ctx, vec![], &mut draw);
+        // A click (no drag) focuses the field with its text selected, so typing replaces it.
+        frame(&ctx, pointer(rect.get().center(), true), &mut draw);
+        frame(&ctx, pointer(rect.get().center(), false), &mut draw);
+        frame(&ctx, vec![egui::Event::Text(typed.into())], &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        assert_eq!(value.get(), expected, "{typed}");
+    }
+}
+
+#[test]
 fn dropdown_marks_response_changed_only_when_selection_changes() {
     for variant in ["choice_row", "dropdown_icons", "dropdown_previews"] {
         let ctx = crate::test_support::context();
