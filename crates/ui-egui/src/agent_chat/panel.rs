@@ -2882,23 +2882,20 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                         if !open && !tool_pinned_visible(next) {
                             continue;
                         }
-                        match next {
-                            Item::Tool { title, kind, status, input, output, .. } => {
-                                let words = summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
-                                let call = ToolCall {
-                                    title,
-                                    summary: words.as_deref(),
-                                    kind,
-                                    status: *status,
-                                    input: input.as_ref(),
-                                    output: output.as_deref(),
-                                    stamp: chat.stamp(n + offset),
-                                    now,
-                                    live: busy,
-                                };
-                                tool_card(ui, n + offset, &call);
-                            }
-                            _ => {}
+                        if let Item::Tool { title, kind, status, input, output, .. } = next {
+                            let words = summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
+                            let call = ToolCall {
+                                title,
+                                summary: words.as_deref(),
+                                kind,
+                                status: *status,
+                                input: input.as_ref(),
+                                output: output.as_deref(),
+                                stamp: chat.stamp(n + offset),
+                                now,
+                                live: busy,
+                            };
+                            tool_card(ui, n + offset, &call);
                         }
                     }
                 });
