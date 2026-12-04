@@ -20,7 +20,8 @@
 //! feature's side S, standing on O, shares an edge with N that lies on O's plane. S, O and N meet
 //! where the foot crosses the tangent edge. The feature then rests on N along that edge, a
 //! curve, as it would along P's edge with N, so it is refused the same way. A feature touching
-//! the tangent edge at a point has no such edge and is built.
+//! the tangent edge at a point has no such edge and is built, and so is a face beside O on its
+//! plane (O's face split in two), which leaves O's plane nowhere.
 //!
 //! **Why it is refused.** The inset shell takes the cavity up to O's plane wherever the walls
 //! leave room, under a feature standing on O as well: a feature wholly on O is left a lump of
@@ -29,7 +30,8 @@
 //! Another construction, carrying the wall on under the feature, could build it as one body.
 //!
 //! **How it is decided.** From the input's topology and its faces' normals at the points
-//! where P, O and N (or S, O and N) meet, and the points of the edge S shares with N, before
+//! where P, O and N (or S, O and N) meet, N's vertices off O's plane, and the certified box
+//! of the edge S shares with N, whose corners bound its distance from O's plane, before
 //! anything is offset.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the search is bounded by the open
@@ -40,6 +42,7 @@ use crate::geom::tol::ANG_TOL_DEG;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::math::gamma;
 use crate::query::api_queries::face_normal_at_vertex;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::edge;
@@ -95,34 +98,54 @@ fn share_an_edge(brep: &Brep, a: FaceId, b: FaceId) -> Result<bool> {
     Ok(!shared_edges(brep, a, b)?.is_empty())
 }
 
-/// Whether edge `e` of `b` lies on the plane through `on` of unit normal `n`: its curve at its
-/// ends and at points evenly between them, within `tol` or the edge's own tolerance, the larger.
-/// `false` for an edge without a curve.
+/// Whether edge `e` of `b` lies on the plane through `on` of unit normal `n`, within `tol` or
+/// the edge's own tolerance, the larger: the curve's certified box over the edge's interval
+/// encloses the edge, a point's distance from the plane is linear in the point, so the box's
+/// corners bound it, each with the rounding of its distance. `false` for an edge without a
+/// curve or whose curve has no certified box.
 fn edge_on_plane(k: &Kernel, b: &Brep, e: EdgeId, on: Point3, n: Vec3, tol: f64) -> Result<bool> {
-    /// The parts the edge's interval is cut into: its points are read at their ends.
-    const PARTS: u32 = 8;
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(false);
     };
-    let curve = curve.copy(k)?;
-    let interval = edge::interval(b, e)?;
+    let Some(bounds) = curve.certified_bounding_box(k, &edge::interval(b, e)?)? else {
+        return Ok(false);
+    };
     let tol = tol.max(edge::tolerance(b, e)?);
-    for i in 0..=PARTS {
-        let t = interval.min() + interval.length() * (f64::from(i) / f64::from(PARTS));
-        let p = curve.evaluate_point(k, t)?;
+    let (lo, hi) = (bounds.min(), bounds.max());
+    for corner in 0..8_u8 {
+        let c = Point3::new(
+            if corner & 1 == 0 { lo.x } else { hi.x },
+            if corner & 2 == 0 { lo.y } else { hi.y },
+            if corner & 4 == 0 { lo.z } else { hi.z },
+        );
+        let d = c - on;
+        // a difference and a three-term dot product: gamma(4) of the terms' magnitudes
+        let rounding =
+            gamma(4) * (d.x.abs() * n.x.abs() + d.y.abs() * n.y.abs() + d.z.abs() * n.z.abs());
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN is off the plane
-        if !((p - on).dot(n).abs() <= tol) {
+        if !(d.dot(n).abs() + rounding <= tol) {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
+/// Whether face `f` of `b` has a vertex off the plane through `on` of unit normal `n` by more
+/// than `tol`: a face that leaves the plane, not a piece of it.
+fn leaves_plane(b: &Brep, f: FaceId, on: Point3, n: Vec3, tol: f64) -> Result<bool> {
+    for v in face4::vertices(b, f, None, false, None)? {
+        if (b.vertex(v)?.point - on).dot(n).abs() > tol {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The first point of `b` where a feature standing on one of the `open` faces overhangs a face
 /// tangent to it (see the module notes): a vertex of an open face O on a plane where a face P
 /// on O's plane facing away from it meets a face N, beside P, whose normal there is O's; or,
 /// overhanging within the tolerance, where a face S beside O, not tangent to it there, meets
-/// such a face N along an edge on O's plane. `None` where there is none.
+/// such a face N, one that leaves O's plane, along an edge on O's plane. `None` where there is none.
 ///
 /// # Errors
 ///
@@ -174,7 +197,12 @@ pub(super) fn overhang_on_opening(
                     continue;
                 }
                 for &n in &at {
-                    if n == o || n == s || open.contains(&n) {
+                    // N leaves O's plane: a face split from O on its plane is no round
+                    if n == o
+                        || n == s
+                        || open.contains(&n)
+                        || !leaves_plane(b, n, on_o, out_o, tol)?
+                    {
                         continue;
                     }
                     let mut foot_on_plane = false;

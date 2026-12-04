@@ -7952,6 +7952,50 @@ fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
     }
 }
 
+/// The box 0 <= x <= 20, 0 <= y <= 10, 0 <= z <= 10, its top split at x = 10 into two faces on
+/// one plane, shelled 1 inward open at the left half. The right half is the open face's
+/// neighbour on its plane, its normal the open face's, and its edge with the front face lies
+/// on that plane: the overhang check's shape, but with no round and no feature standing on the
+/// top, so it is not refused as an overhang (the right half has no vertex off the top's plane).
+///
+/// Closed form: the box, 20 10 10, less the cavity, the inset walls 1 <= x <= 19, 1 <= y <= 9
+/// from z = 1, up to the opening at z = 10 under the left half (1 <= x <= 10), 9 8 9, and up to
+/// the right half's inset at z = 9 under it (10 <= x <= 19), 9 8 8: 2000 - 648 - 576 = 776.
+#[test]
+fn a_box_whose_open_top_is_split_from_its_other_half_on_one_plane_is_no_overhang() {
+    all_fixes();
+    let whole = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 10.0]).unwrap();
+    let o = order(&whole);
+    let top = face(&whole, &o, |bx| (bx.min().z - 10.0).abs() < 1e-9);
+    let x10 = crate::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [10.0, 0.0, 0.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-5.0, 15.0], [-5.0, 15.0]],
+    };
+    let (b, made) = crate::split::split_faces(&whole, &o, &[top], &[x10])
+        .unwrap()
+        .unwrap();
+    assert!(!made.is_empty(), "the top is split");
+    let o = order(&b);
+    let left = face(&b, &o, |bx| {
+        (bx.min().z - 10.0).abs() < 1e-9 && (bx.max().x - 10.0).abs() < 1e-9
+    });
+    let r = shell(&b, &o, &[left], -1.0);
+    if let Err(Error::OffsetRefused {
+        why: crate::OffsetRefusal::FeatureOverhangsOpening { at },
+        ..
+    }) = &r
+    {
+        panic!("refused as an overhang at {at:?}");
+    }
+    r.unwrap_or_else(|e| panic!("{e:?}"));
+    let got = volume(&b);
+    assert!(rel(got, 776.0) < 1e-9, "{got} vs 776");
+}
+
 /// solidcraft#17882 (seed 12's shape): the box 0 <= x <= 24, |y| <= 7, 0 <= z <= 11, its top edge
 /// at y = 7 rounded 3, joined to the boss of radius 4 about x = 6, y = 0 from z = 10.5 to 19.5,
 /// which touches the round's tangent edge y = 4 on the top at one point, shelled 1 inward open at
