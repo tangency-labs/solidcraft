@@ -591,6 +591,20 @@ impl Assembly<'_> {
             let Some(ax) = found else {
                 return Err(format!("face #{step}: {}", unsupported("a face winding around a surface with no seam frame")));
             };
+            if let ([a, b], []) | ([], [a, b]) = (up.as_slice(), down.as_slice())
+                && let Some([lower, upper]) = self.cone_band_rims(face, &ax, [*a, *b])
+            {
+                // The cone has one band between these parallels. Its interior is above the
+                // lower rim and below the upper rim, even if both bounds were written alike.
+                let reverse = if up.is_empty() { lower } else { upper };
+                let Some(Bound::Edges(rim)) = self.faces.get_mut(fi).and_then(|f| f.loops.get_mut(reverse)) else {
+                    return Err("loop reference".into());
+                };
+                super::reverse(rim);
+                self.inner_loops_turned += 1;
+                up = vec![lower];
+                down = vec![upper];
+            }
             // The face lies to the left of its loops in (u, v): above a loop running +u, and on
             // the side of lower u of a loop running +v.
             let (left_of_up, left_of_down) = if ax.kind.winds_in() == 1 { (ax.poles[0], ax.poles[1]) } else { (ax.poles[1], ax.poles[0]) };
@@ -609,6 +623,53 @@ impl Assembly<'_> {
             fi += 1;
         }
         Ok((added, split_faces))
+    }
+
+    /// Identify the lower and upper parallels of one conical band. The winding walk must
+    /// already have found one turn on each loop. Only two full circles whose end heights
+    /// can be strictly ordered and whose spans lie on the cone within tolerance qualify.
+    fn cone_band_rims(&self, face: &super::FaceB, ax: &Axis, [a, b]: [usize; 2]) -> Option<[usize; 2]> {
+        let BSurface::Cone { radius_at_origin, half_angle, .. } = &face.surface else { return None };
+        if face.loops.len() != 2 {
+            return None;
+        }
+        let slope = det::tan(*half_angle);
+        let height = |i| {
+            let Bound::Edges(edges) = face.loops.get(i)? else { return None };
+            let [(edge, _)] = edges.as_slice() else { return None };
+            let edge = self.edges.get(*edge as usize)?;
+            let BCurve::Circle { frame, radius } = &edge.curve else { return None };
+            let [lo, hi] = edge.interval;
+            let [start, end] = edge.vertices;
+            if start != end || !((hi - lo - TAU).abs() <= gamma(32) * TAU) {
+                return None;
+            }
+            let centre = Vec3::from(frame.origin);
+            let d = centre - ax.origin;
+            let z = d.dot(ax.z);
+            let axial = radius * det::hypot(Vec3::from(frame.x_axis).dot(ax.z), Vec3::from(frame.y_axis).dot(ax.z));
+            let radial = (d - ax.z * z).len();
+            let nominal = radius_at_origin + slope * z;
+            let tol = self.tol.max(edge.pcurve_tolerance);
+            let round = gamma(32) * (1.0 + centre.len() + ax.origin.len() + radius + nominal.abs());
+            // Projection onto the radial plane shortens each radius vector by at most its
+            // axial component. Add the centre offset and the cone radius change over that
+            // axial range to bound the entire circle, not just its endpoint.
+            let gap = (radius - nominal).abs() + radial + (1.0 + slope.abs()) * (axial + round) + round;
+            if !(nominal > tol && *radius > tol && gap <= tol) {
+                return None;
+            }
+            let pad = axial + tol + round;
+            Some([z - pad, z + pad])
+        };
+        let ([a_lo, a_hi], [b_lo, b_hi]) = (height(a)?, height(b)?);
+        if a_hi < b_lo {
+            Some([a, b])
+        } else if b_hi < a_lo {
+            Some([b, a])
+        } else {
+            None
+        }
     }
 
     /// Split face `fi`, whose loops wind around its periodic surface more than once (e.g. both

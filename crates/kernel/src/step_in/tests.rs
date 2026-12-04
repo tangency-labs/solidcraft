@@ -583,6 +583,30 @@ fn a_multi_band_cylinder_face_without_an_outer_bound_imports_closed() {
     assert!(rel(m.area, 332.0 * PI) < 1e-6, "area {}", m.area);
 }
 
+/// A capped cone band from r = 3 to r = 5 with height 2 has two +u rims in the STEP face.
+/// After correcting the winding it encloses one frustum of volume 98π/3 and area (34 + 16√2)π.
+#[test]
+fn a_cone_band_with_two_rims_winding_alike_imports_closed() {
+    use std::f64::consts::{PI, SQRT_2};
+
+    let positive = include_str!("../../../../tests/step-regressions/cone_band_rims_same_winding.step");
+    let negative = positive
+        .replace("#26=FACE_BOUND('',#23,.T.);", "#26=FACE_BOUND('',#23,.F.);")
+        .replace("#27=FACE_BOUND('',#25,.T.);", "#27=FACE_BOUND('',#25,.F.);");
+    assert_ne!(positive, negative);
+    for text in [positive, &negative] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("imported as surfaces")), "{:?}", imp.warnings);
+
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert_eq!((m.faces, m.shells), (3, 1));
+        assert!(rel(m.volume, 98.0 * PI / 3.0) < 1e-6, "volume {}", m.volume);
+        assert!(rel(m.area, (34.0 + 16.0 * SQRT_2) * PI) < 1e-6, "area {}", m.area);
+    }
+}
+
 /// A ball of radius 5 and the plane z = 3 written as two faces sharing the plane's circle of
 /// radius 4 about +z (run counter-clockwise about +z): the flat, on the plane with normal
 /// `normal`, its loop the circle run `flat`; the sphere about `axis` (x axis `reference`), its
