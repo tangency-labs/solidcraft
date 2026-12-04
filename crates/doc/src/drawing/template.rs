@@ -10,6 +10,8 @@
 //!
 //! A template applied to a drawing ([`apply`]) gives each sheet its paper, drawing border and title
 //! block, and moves nothing on it. A logo in a block travels with it, its file brought into the drawing.
+//! Its symbols come in too: one with the name of one of the drawing's replaces it where it stands, so
+//! an updated company mark reaches every place the old one sat.
 //!
 //! The built-ins ([`BUILT_INS`]) are made in code when asked for, never stored: ISO A4 to A0, each
 //! for a part and for an assembly, one sheet with the ISO border and the built-in title block
@@ -33,6 +35,7 @@ use solidcraft_geom::title_block::{self, CellKind, TitleBlock};
 use super::image::ImageFile;
 use super::note::Anchor;
 use super::sketch::Owner;
+use super::symbol::Symbol;
 use super::table::Kind;
 use super::{Drawing, FillPaint, SheetComponent};
 use crate::format::DRAWING;
@@ -250,6 +253,18 @@ pub fn read(text: &str) -> Result<Drawing> {
     Ok(template)
 }
 
+/// What applying a template did with one of its symbols ([`apply`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Brought {
+    /// Its id in the drawing.
+    pub symbol: u64,
+    pub name: String,
+    /// It replaced the drawing's symbol of its name, keeping that one's id, so its placements show it.
+    pub replaced: bool,
+    /// The prompts the placements answered that it doesn't ask for: those answers are dropped.
+    pub lost: Vec<String>,
+}
+
 /// What applying a template changed on one sheet ([`apply`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Restyled {
@@ -263,12 +278,14 @@ pub struct Restyled {
 
 /// `drawing` in `template`'s sheet formats: each sheet takes the paper, drawing border and title
 /// block of the template's sheet in its place (its last for the sheets past its own), and keeps the
-/// text typed over a cell while the new block has a text cell of that name. Nothing on a sheet
-/// moves. Answers the drawing, and what changed on each sheet that did.
-pub fn apply(drawing: &Drawing, template: &Drawing, id_source: &mut IdSource) -> Result<(Drawing, Vec<Restyled>)> {
+/// text typed over a cell while the new block has a text cell of that name. The template's symbols
+/// come in ([`symbols_in`]). Nothing on a sheet moves, and no placement comes. Answers the drawing,
+/// what changed on each sheet that did, and each symbol brought.
+pub fn apply(drawing: &Drawing, template: &Drawing, id_source: &mut IdSource) -> Result<(Drawing, Vec<Restyled>, Vec<Brought>)> {
     check(template)?;
     let mut d = drawing.clone();
     let logos = logos_in(&mut d, template, id_source)?;
+    let brought = symbols_in(&mut d, template, id_source)?;
     let mut changed = Vec::new();
     for at in 0..d.sheets.len() {
         let Some(from) = template.sheets.get(at).or(template.sheets.last()) else { continue };
@@ -289,7 +306,45 @@ pub fn apply(drawing: &Drawing, template: &Drawing, id_source: &mut IdSource) ->
     // A logo goes with the block that showed it.
     d.drop_unused_images();
     d.validate()?;
-    Ok((d, changed))
+    Ok((d, changed, brought))
+}
+
+/// Each symbol `template` defines, brought into `d` (#13063): one with the name of one of `d`'s
+/// replaces that one's pieces where it stands, so its placements show it, and drops their answers to
+/// prompts it doesn't ask for; one `d` hasn't got comes with an id of its own; one the same as `d`'s
+/// changes nothing.
+fn symbols_in(d: &mut Drawing, template: &Drawing, id_source: &mut IdSource) -> Result<Vec<Brought>> {
+    let named: BTreeMap<String, u64> = d.symbols.iter().map(|own| (own.name.clone(), own.id)).collect();
+    // Collected once, not per new symbol as `allocate_id` would.
+    let mut in_use: BTreeSet<u64> = d.object_ids().collect();
+    let mut brought = Vec::new();
+    for symbol in &template.symbols {
+        let (id, replaced) = match named.get(&symbol.name) {
+            Some(&own) if d.symbols.by_id(own).is_some_and(|own| own.pieces == symbol.pieces) => continue,
+            Some(&own) => (own, true),
+            None => {
+                let id = id_source.next(&in_use)?;
+                in_use.insert(id);
+                (id, false)
+            }
+        };
+        let new = Symbol { id, ..(**symbol).clone() };
+        let prompts = new.prompts();
+        let mut lost = BTreeSet::new();
+        for placed in d.placed_symbols.iter_mut().filter(|placed| placed.symbol == id) {
+            let stale: Vec<String> = placed.answers.keys().filter(|key| !prompts.contains(key.as_str())).cloned().collect();
+            if !stale.is_empty() {
+                Arc::make_mut(placed).answers.retain(|key, _| prompts.contains(key.as_str()));
+                lost.extend(stale);
+            }
+        }
+        match d.symbols.index_of(id).and_then(|at| d.symbols.get_mut(at)) {
+            Some(own) => *own = Arc::new(new),
+            None => d.symbols.add([Arc::new(new)]),
+        }
+        brought.push(Brought { symbol: id, name: symbol.name.clone(), replaced, lost: lost.into_iter().collect() });
+    }
+    Ok(brought)
 }
 
 /// Each logo file `template` shows, brought into `d` once however many of its sheets show it: the

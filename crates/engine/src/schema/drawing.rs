@@ -184,11 +184,26 @@ pub struct SheetTemplateChange {
     pub lost: Vec<String>,
 }
 
+/// A symbol a template brings into the drawing.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SymbolTemplateChange {
+    /// Its id in the drawing.
+    pub symbol: String,
+    pub name: String,
+    /// It replaced the drawing's symbol of its name, keeping that one's id, so its placements show
+    /// the template's.
+    pub replaced: bool,
+    /// The prompts its placements answered that it doesn't ask for: those answers are dropped.
+    pub lost: Vec<String>,
+}
+
 /// What `drawing.template.apply` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TemplateApplyResult {
     /// Each sheet that changes, in order.
     pub changed: Vec<SheetTemplateChange>,
+    /// Each symbol of the template that comes in, in the template's order.
+    pub symbols: Vec<SymbolTemplateChange>,
     /// The views on a restyled sheet that fall outside its drawing space or over its title block.
     /// None is moved.
     pub outside: Vec<super::drawing_view::OutsideResult>,

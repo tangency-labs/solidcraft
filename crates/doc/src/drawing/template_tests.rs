@@ -117,8 +117,12 @@ fn a_template_applied_gives_each_sheet_its_format() {
     for (cell, text) in [("material", "See note 3"), ("finish", "Black oxide")] {
         Arc::make_mut(&mut d.sheets[0]).title_block_overrides.insert(cell.into(), text.into());
     }
-    assert_eq!(apply(&d, &made("iso-a3-part"), &mut IdSource::seeded(1)).unwrap(), (d.clone(), Vec::new()), "the same template changes nothing");
-    let (applied, changed) = apply(&d, &shop("iso-a2-part", "ISO 13920-B"), &mut IdSource::seeded(1)).unwrap();
+    assert_eq!(
+        apply(&d, &made("iso-a3-part"), &mut IdSource::seeded(1)).unwrap(),
+        (d.clone(), Vec::new(), Vec::new()),
+        "the same template changes nothing"
+    );
+    let (applied, changed, _) = apply(&d, &shop("iso-a2-part", "ISO 13920-B"), &mut IdSource::seeded(1)).unwrap();
     let ids: Vec<u64> = d.sheets.iter().map(|s| s.id).collect();
     let restyled = |sheet| Restyled { sheet, paper: true, border: false, title_block: true, lost: Vec::new() };
     assert_eq!(changed, ids.iter().map(|id| restyled(*id)).collect::<Vec<_>>());
@@ -132,7 +136,7 @@ fn a_template_applied_gives_each_sheet_its_format() {
     let mut renamed = made("iso-a3-part");
     let block = Arc::make_mut(&mut renamed.sheets[0]).title_block.as_mut().unwrap();
     block.cells.iter_mut().find(|cell| cell.name == "finish").unwrap().name = "surface".into();
-    let (applied, changed) = apply(&d, &renamed, &mut IdSource::seeded(1)).unwrap();
+    let (applied, changed, _) = apply(&d, &renamed, &mut IdSource::seeded(1)).unwrap();
     assert_eq!(changed[0], Restyled { sheet: ids[0], paper: false, border: false, title_block: true, lost: vec!["finish".into()] });
     let kept: Vec<&str> = applied.sheets[0].title_block_overrides.keys().map(String::as_str).collect();
     assert_eq!(kept, ["document_type", "general_tolerances", "material"], "the template's note is typed text too, and its cell is still there");
@@ -331,4 +335,43 @@ fn a_template_gives_its_symbols_to_every_new_drawing() {
         assert!([made_mark, placed.id].iter().all(|id| !template.object_ids().any(|old| old == *id)), "{}: ids of its own", drawn.name);
     }
     assert_ne!((first.symbols[0].id, first.placed_symbols[0].id), (second.symbols[0].id, second.placed_symbols[0].id));
+}
+
+/// Applying a template brings its symbols in: a name the drawing hasn't got comes with an id of its
+/// own; one it has is replaced where it stands, so its placements show the template's mark, and an
+/// answer to a prompt the new mark doesn't ask for is dropped and said so. The same marks again change
+/// nothing, and no placement comes with them.
+#[test]
+fn a_template_applied_brings_its_symbols() {
+    let mut d = made("iso-a3-part");
+    let mut id_source = IdSource::seeded(13065);
+    let symbol = d.allocate_id(&mut id_source).unwrap();
+    d.symbols.add([Arc::new(mark(symbol))]);
+    let on_sheet = place(&mut d, symbol, Anchor::Sheet(d.sheets[0].id), Some("C"), &mut id_source);
+    // The company's template: a new mark with no revision, a logo, and the mark placed on its sheet.
+    let mut template = made("iso-a3-part");
+    let new_mark = Symbol { pieces: mark(0).pieces[..1].to_vec(), ..mark(77) };
+    let logo = Symbol { name: "Logo".into(), ..mark(78) };
+    template.symbols.add([Arc::new(new_mark.clone()), Arc::new(logo.clone())]);
+    let anchor = Anchor::Sheet(template.sheets[0].id);
+    template.placed_symbols.add([Arc::new(PlacedSymbol {
+        id: 79,
+        symbol: 77,
+        anchor,
+        at: [10.0, 10.0],
+        scale: 1.0,
+        angle: 0.0,
+        answers: BTreeMap::new(),
+    })]);
+    check(&template).unwrap();
+    let (applied, _, brought) = apply(&d, &template, &mut IdSource::seeded(5)).unwrap();
+    let logo_id = applied.symbols.iter().find(|s| s.name == "Logo").unwrap().id;
+    let mark_brought = Brought { symbol, name: "Mark".into(), replaced: true, lost: vec!["rev".into()] };
+    assert_eq!(brought, [mark_brought, Brought { symbol: logo_id, name: "Logo".into(), replaced: false, lost: Vec::new() }]);
+    assert_eq!(applied.symbols.by_id(symbol).unwrap().pieces, new_mark.pieces, "replaced where it stands");
+    assert!(!d.object_ids().any(|id| id == logo_id), "an id of its own");
+    assert_eq!(applied.placed_symbols.iter().map(|p| p.id).collect::<Vec<_>>(), [on_sheet], "none comes");
+    assert!(applied.placed_symbols.by_id(on_sheet).unwrap().answers.is_empty(), "the answer to `rev` is dropped");
+    let (again, changed, brought) = apply(&applied, &template, &mut IdSource::seeded(6)).unwrap();
+    assert_eq!((&again, changed, brought), (&applied, Vec::new(), Vec::new()), "the same marks change nothing");
 }
