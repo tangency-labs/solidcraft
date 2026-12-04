@@ -247,8 +247,15 @@ pub(crate) fn reconcile(app: &mut SolveApp, ctx: &egui::Context) {
     app.viewport_status.reconcile_summary(ctx, members);
     // The popup is a separate foreground host: the badge's Background layer cannot
     // shield it. Tools deliberately remain eligible for their existing row actions.
+    // A command dialog dismisses a popup open when it starts, but is no higher owner afterwards:
+    // a popup the user opens while it is open sits beside it and edits live (#25927).
+    let dialog_started = app.dialog.is_some() && !app.viewport_status.dialog_open;
+    app.viewport_status.dialog_open = app.dialog.is_some();
+    if dialog_started {
+        app.viewport_status.close_details();
+    }
     let higher_owner = app.prefs_window.shell.open
-        || app.dialog.is_some()
+        || dialog_started
         || app.keymap.open
         || app.ui.palette_open
         || ctx.memory(|memory| memory.top_modal_layer().is_some());
@@ -349,7 +356,8 @@ pub(crate) fn dispatch(app: &mut SolveApp, actions: Vec<StatusAction>) {
             StatusAction::Edit(id) => {
                 if app.preferences.viewport_status_details {
                     if let Some(effect) = effects.iter().find(|effect| identity(effect) == id) {
-                        app.viewport_status.focus_field = Some(crate::viewport_details::primary(effect).into());
+                        // Beside an open command dialog the popup leaves its focus alone.
+                        app.viewport_status.focus_field = app.dialog.is_none().then(|| crate::viewport_details::primary(effect).into());
                         app.viewport_status.open_key = Some(id);
                     }
                 } else if effects.iter().any(|effect| effect.id == StatusId::Section && identity(effect) == id) {

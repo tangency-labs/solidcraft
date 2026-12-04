@@ -76,7 +76,7 @@ pub mod view;
 mod view_context;
 
 use solidcraft_geom::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -97,19 +97,24 @@ pub use cmd::command_specs;
 pub use cmd::dimension_roles;
 pub use cmd::drawing_export::{PrintedPdf, print_pdf};
 pub use cmd::extrude_reach;
+pub use cmd::feature_to_object_target;
 pub use cmd::find_command;
+pub use cmd::joinable_body;
 pub use cmd::motion::AutomaticExplode;
 pub use cmd::normalize_command_id;
 pub use cmd::parameter_completions;
 pub use cmd::resolve_design_links;
+pub use cmd::save_all_skip_reason;
 pub use cmd::scan_align::preview_align as preview_scan_align;
 pub use cmd::settings::MAX_PROFILE_NAME;
 pub use cmd::settings::profile_name;
 pub use cmd::shown_scope;
 pub use cmd::shown_scope_for;
+pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
+pub use cmd::use_step_import_store;
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
 pub use edit_start::SketchDomain;
@@ -439,6 +444,35 @@ struct BodyRename {
     old: String,
     new: String,
     names_only: bool,
+}
+
+/// A rename that kept the evaluated geometry and placement of a single body.
+#[derive(Clone)]
+pub struct BodyNameChange {
+    before_doc: Weak<Document>,
+    after_doc: Weak<Document>,
+    before_model: Weak<solidcraft_doc::ModelState>,
+    after_model: Weak<solidcraft_doc::ModelState>,
+    world: Option<(Weak<solidcraft_doc::ModelState>, Weak<solidcraft_doc::ModelState>)>,
+    pub old: String,
+    pub new: String,
+    pub component: u64,
+    pub feature: u64,
+    /// Old and new display names for the placements of the renamed body.
+    pub placed_names: std::collections::BTreeMap<String, String>,
+}
+
+impl BodyNameChange {
+    /// Was this cache made from the document and model just before the rename?
+    pub fn follows(&self, doc: &Weak<Document>, model: &Weak<solidcraft_doc::ModelState>) -> bool {
+        self.before_doc.ptr_eq(doc) && self.before_model.ptr_eq(model)
+    }
+
+    /// The inputs a scene drew before the rename, if it draws the updated world now.
+    pub fn previous_scene_inputs(&self, world: &Arc<solidcraft_doc::ModelState>) -> Option<(Arc<Document>, Weak<solidcraft_doc::ModelState>)> {
+        let (before, after) = self.world.as_ref()?;
+        (after.as_ptr() == Arc::as_ptr(world)).then_some((self.before_doc.upgrade()?, before.clone()))
+    }
 }
 
 /// Bodies, component placements or timeline features copied in one design, for pasting into another:
@@ -791,9 +825,11 @@ impl WorldCache {
     /// model, by identity, with the same pending moves, pending poses and active placement.
     /// Whatever the placed model is made from has to be compared here, or a stale one is shown.
     fn matches(&self, session: &Session, model: &Arc<solidcraft_doc::ModelState>) -> bool {
-        Arc::ptr_eq(&self.doc, &session.doc)
-            && Arc::ptr_eq(&self.model, model)
-            && self.pending_moves == session.pending_moves
+        Arc::ptr_eq(&self.doc, &session.doc) && Arc::ptr_eq(&self.model, model) && self.same_placement(session)
+    }
+
+    fn same_placement(&self, session: &Session) -> bool {
+        self.pending_moves == session.pending_moves
             && self.pending_poses == session.pending_poses
             && &self.drag_moves == session.drag_moves()
             && self.active_component == session.active_component
@@ -955,6 +991,8 @@ pub struct Session {
     /// Scratch-only owner provenance, independent of the bounded undo vector.
     /// Ordinary sessions keep None; adoption never installs a child's watch map.
     redo_watch: Option<RedoWatch>,
+    /// Only a constructor running inside timeline.redefine may retain the old pattern exclusions.
+    pattern_edit: Option<u64>,
     /// Sketch feature being edited (sketch mode).
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
@@ -1192,6 +1230,7 @@ pub struct Session {
     /// Recent body renames: the design before and after each, and the names, so undo and redo
     /// follow them without evaluating either.
     body_renames: Vec<BodyRename>,
+    body_name_change: Option<BodyNameChange>,
     /// Bodies' contact meshes (shared with scratch copies): a joint driven again meshes no body
     /// that did not change.
     contact_meshes: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_sweep::ContactMeshes>>,
@@ -1717,6 +1756,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: None,
+            pattern_edit: None,
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
@@ -1800,6 +1840,7 @@ impl Session {
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
             body_renames: Vec::new(),
+            body_name_change: None,
             contact_meshes: Default::default(),
             clipboard: Vec::new(),
             sketch_clipboard: None,
@@ -3039,13 +3080,18 @@ impl Session {
                 }
             }
         }
+        let before_model = self.model.state();
         if let Some((old, new, names_only)) = rename
             && names_only
             && self.model.rename_body(&self.doc, &old, &new)
         {
             self.revision += 1;
+            let renamed_doc = self.doc.clone();
             if !self.doc.assembly.joints.is_empty() {
                 let _ = self.solve_joints();
+            }
+            if Arc::ptr_eq(&renamed_doc, &self.doc) {
+                self.body_name_change = self.keep_body_rename(previous, &before_model, old, new);
             }
             return;
         }
@@ -3066,6 +3112,78 @@ impl Session {
         if !self.already_refreshed() {
             self.refresh();
         }
+    }
+
+    /// The most recent rename, while both snapshots it produced are still current.
+    pub fn body_name_change(&self) -> Option<&BodyNameChange> {
+        self.body_name_change
+            .as_ref()
+            .filter(|change| change.after_doc.as_ptr() == Arc::as_ptr(&self.doc) && change.after_model.as_ptr() == Arc::as_ptr(&self.model.state()))
+    }
+
+    fn keep_body_rename(
+        &self,
+        previous: &Arc<Document>,
+        before: &Arc<solidcraft_doc::ModelState>,
+        old: String,
+        new: String,
+    ) -> Option<BodyNameChange> {
+        let after = self.model.state();
+        let (before_body, after_body) = (before.body(&old)?, after.body(&new)?);
+        let component = previous.model_body_component(before_body);
+        if self.doc.model_body_component(after_body) != component || previous.model_body_offset(before_body) != self.doc.model_body_offset(after_body)
+        {
+            return None;
+        }
+        // A definition name that could also be another body's placement label or fallback key
+        // can change that body's world name. Let the usual rebuild resolve those cases.
+        let assembled = !self.doc.occurrences.is_empty();
+        if assembled
+            && ([&old, &new].into_iter().any(|name| name.contains(" (") || name.contains("@occ["))
+                || self.doc.occurrences.iter().any(|occurrence| occurrence.component == 0))
+        {
+            return None;
+        }
+        let placed_names = if !assembled || component == 0 {
+            std::collections::BTreeMap::from([(old.clone(), new.clone())])
+        } else {
+            let before_names = solidcraft_doc::WorldNames::new(previous, before);
+            let after_names = solidcraft_doc::WorldNames::new(&self.doc, &after);
+            self.doc
+                .component_placement_paths(component)?
+                .into_iter()
+                .map(|path| (before_names.name(&old, component, &path), after_names.name(&new, component, &path)))
+                .collect()
+        };
+        let world = if assembled {
+            self.world_cache.lock().ok().and_then(|mut slot| {
+                let cache = slot.as_mut()?;
+                if !Arc::ptr_eq(&cache.doc, previous) || !Arc::ptr_eq(&cache.model, before) || !cache.same_placement(self) {
+                    return None;
+                }
+                let world = cache.world.as_mut().ok()?;
+                let previous = Arc::downgrade(world);
+                Arc::make_mut(world).follow_body_rename(&placed_names, after_body);
+                cache.doc = self.doc.clone();
+                cache.model = after.clone();
+                cache.frames = Arc::default();
+                Some((previous, Arc::downgrade(world)))
+            })
+        } else {
+            Some((Arc::downgrade(before), Arc::downgrade(&after)))
+        };
+        Some(BodyNameChange {
+            before_doc: Arc::downgrade(previous),
+            after_doc: Arc::downgrade(&self.doc),
+            before_model: Arc::downgrade(before),
+            after_model: Arc::downgrade(&after),
+            world,
+            old,
+            new,
+            component,
+            feature: after_body.feature,
+            placed_names,
+        })
     }
 
     /// Pin the name of every body the features made, as if the body had been renamed to it, and
@@ -3106,17 +3224,17 @@ impl Session {
 
     // Only a table that proves mutual exclusion may keep a requested name through overlap.
     fn configuration_alternatives(&self, first: u64, second: u64) -> bool {
-        use solidcraft_doc::config::{Column, RuleEffect, suppression_cell};
+        use solidcraft_doc::config::{Column, suppression_cell};
 
         let table = &self.doc.configs;
-        let driven = |id| {
-            table.columns.contains(&Column::Suppress(id))
-                || table.rules.iter().any(|rule| rule.enabled && matches!(rule.effect, RuleEffect::DriveSuppression { feature, .. } if feature == id))
-        };
-        if first == second || table.rows.is_empty() || !driven(first) || !driven(second) {
+        if first == second || table.rows.is_empty() {
             return false;
         }
-        if table.rules.is_empty() {
+        let driven = self.doc.configuration_suppression_targets();
+        if !driven.contains(&first) || !driven.contains(&second) {
+            return false;
+        }
+        if table.rules.is_empty() && !table.columns.iter().any(|column| matches!(column, Column::SuppressFolder(_))) {
             let column = |id| table.columns.iter().position(|column| *column == Column::Suppress(id));
             let (Some(a), Some(b)) = (column(first), column(second)) else { return false };
             return table.rows.iter().all(|row| {
@@ -3124,7 +3242,7 @@ impl Session {
                 matches!((suppressed(a), suppressed(b)), (Some(a), Some(b)) if a || b)
             });
         }
-        // Rules can override table cells; use the same effective suppression as activation.
+        // Rules and folders can override feature cells; use the same effective suppression as activation.
         table.rows.iter().all(|row| {
             let mut trial = self.doc.as_ref().clone();
             trial.apply_configuration(row.id).is_ok()
@@ -3195,6 +3313,7 @@ impl Session {
             // Results are in timeline order: the feature's own index first, the search only when not.
             let r = self.model.results.get(i).filter(|r| r.id == f.id).or_else(|| self.model.result(f.id));
             let Some(r) = r.filter(|r| r.error.is_none() && !r.skipped && !r.stale) else { continue };
+            let layout = r.state.pattern_body_layout(f.id);
             let made = match known.remove(&f.id).filter(|(state, _)| std::sync::Weak::as_ptr(state) == Arc::as_ptr(&r.state)) {
                 Some(entry) => made_bodies.entry(f.id).or_insert(entry),
                 None => made_bodies.entry(f.id).or_insert_with(|| {
@@ -3213,9 +3332,10 @@ impl Session {
             // mean the same copies read source by source. The copies of a source the pattern
             // left out keep the names stored for them, in their places.
             let left_out = r.state.pattern_left_out(f.id);
-            if f.pins_every_body_name() && (f.pattern_names_in_order || made.len() != f.body_names.len() || !left_out.is_empty()) {
+            if layout.is_some() || f.pins_every_body_name() && (f.pattern_names_in_order || made.len() != f.body_names.len() || !left_out.is_empty())
+            {
                 let made: Vec<String> = made.iter().map(|n| n.to_string()).collect();
-                let names = f.pattern_pins(&made, left_out).map_or(made, |(names, _)| names);
+                let names = f.pattern_pins(&made, left_out, layout).map_or(made, |(names, _)| names);
                 if f.pattern_names_in_order || names != f.body_names {
                     pins.push((f.id, names));
                 }
@@ -3487,9 +3607,126 @@ impl Session {
         self.settle_value_edit_with_joints(solved_before).map(|_| ())
     }
 
+    /// Snapshot the current `(copy -> source)` pairs (when active) and pre-rebuild `body_names` of
+    /// each existing body-copying feature before a rebuild, without bumping `self.doc`'s `Arc`
+    /// reference count, so newly added copies (e.g. when a pattern count parameter increases) can
+    /// inherit their source body's appearance, edge visibility, and collision shape without altering
+    /// existing copies.
+    fn snapshot_copy_bodies(&self) -> std::collections::HashMap<u64, (Option<std::collections::HashMap<String, String>>, Vec<String>)> {
+        let mut out = std::collections::HashMap::new();
+        if self.model.is_stale() {
+            return out;
+        }
+        let limit = self.doc.marker.unwrap_or(self.doc.features.len()).min(self.doc.features.len());
+        for (index, f) in self.doc.features.iter().enumerate() {
+            let Some(sources) = cmd::copy_sources_of(&f.kind) else {
+                continue;
+            };
+            let active_pairs =
+                (index < limit && !f.suppressed && self.model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale))
+                    .then(|| cmd::copy_pairs_for(self, f.id, &sources).map(|pairs| pairs.into_iter().collect()))
+                    .flatten();
+            out.insert(f.id, (active_pairs, f.body_names.clone()));
+        }
+        out
+    }
+
+    /// Copy each seed body's body-level appearance, edge visibility, and collision shape onto any
+    /// copy bodies newly emitted by existing body-copying features after a rebuild (such as raising
+    /// a pattern's count parameter or switching configuration rows), leaving existing copies and
+    /// explicit overrides untouched.
+    fn inherit_new_copy_appearances(
+        &mut self,
+        previous_copies: &std::collections::HashMap<u64, (Option<std::collections::HashMap<String, String>>, Vec<String>)>,
+    ) -> bool {
+        if self.model.is_stale() || previous_copies.is_empty() {
+            return false;
+        }
+        let limit = self.doc.marker.unwrap_or(self.doc.features.len()).min(self.doc.features.len());
+        let candidates: Vec<(u64, Vec<String>)> = self
+            .doc
+            .features
+            .iter()
+            .take(limit)
+            .filter(|f| !f.suppressed && previous_copies.contains_key(&f.id))
+            .filter_map(|f| Some((f.id, cmd::copy_sources_of(&f.kind)?)))
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        let before_ptr = Arc::as_ptr(&self.doc) as usize;
+        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        let refreshed_before = self.refreshed_doc.clone();
+        let mut changed = false;
+        for (id, sources) in candidates {
+            if !self.model.result(id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale) {
+                continue;
+            }
+            let Some(pairs) = cmd::copy_pairs_for(self, id, &sources) else {
+                continue;
+            };
+            let Some((prev_map, prev_names)) = previous_copies.get(&id) else {
+                continue;
+            };
+            for (copy, source) in pairs {
+                let existed = match prev_map {
+                    Some(map) => map.get(&copy).is_some_and(|old| old == &source),
+                    None => prev_names.iter().any(|name| name == &copy),
+                };
+                if existed {
+                    continue;
+                }
+                let config_governs_appearance = self.doc.configs.active.is_some()
+                    && self.doc.configs.columns.iter().any(|col| matches!(col, solidcraft_doc::config::Column::Appearance(name) if name == &copy));
+                if !config_governs_appearance
+                    && !self.doc.appearances.bodies.contains_key(&copy)
+                    && let Some(look) = self.doc.appearances.bodies.get(&source).cloned()
+                {
+                    self.doc_mut().appearances.bodies.insert(copy.clone(), look);
+                    changed = true;
+                }
+                if !self.doc.edgeless_bodies.contains(&copy) && self.doc.edgeless_bodies.contains(&source) {
+                    self.doc_mut().edgeless_bodies.insert(copy.clone());
+                    changed = true;
+                }
+                if !self.doc.collision_shapes.contains_key(&copy)
+                    && let Some(shape) = self.doc.collision_shapes.get(&source).copied()
+                {
+                    self.doc_mut().collision_shapes.insert(copy, shape);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.model.refingerprint_shared(&self.doc, keep);
+            if let Ok(mut cache) = self.world_cache.lock()
+                && let Some(cache) = cache.as_mut()
+                && Arc::as_ptr(&cache.doc) as usize == before_ptr
+            {
+                cache.doc = self.doc.clone();
+            }
+            if let Some((doc, _)) = self.joints_settled.as_mut()
+                && Arc::as_ptr(doc) as usize == before_ptr
+            {
+                *doc = self.doc.clone();
+            }
+            if let Some((doc_ptr, state_weak, validation, heal)) = refreshed_before
+                && doc_ptr == before_ptr
+                && state_weak.strong_count() > 0
+                && std::sync::Weak::as_ptr(&state_weak) == Arc::as_ptr(&self.model.state())
+                && self.model.validation() == validation
+                && solidcraft_doc::kernel::heals_tolerance_defects() == heal
+            {
+                self.refreshed_doc = Some((Arc::as_ptr(&self.doc) as usize, state_weak, validation, heal));
+            }
+        }
+        changed
+    }
+
     /// Variant of [`Session::settle_value_edit`] that returns the joint solver report from the refresh.
     pub(crate) fn settle_value_edit_with_joints(&mut self, solved_before: &SketchValues) -> Result<Option<solidcraft_doc::joints::Solution>> {
         let before = self.active_sketch.zip(self.doc.marker).map(|_| self.model.state());
+        let previous_copies = self.snapshot_copy_bodies();
         // The solved geometry each sketch had before the edit, for the shrink/fling checks
         // after the refresh below (the same checks `settle` runs on an edit's own solve).
         let solved_geometry: std::collections::BTreeMap<u64, solidcraft_sketch::Sketch> =
@@ -3607,6 +3844,7 @@ impl Session {
         if let Some(before) = before {
             self.keep_legacy_extrude_profiles(&before);
         }
+        self.inherit_new_copy_appearances(&previous_copies);
         Ok(solved)
     }
 
@@ -3771,7 +4009,7 @@ impl Session {
         // A disabled command must not evaluate a stale model merely because it was tried from a
         // drawing. Shared sheet tools read only drawing data.
         if self.open_drawing.is_some() {
-            spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
+            spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         }
         let reads_model = spec.reads_model
             && !(self.sheet_sketching() && spec.part == cmd::Part::Sketch)
@@ -3793,7 +4031,7 @@ impl Session {
                 self.background_checks = background;
             }
         }
-        spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
+        spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         // The normal refresh below evaluates both suppression and a restored sketch marker.
         // A sketch edit can rebuild later features in place, so compare to when the sketch opened.
         let working_before = match spec.id {
@@ -3862,6 +4100,14 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
+        let track_copy_appearances = outermost
+            && live.is_none()
+            && spec.effect == craft_plugin::Effect::Edit
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as");
+        // Only hold a strong handle when tracking copy appearances on non-live edits: live drag
+        // frames rely on `Arc::make_mut` updating `ModelState` in place (strong=1, weak=0).
+        let before_state = track_copy_appearances.then(|| self.model.state());
+        let previous_copies = if track_copy_appearances { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match live {
             Some(run) => run(self, params),
             None => (spec.run)(self, params).map(|v| (v, None)),
@@ -3886,7 +4132,10 @@ impl Session {
         // the design goes back as it was (solidcore#3247). Opening, starting or recovering a
         // design (which replaces the session) keeps its own Cancel: the features not yet built
         // are skipped and what is built so far is shown (#10577).
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements {
+        // A successful Save As Mesh already published the file. Keep its reply if Cancel came
+        // in during that write.
+        let mesh_written = spec.id == "file.save_mesh" && params.get("slicer").is_none_or(Value::is_null) && r.is_ok();
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r
@@ -3915,6 +4164,16 @@ impl Session {
             }
             value => value,
         };
+        // Part numbers built from parameters follow them, in the same undo step (#26038).
+        if r.is_ok()
+            && outermost
+            && spec.undoable
+            && self.replacements == replacements
+            && !Arc::ptr_eq(&self.doc, &before.doc)
+            && let Some(next) = self.doc.refreshed_part_numbers()
+        {
+            self.doc = Arc::new(next);
+        }
         // A parameter error that did not name the command names it here: the engine knows which
         // command ran, and the reader of the parameters may not (#6651).
         let r = match r {
@@ -4046,6 +4305,13 @@ impl Session {
                         }
                     }
                     if pin {
+                        if !display_only
+                            && self.replacements == replacements
+                            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+                            && before_state.is_some_and(|prev| !Arc::ptr_eq(&prev, &self.model.state()))
+                        {
+                            self.inherit_new_copy_appearances(&previous_copies);
+                        }
                         self.pin_body_names();
                         self.pin_dropped_link_names();
                     }
@@ -4399,6 +4665,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: Some(redo_watch),
+            pattern_edit: None,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             view_context: self.view_context.clone(),
@@ -4491,6 +4758,7 @@ impl Session {
             dirty_cache: Default::default(),
             clearance_cache: self.clearance_cache.clone(),
             body_renames: self.body_renames.clone(),
+            body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
             clipboard: self.clipboard.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
@@ -5075,6 +5343,7 @@ impl Session {
         merge_hidden(&mut self.visibility.disabled_occurrences, &start.disabled_occurrences, &computed.visibility.disabled_occurrences);
         merge_hidden(&mut self.visibility.hidden_folders, &start.hidden_folders, &computed.visibility.hidden_folders);
         self.body_renames = computed.body_renames;
+        self.body_name_change = computed.body_name_change;
         // Only committed source reads cross back from the worker. A no-op read must not
         // replace a disk observation made since this evaluation began; changed source bytes
         // being committed still describe a new design state and publish their read observation.

@@ -101,11 +101,20 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.curvature";
+    let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b"])?;
     let (mut before, mut residual) = (None, None);
     let (id, info) = edit(s, p, cmd, true, |sk, _| {
         let a = curve(sk, p.get("a"), cmd)?;
         let b = curve(sk, p.get("b"), cmd)?;
         before = Some(dof_now(sk));
+        // When a curve meets a projected curve at coinciding endpoints (different point indices),
+        // tie the endpoints with Coincident so the joint stays attached while solving G2.
+        if let Some((pa, pb)) = sk.smooth_ends(a, b)
+            && pa != pb
+            && !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == pa && q == pb) || (p == pb && q == pa)))
+        {
+            add_c(sk, ConstraintKind::Coincident { p: pa, q: pb })?;
+        }
         let id = add_c(sk, ConstraintKind::Smooth { a, b })?;
         residual = residual_of(sk, &id);
         Ok(id)
@@ -190,7 +199,7 @@ fn try_add(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, k: ConstraintKin
     let saved = sk.clone();
     let param = if dim {
         let Some(v) = k.value() else { return Ok(None) };
-        let (unit, e) = if k.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.design_length(v) };
+        let (unit, e) = if k.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.measured_length(v) };
         Some(doc.new_model_param(&e, &unit)?)
     } else {
         None
@@ -690,7 +699,8 @@ fn anchor(sk: &Sketch, k: &ConstraintKind) -> Option<Vec2> {
         Horizontal { l } | Vertical { l } => mid(l),
         SymmetricLines { a, b, .. } => Some((mid(a)? + mid(b)?) * 0.5),
         Parallel { a, .. } | Perpendicular { a, .. } | Collinear { a, .. } | Equal { a, .. } | Concentric { a, .. } | Angle { a, .. } => mid(a),
-        Tangent { a, b } | Smooth { a, b } => {
+        Smooth { a, b } => sk.smooth_ends(a, b).and_then(|(pa, _)| pt(pa)).or_else(|| mid(a)),
+        Tangent { a, b } => {
             // At the shared end when there is one.
             let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends());
             match (ends(a), ends(b)) {

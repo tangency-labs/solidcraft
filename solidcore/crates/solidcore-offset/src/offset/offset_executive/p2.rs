@@ -324,12 +324,13 @@ fn refuse_singular_or_folding_offset(
     };
     match regularity {
         Regularity::Regular => Ok(()),
-        Regularity::Folds { largest } => Err(Failure::new(
+        Regularity::Folds { largest, at } => Err(Failure::new(
             operation,
             OffsetFailure::Folds {
                 face,
                 distance,
                 largest,
+                at,
             },
         )
         .into_error()),
@@ -1906,14 +1907,8 @@ impl OffsetExecutive {
                     let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
                         continue;
                     };
-                    if !eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        radial,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? || marked.contains(&edgeuse)
+                    if !self.is_collapsed_rail(kernel, original, radial)?
+                        || marked.contains(&edgeuse)
                     {
                         continue;
                     }
@@ -2137,14 +2132,7 @@ impl OffsetExecutive {
                     let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
                         continue;
                     };
-                    if eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        radial,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? {
+                    if self.is_collapsed_rail(kernel, original, radial)? {
                         continue;
                     }
                     if !self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)? {
@@ -2173,10 +2161,10 @@ impl OffsetExecutive {
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
             // loop gaps the offset leaves (a local operation's step walls' ends, a solid
             // offset's vertex where two consecutive edges' offsets run parallel), then split
-            // the edges that run past a step wall's corner (after WR-531's caps below, in the
-            // fork's order)
+            // the edges that run past a step wall's corner or a gap segment's end (after
+            // WR-531's caps below, in the fork's order)
             self.reconstruct_periodic_boundaries(kernel, original, notifications)?;
-            self.close_loop_gaps(kernel, original, notifications)?;
+            let gap_ends = self.close_loop_gaps(kernel, original, notifications)?;
 
             // Not upstream (WR-531; the fork's tangency-labs/smlib@d5dadaa): a vertex where
             // one face closes on itself to a point (a cone's apex, the tip of a drilled hole:
@@ -2233,7 +2221,7 @@ impl OffsetExecutive {
             }
 
             if self.operation() == OffsetOperation::LocalOperation {
-                self.split_edges_at_step_corners(kernel, notifications)?;
+                self.split_edges_at_step_corners(kernel, &gap_ends, notifications)?;
             }
 
             // Not upstream (WR-341, tangency-labs/solidcore#977): the excess faces are found
@@ -2850,6 +2838,29 @@ impl OffsetExecutive {
         // Not upstream: the margin this face's surface is extended by, from its edges'
         // sector angles and the offset (upstream extends by five offsets).
         self.record_extension_reach(kernel, original, id, faceuse)?;
+        // Not upstream (solidcraft#17130): a plane strip between two plane faces (a chamfer)
+        // whose inset is empty between its rails gets no offset face either: the faces
+        // beside it are mated across it, as across a collapsed round below
+        if extended
+            && self.inset()
+            && self.extend_convex_edges()
+            && self.local_faces.is_empty()
+            && self.operation() != OffsetOperation::LocalOperation
+        {
+            let unmoved = self.shell_faces().to_vec();
+            if let Some(rails) = super::eliminated_strip::rails(
+                kernel,
+                original,
+                id,
+                self.offset_distance(),
+                self.tangency_tol_degrees(),
+                &unmoved,
+            )? {
+                self.collapsed_faces.push(id);
+                self.eliminated_strips.insert(id, rails);
+                return Ok(());
+            }
+        }
         let (mut surface, ssi) = if self.local_faces.is_empty() {
             let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
                 self.offset_distance(),

@@ -275,7 +275,7 @@ fn physical_material_panel_reviews_saved_si_card_without_changing_the_design() {
 
 #[test]
 fn appearance_is_dense_and_preserves_color_opacity_and_targets() {
-    form("appearance.assign", &["Objects", "Apply To", "Colour", "Opacity", "Library", "Search"]);
+    form("appearance.assign", &["Bodies", "Apply To", "Colour", "Opacity", "Library", "Search"]);
     let mut h = fixture();
     h.app.run("appearance.assign", json!({"bodies":["Body1"],"color":"#336699","opacity":0.123456})).unwrap();
     h.app.start("appearance.assign");
@@ -816,6 +816,30 @@ fn physical_editor(h: &mut Harness) -> &mut crate::material_editor::Editor {
     editor
 }
 
+#[test]
+fn material_card_delete_keeps_sources_until_their_last_property_is_removed() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1800}));
+    h.app.start("material.assign");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"material:new"}})).unwrap();
+    let draft = physical_editor(&mut h).draft.as_mut().unwrap();
+    draft.card_enabled = true;
+    draft.card.add_property("density", &draft.density);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}", crate::tr!("material.editor.sources"))}})).unwrap();
+    h.frames(2);
+    let source_delete = "physical:source:source-1:remove";
+    assert!(scenario::handle_at(source_delete).is_none());
+    h.step(&json!({"click":{"handle":"physical:property:density:remove"}})).unwrap();
+    h.frames(2);
+    let card = &physical_editor(&mut h).draft.as_ref().unwrap().card;
+    assert!(card.properties.is_empty());
+    assert_eq!(card.sources.len(), 1);
+    h.step(&json!({"click":{"handle":source_delete}})).unwrap();
+    assert!(physical_editor(&mut h).draft.as_ref().unwrap().card.sources.is_empty());
+}
+
 fn physical_type(h: &mut Harness, field: &str, text: &str) {
     h.step(&json!({"click":{"handle":format!("material:field:{field}")}})).unwrap();
     h.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -954,6 +978,19 @@ fn complete_physical_card() -> serde_json::Value {
             {"id":"analytic","title":"Original analytic constants","kind":"user_supplied","license":null,"reference":null},
             {"id":"retained","title":"Unused original source retained exactly","kind":"illustrative","license":"MIT","reference":"fixture:unused"}],
         "properties":properties})
+}
+
+#[test]
+fn elasticity_models_keep_independent_draft_constants() {
+    let mut draft = crate::material_editor::PropertyDraft::empty("elasticity", String::new());
+    draft.values = vec!["200e9".into(), "0.3".into()];
+    draft.set_elasticity_model(true);
+    assert_eq!(draft.values, vec![""; 9]);
+    draft.values[0] = "90e9".into();
+    draft.set_elasticity_model(false);
+    assert_eq!(draft.values, ["200e9", "0.3"]);
+    draft.set_elasticity_model(true);
+    assert_eq!(draft.values[0], "90e9");
 }
 
 #[test]
@@ -1483,4 +1520,66 @@ fn configuration_duplicate_folder_headers_include_ids() {
 
     assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Folder: Shared (#{f1})")).is_some());
     assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Folder: Shared (#{f2})")).is_some());
+}
+
+#[test]
+fn personal_materials_survive_preferences_and_seed_new_designs() {
+    let mut source = Harness::new();
+    source.app.run("material.create", json!({"name":"Workshop wood","density_g_cm3":0.7,"color":"#c8a573"})).unwrap();
+    let original = source.app.session.doc.user_material("Workshop wood").unwrap().clone();
+    source.app.run("file.new", json!({})).unwrap();
+    assert_eq!(source.app.session.doc.user_material("Workshop wood"), Some(&original));
+    source.app.run("file.new", json!({"new_tab":true})).unwrap();
+    assert_eq!(source.app.session.doc.user_material("Workshop wood"), Some(&original));
+
+    let mut restarted = Harness::new();
+    restarted.app.load_prefs(&source.app.prefs());
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood"), Some(&original));
+    assert!(restarted.app.session.doc.material_names().contains(&"Workshop wood".to_string()));
+    // A local edit stays local; applying startup defaults never overwrites a design's copy.
+    restarted.app.session.doc_mut().user_materials[0].density = 0.9;
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood").unwrap().density, 0.9);
+    restarted.app.run("file.new", json!({})).unwrap();
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood"), Some(&original));
+    // A failed creation must not add a material to the personal library.
+    assert!(restarted.app.run("material.create", json!({"name":"Invalid","density_g_cm3":-1})).is_err());
+    restarted.app.run("file.new", json!({})).unwrap();
+    assert!(restarted.app.session.doc.user_material("Invalid").is_none());
+}
+
+#[test]
+fn personal_materials_full_library_reports_design_only_and_allows_replacement() {
+    let mut h = Harness::new();
+    h.app.run("material.create", json!({"name":"Saved 0","density_g_cm3":0.7})).unwrap();
+    let template = h.app.session.doc.user_material("Saved 0").unwrap().clone();
+    h.app.session.doc_mut().user_materials.clear();
+    h.app.personal_materials = (0..solidcraft_engine::doc::MAX_USER_MATERIALS)
+        .map(|i| {
+            let mut material = template.clone();
+            material.name = format!("Saved {i}");
+            material
+        })
+        .collect();
+    // This older design still has room even though the personal library is full.
+    h.app.run("material.create", json!({"name":"Design only","density_g_cm3":0.8})).unwrap();
+    assert!(h.app.session.doc.user_material("Design only").is_some());
+    assert_eq!(h.app.personal_materials.len(), solidcraft_engine::doc::MAX_USER_MATERIALS);
+    assert!(!h.app.personal_materials.iter().any(|m| m.name == "Design only"));
+    let (message, _, error) = h.app.status.as_ref().unwrap();
+    assert_eq!(message, "Saved in this design only: your personal library is full (1000 materials).");
+    assert!(!error);
+
+    h.app.status = None;
+    h.app.run("material.create", json!({"name":"sAVED 0","density_g_cm3":1.2})).unwrap();
+    assert!(h.app.status.is_none());
+    assert_eq!(h.app.personal_materials.len(), solidcraft_engine::doc::MAX_USER_MATERIALS);
+    let saved = h.app.personal_materials.iter().find(|m| m.name.eq_ignore_ascii_case("Saved 0")).unwrap();
+    assert_eq!(saved.density, 1.2);
+    let mut restarted = Harness::new();
+    restarted.app.load_prefs(&h.app.prefs());
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert!(restarted.app.session.doc.user_material("Design only").is_none());
+    assert_eq!(restarted.app.session.doc.user_material("sAVED 0").unwrap().density, 1.2);
 }

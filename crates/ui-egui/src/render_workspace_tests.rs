@@ -7989,7 +7989,10 @@ fn render_lighting_methods_show_reasons_and_budgets_without_changing_method_or_d
             assert!(crate::scenario::rect_of("dialog:note:render.lighting_shadow_cpu").is_some());
             assert!(crate::scenario::rect_of("dialog:note:render.lighting_samples_cpu").is_some());
         }
-        assert!(h.widget(h.app.tr_by_id("render.lighting_budget_help")).is_some());
+        // What a control does shows on hover, not as a line of its own (#19269).
+        for help in ["render.lighting_budget_help", "render.lighting_custom_help"] {
+            assert!(crate::scenario::rect_of(&format!("dialog:note:{help}")).is_none(), "{help} is a tooltip");
+        }
         assert_eq!(h.app.render_workspace.view.method, method);
         assert_eq!(h.app.session.revision, revision);
         assert!(Arc::ptr_eq(&before, &h.app.session.doc));
@@ -8881,6 +8884,62 @@ fn automatic_live_cpu_pixels_refresh_without_replacing_final_export_or_saved_set
     assert_ne!(third["generation"], second["generation"]);
     assert_ne!(third["hash"], second["hash"], "camera movement must refresh real live pixels");
     assert_eq!(h.app.session.render_retained_results().unwrap().len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_navigation_shows_the_model_until_pixels_match_the_camera() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    live::advance(&mut h.app, &h.ctx, 1.0);
+    wait_live_complete(&mut h, 1.3);
+    assert!(live::has_picture(&h.app));
+
+    live::hold_navigation(&mut h.app);
+    assert!(!live::has_picture(&h.app), "a held drag shows the model even at the original camera angle");
+    h.app.cam.yaw += 0.3;
+    assert!(!live::has_picture(&h.app), "navigation is handled after the Live tick; never paint the old angle for that frame");
+    assert!(!live::picking_current(&h.app), "a hidden old-camera capture is still ineligible for picking");
+    live::advance(&mut h.app, &h.ctx, 2.0);
+    assert!(!live::has_picture(&h.app), "a new request alone has no pixels");
+    live::hold_navigation(&mut h.app);
+    live::advance(&mut h.app, &h.ctx, 2.5);
+    assert_eq!(live::inspect(&h.app)["pending"], false, "resting during a drag must not start a capture");
+    wait_live_complete(&mut h, 2.6);
+    assert!(live::has_picture(&h.app));
+
+    h.app.run("view.render_live", json!({"paused":true})).unwrap();
+    h.app.cam.distance *= 1.5;
+    live::advance(&mut h.app, &h.ctx, 3.0);
+    assert!(live::has_picture(&h.app), "explicit Pause still shows the captured image");
+    h.app.run("view.render_live", json!({"paused":false})).unwrap();
+    assert!(!live::has_picture(&h.app));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_navigation_uses_the_shaded_preview_with_custom_environment_lighting() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    live::advance(&mut h.app, &h.ctx, 1.0);
+    wait_live_complete(&mut h, 1.3);
+    // Start with a captured image; legacy lighting settings are not valid for a new image job.
+    h.app.render_workspace.view.draft.environment_rotation = 45.0;
+    h.app.render_workspace.view.draft.environment_intensity = 0.5;
+    h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: Some(egui_wgpu::wgpu::TextureFormat::Depth24PlusStencil8),
+        samples: 1,
+        tess: false,
+        oit: false,
+        edges: false,
+    });
+    h.app.render_workspace.host = Some(host_executor(4096, true, 1).unwrap());
+    sync_backend(&mut h.app);
+    h.app.cam.yaw += 0.3;
+    live::hold_navigation(&mut h.app);
+    let rect = h.app.viewport.rect.unwrap();
+    let frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&mut h.app, ui));
+    assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Callback(cb)
+        if cb.callback.downcast_ref::<egui_wgpu::Callback>().and_then(|cb| cb.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>()).is_some())));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -13460,6 +13519,10 @@ fn native_control_does_not_synchronously_hide_render_preparation_inside_engine_b
         assert_eq!(reply["ok"], false, "{method}: {reply}");
         assert_eq!(reply["param_check"], "strict");
         assert!(reply["error"].as_str().unwrap().contains("individual engine.execute"));
+        // #23754: the refusal also has to carry the marker that says nothing ran. Without it the
+        // MCP server's batch reports "it may have run", for a step that never reached the render
+        // host, and tells the caller to inspect the design for a change that cannot have happened.
+        assert!(reply["error"].as_str().unwrap().starts_with(solidcraft_control::NOT_RUN), "{method}: {reply}");
     }
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);

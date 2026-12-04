@@ -3710,7 +3710,7 @@ fn drive_preset_refuses_a_rigid_joint() {
     let mut app = two_boxes();
     let at = |o: &str| json!({"occurrence": o, "point": [25, 10, 5], "z": [1, 0, 0]});
     app.run("joint.create", json!({"type": "rigid", "a": at("A"), "b": at("B"), "name": "Glue"})).unwrap();
-    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true };
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
     let e = preset(&app.session, &mut k, &json!({"joint": "Glue"})).unwrap_err();
     assert!(e.contains("rigid"), "{e}");
 }
@@ -3750,7 +3750,7 @@ fn drive_filters_fully_constrained_joints_and_explains_when_picked() {
         Kind::Assembly(Asm::Drive { joint, .. }) => assert_eq!(h.app.session.doc.assembly.joints[*joint].id, rail),
         k => panic!("{k:?}"),
     }
-    let mut k = Asm::Drive { joint: 2, values: Vec::new(), focus: true };
+    let mut k = Asm::Drive { joint: 2, values: Vec::new(), focus: true, drafts: Default::default() };
     let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
     assert!(err.contains("fully constrained"), "{err}");
 
@@ -3809,7 +3809,7 @@ fn drive_reports_all_constrained_and_suppressed_joints() {
     h.app.dialog = None;
     let hinge = h.app.session.doc.assembly.joints[0].id;
     h.app.run("joint.edit", json!({"joint": hinge, "suppressed": true})).unwrap();
-    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true };
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
     let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
     assert!(err.contains("suppressed"), "{err}");
 
@@ -3945,7 +3945,7 @@ fn components_from_bodies_dialog_select_all_cancel_and_ok() {
     assert_eq!(commands, vec![("component.from_bodies".into(), json!({"bodies":names}))]);
     if let Ok(path) = std::env::var("SOLIDCRAFT_COMPONENTS_DIALOG_EVIDENCE") {
         let ctx = crate::fonts::test_context();
-        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         let mut textures = Default::default();
         for frame in 0..6 {
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
@@ -4140,6 +4140,63 @@ fn interference_checks_off_the_window_thread_and_drops_a_check_of_a_changed_desi
     assert_eq!(overlaps, 1, "the shared volume, drawn in red");
     compute(&mut app, true);
     assert_eq!(state(&app), (None, 0, false), "a check of the design before the change is dropped");
+}
+
+/// Socket Reach (#21884) on the issue's example: Compute checks off the window thread, then the
+/// dialog lists the rib that blocks a 19 mm socket over a bolt head and shows the socket's space
+/// and the rib's part of it; without the rib the socket is clear and only its space is shown.
+#[test]
+fn socket_reach_lists_the_rib_in_the_sockets_way_and_shows_its_space() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 5, "body_name": "Plate"})).unwrap();
+    s.execute("solid.cylinder", &json!({"base": [30, 30, 5], "radius": 6.5, "height": 5, "operation": "new", "body_name": "Head"})).unwrap();
+    s.execute("solid.box", &json!({"corner": [42, 0, 5], "length": 5, "width": 60, "height": 40, "operation": "new", "body_name": "Wall"})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let check = |app: &mut SolveApp| -> (Value, usize) {
+        app.start("inspect.socket_reach");
+        let d = app.dialog.as_mut().expect("the dialog opens");
+        if let Some(input) = d.inputs.first_mut() {
+            input.items = vec![Sel::Edge { body: "Head".into(), index: 0, point: Vec3::new(36.5, 30.0, 10.0) }];
+        }
+        let c = socket_reach(app, app.dialog.as_ref().map_or(&[][..], |d| &d.inputs[..]), "19", "30", false);
+        if let Some(Kind::Assembly(Asm::SocketReach { diameter, length, flip, result, shown, asked, check, .. })) =
+            app.dialog.as_mut().map(|d| &mut d.kind)
+        {
+            (*result, *shown, *check) = (None, Vec::new(), Some(c));
+            *asked = (diameter.clone(), length.clone(), *flip);
+        }
+        for _ in 0..3000 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::dialogs::show(app, ui.ctx()));
+            out.textures_delta.clear();
+            match app.dialog.as_ref().map(|d| &d.kind) {
+                Some(Kind::Assembly(Asm::SocketReach { result: Some(r), shown, check: None, .. })) => return (r.clone(), shown.len()),
+                Some(Kind::Assembly(Asm::SocketReach { .. })) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                _ => panic!("the dialog stays open"),
+            }
+        }
+        panic!("the check never came back");
+    };
+    let (clear, shown) = check(&mut app);
+    assert_eq!(clear["clear"], json!(true), "{clear}");
+    assert_eq!(shown, 1, "the socket's space only");
+    // The result is for a 19 mm socket: a wider one makes it stale, and it goes with its shape.
+    if let Some(Kind::Assembly(Asm::SocketReach { diameter, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) {
+        *diameter = "40".into();
+    }
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::dialogs::show(&mut app, ui.ctx()));
+    out.textures_delta.clear();
+    assert!(
+        matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::SocketReach { result: None, shown, .. })) if shown.is_empty()),
+        "a result for another diameter is dropped"
+    );
+    app.dialog = None;
+    app.run("solid.box", json!({"corner": [39, 26, 5], "length": 3, "width": 8, "height": 40, "operation": "new", "body_name": "Rib"})).unwrap();
+    let (blocked, shown) = check(&mut app);
+    assert_eq!(blocked["blocked"][0]["body"], json!("Rib"), "{blocked}");
+    assert_eq!(shown, 2, "the socket's space and the rib's part of it");
 }
 
 /// The Joint dialog over two boxes, Component 1 taking a pick, in the harness (a real viewport).
@@ -5197,6 +5254,26 @@ fn offsets_typed_as_expressions_stay_expressions_on_a_turned_part() {
     assert_eq!(frame_offsets(&m, ["4 mm", "0"], [4.0, 0.0])[0], json!(m[0][0] * 4.0));
     let up = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     assert_eq!(frame_offsets(&offset_map(&up, 1.0).unwrap(), ["gap", "0"], [4.0, 0.0]), [json!(0.0), json!("gap")]);
+}
+
+#[test]
+fn joint_kind_changes_keep_limits_for_each_type() {
+    let app = two_boxes();
+    let doc = &app.session.doc;
+    let mut form = JointForm::new(false, doc);
+    let rotary = TYPES.iter().position(|name| *name == "revolute").unwrap();
+    let linear = TYPES.iter().position(|name| *name == "slider").unwrap();
+    form.select_kind(rotary);
+    form.fit_limits(doc);
+    form.limits[0] = (true, "25 deg".into(), "64 deg".into());
+    form.select_kind(linear);
+    form.fit_limits(doc);
+    assert_ne!(form.limits[0].1, "25 deg");
+    form.limits[0] = (true, "7 mm".into(), "45 mm".into());
+    form.select_kind(rotary);
+    assert_eq!(form.limits[0], (true, "25 deg".into(), "64 deg".into()));
+    form.select_kind(linear);
+    assert_eq!(form.limits[0], (true, "7 mm".into(), "45 mm".into()));
 }
 
 #[test]

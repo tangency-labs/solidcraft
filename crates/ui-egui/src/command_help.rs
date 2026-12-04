@@ -111,6 +111,7 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.minimum_radius",
     "inspect.overhang",
     "inspect.section",
+    "inspect.socket_reach",
     "inspect.zebra",
     "joint.as_built",
     "joint.cam",

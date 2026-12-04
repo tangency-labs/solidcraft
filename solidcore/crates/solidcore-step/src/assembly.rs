@@ -337,6 +337,8 @@ pub struct Assembly<'t> {
     pub(crate) sense_mismatches: usize,
     /// Line edges whose vertices lie off their line, read as the segment between the vertices.
     pub(crate) lines_between_vertices: usize,
+    /// Edges the file gives no curve, their curve traced where their two faces' surfaces meet.
+    pub(crate) curves_rebuilt: usize,
     /// Inner loops written running the way the outer loop runs, run the other way.
     pub(crate) inner_loops_turned: usize,
     /// Loops that touched another loop of their face at one vertex, made one loop with it
@@ -382,6 +384,7 @@ impl<'t> Assembly<'t> {
             faces: Vec::new(),
             sense_mismatches: 0,
             lines_between_vertices: 0,
+            curves_rebuilt: 0,
             inner_loops_turned: 0,
             loops_joined: 0,
             loops_left_touching: Vec::new(),
@@ -1040,7 +1043,10 @@ impl<'t> Assembly<'t> {
         }
         self.reduce_pole_closed_seams()?;
         self.start_splines_clear_of_faces()?;
-        let seams = self.add_seams()?;
+        let (seams, split_bands) = self.add_seams(&mut shells)?;
+        if split_bands > 0 {
+            notes.push(format!("{split_bands} faces on a periodic surface with several bands split into one face per band"));
+        }
         if seams > 0 {
             notes.push(format!("{seams} seam edges added to faces that wind around their surface"));
         }
@@ -1065,6 +1071,9 @@ impl<'t> Assembly<'t> {
                 "{} sides of spline surfaces that close to a point within {} mm made exact poles (their control points made one)",
                 self.poles_made_exact, self.tol
             ));
+        }
+        if self.curves_rebuilt > 0 {
+            notes.push(format!("{} edges with no curve rebuilt from their faces' intersection", self.curves_rebuilt));
         }
         if self.lines_between_vertices > 0 {
             notes.push(format!("{} line edges whose vertices lie off their LINE read as the segment between them", self.lines_between_vertices));
@@ -1103,6 +1112,15 @@ impl<'t> Assembly<'t> {
             let (label, interval, form) = crate::kernel::form::edge_on(&edge.curve, edge.interval, fr, tr, self.tol)
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
+        }
+        // A face between two edges that run alongside each other within the tolerance is left
+        // out, where the read's own pcurves take it so, decided before it is made.
+        let lenses = self.collapse_coincident_pairs(&mut shells)?;
+        if lenses > 0 {
+            notes.push(format!(
+                "{lenses} faces between two edges that lie within {} mm of each other left out, the two edges made one (SMLib's check fails such a face)",
+                self.tol
+            ));
         }
         // Each face's pcurves; a face whose loops disagree with its same_sense is turned over.
         let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(self.faces.len());
@@ -2038,7 +2056,7 @@ impl<'t> Assembly<'t> {
             }
             None => None,
         };
-        let (form, box_on_form, extent) = match form {
+        let (mut form, box_on_form, extent) = match form {
             Some((f, d, e)) => (Some(f), Some(d), Some(e)),
             None => (None, None, None),
         };
@@ -2154,7 +2172,20 @@ impl<'t> Assembly<'t> {
         // A form ends on a quarter line its face's boundary runs past by up to the tolerance: the
         // pcurves are put on its range, as the face's domain is ([`face_domain`]), and the edges'
         // tolerances cover the move.
-        if let (Some(f), Some(e)) = (&form, extent) {
+        // A cylinder or cone NURBS form is exact and linear in height (`v`). When a fitted smooth
+        // pcurve's control polygon dips slightly past the form's height range (for example, a cubic
+        // Bezier tangent to `v_min` on an obliquely trimmed cone), extending the linear `v` span
+        // covers the control polygon exactly instead of shifting a joint group and creating an
+        // artificial edge gap.
+        if let (Some(f), Some(mut e)) = (form.as_ref(), extent)
+            && !wound
+            && let Some((wider_form, wider_v)) = widen_linear_height_form(&label, f, e, tol, &pcs)
+        {
+            e[1] = wider_v;
+            form = Some(wider_form.clone());
+            surface = wider_form;
+            onto_form(&surface, &label, e, tol, &mut pcs);
+        } else if let (Some(f), Some(e)) = (&form, extent) {
             onto_form(f, &label, e, tol, &mut pcs);
         }
         // A spline face's pcurve may end a little past the patch's knot range (a closed form
@@ -3017,15 +3048,22 @@ fn largest_loop(sizes: &[Option<(f64, f64)>]) -> Option<usize> {
 /// The signed area a closed loop of pcurves encloses in (u, v), integrated along the curves, and
 /// an estimate of the integration's error: half of the integral of `(u - u0) dv - (v - v0) du`
 /// (Green), with `(u0, v0)` the loop's first point. Each edge is integrated knot span by knot span
-/// (the curve is smooth within a span) by an adaptive eight-point Gauss–Legendre rule: a piece is
-/// halved until its halves agree with it, so a rational arc is measured to rounding however its
+/// (the curve is smooth within a span) by an eight-point Gauss–Legendre rule, exact on a polynomial
+/// span of degree at most [`GREEN_EXACT_DEGREE`] (halved once, the halves' disagreement its rounding
+/// error), adaptive on a rational one: a piece is halved until its halves agree with it, so a rational arc is measured to rounding however its
 /// parameter runs, and where the halving budget ends first the disagreement left is the reported
 /// error. Halves agree once they differ by rounding: relative to the piece, or to `scale` (the
 /// loop's rough area, [`loop_area`]) for a piece that adds little. A gap between one edge's end
 /// and the next edge's start (within the file's tolerance) is closed by a straight chord. `None`
 /// for a malformed pcurve. Only call it on a loop [`loop_area`] found closed.
 fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option<(f64, f64)> {
+    loop_area_pieces(l, pcs, scale).map(|(area, _)| area)
+}
+
+/// [`loop_area_integrated`] and the pieces of curve it integrated (each by one eight-point rule).
+fn loop_area_pieces(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option<((f64, f64), usize)> {
     let floor = 1e-15 * scale;
+    let mut pieces = 0usize;
     let ends = |c: &Curve2, forward: bool| -> Option<([f64; 2], [f64; 2])> {
         let [a, b] = c.interval()?;
         let (p, q) = (solidcore_ops::pcurve::eval(c, a)?, solidcore_ops::pcurve::eval(c, b)?);
@@ -3039,9 +3077,22 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
     let mut previous_end: Option<[f64; 2]> = None;
     for (&(_, forward), c) in l.iter().zip(pcs) {
         let [t0, t1] = c.interval()?;
+        // the kernel's form once for the edge: each point converted again would copy the whole
+        // curve, and a fitted pcurve of thousands of spans is evaluated thousands of times
+        let kc = solidcore_convert::curve2(c);
         let knots = match c {
             Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. } => knots,
         };
+        // A polynomial piece of degree p has a Green integrand of degree 2p - 1, which the
+        // eight-point rule takes exactly up to p = 8: its halves differ from it by rounding alone,
+        // which halving again only repeats (where the evaluations round, down to the depth or the
+        // budget). One halving then, its disagreement the error; a rational piece is refined as
+        // before.
+        let exact = match c {
+            Curve2::Spline { knots, points } => knots.len().checked_sub(points.len() + 1).is_some_and(|p| p <= GREEN_EXACT_DEGREE),
+            Curve2::RationalSpline { .. } => false,
+        };
+        let depth = if exact { 0 } else { GREEN_DEPTH };
         let mut breaks = vec![t0];
         breaks.extend(knots.iter().copied().filter(|k| *k > t0 && *k < t1));
         breaks.push(t1);
@@ -3049,8 +3100,9 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
         let mut edge = 0.0;
         for span in breaks.windows(2) {
             let (a, b) = (*span.first()?, *span.get(1)?);
-            let whole = green_piece(c, origin, a, b)?;
-            let (value, e) = green_adaptive(c, origin, [a, b], whole, floor, GREEN_DEPTH, &mut budget)?;
+            let whole = green_piece(&kc, origin, a, b)?;
+            pieces += 1;
+            let (value, e) = green_adaptive(&kc, origin, [a, b], whole, floor, depth, &mut budget)?;
             edge += value;
             error += e;
         }
@@ -3062,23 +3114,27 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
         previous_end = Some(end);
     }
     twice += cross(previous_end?, origin);
-    (twice.is_finite() && error.is_finite()).then_some((0.5 * twice, 0.5 * error))
+    let pieces = pieces + (GREEN_BUDGET - budget);
+    (twice.is_finite() && error.is_finite()).then_some(((0.5 * twice, 0.5 * error), pieces))
 }
 
 /// Most halvings of one piece in [`loop_area_integrated`].
 const GREEN_DEPTH: u32 = 40;
+/// The highest degree of a polynomial pcurve whose Green integrand (degree `2p - 1`) the
+/// eight-point Gauss–Legendre rule of [`green_piece`] integrates exactly (degree 15).
+const GREEN_EXACT_DEGREE: usize = 8;
 /// Most pieces [`loop_area_integrated`] integrates for one loop.
 const GREEN_BUDGET: usize = 100_000;
 
 /// `(u - u0) v' - (v - v0) u'` of `c` over `[a, b]` by eight-point Gauss–Legendre.
-fn green_piece(c: &Curve2, origin: [f64; 2], a: f64, b: f64) -> Option<f64> {
+fn green_piece(c: &solidcore::eval::Curve2, origin: [f64; 2], a: f64, b: f64) -> Option<f64> {
     const NODES: &[f64] = &[0.1834346424956498, 0.525532409916329, 0.7966664774136267, 0.9602898564975363];
     const WEIGHTS: &[f64] = &[0.362683783378362, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
     let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
     let mut sum = 0.0;
     for (x, w) in NODES.iter().zip(WEIGHTS) {
         for t in [mid - half * x, mid + half * x] {
-            let (p, d) = solidcore_ops::pcurve::eval_d1(c, t)?;
+            let (p, d) = solidcore::eval::pcurve::eval_d1(c, t)?;
             sum += w * half * ((p[0] - origin[0]) * d[1] - (p[1] - origin[1]) * d[0]);
         }
     }
@@ -3088,7 +3144,15 @@ fn green_piece(c: &Curve2, origin: [f64; 2], a: f64, b: f64) -> Option<f64> {
 /// [`green_piece`] over `[a, b]` (`whole` its value there) refined by halving until the halves
 /// agree with the whole to rounding (relative, or within `floor`), at most `depth` times and within
 /// `budget` pieces: the value, and the disagreement left where the refining ended early.
-fn green_adaptive(c: &Curve2, origin: [f64; 2], [a, b]: [f64; 2], whole: f64, floor: f64, depth: u32, budget: &mut usize) -> Option<(f64, f64)> {
+fn green_adaptive(
+    c: &solidcore::eval::Curve2,
+    origin: [f64; 2],
+    [a, b]: [f64; 2],
+    whole: f64,
+    floor: f64,
+    depth: u32,
+    budget: &mut usize,
+) -> Option<(f64, f64)> {
     let m = 0.5 * (a + b);
     let (left, right) = (green_piece(c, origin, a, m)?, green_piece(c, origin, m, b)?);
     *budget = budget.saturating_sub(2);
@@ -3181,6 +3245,111 @@ fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
 /// domain); the pcurve moves by no more than its points did, a gap the edges' tolerances are
 /// measured to cover (`raise_edges`). A point further out than its share of the reach is left as
 /// it is, for the record check to refuse. The number of control point coordinates moved.
+/// Extend a cylinder or cone NURBS form's linear height (`v`) range to cover pcurve control points
+/// that lie slightly outside `[v0, v1]` (within [`form_reach`]'s height allowance and strictly clear
+/// of a cone's apex), keeping `u_knots` and the `(u, v)` parametrisation unchanged.
+fn widen_linear_height_form(
+    label: &BSurface,
+    form: &BSurface,
+    domain: [[f64; 2]; 2],
+    tolerance: f64,
+    pcs: &[Vec<Curve2>],
+) -> Option<(BSurface, [f64; 2])> {
+    let cone_params = match label {
+        BSurface::Cylinder { .. } => None,
+        BSurface::Cone { radius_at_origin, half_angle, .. } => Some((*radius_at_origin, det::tan(*half_angle))),
+        _ => return None,
+    };
+    let BSurface::RationalSpline { u_knots, v_knots, homogeneous } = form else {
+        return None;
+    };
+    let [v0, v0_dup, v1_dup, v1] = *v_knots.as_slice() else {
+        return None;
+    };
+    if v0 != v0_dup || v1 != v1_dup || !(v0.is_finite() && v1.is_finite() && v1 > v0) {
+        return None;
+    }
+    if homogeneous.is_empty() || homogeneous.iter().any(|row| row.len() != 2) {
+        return None;
+    }
+    let reach = form_reach(label, domain[1], tolerance)[1];
+    if !(reach.is_finite() && reach > 0.0) {
+        return None;
+    }
+    let (mut new_v0, mut new_v1) = (v0, v1);
+    for c in pcs.iter().flatten() {
+        let mut consider = |v: f64| {
+            if !v.is_finite() {
+                return;
+            }
+            if v < new_v0 && v0 - v <= reach {
+                new_v0 = v;
+            } else if v > new_v1 && v - v1 <= reach {
+                new_v1 = v;
+            }
+        };
+        match c {
+            Curve2::Spline { points, .. } => {
+                for p in points {
+                    consider(p[1]);
+                }
+            }
+            Curve2::RationalSpline { homogeneous, .. } => {
+                for h in homogeneous {
+                    if h[2].is_finite() && h[2] > 0.0 {
+                        consider(h[1] / h[2]);
+                    }
+                }
+            }
+        }
+    }
+    if new_v0 == v0 && new_v1 == v1 {
+        return None;
+    }
+    // Keep a cone strictly on the same nappe, away from its apex.
+    if let Some((r0, slope)) = cone_params {
+        let r_old_lo = r0 + v0 * slope;
+        let r_old_hi = r0 + v1 * slope;
+        let max_r = r_old_lo.abs().max(r_old_hi.abs());
+        let min_r = 1e-6 * max_r;
+        let r_new_lo = r0 + new_v0 * slope;
+        let r_new_hi = r0 + new_v1 * slope;
+        let sign = if r_old_lo + r_old_hi >= 0.0 { 1.0 } else { -1.0 };
+        if !(r_new_lo * sign > min_r) {
+            new_v0 = v0;
+        }
+        if !(r_new_hi * sign > min_r) {
+            new_v1 = v1;
+        }
+        if new_v0 == v0 && new_v1 == v1 {
+            return None;
+        }
+    }
+    let span = v1 - v0;
+    let s0 = (new_v0 - v0) / span;
+    let s1 = (new_v1 - v0) / span;
+    let widened: Vec<Vec<[f64; 4]>> = homogeneous
+        .iter()
+        .map(|row| {
+            let [a, b] = *row.as_slice() else {
+                return None;
+            };
+            let (wa, wb) = (a[3], b[3]);
+            if !(wa.is_finite() && wb.is_finite() && wa > 0.0 && wb > 0.0 && (wa - wb).abs() <= 1e-12 * wa.max(wb)) {
+                return None;
+            }
+            let pa = [a[0] / wa, a[1] / wa, a[2] / wa];
+            let pb = [b[0] / wb, b[1] / wb, b[2] / wb];
+            let lerp = |s: f64, w: f64| [(pa[0] + (pb[0] - pa[0]) * s) * w, (pa[1] + (pb[1] - pa[1]) * s) * w, (pa[2] + (pb[2] - pa[2]) * s) * w, w];
+            Some(vec![lerp(s0, wa), lerp(s1, wb)])
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((
+        BSurface::RationalSpline { u_knots: u_knots.clone(), v_knots: vec![new_v0, new_v0, new_v1, new_v1], homogeneous: widened },
+        [new_v0, new_v1],
+    ))
+}
+
 pub(crate) fn onto_form(form: &BSurface, label: &BSurface, domain: [[f64; 2]; 2], tolerance: f64, pcs: &mut [Vec<Curve2>]) -> usize {
     let reach = form_reach(label, domain[1], tolerance);
     let ranges = solidcore_ops::label::surface_natural(form);

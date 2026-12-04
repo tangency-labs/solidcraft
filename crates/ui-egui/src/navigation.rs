@@ -926,7 +926,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let pen = app.pen_seen || app.preferences.pencil_mode;
     let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
         && (pen || (app.tool.is_none() && app.dialog.is_none()))
-        && app.viewport.context_menu.is_none();
+        && app.viewport.context_menu.is_none()
+        // A finger held still selects from then on (`select_other::track_hold`), not orbits.
+        && !crate::select_other::holding(app);
     let had_touch = app.viewport.touch.owned;
     // Pencil mode's palms (a touch that landed while the pen tip was down) stay out of the
     // gesture; palms that a second finger turned into a gesture join it where they are now.
@@ -1294,6 +1296,20 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         })
         .filter(|m| allowed(*m));
     let mode = if touch.active { touch.mode } else { mode };
+    // A pen button set to Orbit turns the view while it's held and the pen moves (`pen_buttons`):
+    // only the view the hold started on, as a mouse orbit does, and once a frame. It keeps turning
+    // when the pen leaves the view, as a mouse orbit's drag does.
+    let pen_from = app.pen_buttons.orbit_from();
+    let pen_owns = pen_from.is_some_and(|p| {
+        ui.is_enabled() && input_rect.contains(p) && !on_control(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id())
+    });
+    if pen_owns && caps.orbit && !touch.active {
+        let pen = app.pen_buttons.take_orbit();
+        if pen != egui::Vec2::ZERO {
+            app.cancel_view_animation();
+            orbit(app, rect, f64::from(pen.x), f64::from(pen.y), pen_from);
+        }
+    }
     if touch.active {
         if touch.delta != egui::Vec2::ZERO || touch.zoom != 1.0 && touch.zoom > 0.0 {
             app.cancel_view_animation();
@@ -5813,12 +5829,12 @@ mod tests {
         assert!(!prefs.touchscreen_navigation);
         assert!(!prefs.pencil_mode);
         let mut app = crate::SolveApp::new(Default::default(), Default::default());
-        crate::prefs::control(&mut app, &json!({"open":"Navigation", "touchscreen_navigation":true})).unwrap();
+        crate::prefs::control(&mut app, &json!({"open":"Pen & Touch", "touchscreen_navigation":true})).unwrap();
         crate::prefs::control(&mut app, &json!({"button":"apply"})).unwrap();
         let mut other = crate::SolveApp::new(Default::default(), Default::default());
         other.load_prefs(&app.prefs());
         assert!(other.preferences.touchscreen_navigation);
-        crate::prefs::control(&mut app, &json!({"open":"Navigation", "button":"defaults"})).unwrap();
+        crate::prefs::control(&mut app, &json!({"open":"Pen & Touch", "button":"defaults"})).unwrap();
         assert!(!app.preferences.touchscreen_navigation);
         crate::prefs::control(&mut app, &json!({"button":"cancel"})).unwrap();
         assert!(app.preferences.touchscreen_navigation);

@@ -1731,24 +1731,25 @@ impl Body {
     }
 
     /// This body as the rounds of `edges` (each an edge of `before`, in its edge order, with its
-    /// radius) made it from `before` ([`crate::blend_corner::Rounds`]).
-    pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>) -> Self {
-        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::Rounds { before: before.clone(), edges }));
+    /// radius), turning at sharp side edges as `turn` says, made it from `before`
+    /// ([`crate::blend_corner::Rounds`]).
+    pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Self {
+        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::Rounds { before: before.clone(), edges, turn }));
         self
     }
 
     /// The constant-radius rounds that made this body, when they did: the body they were made
-    /// on, and each edge they rounded (its index in that body's edge order) with its radius. A
-    /// later round at a corner where they meet blends them again with it, so a saved model
-    /// keeps this with the body ([`Body::with_rounds_of`]).
-    pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)])> {
-        self.rounds.as_deref().map(|r| (&r.before, r.edges.as_slice()))
+    /// on, each edge they rounded (its index in that body's edge order) with its radius, and how
+    /// they turn at sharp side edges. A later round at a corner where they meet blends them again
+    /// with it, so a saved model keeps this with the body ([`Body::with_rounds_of`]).
+    pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)], crate::FilletTurn)> {
+        self.rounds.as_deref().map(|r| (&r.before, r.edges.as_slice(), r.turn))
     }
 
-    /// This body as the rounds of `edges` made it from `before`, as [`Body::rounds`] gave them
-    /// (read back from a saved model). Refused unless every edge is one of `before`'s, every
-    /// radius a fillet's, and this body's history is over `before`.
-    pub fn with_rounds_of(self, before: &Body, edges: Vec<(usize, f64)>) -> Result<Body> {
+    /// This body as the rounds of `edges` (turning as `turn` says) made it from `before`, as
+    /// [`Body::rounds`] gave them (read back from a saved model). Refused unless every edge is
+    /// one of `before`'s, every radius a fillet's, and this body's history is over `before`.
+    pub fn with_rounds_of(self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Result<Body> {
         let bad = |what: &str| KernelError::Invalid(format!("rounds: {what}"));
         if edges.is_empty() || edges.len() > before.edge_count() {
             return Err(bad("no edges, or more than the body has"));
@@ -1758,7 +1759,7 @@ impl Body {
         }
         let history = self.history().filter(|h| h.operands == 1).ok_or_else(|| bad("the body has no history over the body before them"))?;
         history.check_counts((self.face_count(), self.edge_count()), &[(before.face_count(), before.edge_count())])?;
-        Ok(self.with_rounds(before, edges))
+        Ok(self.with_rounds(before, edges, turn))
     }
 
     /// This body with no history: an operation whose history is not known.
@@ -2393,7 +2394,7 @@ impl Body {
         let movable = *self.placing.movable.get_or_init(|| {
             let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
             let source = self.record.lazy().map_or_else(|| self.record.arc().clone(), |m| m.source().clone());
-            let moves = crate::placement::Rigid::of_matrix(&identity).and_then(|id| crate::placement::moved(&source, &id)).is_some();
+            let moves = crate::placement::Rigid::of_matrix(&identity).and_then(|id| crate::placement::moved_record(&source, &id)).is_some();
             let blended = source
                 .faces
                 .iter()
@@ -3082,17 +3083,28 @@ impl Body {
 
     /// Edges with polylines (index = the record's edge index).
     pub fn edges(&self, tol: f64) -> Result<Vec<EdgeInfo>> {
+        self.each_edge(tol, |index, edge, points| {
+            let (mid, length) = match edge {
+                Some(edge) => edge_mid_length(edge, &points),
+                None => polyline_mid(&points),
+            };
+            EdgeInfo { index, points, mid, length }
+        })
+    }
+
+    /// Each edge's polyline (index = the record's edge index), the points [`Body::edges`] gives,
+    /// without the exact midpoint and arc length it measures on every curved edge: for callers
+    /// that read only the points (picking an edge, its ends), which run on every pick.
+    pub fn edge_polylines(&self, tol: f64) -> Result<Vec<Vec<Vec3>>> {
+        self.each_edge(tol, |_, _, points| points)
+    }
+
+    /// `make(index, edge, polyline)` for each edge in record order; `edge` is the B-rep edge the
+    /// polyline was sampled from (none for a mesh body's edges).
+    fn each_edge<T>(&self, tol: f64, mut make: impl FnMut(usize, Option<&brep::Edge>, Vec<Vec3>) -> T) -> Result<Vec<T>> {
         if let Some(mb) = &self.mesh {
             let m = mb.to_mesh();
-            return Ok(m
-                .edges
-                .into_iter()
-                .enumerate()
-                .map(|(index, points)| {
-                    let (mid, length) = polyline_mid(&points);
-                    EdgeInfo { index, points, mid, length }
-                })
-                .collect());
+            return Ok(m.edges.into_iter().enumerate().map(|(index, points)| make(index, None, points)).collect());
         }
         // A body another kernel holds: each edge on the exact curve its kernel gives
         // ([`Body::edge_exact`]), in canonical order.
@@ -3104,8 +3116,7 @@ impl Body {
                 let exact = self.edge_exact(index).ok_or_else(|| KernelError::Invalid(format!("edge {index} has no curve")))?;
                 let edge = edge_of_exact(exact);
                 let points = edge_points(&edge, tol)?;
-                let (mid, length) = edge_mid_length(&edge, &points);
-                out.push(EdgeInfo { index, points, mid, length });
+                out.push(make(index, Some(&edge), points));
             }
             return Ok(out);
         }
@@ -3113,8 +3124,7 @@ impl Body {
         let mut out = Vec::with_capacity(rec.edges.len());
         for (index, edge) in rec.edges.iter().enumerate() {
             let points = edge_points(edge, tol)?;
-            let (mid, length) = edge_mid_length(edge, &points);
-            out.push(EdgeInfo { index, points, mid, length });
+            out.push(make(index, Some(edge), points));
         }
         Ok(out)
     }
@@ -3370,14 +3380,14 @@ impl Body {
 
     /// Index of the edge closest to `p` (by polyline distance).
     pub fn nearest_edge(&self, p: Vec3, tol: f64) -> Result<Option<(usize, f64)>> {
-        let edges = self.edges(tol)?;
+        let edges = self.edge_polylines(tol)?;
         let mut best: Option<(usize, f64)> = None;
-        for e in &edges {
-            for w in e.points.windows(2) {
+        for (index, points) in edges.iter().enumerate() {
+            for w in points.windows(2) {
                 if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
                     let d = p.dist_to_segment(*a, *b);
                     if best.is_none_or(|(_, bd)| d < bd) {
-                        best = Some((e.index, d));
+                        best = Some((index, d));
                     }
                 }
             }
