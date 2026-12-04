@@ -543,6 +543,17 @@ fn profile_fallback_number(text: &str) -> Option<usize> {
     text.parse().ok()
 }
 
+/// A saved side clause always starts with one of the sided-pick wordings and names a curve.
+fn profile_fallback_looks_sided(text: &str) -> bool {
+    ["inside ", "outside ", "left of ", "right of ", "on both sides of "].iter().any(|prefix| text.starts_with(prefix)) && text.contains('`')
+}
+
+/// Start of a fallback note in `head`: the last marker that begins a note, either at the very
+/// start or just after the "; " that joins warnings. A marker inside a sketch name is not one.
+fn profile_fallback_note_start(head: &str, marker: &str) -> Option<usize> {
+    head.match_indices(marker).map(|(at, _)| at).filter(|&at| at == 0 || head[..at].ends_with("; ")).last()
+}
+
 /// The profile fallback notes a feature warns with, read back from their English wording so the
 /// interface can say the same thing in its own language while keeping curve ids and names as
 /// given. A sketch name may itself contain the wording, so each note's start is the last matching
@@ -558,26 +569,21 @@ pub fn profile_fallback_parts(text: &str) -> Option<ProfileFallbackText<'_>> {
 
     if let Some(at) = text.find(CUT) {
         let head = &text[..at];
-        let start = head.rfind("the profile of ")?;
+        let start = profile_fallback_note_start(head, "the profile of ")?;
         let (before, between) = head.split_at(start);
         let between = &between["the profile of ".len()..];
         let tail = &text[at + CUT.len()..];
         let (count, tail) = tail.split_once(PIECES)?;
         let count = profile_fallback_number(count)?;
         let after = tail.strip_prefix("islands inside it stay holes").and_then(|after| after.strip_prefix(')'))?;
-        let (kind, sketch, curves, sides) = if let Some((sketch, curves)) = between.rsplit_once(" bounded by ") {
-            if !curves.starts_with('`') {
+        let (kind, sketch, curves, sides) =
+            if let Some((sketch, curves)) = between.rsplit_once(" bounded by ").filter(|(_, curves)| curves.starts_with('`')) {
+                (ProfileFallbackKind::CutByCurve, sketch, curves, "")
+            } else if let Some((sketch, sides)) = between.rsplit_once(" that lies ").filter(|(_, sides)| profile_fallback_looks_sided(sides)) {
+                (ProfileFallbackKind::SidedCut, sketch, "", sides)
+            } else {
                 return None;
-            }
-            (ProfileFallbackKind::CutByCurve, sketch, curves, "")
-        } else if let Some((sketch, sides)) = between.split_once(" that lies ") {
-            if !sides.contains('`') {
-                return None;
-            }
-            (ProfileFallbackKind::SidedCut, sketch, "", sides)
-        } else {
-            return None;
-        };
+            };
         if sketch.is_empty() {
             return None;
         }
@@ -586,9 +592,9 @@ pub fn profile_fallback_parts(text: &str) -> Option<ProfileFallbackText<'_>> {
 
     if let Some(at) = text.find(MORE) {
         let head = &text[..at];
-        let start = head.rfind(NO_PROFILE)?;
+        let start = profile_fallback_note_start(head, NO_PROFILE)?;
         let (before, between) = head.split_at(start);
-        let (sketch, curves) = between[NO_PROFILE.len()..].rsplit_once(" is bounded by exactly ")?;
+        let (sketch, curves) = between[NO_PROFILE.len()..].rsplit_once(" is bounded by exactly ").filter(|(_, curves)| curves.starts_with('`'))?;
         if sketch.is_empty() || !curves.starts_with('`') {
             return None;
         }
@@ -611,9 +617,9 @@ pub fn profile_fallback_parts(text: &str) -> Option<ProfileFallbackText<'_>> {
 
     if let Some(at) = text.find(SIDED_MORE) {
         let head = &text[..at];
-        let start = head.rfind(NO_PROFILE)?;
+        let start = profile_fallback_note_start(head, NO_PROFILE)?;
         let (before, between) = head.split_at(start);
-        let (sketch, sides) = between[NO_PROFILE.len()..].split_once(" lies ")?;
+        let (sketch, sides) = between[NO_PROFILE.len()..].rsplit_once(" lies ").filter(|(_, sides)| profile_fallback_looks_sided(sides))?;
         if sketch.is_empty() || !sides.contains('`') {
             return None;
         }

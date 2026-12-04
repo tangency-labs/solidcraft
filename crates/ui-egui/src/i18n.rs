@@ -287,37 +287,50 @@ impl LocaleNames for Locale {
         }
         // The profile search reuses a close profile when an exact pick is gone. The engine keeps
         // the English wording; this warning is shown in the timeline, so translate it here.
-        if let Some(note) = solidcraft_engine::doc::profile_fallback_parts(text) {
-            let sketch = self.given_name(note.sketch);
-            let sketch = if self.catalog().id.starts_with("en") { note.sketch } else { sketch.as_str() };
-            let (curves, sides) = (note.curves, profile_fallback_sides(self, note.sides));
-            let changes = profile_fallback_changes(self, note.changes);
-            let gone = profile_fallback_changes(self, note.gone);
-            let (count, shared, total) = (note.count.to_string(), note.shared.to_string(), note.total.to_string());
-            let message = match note.kind {
-                solidcraft_engine::doc::ProfileFallbackKind::CutByCurve => {
-                    tr!(self, "diagnostic.profile_cut_by_curve", sketch = &sketch, curves = curves, count = &count)
+        // A feature can warn about more than one profile selection; `append_warning` joins the
+        // notes with "; ". Translate each supported note in turn, leaving any other text alone.
+        if solidcraft_engine::doc::profile_fallback_parts(text).is_some() {
+            let mut out = String::new();
+            let mut rest = text;
+            for _ in 0..16 {
+                let Some(note) = solidcraft_engine::doc::profile_fallback_parts(rest) else { break };
+                let sketch = self.given_name(note.sketch);
+                let sketch = if self.catalog().id.starts_with("en") { note.sketch } else { sketch.as_str() };
+                let (curves, sides) = (note.curves, profile_fallback_sides(self, note.sides));
+                let changes = profile_fallback_changes(self, note.changes);
+                let gone = profile_fallback_changes(self, note.gone);
+                let (count, shared, total) = (note.count.to_string(), note.shared.to_string(), note.total.to_string());
+                let message = match note.kind {
+                    solidcraft_engine::doc::ProfileFallbackKind::CutByCurve => {
+                        tr!(self, "diagnostic.profile_cut_by_curve", sketch = &sketch, curves = curves, count = &count)
+                    }
+                    solidcraft_engine::doc::ProfileFallbackKind::SharedCurves => tr!(
+                        self,
+                        "diagnostic.profile_shared_curves",
+                        sketch = &sketch,
+                        curves = curves,
+                        changes = &changes,
+                        shared = &shared,
+                        total = &total
+                    ),
+                    solidcraft_engine::doc::ProfileFallbackKind::Hairline => {
+                        tr!(self, "diagnostic.profile_hairline", sketch = &sketch, curves = curves, gone = &gone)
+                    }
+                    solidcraft_engine::doc::ProfileFallbackKind::SidedCut => {
+                        tr!(self, "diagnostic.profile_sided_cut", sketch = &sketch, sides = &sides, count = &count)
+                    }
+                    solidcraft_engine::doc::ProfileFallbackKind::SidedShared => {
+                        tr!(self, "diagnostic.profile_sided_shared", sketch = &sketch, sides = &sides, shared = &shared, total = &total)
+                    }
+                };
+                out.push_str(note.before);
+                out.push_str(&message);
+                rest = note.after;
+                if rest.is_empty() {
+                    return out;
                 }
-                solidcraft_engine::doc::ProfileFallbackKind::SharedCurves => tr!(
-                    self,
-                    "diagnostic.profile_shared_curves",
-                    sketch = &sketch,
-                    curves = curves,
-                    changes = &changes,
-                    shared = &shared,
-                    total = &total
-                ),
-                solidcraft_engine::doc::ProfileFallbackKind::Hairline => {
-                    tr!(self, "diagnostic.profile_hairline", sketch = &sketch, curves = curves, gone = &gone)
-                }
-                solidcraft_engine::doc::ProfileFallbackKind::SidedCut => {
-                    tr!(self, "diagnostic.profile_sided_cut", sketch = &sketch, sides = &sides, count = &count)
-                }
-                solidcraft_engine::doc::ProfileFallbackKind::SidedShared => {
-                    tr!(self, "diagnostic.profile_sided_shared", sketch = &sketch, sides = &sides, shared = &shared, total = &total)
-                }
-            };
-            return format!("{}{}{}", note.before, message, note.after);
+            }
+            return format!("{out}{rest}");
         }
 
         if let Some(before) = text.strip_suffix(solidcraft_engine::doc::WHOLE_PROFILE_TOO_MANY_CURVES) {
@@ -950,8 +963,12 @@ mod tests {
                 assert!(
                     translated.contains(if message.contains("no profile of Quarter") {
                         '2'
-                    } else if message.contains('6') {
+                    } else if message.contains("of its 6 curves") {
                         '6'
+                    } else if message.contains("of those 3 curves") {
+                        '3'
+                    } else if message.contains(" that lies ") {
+                        '7'
                     } else {
                         '3'
                     }),
@@ -992,6 +1009,32 @@ mod tests {
         ] {
             assert_eq!(Locale::for_language("zh").diagnostic(other), other);
         }
+    }
+
+    #[test]
+    fn joined_profile_fallback_notes_are_all_localized() {
+        install();
+        let joined = concat!(
+            "an earlier warning; ",
+            "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves; ",
+            "no profile of Second is bounded by exactly `s2` any more (`s2` no longer on it, a hairline piece the profile search now leaves out); ",
+            "using the profile with the rest of its curves; a later warning",
+        );
+        let translated = Locale::for_language("zh").diagnostic(joined);
+        assert!(translated.starts_with("an earlier warning; "), "{translated}");
+        assert!(translated.ends_with("; a later warning"), "{translated}");
+        assert!(translated.contains("已不在其上"), "first note untranslated: {translated}");
+        assert!(translated.contains("极细部分"), "second note untranslated: {translated}");
+        assert!(translated.contains("`l1`"), "{translated}");
+        assert!(translated.contains("`s2`"), "{translated}");
+        assert!(!translated.contains("no profile of"), "an English note is left: {translated}");
+
+        let single = concat!(
+            "no profile of Quarter is bounded by exactly `s1`, `s2` any more ",
+            "(`s2` no longer on it, a hairline piece the profile search now leaves out); ",
+            "using the profile with the rest of its curves",
+        );
+        assert_eq!(Locale::for_language("en").diagnostic(single), single);
     }
 
     #[test]

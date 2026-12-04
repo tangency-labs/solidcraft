@@ -77,6 +77,29 @@ fn profile_fallback_notes_keep_neighbouring_warnings_and_names_with_markers() {
     );
     assert_eq!(read_back(shared_name).sketch, "Plate bounded by rim");
 
+    // A sketch name can itself contain the note marker; only a marker at the start of a note
+    // (the string start or just after "; ") begins one.
+    let embedded_marker = concat!(
+        "no profile of Plate no profile of rim is bounded by exactly `l1` any more (`l1` no longer on it); ",
+        "using the profile that shares 1 of its 2 curves",
+    );
+    assert_eq!(read_back(embedded_marker).sketch, "Plate no profile of rim");
+
+    let lies_name =
+        concat!("no profile of Bowl lies east lies right of `l1` any more; ", "using the profile that lies the same way on 2 of those 3 curves");
+    let read = read_back(lies_name);
+    assert_eq!(read.sketch, "Bowl lies east");
+    assert_eq!(read.sides, "right of `l1`");
+
+    let sided_bounded_name = concat!(
+        "the profile of Plate bounded by rim that lies inside `l1` is cut by another curve now; ",
+        "using the 2 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(sided_bounded_name);
+    assert_eq!(read.kind, ProfileFallbackKind::SidedCut);
+    assert_eq!(read.sketch, "Plate bounded by rim");
+    assert_eq!(read.sides, "inside `l1`");
+
     let joined_shared_then_hairline = concat!(
         "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves; ",
         "no profile of Second is bounded by exactly `s2` any more (`s2` no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves",
