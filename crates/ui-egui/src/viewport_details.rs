@@ -37,6 +37,24 @@ fn axis(value: [f64; 3]) -> DetailValue {
     };
     DetailValue::Axis { value, current }
 }
+const BUILD_AXES: [([f64; 3], &str); 6] = [
+    ([1.0, 0.0, 0.0], "+X"),
+    ([-1.0, 0.0, 0.0], "−X"),
+    ([0.0, 1.0, 0.0], "+Y"),
+    ([0.0, -1.0, 0.0], "−Y"),
+    ([0.0, 0.0, 1.0], "+Z"),
+    ([0.0, 0.0, -1.0], "−Z"),
+];
+
+fn build_direction(direction: [f64; 3]) -> DetailValue {
+    let mut options: Vec<String> = BUILD_AXES.iter().map(|(_, name)| (*name).to_owned()).collect();
+    let selected = BUILD_AXES.iter().position(|(axis, _)| *axis == direction).unwrap_or_else(|| {
+        options.push(crate::viewport_status::direction(direction));
+        BUILD_AXES.len()
+    });
+    DetailValue::Choice { selected, options }
+}
+
 fn record_id(row: &ContinuityDetail) -> String {
     json!([row.body, row.edge]).to_string()
 }
@@ -49,10 +67,11 @@ fn selected<'a>(app: &SolveApp, rows: &'a [ContinuityDetail]) -> Option<&'a Cont
 
 pub(crate) fn primary(effect: &StatusItem) -> &'static str {
     match effect.setting {
-        StatusSetting::Draft { .. } => "angle",
+        StatusSetting::Draft { .. } | StatusSetting::Overhang { .. } => "angle",
         StatusSetting::Zebra { .. } => "stripes",
         StatusSetting::Accessibility { .. } => "direction",
         StatusSetting::Curvature { .. } => "radius",
+        StatusSetting::Thickness { .. } => "min",
         StatusSetting::Section { .. } => "offset",
         StatusSetting::Continuity { .. } => "record",
         StatusSetting::Isolate { .. } => "show",
@@ -67,6 +86,13 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
             details.caption = Some(tr(msg!("ui.details_draft_caption")));
             details.settings = vec![field("pull", "ui.details_pull", axis(pull)), field("angle", "ui.details_angle", DetailValue::Angle(angle_deg))];
         }
+        StatusSetting::Overhang { direction, angle_deg, .. } => {
+            details.caption = Some(tr(msg!("ui.details_overhang_caption")));
+            details.settings = vec![
+                field("direction", "ui.details_build_direction", build_direction(direction)),
+                field("angle", "ui.details_overhang_limit", number(angle_deg, 0.0, 90.0, "°")),
+            ];
+        }
         StatusSetting::Zebra { stripes } => {
             details.caption = Some(tr(msg!("ui.details_zebra_caption")));
             details.settings.push(field("stripes", "ui.details_stripes", DetailValue::Slider { value: stripes, min: 1.0, max: 200.0 }));
@@ -78,6 +104,16 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
         StatusSetting::Curvature { radius_mm } => {
             details.caption = Some(tr(msg!("ui.details_curvature_caption")));
             details.settings.push(field("radius", "ui.details_radius", length(app, radius_mm)));
+        }
+        StatusSetting::Thickness { min_mm, max_mm } => {
+            details.caption = Some(tr(msg!("ui.details_thickness_caption")));
+            // Without a thickest wall, the field shows where the colours end (twice the thinnest);
+            // typing one sets it, and the check takes it away again.
+            details.settings = vec![
+                field("min", "ui.details_thinnest", length(app, min_mm)),
+                field("limit", "ui.details_thickest_limit", DetailValue::Check(max_mm.is_some())),
+                field("max", "ui.details_thickest", length(app, solidcraft_engine::thickness_far(min_mm, max_mm))),
+            ];
         }
         // The plane on show, as the Section Analysis dialog sets it: its origin plane, distance,
         // X and Y Angle, side and hatch lines.
@@ -219,9 +255,32 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
         StatusSetting::Draft { pull, angle_deg } => {
             Some(json!({"pull":if id=="pull" { axis_value(value)? } else {pull},"angle":if id=="angle"{scalar(value)?}else{angle_deg}}))
         }
+        StatusSetting::Overhang { direction, angle_deg, angle_tolerance_deg } => {
+            let (direction, angle) = match (id, value) {
+                ("direction", DetailValue::Choice { selected, .. }) => (BUILD_AXES.get(*selected).map_or(direction, |(axis, _)| *axis), angle_deg),
+                ("angle", value) => (direction, scalar(value)?),
+                _ => return None,
+            };
+            Some(json!({"direction":direction,"angle":angle,"angle_tolerance_deg":angle_tolerance_deg}))
+        }
         StatusSetting::Zebra { stripes } => Some(json!({"stripes":if id=="stripes"{scalar(value)?}else{stripes}})),
         StatusSetting::Accessibility { direction } => Some(json!({"direction":if id=="direction"{axis_value(value)?}else{direction}})),
         StatusSetting::Curvature { radius_mm } => Some(json!({"radius":if id=="radius"{scalar(value)?}else{radius_mm}})),
+        // Lengths in mm, said so: a bare number would be read in the design's unit.
+        StatusSetting::Thickness { min_mm, max_mm } => {
+            let min = if id == "min" { scalar(value)? } else { min_mm };
+            let max = match id {
+                "max" => Some(scalar(value)?),
+                // On: the end the colours have now becomes the thickest wall; off: none.
+                "limit" => check(value)?.then(|| solidcraft_engine::thickness_far(min_mm, max_mm)),
+                _ => max_mm,
+            };
+            let mut params = json!({ "min": format!("{min} mm") });
+            if let Some(max) = max {
+                params["max"] = json!(format!("{max} mm"));
+            }
+            Some(params)
+        }
         // An angle turns the plane about its origin plane's axes, at the same distance.
         StatusSetting::Section { origin_mm, normal, hatch } if id == "angle_x" || id == "angle_y" => {
             let (_, offset, n) = crate::viewport_status::section_coordinates(origin_mm, normal)?;

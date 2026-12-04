@@ -143,8 +143,8 @@ macro_rules! layout_preferences {
             remember_toolbar_tab: bool = false, PAGE_LAYOUT;
             /// Ribbon tooltips show a tool's description where it has one. On by default, as before.
             ribbon_help: bool = true, PAGE_LAYOUT;
-            /// Legacy serialized choice, retained so old preference files still load.
-            /// Command menus now use the shared compact menu rows.
+            /// Show the ribbon's panel drop-downs as a grid of large icons, their names in the tooltips,
+            /// instead of the shared menu's rows (#4739, #25167).
             ribbon_icon_grid: bool = false, PAGE_LAYOUT;
             /// Show command names beneath ribbon icons, independently of workspace layout.
             ribbon_labels: bool = true, PAGE_LAYOUT;

@@ -92,6 +92,18 @@ pub(crate) struct NurbsSurface {
 }
 
 impl NurbsSurface {
+    /// An estimate of the heap the surface owns: its control net and knots, and its evaluator's,
+    /// taken as a second copy of them.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        2 * (self.ctrl.capacity() * size_of::<Hom>()
+            + self
+                .knots
+                .iter()
+                .map(|k| k.capacity() * size_of::<f64>())
+                .sum::<usize>())
+    }
+
     /// The surface of `rows` (`rows[i][j]`, i along u) on knots `u` and `v`; `None` when the
     /// evaluator refuses it.
     pub(crate) fn new(u: &[f64], v: &[f64], rows: &[Vec<Hom>]) -> Option<NurbsSurface> {

@@ -29,6 +29,7 @@ pub(crate) mod bridge;
 pub mod context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod discover;
+mod entity_links;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
 pub mod gate;
@@ -614,6 +615,10 @@ pub struct AgentChat {
     /// The pill or chip the pointer is on, as the panel saw it while drawing; the host lights what
     /// it stands for after the draw ([`light_hovered`]).
     pub hovered: Option<panel::Hovered>,
+    /// Viewport hover preview contributed by hovering an entity link in the assistant transcript.
+    pub(crate) link_hover: entity_links::LinkViewportHover,
+    /// Cached index of linkable entities in the active design and open tabs.
+    entity_index_cache: entity_links::EntityIndexCache,
     /// What was lit last, and for which entries in which design (a hash): the pointer resting on a
     /// pill asks every frame.
     lit_cache: Option<(u64, Vec<solidcraft_engine::Sel>)>,
@@ -1126,7 +1131,7 @@ impl AgentChat {
         let repeated = tr!("ui.agent_chat_refused_repeat", message = &text, count = &count.to_string()).to_string();
         if *count > 1
             && let Some(Item::Notice { text, .. }) =
-                self.items.iter_mut().rev().find(|item| matches!(item, Item::Notice { text, error: false } if text == &previous))
+                self.items.iter_mut().rev().find(|item| matches!(item, Item::Notice { text, error: false, .. } if text == &previous))
         {
             *text = repeated;
             return;
@@ -2312,15 +2317,21 @@ pub fn hovered_chip(app: &SolveApp) -> &[solidcraft_engine::Sel] {
     &app.agent_chat.hover
 }
 
-/// Light what the pill or chip the panel found under the pointer stands for ([`panel::Hovered`]),
-/// in the design as it is now, and nothing when the pointer is on none. Run by the host after the
-/// panel is drawn; the model view reads it with [`hovered_chip`].
+/// Light what the pill, chip, or entity link the panel found under the pointer stands for
+/// ([`panel::Hovered`]), in the design as it is now, and nothing when the pointer is on none. Run
+/// by the host after the panel is drawn; the model view reads it with [`hovered_chip`].
 pub fn light_hovered(app: &mut SolveApp) {
     use panel::Hovered;
+    entity_links::expire_hover(app);
     let Some(hovered) = app.agent_chat.hovered.clone() else {
         app.agent_chat.hover.clear();
         return;
     };
+    if let Hovered::Entity(entity) = hovered {
+        app.agent_chat.hover.clear();
+        entity_links::apply_hover(app, &entity);
+        return;
+    }
     let mut cache = app.agent_chat.lit_cache.take();
     let chat = &app.agent_chat;
     // The context of a sent message (`sent`) or of a queued one, by its place.
@@ -2338,6 +2349,7 @@ pub fn light_hovered(app: &mut SolveApp) {
         Hovered::Pill(id) => chat.pills.iter().find(|p| p.id == id).map(|p| p.context.items.iter().collect()).unwrap_or_default(),
         Hovered::Group { sent, at, group } => message(sent, at).map(|c| c.items.iter().filter(|i| i.group == group).collect()).unwrap_or_default(),
         Hovered::Item { sent, at, item } => message(sent, at).and_then(|c| c.items.get(item)).into_iter().collect(),
+        Hovered::Entity(_) => Vec::new(),
     };
     let sels = lit(&mut cache, &app.session, entries.into_iter());
     app.agent_chat.lit_cache = cache;
@@ -3226,7 +3238,8 @@ pub fn answer_permission(app: &mut SolveApp, index: usize, option: Option<&str>)
 /// remembered answer. A question is Claude Code's when its adapter names one of those tools
 /// (`claude_tool`, [`acp::ClaudeCalls`]), whatever command started it, or when the agent is that
 /// adapter. A question that brings a plan to approve always goes to the user. Otherwise the mode
-/// or an earlier "always allow" may answer, and the chat says so; otherwise the user is asked.
+/// or an earlier "always allow" may answer; otherwise the user is asked. An automatic answer
+/// leaves nothing in the chat (only a debug log line).
 fn on_permission(app: &mut SolveApp, question: Question) {
     let claude = runs_claude_code(app);
     on_permission_on(&mut app.agent_chat, question, &app.preferences, &app.policy, claude);
@@ -3266,17 +3279,17 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         // A plan to approve is always the user's to read and answer.
         None
     } else if acp::is_bridge_tool(&title, kind.as_deref()) {
-        Some("ui.ai_auto_ours")
+        Some("SolidCraft's own tool")
     } else if attached {
-        Some("ui.ai_auto_attached")
+        Some("attached by path")
     } else if plan_read {
-        Some("ui.ai_auto_plan_read")
+        Some("plan read back")
     } else if plan_file {
-        Some("ui.ai_auto_plan_file")
+        Some("plan file")
     } else if remembered {
-        Some("ui.ai_auto_remembered")
+        Some("remembered answer")
     } else if mode == agents::Mode::All {
-        Some("ui.ai_auto_mode")
+        Some("mode Allow everything")
     } else {
         None
     };
@@ -3288,7 +3301,8 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
             if let Some(b) = chat.backend.as_mut() {
                 b.answer_permission(key, Some(&option));
             }
-            chat.push(Item::Notice { text: tr!("ui.ai_auto_allowed", title = &title, why = solidcraft_ui_text::tr_by_id(why)), error: false });
+            // Nothing for the user to do, so nothing in the chat; the log keeps it.
+            log::debug!("agent chat: auto-allowed {title} ({why})");
         }
         _ => chat.push(Item::Permission { key, title, options, answer: None, plan }),
     }
@@ -4800,7 +4814,7 @@ pub fn status(app: &SolveApp) -> Value {
             Item::Changes { steps, summary, features, undone, .. } => {
                 json!({"changes": steps, "summary": summary, "features": features.len(), "undone": undone})
             }
-            Item::Notice { text, error } => json!({"notice": text, "error": error}),
+            Item::Notice { text, error, .. } => json!({"notice": text, "error": error}),
         })
         .collect();
     #[cfg(not(target_arch = "wasm32"))]
