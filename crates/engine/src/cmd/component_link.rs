@@ -3050,7 +3050,7 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
 
 /// `component.insert_design`: links a design file in as a new component, or with `reuse` as one
 /// more occurrence of a component already linked to that file, when there is one.
-fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.insert_design";
     let selection = configuration_key(p, None, cmd)?;
     // Refuse unsupported inputs even when optional session contract checking is off. Use the
