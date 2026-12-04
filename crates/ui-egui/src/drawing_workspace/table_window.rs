@@ -93,7 +93,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ui_kit::text(ui, solidcraft_ui_text::tr("ui.drawing_table_window.gone"), ui_kit::Text::Note("drawing_table_window_gone"));
             }
             (true, Shows::Revision) => overflow = super::revision_table::editor(app, ui, open.table),
-            (true, Shows::PartsList) => super::panels::tool_body(app, ui, Tool::PartsList(Some(open.table))),
+            (true, Shows::PartsList) => super::panels::run_tool_body(app, ui, Tool::PartsList(Some(open.table))),
         });
     // Esc the grid left (no cell edit or range to cancel) closes the window, as a footer's Cancel
     // would. With nothing focused the drawing's own Esc closes it first ([`super::close_panel`]).

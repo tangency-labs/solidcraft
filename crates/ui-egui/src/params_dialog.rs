@@ -1382,7 +1382,7 @@ fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: 
                 if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &old && *star) {
                     steps.push(("parameters.favorite", json!({"name": trimmed, "favorite": true})));
                 }
-                if let Err(error) = run_as_one(app, &steps) {
+                if let Err(error) = app.run_as_one(&steps) {
                     d.error = Some(error);
                     return false;
                 }

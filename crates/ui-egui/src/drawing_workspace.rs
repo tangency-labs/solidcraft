@@ -1378,12 +1378,7 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
             close_panel(app);
         }
     } else if let Some(tool) = app.drawing_workspace.options {
-        if let Some((command, params)) = panels::tool_body(app, ui, tool) {
-            // A refused change leaves the list as it was, and says why; the box reads the record again next frame.
-            if let Err(error) = app.session.execute(command, &params) {
-                app.set_status(error.to_string(), true);
-            }
-        }
+        panels::run_tool_body(app, ui, tool);
         if panels::footer(ui, tool) {
             close_panel(app);
         }

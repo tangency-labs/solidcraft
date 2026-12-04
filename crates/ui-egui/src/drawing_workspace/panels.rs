@@ -128,6 +128,16 @@ pub(super) fn footer(ui: &mut egui::Ui, tool: Tool) -> bool {
     close
 }
 
+/// The tool's panel, with the command a control returns run at once.
+pub(super) fn run_tool_body(app: &mut SolveApp, ui: &mut egui::Ui, tool: Tool) {
+    if let Some((command, params)) = tool_body(app, ui, tool) {
+        // A refused change leaves the record as it was, and says why; the panel reads it again next frame.
+        if let Err(error) = app.session.execute(command, &params) {
+            app.set_status(error.to_string(), true);
+        }
+    }
+}
+
 /// The tool's panel. A control that already works returns its command, which the caller runs
 /// (the panel only reads the app).
 pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option<(&'static str, serde_json::Value)> {
