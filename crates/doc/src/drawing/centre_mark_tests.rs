@@ -46,7 +46,14 @@ fn with_symbols_and_centres() -> (Drawing, [u64; 3]) {
     let (mut d, mark) = marked();
     let mut ids = IdSource::seeded(13064);
     let line = d.allocate_id(&mut ids).unwrap();
-    let point = |name: &str| ModelPoint { body: "Part".into(), origin_feature: 1, edges: vec![name.into()], centre: true, path: vec![7] };
+    let point = |name: &str| ModelPoint {
+        body: "Part".into(),
+        origin_feature: 1,
+        edges: vec![name.into()],
+        centre: true,
+        end_of_first: false,
+        path: vec![7],
+    };
     d.add_centre_lines([Arc::new(CentreLine { id: line, view: d.views[0].id, a: point("rim-a"), b: point("rim-b"), overshoot_mm: 2.0 })]);
     let symbol = d.allocate_id(&mut ids).unwrap();
     d.symbols.add([Arc::new(Symbol {
@@ -161,7 +168,14 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
     let (mut d, _) = marked();
     let mut ids = IdSource::seeded(12345);
     let id = d.allocate_id(&mut ids).unwrap();
-    let point = |name: &str| ModelPoint { body: "Part".into(), origin_feature: 1, edges: vec![name.into()], centre: true, path: vec![7] };
+    let point = |name: &str| ModelPoint {
+        body: "Part".into(),
+        origin_feature: 1,
+        edges: vec![name.into()],
+        centre: true,
+        end_of_first: false,
+        path: vec![7],
+    };
     d.add_centre_lines([Arc::new(CentreLine { id, view: d.views[0].id, a: point("rim-a"), b: point("rim-b"), overshoot_mm: 2.0 })]);
     d.validate().unwrap();
     let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
