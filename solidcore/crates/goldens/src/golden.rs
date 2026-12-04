@@ -51,6 +51,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
+use solidcore::math::det;
 
 use crate::case::CaseContext;
 use crate::compare::{floor_of, AbsFloor};
@@ -125,7 +126,7 @@ fn log_scale(xs: &[f64]) -> f64 {
     if !(target.is_finite() && target > f64::MIN_POSITIVE) {
         return f64::MIN_POSITIVE;
     }
-    target.log2().floor().exp2().max(f64::MIN_POSITIVE)
+    det::exp2(det::log2(target).floor()).max(f64::MIN_POSITIVE)
 }
 
 /// A stored float array: in full up to [`FULL`] entries, else its measures.
@@ -144,7 +145,7 @@ fn floats(xs: &[f64]) -> Value {
         max = max.max(x);
     }
     let s = log_scale(xs);
-    let log: f64 = xs.iter().map(|x| (x.abs() / s).ln_1p()).sum();
+    let log: f64 = xs.iter().map(|x| det::ln_1p(x.abs() / s)).sum();
     let m = [sum, abs, moment / n as f64, log, min, max];
     json!({"n": n, "m": m.iter().map(|&x| stored(x)).collect::<Vec<_>>()})
 }
