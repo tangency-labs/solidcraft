@@ -4,14 +4,12 @@
 //! preview also inspects the type, for its mark, variant and checks.
 use crate::{
     SolveApp,
-    dialogs::{Kind, check},
+    dialogs::{Kind, tool_body::ToolBody},
     selection::{PLANAR_FACES, SelInput},
-    ui_kit::{Button, StatusTone, choice_row, expr_row, row, section_heading, segmented, status_line, value_row},
+    tool_form::{Content, Field},
 };
-use egui::{FontId, Rect, Sense, pos2, vec2};
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{Sel, doc::FeatureKind};
-use solidcraft_theme::Tokens;
 
 #[derive(Clone, Debug)]
 pub struct EndPlate {
@@ -220,30 +218,6 @@ fn placed(inspect: &Value) -> Vec<(String, bool)> {
     .collect()
 }
 
-/// The Plates row: one line, `first … last (n)`; a click on it shows every name, and another
-/// folds them again.
-fn plates_row(ui: &mut egui::Ui, label: &str, names: &[String], open: &mut bool) {
-    let foldable = names.len() > 2;
-    let line = match names {
-        [first, .., last] if foldable && !*open => format!("{first} … {last} ({})", names.len()),
-        _ => names.join(", "),
-    };
-    let shown = value_row(ui, label, &line);
-    if foldable {
-        let t = solidcraft_theme::Tokens::get();
-        // The whole row, label and all (`shown` is its value), folds; the arrow follows the label.
-        let left = ui.max_rect().left();
-        let row = egui::Rect::from_min_max(egui::pos2(left, shown.rect.top()), shown.rect.max);
-        let fold = ui.interact(row, ui.scope_id().with("end_plate_plates"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let label_width = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink).size().x;
-        let at = egui::pos2(left + label_width + t.space_4 + t.form_section_icon_size / 2.0, row.top() + t.control_height / 2.0);
-        crate::ui_kit::disclosure(ui.painter(), at, *open, if fold.hovered() { t.form_ink } else { t.form_dim });
-        if fold.clicked() {
-            *open = !*open;
-        }
-    }
-}
-
 /// Why a pick into Member Ends is refused: an end the type can't take, by the engine's rules
 /// ([`solidcraft_engine::cmd::end_plate_refusal`]). A face already picked goes through: the pick
 /// takes it out.
@@ -309,10 +283,10 @@ fn design_face(app: &SolveApp, body: &str, index: usize, point: solidcraft_kerne
     if on(index) { Some(index) } else { (0..b.body.face_count()).find(|&i| on(i)) }
 }
 
-/// Apply to N | Remove from N, side by side and as large as the dialog's other buttons: Apply puts
-/// every lit end into Member Ends, as picks one by one would (one Undo step); Remove takes out all
-/// but the first end, the one that set the type. Each is disabled with nothing to do.
-fn ends_buttons(app: &SolveApp, ui: &mut egui::Ui, k: &EndPlate, inputs: &mut [SelInput], undo: &mut crate::dialog_drag_undo::DragUndo) {
+/// Apply to N | Remove from N: Apply puts every lit end into Member Ends, as picks one by one would
+/// (one Undo step); Remove takes out all but the first end, the one that set the type. Each is
+/// disabled with nothing to do.
+fn ends_buttons(app: &SolveApp, host: &mut impl ToolBody, k: &EndPlate, inputs: &mut [SelInput], undo: &mut crate::dialog_drag_undo::DragUndo) {
     let picked = crate::selection::items(inputs, 0);
     let room = solidcraft_engine::doc::end_plate::MAX_ENDS.saturating_sub(picked.len());
     // Numbered as the design numbers them; while the reply is from before the last pick, an end
@@ -331,22 +305,9 @@ fn ends_buttons(app: &SolveApp, ui: &mut egui::Ui, k: &EndPlate, inputs: &mut [S
         .take(room)
         .collect();
     let counts = [lit.len(), picked.len().saturating_sub(1)];
-    let labels = [
-        tr!(app, "ui.end_plate.apply_to", n = &counts[0].to_string()).to_string(),
-        tr!(app, "ui.end_plate.remove_from", n = &counts[1].to_string()).to_string(),
-    ];
-    let t = Tokens::get();
-    let text = |l: &String| ui.painter().layout_no_wrap(l.clone(), FontId::proportional(t.font_label), t.text).size().x;
-    let full = ui.available_width();
-    let w = (text(&labels[0]).max(text(&labels[1])) + 2.0 * t.space_12).min((full - t.space_8) / 2.0);
-    let (row, _) = ui.allocate_exact_size(vec2(full, t.form_button_height), Sense::hover());
-    let left = row.center().x - w - t.space_8 / 2.0;
-    let mut clicked = [false; 2];
-    for (i, id) in ["end_plate_apply", "end_plate_remove"].into_iter().enumerate() {
-        let rect = Rect::from_min_size(pos2(left + i as f32 * (w + t.space_8), row.top()), vec2(w, row.height()));
-        let label = egui::RichText::new(&labels[i]).size(t.font_label);
-        clicked[i] = ui.add_enabled_ui(counts[i] > 0, |ui| crate::ui_kit::button_at(ui, id, rect, label, Button::Normal).clicked()).inner;
-    }
+    let apply = tr!(app, "ui.end_plate.apply_to", n = &counts[0].to_string()).to_string();
+    let remove = tr!(app, "ui.end_plate.remove_from", n = &counts[1].to_string()).to_string();
+    let clicked = host.end_plate_ends([&apply, &remove], counts.map(|n| n > 0));
     if clicked[0] {
         // One pass by the engine's rules, each end that fits counted picked for the next.
         let picks: Vec<Value> = picked.iter().filter_map(face_pick).collect();
@@ -376,15 +337,27 @@ fn ends_buttons(app: &SolveApp, ui: &mut egui::Ui, k: &EndPlate, inputs: &mut [S
     }
 }
 
+/// One property of the active plate as an expression row: Enter in it.
+fn edit(host: &mut impl ToolBody, params: &mut Value, face: bool, label: &str, key: &str) -> bool {
+    let mut text = field(params, face, key);
+    let before = text.clone();
+    let id = format!("end_plate_{key}");
+    let enter = host.show([Field::expr(&id, label, &mut text, "")]);
+    if text != before {
+        set_field(params, face, key, json!(text));
+    }
+    enter
+}
+
 pub(crate) fn rows(
     app: &mut SolveApp,
-    ui: &mut egui::Ui,
+    host: &mut impl ToolBody,
     k: &mut EndPlate,
     inputs: &mut [SelInput],
     extra: &mut Map<String, Value>,
     undo: &mut crate::dialog_drag_undo::DragUndo,
 ) -> bool {
-    let mut enter = crate::dialogs::feature_name_row(ui, extra);
+    let mut enter = crate::dialogs::name_row(host, extra);
     // The preview's reply: the last good one stays while the next computes.
     if let Some(report) = app.preview.report.as_ref().filter(|r| r.get("mark").is_some()) {
         k.left_out = report
@@ -400,63 +373,51 @@ pub(crate) fn rows(
         fill_plate(&mut k.params, report);
         k.inspect = Some(report.clone());
     }
-    ends_buttons(app, ui, k, inputs, undo);
+    ends_buttons(app, host, k, inputs, undo);
     if !k.unresolved.is_empty() && crate::selection::items(inputs, 0).is_empty() {
-        crate::ui_kit::text(ui, &unresolved(app, k), crate::ui_kit::Text::Hint("end_plate_unresolved"));
+        host.show([Field::hint("end_plate_unresolved", &unresolved(app, k))]);
     }
     let ty = k.inspect.as_ref().map_or_else(
         || tr!(app, "ui.end_plate.new_type").to_string(),
         |i| format!("{} · {}", i["mark"].as_str().unwrap_or(""), i["variant"].as_str().unwrap_or("")),
     );
-    value_row(ui, tr!(app, "ui.end_plate.type"), &ty);
+    host.show([Field::value("end_plate_type", tr!(app, "ui.end_plate.type"), &ty)]);
     if let Some(inspect) = &k.inspect {
         let names: Vec<String> = placed(inspect)
             .into_iter()
             .map(|(name, built)| if built { name } else { tr!(app, "ui.end_plate.skipped", name = &name).to_string() })
             .collect();
-        plates_row(ui, tr!(app, "ui.end_plate.placed"), &names, &mut k.plates_open);
+        host.end_plate_plates(tr!(app, "ui.end_plate.placed"), &names, &mut k.plates_open);
     }
-    for line in &k.left_out {
-        status_line(ui, line, StatusTone::Warning);
+    for (i, line) in k.left_out.iter().enumerate() {
+        host.show([Field::warning(&format!("end_plate_left_out_{i}"), line)]);
     }
     if k.params.get("plate").is_none() {
-        status_line(ui, tr!(app, "ui.end_plate.pick_first"), StatusTone::Dim);
+        host.show([Field::status("end_plate_pick_first", tr!(app, "ui.end_plate.pick_first"))]);
         return enter;
     }
     let mut on = k.params.get("face_plate").is_some();
-    row(ui, tr!(app, "ui.end_plate.face_plate"), |ui| check(ui, &mut on));
+    host.show([Field::toggle("end_plate_face_plate", tr!(app, "ui.end_plate.face_plate"), &mut on)]);
     if on != k.params.get("face_plate").is_some() {
         set_face_plate(&mut k.params, on);
         k.face = on;
     }
     k.face &= on;
     if on {
-        let mut sel = usize::from(k.face);
-        // Own id: segment ids are per index, and the sketch's Select | Hole sits in this Ui too.
-        ui.push_id("end_plate_which", |ui| {
-            segmented(ui, &mut sel, &[tr!(app, "ui.end_plate.end_plate"), tr!(app, "ui.end_plate.face_plate")], Default::default())
-        });
-        k.face = sel == 1;
+        // The field's own id scopes its segments: the sketch's Select | Hole sits in this panel too.
+        host.show([Field::binary("end_plate_which", "", &mut k.face, ["ui.end_plate.end_plate", "ui.end_plate.face_plate"])]);
     } else {
-        section_heading(ui, "ui.end_plate.end_plate");
+        host.show([Field::content("end_plate_heading", Content::Heading("ui.end_plate.end_plate"))]);
     }
-    crate::end_plate_canvas::show(app, ui, k);
+    host.end_plate_preview(app, k);
     let face = k.face;
-    let mut edit = |ui: &mut egui::Ui, params: &mut Value, label: &str, key: &str| {
-        let mut text = field(params, face, key);
-        let before = text.clone();
-        enter |= expr_row(ui, label, &mut text);
-        if text != before {
-            set_field(params, face, key, json!(text));
-        }
-    };
-    edit(ui, &mut k.params, tr!(app, "ui.thickness"), "thickness");
-    edit(ui, &mut k.params, tr!(app, "ui.end_plate.corners"), "corner");
-    edit(ui, &mut k.params, tr!(app, "ui.end_plate.edge_top"), "top");
-    edit(ui, &mut k.params, tr!(app, "ui.end_plate.edge_bottom"), "bottom");
-    section_heading(ui, "ui.end_plate.holes");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.thickness"), "thickness");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.corners"), "corner");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_top"), "top");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_bottom"), "bottom");
+    host.show([Field::content("end_plate_holes", Content::Heading("ui.end_plate.holes"))]);
     if face {
-        edit(ui, &mut k.params, tr!(app, "ui.end_plate.hole"), "hole");
+        enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole"), "hole");
     } else {
         // The bolt from the offered sizes; another (an expression, a size typed in a script) is
         // edited as typed.
@@ -466,42 +427,41 @@ pub(crate) fn rows(
             Some(mut i) => {
                 let labels: Vec<String> = BOLTS.iter().map(|b| format!("M{b}")).collect();
                 let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-                choice_row(ui, tr!(app, "ui.end_plate.bolts"), "end_plate_bolt", &mut i, &labels);
+                host.show([Field::choice("end_plate_bolt", tr!(app, "ui.end_plate.bolts"), &mut i, &labels)]);
                 if let Some(b) = BOLTS.get(i).filter(|&&b| Some(b) != size) {
                     set_field(&mut k.params, false, "bolt", json!(format!("{b} mm")));
                 }
             }
-            None => edit(ui, &mut k.params, tr!(app, "ui.end_plate.bolts"), "bolt"),
+            None => enter |= edit(host, &mut k.params, false, tr!(app, "ui.end_plate.bolts"), "bolt"),
         }
     }
     // The plate's own, under its hole size: the least a hole's edge keeps from the plate's edge.
-    edit(ui, &mut k.params, tr!(app, "ui.end_plate.edge_limit"), "edge_limit");
-    edit(ui, &mut k.params, tr!(app, "ui.end_plate.slot"), "slot");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_limit"), "edge_limit");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.slot"), "slot");
     // With no holes yet, the direction new holes will take.
     let vertical = crate::end_plate_canvas::vertical(&k.params, k.canvas.vertical);
     let mut dir = usize::from(vertical);
-    choice_row(
-        ui,
-        tr!(app, "ui.end_plate.slot_direction"),
+    host.show([Field::choice(
         "end_plate_slot_direction",
+        tr!(app, "ui.end_plate.slot_direction"),
         &mut dir,
         &[tr!(app, "ui.end_plate.horizontal"), tr!(app, "ui.end_plate.vertical")],
-    );
+    )]);
     if (dir == 1) != vertical {
         k.canvas.vertical = dir == 1;
         set_field(&mut k.params, face, "vertical", json!(dir == 1));
     }
-    edit(ui, &mut k.params, tr!(app, "ui.end_plate.hole_top"), "hole_top");
-    edit(ui, &mut k.params, tr!(app, "ui.end_plate.hole_bottom"), "hole_bottom");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_top"), "hole_top");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_bottom"), "hole_bottom");
     if let Some(inspect) = &k.inspect {
-        section_heading(ui, "ui.end_plate.checks");
-        for (level, text) in shown_checks(inspect) {
-            let tone = match level.as_str() {
-                "err" => StatusTone::Error,
-                "warn" => StatusTone::Warning,
-                _ => StatusTone::Dim,
-            };
-            status_line(ui, &text, tone);
+        host.show([Field::content("end_plate_checks", Content::Heading("ui.end_plate.checks"))]);
+        for (i, (level, text)) in shown_checks(inspect).iter().enumerate() {
+            let id = format!("end_plate_check_{i}");
+            host.show([match level.as_str() {
+                "err" => Field::error_status(&id, text),
+                "warn" => Field::warning(&id, text),
+                _ => Field::status(&id, text),
+            }]);
         }
     }
     enter

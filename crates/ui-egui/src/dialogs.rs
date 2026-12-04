@@ -35,7 +35,7 @@ pub mod tool_body;
 mod tool_definitions;
 pub(crate) use auto::Auto;
 pub(crate) use dense::angle_step;
-pub(crate) use dense::feature_name_row;
+pub(crate) use dense::name_row;
 #[cfg(test)]
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};

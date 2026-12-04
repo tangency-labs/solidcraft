@@ -785,6 +785,48 @@ fn hole_label(k: &EndPlate, vals: &Vals) -> Option<String> {
     (n > 0).then(|| if slot > 0.0 { format!("{round} · {} {}", tr!("ui.end_plate.slot"), fmt(slot)) } else { round })
 }
 
+/// Apply to N | Remove from N, side by side and as large as the dialog's other buttons: whether
+/// each was clicked. A button not `enabled` is greyed out.
+pub(crate) fn ends_buttons(ui: &mut egui::Ui, labels: [&str; 2], enabled: [bool; 2]) -> [bool; 2] {
+    let t = Tokens::get();
+    let text = |l: &str| ui.painter().layout_no_wrap(l.to_string(), FontId::proportional(t.font_label), t.text).size().x;
+    let full = ui.available_width();
+    let w = (text(labels[0]).max(text(labels[1])) + 2.0 * t.space_12).min((full - t.space_8) / 2.0);
+    let (row, _) = ui.allocate_exact_size(vec2(full, t.form_button_height), Sense::hover());
+    let left = row.center().x - w - t.space_8 / 2.0;
+    let mut clicked = [false; 2];
+    for (i, id) in ["end_plate_apply", "end_plate_remove"].into_iter().enumerate() {
+        let rect = Rect::from_min_size(pos2(left + i as f32 * (w + t.space_8), row.top()), vec2(w, row.height()));
+        let label = egui::RichText::new(labels[i]).size(t.font_label);
+        clicked[i] = ui.add_enabled_ui(enabled[i], |ui| crate::ui_kit::button_at(ui, id, rect, label, Button::Normal).clicked()).inner;
+    }
+    clicked
+}
+
+/// The Plates row: one line, `first … last (n)`; a click on it shows every name, and another
+/// folds them again.
+pub(crate) fn plates_row(ui: &mut egui::Ui, label: &str, names: &[String], open: &mut bool) {
+    let foldable = names.len() > 2;
+    let line = match names {
+        [first, .., last] if foldable && !*open => format!("{first} … {last} ({})", names.len()),
+        _ => names.join(", "),
+    };
+    let shown = crate::ui_kit::value_row(ui, label, &line);
+    if foldable {
+        let t = Tokens::get();
+        // The whole row, label and all (`shown` is its value), folds; the arrow follows the label.
+        let left = ui.max_rect().left();
+        let row = Rect::from_min_max(pos2(left, shown.rect.top()), shown.rect.max);
+        let fold = ui.interact(row, ui.scope_id().with("end_plate_plates"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let label_width = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(t.font_label), t.form_ink).size().x;
+        let at = pos2(left + label_width + t.space_4 + t.form_section_icon_size / 2.0, row.top() + t.control_height / 2.0);
+        crate::ui_kit::disclosure(ui.painter(), at, *open, if fold.hovered() { t.form_ink } else { t.form_dim });
+        if fold.clicked() {
+            *open = !*open;
+        }
+    }
+}
+
 /// Edit Plate…, or Close Edit Plate… while the window is `open`, centred across `width`, as high as
 /// the dialog's OK and Cancel and as wide as the longer label, so it keeps its width when the label
 /// changes: whether it was clicked.
