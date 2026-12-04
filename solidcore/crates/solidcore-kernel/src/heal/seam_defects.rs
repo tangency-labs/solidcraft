@@ -15,7 +15,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::error::{EntityRef, Result, SolidError};
 use crate::eval::form;
@@ -38,15 +38,16 @@ use crate::surface::torus::{Torus, TorusOptions};
 use crate::topology::brep::p1::HealLoopHandle;
 use crate::topology::brep::p2::{self as brep_p2, OldSurface};
 use crate::topology::brep::p3::{brep_copy_mapped, edit_brep};
+use crate::topology::brep::validation::{check_brep_local, CheckLevel};
 use crate::topology::edge::NotifyEnv;
 use crate::topology::face::p1 as fp1;
 use crate::topology::face::p1::SeamProblem;
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p3 as fp3;
-use crate::topology::face::p4::{has_seam_problem_in_brep_mut, HasSeamProblemOptions};
+use crate::topology::face::p4::{self as fp4, has_seam_problem_in_brep_mut, HasSeamProblemOptions};
 use crate::topology::proto_topology::p1::CopyBrepMap;
 use crate::topology::{
-    edgeuse::p1 as eu1, loopuse as lu1, vertexuse, Brep, EdgeId, FaceId, VertexId,
+    edgeuse::p1 as eu1, loopuse as lu1, vertexuse, Brep, EdgeId, FaceId, NamingScheme, VertexId,
 };
 
 const OP: &str = "heal::seam_defects";
@@ -220,6 +221,59 @@ impl ToleranceSnapshot {
     }
 }
 
+fn face_incident_edges(b: &Brep, faces: &[FaceId]) -> Result<Vec<EdgeId>> {
+    let mut edges = BTreeSet::new();
+    for &f in faces {
+        if b.face(f).is_err() {
+            continue;
+        }
+        for l in fp2::loops(b, f, false, None)? {
+            if let Some(lu) = b.loop_(l)?.loopuse {
+                for eu in lu1::edgeuses(b, lu, None, None)? {
+                    if let Some(e) = eu1::edge(b, eu)? {
+                        edges.insert(e);
+                    }
+                }
+            }
+        }
+    }
+    Ok(edges.into_iter().collect())
+}
+
+/// Returns `Some(test_name)` if any surviving affected entity introduces a new local validation
+/// failure beyond `before_local`.
+fn verify_local_edit_non_regression(
+    k: &mut Kernel,
+    b: &mut Brep,
+    before_local: Option<&crate::topology::brep::validation::BrepCheck>,
+    affected_faces: &[FaceId],
+    before_edges: &[EdgeId],
+) -> Result<Option<String>> {
+    let Some(before) = before_local else {
+        return Ok(None);
+    };
+    let live_faces: Vec<FaceId> = affected_faces
+        .iter()
+        .copied()
+        .filter(|&f| b.face(f).is_ok())
+        .collect();
+    let mut edge_set: BTreeSet<EdgeId> = before_edges
+        .iter()
+        .copied()
+        .filter(|&e| b.edge(e).is_ok())
+        .collect();
+    for e in face_incident_edges(b, &live_faces)? {
+        edge_set.insert(e);
+    }
+    let live_edges: Vec<EdgeId> = edge_set.into_iter().collect();
+    match check_brep_local(k, b, CheckLevel::Level2, &live_faces, &live_edges) {
+        Ok(after) => Ok(after.first_new_failure_name(before).map(str::to_owned)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(e) if e.is_unported() => Ok(None),
+        Err(e) => Ok(Some(e.to_string())),
+    }
+}
+
 /// Repairs seam crossings, missing seam edges, missing seam vertex sectors, near-miss seams, and
 /// coincident multi-turn wound surface boundaries across `b` with zero tolerance growth.
 ///
@@ -238,35 +292,126 @@ pub fn heal_seam_defects(k: &mut Kernel, b: &mut Brep) -> Result<SeamDefectHeale
         let Some(defect) = inspect_face_defect(k, b, f)? else {
             continue;
         };
+        let before_edges = face_incident_edges(b, &[f])?;
+        let before_local = if b.naming() != NamingScheme::Unknown {
+            match check_brep_local(k, b, CheckLevel::Level2, &[f], &before_edges) {
+                Ok(check) => Some(check),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(e) if e.is_unported() => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
 
         if defect.multi_turn_closed {
+            let backup = b.snapshot()?;
             match try_heal_multi_turn_face(k, b, f) {
                 Ok(true) => {
-                    out.extended_wound_faces.push(f);
-                    continue;
+                    if verify_local_edit_non_regression(
+                        k,
+                        b,
+                        before_local.as_ref(),
+                        &[f],
+                        &before_edges,
+                    )?
+                    .is_some()
+                    {
+                        b.restore(backup);
+                    } else {
+                        out.extended_wound_faces.push(f);
+                        continue;
+                    }
                 }
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Ok(false) | Err(_) => {}
+                Err(e) if e.is_unported_or_cancelled() => {
+                    b.restore(backup);
+                    return Err(e);
+                }
+                Ok(false) | Err(_) => {
+                    b.restore(backup);
+                }
             }
         }
 
-        match try_heal_periodic_face(k, b, f, defect)? {
-            Ok(applied) => match applied {
-                AppliedEdit::Extended => {
-                    out.extended_wound_faces.push(f);
-                }
-                AppliedEdit::Rotated => {
-                    out.rotated_faces.push(f);
-                }
-                AppliedEdit::Split(created) => {
-                    for &nf in &created {
-                        out.created_faces.push((nf, f));
+        if defect.bounded_analytic_boundary {
+            let backup = b.snapshot()?;
+            match try_heal_bounded_analytic_face(k, b, f) {
+                Ok(true) => {
+                    if verify_local_edit_non_regression(
+                        k,
+                        b,
+                        before_local.as_ref(),
+                        &[f],
+                        &before_edges,
+                    )?
+                    .is_some()
+                    {
+                        b.restore(backup);
+                    } else {
+                        out.rotated_faces.push(f);
+                        continue;
                     }
-                    out.split_faces.push((f, created));
                 }
-            },
-            Err(refusal) => {
+                Err(e) if e.is_unported_or_cancelled() => {
+                    b.restore(backup);
+                    return Err(e);
+                }
+                Ok(false) | Err(_) => {
+                    b.restore(backup);
+                }
+            }
+        }
+
+        let backup = b.snapshot()?;
+        match try_heal_periodic_face(k, b, f, defect) {
+            Ok(Ok(applied)) => {
+                let affected_faces = match &applied {
+                    AppliedEdit::Extended | AppliedEdit::Rotated => vec![f],
+                    AppliedEdit::Split(created) => {
+                        let mut af = Vec::with_capacity(1 + created.len());
+                        af.push(f);
+                        af.extend_from_slice(created);
+                        af
+                    }
+                };
+                if let Some(why) = verify_local_edit_non_regression(
+                    k,
+                    b,
+                    before_local.as_ref(),
+                    &affected_faces,
+                    &before_edges,
+                )? {
+                    b.restore(backup);
+                    out.refused_faces.push((
+                        f,
+                        SeamDefectRefusal::ValidationFailed(format!(
+                            "local check regression: {why}"
+                        )),
+                    ));
+                    continue;
+                }
+                match applied {
+                    AppliedEdit::Extended => {
+                        out.extended_wound_faces.push(f);
+                    }
+                    AppliedEdit::Rotated => {
+                        out.rotated_faces.push(f);
+                    }
+                    AppliedEdit::Split(created) => {
+                        for &nf in &created {
+                            out.created_faces.push((nf, f));
+                        }
+                        out.split_faces.push((f, created));
+                    }
+                }
+            }
+            Ok(Err(refusal)) => {
+                b.restore(backup);
                 out.refused_faces.push((f, refusal));
+            }
+            Err(e) => {
+                b.restore(backup);
+                return Err(e);
             }
         }
     }
@@ -280,6 +425,7 @@ struct FaceDefect {
     vertex_missing: bool,
     multi_turn_closed: bool,
     surface_coincident: bool,
+    bounded_analytic_boundary: bool,
 }
 
 impl FaceDefect {
@@ -290,6 +436,7 @@ impl FaceDefect {
             || self.vertex_missing
             || self.multi_turn_closed
             || self.surface_coincident
+            || self.bounded_analytic_boundary
     }
 }
 
@@ -315,14 +462,34 @@ fn inspect_face_defect(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<Option
     } else {
         false
     };
+    let bounded_analytic_boundary = matches!(
+        surface.kind(),
+        SurfaceKind::Cone(cone)
+            if cone.rev.is_bounded()?
+                && !cone.rev.swap_uv
+                && cone.rev.anal_uv_domain.u_interval().length() < 359.0
+    ) && face_has_loop_outside_natural_boundary(k, b, f)?;
 
     let defect = FaceDefect {
         seam: check.problem,
         vertex_missing,
         multi_turn_closed,
         surface_coincident,
+        bounded_analytic_boundary,
     };
     Ok(defect.any().then_some(defect))
+}
+
+fn face_has_loop_outside_natural_boundary(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
+    for l in fp2::loops(b, f, false, None)? {
+        let Some(lu) = b.loop_(l)?.loopuse else {
+            continue;
+        };
+        if !lu1::is_loopuse_side_in_surface(k, b, lu, None, None)?.in_surface {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn face_has_missing_seam_vertex(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
@@ -489,7 +656,7 @@ fn try_heal_multi_turn_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<b
         ],
         &[],
     )?;
-    let new_surface = built.surface;
+    let mut new_surface = built.surface;
     let new_nat = new_surface.natural_uv_domain_with_nurb(k)?;
 
     // Check that the extended surface keeps the exact existing parameterisation over `old_uv`.
@@ -525,15 +692,181 @@ fn try_heal_multi_turn_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<b
     let Some(EntityRef::Face(cf)) = map.get_at(Some(EntityRef::Face(f)))? else {
         return Ok(false);
     };
-    cand.face_mut(cf)?.surface = Some(new_surface.clone());
+    let mut cand_surface = new_surface.clone();
+    if let Some(owner) = cand.face(cf)?.surface.as_ref().and_then(Surface::owner) {
+        let _ = cand_surface.set_owner(Some(owner));
+    }
+    cand.face_mut(cf)?.surface = Some(cand_surface);
+    cand.sync_face_surface_tolerance(cf)?;
     fp2::set_uv_domain(&mut cand, cf, &new_uv)?;
     if !face_is_seam_clean(k, &mut cand, cf)? {
         return Ok(false);
     }
 
     // Commit directly onto `b`: interior parameterisation is identical, so trims stay intact.
+    if let Some(owner) = b.face(f)?.surface.as_ref().and_then(Surface::owner) {
+        let _ = new_surface.set_owner(Some(owner));
+    }
     b.face_mut(f)?.surface = Some(new_surface);
+    b.sync_face_surface_tolerance(f)?;
     fp2::set_uv_domain(b, f, &new_uv)?;
+    b.refresh_cached_topology();
+    Ok(true)
+}
+
+/// Widens and rotates a bounded partial cone/cylinder whose trimmed loop sits on its natural
+/// boundary so the boundary lies strictly inside the widened surface with zero tolerance growth.
+fn try_heal_bounded_analytic_face(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+    let Some(old_surface) = fp2::surface(b, f)?.cloned() else {
+        return Ok(false);
+    };
+    let SurfaceKind::Cone(cone) = old_surface.kind() else {
+        return Ok(false);
+    };
+    if !cone.rev.is_bounded()? || cone.rev.swap_uv {
+        return Ok(false);
+    }
+    let (origin, x, y) = cone.rev.position.canonical();
+    let z = x.cross(y);
+    let face_tol = fp2::tolerance(b, f)?;
+
+    let mut angles = Vec::new();
+    let mut h_min = f64::INFINITY;
+    let mut h_max = f64::NEG_INFINITY;
+    for e in fp4::edges(b, f, None, false, None)? {
+        let edge_rec = b.edge(e)?;
+        let Some(c) = edge_rec.curve.as_ref() else {
+            return Ok(false);
+        };
+        let ivl = edge_rec.interval;
+        for step in 0..=4 {
+            let t = ivl.min() + ivl.length() * (f64::from(step) / 4.0);
+            let p = c.evaluate_point(k, t)?;
+            let d = p - origin;
+            let theta = det::atan2(d.dot(y), d.dot(x)).rem_euclid(TAU);
+            if theta.is_finite() {
+                angles.push(theta);
+            }
+            let h = d.dot(z);
+            if h.is_finite() {
+                h_min = h_min.min(h);
+                h_max = h_max.max(h);
+            }
+        }
+    }
+    if angles.is_empty() || !h_min.is_finite() || !h_max.is_finite() {
+        return Ok(false);
+    }
+    angles.sort_by(f64::total_cmp);
+
+    let mut max_gap = (angles[0] + TAU) - angles[angles.len() - 1];
+    let mut gap_start = angles[angles.len() - 1];
+    for w in angles.windows(2) {
+        let g = w[1] - w[0];
+        if g > max_gap {
+            max_gap = g;
+            gap_start = w[0];
+        }
+    }
+    let gap_mid = gap_start + 0.5 * max_gap;
+    let occ_span = TAU - max_gap;
+    let occ_mid = gap_mid + PI;
+    let rot_rad = if occ_span < 70.0_f64.to_radians() {
+        occ_mid - 45.0_f64.to_radians()
+    } else {
+        gap_mid
+    };
+
+    let (sin, cos) = det::sin_cos(rot_rad);
+    let nx = x * cos + z.cross(x) * sin;
+    let ny = y * cos + z.cross(y) * sin;
+
+    let v_min = cone.rev.anal_uv_domain.v_interval().min().min(h_min);
+    let v_max = cone.rev.anal_uv_domain.v_interval().max().max(h_max);
+    let v_span = (v_max - v_min).max(0.0);
+    let mut v_pad = (v_span * 0.01).max(face_tol * 4.0);
+
+    let new_surface = if cone.is_cylinder_class() {
+        let v0 = v_min - v_pad;
+        let height = v_span + 2.0 * v_pad;
+        if !(height > 0.0 && height.is_finite()) {
+            return Ok(false);
+        }
+        let mut next = Cone::new_cylinder_bounded(
+            origin + z * v0,
+            nx,
+            ny,
+            cone.base_radius,
+            0.0,
+            360.0,
+            height,
+            cone.rev.swap_uv,
+            cone.inside_out,
+            false,
+        );
+        next.make_nurb(k)?;
+        Surface::from(next)
+    } else {
+        let slope = det::tan(cone.semi_angle_deg.to_radians());
+        let min_r = 0.01 * cone.base_radius.abs().max(1e-6);
+        if slope > 0.0 {
+            let max_pad_bot = ((cone.base_radius + v_min * slope - min_r) / slope).max(0.0);
+            v_pad = v_pad.min(max_pad_bot);
+        } else if slope < 0.0 {
+            let max_pad_top = ((min_r - (cone.base_radius + v_max * slope)) / slope).max(0.0);
+            v_pad = v_pad.min(max_pad_top);
+        }
+        let v0 = v_min - v_pad;
+        let v1 = v_max + v_pad;
+        let r_bot = cone.base_radius + v0 * slope;
+        let r_top = cone.base_radius + v1 * slope;
+        let height = v1 - v0;
+        if !(height > 0.0 && height.is_finite() && r_bot > min_r && r_top > min_r) {
+            return Ok(false);
+        }
+        let mut next = Cone::new_bounded(
+            origin + z * v0,
+            nx,
+            ny,
+            r_bot,
+            r_top,
+            0.0,
+            360.0,
+            height,
+            cone.rev.swap_uv,
+            cone.inside_out,
+            false,
+        );
+        next.make_nurb(k)?;
+        Surface::from(next)
+    };
+
+    let snap = ToleranceSnapshot::capture(b)?;
+    let (mut cand, map) = brep_copy_mapped(k, b)?;
+    let Some(EntityRef::Face(cf)) = map.get_at(Some(EntityRef::Face(f)))? else {
+        return Ok(false);
+    };
+    let surface_for_cand = new_surface.clone();
+    if let Err(e) = edit_brep(k, &mut cand, |k, cand, scope| {
+        replace_surface_and_trims(k, cand, scope.env, cf, surface_for_cand)
+    }) {
+        if e.is_unported_or_cancelled() {
+            return Err(e);
+        }
+        return Ok(false);
+    }
+    if snap.verify_mapped(&cand, &map).is_err() {
+        return Ok(false);
+    }
+    if !face_is_seam_clean(k, &mut cand, cf)?
+        || face_has_loop_outside_natural_boundary(k, &cand, cf)?
+    {
+        return Ok(false);
+    }
+
+    edit_brep(k, b, |k, b, scope| {
+        replace_surface_and_trims(k, b, scope.env, f, new_surface)
+    })?;
     b.refresh_cached_topology();
     Ok(true)
 }

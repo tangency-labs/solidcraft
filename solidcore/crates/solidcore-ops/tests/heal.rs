@@ -3749,3 +3749,150 @@ fn heal_seam_defects_extends_non_periodic_near_closed_bspline_patch() {
         );
     }
 }
+
+#[test]
+fn heal_seam_defects_widens_partial_cylinder_with_boundary_overhang() {
+    use solidcore_record::brep::Frame;
+    use std::f64::consts::FRAC_1_SQRT_2;
+
+    let tol = 0.044;
+    let r = 2.0;
+    let h = 5.0;
+    let a0 = -0.004_f64; // slightly before u = 0 deg, well within zone_tol (0.008 < 0.011)
+    let a1 = 0.008_f64; // 3D arc length 0.024 mm > zone_tol (0.022), clamped span 0.016 mm < zone_tol
+    let p_at = |a: f64, z: f64| [r * a.cos(), r * a.sin(), z];
+
+    let arc_curve = |z: f64| -> (Curve, Curve) {
+        let mid = 0.5 * (a0 + a1);
+        let half = 0.5 * (a1 - a0);
+        let w = half.cos();
+        let rw = r / w;
+        let span = a1 - a0;
+        let nurbs = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, span, span, span],
+            homogeneous: vec![
+                [r * a0.cos(), r * a0.sin(), z, 1.0],
+                [w * rw * mid.cos(), w * rw * mid.sin(), w * z, w],
+                [r * a1.cos(), r * a1.sin(), z, 1.0],
+            ],
+        };
+        let frame = Frame {
+            origin: [0.0, 0.0, z],
+            x_axis: [a0.cos(), a0.sin(), 0.0],
+            y_axis: [-a0.sin(), a0.cos(), 0.0],
+        };
+        (nurbs, Curve::Circle { frame, radius: r })
+    };
+    let (nurbs_bot, circ_bot) = arc_curve(0.0);
+    let (nurbs_top, circ_top) = arc_curve(h);
+    let angle_to_u = |a: f64| {
+        let t = (a / 2.0).tan();
+        1.0 + t / (1.0 + t)
+    };
+    let u_bot = angle_to_u(a0.max(0.0));
+    let u_top = angle_to_u(a1);
+    let line_pc = |k0: f64, k1: f64, p: [f64; 2], q: [f64; 2]| Curve2::Spline {
+        knots: vec![k0, k0, k1, k1],
+        points: vec![p, q],
+    };
+    let partial_cyl_nurbs = Surface::RationalSpline {
+        u_knots: vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        v_knots: vec![0.0, 0.0, h, h],
+        homogeneous: vec![
+            vec![[r, 0.0, 0.0, 1.0], [r, 0.0, h, 1.0]],
+            vec![
+                [r * FRAC_1_SQRT_2, r * FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2],
+                [r * FRAC_1_SQRT_2, r * FRAC_1_SQRT_2, h * FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+            ],
+            vec![[0.0, r, 0.0, 1.0], [0.0, r, h, 1.0]],
+        ],
+    };
+    let frame = Frame {
+        origin: [0.0, 0.0, 0.0],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+
+    let rec = Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: tol,
+        vertices: vec![
+            Vertex { point: p_at(a0, 0.0), tolerance: tol },
+            Vertex { point: p_at(a1, 0.0), tolerance: tol },
+            Vertex { point: p_at(a1, h), tolerance: tol },
+            Vertex { point: p_at(a0, h), tolerance: tol },
+        ],
+        edges: vec![
+            Edge {
+                vertices: [0, 1],
+                interval: [0.0, a1 - a0],
+                tolerance: tol,
+                curve: circ_bot,
+                nurbs: Some(nurbs_bot),
+                uses: vec![EdgeUseRef { face: 0, r#loop: 0, position: 0, upper: false }],
+            },
+            Edge {
+                vertices: [1, 2],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line { start: p_at(a1, 0.0), end: p_at(a1, h) },
+                nurbs: None,
+                uses: vec![EdgeUseRef { face: 0, r#loop: 0, position: 1, upper: false }],
+            },
+            Edge {
+                vertices: [3, 2],
+                interval: [0.0, a1 - a0],
+                tolerance: tol,
+                curve: circ_top,
+                nurbs: Some(nurbs_top),
+                uses: vec![EdgeUseRef { face: 0, r#loop: 0, position: 2, upper: true }],
+            },
+            Edge {
+                vertices: [0, 3],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line { start: p_at(a0, 0.0), end: p_at(a0, h) },
+                nurbs: None,
+                uses: vec![EdgeUseRef { face: 0, r#loop: 0, position: 3, upper: true }],
+            },
+        ],
+        faces: vec![Face {
+            surface: Surface::Cylinder { frame, radius: r },
+            nurbs: Some(partial_cyl_nurbs),
+            domain: [[1.0, 2.0], [0.0, h]],
+            loops: vec![Loop::Edges {
+                edges: vec![
+                    OrientedEdge { edge: 0, forward: true, pcurve: line_pc(0.0, a1 - a0, [u_bot, 0.0], [u_top, 0.0]) },
+                    OrientedEdge { edge: 1, forward: true, pcurve: line_pc(0.0, 1.0, [u_top, 0.0], [u_top, h]) },
+                    OrientedEdge { edge: 2, forward: false, pcurve: line_pc(0.0, a1 - a0, [u_bot, h], [u_top, h]) },
+                    OrientedEdge { edge: 3, forward: false, pcurve: line_pc(0.0, 1.0, [u_bot, 0.0], [u_bot, h]) },
+                ],
+            }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace { face: 0, forward: true }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region { shells: vec![0], void: false }],
+    };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before.failed_tests().contains(&2),
+        "expected SmLoop::Test #2 before seam heal, got:\n{}",
+        before.text
+    );
+
+    let (healed, report) = solidcore_ops::heal::heal_seam_defects(&body, &order).unwrap();
+    assert!(
+        report.kept,
+        "expected bounded partial cylinder heal kept: why={:?} refused={:?}",
+        report.why_not, report.refused
+    );
+    assert!(report.rotated_faces >= 1, "{report:?}");
+    let healed = healed.unwrap();
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(after.is_valid(), "expected valid after seam heal:\n{}", after.text);
+    no_tolerance_grew(&rec, &healed.record, 0.0);
+}
