@@ -142,3 +142,18 @@ refused. Punctual validation and material transport are unchanged. The
 rotated separated case produced native PNG and EXR on Radeon and software
 Vulkan, and the crossing control refused. This fixes two conservative
 chicane-light overlaps without moving glass or changing the authored rig.
+
+### Compensated retained-mesh crossing
+
+For Tiled Final mesh glass, projected edge tests take into account an
+absolute F32 uncertainty related to the camera-relative coordinate extent.
+When the sign can be ambiguous, the existing compensated triangle solver
+determines both eligibility and the travel distance. Standard Preview's
+legacy selection remains unchanged. This corrects the class of missed
+entries isolated by the distant curved-lens Opus V witness. No missing
+path is replaced with black or discarded.
+
+Compared with the preceding native build, eight matched raw EXR controls
+per backend retained alpha exactly; worst linear RGB RMSE was under
+0.00000000010 and peak channel change under 0.00000003. The 50-body
+dispersed and body-order checks still passed on Radeon and software Vulkan.
