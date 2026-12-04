@@ -181,20 +181,24 @@ pub fn start_instance(desc: wgpu::InstanceDescriptor) -> wgpu::Instance {
 /// The adapters a new instance made from `desc` offers on `backends`, as wgpu lists them.
 ///
 /// Where wgpu names its Vulkan objects for debuggers (`InstanceFlags::DEBUG`, which a debug build
-/// turns on), a process lists them once for each set of backends and every later call gets the
-/// same adapters. Listing them again meanwhile crashed the process (#18368): for a new instance
+/// turns on), a process lists its adapters once and every later call gets the same ones.
+/// Listing them again meanwhile crashed the process (#18368): for a new instance
 /// the Vulkan loader unloads every driver that offers no device (inside
 /// `vkEnumeratePhysicalDevices`), and a thread that names an object at that moment
 /// (`vkSetDebugUtilsObjectNameEXT`, at every labelled `create_*`) walks the loader's list of every
 /// instance's drivers and reads the ones being freed. Tests list adapters while other tests
-/// draw, so about one run in eight of the app's GPU tests in a debug build ended with SIGSEGV. An
-/// empty list is not kept, so a start that found nothing is tried again. Without the names no
-/// thread walks that list, and every call lists anew, as a release build always has.
+/// draw, so about one run in eight of the app's GPU tests in a debug build ended with SIGSEGV.
+///
+/// The one listing is of the native backends ([`native_backends`]), and a call for some of them
+/// (the path tracer's, on Windows) gets its part of that listing, in the same order: a listing of
+/// its own would be a second one. Backends outside the native ones are listed once for
+/// themselves. An empty list is not kept, so a start that found nothing is tried again. Without
+/// the names no thread walks that list, and every call lists anew, as a release build always has.
 #[cfg(not(target_arch = "wasm32"))]
 fn list_adapters(desc: wgpu::InstanceDescriptor, backends: wgpu::Backends) -> Vec<wgpu::Adapter> {
     type Listed = Vec<(wgpu::Backends, Vec<wgpu::Adapter>)>;
     static LISTED: std::sync::Mutex<Listed> = std::sync::Mutex::new(Vec::new());
-    let list = |desc: wgpu::InstanceDescriptor| {
+    let list = |desc: wgpu::InstanceDescriptor, backends: wgpu::Backends| {
         let instance = start_instance(desc);
         let found = pollster::block_on(instance.enumerate_adapters(backends));
         #[cfg(target_os = "windows")]
@@ -202,18 +206,34 @@ fn list_adapters(desc: wgpu::InstanceDescriptor, backends: wgpu::Backends) -> Ve
         found
     };
     if !desc.flags.contains(wgpu::InstanceFlags::DEBUG) {
-        return list(desc);
+        return list(desc, backends);
     }
+    let native = native_backends();
+    let (listing, desc) = if native.contains(backends) {
+        let mut desc = crate::instance_descriptor_from_env();
+        desc.backends = native;
+        (native, desc)
+    } else {
+        (backends, desc)
+    };
     // Held while the adapters are listed, so threads that ask together list them once.
     let mut listed = LISTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, found)) = listed.iter().find(|(b, _)| *b == backends) {
-        return found.clone();
-    }
-    let found = list(desc);
-    if !found.is_empty() {
-        listed.push((backends, found.clone()));
-    }
-    found
+    let found = match listed.iter().find(|(b, _)| *b == listing) {
+        Some((_, found)) => found.clone(),
+        None => {
+            let found = list(desc, listing);
+            if !found.is_empty() {
+                listed.push((listing, found.clone()));
+            }
+            found
+        }
+    };
+    found.into_iter().filter(|adapter| offered_on(adapter.get_info().backend, backends)).collect()
+}
+
+/// Whether an adapter of `backend` belongs to a listing of `backends`.
+fn offered_on(backend: wgpu::Backend, backends: wgpu::Backends) -> bool {
+    backends.contains(wgpu::Backends::from(backend))
 }
 
 /// The native backends' adapters ([`list_adapters`]), as wgpu lists them.
@@ -426,6 +446,29 @@ mod tests {
                 drop(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("named"), entries: &[] }));
             }
         });
+    }
+
+    /// A listing of some of the native backends is that part of the one native listing (#18368):
+    /// on Windows the path tracer's Vulkan adapters come from the listing of D3D12 and Vulkan.
+    #[test]
+    fn a_listing_of_fewer_backends_keeps_only_their_adapters() {
+        use wgpu::{Backend, Backends};
+        let vulkan = Backends::VULKAN;
+        assert!(offered_on(Backend::Vulkan, vulkan) && !offered_on(Backend::Dx12, vulkan) && !offered_on(Backend::Gl, vulkan));
+        let both = Backends::DX12 | Backends::VULKAN;
+        assert!(offered_on(Backend::Vulkan, both) && offered_on(Backend::Dx12, both) && !offered_on(Backend::Metal, both));
+        // What the path tracer may use is always among the native backends, so it never lists anew.
+        assert!(native_backends().contains(path_backends()));
+        let native: Vec<_> = native_adapters().iter().map(|a| a.get_info()).collect();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        desc.backends = path_backends();
+        let path: Vec<_> = list_adapters(desc, path_backends()).iter().map(|a| a.get_info()).collect();
+        let expected: Vec<_> = native.into_iter().filter(|i| offered_on(i.backend, path_backends())).collect();
+        assert_eq!(path.len(), expected.len());
+        assert!(
+            path.iter().zip(&expected).all(|(a, b)| (a.backend, &a.name, a.device) == (b.backend, &b.name, b.device)),
+            "{path:?} vs {expected:?}"
+        );
     }
 
     #[test]
