@@ -8320,6 +8320,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
         false.hash(&mut h);
     }
     lights_hovered_edge(app).hash(&mut h);
+    app.preferences.hover_feature_outline.hash(&mut h);
     // Which mesh lights a face follows how the model draws its body (see `shown_mesh`), and at
     // which display quality its plan and edges are made (this window's).
     crate::prefs::drawn_quality(app).hash(&mut h);
@@ -8858,6 +8859,25 @@ fn lit_edge_colours(sc: &mut GpuScene, t: &Tokens) -> EdgeColours {
 /// default), both are drawn as everywhere else; Preferences › Graphics turns it on.
 fn lights_hovered_edge(app: &SolveApp) -> bool {
     app.preferences.hover_edge_lit && app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Fillet { .. }))
+}
+
+/// With nothing running (no command, tool or sketch, and faces picked as faces), the faces of the
+/// body under the pointer that the feature which made the hovered face made, found by their
+/// persistent names as `feature_parts` finds them (#10912). Off unless Preferences › Graphics
+/// turns it on.
+fn hovered_feature_faces(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, index: usize) -> Option<std::collections::HashSet<usize>> {
+    if !app.preferences.hover_feature_outline
+        || app.dialog.is_some()
+        || app.tool.is_some()
+        || app.session.active_sketch.is_some()
+        || crate::selection_mode::picks(app).whole()
+    {
+        return None;
+    }
+    let names = solidcraft_engine::doc::naming::face_names(b);
+    let made_by = |n: &String| solidcraft_engine::doc::persistent_name::made_by(n);
+    let id = made_by(names.get(index)?)?;
+    Some(names.iter().enumerate().filter(|(_, n)| made_by(n) == Some(id)).map(|(i, _)| i).collect())
 }
 
 /// The pickable edges round a surface patch (`MeshGeom::surface_patch`): those a hover on one of
@@ -9792,6 +9812,25 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             profile_fill_through(&mut feedback, app, *sketch, *index, t.hover_profile, t.hover_profile_edge, through);
         }
         _ => {}
+    }
+    // The feature that made the face under the pointer: its faces' edges outlined, thin, in their
+    // own colour, also where the model hides them. A selected edge keeps its selection colour.
+    if let Some(Hit::Face { body, index, .. }) = hover
+        && !replaced(body)
+        && let Some(b) = st.body(body).filter(|_| app.display_opacity(body) > 0.0)
+        && let Some(faces) = hovered_feature_faces(app, b, *index)
+    {
+        let mut outline = EdgeColours::new(&mut feedback, t.hover_feature_edge, t.hover_edge_halo);
+        outline.hidden = feedback.color(c4(t.hover_feature_edge.gamma_multiply(0.8)));
+        let m = drawn(b);
+        for e in m.edge_faces.iter().enumerate().filter(|(_, fs)| fs.iter().any(|f| faces.contains(&(*f as usize)))).map(|(e, _)| e) {
+            if m.edge_pickable(e)
+                && !items.iter().any(|x| matches!(x, Sel::Edge { body: eb, index: ei, .. } if eb == body && *ei == e))
+                && let Some(p) = m.edges.get(e)
+            {
+                edge_lines(&mut feedback, p, outline, 1.5, &[]);
+            }
+        }
     }
     feedback.hover_instanced = hover_instances.finish();
     feedback.hover_face_instanced = hover_face_instances.finish();
@@ -21191,6 +21230,55 @@ mod tests {
         assert!(has(&app, t.hover_edge_lit), "the face's edges are lit");
         app.preferences.hover_edge_lit = false;
         assert!(!has(&app, t.hover_edge_lit), "off: the face lights up as before");
+    }
+
+    /// With nothing running, the faces of the feature that made the face under the pointer are
+    /// outlined in `hover_feature_edge` (#10912): a fillet's own faces, not the cylinder's. Off by
+    /// default, and with a command running only the face lights up, as before.
+    #[test]
+    fn hovering_a_face_outlines_the_feature_that_made_it() {
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 20})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[10, 0, 20]], "radius": 2})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.set_origin_shown(false);
+        let st = app.session.world_state().unwrap();
+        let b = &st.bodies[0];
+        let names = solidcraft_engine::doc::naming::face_names(b);
+        let fillet = app.session.doc.features.last().map(|f| f.id).unwrap();
+        let made_by = |i: usize| solidcraft_engine::doc::persistent_name::made_by(&names[i]);
+        let blend = (0..names.len()).find(|&i| made_by(i) == Some(fillet)).expect("a face the fillet made");
+        let other = (0..names.len()).find(|&i| made_by(i).is_some_and(|f| f != fillet)).expect("a face the cylinder made");
+        let t = Tokens::get();
+        let has = |app: &SolveApp, c: Color32| build_highlight(app).palette.entries().contains(&c4(c));
+        app.viewport.hover = Some(Hit::Face { body: b.name.clone(), index: blend, point: Vec3::ZERO });
+        assert!(!app.preferences.hover_feature_outline, "off by default");
+        assert!(!has(&app, t.hover_feature_edge), "off: only the face lights up");
+        app.preferences.hover_feature_outline = true;
+        assert!(has(&app, t.hover_feature_edge));
+        assert!(has(&app, t.hover_feature_edge.gamma_multiply(0.8)), "where hidden, still clear to see");
+        let faces = hovered_feature_faces(&app, b, blend).unwrap();
+        assert!(faces.contains(&blend) && !faces.contains(&other), "{faces:?}");
+        let faces = hovered_feature_faces(&app, b, other).unwrap();
+        assert!(faces.contains(&other) && !faces.contains(&blend), "{faces:?}");
+        // Selected edges keep their selection colour: with every outlined edge selected, the
+        // outline adds no line.
+        let mesh = b.mesh();
+        let faces = hovered_feature_faces(&app, b, blend).unwrap();
+        app.session.selection = (0..mesh.edges.len())
+            .filter(|&e| mesh.edge_faces[e].iter().any(|f| faces.contains(&(*f as usize))))
+            .map(|e| Sel::Edge { body: b.name.clone(), index: e, point: polyline_mid(&mesh.edges[e]) })
+            .collect();
+        assert!(!app.session.selection.is_empty());
+        let lines = |app: &SolveApp| build_highlight(app).merged().lines.len();
+        let with = lines(&app);
+        app.preferences.hover_feature_outline = false;
+        assert_eq!(with, lines(&app), "selected edges are not redrawn in the outline colour");
+        app.preferences.hover_feature_outline = true;
+        app.session.selection.clear();
+        app.dialog = crate::dialogs::Dialog::for_command(&app, "solid.chamfer");
+        assert!(app.dialog.is_some());
+        assert!(!has(&app, t.hover_feature_edge), "a command running: only the face lights up");
     }
 
     /// A click on a face of a wall in pieces takes the whole wall (`grouped_selection`), so every
