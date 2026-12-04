@@ -316,15 +316,13 @@ mod tests {
     /// arrives. Quit must finish that cleanup before the app's threads disappear.
     #[test]
     fn quitting_waits_for_disconnected_agent_helpers() {
-        let argv = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            "trap '' TERM; (trap '' TERM; exec sleep 300) & echo $!; while :; do sleep 1; done".to_string(),
-        ];
+        let argv =
+            vec!["sh".to_string(), "-c".to_string(), "trap '' TERM; (trap '' TERM; exec sleep 300) & echo $!; while :; do sleep 1; done".to_string()];
         let mut p = AgentProcess::spawn(&argv, &std::env::temp_dir(), &[], || {}).unwrap();
         let leader = p.pid().unwrap();
         let FromAgent::Line(line) = p.from_agent.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("no helper id") };
         let helper = line.trim().parse::<u32>().unwrap();
+        assert!(alive(leader) && alive(helper), "agent and helper must be running before disconnect");
         p.shutdown(false);
         drop(p);
         finish_cleanups();
