@@ -775,7 +775,7 @@ fn a_base_view_fits_its_sheet_and_saves_the_scale() {
     assert_eq!(view.settings, ViewOverrides { scale: Some("2:1".parse().unwrap()), ..ViewOverrides::default() }, "the fitted scale is saved");
     assert_eq!(inspect_view(&mut s, front)["settings"]["scale"], json!({"value": "2:1", "from": "this", "set": "2:1"}));
     let near_the_left = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [108, 148.5]})).0;
-    assert_eq!(near_the_left["scale"]["text"], "1:1", "98 mm to the drawing border: 196 mm of room (the paper's edge would give 216)");
+    assert_eq!(near_the_left["scale"]["text"], "1.5:1", "98 mm to the drawing border, a band in: 153 mm of room, 150 at 1.5:1, 200 at 2:1");
     let p = json!({"sheet": "Sheet 1", "view": "top", "scale": "1:5", "position_mm": [100, 100], "visual_style": "visible_hidden", "reference_shown_percent": 50});
     let (given, top) = create(&mut s, BASE, p);
     assert_eq!((given["scale"]["text"].as_str(), given["scale"]["fitted"].as_bool()), (Some("1:5"), Some(false)));
@@ -916,7 +916,7 @@ fn a_fit_with_no_block_is_the_borders() {
 
 /// The base view on a real sheet, its built-in block 180 x 61 mm on the border's lower-right corner
 /// (230 to 410 across, 10 to 71 up): at 2:1 the 100 x 20 view at (210, 110) would reach down to 90, within
-/// a band of the block, so it is 1:1, and listed as nothing. Over the block no scale will do, and that says
+/// a band of the block (92.5), so it is 1.5:1, down to 95, and listed as nothing. Over the block no scale will do, and that says
 /// so; with a scale given it goes there and is listed, as ever. A sheet with no block fits as the border
 /// says, a band in; one too small for a band fits nothing; and a block the paper can't hold is refused
 /// where it's set.
@@ -925,8 +925,8 @@ fn a_base_view_fits_around_the_sheets_block() {
     let mut s = block_drawing();
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"}));
     let (off, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [210, 110]}));
-    assert_eq!(off["scale"]["text"], "1:1", "{off}");
-    assert_box(&off, [160.0, 100.0], [260.0, 120.0]);
+    assert_eq!(off["scale"]["text"], "1.5:1", "{off}");
+    assert_box(&off, [135.0, 95.0], [285.0, 125.0]);
     assert!(off.get("outside").is_none(), "{off}");
     let (roomy, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [210, 148.5]}));
     assert_eq!(roomy["scale"]["text"], "2:1", "{roomy}");
@@ -941,7 +941,7 @@ fn a_base_view_fits_around_the_sheets_block() {
         s.execute(BASE, &json!({"sheet": "Sheet 1", "position_mm": at}))
     };
     let free = bare(&mut s, [420.0, 297.0], [320.0, 35.0]).unwrap();
-    assert_eq!(free["scale"]["text"], "1:5", "the border's room a band in: 137 x 7 mm: {free}");
+    assert_eq!(free["scale"]["text"], "1:3", "the border's room a band in: 137 x 7 mm, 6.7 high at 1:3, 10 at 1:2: {free}");
     let tiny = bare(&mut s, [45.0, 30.0], [22.5, 15.0]).unwrap_err().to_string();
     assert!(tiny.contains("drawing area, 21.5 mm from its border, at no preset scale"), "25 x 10 mm of room has none a band in: {tiny}");
     let mut big = solidcraft_geom::title_block::default_block();
@@ -952,9 +952,9 @@ fn a_base_view_fits_around_the_sheets_block() {
 
 /// A fitted view keeps one band of room for its dimensions ([`BAND_MM`]) to the border and to the title block,
 /// and the scale is picked after that room: the 100 x 20 front view 110 mm from the left border would fit the
-/// border at 2:1 (200 of 220 mm) but not a band clear of it (177 mm), so it is 1:1; over the built-in block,
-/// its middle a band and 15 mm above the block's top, 2:1 would reach 5 mm into the band (20 mm below the
-/// middle), so it is 1:1 there too. The snapshot fits the same way.
+/// border at 2:1 (200 of 220 mm) but not a band clear of it (177 mm), so it is 1.5:1 (150 mm); over the built-in
+/// block, its middle a band and 15 mm above the block's top, 2:1 would reach 5 mm into the band (20 mm below the
+/// middle), so it is 1.5:1 there too, reaching the band's edge. The snapshot fits the same way.
 #[test]
 fn a_fitted_view_keeps_a_band_to_the_border_and_the_block() {
     let mut s = block_drawing();
@@ -965,12 +965,12 @@ fn a_fitted_view_keeps_a_band_to_the_border_and_the_block() {
     let by_the_border = [space.min.x + 110.0, 148.5];
     for at in [by_the_border, [270.0, block.max.y + BAND_MM + 15.0]] {
         let (made, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": at}));
-        assert_eq!((made["scale"]["text"].as_str(), made["scale"]["fitted"].as_bool()), (Some("1:1"), Some(true)), "{made}");
+        assert_eq!((made["scale"]["text"].as_str(), made["scale"]["fitted"].as_bool()), (Some("1.5:1"), Some(true)), "{made}");
         let b = Aabb2 { min: point(&made["boundary_mm"]["min"]), max: point(&made["boundary_mm"]["max"]) };
         assert!(to_edges(&b, &space) >= BAND_MM - 1e-6 && apart(&b, &block) >= BAND_MM - 1e-6, "{at:?}: {b:?}");
     }
     let snapped = snap(&mut s, json!({"position_mm": by_the_border}));
-    assert_eq!(snapped["scale"]["text"], "1:1", "{snapped}");
+    assert_eq!(snapped["scale"]["text"], "1.5:1", "{snapped}");
 }
 
 /// What view creation refuses, each with the drawing and the undo steps unchanged: no drawing, a
