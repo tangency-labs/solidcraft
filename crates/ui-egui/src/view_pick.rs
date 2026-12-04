@@ -420,21 +420,7 @@ pub(crate) fn section_entry(planes: &[SectionPlane], o: Vec3, d: Vec3) -> Option
 
 /// The interval of depths visible along the ray, shared by model and Form picking.
 pub(crate) fn section_ray(planes: &[SectionPlane], o: Vec3, d: Vec3) -> Option<([f64; 2], Option<usize>)> {
-    let (mut lo, mut hi, mut through) = (f64::NEG_INFINITY, f64::INFINITY, None);
-    for (i, c) in planes.iter().enumerate() {
-        // n·(o + d·t) <= n·origin: t·dn <= s.
-        let (dn, s) = (c.normal.dot(d), c.normal.dot(c.origin - o));
-        if dn.abs() < 1e-12 {
-            if s < 0.0 {
-                return None;
-            }
-        } else if dn > 0.0 {
-            hi = hi.min(s / dn);
-        } else if s / dn > lo {
-            (lo, through) = (s / dn, Some(i));
-        }
-    }
-    (lo < hi).then_some(([lo, hi], through))
+    solidcraft_viewport::section_ray_span(d, planes.iter().map(|c| SectionPlane { origin: c.origin - o, ..*c }.clip()))
 }
 
 /// A cut cap under a pick: where, in which body, and the plane it is a cut face of.

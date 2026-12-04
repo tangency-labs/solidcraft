@@ -50,6 +50,7 @@ pub use raster::render;
 pub use raster::render_picture;
 pub use raster::render_png;
 pub use raster::render_transparent;
+pub use raster::section_ray_span;
 pub use raster::shade;
 pub use raster::unblend;
 pub use scene::MAX_SECTION_PLANES;

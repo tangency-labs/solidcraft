@@ -1549,23 +1549,11 @@ fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32, secti
             triangle.add_triangle(0, 1, 2);
             ui.painter().add(egui::Shape::mesh(triangle));
         } else if !section.is_empty() {
-            let mut polygon = p.to_vec();
-            for plane in section {
-                let Some(mut start) = polygon.last().copied() else { break };
-                let mut clipped = Vec::new();
-                for end in polygon {
-                    let a = plane.normal.dot(start - plane.origin);
-                    let b = plane.normal.dot(end - plane.origin);
-                    if (a <= 0.0) != (b <= 0.0) {
-                        clipped.push(start + (end - start) * (a / (a - b)));
-                    }
-                    if b <= 0.0 {
-                        clipped.push(end);
-                    }
-                    start = end;
-                }
-                polygon = clipped;
-            }
+            let polygon = solidcraft_kernel::services::forms_view_queries::section_triangle(
+                p,
+                section.iter().map(|plane| (plane.origin, plane.normal)),
+                solidcraft_viewport::MAX_SECTION_PLANES,
+            );
             let points: Vec<_> = polygon.into_iter().filter_map(|p| proj.to_screen(p)).collect();
             if points.len() >= 3 {
                 ui.painter().add(egui::Shape::convex_polygon(points, color, Stroke::NONE));

@@ -8,6 +8,23 @@ pub use kernel::{Projection, MAX_CURVES};
 
 pub use kernel::{pixel_component, pixel_distance, pixel_segment_distance};
 
+/// Wound polygon left by sectioning one display triangle. Each plane is an
+/// origin and a normal pointing towards the side to remove.
+pub fn section_triangle(
+    triangle: [Vec3; 3],
+    planes: impl IntoIterator<Item = (Vec3, Vec3)>,
+    plane_limit: usize,
+) -> Vec<Vec3> {
+    kernel::section_triangle(
+        triangle.map(vec3),
+        planes.into_iter().map(|(o, n)| (vec3(o), vec3(n))),
+        plane_limit,
+    )
+    .into_iter()
+    .map(record_vec3)
+    .collect()
+}
+
 /// Angle around an oriented manipulation ring.
 pub fn ring_angle(delta: Vec3, x: Vec3, y: Vec3) -> f64 {
     kernel::ring_angle(vec3(delta), vec3(x), vec3(y))

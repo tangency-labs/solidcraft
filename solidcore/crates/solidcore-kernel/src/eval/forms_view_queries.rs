@@ -485,9 +485,65 @@ pub fn distance2(point: Vec3, eye: Vec3) -> f64 {
     (point - eye).len2()
 }
 
+/// Clip a display triangle against at most `plane_limit` planes. The retained side
+/// of each plane is the half-space opposite its normal. The boundary retains
+/// the triangle's winding order and can be drawn as a convex polygon.
+pub fn section_triangle(
+    triangle: [Vec3; 3],
+    planes: impl IntoIterator<Item = (Vec3, Vec3)>,
+    plane_limit: usize,
+) -> Vec<Vec3> {
+    let mut polygon = triangle.to_vec();
+    let mut clipped = Vec::new();
+    for (origin, normal) in planes.into_iter().take(plane_limit) {
+        let Some(mut start) = polygon.last().copied() else {
+            break;
+        };
+        let mut a = normal.dot(start - origin);
+        for &end in &polygon {
+            let b = normal.dot(end - origin);
+            if (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0) {
+                clipped.push(start + (end - start) * (a / (a - b)));
+            }
+            if b <= 0.0 {
+                clipped.push(end);
+            }
+            start = end;
+            a = b;
+        }
+        std::mem::swap(&mut clipped, &mut polygon);
+        clipped.clear();
+    }
+    polygon
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_triangle_preserves_winding_through_two_cuts() {
+        let p = |x, y| Vec3::new(x, y, 0.0);
+        let triangle = [p(-2.0, -2.0), p(2.0, -2.0), p(0.0, 2.0)];
+        assert_eq!(
+            section_triangle(triangle, [(Vec3::ZERO, Vec3::X), (Vec3::ZERO, Vec3::Y)], 2),
+            [p(-1.0, 0.0), p(-2.0, -2.0), p(0.0, -2.0), p(0.0, 0.0)]
+        );
+        assert_eq!(
+            section_triangle(triangle, [(Vec3::ZERO, Vec3::Z)], 1),
+            triangle
+        );
+        assert!(section_triangle(triangle, [(p(0.0, -3.0), Vec3::Y)], 1).is_empty());
+        let accepted = std::iter::repeat_n((Vec3::ZERO, Vec3::Z), 2);
+        assert_eq!(
+            section_triangle(
+                triangle,
+                accepted.chain(std::iter::repeat((p(0.0, -3.0), Vec3::Y))),
+                2
+            ),
+            triangle
+        );
+    }
 
     const ORTHO: Projection = Projection {
         matrix: [
