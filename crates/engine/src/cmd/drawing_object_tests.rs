@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_doc::ids;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::Vec2;
 
 use crate::Session;
 

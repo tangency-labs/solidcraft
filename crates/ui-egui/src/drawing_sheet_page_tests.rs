@@ -1748,7 +1748,8 @@ fn a_balloon_drags_like_a_note() {
     h.app.run("component.activate", json!({"component": "root"})).unwrap();
     h.app.run("drawing.create", json!({})).unwrap();
     let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap();
-    let balloon = h.app.run("drawing.balloon.add", json!({"view": front["view"], "edge": {"point": [40, 0, 0], "path": [occurrence]}, "at": [60, 40]}));
+    let balloon =
+        h.app.run("drawing.balloon.add", json!({"view": front["view"], "edge": {"point": [40, 0, 0], "path": [occurrence]}, "at": [60, 40]}));
     let balloon = solidcraft_engine::doc::ids::decode(balloon.unwrap()["balloon"].as_str().unwrap()).unwrap();
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     let at = |h: &Harness| Vec2::from(h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon).unwrap().at);

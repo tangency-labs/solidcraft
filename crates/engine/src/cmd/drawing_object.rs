@@ -10,9 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_doc::drawing::table::Place;
 use solidcraft_doc::ids;
+use solidcraft_kernel::api::Vec2;
 
 use super::CommandSpec;
 use crate::params::bad;
@@ -132,11 +132,9 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
         } else if let Some(balloon) = original.balloons.by_id(id) {
             way(Some(balloon.view)).is_none_or(|way| nudge(&mut d.balloons, original.balloons.index_of(id), |b| b.at = shifted(b.at, way)))
         } else if let Some(frame) = original.feature_frame(id) {
-            way(Some(frame.view))
-                .is_none_or(|way| nudge(&mut d.feature_frames, original.feature_frames.index_of(id), |f| f.at = shifted(f.at, way)))
+            way(Some(frame.view)).is_none_or(|way| nudge(&mut d.feature_frames, original.feature_frames.index_of(id), |f| f.at = shifted(f.at, way)))
         } else if let Some(datum) = original.datum_feature(id) {
-            way(Some(datum.view))
-                .is_none_or(|way| nudge(&mut d.datum_features, original.datum_features.index_of(id), |x| x.at = shifted(x.at, way)))
+            way(Some(datum.view)).is_none_or(|way| nudge(&mut d.datum_features, original.datum_features.index_of(id), |x| x.at = shifted(x.at, way)))
         } else if let Some(placed) = original.placed_symbols.by_id(id) {
             way(placed.anchor.view())
                 .is_none_or(|way| nudge(&mut d.placed_symbols, original.placed_symbols.index_of(id), |p| p.at = shifted(p.at, way)))

@@ -63,8 +63,7 @@ pub(super) fn owns_drag(app: &SolveApp, response: &egui::Response, at: OnScreen,
 /// anything placed but a dimension, or the dimension's text as the pointer's hover last found it
 /// ([`over_text`] keeps it). Elsewhere on a dimension the press is the tool's, or navigation's.
 fn in_tool(app: &SolveApp, hit: &drawing_scene::Hit, point: Vec2, band: f64) -> bool {
-    let texts =
-        app.drawing_workspace.page.view_tools.text_box.as_ref().filter(|(of, at, _)| *of == hit.object && *at == app.session.revision);
+    let texts = app.drawing_workspace.page.view_tools.text_box.as_ref().filter(|(of, at, _)| *of == hit.object && *at == app.session.revision);
     hit.kind != ObjectKind::Dimension || texts.is_some_and(|(.., texts)| texts.iter().any(|text| text.inflated(band).contains(point)))
 }
 

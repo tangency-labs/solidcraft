@@ -1,5 +1,26 @@
 {
   "en": {
     "cmd.drawing.object.move": "Move on Sheet"
+  },
+  "ar": {
+    "cmd.drawing.object.move": "نقل على الورقة"
+  },
+  "de": {
+    "cmd.drawing.object.move": "Auf dem Blatt verschieben"
+  },
+  "he": {
+    "cmd.drawing.object.move": "העברה על הגיליון"
+  },
+  "ja": {
+    "cmd.drawing.object.move": "シート上で移動"
+  },
+  "ko": {
+    "cmd.drawing.object.move": "시트에서 이동"
+  },
+  "vi": {
+    "cmd.drawing.object.move": "Di chuyển trên tờ"
+  },
+  "zh": {
+    "cmd.drawing.object.move": "在图纸上移动"
   }
 }
