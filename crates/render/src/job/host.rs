@@ -701,6 +701,25 @@ impl JobHandle {
         self.status()
     }
 
+    /// Cancel as [`Self::cancel`] does, without waiting for the status lock. The worker running
+    /// this job holds that lock while it releases the job's work, a GPU job's driver calls
+    /// included, and a closing host never waits on those (#26384). While the lock is held, only the
+    /// job's cancel flag is set: the worker reads it under that lock before it publishes anything,
+    /// and ends the job as cancelled at its next step.
+    fn cancel_without_waiting(&self) {
+        match self.0.data.try_lock() {
+            Ok(mut data) => {
+                if !data.progress.phase.terminal() {
+                    self.0.cancel.cancel();
+                    data.preview = None;
+                    data.progress.phase = if data.progress.phase == Phase::Queued { Phase::Cancelled } else { Phase::Cancelling };
+                }
+            }
+            Err(_) => self.0.cancel.cancel(),
+        }
+        self.0.notify();
+    }
+
     /// Native application helper; engine status commands remain non-blocking.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_timeout(&self, timeout: std::time::Duration) -> Result<JobStatus> {
@@ -1745,7 +1764,7 @@ impl Owner {
         if let Ok(active) = self.shared.active.lock()
             && let Some(record) = active.as_ref().and_then(Weak::upgrade)
         {
-            let _ = JobHandle(record).cancel();
+            JobHandle(record).cancel_without_waiting();
         }
         if let Ok(mut queue) = self.shared.queue.lock() {
             for work in queue.iter() {
@@ -1892,11 +1911,11 @@ impl ImageHost {
     /// short; the limit is for a driver call that never returns.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn close(&self, within: std::time::Duration) -> bool {
+        let started = std::time::Instant::now();
         self.0.shut_down();
         let Some(worker) = &self.0._worker else {
             return true;
         };
-        let started = std::time::Instant::now();
         while !worker.is_finished() {
             if started.elapsed() >= within {
                 return false;

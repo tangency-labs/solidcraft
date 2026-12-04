@@ -2748,6 +2748,60 @@ fn a_closed_host_waits_until_its_worker_has_dropped_the_cancelled_work() {
     assert!(ImageHost::cooperative().close(Duration::ZERO));
 }
 
+/// Closing never waits for the running job's status lock: the worker holds it while it releases a
+/// finished job's work, and a GPU driver call there may never return (#26384). Here another thread
+/// holds the lock; the close still keeps to its limit, and the job ends cancelled once the lock is
+/// free.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_closed_host_keeps_to_its_limit_while_the_running_jobs_status_is_locked() {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::time::Duration;
+    struct Pending(CancelToken);
+    impl ImageWork for Pending {
+        fn step(&mut self, _: usize) -> Result<TaskPoll> {
+            self.0.check()?;
+            Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: 0, total: 1 }))
+        }
+    }
+    struct Executor(SyncSender<()>);
+    impl ImageExecutor for Executor {
+        fn descriptor(&self) -> Result<ExecutorDescriptor> {
+            CpuExecutor.descriptor()
+        }
+        fn admit(&self, scene: &ProductScene, request: &ImageRequest, _: JobOptions) -> Result<Admission> {
+            admit(scene, request)
+        }
+        fn begin(&self, _: ProductScene, _: ImageRequest, _: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+            let _ = self.0.try_send(());
+            Ok(Box::new(Pending(cancel)))
+        }
+    }
+    let (began, on_began) = sync_channel(1);
+    let host = ImageHost::with_executor(Arc::new(Executor(began))).unwrap();
+    let job = host.submit_with_options(id(26384, 2), 1, empty(), request(), JobOptions::default()).unwrap();
+    on_began.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    let (locked, on_locked) = sync_channel(0);
+    let (release, on_release) = sync_channel::<()>(0);
+    let holder = {
+        let job = job.clone();
+        std::thread::spawn(move || {
+            let _data = job.0.data.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = on_release.recv_timeout(Duration::from_secs(60));
+        })
+    };
+    on_locked.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(!host.close(Duration::from_millis(20)), "the worker waits for the lock, so it cannot have exited");
+    assert!(job.0.cancel.is_cancelled(), "the job is cancelled without its status lock");
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(host.close(Duration::from_secs(60)));
+    assert_eq!(job.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn registered_preview_and_final_profiles_keep_capture_identity_and_completed_mode() {
