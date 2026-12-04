@@ -57,6 +57,7 @@ pub(crate) struct Counts {
     pub detached_checks: usize,
     pub reused_checks: usize,
     pub thread_cuts: usize,
+    pub thread_face_moves: usize,
     pub grouped_thread_fallbacks: usize,
     pub hole_tools: usize,
     pub run_on_probes: usize,
@@ -103,6 +104,7 @@ thread_local! {
             detached_checks: 0,
             reused_checks: 0,
             thread_cuts: 0,
+            thread_face_moves: 0,
             grouped_thread_fallbacks: 0,
             hole_tools: 0,
             run_on_probes: 0,
@@ -208,6 +210,7 @@ pub(crate) fn add(delta: Counts) {
         detached_checks,
         reused_checks,
         thread_cuts,
+        thread_face_moves,
         grouped_thread_fallbacks,
         hole_tools,
         run_on_probes,
@@ -246,6 +249,7 @@ pub(crate) fn add(delta: Counts) {
         c.detached_checks += detached_checks;
         c.reused_checks += reused_checks;
         c.thread_cuts += thread_cuts;
+        c.thread_face_moves += thread_face_moves;
         c.grouped_thread_fallbacks += grouped_thread_fallbacks;
         c.hole_tools += hole_tools;
         c.run_on_probes += run_on_probes;
@@ -2999,6 +3003,61 @@ fn a_pattern_of_modelled_tapped_holes_matches_separate_holes() {
     let (patterned_volume, separate_volume) = (volume(&patterned, "Plate"), volume(&separate, "Plate"));
     let scale = patterned_volume.abs().max(separate_volume.abs());
     assert!((patterned_volume - separate_volume).abs() < 1e-6 * scale, "{patterned_volume} vs {separate_volume}");
+}
+
+/// The tapped plate with a plain 4 mm hole through it at each of [`tapped_spots`].
+fn holed_plate() -> Document {
+    let mut doc = tapped_plate();
+    for at in tapped_spots() {
+        doc.add_feature(cutter(Vec3::new(at.x, at.y, -1.0), 2.0, 12.0), None).unwrap();
+    }
+    doc
+}
+
+/// A modelled M4x0.7 Thread feature on the walls of the holes at `spots`, its grooves' flanks
+/// `continuous` (as a new one is made) or a face each turn.
+fn m4_thread_on(spots: &[Vec3], continuous: bool) -> FeatureKind {
+    let mut walls = spots.iter().map(|at| FacePick(Vec3::new(at.x + 2.0, at.y, 5.0)));
+    let mut kind = marking(walls.next().unwrap().0);
+    if let FeatureKind::Thread { designation, modeled, continuous_flanks, additional_faces, .. } = &mut kind {
+        *designation = Some("M4x0.7".into());
+        *modeled = true;
+        *continuous_flanks = continuous;
+        *additional_faces = walls.collect();
+    }
+    kind
+}
+
+/// A modelled Thread feature on holes lying apart sets every wall to size, then cuts their
+/// grooves once, as a pattern of tapped holes does: each wall set on a body that already had the
+/// earlier grooves made the feature's time grow with the square of its faces.
+#[test]
+fn a_modelled_thread_on_holes_apart_cuts_their_grooves_once() {
+    for continuous in [true, false] {
+        let mut doc = holed_plate();
+        let (work, _) = marking_work(&mut doc, m4_thread_on(&tapped_spots(), continuous));
+        assert_eq!(work.thread_cuts, 1, "continuous flanks {continuous}: every wall on one body shares one cut, got {}", work.thread_cuts);
+        assert_eq!(work.thread_face_moves, 1, "continuous flanks {continuous}: every wall is set in one face move, got {}", work.thread_face_moves);
+    }
+}
+
+/// The holes threaded by one feature match the same holes threaded one feature each, with either
+/// flank style.
+#[test]
+fn a_modelled_thread_on_holes_apart_matches_one_thread_per_hole() {
+    for continuous in [true, false] {
+        let mut together = holed_plate();
+        together.add_feature(m4_thread_on(&tapped_spots(), continuous), None).unwrap();
+        let together = built(&together);
+        let mut one_each = holed_plate();
+        for at in tapped_spots() {
+            one_each.add_feature(m4_thread_on(&[at], continuous), None).unwrap();
+        }
+        let one_each = built(&one_each);
+        let (together_volume, one_each_volume) = (volume(&together, "Plate"), volume(&one_each, "Plate"));
+        let scale = together_volume.abs().max(one_each_volume.abs());
+        assert!((together_volume - one_each_volume).abs() < 1e-6 * scale, "continuous flanks {continuous}: {together_volume} vs {one_each_volume}");
+    }
 }
 
 /// Different points on the same cylindrical interval create just one marking.
