@@ -71,11 +71,12 @@ pub struct Lines {
 
 impl Lines {
     /// Breaks clip model edges in the unbroken view plane. A chord of a curved source is a paper
-    /// line too, so checking the rendered segment kind alone cannot establish that it is straight.
+    /// line too, so checking the rendered segment kind alone cannot establish its exact geometry.
     pub(crate) fn exact_break_strokes(&self) -> bool {
         self.lines.iter().flat_map(|line| &line.pieces).all(|piece| {
-            piece.path.is_empty() || (piece.accuracy == CurveAccuracy::Analytic && piece.path.iter().all(|seg| matches!(seg, Seg2::Line { .. })))
-        }) && self.threads.iter().flat_map(|thread| &thread.pieces).all(|piece| matches!(piece.seg, Seg2::Line { .. }))
+            piece.path.is_empty()
+                || (piece.accuracy == CurveAccuracy::Analytic && piece.path.iter().all(|seg| matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. })))
+        }) && self.threads.iter().flat_map(|thread| &thread.pieces).all(|piece| matches!(piece.seg, Seg2::Line { .. } | Seg2::Arc { .. }))
     }
 }
 
@@ -712,6 +713,21 @@ mod tests {
             (CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 }, false),
         ] {
             let lines = lines_of(vec![Piece { visibility: Visibility::Visible, path: vec![line], accuracy }]);
+            assert_eq!(lines.exact_break_strokes(), accepted);
+        }
+    }
+
+    #[test]
+    fn breaks_accept_only_analytic_lines_and_circular_arcs() {
+        let arc = Seg2::Arc { center: Vec2::ZERO, radius: 2.0, start: 0.0, sweep: std::f64::consts::TAU };
+        let cubic = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1.0, 0.0), p2: Vec2::new(1.0, 1.0), p3: Vec2::new(2.0, 1.0) };
+        for (path, accuracy, accepted) in [
+            (vec![arc], CurveAccuracy::Analytic, true),
+            (vec![arc], CurveAccuracy::Bounded { max_deviation_mm: 0.01 }, false),
+            (vec![arc], CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 }, false),
+            (vec![cubic], CurveAccuracy::Analytic, false),
+        ] {
+            let lines = lines_of(vec![Piece { visibility: Visibility::Visible, path, accuracy }]);
             assert_eq!(lines.exact_break_strokes(), accepted);
         }
     }

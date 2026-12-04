@@ -97,3 +97,64 @@ fn an_outside_band_does_not_count_as_a_shortened_profile() {
     assert!(marker(&frame, None, bounds, f64::NAN, 1.0).is_err());
     assert!(model_point(&frame, None, Vec2::new(f64::INFINITY, 0.0)).is_err());
 }
+
+#[test]
+fn exact_arcs_on_retained_ends_translate_and_removed_arcs_disappear() {
+    let (frame, map) = (frame(), map());
+    let circle = |x| frame.seg_to_paper(&Seg2::Arc { center: Vec2::new(x, 10.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU });
+    assert_eq!(arc(&frame, &map, &circle(40.0)).unwrap(), Some(circle(40.0)));
+    let expected = circle(160.0).mapped(|p| p - Vec2::new(75.0, 0.0), ArcMap::turn(0.0, false));
+    assert_eq!(arc(&frame, &map, &circle(160.0)).unwrap(), Some(expected));
+    assert!(arc(&frame, &map, &circle(100.0)).unwrap().is_none());
+    assert!(arc(&frame, &map, &circle(60.0)).unwrap_err().to_string().contains("break boundary"));
+    // Both endpoints are at x=55, before the band, but the semicircle reaches
+    // x=65 and crosses it. Endpoint/midpoint sampling is not a classification.
+    let crossing = frame.seg_to_paper(&Seg2::Arc {
+        center: Vec2::new(55.0, 10.0),
+        radius: 10.0,
+        start: -std::f64::consts::FRAC_PI_2,
+        sweep: std::f64::consts::PI,
+    });
+    assert!(arc(&frame, &map, &crossing).is_err());
+    let tangent = circle(55.0);
+    assert!(arc(&frame, &map, &tangent).is_err());
+}
+
+#[test]
+fn oblique_arc_support_uses_analytic_extrema_in_the_cut_frame() {
+    let frame = ViewFrame::new(NamedView::Front.basis(), Scale::new(1.0, 2.0).unwrap(), Vec2::new(100.0, 10.0), Vec2::new(10.0, 20.0)).unwrap();
+    let map =
+        BreakMap::new(-std::f64::consts::FRAC_PI_4, Vec2::new(1.0, 0.0), frame.scale(), &[Band { start: 30.0, end: 70.0, gap_mm: 5.0 }]).unwrap();
+    let normal = map.normal();
+    for coordinate in [26.0, 74.0] {
+        let center = normal * coordinate + normal.perp() * 10.0;
+        let source = frame.seg_to_paper(&Seg2::Arc { center, radius: 3.0, start: 0.0, sweep: -std::f64::consts::TAU });
+        let moved = arc(&frame, &map, &source).unwrap().unwrap();
+        let Seg2::Arc { center, radius, start, sweep } = moved else { panic!("{moved:?}") };
+        let Seg2::Arc { center: original, radius: before, start: angle, sweep: turn } = source else { panic!("{source:?}") };
+        near(center, paper_point(&frame, &map, original).unwrap().unwrap());
+        assert_eq!((radius, start, sweep), (before, angle, turn));
+    }
+    // A circular hole with normal support [23,29] is retained even though its
+    // axis-aligned box projects past 30 under this 45-degree cut.
+    let center = normal * 26.0 + normal.perp() * 10.0;
+    let box_high = center.dot(normal) + 3.0 * (normal.x.abs() + normal.y.abs());
+    assert!(box_high > 30.0);
+    let removed = frame.seg_to_paper(&Seg2::Arc { center: normal * 50.0, radius: 3.0, start: 0.0, sweep: std::f64::consts::TAU });
+    assert!(arc(&frame, &map, &removed).unwrap().is_none());
+}
+
+#[test]
+fn unproved_or_invalid_curves_never_enter_a_break_map() {
+    let (frame, map) = (frame(), map());
+    let line = Seg2::Line { a: Vec2::ZERO, b: Vec2::new(1.0, 0.0) };
+    assert!(arc(&frame, &map, &line).is_err());
+    for (center, radius, start, sweep) in [
+        (Vec2::new(f64::NAN, 0.0), 2.0, 0.0, 1.0),
+        (Vec2::ZERO, -2.0, 0.0, 1.0),
+        (Vec2::ZERO, 2.0, f64::INFINITY, 1.0),
+        (Vec2::ZERO, 2.0, 0.0, f64::NAN),
+    ] {
+        assert!(arc(&frame, &map, &Seg2::Arc { center, radius, start, sweep }).is_err());
+    }
+}

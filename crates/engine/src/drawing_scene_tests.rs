@@ -9072,7 +9072,7 @@ fn changing_and_clearing_breaks_invalidates_only_the_affected_view_cache() {
 }
 
 #[test]
-fn a_broken_curve_is_refused_before_saving_and_a_band_outside_the_profile_is_refused() {
+fn a_retained_circle_is_accepted_but_a_crossing_curve_and_outside_band_are_refused() {
     let (mut s, _, [front, _]) = front_and_top();
     let mut candidate = (**s.drawing("test").unwrap()).clone();
     Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == front).unwrap()).breaks = Some(scene_break(130.0, 170.0));
@@ -9085,8 +9085,11 @@ fn a_broken_curve_is_refused_before_saving_and_a_band_outside_the_profile_is_ref
     let top = ids::decode(made["view"].as_str().unwrap()).unwrap();
     let mut candidate = (**s.drawing("test").unwrap()).clone();
     Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == top).unwrap()).breaks = Some(scene_break(30.0, 70.0));
+    // The existing circle at x=140, radius 10 is wholly beyond the band [30,70].
+    validate_broken_view(&s, &candidate, top).unwrap();
+    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == top).unwrap()).breaks = Some(scene_break(130.0, 145.0));
     let why = validate_broken_view(&s, &candidate, top).unwrap_err().to_string();
-    assert!(why.contains("curved edge"), "{why}");
+    assert!(why.contains("break boundary"), "{why}");
     assert!(s.drawing("test").unwrap().view(top).unwrap().breaks.is_none());
 }
 
@@ -9117,4 +9120,87 @@ fn ellipse_chords_cannot_be_used_as_break_geometry_with_or_without_a_cached_view
         assert!(why.contains(BREAK_REQUIRES_EXACT_LINES), "{why}");
         assert!(s.drawing("test").unwrap().view(view).unwrap().breaks.is_none());
     }
+}
+
+#[test]
+fn a_break_preserves_exact_round_holes_on_a_rail_and_removes_the_middle_hole() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    with_the_model(&mut s, |s| {
+        for x in [15.0, 50.0, 85.0] {
+            run(s, "solid.cylinder", json!({"radius": 3, "height": 52, "base": [x, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"]}));
+        }
+    });
+    settled(&mut s, sheet);
+    let left = line_at(&mut s, sheet, Vec2::new(134.0, 150.0), 0.1).unwrap().unwrap();
+    let right = line_at(&mut s, sheet, Vec2::new(169.0, 150.0), 0.1).unwrap().unwrap();
+    assert!(matches!(left.path.as_slice(), [Seg2::Arc { .. }]));
+    assert!(matches!(right.path.as_slice(), [Seg2::Arc { .. }]));
+    let mut candidate = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == front).unwrap()).breaks = Some(scene_break(30.0, 70.0));
+    // The warmed source projection must pass the same provenance check as a fresh build.
+    validate_broken_view(&s, &candidate, front).unwrap();
+    set_scene_break(&mut s, front, Some(scene_break(30.0, 70.0)));
+    let drawn = settled(&mut s, sheet);
+    assert!(drawn.views.iter().all(|view| view.status == Status::Drawn));
+    assert_eq!(bytes(&drawn.scene), bytes(&built(&s, sheet).scene));
+    let group = drawn.scene.groups.iter().find(|group| group.object == front && group.kind == ObjectKind::View).unwrap();
+    let arcs: Vec<_> = group
+        .items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Stroke { path, .. } => path.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|seg| match seg {
+            Seg2::Arc { center, radius, .. } => Some((*center, *radius)),
+            _ => None,
+        })
+        .collect();
+    assert!(arcs.iter().any(|(center, _)| center.distance(Vec2::new(132.5, 150.0)) < 1e-8));
+    assert!(arcs.iter().any(|(center, _)| center.distance(Vec2::new(152.5, 150.0)) < 1e-8));
+    assert!(
+        arcs.iter().all(|(center, radius)| { (*radius - 1.5).abs() < 1e-8 && (center.x - 132.5).abs().min((center.x - 152.5).abs()) < 1e-8 }),
+        "the middle hole is removed and the remaining holes stay exact circles: {arcs:?}"
+    );
+    let moved_left = line_at(&mut s, sheet, Vec2::new(134.0, 150.0), 0.1).unwrap().unwrap();
+    let moved_right = line_at(&mut s, sheet, Vec2::new(154.0, 150.0), 0.1).unwrap().unwrap();
+    assert_eq!((moved_left.source, moved_left.body), (left.source, left.body));
+    assert_eq!((moved_right.source, moved_right.body), (right.source, right.body));
+    let (svg, _) = solidcraft_io::paper::paper_svg(&drawn.scene.prepare().unwrap(), &NoPictures, DEFAULT_DPI).unwrap();
+    assert!(String::from_utf8(svg).unwrap().contains("A1.5 1.5"));
+}
+
+#[test]
+fn broken_rail_arc_strokes_keep_their_closed_flag_width_and_source_index() {
+    let frame = ViewFrame::new(NamedView::Front.basis(), "1:2".parse().unwrap(), Vec2::new(50.0, 10.0), Vec2::ZERO).unwrap();
+    let map = scene_break(30.0, 70.0).map(frame.scale()).unwrap();
+    let corners = [Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(100.0, 20.0), Vec2::new(0.0, 20.0)];
+    let mut items: Vec<_> = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&a, &b)| Item::Stroke { path: vec![frame.seg_to_paper(&Seg2::Line { a, b })], closed: false, width_mm: 0.5, pattern: None })
+        .collect();
+    for x in [15.0, 50.0, 85.0] {
+        items.push(Item::Stroke {
+            path: vec![frame.seg_to_paper(&Seg2::Arc { center: Vec2::new(x, 10.0), radius: 3.0, start: 0.0, sweep: std::f64::consts::TAU })],
+            closed: true,
+            width_mm: 0.35,
+            pattern: None,
+        });
+    }
+    let group = Group { object: 1, kind: ObjectKind::View, items };
+    let owners: Vec<_> = (0..7).map(Some).collect();
+    let (shortened, sources) = cut_to_breaks(&group, &owners, &frame, &map, LineGroup::DEFAULT).unwrap();
+    let arcs: Vec<_> = shortened
+        .items
+        .iter()
+        .zip(&sources)
+        .filter_map(|(item, owner)| match item {
+            Item::Stroke { path, closed, width_mm, pattern: None } if matches!(path.as_slice(), [Seg2::Arc { .. }]) => {
+                Some((*closed, *width_mm, *owner))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(arcs, [(true, 0.35, Some(4)), (true, 0.35, Some(6))]);
 }

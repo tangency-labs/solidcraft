@@ -1471,9 +1471,9 @@ fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::
     Ok((Group { items, ..group.clone() }, owners))
 }
 
-const BREAK_REQUIRES_EXACT_LINES: &str = "not supported yet: a broken view contains a curved edge or a stroke without exact straight-line geometry";
+const BREAK_REQUIRES_EXACT_LINES: &str = "not supported yet: a broken view contains a stroke without exact line or circular-arc geometry";
 
-/// Shorten a group's straight strokes, preserving each fragment's source index.
+/// Shorten straight strokes and translate wholly retained arcs, preserving source indices.
 fn cut_to_breaks(
     group: &Group,
     drew: &[Option<usize>],
@@ -1488,23 +1488,31 @@ fn cut_to_breaks(
     let mut retained = Vec::new();
     let mut source_segments = 0usize;
     for (at, item) in group.items.iter().enumerate() {
-        let Item::Stroke { path, width_mm, pattern: None, .. } = item else {
-            return Err("not supported yet: a broken view must contain only solid straight strokes".into());
+        let Item::Stroke { path, closed, width_mm, pattern: None } = item else {
+            return Err("not supported yet: a broken view must contain only solid line or circular-arc strokes".into());
         };
         source_segments = source_segments.saturating_add(path.len());
         if source_segments > MAX_SEGMENTS {
             return Err("a broken view has more than 20,000 source segments".into());
         }
         for seg in path {
-            let Seg2::Line { a, b } = seg else {
-                return Err("not supported yet: a broken view contains a curved edge".into());
+            let parts = match seg {
+                Seg2::Line { a, b } => view_break::line(frame, map, *a, *b)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|[a, b]| {
+                        retained.push([a, b]);
+                        Seg2::Line { a, b }
+                    })
+                    .collect(),
+                _ => view_break::arc(frame, map, seg).map_err(|e| e.to_string())?.into_iter().collect::<Vec<_>>(),
             };
-            for [a, b] in view_break::line(frame, map, *a, *b).map_err(|e| e.to_string())? {
-                if retained.len() == MAX_SEGMENTS {
+            for part in parts {
+                if items.len() == MAX_SEGMENTS {
                     return Err("a broken view has more than 20,000 retained segments".into());
                 }
-                retained.push([a, b]);
-                items.push(Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: *width_mm, pattern: None });
+                let closed = *closed && path.len() == 1 && matches!(part, Seg2::Arc { .. });
+                items.push(Item::Stroke { path: vec![part], closed, width_mm: *width_mm, pattern: None });
                 owners.push(drew.get(at).copied().flatten());
             }
         }

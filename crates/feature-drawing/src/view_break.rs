@@ -50,6 +50,56 @@ pub fn line(frame: &ViewFrame, map: &BreakMap, a: Vec2, b: Vec2) -> Result<Vec<[
     map.line((a - by) / factor, (b - by) / factor).map(|parts| parts.into_iter().map(|[a, b]| [a + by, b + by]).collect()).map_err(|e| refused(e.0))
 }
 
+/// Translate an analytic circular arc only when its whole cut-normal support is
+/// proved to occupy one retained region, or omit it inside one removed band.
+/// Crossings and boundary contacts require curve clipping, which is not supported.
+pub fn arc(frame: &ViewFrame, map: &BreakMap, arc: &Seg2) -> Result<Option<Seg2>> {
+    let Seg2::Arc { center, radius, start, sweep } = *arc else {
+        return Err(refused("not supported yet: a broken view contains a non-circular curve"));
+    };
+    arc.check(solidcraft_geom::paper::MAX_COORDINATE_MM).map_err(refused)?;
+    let factor = frame.scale().factor();
+    let origin = shift(frame);
+    let normal = map.normal();
+    let rotate = |p: Vec2| Vec2::new(p.dot(normal), p.dot(normal.perp()));
+    let mut transform = ArcMap::rigid(rotate);
+    transform.scale = 1.0 / factor;
+    // Arc bounds use its endpoints and analytic quarter-turn extrema. Rotate the
+    // exact primitive first: projecting an axis-aligned box would overestimate
+    // an oblique circle's support and could refuse a wholly retained hole.
+    let bounds = arc.mapped(|p| rotate((p - origin) / factor), transform).bounds();
+    let (low, high) = (bounds.min.x, bounds.max.x);
+    if !low.is_finite() || !high.is_finite() {
+        return Err(refused("a curved edge needs finite bounds"));
+    }
+    // Enclose arithmetic and angle-reduction roundoff conservatively, including
+    // the original frame subtraction. Borderline curves are refused, not clipped
+    // or classified from an endpoint or a sampled point.
+    let extent = map.bands().iter().fold(1.0_f64, |size, band| size.max(band.start.abs()).max(band.end.abs()));
+    let extent = extent.max((center.length() + radius + origin.length()) / factor).max(low.abs()).max(high.abs());
+    let tolerance = 128.0 * f64::EPSILON * extent * (1.0 + start.abs() + sweep.abs());
+    for band in map.bands() {
+        if high < band.start - tolerance {
+            break;
+        }
+        if low > band.end + tolerance {
+            continue;
+        }
+        if low > band.start + tolerance && high < band.end - tolerance {
+            return Ok(None);
+        }
+        return Err(refused("not supported yet: a curved edge meets a break boundary"));
+    }
+    let from = arc.start();
+    let Some(to) = paper_point(frame, map, from)? else {
+        return Err(refused("a curved edge has no retained translation"));
+    };
+    let by = to - from;
+    let moved = arc.mapped(|p| p + by, ArcMap::turn(0.0, false));
+    moved.check(solidcraft_geom::paper::MAX_COORDINATE_MM).map_err(refused)?;
+    Ok(Some(moved))
+}
+
 /// A conservative box after clipping the original paper box along the same breaks.
 pub fn boundary(frame: &ViewFrame, map: &BreakMap, bounds: Aabb2) -> Result<Aabb2> {
     let corners = [bounds.min, Vec2::new(bounds.max.x, bounds.min.y), bounds.max, Vec2::new(bounds.min.x, bounds.max.y)];
