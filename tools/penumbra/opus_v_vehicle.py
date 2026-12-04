@@ -131,11 +131,57 @@ class Segment:
         return self.curve(u), forward, lateral, cross(forward, lateral)
 
 
+def optical_chicane(u):
+    # A C1 join at either end of the former straight keeps both loops and
+    # jump unchanged and gives the track a full lateral S-bend.
+    return (-320.0 + 500.0 * u, -221.0 + 48.0 * sin(2 * pi * u) * sin(pi * u)**2, BASE)
+
+
+def optic_markers(segment):
+    markers = []
+    for kind, (u, side) in zip(("prism", "lens", "filter"),
+                               ((0.28, 1), (0.50, -1), (0.72, 1))):
+        pos, _, lateral, up = segment.pose(u)
+        markers.append(dict(kind=kind, center_mm=add(add(pos, scale(lateral, side * 76.0)),
+                                                     scale(up, 22.0)), u=u))
+    return markers
+
+
+def oriented_distance(p, center, basis, half):
+    d = sub(p, center)
+    return sqrt(sum(max(0.0, abs(dot(d, axis)) - h)**2
+                    for axis, h in zip(basis, half)))
+
+
+def chicane_clearance(segments, markers):
+    # Conservative geometry envelopes for every original and new segment,
+    # including inverted poses. Radius 26 mm contains all rendered optics.
+    # This is a deterministic dense regression, not continuous collision simulation.
+    result = []
+    for marker in markers:
+        center = marker["center_mm"]
+        road = car = float("inf")
+        for segment in segments:
+            for i in range(1201):
+                p, f, y, z = segment.pose(i / 1200)
+                axes = (f, y, z)
+                car = min(car, oriented_distance(center, add(add(p, scale(z, 20.0)), scale(f, 0.5)),
+                                                axes, (42.5, 29.0, 23.0)) - 26.0)
+                # The road segments are at most 21 mm long in this region;
+                # extending each sampled cross-section by 11 mm covers the ribbon.
+                if not segment.airborne:
+                    road = min(road, oriented_distance(center, add(p, scale(z, 1.5)),
+                                                       axes, (11.0, 32.0, 4.5)) - 26.0)
+        assert car >= 12.0 and road >= 12.0, (marker, car, road)
+        result.append(dict(kind=marker["kind"], road_mm=road, car_mm=car))
+    return result
+
+
 def circuit():
     return [
         Segment("launch_straight", straight(-575, -370, -285), 14),
         Segment("loop_copper", loop(-370, -285, 116, 64), 74),
-        Segment("bridge_straight", straight(-320, 180, -221), 26),
+        Segment("optical_chicane", optical_chicane, 56, speed=2100.0),
         Segment("loop_violet", loop(180, -221, 152, -64), 86),
         Segment("ridge_straight", straight(230, 575, -285), 18),
         Segment("sunset_banked_turn", turn(575, 0, 285, -pi / 2), 48, bank=-0.59),
@@ -219,7 +265,9 @@ def build(fps=120):
                            contact=not segment.airborne, phase=segment.phase,
                            speed_mm_s=speed))
         prev_time = t
-    return dict(track=track, frames=frames, schema="opus-v-vehicle-v1",
+    markers = optic_markers(segments[2])
+    return dict(track=track, frames=frames, schema="opus-v-vehicle-v2",
+                optic_markers=markers, optic_clearance=chicane_clearance(segments, markers),
                 wheel_radius_mm=WHEEL_RADIUS, ride_height_mm=RIDE_HEIGHT,
                 track_width_mm=62, closed=True, duration_s=times[-1],
                 segment_timing=[dict(phase=s.phase, start_s=times[i], end_s=times[i+1])

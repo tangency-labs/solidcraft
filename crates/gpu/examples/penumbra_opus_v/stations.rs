@@ -227,6 +227,22 @@ fn prism(x: f64, z: f64, angle: f64) -> Mesh {
     }
     m
 }
+// Cardinal samples denote exact geometric axes. Library trig at π/2 and
+// π can return tiny nonzero residues, which are different retained dyadics
+// and unnecessarily exhaust the exact interface-plane lattice.
+fn lens_direction(i: usize) -> [f64; 2] {
+    match i % N {
+        0 => [1., 0.],
+        k if k == N / 4 => [0., 1.],
+        k if k == N / 2 => [-1., 0.],
+        k if k == 3 * N / 4 => [0., -1.],
+        k => {
+            let (sin, cos) = (TAU * k as f64 / N as f64).sin_cos();
+            [cos, sin]
+        }
+    }
+}
+
 /// Two spherical caps and a cylindrical edge, oriented along the optical axis (+Y).
 fn lens(x: f64, z: f64) -> Mesh {
     let (aperture, curve, edge): (f64, f64, f64) = (17., 35., 1.8);
@@ -235,11 +251,11 @@ fn lens(x: f64, z: f64) -> Mesh {
     let rim = (curve * curve - aperture * aperture).sqrt();
     let p = |j: usize, i: usize, s: f64| {
         let r = aperture * j as f64 / steps as f64;
-        let a = TAU * (i % N) as f64 / N as f64;
+        let [cos, sin] = lens_direction(i);
         v([
-            x + r * a.cos(),
+            x + r * cos,
             1. + s * (edge + (curve * curve - r * r).sqrt() - rim),
-            z + r * a.sin(),
+            z + r * sin,
         ])
     };
     for i in 0..N {
@@ -272,6 +288,58 @@ fn lens(x: f64, z: f64) -> Mesh {
         );
     }
     m
+}
+pub fn race_optic(kind: &str, center: Vec3) -> R<Vec<ProductMesh>> {
+    let (label, mesh, ior, absorb) = match kind {
+        "prism" => ("prism", prism(0., 0., 0.20), 1.62, [0.0012, 0.0007, 0.0003]),
+        "lens" => ("lens", lens(0., 0.), 1.52, [0.0009, 0.0004, 0.0003]),
+        "filter" => (
+            "cyan filter",
+            block([0.; 3], [35., 3.4, 29.]),
+            1.50,
+            [0.17, 0.038, 0.019],
+        ),
+        _ => return Err(format!("unknown chicane optic {kind:?}").into()),
+    };
+    let mid = (mesh.bounds().min + mesh.bounds().max) * 0.5;
+    if mesh.positions.iter().any(|p| (*p - mid).len() > 26.) {
+        return Err("chicane optic exceeds its swept-clearance envelope".into());
+    }
+    // Use the certified retained-mesh path for roadside optics. The track
+    // spans the whole lap, so its body AABB crosses their AABBs even when its
+    // triangles are disjoint. Subdivide within faces; retain the same shape.
+    let mesh = if mesh.triangles.len() <= 12 {
+        let mut refined = Mesh::default();
+        for [a, b, c] in mesh
+            .triangles
+            .iter()
+            .map(|t| t.map(|i| mesh.positions[i as usize]))
+        {
+            let face_center = (a + b + c) * (1. / 3.);
+            tri(&mut refined, [a, b, face_center]);
+            tri(&mut refined, [b, c, face_center]);
+            tri(&mut refined, [c, a, face_center]);
+        }
+        refined
+    } else {
+        mesh
+    };
+    let optic = super::vehicle::translate(
+        glass(&format!("Opus V | chicane {label}"), mesh, ior, absorb)?,
+        center - mid,
+    );
+    let mount = super::vehicle::translate(
+        solid(
+            &format!("Opus V | chicane {label} mount"),
+            block([0., 0., -26.], [13., 12., 15.]),
+            [90, 111, 135],
+            1.,
+            0.32,
+            1.5,
+        )?,
+        center,
+    );
+    Ok(vec![optic, mount])
 }
 fn optical(a: f64) -> R<Vec<ProductMesh>> {
     let mut out = vec![platform("Optical bench · 190 mm")?];
@@ -613,6 +681,16 @@ fn mechanical(a: f64) -> R<Vec<ProductMesh>> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn lens_cardinals_are_exact_without_changing_tessellation() {
+        assert_eq!(lens_direction(0), [1., 0.]);
+        assert_eq!(lens_direction(N / 4), [0., 1.]);
+        assert_eq!(lens_direction(N / 2), [-1., 0.]);
+        assert_eq!(lens_direction(N * 3 / 4), [0., -1.]);
+        assert_eq!(lens_direction(N), lens_direction(0));
+        assert_eq!(lens(0., 26.).triangles.len(), 1792);
+    }
 
     #[test]
     fn stations_reject_invalid_phase_and_close_exactly() -> R<()> {

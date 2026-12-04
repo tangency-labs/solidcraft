@@ -10,6 +10,7 @@ use solidcraft_engine::{
     Session,
     doc::{FeatureKind, MeshData, appearance::Look, pbr_appearance::PbrParameters},
 };
+use solidcraft_geom::Vec3Geom;
 use solidcraft_gpu::wavefront;
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
@@ -76,6 +77,80 @@ fn generic_frame(v: &Value, p: &str) -> R<usize> {
     .ok_or("timeline misses required benchmark pose")?;
     Ok(i)
 }
+fn chicane_parts(v: &Value) -> R<Vec<ProductMesh>> {
+    let markers = v["optic_markers"]
+        .as_array()
+        .ok_or("missing chicane markers")?;
+    if v["schema"] != "opus-v-vehicle-v2" || markers.len() != 3 {
+        return Err("regenerate Opus V vehicle telemetry for the optical chicane".into());
+    }
+    let mut parts = Vec::new();
+    for (marker, kind) in markers.iter().zip(["prism", "lens", "filter"]) {
+        if marker["kind"] != kind {
+            return Err("unexpected optical chicane marker".into());
+        }
+        let [x, y, z]: [f64; 3] = serde_json::from_value(marker["center_mm"].clone())?;
+        if [x, y, z].iter().any(|x| !x.is_finite() || x.abs() > 1000.) {
+            return Err("invalid optical chicane pose".into());
+        }
+        let mut m = stations::race_optic(kind, Vec3::new(x, y, z))?;
+        parts.append(&mut m);
+    }
+    Ok(parts)
+}
+
+fn chicane_shot(v: &Value, through_glass: bool) -> R<(ProductScene, Camera, JobOptions)> {
+    let frames = v["frames"].as_array().ok_or("missing vehicle timeline")?;
+    let marker = if through_glass { 1 } else { 0 };
+    let [x, y, z]: [f64; 3] =
+        serde_json::from_value(v["optic_markers"][marker]["center_mm"].clone())?;
+    let optical_center = Vec3::new(x, y, z);
+    let pos = |f: &Value| -> Option<Vec3> {
+        let [x, y, z] = serde_json::from_value::<[f64; 3]>(f["position_mm"].clone()).ok()?;
+        Some(Vec3::new(x, y, z))
+    };
+    let (index, car) = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f["phase"] == "optical_chicane")
+        .filter_map(|(i, f)| Some((i, pos(f)?)))
+        .min_by(|(_, a), (_, b)| {
+            ((*a - optical_center).len()).total_cmp(&((*b - optical_center).len()))
+        })
+        .ok_or("missing optical chicane frame")?;
+    let (mut scene, _, mut options) = vehicle::station(v, index, false, true)?;
+    scene.meshes.extend(chicane_parts(v)?);
+    let target = if through_glass {
+        optical_center
+    } else {
+        car + (optical_center - car) * 0.30
+    };
+    let eye = if through_glass {
+        let ray = (optical_center - car)
+            .normalized()
+            .ok_or("coincident car and lens")?;
+        optical_center + ray * 115.
+    } else {
+        car + Vec3::new(110., 124., 80.)
+    };
+    let d = eye - target;
+    let distance = d.len();
+    let camera = Camera {
+        target,
+        yaw: (-d.x).atan2(-d.y),
+        pitch: (d.z / distance).asin(),
+        distance,
+        fov: if through_glass { 0.44 } else { 0.59 },
+        ..Default::default()
+    };
+    if (camera.eye() - eye).len() > 1e-8 {
+        return Err("chicane camera orientation did not reconstruct its eye".into());
+    }
+    options.samples = 48;
+    options.max_depth = 12;
+    Ok((vehicle::scene(scene.meshes), camera, options))
+}
+
 fn style_groups(v: &Value, phase: f64) -> R<Vec<(String, ProductScene)>> {
     let mut groups = Vec::new();
     for (name, offset) in [
@@ -101,6 +176,7 @@ fn style_groups(v: &Value, phase: f64) -> R<Vec<(String, ProductScene)>> {
     let race = vehicle::scene(
         race.meshes
             .into_iter()
+            .chain(chicane_parts(v)?)
             .map(|p| vehicle::translate(p, Vec3::new(-90., 0., 550.)))
             .collect(),
     );
@@ -167,6 +243,8 @@ fn render_extensions(v: &Value, out: &Path) -> R<()> {
         ("vehicle-overview", 0.0),
         ("vehicle-loop", 0.0),
         ("vehicle-jump", 0.0),
+        ("chicane-trackside", 0.0),
+        ("chicane-through-lens", 0.0),
         ("optical", 0.23),
         ("materials", 0.39),
         ("mechanical", 0.45),
@@ -176,6 +254,8 @@ fn render_extensions(v: &Value, out: &Path) -> R<()> {
     {
         let (scene, cam, options) = if let Some(mode) = name.strip_prefix("vehicle-") {
             vehicle::station(v, generic_frame(v, mode)?, mode == "overview", true)?
+        } else if name.starts_with("chicane-") {
+            chicane_shot(v, name == "chicane-through-lens")?
         } else {
             stations::station(name, phase)?
         };
@@ -204,7 +284,7 @@ fn render_extensions(v: &Value, out: &Path) -> R<()> {
         &host,
         out,
         "all-additions",
-        7,
+        99,
         addition,
         req(camera_overview(Vec3::new(-90., 25., 270.)), 640, 410),
         overview_options()?,
@@ -357,6 +437,7 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     setup["width"] = 3840.into();
     setup["height"] = 2160.into();
     setup["job"]["options"]["samples"] = 24.into();
+    setup["job"]["options"]["linear_exr"] = true.into();
     for b in derived_scene["bodies"]
         .as_array()
         .ok_or("missing derivative inventory")?
@@ -416,6 +497,10 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
                 reopen.execute(
                     "render.export",
                     &json!({"job":j,"format":"png","path":out.join("Opus V.png")}),
+                )?;
+                reopen.execute(
+                    "render.export",
+                    &json!({"job":j,"format":"exr","path":out.join("Opus V.exr")}),
                 )?;
             }
             json!({"admitted":true,"whole_render_started":true,"status":format!("{:?}",status.progress.phase)})
