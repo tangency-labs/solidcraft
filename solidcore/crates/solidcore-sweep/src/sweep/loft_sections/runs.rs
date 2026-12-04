@@ -776,6 +776,14 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
                 .collect()
         })
         .collect();
+    // A break its chain's own curve does not need (a cut matching the sections made where nothing
+    // was drawn) is removed from that curve below; it takes no part in the sharing, which would
+    // move it off the point where it is removable and so keep it as a knot line (#25995).
+    let mut needed: Vec<Vec<bool>> = Vec::new();
+    for (c, b) in chains.iter().zip(&breaks) {
+        let own = bspline(c, b)?;
+        needed.push(b.iter().map(|u| own.knots.contains(u)).collect());
+    }
     let shortest = chains.iter().map(length).fold(f64::INFINITY, f64::min);
     let near = if shortest.is_finite() && shortest > 0.0 {
         ONE_DERIVATIVE.max(MIN_CONTROL_GAP * p as f64 / shortest)
@@ -792,6 +800,13 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
             .iter()
             .enumerate()
             .flat_map(|(s, b)| b.iter().enumerate().map(move |(i, u)| (*u, s, i)))
+            .filter(|(_, s, i)| {
+                needed
+                    .get(*s)
+                    .and_then(|n| n.get(*i))
+                    .copied()
+                    .unwrap_or(true)
+            })
             .collect();
         all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut changed = false;
@@ -823,6 +838,9 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
         if !changed {
             break;
         }
+    }
+    for ((m, b), n) in moved.iter_mut().zip(&breaks).zip(&needed) {
+        carry_unneeded(m, b, n);
     }
     let mut curves: Vec<SectionCurve> = Vec::new();
     for (c, b) in chains.iter().zip(&moved) {
@@ -869,6 +887,30 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
         return Err(failed("a column's curves do not share their knots"));
     }
     Ok(curves)
+}
+
+/// Moves each break of one chain its curve does not need (`needed` false) with the needed breaks
+/// round it: `given` are the chain's breaks, `moved` the same after the sharing moved the needed
+/// ones. Between two needed breaks (or an end, 0 or 1) the unneeded ones follow the affine map
+/// that takes the two from where they were to where they are, so they keep their order, and the
+/// widths of the spans between the two keep their ratios: a cut made inside one span stays exactly
+/// removable.
+fn carry_unneeded(moved: &mut [f64], given: &[f64], needed: &[bool]) {
+    let mut from = (0.0, 0.0);
+    let mut i = 0;
+    while i < given.len() {
+        let next = (i..given.len()).find(|&k| needed.get(k).copied().unwrap_or(true));
+        let to = next
+            .and_then(|k| Some((*given.get(k)?, *moved.get(k)?)))
+            .unwrap_or((1.0, 1.0));
+        let end = next.unwrap_or(given.len());
+        for (x, u) in moved.iter_mut().zip(given).take(end).skip(i) {
+            // The ratio first (it lies in [0, 1]), so the product cannot underflow for tiny spans.
+            *x = from.1 + (u - from.0) / (to.0 - from.0) * (to.1 - from.1);
+        }
+        from = to;
+        i = end + 1;
+    }
 }
 
 /// Where a section curve starts and ends, in space.
@@ -1870,6 +1912,152 @@ mod tests {
                 assert!(at(c, u).distance(at(piece, t)) < 1e-9);
             }
         }
+    }
+
+    /// The cubic `c` (one Bézier span) cut at `t`: its two halves.
+    fn halves(c: &SectionCurve, t: f64) -> (SectionCurve, SectionCurve) {
+        let (l, r) = split(&c.points, t);
+        let piece = |points: Vec<H>| SectionCurve {
+            degree: 3,
+            knots: c.knots.clone(),
+            points,
+        };
+        (piece(l), piece(r))
+    }
+
+    /// Two fit splines lofted, the first's middle span cut where nothing was drawn, a hair from
+    /// a joint of the second (as matching the sections cuts a spline, #25995). The cut is no
+    /// joint of the first's own curve: it is removed, not moved to share a knot with the
+    /// second's joint, which would leave it there as a crease. Every knot of both curves is
+    /// simple, as each spline is C2.
+    #[test]
+    fn a_cut_no_curve_needs_shares_no_knot_and_leaves_no_crease() {
+        let a = [
+            [0.0, 0.0, 0.0],
+            [10.0, 4.0, 0.0],
+            [20.0, 3.0, 0.0],
+            [30.0, 0.0, 0.0],
+        ];
+        let b = [
+            [0.0, 0.0, 10.0],
+            [7.0, 5.0, 10.0],
+            [15.0, 6.0, 10.0],
+            [23.0, 4.0, 10.0],
+            [30.0, 0.0, 10.0],
+        ];
+        let chords = |pts: &[[f64; 3]]| -> Vec<f64> {
+            pts.windows(2)
+                .map(|w| {
+                    let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+                    (dx * dx + dy * dy).sqrt()
+                })
+                .collect()
+        };
+        let (ca, cb) = (chords(&a), chords(&b));
+        let (ta, tb): (f64, f64) = (ca.iter().sum(), cb.iter().sum());
+        // The second's joint inside the first's middle span, and the cut there a hair after it.
+        let joint = (cb[0] + cb[1]) / tb;
+        let t = (joint * ta + 1e-9 * ta - ca[0]) / ca[1];
+        assert!(t > 0.1 && t < 0.9, "{t}");
+        let mut pieces = fit(&a);
+        let (l, r) = halves(&pieces[1], t);
+        pieces.splice(1..2, [l, r]);
+        let sections = [
+            RunSection {
+                joins: vec![true; pieces.len()],
+                pieces,
+            },
+            RunSection {
+                pieces: fit(&b),
+                joins: vec![true; 4],
+            },
+        ];
+        let runs = loft_runs(&sections, false, true).unwrap();
+        for (s, section) in runs.iter().enumerate() {
+            let [run] = section.as_slice() else {
+                panic!("one run: {section:?}")
+            };
+            let knots = interior(3, &run.curve.knots);
+            assert!(knots.iter().all(|e| e.1 == 1), "{s}: {knots:?}");
+        }
+    }
+
+    /// A cut no curve needs between two joints of different sections that share their mean,
+    /// past the mean: the cut moves with its own chain's joint, so it stays before it and is
+    /// still removed, leaving the shared joint and the second joint of each. Kept where it was,
+    /// the joint moved past the cut, the column's knots lost their order and the loft was
+    /// refused.
+    #[test]
+    fn a_cut_past_the_mean_of_a_shared_knot_moves_with_its_joint() {
+        // Small sections (30 µm), so knots share within 1e-4 (the control gap over the length)
+        // and a cut that close to a joint is still a piece the curve can lose.
+        let a = [
+            [0.0, 0.0, 0.0],
+            [0.01, 0.004, 0.0],
+            [0.02, 0.003, 0.0],
+            [0.03, 0.003, 0.0],
+        ];
+        let chords = |pts: &[[f64; 3]]| -> Vec<f64> {
+            pts.windows(2)
+                .map(|w| {
+                    let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+                    (dx * dx + dy * dy).sqrt()
+                })
+                .collect()
+        };
+        let ca = chords(&a);
+        let ta: f64 = ca.iter().sum();
+        let ja = ca[0] / ta;
+        // The second the same but its last chord longer, so its first joint is 6e-5 before the
+        // first's: they share their mean, 3e-5 before `ja`.
+        let mut b = a;
+        for q in &mut b {
+            q[2] = 0.01;
+        }
+        b[3][0] += 6e-5 * ta * ta / (ca[0] - 6e-5 * ta);
+        let cb = chords(&b);
+        let jb = cb[0] / cb.iter().sum::<f64>();
+        assert!((ja - jb - 6e-5).abs() < 1e-12, "{}", ja - jb);
+        // The first's first span cut 1e-5 before its joint: past the mean.
+        let t = (ja - 1e-5) * ta / ca[0];
+        let mut pieces = fit(&a);
+        let (l, r) = halves(&pieces[0], t);
+        pieces.splice(0..1, [l, r]);
+        let sections = [
+            RunSection {
+                joins: vec![true; pieces.len()],
+                pieces,
+            },
+            RunSection {
+                pieces: fit(&b),
+                joins: vec![true; 3],
+            },
+        ];
+        let runs = loft_runs(&sections, false, true).unwrap();
+        for (s, section) in runs.iter().enumerate() {
+            let [run] = section.as_slice() else {
+                panic!("one run: {section:?}")
+            };
+            let knots = interior(3, &run.curve.knots);
+            assert_eq!(knots.len(), 3, "{s}: {knots:?}");
+        }
+    }
+
+    /// Unneeded breaks keep their place between the needed breaks round them (or an end).
+    #[test]
+    fn unneeded_breaks_follow_the_needed_ones_round_them() {
+        let given = [0.2, 0.4, 0.5, 0.8];
+        let needed = [false, true, false, false];
+        let mut moved = [0.2, 0.3, 0.5, 0.8];
+        carry_unneeded(&mut moved, &given, &needed);
+        let want = [0.15, 0.3, 0.3 + 0.1 * 0.7 / 0.6, 0.3 + 0.4 * 0.7 / 0.6];
+        for (m, w) in moved.iter().zip(want) {
+            assert!((m - w).abs() < 1e-15, "{moved:?}");
+        }
+        // Spans near 1e-200: the product of two differences would underflow to 0.
+        let mut tiny = [1e-200, 2e-200];
+        carry_unneeded(&mut tiny, &[1e-200, 2e-200], &[false, true]);
+        assert!(tiny[0] > 0.0 && tiny[0] < tiny[1], "{tiny:?}");
     }
 
     /// A sweep profile's Bézier pieces join on their own control points, each joint once, the

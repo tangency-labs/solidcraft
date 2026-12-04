@@ -86,7 +86,7 @@ pub fn section_contact_order(solver: &FilletSolver) -> Result<u32> {
         .ok_or_else(|| broken_link(OP_ORDER, NO_SURFACE_GENERATOR))?;
     match fsg.fillet_surface_generator_type() {
         FilletSurfaceGeneratorType::Linear => Ok(1),
-        FilletSurfaceGeneratorType::Circular => Ok(2),
+        FilletSurfaceGeneratorType::Circular | FilletSurfaceGeneratorType::Conic => Ok(2),
         // ((SmBlendCurveCrossSectionFSG*)pFSG)->GetContinuity() + 1: that generator is
         // retired (WR-685); a G^n section's order is [`gn_section_contact_order`]'s
         FilletSurfaceGeneratorType::BlendCurve | FilletSurfaceGeneratorType::Unknown => {
