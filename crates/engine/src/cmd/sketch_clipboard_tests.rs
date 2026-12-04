@@ -955,3 +955,66 @@ fn copy_paste_of_two_suppressed_twins_stays_suppressed() {
     let on_copy: Vec<_> = sk.constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Horizontal { l } if l == mi)).collect();
     assert!(!on_copy.is_empty() && on_copy.iter().all(|c| c.suppressed), "the copy holds nothing: {on_copy:?}");
 }
+
+/// The suppressed twin is listed before the driving one: the source is effectively driving, so the
+/// paste holds one driving constraint, not a suppressed one (#26053).
+#[test]
+fn copy_paste_of_a_suppressed_twin_listed_before_its_driving_one_stays_driving() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let line = strs(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let sid = s.active_sketch.unwrap();
+    let li = sketch(&s, sid).curve_index(&line).unwrap();
+    {
+        let sk = s.doc_mut().sketch_mut(sid).unwrap();
+        sk.constraints.retain(|c| !matches!(c.kind, ConstraintKind::Horizontal { .. }));
+        for (id, suppressed) in [("kt", true), ("kh", false)] {
+            sk.constraints.push(solidcraft_sketch::Constraint {
+                id: id.into(),
+                kind: ConstraintKind::Horizontal { l: li },
+                param: None,
+                driven: false,
+                driven_param: None,
+                suppressed,
+                text: None,
+            });
+        }
+    }
+    run(&mut s, "sketch.copy", json!({"entities": [line]}));
+    let out = run(&mut s, "sketch.paste", json!({"at": [100, 50]}));
+    let sk = sketch(&s, sid);
+    let mi = sk.curve_index(&strs(&out["curves"])[0]).unwrap();
+    let on_copy: Vec<_> = sk.constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Horizontal { l } if l == mi)).collect();
+    assert_eq!(on_copy.len(), 1, "{:?}", sk.constraints);
+    assert!(!on_copy[0].suppressed, "the pasted line's Horizontal drives: {on_copy:?}");
+    let listed = strs(&out["constraints"]);
+    assert_eq!(listed.iter().filter(|id| **id == on_copy[0].id).count(), 1, "named once: {out}");
+}
+
+/// The external Equal's suppressed twin comes before the driving one: the pasted Equal drives and
+/// is listed once (#26053).
+#[test]
+fn copy_paste_of_an_external_equal_with_a_suppressed_twin_listed_first_stays_driving() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+    let c1 = strs(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 6}))["curves"])[0].clone();
+    let c2 = strs(&run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "diameter": 8}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.equal", json!({"a": c1, "b": c2}));
+    let sid = s.active_sketch.unwrap();
+    {
+        let sk = s.doc_mut().sketch_mut(sid).unwrap();
+        let at = sk.constraints.iter().position(|c| matches!(c.kind, ConstraintKind::Equal { .. })).unwrap();
+        let mut twin = sk.constraints[at].clone();
+        twin.id = "kt".into();
+        twin.suppressed = true;
+        sk.constraints.insert(at, twin);
+    }
+    run(&mut s, "sketch.copy", json!({"entities": [c2]}));
+    let out = run(&mut s, "sketch.paste", json!({"at": [60, 0]}));
+    let sk = sketch(&s, sid);
+    let listed = strs(&out["constraints"]);
+    let made: Vec<_> = sk.constraints.iter().filter(|c| listed.contains(&c.id) && matches!(c.kind, ConstraintKind::Equal { .. })).collect();
+    assert_eq!(made.len(), 1, "{out}");
+    assert!(!made[0].suppressed, "the pasted Equal drives: {made:?}");
+    assert_eq!(listed.iter().filter(|id| **id == made[0].id).count(), 1, "named once: {out}");
+}

@@ -645,11 +645,15 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             pasted.push(None);
             continue;
         }
-        // A second twin of one already made by this paste (an old or hand-edited file) leaves
-        // the first's state alone: saying it again must not bring a suppressed one back.
-        if let Some(twin) = sk.same_constraint(&kind).filter(|t| fresh.iter().any(|f| f == t)).map(str::to_string) {
-            pasted.push(Some(twin));
-            continue;
+        // A suppressed twin of one already made by this paste (an old or hand-edited file)
+        // leaves the first's state alone: saying it again must not bring a suppressed one back.
+        // A driving twin always goes on to add_constraint, which brings a suppressed one back.
+        if c.suppressed {
+            let twin = sk.same_constraint(&kind).filter(|t| fresh.iter().any(|f| f == t)).map(str::to_string);
+            if let Some(twin) = twin {
+                pasted.push(Some(twin));
+                continue;
+            }
         }
         // Each pasted dimension gets its own parameter, with the same expression.
         let param = c.param.as_ref().map(|(e, u)| doc.new_model_param(e, u)).transpose()?;
@@ -676,8 +680,9 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             let Some(ext_idx) = sk.curve_index(&eq.external_id) else { continue };
             let (a, b) = if eq.external_first { (ext_idx, copied_idx) } else { (copied_idx, ext_idx) };
             let kind = ConstraintKind::Equal { a, b };
-            // A twin of one this paste already made leaves that one as it is.
-            if sk.same_constraint(&kind).is_some_and(|t| fresh.iter().any(|f| f == t)) {
+            // A suppressed twin of one this paste already made leaves that one as it is; a driving
+            // one goes on to add_constraint, which brings a suppressed twin back to driving.
+            if eq.suppressed && sk.same_constraint(&kind).is_some_and(|t| fresh.iter().any(|f| f == t)) {
                 continue;
             }
             let before = sk.constraints.len();
