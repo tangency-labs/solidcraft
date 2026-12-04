@@ -533,6 +533,7 @@ impl HeldBody for Loopback {
         let shape = Body {
             color: None,
             paint: None,
+            material: None,
             splits: None,
             face_sources: None,
             regularization_protected: false,

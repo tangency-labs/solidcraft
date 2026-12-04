@@ -101,6 +101,18 @@ face shares one meaningful label. Mixed or missing face labels keep the original
 an explicit `names: "solid"` always keeps it. This only chooses the displayed body name: the
 source STEP is never rewritten.
 
+## Imported materials
+
+SolidCraft's reader reads a part's physical material as the CAx-IF recommended practices for
+material identification and density give it ("material as property", their section 4):
+`PROPERTY_DEFINITION`s named `material property` on the part's product definition (or its shape),
+or on a `SHAPE_ASPECT` for some of its solids, whose representations hold a
+`DESCRIPTIVE_REPRESENTATION_ITEM` (the name) and a `MEASURE_REPRESENTATION_ITEM` in a unit of mass
+per length cubed (the density). `solidcore-step`'s `material` module reads them; an inserted or
+opened file's bodies get the material (`file_import.rs`, `file_material`). A STEP export writes
+the same form for every body whose material is not the Default one. Not read: the "material as
+product" form (their section 5), and materials through the cadmpeg reader.
+
 ## Imported appearances
 
 Imported body colours and face colours are retained through later features. Body

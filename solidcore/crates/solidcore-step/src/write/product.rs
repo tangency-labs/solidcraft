@@ -11,6 +11,18 @@
 //! `PRESENTATION_LAYER_ASSIGNMENT` of its solids and surface model. Identical geometric entities (points, directions,
 //! placements, curves, surfaces) are written once and referenced; ids are dense from `#1`.
 //!
+//! A body's physical material ([`Material`]) is written as the CAx-IF's recommended practices
+//! for material identification and density give it ("material as property", their section 4):
+//! a `PROPERTY_DEFINITION` named `material property` for its name, whose representation holds a
+//! `DESCRIPTIVE_REPRESENTATION_ITEM` (the material's id and name), and one for its density, whose
+//! representation holds a `MEASURE_REPRESENTATION_ITEM` named `density measure`, a
+//! `POSITIVE_RATIO_MEASURE` in grams per cubic centimetre (a `DERIVED_UNIT` of the gram and the
+//! centimetre). Both are properties of the part's `PRODUCT_DEFINITION` when every body of the
+//! part that is written has the same material; otherwise each body with a material has them on a
+//! `SHAPE_ASPECT` of the part's shape that its solids and surface model represent, as the
+//! practice gives for a part whose solids have materials of their own. A body with no material
+//! writes none of this.
+//!
 //! [`products`] writes products and assemblies, [`bodies`] the bodies of one part, and
 //! [`solidcore_bodies`] solidcore bodies (`solidcore_ops::Body`) as one part, in one call.
 //!
@@ -53,6 +65,19 @@ pub struct ExportBody<'a> {
     /// The presentation layer the body is on, empty for none: bodies with the same layer name,
     /// in any product, are assigned to one `PRESENTATION_LAYER_ASSIGNMENT` named so.
     pub layer: String,
+    /// The body's physical material, if the file is to state one (see the module's note).
+    pub material: Option<Material>,
+}
+
+/// A physical material as a STEP file states it: its name and its density.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material {
+    /// The material's name, written as both the id and the name of its
+    /// `DESCRIPTIVE_REPRESENTATION_ITEM`.
+    pub name: String,
+    /// Its density in grams per cubic centimetre: above 0 and finite, anything else is refused
+    /// ([`ExportError::Material`]).
+    pub density: f64,
 }
 
 /// A part or assembly: its own bodies and placed child products.
@@ -131,6 +156,11 @@ pub enum ExportError {
         /// The body's name.
         name: String,
     },
+    /// A body's material with a density that is not a finite number above 0.
+    Material {
+        /// The body's name.
+        name: String,
+    },
     /// A face colour for a face the body's record does not have.
     Face {
         /// The body's name.
@@ -153,6 +183,7 @@ impl std::fmt::Display for ExportError {
             Self::Record { name, reason } => write!(f, "STEP export of '{name}': no record: {reason}"),
             Self::Colour { name } => write!(f, "STEP export of '{name}': a colour or opacity is not a number from 0 to 1"),
             Self::NotFinite { name } => write!(f, "STEP export of '{name}': its geometry holds a number that is not finite"),
+            Self::Material { name } => write!(f, "STEP export of '{name}': its material's density is not a number above 0"),
             Self::Face { name, face, faces } => write!(f, "STEP export of '{name}': face {face} has a colour, but the body has {faces} faces"),
         }
     }
@@ -266,6 +297,9 @@ pub fn products_with_face_names(
         if b.record.vertices.iter().any(|v| v.point.iter().any(|x| !x.is_finite())) {
             return Err(ExportError::NotFinite { name: b.name.clone() });
         }
+        if b.material.as_ref().is_some_and(|m| !(m.density.is_finite() && m.density > 0.0)) {
+            return Err(ExportError::Material { name: b.name.clone() });
+        }
         let faces = b.record.faces.len();
         if let Some(&(face, _)) = b.faces.iter().find(|(i, _)| *i >= faces) {
             return Err(ExportError::Face { name: b.name.clone(), face, faces });
@@ -326,6 +360,8 @@ pub fn products_with_face_names(
     let mut styled = Vec::new();
     // Layers by name, in the order they are first met, with the items assigned to each.
     let mut layers: Vec<(&str, Vec<u64>)> = Vec::new();
+    // The density unit, written with the first material.
+    let mut density_unit: Option<u64> = None;
     let mut face_ids: Vec<Vec<Vec<u64>>> = products.iter().map(|_| Vec::new()).collect();
     for &(pi, p) in &reached {
         let name = product_name(p);
@@ -352,6 +388,8 @@ pub fn products_with_face_names(
         // position), and a file whose bodies are all as accurate is written as it was.
         let (mut solid_runs, mut sheet_runs): (Vec<(u64, Vec<u64>)>, Vec<(u64, Vec<u64>)>) = (Vec::new(), Vec::new());
         let mut product_faces = Vec::new();
+        // Each written body's material, items and context, for its material property.
+        let mut materials: Vec<(&ExportBody, Vec<u64>, u64)> = Vec::new();
         for (bi, b) in p.bodies.iter().enumerate() {
             let before = w.non_finite();
             let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi))
@@ -392,6 +430,9 @@ pub fn products_with_face_names(
             } else {
                 ctx
             };
+            if !items.is_empty() {
+                materials.push((b, items.clone(), body_ctx));
+            }
             for (runs, items) in [(&mut solid_runs, written.solids), (&mut sheet_runs, written.sheets.into_iter().collect())] {
                 if items.is_empty() {
                     continue;
@@ -410,6 +451,20 @@ pub fn products_with_face_names(
         for (kind, (body_ctx, list)) in solids.chain(sheets) {
             let rep = w.add_distinct(kind, &[s(&name), refs(&[list, vec![origin]].concat()), r(body_ctx)]);
             w.add_distinct("SHAPE_REPRESENTATION_RELATIONSHIP", &[s(""), s(""), r(srep), r(rep)]);
+        }
+        // The part's material when all its written bodies share one, else each body's own.
+        let first = materials.first().and_then(|(b, _, _)| b.material.as_ref());
+        if let Some(m) = first.filter(|m| materials.iter().all(|(b, _, _)| b.material.as_ref() == Some(*m))) {
+            material_property(&mut w, &mut density_unit, d, m, ctx);
+        } else {
+            for (b, items, body_ctx) in &materials {
+                let Some(m) = &b.material else { continue };
+                let aspect = w.add_distinct("SHAPE_ASPECT", &[s(&b.name), s(""), r(pds), Param::Enum("F".into())]);
+                let shape = w.add_distinct("PROPERTY_DEFINITION", &[s(""), s(""), r(aspect)]);
+                let rep = w.add_distinct("SHAPE_REPRESENTATION", &[s(&b.name), refs(items), r(*body_ctx)]);
+                w.add_distinct("SHAPE_DEFINITION_REPRESENTATION", &[r(shape), r(rep)]);
+                material_property(&mut w, &mut density_unit, aspect, m, ctx);
+            }
         }
     }
     if !product_ids.is_empty() {
@@ -489,6 +544,33 @@ fn context(w: &mut Writer, units: [u64; 3], uncertainty: f64, number: usize) -> 
         ("GLOBAL_UNIT_ASSIGNED_CONTEXT", vec![refs(&units)]),
         ("REPRESENTATION_CONTEXT", vec![s(&format!("Context #{number}")), s("3D Context with UNIT and UNCERTAINTY")]),
     ])
+}
+
+/// The material `m` as the properties of `of` (a part's `PRODUCT_DEFINITION` or a
+/// `SHAPE_ASPECT`): its name and its density in grams per cubic centimetre, the unit written once
+/// into `unit`. Their representations are in the context `ctx`.
+fn material_property(w: &mut Writer, unit: &mut Option<u64>, of: u64, m: &Material, ctx: u64) {
+    let unit = *unit.get_or_insert_with(|| {
+        let gram =
+            w.add_complex(&[("MASS_UNIT", vec![]), ("NAMED_UNIT", vec![Param::Derived]), ("SI_UNIT", vec![Param::Null, Param::Enum("GRAM".into())])]);
+        let cm = w.add_complex(&[
+            ("LENGTH_UNIT", vec![]),
+            ("NAMED_UNIT", vec![Param::Derived]),
+            ("SI_UNIT", vec![Param::Enum("CENTI".into()), Param::Enum("METRE".into())]),
+        ]);
+        let per_gram = w.add_distinct("DERIVED_UNIT_ELEMENT", &[r(gram), Param::Real(1.0)]);
+        let per_cm = w.add_distinct("DERIVED_UNIT_ELEMENT", &[r(cm), Param::Real(-3.0)]);
+        w.add_distinct("DERIVED_UNIT", &[refs(&[per_gram, per_cm])])
+    });
+    let named = w.add_distinct("PROPERTY_DEFINITION", &[s("material property"), s("material name"), r(of)]);
+    let item = w.add_distinct("DESCRIPTIVE_REPRESENTATION_ITEM", &[s(&m.name), s(&m.name)]);
+    let rep = w.add_distinct("REPRESENTATION", &[s("material name"), refs(&[item]), r(ctx)]);
+    w.add_distinct("PROPERTY_DEFINITION_REPRESENTATION", &[r(named), r(rep)]);
+    let density = w.add_distinct("PROPERTY_DEFINITION", &[s("material property"), s("density"), r(of)]);
+    let measure = Param::Typed("POSITIVE_RATIO_MEASURE".into(), vec![Param::Real(m.density)]);
+    let item = w.add_distinct("MEASURE_REPRESENTATION_ITEM", &[s("density measure"), measure, r(unit)]);
+    let rep = w.add_distinct("REPRESENTATION", &[s("density"), refs(&[item]), r(ctx)]);
+    w.add_distinct("PROPERTY_DEFINITION_REPRESENTATION", &[r(density), r(rep)]);
 }
 
 /// A product's name as written: `Part` when it is blank.
@@ -625,7 +707,14 @@ pub fn solidcore_bodies(named: &[(&str, &solidcore_ops::Body)], header: &Header)
     let list = named
         .iter()
         .zip(&records)
-        .map(|((name, _), record)| ExportBody { name: (*name).to_string(), record, color: None, faces: Vec::new(), layer: String::new() })
+        .map(|((name, _), record)| ExportBody {
+            name: (*name).to_string(),
+            record,
+            color: None,
+            faces: Vec::new(),
+            layer: String::new(),
+            material: None,
+        })
         .collect();
     bodies(list, header)
 }
@@ -675,7 +764,7 @@ mod tests {
         let (record, _) = bx.to_record().unwrap();
         let part = ExportProduct {
             name: "Part".into(),
-            bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new() }],
+            bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new(), material: None }],
             children: vec![],
         };
         let root = ExportProduct { name: "Root".into(), bodies: vec![], children: vec![(1, m, String::new())] };
@@ -727,7 +816,7 @@ mod tests {
         let root = ExportProduct { name: "Root".into(), bodies: vec![], children: vec![] };
         let stray = ExportProduct {
             name: "Stray".into(),
-            bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new() }],
+            bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new(), material: None }],
             children: vec![],
         };
         let list = [root, stray];
@@ -764,7 +853,7 @@ mod tests {
         solidcore_ops::make_box([0.0; 3], [1.0, 2.0, 3.0]).unwrap().to_record().unwrap().0
     }
     fn body<'a>(name: &str, record: &'a Brep) -> ExportBody<'a> {
-        ExportBody { name: name.into(), record, color: None, faces: Vec::new(), layer: String::new() }
+        ExportBody { name: name.into(), record, color: None, faces: Vec::new(), layer: String::new(), material: None }
     }
 
     /// Each layer is one `PRESENTATION_LAYER_ASSIGNMENT` naming the solids of every body on it, in
@@ -1022,7 +1111,10 @@ mod tests {
         let faces = record.faces.len();
         let ok = Colour { rgb: [0.0, 0.5, 1.0], opacity: 0.25, name: String::new() };
         let with = |color: Option<Colour>, face: Vec<(usize, Colour)>| {
-            bodies(vec![ExportBody { name: "B".into(), record: &record, color, faces: face, layer: String::new() }], &Header::default())
+            bodies(
+                vec![ExportBody { name: "B".into(), record: &record, color, faces: face, layer: String::new(), material: None }],
+                &Header::default(),
+            )
         };
         assert!(with(Some(ok.clone()), vec![(faces - 1, ok.clone())]).is_ok());
         for bad in [[f32::NAN, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, -0.1, 0.0], [0.0, 0.0, f32::INFINITY]] {
@@ -1165,5 +1257,62 @@ mod tests {
         // one rational B-spline surface (a complex entity naming its several parts), no torus
         assert_eq!(text.matches("(BOUNDED_SURFACE()B_SPLINE_SURFACE(").count(), 1, "{text}");
         assert_eq!(text.matches("TOROIDAL_SURFACE(").count(), 0, "{text}");
+    }
+
+    /// A part whose bodies share a material states it on its product definition, and one whose
+    /// bodies differ states each on a shape aspect of that body's solid; both read back as written
+    /// ([`crate::material::read`]). A body with no material writes no material property, and a
+    /// density that is not above 0 is refused.
+    #[test]
+    fn materials_are_written_as_the_parts_or_each_bodys() {
+        use crate::material::{Stated, Target, read};
+        let record = box_record();
+        let steel = Material { name: "Steel".into(), density: 7.85 };
+        let made = |name: &str, m: Option<&Material>| ExportBody { material: m.cloned(), ..body(name, &record) };
+        let solid = |ex: &p21::Exchange, name: &str| {
+            ex.entities
+                .iter()
+                .find(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP" && e.params().first().and_then(p21::Param::as_str) == Some(name))
+                .map(|(id, _)| *id)
+                .unwrap()
+        };
+
+        let text = bodies(vec![made("A", Some(&steel)), made("B", Some(&steel))], &Header::default()).unwrap();
+        let ex = p21::parse(&text).unwrap();
+        let definition = ex.entities.iter().find(|(_, e)| e.name() == "PRODUCT_DEFINITION").map(|(id, _)| *id).unwrap();
+        assert_eq!(read(&ex), vec![Stated { target: Target::Definition(definition), name: Some("Steel".into()), density: Some(7.85) }]);
+        assert!(text.contains("POSITIVE_RATIO_MEASURE(7.85)"), "{text}");
+        assert!(!text.contains("SHAPE_ASPECT"), "{text}");
+
+        let brass = Material { name: "Brass".into(), density: 8.5 };
+        let text = bodies(vec![made("A", Some(&steel)), made("B", Some(&brass)), made("C", None)], &Header::default()).unwrap();
+        let ex = p21::parse(&text).unwrap();
+        let definition = ex.entities.iter().find(|(_, e)| e.name() == "PRODUCT_DEFINITION").map(|(id, _)| *id).unwrap();
+        let stated = read(&ex);
+        assert_eq!(
+            stated,
+            vec![
+                Stated {
+                    target: Target::Items { definition: Some(definition), items: vec![solid(&ex, "A")] },
+                    name: Some("Steel".into()),
+                    density: Some(7.85)
+                },
+                Stated {
+                    target: Target::Items { definition: Some(definition), items: vec![solid(&ex, "B")] },
+                    name: Some("Brass".into()),
+                    density: Some(8.5)
+                },
+            ]
+        );
+        // One unit for both densities.
+        assert_eq!(text.matches("DERIVED_UNIT(").count(), 1, "{text}");
+
+        let plain = bodies(vec![body("A", &record)], &Header::default()).unwrap();
+        assert!(!plain.contains("PROPERTY_DEFINITION") && !plain.contains("MASS_UNIT"), "{plain}");
+
+        for density in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let bad = Material { name: "Bad".into(), density };
+            assert_eq!(bodies(vec![made("A", Some(&bad))], &Header::default()), Err(ExportError::Material { name: "A".into() }), "{density}");
+        }
     }
 }

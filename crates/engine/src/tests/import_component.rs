@@ -209,6 +209,102 @@ fn body_folders_go_out_as_step_layers_and_come_back_as_folders() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A numbered copy is made for one material name and is reused for that name alone (#25169
+/// review): two names that begin with the same 64 characters stay two materials. The first name
+/// at 7 and then at 8 g/cm³ makes the name and its copy `<name> (imported 1)`; the second name at
+/// 8 g/cm³ is free and comes in under its own name, and the first name at 8 g/cm³ again reuses its
+/// copy.
+#[test]
+fn a_numbered_material_copy_is_reused_for_its_own_name_only() {
+    let dir = temp_dir("material-copies");
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": single}));
+    let single = std::fs::read_to_string(&single).unwrap();
+    let stem = "x".repeat(64);
+    let (first, second) = (format!("{stem} first"), format!("{stem} second"));
+    let mut n = Session::default();
+    let mut material_of = |name: &str, density: &str, k: usize| {
+        let text = single
+            .replace("DESCRIPTIVE_REPRESENTATION_ITEM('Steel','Steel')", &format!("DESCRIPTIVE_REPRESENTATION_ITEM('{name}','{name}')"))
+            .replace("POSITIVE_RATIO_MEASURE(7.85)", &format!("POSITIVE_RATIO_MEASURE({density})"));
+        let path = dir.join(format!("{k}.step")).to_string_lossy().to_string();
+        std::fs::write(&path, text).unwrap();
+        run(&mut n, "file.insert_step", json!({"path": path}));
+        let last = n.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+        n.doc.body_material(&last)
+    };
+    let made = [material_of(&first, "7.0", 1), material_of(&first, "8.0", 2), material_of(&second, "8.0", 3), material_of(&first, "8.0", 4)];
+    // The second name is free: it is its own material, not the first name's copy.
+    assert_eq!(made[2], second);
+    assert_eq!(made, [first.clone(), format!("{first} (imported 1)"), second.clone(), format!("{first} (imported 1)")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Physical materials go out as STEP material properties and come back (#25169): a Steel plate
+/// comes in as built-in Steel (7.85 g/cm³), a body of a design material as that material with its
+/// density, made in the new design (once, however often the file is inserted), and a body of the
+/// default material writes and gets no material. A built-in name with another density in the file
+/// comes in as a design material of its own, the name followed by ` (imported 1)`.
+#[test]
+fn physical_materials_go_out_in_step_and_come_back() {
+    let dir = temp_dir("materials");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 200, "width": 150, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [300, 0, 0], "body_name": "Spacer"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [400, 0, 0], "body_name": "Block"}));
+    run(&mut s, "material.create", json!({"name": "Tool steel", "density_g_cm3": 7.8}));
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Spacer"], "material": "Tool steel"}));
+    let path = dir.join("materials.step").to_string_lossy().to_string();
+    run(&mut s, "file.export_step", json!({"path": path}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("DESCRIPTIVE_REPRESENTATION_ITEM('Steel','Steel')") && text.contains("POSITIVE_RATIO_MEASURE(7.85)"), "{text}");
+    assert!(text.contains("DESCRIPTIVE_REPRESENTATION_ITEM('Tool steel','Tool steel')") && text.contains("POSITIVE_RATIO_MEASURE(7.8)"), "{text}");
+    assert_eq!(text.matches("'material name'").count(), 4, "two bodies with a material, two entities each: {text}");
+
+    let mut n = Session::default();
+    for _ in 0..2 {
+        run(&mut n, "file.insert_step", json!({"path": path}));
+    }
+    // Each body by where its box starts.
+    let state = n.model.state();
+    let material_at = |x: i64| -> Vec<String> {
+        let mut found: Vec<String> = state
+            .bodies
+            .iter()
+            .filter(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox.min.x.round() as i64 == x)
+            .map(|b| n.doc.body_material(&b.name))
+            .collect();
+        found.dedup();
+        found
+    };
+    assert_eq!(material_at(0), vec!["Steel".to_string()]);
+    assert_eq!(material_at(300), vec!["Tool steel".to_string()]);
+    assert_eq!(material_at(400), vec![solidcraft_doc::DEFAULT_MATERIAL.to_string()]);
+    let made: Vec<(&str, f64)> = n.doc.user_materials.iter().map(|m| (m.name.as_str(), m.density)).collect();
+    assert_eq!(made, vec![("Tool steel", 7.8)]);
+    let plate = state.bodies.iter().find(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox.min.x.round() as i64 == 0).unwrap();
+    assert_eq!(n.doc.density(&plate.name), 7.85);
+
+    let other = dir.join("other.step").to_string_lossy().to_string();
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": single}));
+    let single = std::fs::read_to_string(&single).unwrap();
+    assert_eq!(single.matches("POSITIVE_RATIO_MEASURE(7.85)").count(), 1, "{single}");
+    std::fs::write(&other, single.replace("POSITIVE_RATIO_MEASURE(7.85)", "POSITIVE_RATIO_MEASURE(7.8)")).unwrap();
+    run(&mut n, "file.insert_step", json!({"path": other}));
+    let last = n.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    assert_eq!(n.doc.body_material(&last), "Steel (imported 1)");
+    assert_eq!(n.doc.density(&last), 7.8);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_step_assembly_comes_in_as_nested_components_with_its_instances() {
     let dir = temp_dir("assembly");

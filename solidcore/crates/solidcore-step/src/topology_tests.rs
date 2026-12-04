@@ -1739,8 +1739,14 @@ fn a_cylinder_face_that_winds_is_written_as_its_cylinder() {
 
         // The whole file reads back as the strip: one face on the form that winds as far, with as
         // many edges and vertices (`one_solid` checks the record, each edge on its face too).
-        let body =
-            crate::write::product::ExportBody { name: "wound strip".into(), record: &s.brep, color: None, faces: Vec::new(), layer: String::new() };
+        let body = crate::write::product::ExportBody {
+            name: "wound strip".into(),
+            record: &s.brep,
+            color: None,
+            faces: Vec::new(),
+            layer: String::new(),
+            material: None,
+        };
         let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
         let again = one_solid(&p21::parse(&text).unwrap());
         assert_eq!(counts(&again.brep), counts(&s.brep), "from {from}");

@@ -87,6 +87,18 @@ pub struct ImportedBody {
     /// The presentation layer the file puts the body on (`PRESENTATION_LAYER_ASSIGNMENT`), by
     /// its name; `None` when it is on none.
     pub layer: Option<String>,
+    /// The physical material the file states for the body ([`solidcore_step::material`]): on
+    /// its solid's shape aspect, else on its part. `None` when it states none.
+    pub material: Option<FileMaterial>,
+}
+
+/// A physical material as a STEP file states it: its name, its density, or both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileMaterial {
+    /// The material's name.
+    pub name: Option<String>,
+    /// Its density (g/cm³).
+    pub density: Option<f64>,
 }
 
 /// One product occurrence in the file's assembly tree.
@@ -286,6 +298,9 @@ struct Batch {
     path: Vec<String>,
     product: String,
     instance: Option<String>,
+    /// The product definition whose shape the walk was reading ([`Reader::walk_owner`]): the
+    /// part whose material its bodies get.
+    owner: Option<u64>,
 }
 
 /// The units of a representation context (GLOBAL_UNIT_ASSIGNED_CONTEXT) and its distance
@@ -469,6 +484,20 @@ struct Reader {
     /// Item → the layer its body is on (the first layer that names it), after resolving the
     /// targets above.
     layers: HashMap<u64, String>,
+    /// Product definition → the physical material the file states for the part
+    /// ([`Reader::read_materials`]).
+    part_materials: HashMap<u64, FileMaterial>,
+    /// (Product definition, item) → the material a shape aspect of that part states for the item:
+    /// it wins over the part's, where that part holds the item.
+    aspect_materials: HashMap<(u64, u64), FileMaterial>,
+    /// Representation → the product definition whose own shape it is (one of its shape
+    /// representations, or one linked to them), the first by id; filled only when the file
+    /// states a material.
+    rep_owner: HashMap<u64, u64>,
+    /// The product definition whose shape the walk is reading: set by [`Reader::node`], and by a
+    /// mapped item whose representation is another part's own shape (a mapped-item assembly)
+    /// while that is read; `None` outside every product.
+    walk_owner: Option<u64>,
     /// Items that gave no part: reported once when the file could not be read, else (the
     /// body could not be made) at every instance, as the message says.
     unreadable: HashMap<u64, Option<String>>,
@@ -556,6 +585,10 @@ impl Reader {
             invisible: HashSet::new(),
             layer_targets: Vec::new(),
             layers: HashMap::new(),
+            part_materials: HashMap::new(),
+            aspect_materials: HashMap::new(),
+            rep_owner: HashMap::new(),
+            walk_owner: None,
             unreadable: HashMap::new(),
             once: HashSet::new(),
             shown: HashMap::new(),
@@ -967,6 +1000,47 @@ impl Reader {
     }
 
     /// Representations of a product (its own shape representations and those linked to them).
+    /// The physical materials the file states ([`solidcore_step::material::read`]): each part's,
+    /// by its product definition, and each shape aspect's, by its part and item. A body takes its
+    /// part's material where the walk reads it ([`Batch::owner`]), so a solid two parts share
+    /// comes in with each part's own, and a solid a mapped item places with the part that maps
+    /// it.
+    fn read_materials(&mut self) {
+        use solidcore_step::material::{Target, read};
+        let stated = read(&self.ex);
+        if stated.is_empty() {
+            return;
+        }
+        for s in stated {
+            let material = FileMaterial { name: s.name, density: s.density };
+            match s.target {
+                Target::Definition(pd) => {
+                    self.part_materials.entry(pd).or_insert(material);
+                }
+                Target::Items { definition: Some(pd), items } => {
+                    for item in items {
+                        self.aspect_materials.entry((pd, item)).or_insert_with(|| material.clone());
+                    }
+                }
+                Target::Items { definition: None, .. } => {}
+            }
+        }
+        let mut owned: Vec<(u64, Vec<u64>)> = self.pd_reps.iter().map(|(pd, reps)| (*pd, reps.clone())).collect();
+        owned.sort();
+        for (pd, reps) in owned {
+            for r in self.rep_closure(&reps) {
+                self.rep_owner.entry(r).or_insert(pd);
+            }
+        }
+    }
+
+    /// The material the file states for planned solid `item` of `batch`: its part's shape
+    /// aspect's, else its part's.
+    fn material_of(&self, item: u64, batch: &Batch) -> Option<FileMaterial> {
+        let pd = batch.owner?;
+        self.aspect_materials.get(&(pd, item)).or_else(|| self.part_materials.get(&pd)).cloned()
+    }
+
     fn rep_closure(&self, roots: &[u64]) -> Vec<u64> {
         let mut seen: Vec<u64> = Vec::new();
         let mut stack: Vec<u64> = roots.to_vec();
@@ -1144,7 +1218,13 @@ impl Reader {
                         }
                     }
                     let id = self.batches.len();
-                    self.batches.push(Batch { m: *m, path: path.to_vec(), product: product.to_string(), instance: instance.map(str::to_string) });
+                    self.batches.push(Batch {
+                        m: *m,
+                        path: path.to_vec(),
+                        product: product.to_string(),
+                        instance: instance.map(str::to_string),
+                        owner: self.walk_owner,
+                    });
                     for item in batch {
                         self.used_items.insert(item);
                         if self.node_items.contains(&item) {
@@ -1178,6 +1258,12 @@ impl Reader {
                                 if let Some(o) = self.opacity.get(&item).copied() {
                                     self.opacity.entry(piece).or_insert(o);
                                 }
+                                // A shape aspect's material for the model is its pieces' too.
+                                if let Some(pd) = self.walk_owner
+                                    && let Some(m) = self.aspect_materials.get(&(pd, item)).cloned()
+                                {
+                                    self.aspect_materials.entry((pd, piece)).or_insert(m);
+                                }
                             }
                             out.push(self.plan.len());
                             self.plan.push(Planned { item: piece, units: u, batch: id });
@@ -1189,9 +1275,15 @@ impl Reader {
                     let Some(map) = self.mapped_item(item) else { continue };
                     match self.mapped_placement(&map, u, m) {
                         Ok(mm) => {
+                            // Another part's own shape, mapped here, is read as that part's.
+                            let outer = self.walk_owner;
+                            if let Some(&pd) = self.rep_owner.get(&map.rep) {
+                                self.walk_owner = Some(pd);
+                            }
                             for r in self.rep_closure(&[map.rep]) {
                                 self.rep_bodies(r, &mm, path, product, instance, out, depth + 1);
                             }
+                            self.walk_owner = outer;
                         }
                         Err(e) => self.warn(format!("mapped item #{item}: {e}")),
                     }
@@ -1295,6 +1387,7 @@ impl Reader {
             let Some(e) = ex.get(item) else { continue };
             let Some(batch) = self.plan.get(i).and_then(|p| self.batches.get(p.batch)) else { continue };
             let (m, path, product, instance) = (batch.m, batch.path.clone(), batch.product.clone(), batch.instance.clone());
+            let material = self.material_of(item, batch);
             match made {
                 Ok(parallel::Made { body, missing, part, read }) => {
                     // What the read of the item found, reported once.
@@ -1401,6 +1494,7 @@ impl Reader {
                         refused: part.refused.clone(),
                         hidden: self.invisible.contains(&item),
                         layer: self.layers.get(&item).cloned(),
+                        material,
                     });
                 }
                 Err(parallel::Failure { read, msg }) => {
@@ -1648,9 +1742,11 @@ impl Reader {
         let mut bodies = Vec::new();
         self.node_items.clear();
         self.node_placed.clear();
+        self.walk_owner = Some(pd);
         for r in &reps {
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }
+        self.walk_owner = None;
         let children = self.children.get(&pd).cloned().unwrap_or_default();
         if !self.stated.is_empty() {
             self.read_parts.push((pd, !children.is_empty(), world, bodies.clone()));
@@ -2007,6 +2103,7 @@ impl StepReading {
         if body_index.is_none() {
             rd.stated = solidcore_step::validation::read(&ex);
         }
+        rd.read_materials();
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
@@ -2034,6 +2131,7 @@ impl StepReading {
             let mut bodies = Vec::new();
             rd.node_items = rd.used_items.clone();
             rd.visits = 0;
+            rd.walk_owner = None;
             for r in loose {
                 rd.rep_bodies(r, &identity, &[], "Import", None, &mut bodies, 0);
             }
