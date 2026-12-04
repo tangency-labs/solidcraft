@@ -300,12 +300,18 @@ fn spline_axis_in(s: &BSurface, eval: &SurfaceEval, dir: usize) -> R<Option<Axis
         _ => None,
     };
     let Some(line) = line else { return Ok(None) };
-    // The entire boundary must stay within reach of its point at the seam.
+    let at = |s: f64, o: f64| if dir == 0 { [s, o] } else { [o, s] };
     let pole = |o: f64| -> R<Option<Vec3>> {
-        let uv = if dir == 0 { [s0, o] } else { [o, s0] };
+        let uv = at(s0, o);
         let Some(p) = eval.point(uv) else { return Ok(None) };
         let reach = 1e-9 * (1.0 + p.len());
-        let within = eval.iso_within(uv, dir, (s0, s1), p, reach).map_err(|why| format!("spline pole at {uv:?}: {why}"))?;
+        let certified = eval.iso_reach(uv, dir, (s0, s1), p, reach).map_err(|why| format!("spline pole at {uv:?}: {why}"))?;
+        // A hull can extend beyond the rim. Keep the existing STEP classification
+        // where the enclosure leaves the decision open.
+        let within = certified.unwrap_or_else(|| {
+            (1..8).filter_map(|k| eval.point(at(s0 + (s1 - s0) * k as f64 / 8.0, o))).map(|q| q.dist(p)).fold(0.0, f64::max)
+                <= reach
+        });
         Ok(within.then_some(p))
     };
     Ok(Some(Axis {

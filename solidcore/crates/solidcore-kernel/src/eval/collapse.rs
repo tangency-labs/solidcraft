@@ -62,7 +62,9 @@ use super::spline::{
 };
 use super::vec::VecExt;
 use super::{Curve2, EvalError};
+use crate::blend::fillet_section::interval::Ivl;
 use crate::math::Vec3;
+use crate::nurbs::crv_deviation::norm_up;
 use crate::nurbs::math::{gamma, UNIT};
 
 /// The directions a surface is collapsed along at a point.
@@ -693,6 +695,20 @@ pub fn iso_within(
     centre: Vec3,
     reach: f64,
 ) -> Result<bool, EvalError> {
+    Ok(iso_reach(s, uv, d, range, centre, reach)? == Some(true))
+}
+
+/// Like [`iso_within`], but distinguishes an unresolved enclosure (`None`) from a
+/// certified excursion (`Some(false)`). The latter needs an actual point outside
+/// the ball, available at the vertices of a clamped, piecewise linear boundary.
+pub(crate) fn iso_reach(
+    s: &EvalSurface,
+    uv: [f64; 2],
+    d: usize,
+    range: (f64, f64),
+    centre: Vec3,
+    reach: f64,
+) -> Result<Option<bool>, EvalError> {
     check(uv, reach)?;
     if d > 1 {
         return Err(past(d));
@@ -702,7 +718,11 @@ pub fn iso_within(
         return Err(malformed("an iso-line piece or centre that is not finite"));
     }
     // Whether a point, `e` from where it is computed, is certified within the reach.
-    let inside = |p: Vec3, e: f64| p.dist(centre) * (1.0 + gamma(6)) + e <= reach;
+    let inside = |p: Vec3, e: f64| {
+        let delta = p - centre;
+        norm_up(delta.x, delta.y, delta.z)
+            .is_some_and(|d| Ivl::from(d).add_ulp(Ivl::from(e)).hi <= reach)
+    };
     match s {
         EvalSurface::Plane { origin, du, dv } => {
             let at = |t: f64| {
@@ -712,7 +732,7 @@ pub fn iso_within(
             let (p, q) = (at(a), at(b));
             // A plane's point is a few products and sums, within γ₆ of its size.
             let e = |p: Vec3| gamma(6) * (p.len() + centre.len());
-            Ok(inside(p, e(p)) && inside(q, e(q)))
+            Ok((inside(p, e(p)) && inside(q, e(q))).then_some(true))
         }
         EvalSurface::Nurbs(n) => {
             let q = s.wrap(uv);
@@ -741,6 +761,9 @@ pub fn iso_within(
             let (Some(&lo), Some(&hi)) = (kd.get(pd), kd.get(nd)) else {
                 return Err(malformed("knots that do not fit"));
             };
+            if lo >= hi {
+                return Err(malformed("knots with an empty active range"));
+            }
             if !(lo <= a && b <= hi) {
                 return Err(refused("an iso-line piece off the knot range"));
             }
@@ -753,42 +776,28 @@ pub fn iso_within(
             };
             // A whole clamped boundary is the original control row. No de Boor blends or
             // knot insertions took place, so there is no rounding from a different weight.
-            let t = Some(&t0);
-            let boundary = if ko.first() == t
-                && ko.get(po) == t
-                && po
-                    .checked_add(1)
-                    .and_then(|i| ko.get(i))
-                    .is_some_and(|&k| k > t0)
-            {
-                Some(0)
-            } else if ko.last() == t
-                && ko.get(no) == t
-                && no
-                    .checked_sub(1)
-                    .and_then(|i| ko.get(i))
-                    .is_some_and(|&k| k < t0)
-            {
-                no.checked_sub(1)
-            } else {
-                None
-            };
-            if let Some(boundary) =
-                boundary.filter(|_| a == lo && b == hi && n.nl_surface().is_some())
+            if let Some(boundary) = clamped_end(ko, po, no, t0)
+                .filter(|_| a == lo && b == hi && n.nl_surface().is_some())
             {
                 // The original row is a boundary only for finite, ordered knots. Check
                 // them here because this path skips de Boor evaluation and knot insertion.
                 if !(finite_nondecreasing_knots(kd) && finite_nondecreasing_knots(ko)) {
                     return Err(malformed("knots that are non-finite or decreasing"));
                 }
-                for j in 0..nd {
-                    let h = net(j, boundary)
-                        .ok_or_else(|| malformed("a net that does not fit its knots"))?;
-                    if !control_inside(h)? {
-                        return Ok(false);
-                    }
+                if clamped_end(kd, pd, nd, lo).is_some() && clamped_end(kd, pd, nd, hi).is_some() {
+                    // For a degree-one row with positive spans, every control is also a
+                    // point on the curve. Only those points can prove an excursion here.
+                    let vertices = pd == 1
+                        && kd.get(pd..=nd).is_some_and(|active| {
+                            active.iter().zip(active.iter().skip(1)).all(|(a, b)| a < b)
+                        });
+                    return clamped_row_reach(
+                        (0..nd).map(|j| net(j, boundary)),
+                        vertices,
+                        centre,
+                        reach,
+                    );
                 }
-                return Ok(true);
             }
             // The iso-line's control points: each column's point at t0, de Boor along o.
             let plan = DeBoorPlan::new(po, ko, no, t0).map_err(|e| off_message(e, uv))?;
@@ -826,15 +835,81 @@ pub fn iso_within(
                     ew: ew + g * sw,
                 };
                 if !control_inside(r)? {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
-            Ok(true)
+            Ok(Some(true))
         }
         EvalSurface::Revolved { .. } => Err(refused(
             "an iso-line piece of a revolution within reach of a point",
         )),
     }
+}
+
+/// Index of the end control where the active endpoint has full knot multiplicity
+/// and borders a positive span.
+fn clamped_end(knots: &[f64], degree: usize, count: usize, t: f64) -> Option<usize> {
+    let at = Some(&t);
+    if knots.first() == at
+        && knots.get(degree) == at
+        && degree
+            .checked_add(1)
+            .and_then(|i| knots.get(i))
+            .is_some_and(|&k| k > t)
+    {
+        Some(0)
+    } else {
+        let last = count.checked_sub(1)?;
+        (knots.last() == at && knots.get(count) == at && knots.get(last).is_some_and(|&k| k < t))
+            .then_some(last)
+    }
+}
+
+/// Enclose the original control row without de Boor or knot-insertion error.
+/// Homogeneous division and subtraction are rounded outwards, including underflow.
+fn clamped_row_reach(
+    row: impl Iterator<Item = Option<Hom>>,
+    vertices: bool,
+    centre: Vec3,
+    reach: f64,
+) -> Result<Option<bool>, EvalError> {
+    let [cx, cy, cz] = [centre.x, centre.y, centre.z].map(Ivl::from);
+    let r = Ivl::from(reach);
+    let reach_sq = r.mul_ulp(r);
+    let mut inside = true;
+    let mut outside = false;
+    for h in row {
+        let [x, y, z, w] = h
+            .ok_or_else(|| malformed("a net that does not fit its knots"))?
+            .h;
+        if ![x, y, z, w].into_iter().all(f64::is_finite) {
+            return Err(refused("a control point is not finite"));
+        }
+        if w <= 0.0 {
+            return Ok(None);
+        }
+        let weight = Ivl::from(w);
+        let delta = [
+            Ivl::from(x).div_ulp(weight).sub_ulp(cx),
+            Ivl::from(y).div_ulp(weight).sub_ulp(cy),
+            Ivl::from(z).div_ulp(weight).sub_ulp(cz),
+        ];
+        let [x, y, z] = delta.map(Ivl::mag);
+        let within = norm_up(x, y, z).is_some_and(|d| d <= reach);
+        inside &= within;
+        if vertices && !within {
+            let [xx, yy, zz] = delta.map(|d| {
+                let m = Ivl::from(d.mig());
+                m.mul_ulp(m)
+            });
+            outside |= xx.add_ulp(yy).add_ulp(zz).lo > reach_sq.hi;
+        }
+    }
+    Ok(if inside {
+        Some(true)
+    } else {
+        outside.then_some(false)
+    })
 }
 
 /// [`collapsed_on`] after its checks; `d` is 0 or 1.
