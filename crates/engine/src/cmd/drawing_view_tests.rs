@@ -5287,8 +5287,8 @@ fn a_section_line_drawn_on_the_sheet_is_the_same_cut() {
     let ViewKind::Section { line, .. } = saved(&s, id).kind else { panic!("not a section") };
     let want = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(110.0, 10.0)], ArrowSide::Right).unwrap();
     assert_eq!(line.points().len(), 2);
-    for (got, want) in line.points().iter().zip(want.points()) {
-        assert!((*got - *want).len() < 1e-9, "{:?} for {:?}", line.points(), want.points());
+    for (got, at) in line.points().iter().zip(want.points()) {
+        assert!((*got - *at).len() < 1e-9, "{:?} for {:?}", line.points(), want.points());
     }
     let model = json!({"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"});
     let far = json!({"kind": "full", "points": [[0.0, 0.0], [1e12, 0.0]], "arrows": "right"});
@@ -5520,7 +5520,7 @@ fn a_cut_moved_onto_a_face_through_a_corner_or_off_the_part_is_kept() {
     edit_view(&mut s, cut, json!({"line": cutting("full", json!([[-10.0, -10.0], [10.0, 10.0]]), "right")}));
     assert_eq!(state(&mut s)["status"], json!("drawn"));
     edit_view(&mut s, cut, json!({"line": cutting("full", json!([[110.0, -10.0], [110.0, 30.0]]), "right")}));
-    let view = s.drawing("test").unwrap().resolve_view(cut).unwrap();
+    let view = crate::drawing_view::drawn_view(&s, s.drawing("test").unwrap(), cut).unwrap();
     assert_eq!(crate::drawing_view::measured(&crate::drawing_view::shown(&s), &view).err(), Some(Unmeasured::CutAway));
     assert_eq!(inspect_view(&mut s, cut)["extents"]["provenance"], json!("cut_away"));
 }

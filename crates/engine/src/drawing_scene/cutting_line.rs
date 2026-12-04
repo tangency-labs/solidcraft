@@ -8,6 +8,7 @@ use solidcraft_doc::drawing::cutting_line::ArrowSide;
 use solidcraft_geom::paper::annotate::Leader;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{Group, Item};
+use solidcraft_geom::prelude::*;
 
 use crate::drawing_dimension_paper::ARROW;
 
