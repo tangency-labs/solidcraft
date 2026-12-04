@@ -402,7 +402,7 @@ fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[usize]) {
 }
 
 /// A pen tap at `p`, while the Line tool's chain has drawn a segment, ends the chain when nothing
-/// snaps under the pen: no sketch point, crossing, midpoint or model vertex. The grid and
+/// snaps under the pen: no sketch point, crossing, midpoint or model snap point. The grid and
 /// horizontal or vertical alignment don't count, so a tap off the drawing ends it, and a tap on a
 /// point still draws to it, so an outline can close.
 pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
@@ -410,6 +410,7 @@ pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         && is_pen_release(app.pen_release, p)
         && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && !t.pts.is_empty() && t.chain.drawn())
         && crate::viewport::sketch_point_at(app, proj, p).is_some_and(|(_, snapped)| snapped.is_none())
+        && !crate::viewport::pick_for_tool(app, proj, p).iter().any(|hit| matches!(hit, Hit::Vertex { .. }))
 }
 
 /// A finger double-tap at `p`: on a planar face of a body, select the face and start a sketch on
