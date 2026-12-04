@@ -5529,9 +5529,7 @@ mod tests {
             .map(|g| {
                 let c = g.segs.len() - if g.segs.len() % 2 == 0 { 6 } else { 5 };
                 (0..g.segs.len())
-                    .map(|i| {
-                        (i > 0 && i < c) || i == c + 1 || i == g.segs.len() - 1
-                    })
+                    .map(|i| (i > 0 && i < c) || i == c + 1 || i == g.segs.len() - 1)
                     .collect()
             })
             .collect();
