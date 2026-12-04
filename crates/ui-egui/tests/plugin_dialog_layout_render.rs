@@ -101,24 +101,38 @@ fn shot(plugins: &std::path::Path, name: &str, layout: bool, values: Value, fold
     assert!(drawn, "{name}: the heading and the help link are drawn");
 }
 
+fn plugins_root() -> std::path::PathBuf {
+    // Only these tests' plugins: never the plugins installed for the person running the tests.
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("solidcraft-plugin-dialog-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        solidcraft_engine::plugin::configure_process_plugins(Some(dir.clone()), false).unwrap();
+        dir
+    })
+    .clone()
+}
+
+/// Both tests mutate process-wide theme and scenario handle registries.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn plugin_dialog_layout_renders_headings_folds_units_and_help() {
-    // Only this test's plugin: never the plugins installed for the person running the tests.
-    let plugins = std::env::temp_dir().join(format!("solidcraft-plugin-dialog-layout-{}", std::process::id()));
-    std::fs::create_dir_all(&plugins).unwrap();
-    solidcraft_engine::plugin::configure_process_plugins(Some(plugins.clone()), false).unwrap();
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let plugins = plugins_root();
     let previous = solidcraft_theme::is_dark();
     solidcraft_theme::set_dark(false);
     shot(&plugins, "before", false, json!({}), None);
     shot(&plugins, "after-mm", true, json!({}), None);
     shot(&plugins, "after-in-joinery-folded", true, json!({"units":"in"}), Some("Joinery"));
-    let _ = std::fs::remove_dir_all(&plugins);
+    let _ = std::fs::remove_dir_all(plugins.join("layoutdemo"));
     solidcraft_theme::set_dark(previous);
 }
 
 #[test]
 fn plugin_dialog_presets_render_at_desktop_and_narrow_widths() {
-    let plugins = std::env::temp_dir().join(format!("solidcraft-plugin-dialog-presets-{}", std::process::id()));
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let plugins = plugins_root();
     let folder = plugins.join("presetdemo");
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).unwrap();
@@ -139,7 +153,6 @@ fn plugin_dialog_presets_render_at_desktop_and_narrow_widths() {
     let wat = include_str!("../src/plugin_menu_fixture.wat").replace("PLUGIN_PACKAGE", package).replace("PLUGIN_VERSION", version);
     std::fs::write(folder.join("plugin.json"), manifest).unwrap();
     std::fs::write(folder.join("plugin.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
-    solidcraft_engine::plugin::configure_process_plugins(Some(plugins.clone()), false).unwrap();
 
     let previous = solidcraft_theme::is_dark();
     let evidence_dir = std::env::var_os("SOLIDCRAFT_PRESETS_EVIDENCE").map(std::path::PathBuf::from);
@@ -181,6 +194,6 @@ fn plugin_dialog_presets_render_at_desktop_and_narrow_widths() {
             image.save(dir.join(format!("{name}.png"))).unwrap();
         }
     }
-    let _ = std::fs::remove_dir_all(&plugins);
+    let _ = std::fs::remove_dir_all(&folder);
     solidcraft_theme::set_dark(previous);
 }
