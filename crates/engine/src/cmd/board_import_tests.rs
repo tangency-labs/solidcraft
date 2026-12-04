@@ -540,3 +540,14 @@ fn an_outline_drawn_in_tiny_steps_is_read_as_its_arcs() {
     let _ = build(&mut s, &outline, &Drills::default(), 1.6, Origin::File);
     near(volume(&mut s), (w * h - (4.0 - PI) * r * r) * 1.6);
 }
+
+#[test]
+fn a_kicad_board_says_to_open_it_instead() {
+    let mut s = Session::default();
+    for (command, params) in
+        [("file.insert_gerber", json!({"set": "boards/amp.kicad_pcb"})), ("file.gerber_files", json!({"path": "boards/AMP.KICAD_PCB"}))]
+    {
+        let refused = s.execute(command, &params).unwrap_err().to_string();
+        assert!(refused.contains("File → Open"), "{command}: {refused}");
+    }
+}
