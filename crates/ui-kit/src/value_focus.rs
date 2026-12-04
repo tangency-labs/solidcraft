@@ -68,6 +68,17 @@ pub(crate) fn add_number<'a>(
                 None => parse(text),
             }
         });
+    // The wheel steps a field being edited as the arrow keys do (`DragValue` takes those itself).
+    if let Some(host) = crate::expressions(ui.ctx()) {
+        let hovered = ui.ctx().read_response(id).is_some_and(|last| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| last.rect.contains(p)));
+        let notches = host.wheel_steps(ui, id, hovered).clamp(-100, 100);
+        let key = if notches > 0 { egui::Key::ArrowUp } else { egui::Key::ArrowDown };
+        ui.ctx().input_mut(|i| {
+            for _ in 0..notches.unsigned_abs() {
+                i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            }
+        });
+    }
     let response = ui.add(drag);
     note_value_focus(ui.ctx(), &response);
     let (pass, focus) = (ui.ctx().cumulative_pass_nr(), ui.memory(|memory| memory.has_focus(id)));

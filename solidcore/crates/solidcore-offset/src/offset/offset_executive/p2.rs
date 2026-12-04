@@ -324,12 +324,13 @@ fn refuse_singular_or_folding_offset(
     };
     match regularity {
         Regularity::Regular => Ok(()),
-        Regularity::Folds { largest } => Err(Failure::new(
+        Regularity::Folds { largest, at } => Err(Failure::new(
             operation,
             OffsetFailure::Folds {
                 face,
                 distance,
                 largest,
+                at,
             },
         )
         .into_error()),
@@ -2160,10 +2161,10 @@ impl OffsetExecutive {
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
             // loop gaps the offset leaves (a local operation's step walls' ends, a solid
             // offset's vertex where two consecutive edges' offsets run parallel), then split
-            // the edges that run past a step wall's corner (after WR-531's caps below, in the
-            // fork's order)
+            // the edges that run past a step wall's corner or a gap segment's end (after
+            // WR-531's caps below, in the fork's order)
             self.reconstruct_periodic_boundaries(kernel, original, notifications)?;
-            self.close_loop_gaps(kernel, original, notifications)?;
+            let gap_ends = self.close_loop_gaps(kernel, original, notifications)?;
 
             // Not upstream (WR-531; the fork's tangency-labs/smlib@d5dadaa): a vertex where
             // one face closes on itself to a point (a cone's apex, the tip of a drilled hole:
@@ -2220,7 +2221,7 @@ impl OffsetExecutive {
             }
 
             if self.operation() == OffsetOperation::LocalOperation {
-                self.split_edges_at_step_corners(kernel, notifications)?;
+                self.split_edges_at_step_corners(kernel, &gap_ends, notifications)?;
             }
 
             // Not upstream (WR-341, tangency-labs/solidcore#977): the excess faces are found

@@ -2,7 +2,13 @@
 //! the view first; both the radius and overshoot given here are paper millimetres. Styling,
 //! reference resolution and gaps against other annotations belong to the scene builder.
 
-use cad_values::{Seg2, Vec2};
+use std::cell::Cell;
+
+use cad_values::{Seg2, Vec2, Vec3};
+use solidcraft_geom::{Aabb3, Bvh};
+use solidcraft_math::prelude::*;
+
+use crate::paper_gaps;
 use solidcraft_geom::paper::{MAX_COORDINATE_MM, MAX_SIDE_MM};
 
 /// A centre mark that cannot be represented on the paper scene.
@@ -61,7 +67,7 @@ pub struct GapObstacles {
 /// Split a straight centre stroke around dimension crossings and measured text boxes.
 /// Returned start distances let the caller advance the dash phase without restarting it.
 pub fn gaps(a: Vec2, b: Vec2, obstacles: &GapObstacles, margin: f64) -> Result<Vec<(Seg2, f64)>, Invalid> {
-    if obstacles.lines.len().saturating_add(obstacles.boxes.len()) > 100_000 {
+    if obstacles.lines.len().saturating_add(obstacles.boxes.len()) > paper_gaps::MAX_OBSTACLES {
         return Err(Invalid("too many dimension obstacles for centre annotation gaps"));
     }
     let lines = obstacles.lines.iter().map(|(p, q)| ([p.x, p.y], [q.x, q.y])).collect::<Vec<_>>();
@@ -70,5 +76,104 @@ pub fn gaps(a: Vec2, b: Vec2, obstacles: &GapObstacles, margin: f64) -> Result<V
         .map(|pieces| {
             pieces.into_iter().map(|p| (Seg2::Line { a: Vec2::new(p.start[0], p.start[1]), b: Vec2::new(p.end[0], p.end[1]) }, p.distance)).collect()
         })
-        .map_err(|_| Invalid("invalid or excessive dimension gap geometry"))
+        .map_err(|_| INVALID_GAP)
+}
+
+const INVALID_GAP: Invalid = Invalid("invalid or excessive dimension gap geometry");
+const GAP_WORK_LIMIT: Invalid = Invalid("centre annotation gap work exceeds the sheet limit");
+const MAX_GAP_WORK: usize = 1_000_000;
+
+/// The sheet's dimension obstacles indexed once for all its centre strokes.
+pub struct GapCutter<'a> {
+    obstacles: &'a GapObstacles,
+    index: Result<(Bvh, Vec<Aabb3>), Invalid>,
+    margin: f64,
+    remaining: usize,
+}
+
+impl<'a> GapCutter<'a> {
+    /// Prepare the paper bounds. Malformed obstacles are refused even if they lie far from a stroke.
+    pub fn new(obstacles: &'a GapObstacles, margin: f64) -> Self {
+        Self { obstacles, index: obstacle_index(obstacles, margin), margin, remaining: MAX_GAP_WORK }
+    }
+
+    /// Cut one stroke using only the obstacles that can reach it. Charge each candidate
+    /// obstacle tested at a leaf against the sheet's budget.
+    pub fn cut(&mut self, a: Vec2, b: Vec2) -> Result<Vec<(Seg2, f64)>, Invalid> {
+        let (tree, bounds) = self.index.as_ref().map_err(Clone::clone)?;
+        if bounds.is_empty() {
+            return gaps(a, b, self.obstacles, self.margin);
+        }
+        let stroke = paper_bounds([a, b]);
+        let remaining = Cell::new(Some(self.remaining));
+        let spend = || {
+            let left = remaining.get().and_then(|left| left.checked_sub(1));
+            remaining.set(left);
+            left.is_some()
+        };
+        let mut nearby = Vec::new();
+        tree.visit(
+            |node| remaining.get().is_some() && node.meets(&stroke),
+            |id| {
+                let id = id as usize;
+                if spend() && bounds.get(id).is_some_and(|obstacle| obstacle.meets(&stroke)) {
+                    nearby.push(id);
+                }
+            },
+        );
+        self.remaining = remaining.get().unwrap_or(0);
+        if remaining.get().is_none() {
+            return Err(GAP_WORK_LIMIT);
+        }
+        nearby.sort_unstable();
+        let mut obstacles = GapObstacles::default();
+        for id in nearby {
+            if let Some(&line) = self.obstacles.lines.get(id) {
+                obstacles.lines.push(line);
+            } else if let Some(&corners) = self.obstacles.boxes.get(id - self.obstacles.lines.len()) {
+                obstacles.boxes.push(corners);
+            }
+        }
+        gaps(a, b, &obstacles, self.margin)
+    }
+}
+
+fn paper_bounds(points: impl IntoIterator<Item = Vec2>) -> Aabb3 {
+    points.into_iter().map(|point| Vec3::new(point.x, point.y, 0.0)).collect()
+}
+
+fn obstacle_index(obstacles: &GapObstacles, margin: f64) -> Result<(Bvh, Vec<Aabb3>), Invalid> {
+    let count = obstacles.lines.len().saturating_add(obstacles.boxes.len());
+    if count > paper_gaps::MAX_OBSTACLES {
+        return Err(Invalid("too many dimension obstacles for centre annotation gaps"));
+    }
+    if !(0.0..=paper_gaps::MAX_MARGIN).contains(&margin) {
+        return Err(INVALID_GAP);
+    }
+    // Keep the broad phase conservative around the narrow phase's near-collinear tests.
+    const PAD: f64 = 1e-7;
+    let mut bounds = Vec::new();
+    bounds.try_reserve_exact(count).map_err(|_| INVALID_GAP)?;
+    for &(p, q) in &obstacles.lines {
+        paper_gaps::line_edge(p.into(), q.into()).map_err(|_| INVALID_GAP)?;
+        bounds.push(paper_bounds([p, q]).inflated(margin + PAD));
+    }
+    for &corners in &obstacles.boxes {
+        let (_, edges, _) = paper_gaps::box_edges(corners.map(Into::into)).map_err(|_| INVALID_GAP)?;
+        let [a, b, c, d] = edges;
+        // Text is rectangular. More generally, if each corner's sine is at least 1/2,
+        // its interior angle is at least 30 degrees and the offset corner moves less
+        // than four margins. An acute corner can reach farther, so keep that box for
+        // every permitted stroke and let the exact half-plane cuts decide.
+        let bounded =
+            [(a, b), (b, c), (c, d), (d, a)].into_iter().all(|(first, second)| first.cross(second).abs() >= 0.5 * first.length() * second.length());
+        let limit = paper_gaps::LIMIT;
+        bounds.push(if bounded {
+            paper_bounds(corners).inflated(4.0 * margin + PAD)
+        } else {
+            paper_bounds([Vec2::new(-limit, -limit), Vec2::new(limit, limit)])
+        });
+    }
+    let tree = Bvh::try_new(&bounds).map_err(|_| INVALID_GAP)?;
+    Ok((tree, bounds))
 }
