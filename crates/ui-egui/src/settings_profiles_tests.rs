@@ -917,6 +917,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "theme_options",
         "timeline_origin_bodies",
         "toast_place",
+        "touch_twist_turns",
         "trackpad_pan",
         "trackpad_twist_rolls",
         "trackpad_twist_turns",
@@ -946,7 +947,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, keyboard_profile (the keyboard profile your keys sit on, #15302).
     // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
     // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
-    assert_eq!(expected.len(), 117);
+    // Touchscreen twist adds one portable Pen & Touch preference.
+    assert_eq!(expected.len(), 118);
     assert_eq!(actual, expected);
 }
 

@@ -8142,6 +8142,21 @@ mod tests {
     }
 
     #[test]
+    fn touch_twist_preference_is_stored_and_reset_on_the_pen_page() {
+        let mut h = crate::scenario::Harness::new();
+        assert!(!h.app.preferences.touch_twist_turns);
+        h.call("ui.prefs", json!({"touch_twist_turns": true}));
+        assert!(h.app.preferences.touch_twist_turns);
+        let saved = serde_json::to_value(&h.app.preferences).unwrap();
+        let restored: Prefs = serde_json::from_value(saved).unwrap();
+        assert!(restored.touch_twist_turns);
+        page_defaults::<PAGE_NAVIGATION>(&mut h.app);
+        assert!(h.app.preferences.touch_twist_turns);
+        page_defaults::<PAGE_PEN>(&mut h.app);
+        assert!(!h.app.preferences.touch_twist_turns);
+    }
+
+    #[test]
     fn pen_card_says_the_desktop_reads_no_pens_until_one_is_heard() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;

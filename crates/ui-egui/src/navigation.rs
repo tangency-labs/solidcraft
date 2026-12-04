@@ -348,6 +348,11 @@ pub(crate) fn twist_radians(input: &egui::InputState) -> f64 {
 /// rolls instead, about the line of sight through that centre: the picture turns the way the
 /// fingers do, whichever way the view looks, and heading and pitch stay.
 pub(crate) fn twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option<Pos2>) {
+    let rolls = app.preferences.trackpad_twist_rolls;
+    twist_turn_styled(app, rect, radians, hover, rolls);
+}
+
+fn twist_turn_styled(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option<Pos2>, rolls: bool) {
     if !radians.is_finite() {
         return;
     }
@@ -364,7 +369,7 @@ pub(crate) fn twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, hover: Op
         }),
     };
     let keep = pivot.map(|p| (p, app.cam.frame_coords(p)));
-    if app.preferences.trackpad_twist_rolls {
+    if rolls {
         // `roll_by` turns the picture clockwise for a positive angle; the twist counts
         // counter-clockwise.
         app.cam.roll_by(-radians);
@@ -1311,6 +1316,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         }
     }
     if touch.active {
+        if app.preferences.touch_twist_turns && touch.rotation != 0.0 {
+            touch_twist_turn(app, rect, touch.rotation, touch.centre);
+            app.viewport.twist_last = Some(now);
+        }
         if touch.delta != egui::Vec2::ZERO || touch.zoom != 1.0 && touch.zoom > 0.0 {
             app.cancel_view_animation();
         }
@@ -2110,6 +2119,8 @@ pub(crate) struct TouchNavigation {
     origin: Option<Pos2>,
     mode: Option<NavMode>,
     multiple: bool,
+    twist: TouchTwist,
+    snap_pending: f64,
 }
 
 #[derive(Default)]
@@ -2118,7 +2129,68 @@ struct TouchMotion {
     mode: Option<NavMode>,
     delta: egui::Vec2,
     zoom: f32,
+    rotation: f64,
     centre: Option<Pos2>,
+}
+
+/// Angular slack before a two-finger gesture starts turning, in radians.
+const TOUCH_TWIST_DEAD_ZONE: f64 = 5.0 * std::f64::consts::PI / 180.0;
+
+#[derive(Default)]
+struct TouchTwist {
+    pending: f64,
+    turning: bool,
+}
+
+impl TouchTwist {
+    fn motion(&mut self, before: [Pos2; 2], after: [Pos2; 2]) -> f64 {
+        let vector = |points: [Pos2; 2]| (f64::from(points[1].x) - f64::from(points[0].x), f64::from(points[1].y) - f64::from(points[0].y));
+        let (ax, ay) = vector(before);
+        let (bx, by) = vector(after);
+        // Nearly coincident contacts do not define a useful angle.
+        if ax.hypot(ay) < 10.0 || bx.hypot(by) < 10.0 {
+            *self = Self::default();
+            return 0.0;
+        }
+        // Screen Y points down; the shared twist path counts counter-clockwise.
+        let delta = (ay * bx - ax * by).atan2(ax * bx + ay * by);
+        if self.turning {
+            return delta;
+        }
+        self.pending += delta;
+        if self.pending.abs() <= TOUCH_TWIST_DEAD_ZONE {
+            return 0.0;
+        }
+        self.turning = true;
+        self.pending - self.pending.signum() * TOUCH_TWIST_DEAD_ZONE
+    }
+}
+
+fn touch_twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, centre: Option<Pos2>) {
+    let flat = app.cam.aligned_standard_view(1e-4).is_some();
+    let radians = if flat {
+        let pending = &mut app.viewport.touch.snap_pending;
+        *pending += radians;
+        let step = std::f64::consts::FRAC_PI_2;
+        // Slack at each step boundary keeps a stationary pinch from flipping between steps.
+        let turn = if pending.abs() > step * 0.5 + TOUCH_TWIST_DEAD_ZONE { (*pending / step).round() * step } else { 0.0 };
+        *pending -= turn;
+        turn
+    } else {
+        app.viewport.touch.snap_pending = 0.0;
+        radians
+    };
+    if radians != 0.0 {
+        app.cancel_view_animation();
+        app.viewport.orbit_free = None;
+        app.viewport.spin = false;
+        // Flat views turn in their own plane, including Front, Left and Bottom.
+        if flat {
+            twist_turn_styled(app, rect, radians, centre, true);
+        } else {
+            twist_turn(app, rect, radians, centre);
+        }
+    }
 }
 
 fn screen_point(point: Pos2) -> [f64; 2] {
@@ -2294,6 +2366,8 @@ impl TouchNavigation {
             // panel or outside the view; returning never applies the distance travelled outside it.
             let stable = before.len() == self.contacts.len() && before.iter().zip(&self.contacts).all(|((d, t, _), (nd, nt, _))| (d, t) == (nd, nt));
             if !ui.is_enabled() || !stable || !self.contacts.iter().all(|(_, _, p)| visible(*p)) || !before.iter().all(|(_, _, p)| visible(*p)) {
+                self.twist = TouchTwist::default();
+                self.snap_pending = 0.0;
                 return out;
             }
             if self.multiple && self.contacts.len() == 1 {
@@ -2340,6 +2414,15 @@ impl TouchNavigation {
                     }
                     out.zoom = zoom;
                 }
+            }
+            if let ([(.., a), (.., b)], [(.., c), (.., d)]) = (before.as_slice(), self.contacts.as_slice()) {
+                out.rotation = self.twist.motion([*a, *b], [*c, *d]);
+                if !self.twist.turning {
+                    self.snap_pending = 0.0;
+                }
+            } else {
+                self.twist = TouchTwist::default();
+                self.snap_pending = 0.0;
             }
             out
         })();
@@ -5360,12 +5443,105 @@ mod tests {
         motion
     }
 
+    #[test]
+    fn touchscreen_twist_is_opt_in_and_does_not_need_trackpad_twist() {
+        use egui::TouchPhase::{Move, Start};
+        for enabled in [false, true] {
+            let ctx = crate::fonts::test_context();
+            let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+            app.preferences.touchscreen_navigation = true;
+            app.preferences.touch_twist_turns = enabled;
+            let mut time = 0.0;
+            touchscreen_frame(&mut app, &ctx, pointer(300.0, 300.0, None), &mut time, true);
+            let before = app.cam;
+            let mut events = pointer(300.0, 300.0, Some(true));
+            events.extend([finger(1, Start, 300.0, 300.0), finger(2, Start, 500.0, 300.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            assert!(app.viewport.touch.owned(), "the contacts belong to the view");
+            let mut events = pointer(400.0, 400.0, None);
+            events.extend([finger(1, Move, 400.0, 400.0), finger(2, Move, 400.0, 200.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            if enabled {
+                assert!((app.cam.yaw - before.yaw - (std::f64::consts::FRAC_PI_2 - super::TOUCH_TWIST_DEAD_ZONE)).abs() < 1e-6);
+            } else {
+                assert_eq!(app.cam, before);
+            }
+        }
+    }
+
+    #[test]
+    fn touchscreen_twist_has_slack_and_keeps_pinch_and_pan() {
+        use egui::TouchPhase::{Move, Start};
+        let ctx = crate::fonts::test_context();
+        let mut touch = super::TouchNavigation::default();
+        let mut time = 0.0;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        touch_motion_frame(&mut touch, &ctx, vec![finger(1, Start, 200.0, 300.0), finger(2, Start, 400.0, 300.0)], &mut time, rect);
+        let pinch = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 190.0, 309.0), finger(2, Move, 430.0, 311.0)], &mut time, rect);
+        assert_eq!(pinch.rotation, 0.0);
+        assert!(pinch.zoom > 1.0);
+        assert_eq!(pinch.delta, egui::vec2(10.0, 10.0));
+        let turn = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 320.0, 470.0), finger(2, Move, 320.0, 170.0)], &mut time, rect);
+        assert!(turn.rotation > 1.4 && turn.rotation < 1.6);
+        assert!(turn.zoom > 1.2);
+        assert_eq!(turn.delta, egui::vec2(10.0, 10.0));
+        let lift = touch_motion_frame(&mut touch, &ctx, vec![finger(2, egui::TouchPhase::End, 320.0, 170.0)], &mut time, rect);
+        assert_eq!(lift.rotation, 0.0);
+        assert!(!touch.twist.turning);
+    }
+
+    #[test]
+    fn touchscreen_twist_wraps_angles_and_ignores_coincident_contacts() {
+        let mut twist = super::TouchTwist { pending: 0.0, turning: true };
+        let p = egui::pos2;
+        let delta = twist.motion([p(300.0, 300.0), p(200.0, 301.0)], [p(300.0, 300.0), p(200.0, 299.0)]);
+        assert!((delta + 0.02).abs() < 0.001);
+        assert_eq!(twist.motion([p(300.0, 300.0); 2], [p(300.0, 300.0), p(200.0, 300.0)]), 0.0);
+        assert!(!twist.turning);
+    }
+
+    #[test]
+    fn touchscreen_twist_snaps_each_axis_view_and_keeps_oblique_turns_continuous() {
+        use solidcraft_viewport::StandardView;
+        let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+        assert!(!app.preferences.touch_twist_turns);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        for view in [StandardView::Top, StandardView::Bottom, StandardView::Front, StandardView::Back, StandardView::Left, StandardView::Right] {
+            app.cam.set_view(view);
+            app.viewport.touch.snap_pending = 0.0;
+            let before = app.cam;
+            super::touch_twist_turn(&mut app, rect, 0.4, None);
+            assert_eq!(app.cam, before);
+            super::touch_twist_turn(&mut app, rect, 0.5, None);
+            let mut expected = before;
+            expected.roll_by(-std::f64::consts::FRAC_PI_2);
+            assert_eq!(app.cam, expected);
+            super::touch_twist_turn(&mut app, rect, 0.1, None);
+            assert_eq!(app.cam, expected);
+        }
+        app.cam.set_view(StandardView::Front);
+        app.viewport.touch.snap_pending = 0.0;
+        let before = app.cam;
+        super::touch_twist_turn(&mut app, rect, 0.8, None);
+        assert_eq!(app.cam, before, "the half-step boundary has angular slack");
+        super::touch_twist_turn(&mut app, rect, 0.1, None);
+        let snapped = app.cam;
+        assert_ne!(snapped, before);
+        super::touch_twist_turn(&mut app, rect, -0.1, None);
+        assert_eq!(app.cam, snapped, "small reversals at the boundary do not unsnap");
+        app.cam = Default::default();
+        let before = app.cam;
+        super::touch_twist_turn(&mut app, rect, 0.2, None);
+        assert!((app.cam.yaw - before.yaw - 0.2).abs() < 1e-9);
+    }
+
     fn assert_unstable_motion(motion: &super::TouchMotion, mode: Option<super::NavMode>, centre: egui::Pos2) {
         assert!(motion.active);
         assert_eq!(motion.mode, mode);
         assert_eq!(motion.centre, Some(centre));
         assert_eq!(motion.delta, egui::Vec2::ZERO);
         assert_eq!(motion.zoom, 1.0);
+        assert_eq!(motion.rotation, 0.0);
     }
 
     /// A palm (Pencil mode: one touch that landed while the pen tip was down) moves nothing:

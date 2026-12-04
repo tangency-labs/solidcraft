@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.touch_twist_turns": "Two-finger twist turns the view",
+    "prefs.touch_twist_turns_tip": "Turn with two fingers while touchscreen navigation or Pencil mode is on. Flat views turn in 90° steps."
+  },
+  "ar": {
+    "prefs.touch_twist_turns": "التواء إصبعين يدير العرض",
+    "prefs.touch_twist_turns_tip": "أدر بإصبعين عند تشغيل التنقل باللمس أو وضع القلم. تدور العروض المسطحة بخطوات 90°."
+  },
+  "de": {
+    "prefs.touch_twist_turns": "Drehen mit zwei Fingern dreht die Ansicht",
+    "prefs.touch_twist_turns_tip": "Mit zwei Fingern drehen, wenn Touchscreen-Navigation oder Stiftmodus aktiv ist. Flache Ansichten drehen sich in 90°-Schritten."
+  },
+  "he": {
+    "prefs.touch_twist_turns": "סיבוב בשתי אצבעות מסובב את התצוגה",
+    "prefs.touch_twist_turns_tip": "סובבו בשתי אצבעות כאשר ניווט במגע או מצב עט פעיל. תצוגות שטוחות מסתובבות בצעדים של 90°."
+  },
+  "ja": {
+    "prefs.touch_twist_turns": "2本指のひねりでビューを回転",
+    "prefs.touch_twist_turns_tip": "タッチスクリーン操作またはペンモードが有効なとき、2本指で回転します。平面ビューは90°刻みで回転します。"
+  },
+  "ko": {
+    "prefs.touch_twist_turns": "두 손가락 비틀기로 뷰 회전",
+    "prefs.touch_twist_turns_tip": "터치스크린 탐색 또는 펜 모드가 켜져 있을 때 두 손가락으로 회전합니다. 평면 뷰는 90°씩 회전합니다."
+  },
+  "vi": {
+    "prefs.touch_twist_turns": "Xoay hai ngón tay để xoay góc nhìn",
+    "prefs.touch_twist_turns_tip": "Xoay bằng hai ngón tay khi bật điều hướng cảm ứng hoặc chế độ bút. Góc nhìn phẳng xoay theo từng bước 90°."
+  },
+  "zh": {
+    "prefs.touch_twist_turns": "双指扭转可旋转视图",
+    "prefs.touch_twist_turns_tip": "启用触摸屏导航或触控笔模式时，用双指旋转。平面视图以90°为步长旋转。"
+  }
+}
