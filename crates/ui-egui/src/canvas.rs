@@ -1160,7 +1160,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 secondary_boxes.push(SecondaryCanvasBox {
                     field: SecondaryCanvasField::PatternSpacing2,
                     ids: (egui::Id::unique("sc_canvas_area_spacing2"), egui::Id::unique("sc_canvas_value_spacing2")),
-                    label: "Spacing 2",
+                    label: "ui.pattern_pitch_2",
                     at: (ts.map_or(bs + vec2(30.0, 82.0), |ts| ts + vec2(14.0, -30.0)), egui::Align2::LEFT_TOP),
                     select_all: *spacing2 != before,
                 });
