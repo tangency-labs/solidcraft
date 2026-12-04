@@ -322,6 +322,13 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::BelowNote { label, text } => {
             *control_rect = Some(kit::below_row_control(ui, label, ui.available_width(), |ui| kit::text(ui, text, kit::Text::Note(id))).rect);
         }
+        Accessory::QuickPicks { label, items, chosen } => {
+            let chips: Vec<kit::PresetChip<'_>> = items
+                .iter()
+                .map(|item| kit::PresetChip { label: item.label, target: item.target, selected: item.selected, enabled: item.enabled })
+                .collect();
+            *chosen = kit::preset_chips(ui, label, &chips);
+        }
 
         // A grouped pick has a single full-width caption and its trailing Remove action.
         Accessory::Removable { label: "", summary, remove, .. } => {

@@ -71,7 +71,7 @@ impl Scope<'_> {
                 }
                 for (key, child) in object.iter_mut() {
                     // Literal values are data, not schemas, even when they hold a "$ref" key.
-                    if !matches!(key.as_str(), "const" | "default" | "enum" | "examples" | "x-solidcraft-defaults") {
+                    if !matches!(key.as_str(), "const" | "default" | "enum" | "examples" | "x-solidcraft-defaults" | "x-solidcraft-presets") {
                         changed |= self.resolve(child, trail, expansions)?;
                     }
                 }

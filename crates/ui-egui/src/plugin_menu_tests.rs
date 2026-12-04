@@ -907,6 +907,80 @@ fn layout_annotations_draw_headings_fold_sections_follow_units_and_link_help() {
 }
 
 #[test]
+fn numeric_preset_chips_pick_values_highlight_current_and_respect_bounds() {
+    let schema = json!({"type":"object","x-solidcraft-field-order":"declared","properties":{
+        "gap":{"type":"number","title":"Finger gap","default":15,"minimum":15,"unit":"mm",
+               "x-solidcraft-presets":[10, 15, 20, 25, 30]},
+        "width":{"type":"number","title":"Width","unit":"mm",
+                 "x-solidcraft-presets":[300, 450, 600, 900]},
+        "door_gap":{"type":"integer","title":"Door gap","default":2,"unit":"mm",
+                    "x-solidcraft-presets":[2, 3, 4]},
+        "show_plinth":{"type":"boolean","title":"Plinth","default":false},
+        "plinth":{"type":"number","title":"Plinth height","default":125,"unit":"mm",
+                  "x-solidcraft-presets":[100, 125, 150, 180],
+                  "x-solidcraft-visible-when":{"field":"show_plinth","eq":true}}
+    }});
+    let fields = form(&schema).expect("numeric preset annotations keep the dialog drawable");
+    assert_eq!(
+        fields.iter().find(|(f, _)| f.key == "gap").unwrap().0.layout.presets,
+        Some(craft_plugin::layout::Presets::Number(vec![10.0, 15.0, 20.0, 25.0, 30.0]))
+    );
+    assert_eq!(
+        fields.iter().find(|(f, _)| f.key == "door_gap").unwrap().0.layout.presets,
+        Some(craft_plugin::layout::Presets::Integer(vec![2, 3, 4]))
+    );
+    assert!(
+        form(&json!({"type":"object","properties":{"name":{"type":"string","x-solidcraft-presets":[10, 20]}}})).is_none(),
+        "presets are rejected on non-numeric fields"
+    );
+
+    let mut h = crate::scenario::Harness::new();
+    let mut command = entry("cabinet", "edit", json!([]));
+    command.input_schema = schema;
+    h.app.plugin_menu.listed = vec![listed("woodwork", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.home.open = false;
+    open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+    h.frames(4);
+
+    // Preset chips sit below their fields; hidden field's presets hide with it.
+    assert!(crate::scenario::handle_at("plugin_dialog:preset:gap:15").is_some());
+    assert!(crate::scenario::handle_at("plugin_dialog:preset:width:600").is_some());
+    assert!(crate::scenario::handle_at("plugin_dialog:preset:door_gap:3").is_some());
+    assert!(crate::scenario::handle_at("plugin_dialog:preset:plinth:150").is_none(), "hidden field hides its presets");
+
+    // Clicking an out-of-range preset (10 when minimum is 15) leaves the field unchanged.
+    h.step(&json!({"click":{"handle":"plugin_dialog:preset:gap:10"}})).unwrap();
+    h.frames(2);
+    let current = |h: &crate::scenario::Harness| params(h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap()).unwrap();
+    assert_eq!(current(&h)["gap"], 15.0);
+
+    // Clicking an in-range preset sets the number value and marks the field edited.
+    h.step(&json!({"click":{"handle":"plugin_dialog:preset:gap:25"}})).unwrap();
+    h.frames(2);
+    assert_eq!(current(&h)["gap"], 25.0);
+    assert!(h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap().iter().find(|(f, _)| f.key == "gap").unwrap().0.edited);
+
+    // Clicking a preset on a default-less (Typed) number field populates its text and produces a number.
+    h.step(&json!({"click":{"handle":"plugin_dialog:preset:width:600"}})).unwrap();
+    h.frames(2);
+    assert_eq!(current(&h)["width"], 600.0);
+
+    // Clicking an integer preset updates the integer value.
+    h.step(&json!({"click":{"handle":"plugin_dialog:preset:door_gap:4"}})).unwrap();
+    h.frames(2);
+    assert_eq!(current(&h)["door_gap"], 4);
+
+    // Typing a custom non-preset value still works alongside the chips.
+    if let Some((_, input)) = h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap().iter_mut().find(|(f, _)| f.key == "gap") {
+        *input = Input::Number(17.5);
+    }
+    h.frames(2);
+    assert_eq!(current(&h)["gap"], 17.5);
+}
+
+#[test]
 fn described_field_labels_and_values_show_the_same_tooltip() {
     for mut property in [
         json!({"type":"number","default":2}),

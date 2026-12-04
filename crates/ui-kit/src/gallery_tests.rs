@@ -1675,6 +1675,17 @@ pub const ELEMENTS: &[Element] = &[
     element!("choice_chip", "dialog:list:gallery", Some("dialog:list:gallery"), |ui, _| {
         choice_chip(ui, "gallery", "Shot 1", true);
     }),
+    element!("preset_chips", "dialog:preset:gallery:15", Some("dialog:preset:gallery:15"), |ui, _| {
+        preset_chips(
+            ui,
+            "Finger gap",
+            &[
+                PresetChip { label: "10", target: "dialog:preset:gallery:10", selected: false, enabled: true },
+                PresetChip { label: "15", target: "dialog:preset:gallery:15", selected: true, enabled: true },
+                PresetChip { label: "20", target: "dialog:preset:gallery:20", selected: false, enabled: true },
+            ],
+        );
+    }),
     element!("inline_text", "dialog:inline:Active", Some("dialog:inline:Active"), |ui, _| {
         text(ui, "Active", Text::Inline);
     }),
@@ -3122,4 +3133,82 @@ fn shortcuts_bare_actions_never_paint_a_background_or_border() {
         assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
             if r.rect == target && (r.fill != egui::Color32::TRANSPARENT || r.stroke.width > 0.0))));
     }
+}
+
+#[test]
+fn preset_chips_align_under_row_wrap_and_report_clicks() {
+    let previous = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        for scale in [1.0_f32, 2.0_f32] {
+            let ctx = super::test_support::context();
+            ctx.set_pixels_per_point(scale);
+            let mut value = 15.0_f64;
+            let labels = ["10", "15", "20", "25", "30"];
+            let targets = ["test:preset:10", "test:preset:15", "test:preset:20", "test:preset:25", "test:preset:30"];
+            let values = [10.0, 15.0, 20.0, 25.0, 30.0];
+            let run = |events: Vec<egui::Event>, width: f32, value: &mut f64| -> Option<usize> {
+                let mut picked = None;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 200.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        scope(ui, |ui| {
+                            ui.set_width(width);
+                            row(ui, "Finger gap", |ui| number_field(ui, value, 0.0..=100.0, 1.0, " mm"));
+                            let chips: Vec<_> = values
+                                .iter()
+                                .zip(labels)
+                                .zip(targets)
+                                .map(|((&v, label), target)| PresetChip { label, target, selected: (*value - v).abs() < 1e-9, enabled: v >= 15.0 })
+                                .collect();
+                            picked = preset_chips(ui, "Finger gap", &chips);
+                        });
+                    },
+                );
+                output.textures_delta.clear();
+                picked
+            };
+            // Measure and verify control-column alignment.
+            for _ in 0..3 {
+                run(Vec::new(), 320.0, &mut value);
+            }
+            let control = solidcraft_ui_registry::rect_of("dialog:control:Finger gap").expect("control rect");
+            let first = solidcraft_ui_registry::rect_of("test:preset:10").expect("first chip");
+            let fourth = solidcraft_ui_registry::rect_of("test:preset:25").expect("fourth chip");
+            assert!((first.left() - control.left()).abs() <= 2.0, "chips align with the control column ({first:?} vs {control:?})");
+            assert!(first.top() >= control.bottom() - 0.5, "chips sit below the numeric row");
+            assert!(fourth.right() <= control.right() + 1.0, "chips stay inside the control column");
+
+            // Clicking an enabled chip returns its index; a disabled chip is inert.
+            let click = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let pos = fourth.center();
+            run(vec![egui::Event::PointerMoved(pos), click(pos, true)], 320.0, &mut value);
+            let clicked = run(vec![egui::Event::PointerMoved(pos), click(pos, false)], 320.0, &mut value);
+            assert_eq!(clicked, Some(3), "clicking chip 25 selects index 3");
+            value = values[3];
+
+            let disabled_pos = first.center();
+            run(vec![egui::Event::PointerMoved(disabled_pos), click(disabled_pos, true)], 320.0, &mut value);
+            let disabled_clicked = run(vec![egui::Event::PointerMoved(disabled_pos), click(disabled_pos, false)], 320.0, &mut value);
+            assert_eq!(disabled_clicked, None, "disabled preset chip ignores clicks");
+
+            // Narrow width wraps chips onto a second line instead of clipping them.
+            for _ in 0..3 {
+                run(Vec::new(), 180.0, &mut value);
+            }
+            let narrow_first = solidcraft_ui_registry::rect_of("test:preset:10").expect("narrow first");
+            let narrow_last = solidcraft_ui_registry::rect_of("test:preset:30").expect("narrow last");
+            assert!(narrow_last.top() > narrow_first.bottom() - 1.0, "chips wrap onto a second line when narrow");
+        }
+    }
+    solidcraft_theme::set_dark(previous);
 }

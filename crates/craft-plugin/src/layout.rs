@@ -3,6 +3,7 @@
 
 use crate::{Result, invalid};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// On a property: a heading drawn above it (an empty string draws a divider line).
 pub const SECTION: &str = "x-solidcraft-section";
@@ -12,9 +13,70 @@ pub const SECTIONS: &str = "x-solidcraft-sections";
 pub const UNIT_FROM: &str = "x-solidcraft-unit-from";
 /// On a property: an `https` page the field's help button opens.
 pub const HELP: &str = "x-solidcraft-help";
+/// On a number or integer property: quick-pick buttons for its usual values.
+pub const PRESETS: &str = "x-solidcraft-presets";
+
+/// Maximum quick-pick presets allowed on one numeric property.
+pub const MAX_PRESETS: usize = 16;
 
 const MAX_TITLE: usize = 80;
 const MAX_URL: usize = 2048;
+
+/// Quick-pick values declared on a `number` or `integer` property via [`PRESETS`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Presets {
+    Number(Vec<f64>),
+    Integer(Vec<i64>),
+}
+
+/// Format a numeric preset value cleanly for a quick-pick chip label (`10.0` → `"10"`, `2.5` → `"2.5"`).
+pub fn format_preset_number(value: f64) -> String {
+    let value = if value == 0.0 { 0.0 } else { value };
+    if value.fract() == 0.0 && value.abs() < 1e15 { format!("{value:.0}") } else { value.to_string() }
+}
+
+/// Read [`PRESETS`] from a property schema, refusing malformed values when present.
+pub fn presets(property: &Value, field: &str) -> Result<Option<Presets>> {
+    let Some(raw) = property.get(PRESETS) else { return Ok(None) };
+    let kind = property.get("type").and_then(Value::as_str);
+    let choice = property.get("enum").is_some() || property.get("oneOf").is_some();
+    if !matches!(kind, Some("number" | "integer")) || choice {
+        return Err(invalid(field, "must be on a number or integer field"));
+    }
+    let Some(items) = raw.as_array() else {
+        return Err(invalid(field, format!("must be a non-empty list of at most {MAX_PRESETS} values")));
+    };
+    if items.is_empty() || items.len() > MAX_PRESETS {
+        return Err(invalid(field, format!("must be a non-empty list of at most {MAX_PRESETS} values")));
+    }
+    if kind == Some("integer") {
+        let mut out = Vec::with_capacity(items.len());
+        let mut seen = BTreeSet::new();
+        for item in items {
+            let Some(n) = item.as_i64() else {
+                return Err(invalid(field, "must contain whole numbers on an integer field"));
+            };
+            if !seen.insert(n) {
+                return Err(invalid(field, "must not repeat values"));
+            }
+            out.push(n);
+        }
+        return Ok(Some(Presets::Integer(out)));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let Some(n) = item.as_f64().filter(|n| n.is_finite()) else {
+            return Err(invalid(field, "must contain finite numbers"));
+        };
+        let normalized = if n == 0.0 { 0.0 } else { n };
+        if !seen.insert(normalized.to_bits()) {
+            return Err(invalid(field, "must not repeat values"));
+        }
+        out.push(normalized);
+    }
+    Ok(Some(Presets::Number(out)))
+}
 
 /// Refuse malformed layout annotations on `schema` (an entry's root input schema) at load.
 pub(crate) fn validate(schema: &Value, field: &str) -> Result<()> {
@@ -46,6 +108,7 @@ pub(crate) fn validate(schema: &Value, field: &str) -> Result<()> {
         {
             return Err(invalid(at(HELP), format!("must be an https:// link of at most {MAX_URL} characters")));
         }
+        presets(property, &at(PRESETS))?;
     }
     Ok(())
 }
