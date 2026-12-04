@@ -2546,7 +2546,21 @@ impl SurfaceSheet {
         // own bend, along the chords taken that it hangs from; where it hangs from several, the
         // gaps between them are cut-outs across that one bend. A piece that still reaches across
         // the line stays.
-        let freed: Vec<bool> = pieces.iter().map(|g| extent(g, n).0 >= s0 + ba - tol).collect();
+        // A piece past the zone's near line that hangs only from the far side of the chords taken
+        // is freed too, with its material beside the zone past the line's end (a leg that runs on
+        // past its bend beside a relief notch, #6842): the notch parts it from what stays there,
+        // so it turns with the rest of the piece.
+        let held_below: Vec<bool> = (0..pieces.len()).map(|k| sides.iter().any(|(below, _)| below.contains(&k))).collect();
+        let hung_beyond: Vec<bool> = (0..pieces.len()).map(|k| sides.iter().any(|(_, beyond)| beyond.contains(&k))).collect();
+        let freed: Vec<bool> = pieces
+            .iter()
+            .enumerate()
+            .map(|(k, g)| {
+                let from = extent(g, n).0;
+                from >= s0 + ba - tol
+                    || (from > s0 + tol && hung_beyond.get(k).copied().unwrap_or(false) && !held_below.get(k).copied().unwrap_or(true))
+            })
+            .collect();
         let mut hangs: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
         let mut split = Vec::new();
         for (c, (_, beyond)) in sides.iter().enumerate() {
@@ -5013,7 +5027,7 @@ fn cross_lines((p, u): (Vec2, Vec2), (q, w): (Vec2, Vec2)) -> Option<Vec2> {
 }
 
 /// Moves a bend's edge end `end` (0 or its length) to `at`, along its anchors.
-fn to_corner(a: &mut Anchor, b: &mut Anchor, bend: &mut Bend, at: f64, end: f64) {
+pub(crate) fn to_corner(a: &mut Anchor, b: &mut Anchor, bend: &mut Bend, at: f64, end: f64) {
     if end == 0.0 {
         a.origin += a.dir * at;
         b.origin += b.dir * at;

@@ -330,7 +330,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 /// moved `distance` along their outward normals. The moved faces are the faces themselves,
 /// moved (Modified).
 pub(crate) fn offset_faces(b: &Body, chosen: &[usize], distance: f64) -> Result<Body> {
-    let at = face_points(b, chosen)?;
+    let at = face_points("offset faces", b, chosen)?;
     let tol = pick_tolerance(b);
     let pts = points(&at);
     let (r, h) = run("offset faces", b, None, |s| s.offset_faces(&pts, tol, distance))?;
@@ -482,7 +482,7 @@ pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pu
     }
     let chosen = faces_under(b, at)?;
     let tol = pick_tolerance(b);
-    let pts = points(&face_points(b, &chosen)?);
+    let pts = points(&face_points("draft", b, &chosen)?);
     let o = neutral.origin;
     let (r, h) = run("draft", b, None, |s| s.draft(&pts, tol, [o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle))?;
     Ok(moved_faces(r, h, b, &chosen))
@@ -512,21 +512,38 @@ fn faces_under(b: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
     Ok(out)
 }
 
-/// One point inside each face `faces` of `b`: the centroid of its largest triangle.
-fn face_points(b: &Body, faces: &[usize]) -> Result<Vec<Vec3>> {
-    let mesh = b.mesh(&crate::MeshTolerance::chord((b.size() * 1e-3).max(1e-3)))?;
+/// A point inside each face `faces` of `b`, on the face itself: SMLib's own
+/// (`SmFace::CalculateAnInternalPoint`), as SMLib takes the face nearest each point (#21721).
+fn face_points(op: &str, b: &Body, faces: &[usize]) -> Result<Vec<Vec3>> {
+    let (sb, order) = smlib_body_ordered(b)?;
+    let inside: Vec<Vec3> =
+        sb.face_points().map_err(|e| failed(op, "a point inside each face", e))?.into_iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+    // The SMLib face of each kernel face; numbered apart from its record, by the face each point lies on.
+    let smlib_face: Vec<Option<usize>> = match &order {
+        Some(o) if o.faces.is_empty() => faces.iter().map(|f| Some(*f)).collect(),
+        Some(o) => faces.iter().map(|f| o.faces.iter().position(|c| c == f)).collect(),
+        None => {
+            let reach = exact_pick_reach(b);
+            let mut found = vec![None; faces.len()];
+            for (i, p) in inside.iter().enumerate() {
+                if found.iter().all(Option::is_some) {
+                    break;
+                }
+                if let Some(g) = b.face_within(*p, reach)? {
+                    for (slot, f) in found.iter_mut().zip(faces) {
+                        if *f == g {
+                            slot.get_or_insert(i);
+                        }
+                    }
+                }
+            }
+            found
+        }
+    };
     faces
         .iter()
-        .map(|f| {
-            mesh.triangles
-                .iter()
-                .zip(&mesh.tri_face)
-                .filter(|(_, t)| **t as usize == *f)
-                .filter_map(|(t, _)| mesh.tri(t))
-                .max_by(|x, y| area(x).total_cmp(&area(y)))
-                .map(|[p, q, s]| (p + q + s) * (1.0 / 3.0))
-                .ok_or_else(|| KernelError::Failed(format!("offset faces: face {f} has no triangles")))
-        })
+        .zip(smlib_face)
+        .map(|(f, i)| i.and_then(|i| inside.get(i).copied()).ok_or_else(|| KernelError::Failed(format!("{op}: face {f} has no point inside it"))))
         .collect()
 }
 

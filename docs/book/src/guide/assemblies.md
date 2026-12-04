@@ -350,7 +350,8 @@ whole drag is one undo step, and Escape puts the part back. A grounded part, or 
 hold fixed, is not moved; a drag on it draws a selection box. While you drag, the part is only
 shown moving (the design, and what depends on where parts are, follow when you let go). With
 contact sets on, each step of the drag changes the design instead, so that the drag stops where
-two parts of a set touch, and Escape leaves the part where it is. The
+two parts of a set touch, and Escape leaves the part where it is. A part that a shown exploded
+view moves does not drag: turn the view off first. The
 release runs `joint.reach` once, which scripts and agents use directly to put a part's point somewhere: `joint.reach {occurrence, point}` moves the joints on
 its chain from where they are to the nearest pose (the arm keeps its elbow up or down, and a
 linkage stays on its branch). `at` picks the part's point (the centre of its bodies by

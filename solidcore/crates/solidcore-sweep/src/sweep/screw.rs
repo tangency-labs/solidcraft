@@ -296,7 +296,7 @@ impl Stations {
 /// How far, in radians of turn, the rational quadratic lift of a span of half-angle
 /// `half` leads or lags the true lift, at most (sampled: the difference is smooth, odd
 /// and nought at the span's middle and ends, about `0.008 h^3`).
-fn lift_error(half: f64) -> f64 {
+pub(crate) fn lift_error(half: f64) -> f64 {
     let mut worst: f64 = 0.0;
     for i in 0..=2048 {
         let s = f64::from(i) / 2048.0;

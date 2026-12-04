@@ -279,6 +279,10 @@ pub struct OffsetExecutive {
     /// surface was offset by along its own NURB normal (the offset distance, negated where
     /// the offset face use is opposite its face), for [`OffsetFailure::Collapses`]'s radius.
     pub(super) collapsed_displacements: Vec<(FaceId, f64)>,
+    /// Not upstream (solidcraft#17130): those of [`Self::collapsed_faces`] that are plane
+    /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
+    /// rails: the edges their neighbours' offsets are mated across.
+    pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
     /// Not upstream (solidcraft#16983): the offset faces with an edge whose offset is
     /// inverted (its neighbours' offsets crossed over it; `TrimmedEdge`), which
     /// `resolve_crossing_loops` resolves when they have one loop.
@@ -386,6 +390,7 @@ impl OffsetExecutive {
             crossing_edgeuses: BTreeSet::new(),
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
+            eliminated_strips: BTreeMap::new(),
             inverted_faces: BTreeSet::new(),
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
@@ -686,6 +691,35 @@ impl OffsetExecutive {
         self.collapsed_faces.contains(&face)
     }
 
+    /// Not upstream: whether original edge use `edgeuse`, on a collapsed face, is one of
+    /// the face's rails, the edges its neighbours' offsets are mated across (the others are
+    /// its ends): a tangent edge of a round, a recorded rail of a plane strip
+    /// ([`Self::eliminated_strips`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and the tangency test.
+    pub(super) fn is_collapsed_rail(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        edgeuse: EdgeuseId,
+    ) -> Result<bool> {
+        if let Some(rails) =
+            eu::face(original, edgeuse)?.and_then(|f| self.eliminated_strips.get(&f))
+        {
+            return Ok(eu::edge(original, edgeuse)?.is_some_and(|e| rails.contains(&e)));
+        }
+        eu2::is_tangent_sector(
+            kernel,
+            original,
+            edgeuse,
+            self.tangency_tol_degrees(),
+            false,
+            true,
+        )
+    }
+
     /// Not upstream (WR-346, `GetEdgeuseAcrossCollapsedFace`): the original edge use
     /// beyond a collapsed face, seen from its edge use `edgeuse`. Across a rail (a
     /// tangent edge of a four-sided round) it is the radial of the opposite rail; across
@@ -714,8 +748,7 @@ impl OffsetExecutive {
             Some(face) if self.is_collapsed_face(face) => {}
             _ => return Ok(None),
         }
-        let tan_tol_deg = self.tangency_tol_degrees();
-        let next = if eu2::is_tangent_sector(kernel, original, edgeuse, tan_tol_deg, false, true)? {
+        let next = if self.is_collapsed_rail(kernel, original, edgeuse)? {
             let loopuse = present(eu::loopuse(original, edgeuse)?, EU_NO_LOOPUSE)?;
             let uses = eu::loopuse_edgeuses(original, loopuse)?;
             if uses.len() == 4 {
@@ -726,9 +759,7 @@ impl OffsetExecutive {
                 // another collapsed round (a seam's split, a corner's mitre) is not one
                 let mut rails = Vec::new();
                 for &u in &uses {
-                    if u == edgeuse
-                        || !eu2::is_tangent_sector(kernel, original, u, tan_tol_deg, false, true)?
-                    {
+                    if u == edgeuse || !self.is_collapsed_rail(kernel, original, u)? {
                         continue;
                     }
                     let beyond = match eu::radial(original, u)? {
@@ -1489,8 +1520,110 @@ impl OffsetExecutive {
                 &mut delete_faces,
             )?;
         }
+        self.inverted_cell_faces(
+            kernel,
+            original,
+            result,
+            &mut original_cache,
+            &mut delete_faces,
+        )?;
         // All candidates are gathered in first-seen order, without duplicates.
         Ok(Some(delete_faces))
+    }
+
+    /// Not upstream (#25013): the faces of the cells the merge keeps on the wrong side of an
+    /// inset, at an edge of more than two faces. Where a face's offset splits (a band
+    /// between two sides whose insets meet again across it), the pieces of the sides past the
+    /// line where they now meet bound a cell outside the inset, a few thousandths of a
+    /// millimetre across: its edges lie about the wall from the
+    /// input, so the distance test above keeps them, and the cell's faces meet the sides'
+    /// faces along that line. A face of the inset has one side at least the wall inside the
+    /// input; one of such a cell has neither: each side is nearer the input's boundary than the
+    /// wall. Each face at an edge of more than two faces is tested so, at a point within it
+    /// (the middle of its edges' middles) a step either side along its normal. (The band's
+    /// piece between them is gone before the merge: `crossing_loops` keeps only the pieces of
+    /// its loop that wind the right way.) Faces of more than two faces' edges only, so an
+    /// offset whose edges each have two faces is as before.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations, the normals and the point solves on `original`.
+    fn inverted_cell_faces(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        result: &mut Brep,
+        original_cache: &mut Option<(BrepCache, OriginalKeys)>,
+        delete_faces: &mut Vec<FaceId>,
+    ) -> Result<()> {
+        if !self.inset {
+            return Ok(());
+        }
+        let mut at_joins: Vec<FaceId> = Vec::new();
+        for e in crate::topology::brep::p1::edges(result, None)? {
+            let faces = edge::faces(result, e, None)?;
+            if faces.len() > 2 {
+                for f in faces {
+                    if !at_joins.contains(&f) {
+                        at_joins.push(f);
+                    }
+                }
+            }
+        }
+        if at_joins.is_empty() {
+            return Ok(());
+        }
+        let wall = self.offset_distance.abs();
+        let tol = result.tolerance().max(original.tolerance());
+        let step = 100.0 * tol;
+        let mut excess: Vec<FaceId> = Vec::new();
+        for f in at_joins {
+            if delete_faces.contains(&f) {
+                continue;
+            }
+            let Some(at) = face_middle(kernel, result, f)? else {
+                continue;
+            };
+            let Some(fu) = result.face(f)?.faceuse else {
+                continue;
+            };
+            let Some(normal) =
+                crate::query::api_queries::face_normal_at_point(kernel, result, f, at, tol, fu)?
+            else {
+                continue;
+            };
+            let mut inside_either = false;
+            for side in [at + normal.value * step, at - normal.value * step] {
+                // as above: the solve runs with the original's editing disabled
+                original.set_editing_enabled(false);
+                let (cache, keys) = &*match &mut *original_cache {
+                    Some(made) => made,
+                    empty => empty.insert(make_original_brep_cache(kernel, original)?),
+                };
+                let solutions = solve_original_brep_point(kernel, original, cache, keys, side)?;
+                original.set_editing_enabled(true);
+                let nearest = solutions
+                    .as_slice()
+                    .iter()
+                    .map(|s| s.start.solution_value.abs())
+                    .fold(f64::INFINITY, f64::min);
+                if nearest >= wall - step / 2.0 {
+                    inside_either = true;
+                }
+            }
+            if !inside_either {
+                excess.push(f);
+            }
+        }
+        if excess.is_empty() {
+            return Ok(());
+        }
+        for f in excess {
+            if !delete_faces.contains(&f) {
+                delete_faces.push(f);
+            }
+        }
+        Ok(())
     }
 
     /// Builds a closing ruled side wall, or succeeds without work for null/ambiguous mappings.
@@ -4138,6 +4271,24 @@ pub(super) fn solve_original_brep_point(
             (result, _) => return result,
         }
     }
+}
+
+/// A point within face `f` of `b`: the middle of its edges' middles, where that lies on
+/// the face's surface within the B-rep's tolerance (a flat face's, or a sliver's); `None`
+/// for a face without edges.
+fn face_middle(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Vec3>> {
+    let mut sum = Vec3::new(0.0, 0.0, 0.0);
+    let mut count = 0.0_f64;
+    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        let primary = present(eu::primary_edgeuse(b, e)?, EDGE_NO_EDGEUSE)?;
+        let point = eu3::normalized_evaluate(k, b, primary, 0.5, false, false, true)?.point;
+        sum += point;
+        count += 1.0;
+    }
+    if count == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(sum * (1.0 / count)))
 }
 
 fn collect_excess_faces(

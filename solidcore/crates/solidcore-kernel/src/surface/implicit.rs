@@ -2118,6 +2118,15 @@ impl AnalyticSupport {
         if implicit_ok && self.reads_about_axis() {
             match self.on_form(k, &form, Reading::AboutAxis) {
                 Ok(about) if evaluates_as(k, &about, &form)? => return Ok(about),
+                Ok(mut about) => {
+                    if let SurfaceKind::Cone(c) = about.kind_mut() {
+                        match exact_form_converter(c, &form) {
+                            Ok(true) if evaluates_as(k, &about, &form)? => return Ok(about),
+                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                            _ => {}
+                        }
+                    }
+                }
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 _ => {}
             }
@@ -2312,6 +2321,7 @@ impl AnalyticSupport {
         match (surface.kind_mut(), *self) {
             (SurfaceKind::Cone(c), Self::Cylinder { placement, radius }) => {
                 on_axis_from(
+                    k,
                     &mut c.rev,
                     placement,
                     about.is_some().then_some(&form),
@@ -2335,6 +2345,7 @@ impl AnalyticSupport {
                 },
             ) => {
                 on_axis_from(
+                    k,
                     &mut c.rev,
                     placement,
                     about.is_some().then_some(&form),
@@ -2382,10 +2393,18 @@ fn not_form() -> SolidError {
 /// axial rounding in either the height datum or span. The original converted heights
 /// determine their order for inside-out surfaces. The generator line is reparameterised
 /// with the same affine map, keeping its NURBS points and matching the surface interval.
-/// With `about_axis` (the form) the sweep's angles are read off the form's end meridians about the same axis ([`sweep_about`]) instead of kept
-/// from the recognised circle. A placement off the axis or turned about it is still refused
-/// by `evaluates_as`.
+/// With `about_axis` (the form) the sweep's angles are read off the form's end meridians
+/// about the same axis ([`sweep_about`]) instead of kept from the recognised circle, and the
+/// generator is turned back by the whole quarters of the frame's grid the sweep starts at: it
+/// lies at the angle 0 of its frame ([`Cone::new_bounded`]), and [`Cone::make_nurb`] turns it
+/// from there to the sweep's start, so a generator left at the first meridian while the sweep
+/// starts at that meridian's angle in the support's frame was turned twice (solidcore#3512: a
+/// label whose face starts at 180 degrees of its frame got a converter that read the form 180
+/// degrees off). A label's own form starts on its frame's quarter grid ([`crate::eval::form`]);
+/// a form that does not (the label turned about its axis against it, #2588) keeps the rest of
+/// the turn, and `evaluates_as` refuses it, as it refuses a placement off the axis.
 fn on_axis_from(
+    k: &Kernel,
     rev: &mut crate::surface::surf_of_revolution::SurfOfRevolution,
     placement: Axis2Placement,
     about_axis: Option<&BSplineSurface>,
@@ -2420,6 +2439,15 @@ fn on_axis_from(
     };
     rev.anal_uv_domain = Extent2d::from_bounds(u0, lo, u1, hi);
     rev.position = placement;
+    // the generator stood on the first meridian: `cone_conventions_on` reads its cone with x
+    // there and the sweep from `d.u_min()` = 0. That meridian stands at `u0` in the support's
+    // frame; the label's own form starts on the frame's quarter grid, so the generator goes
+    // back by the whole quarters of `u0` (none for a sweep starting within half a quarter of
+    // the x axis), and stands at the support's angle 0 exactly where the form is the label's
+    if about_axis.is_some() {
+        let quarters = ((u0 - d.u_min()) / 90.0).round();
+        rev.gen_curve = Some(rev.create_generator_from_angle(k, -90.0 * quarters)?);
+    }
     match rev
         .gen_curve
         .as_mut()
@@ -2464,6 +2492,77 @@ fn own_converter(k: &Kernel, c: &mut Cone, form: &BSplineSurface) -> Result<()> 
     c.rev.polar_curve = own.rev.polar_curve;
     c.rev.base = form.copy();
     Ok(())
+}
+
+/// Not upstream (#25712): keep `own_converter`'s exact canonical polar circle (its control
+/// points, weights, frame, angles and exact-conversion flags imposed from the support's
+/// placement), updating only its knot vector (both the polar circle's NURB and
+/// `polar.natural_knots`) to the retained form's clamped double-knot sweep vector when the
+/// form has the same span structure with unequal interior knot spacing (for instance, a
+/// near-semicircular cylinder wall built by `reparam_mult_knots` and then leaned into a cone
+/// by draft).
+///
+/// Because every control point, weight and span angle stays `own_converter`'s, both a turned
+/// support frame (#2588) and a Moebius reparametrisation of a span are still refused by
+/// [`evaluates_as`].
+///
+/// # Errors
+///
+/// Those of reading the form's sweep knots or constructing the reknotted polar curve.
+fn exact_form_converter(c: &mut Cone, form: &BSplineSurface) -> Result<bool> {
+    use crate::curve::curve::CurveKind;
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    if !c.rev.polar.is_polar_conversion_possible()
+        || c.rev.polar.exact_conversion.is_empty()
+        || !c.rev.polar.exact_conversion.iter().all(|&exact| exact)
+    {
+        return Ok(false);
+    }
+    let sweep_param = if c.rev.swap_uv {
+        SurfParamType::V
+    } else {
+        SurfParamType::U
+    };
+    let (knots, mults) = form.knots(sweep_param, None)?;
+    if knots.len() != c.rev.polar.natural_knots.len()
+        || knots == c.rev.polar.natural_knots
+        || mults.first().copied() != Some(3)
+        || mults.last().copied() != Some(3)
+        || !mults
+            .iter()
+            .take(mults.len().saturating_sub(1))
+            .skip(1)
+            .all(|&m| m == 2)
+    {
+        return Ok(false);
+    }
+    let Some(form_nurb) = form.gw_nurb() else {
+        return Ok(false);
+    };
+    let form_full_knots = if c.rev.swap_uv {
+        form_nurb.v_knots()
+    } else {
+        form_nurb.u_knots()
+    };
+    let Some(CurveKind::Ellipse(circle)) = c
+        .rev
+        .polar_curve
+        .as_mut()
+        .map(crate::curve::curve::Curve::kind_mut)
+    else {
+        return Ok(false);
+    };
+    let Some(polar_nurb) = circle.base.nurb.as_ref() else {
+        return Ok(false);
+    };
+    if polar_nurb.degree() != 2 || polar_nurb.knots().len() != form_full_knots.len() {
+        return Ok(false);
+    }
+    let reknotted = NurbCurve::new(polar_nurb.cpts().to_vec(), 2, form_full_knots.to_vec())?;
+    circle.base.nurb = Some(reknotted);
+    c.rev.polar.natural_knots = knots;
+    Ok(true)
 }
 
 /// Not upstream (#3383): the sweep interval, in degrees, that a cone or cylinder's `form`
@@ -2553,8 +2652,9 @@ fn sweep_about(
 /// - **Inside out:** the end rows (iso curves at the ends of the linear direction) are
 ///   circles about the axis; the NURBS's linear direction runs from the first to the last
 ///   along the axis or against it, and its sweep turns about the axis one way or the other
-///   (read at the first row's first two control points, which a rational quadratic arc's span
-///   of under 180 degrees keeps on its own side). The cone is inside out where the two
+///   (read at the first two control points of the end row farther from the axis, which a
+///   rational quadratic arc's span of under 180 degrees keeps on its own side; a cone's apex
+///   row, on the axis, shows no turn). The cone is inside out where the two
 ///   disagree, and its STEP z is then against the linear direction, so that the sweep always
 ///   turns counter-clockwise about it.
 /// - **Frame and sweep:** x is the first meridian's direction from the axis (each meridian's
@@ -2565,9 +2665,8 @@ fn sweep_about(
 ///   from and along the axis.
 ///
 /// Nothing is proved here: the caller proves the support's numbers on the result
-/// ([`AnalyticSupport::build`]). `None` where the form is not rational of degree 1 by 2, an
-/// end row lies on the axis where its turn or a meridian is read, or the rows do not stand
-/// apart along the axis.
+/// ([`AnalyticSupport::build`]). `None` where the form is not rational of degree 1 by 2, both
+/// end rows lie on the axis, or the rows do not stand apart along the axis.
 ///
 /// # Errors
 ///
@@ -2610,7 +2709,9 @@ fn cone_conventions_on(
         let s = p - o;
         s - z * s.dot(z)
     };
-    let (Some(&f0), Some(&f1), Some(&l0)) = (first.first(), first.get(1), last.first()) else {
+    let (Some(&f0), Some(&f1), Some(&l0), Some(&l1)) =
+        (first.first(), first.get(1), last.first(), last.get(1))
+    else {
         return Ok(None);
     };
     let (h_first, h_last) = (height_of(f0), height_of(l0));
@@ -2619,7 +2720,12 @@ fn cone_conventions_on(
         return Ok(None);
     }
     let along = if h_last > h_first { 1.0 } else { -1.0 };
-    let turn = radial(f0).cross(radial(f1)).dot(z);
+    // on the end row farther from the axis: a cone's apex row lies on it (a drill point)
+    let turn = if radial(f0).length() >= radial(l0).length() {
+        radial(f0).cross(radial(f1)).dot(z)
+    } else {
+        radial(l0).cross(radial(l1)).dot(z)
+    };
     if turn == 0.0 || !turn.is_finite() {
         return Ok(None);
     }
@@ -4431,5 +4537,107 @@ mod tests {
             }
         }
         assert_eq!(worst, 96, "the deepest chain, at (10, 10)");
+    }
+
+    /// #25712: a near-semicircular cylinder whose `reparam_mult_knots` placed unequal interior
+    /// double knots builds as a drafted cone via `exact_form_converter`, round-trips its label,
+    /// and both a turned support frame (#2588) and a Moebius-reparametrised span are still
+    /// refused.
+    #[test]
+    fn drafted_near_semicircle_cone_builds_and_refuses_moebius() {
+        use crate::kernel::KernelOptions;
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::new(&KernelOptions::default());
+        let placement = Axis2Placement::IDENTITY;
+        let radius = 5.0_f64;
+        let height = 8.0_f64;
+        let angle_rad = 1.0_f64.to_radians();
+        let slope = -det::tan(angle_rad);
+
+        for eps in [2.834e-12_f64, -4.006e-12_f64] {
+            let sweep_deg = (PI + eps).to_degrees();
+            let mut cyl = Cone::new_cylinder_bounded(
+                placement.origin(),
+                placement.x_axis(),
+                placement.y_axis(),
+                radius,
+                0.0,
+                sweep_deg,
+                height,
+                false,
+                false,
+                false,
+            );
+            cyl.make_nurb(&k).unwrap();
+            let leaned = cyl.lean_cylinder(&k, slope, 0.0).unwrap();
+            let form = leaned.rev.base().copy();
+            let support = AnalyticSupport::Cone {
+                placement,
+                base_radius: radius,
+                semi_angle_deg: -1.0,
+            };
+            let built = support.build(&k, form.copy()).unwrap();
+            assert_eq!(AnalyticSupport::of(&built), Some(support));
+            // Check interior evaluation at both spans.
+            let dom = form.natural_uv_domain();
+            for fu in [0.15, 0.37, 0.63, 0.85] {
+                for fv in [0.2, 0.8] {
+                    let uv = dom.evaluate(fu, fv);
+                    let got = built.evaluate_point(&k, uv).unwrap();
+                    let want = form.evaluate_point(uv).unwrap();
+                    let off = (got - want).length();
+                    assert!(
+                        off <= 64.0 * f64::EPSILON * 10.0,
+                        "eps={eps:e}: off={off:e}"
+                    );
+                }
+            }
+            // Turning the support frame by 1e-6 rad about its axis must still be refused (#2588).
+            let (ct, st) = (det::cos(1e-6_f64), det::sin(1e-6_f64));
+            let turned_support = AnalyticSupport::Cone {
+                placement: Axis2Placement::new(
+                    placement.origin(),
+                    placement.x_axis() * ct + placement.y_axis() * st,
+                    -placement.x_axis() * st + placement.y_axis() * ct,
+                ),
+                base_radius: radius,
+                semi_angle_deg: -1.0,
+            };
+            assert!(
+                turned_support.build(&k, form).is_err(),
+                "eps={eps:e}: turned support frame must be refused"
+            );
+        }
+
+        // A Moebius reparametrisation of the sweep span must still be refused.
+        for c in [2.0_f64, 1.0 + 1e-6] {
+            let w = core::f64::consts::FRAC_1_SQRT_2 * c;
+            let arc = [(2.0, 0.0, 1.0), (2.0, 2.0, w), (0.0, 2.0, c * c)];
+            let rows: Vec<Vec<CPoint>> = [0.0, 5.0]
+                .iter()
+                .map(|&z| {
+                    arc.iter()
+                        .map(|&(x, y, wt)| CPoint::new(x * wt, y * wt, z * wt, wt))
+                        .collect()
+                })
+                .collect();
+            let nurb = crate::nurbs::srf_basic::Surface::new(
+                rows,
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let moved = BSplineSurface::from_nurb(nurb, true);
+            let support = AnalyticSupport::Cylinder {
+                placement,
+                radius: 2.0,
+            };
+            assert!(
+                support.build(&k, moved).is_err(),
+                "Moebius reparametrisation c={c} must be refused"
+            );
+        }
     }
 }

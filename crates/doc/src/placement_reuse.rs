@@ -1,6 +1,7 @@
-//! Retain a proven evaluation across changes to assembly placement. Unknown feature kinds
-//! and any cross-component or external-placement reference use the ordinary evaluator; adding
-//! an eligible kind requires checking all of its inputs.
+//! Retain a proven evaluation across changes to assembly placement. Kinds not classified yet
+//! and any cross-component or external-placement reference use the ordinary evaluator.
+//! [`placement_local_feature`] names every feature kind, with no catch-all: a new kind must be
+//! given a rule, after checking all of its inputs, or listed as not classified.
 
 use super::{AxisRef, Document, Feature, FeatureId, FeatureKind, Model, ModelState, Operation, PlaneRef, ScaleAbout};
 use std::collections::HashMap;
@@ -284,10 +285,23 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             copy_at_end2: _,
             spacing_list1: _,
             spacing_list2: _,
-        } => true,
-        crate::PatternKind::Circular { origin: _, axis: _, count: _, angle: _, alignment: _, reversed: _, axis_ref, axis_feature } => {
-            axis_ref.is_none() && axis_feature.is_none()
-        }
+            reference1,
+            reference2,
+            skip: _,
+            skip_members: _,
+        } => reference1.is_none() && reference2.is_none(),
+        crate::PatternKind::Circular {
+            origin: _,
+            axis: _,
+            count: _,
+            angle: _,
+            alignment: _,
+            reversed: _,
+            axis_ref,
+            axis_feature,
+            skip: _,
+            skip_members: _,
+        } => axis_ref.is_none() && axis_feature.is_none(),
         crate::PatternKind::Path {
             path_sketch,
             path: _,
@@ -303,6 +317,8 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             follow_frame: _,
             // Reads only where the patterned bodies sit, which the caller requires to be local.
             from_seed: _,
+            skip: _,
+            skip_members: _,
         } => match path_body {
             Some(body) => body_owned_by(doc, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),
@@ -531,6 +547,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             mirror_outward: _,
             measure_from: _,
             hardware: _,
+            from_position: _,
+            position_in_component: _,
             face_as_drawn: _,
             far: _,
         } => {
@@ -812,7 +830,116 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && !tools.is_empty()
                 && tools.iter().all(|t| body_owned_by(doc, before, &t.0, f.component))
         }
-        _ => false,
+        // A pipe reads its path (the named curves of one sketch, mapped into the pipe's frame, or a
+        // chain of one body's edges) and the bodies it cuts or joins: the inputs of a Sweep without
+        // a profile sketch or rails.
+        FeatureKind::Pipe { path_sketch, path: _, path_body, path_edges: _, diameter: _, wall: _, operation, targets } => {
+            let path_ok = match path_body {
+                Some(body) => body_owned_by(doc, before, &body.0, f.component),
+                None => own_sketch(doc, components, path_sketch.0, f.component),
+            };
+            no_attachments(f) && path_ok && boolean_body_targets_local(doc, before, f, *operation, targets)
+        }
+        // A coil reads its axis, its section's sketch when it has one, and the bodies it cuts or
+        // joins. An axis on the coil's sketch (no sketch named) needs that sketch to be its own. A
+        // world axis is taken into the coil's frame through its component's placement, unlike a
+        // revolve's (read in its sketch plane), so it is never local here.
+        FeatureKind::Coil {
+            base: _,
+            axis: _,
+            axis_ref,
+            reversed: _,
+            sketch,
+            profiles: _,
+            diameter: _,
+            pitch: _,
+            turns: _,
+            section_size: _,
+            section: _,
+            position: _,
+            start_angle: _,
+            clockwise: _,
+            end_cut: _,
+            operation,
+            targets,
+        } => {
+            let sketch_ok = sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component));
+            let axis_ok = match axis_ref {
+                None => true,
+                Some(AxisRef::SketchAxis { axis: _ } | AxisRef::SketchLine { curve: _, sketch: None }) => sketch.is_some(),
+                Some(AxisRef::World { axis: _ }) => false,
+                Some(axis) => local_axis(doc, components, axis, f.component),
+            };
+            no_attachments(f) && sketch_ok && axis_ok && boolean_body_targets_local(doc, before, f, *operation, targets)
+        }
+        // A construction plane given by numbers, or offset, flipped or turned from one, reads
+        // nothing of the model and makes no body.
+        FeatureKind::ConstructionPlane { plane } => no_attachments(f) && local_plane(plane, 0),
+        // Defined by faces, edges or points of the model, which may be any component's.
+        FeatureKind::ConstructionAxis { def: _ } | FeatureKind::ConstructionPoint { def: _ } => false,
+        // Holds what a newer version wrote; this one cannot tell what it reads.
+        FeatureKind::NewerFileFeature { .. } => false,
+        // Records the occurrences' placements: it reads them by definition.
+        FeatureKind::CapturePosition { .. } => false,
+        // Not classified yet: their inputs have not been checked against the rule above. Give a kind
+        // its own arm, with a test, once every input it reads is known to be in its component. There
+        // is no catch-all on purpose: a new kind cannot compile until it is placed in one of these.
+        FeatureKind::Form { .. }
+        | FeatureKind::VertexChamfer { .. }
+        | FeatureKind::Dogbone { .. }
+        | FeatureKind::FingerJoint { .. }
+        | FeatureKind::Dome { .. }
+        | FeatureKind::SplitFace { .. }
+        | FeatureKind::OffsetFace { .. }
+        | FeatureKind::TransformFace { .. }
+        | FeatureKind::DeleteFace { .. }
+        | FeatureKind::BoundingSolid { .. }
+        | FeatureKind::FrameGusset { .. }
+        | FeatureKind::FrameEndCap { .. }
+        | FeatureKind::FramePlate { .. }
+        | FeatureKind::Emboss { .. }
+        | FeatureKind::Rib { .. }
+        | FeatureKind::ReplaceFace { .. }
+        | FeatureKind::Align { .. }
+        | FeatureKind::CellGrid { .. }
+        | FeatureKind::TabSlot { .. }
+        | FeatureKind::ShaftSpline { .. }
+        | FeatureKind::SheetCornerJoin { .. }
+        | FeatureKind::SheetConvert { .. }
+        | FeatureKind::SheetSurfaceConvert { .. }
+        | FeatureKind::SheetRecognize { .. }
+        | FeatureKind::Boss { .. }
+        | FeatureKind::Lip { .. }
+        | FeatureKind::SnapFit { .. }
+        | FeatureKind::Rest { .. }
+        | FeatureKind::BoundaryFill { .. }
+        | FeatureKind::Remove { .. }
+        | FeatureKind::Patch { .. }
+        | FeatureKind::Stitch { .. }
+        | FeatureKind::Thicken { .. }
+        | FeatureKind::SurfaceExtrude { .. }
+        | FeatureKind::Unstitch { .. }
+        | FeatureKind::ReverseNormal { .. }
+        | FeatureKind::SurfaceUntrim { .. }
+        | FeatureKind::SurfaceRevolve { .. }
+        | FeatureKind::SurfaceSweep { .. }
+        | FeatureKind::SurfaceLoft { .. }
+        | FeatureKind::SurfaceOffset { .. }
+        | FeatureKind::SurfaceMidsurface { .. }
+        | FeatureKind::SurfaceRuled { .. }
+        | FeatureKind::SurfaceExtend { .. }
+        | FeatureKind::SurfaceBlend { .. }
+        | FeatureKind::SurfaceBoundary { .. }
+        | FeatureKind::SurfaceNetwork { .. }
+        | FeatureKind::SurfaceMatch { .. }
+        | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceMorph { .. }
+        | FeatureKind::SurfaceTrim { .. }
+        | FeatureKind::SurfaceFillet { .. }
+        | FeatureKind::SurfaceChamfer { .. }
+        | FeatureKind::MeshConvert { .. }
+        | FeatureKind::MeshReduce { .. }
+        | FeatureKind::Repair { .. } => false,
     }
 }
 
