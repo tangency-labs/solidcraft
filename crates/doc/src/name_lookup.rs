@@ -556,6 +556,14 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
+    let whole = numbered_edge_whole_faces(name)?;
+    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
+    // Each face it separates is whole: no other piece of it is left to be the one picked. The
+    // edge is verified by that name, so the faces it separates are the `whole` stems.
+    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+}
+
+pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
     // Each face of the name without its piece number (`F4:side:l6#2` is `F4:side:l6`).
     let mut numbered = false;
     let whole: Vec<&str> = name
@@ -574,13 +582,7 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
             _ => part,
         })
         .collect();
-    if !numbered {
-        return None;
-    }
-    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    // Each face it separates is whole: no other piece of it is left to be the one picked. The
-    // edge is verified by that name, so the faces it separates are the `whole` stems.
-    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+    numbered.then_some(whole)
 }
 
 /// The pieces of a saved whole closed edge that a later feature split by putting a vertex on it
@@ -1835,6 +1837,30 @@ pub fn locate_level_face_on_body(st: &ModelState, body: Option<&str>, name: &str
         .or_else(|| numbered_level_face(st, body, name, p))
 }
 
+/// For a hole's start face saved under a name that several bodies' faces carry exactly at the
+/// saved point `p`: the one face the hole's `axis` enters, its outward normal against the
+/// drilling direction. A Combine that keeps its tool leaves such a pair (#25379): the cut body's
+/// new face and the tool's face it came from lie on each other and keep the tool face's name,
+/// facing opposite ways, so the point alone cannot tell them apart ([`locate_in`] refuses it).
+/// `None` without a finite point and axis, or when not exactly one such face is entered.
+pub fn hole_entry_face(st: &ModelState, name: &str, p: Vec3, axis: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || !axis.is_finite() || name.is_empty() || legacy_name(name).is_some() {
+        return None;
+    }
+    let axis = crate::unit_direction(axis)?;
+    let mut entered = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).flat_map(|(bi, b)| {
+        let names = naming::names(b);
+        (0..names.faces.len())
+            .filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly))
+            .filter_map(|f| on_face(b, f, p))
+            .filter(|&(face, point)| b.body.face_normal_at(face, point).ok().flatten().is_some_and(|n| n.dot(axis) < -1e-6))
+            .map(|(face, point)| FaceHit { body: bi, face, point, verified: names.verified(face), on_point: true })
+            .collect::<Vec<_>>()
+    });
+    let hit = entered.next()?;
+    entered.next().is_none().then_some(hit)
+}
+
 /// For a surface-level reference saved under a numbered piece (`stem#k`, `stem#[…]#k`: only its
 /// number told it from pieces nothing else told apart): the one face of that stem the saved point
 /// `p` lies on. An edit can leave the face whole again, or split it otherwise, so the number ranks
@@ -1871,6 +1897,44 @@ fn numbered_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec3)
     }
     let solids: Vec<(usize, &ModelBody)> = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).collect();
     search(&solids)
+}
+
+/// For a reference that reads only a face's surface (a tangent plane), saved under a piece name
+/// (`stem#k`, `stem#[…]`, `stem#[…]#k`) whose stem now names one face: that face, when the
+/// saved point moved onto the face's surface (its foot there, along the surface's normal) lands
+/// on the face. An edit can join the pieces into one face again (the cut that split it no longer
+/// reaches it) and move the face off the saved point at the same time (a smaller radius): then no
+/// piece name and no point find it. Every piece lay on the stem's surface, so the one face of the
+/// stem is the surface the pick stood for, and the foot is where the pick is now, at the same
+/// angle round a round face. A point whose foot falls past the face's edges (beyond the end of a
+/// cylinder) still finds nothing. The hit is not `on_point`: the caller says that it found the face
+/// by geometry. `None` for a name that is no piece name, without a point, for a face that is no
+/// plane, cylinder, cone, sphere or torus, or when the stem names no face or several, on one body
+/// or across bodies.
+pub fn whole_again_surface_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() || crate::sheet::split_sheet_face_name(name).is_some() {
+        return None;
+    }
+    let (core, _) = crate::history_names::instance_suffix(name);
+    if naming::strip_piece(core) == core {
+        return None;
+    }
+    let mut found = None;
+    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for face in (0..names.faces.len()).filter(|&f| crate::history_names::matches(&names, f, name).is_some()) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((bi, face, names.verified(face)));
+        }
+    }
+    let (body, face, verified) = found?;
+    let b = st.bodies.get(body)?;
+    let surface = solidcraft_kernel::face_surface(&b.body, face)?;
+    let (foot, _) = solidcraft_kernel::datum::surface_foot_and_normal(surface, p).ok()?;
+    let (face, point) = on_face(b, face, foot)?;
+    Some(FaceHit { body, face, point, verified, on_point: false })
 }
 
 /// For a surface-level reference (`Hole`, `Extrude` From/To, …) saved under a non-numbered

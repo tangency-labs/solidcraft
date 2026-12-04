@@ -35,6 +35,38 @@ reply carries its own profile while recording.
 
 # Design loading
 
+## STEP import: a solid with voids keeps the order its file declares (2026-12-02)
+
+SMLib takes a region's first shell as the one enclosing the others. A STEP solid with voids
+(`BREP_WITH_VOIDS`) names its outer shell and its voids, and the reader lists the outer shell
+first. SMLib was not told so: making its body of the record, it proved the order again
+(`put_enclosing_shells_first`), one containment test per void, each casting rays from the void
+through the faces of the outer shell. The work grows with the voids times the outer shell's faces:
+in an assembly from a user, one part with 10 voids and 1,700 faces spent 15 s there.
+
+The reader now says when the order is the file's and certain: a solid with voids whose outer
+shell was certified to face out and every void into its cavity
+(`solidcore_step::topology::Solid::enclosing_shell_first`). The import then makes SMLib's body
+with that order kept (`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
+test, and the body says its order is proven. A copy of the part moved to another place keeps it
+too. Whether each void really lies inside the outer shell is still the modelling check's to say,
+as for any body.
+
+`benchmark_declared_void_order` (`crates/kernel/src/step_in/tests.rs`) reads a solid with 100
+cavities (each a box) inside an outer shell of 200 extruded B-spline sides, then makes SMLib's body
+of it both ways, alternating, five runs each in one process (Windows 11, Intel Core i7-12700H,
+20 threads, `profiling` build):
+
+| SMLib's body made | Containment tests | Median | Range |
+|---|---:|---:|---:|
+| Proving the order | 100 | 1,706 ms | 1,689–1,851 ms |
+| Keeping the file's order | 0 | 21 ms | 19–22 ms |
+
+Both bodies are the same: `a_record_with_its_enclosing_shell_first_keeps_its_order_proven`
+(`crates/smlib`) compares their exports and volume and counts the containment tests, none when the
+order is kept. A file built the same way, opened with `solidcraft-cli bench-open`, took
+3.63 s to import before (3.61–3.90 s, three runs) and 1.76 s after (1.73–1.94 s).
+
 ## An imported SVG: one search, and a preview imported once (2026-11-25)
 
 A 55 mm emblem imported from a 52 KB SVG (5,256 straight segments in 70 outlines) took 70 ms to
@@ -1313,8 +1345,10 @@ features whose inputs and targets stay strictly inside their own component: boxe
 (without reference edges), spheres, tori and cones (new-body and component-local join/cut/intersect),
 embedded STEP/mesh imports, sketches on explicit local planes without links or 3D wires,
 extrudes (without To/From Object or picked placements), revolves (without To Object or external
-axes), sweeps and lofts over own sketches/bodies, fillets, chamfers, shells, drafts (on local
-neutral planes), holes (without To Object or reference edges), patterns and mirrors (without
+axes), sweeps and lofts over own sketches/bodies, pipes (along an own sketch or an own body's edges),
+coils (numeric or own-sketch axis; own section sketch), construction planes on local planes, fillets, chamfers, shells, drafts (on local
+neutral planes), holes (without To Object or reference edges), threads (faces, target bodies and
+the bodies they mark or cut all their own; Up To a local plane), patterns and mirrors (without
 component patterns, picked placements, external axes or foreign sources), moves (without model
 rotation axes), scales (fixed origin or centre), splits (local plane, own sketch or own tool
 bodies), combines of own bodies, local sheet-metal features (`SheetBase`, `SheetContour`,
@@ -1328,6 +1362,10 @@ The borrowed-document `evaluate` invalidates the retained proof. A saved model e
 shared-input proof on its first ordinary refresh; this does not change saved model formats.
 Renaming results and adopting solved sketches also invalidate it: result labels and
 fingerprints can change while the geometry state stays identical.
+
+`placement_local_feature` matches every feature kind by name, with no catch-all: a new kind does not
+compile until it is given a rule or listed as not classified. Kinds not classified yet are listed
+together, so adding one means checking all of its inputs and moving it to its own arm with a test.
 
 Every non-placement document field and every feature field is compared explicitly. Immutable
 import arrays/text are accepted by retained Arc identity; replacing an allocation conservatively
@@ -1451,3 +1489,98 @@ printed `painted=bf55f6f89fd7978a` both before and after, over the same 276,227,
 The harness never shows the rebuild itself (`scene_builds=0` either way): its pointer orbit does
 not let the camera rest for `REFINE_STILL_MS`, so the refinement, and with it the rebuild, only
 happens in the app when a person's camera move ends.
+
+# Drawings
+
+## A sheet's views: bodies prepared and meshed once between them (2026-12-03, #25781)
+
+A design of 104 bodies with spline (NURBS) skins, on a sheet with the four standard views at 1:5,
+took about 95 s to draw in the Drawing workspace, and each change of the base view's scale took
+about 58 s to draw again (the view and the two projected from it). A CPU sample of the view threads
+put nearly all of a view's time in `hlr::prepare`, which prepares a body for exact hidden lines:
+it trims every face, inverting the face's surface at each boundary sample, and that iterates on a
+spline surface. Two things were done once per view that do not depend on the view:
+
+1. **Each view prepared every body again.** The window draws a view per job, and each job started
+   with nothing prepared, so four views prepared each body four times; a sheet built in one go
+   (`drawing.export`, `drawing.scene`) already shared them. A job now lends what it prepared to the
+   next through the scene cache, for as long as a view of that model state waits. Once no view
+   waits, nothing is kept.
+2. **Each view meshed every body again.** Bodies drawn from the mesh are meshed at the view's
+   chord (0.05 mm of model at 1:5: 611,560 triangles here), then welded and indexed for the
+   hidden-line tests. None of that depends on the direction of view. Views that ask for the same
+   bodies at the same chord now share the meshes and their index, lent with the prepared bodies;
+   this serves a sheet built in one go too.
+
+Opening the sheet in the app, alternating builds of main and of the change, each run on a fresh
+sheet (Apple M2 Max, `profiling` builds, load average 12 to 30 from other work):
+
+| | Before | After | |
+|---|---:|---:|---:|
+| four standard views drawn (5 and 3 runs) | 95 s (92 to 97) | 31 s (30 to 34) | 3.1× |
+| base view's scale changed, three views redrawn (4 runs each) | 58 s (57 to 59) | 26 s (24 to 29) | 2.2× |
+
+What is left is the first view: as `drawing.export` reports it, preparing takes about 29 s there
+and 0.1 s in each view after it. Nearly all of those 29 s trim the faces of bodies that have a
+freeform face and are then drawn from their mesh; telling such a body before it is trimmed is a
+change of its own (#22974).
+
+Nothing changed in what is drawn: the sheet exported as SVG from both builds has the same paths
+(compared with the object ids, which each run draws anew, left out).
+
+Painting was measured too and left alone: with the views drawn, a frame of the sheet page took
+about 3 ms at any zoom.
+
+## A view drawn again: nothing prepared or projected twice for one model (2026-12-03, #25781)
+
+On the same design, changing the base view's scale still took 3.5 s after the change above: the
+view and the two projected from it were drawn from nothing. Two things were thrown away that a view
+drawn again can use:
+
+1. **The prepared bodies went once the sheet was drawn.** They now stay with the drawing, without
+   the meshes, which are most of the bytes (and without the bodies themselves past 200,000 faces;
+   what `hlr` can't draw stays known either way).
+2. **`hlr` drew each scene again.** A scene's hidden lines do not depend on the view's scale or on
+   what the view shows of them (hidden lines, tangent edges' style), only on its bodies, where they
+   stand, and the direction of sight. What `hlr` drew is kept by those (up to 400,000 lines over
+   all scenes), and a view asking for a scene again takes it.
+
+Neither helped until a third thing was fixed: on an assembly, any change to the design gives the
+model a new state, a scale change too, and everything kept was kept for the old one. What is kept
+is now carried to the new state body by body: a body the new state holds unchanged (the same
+display cell under the same name) stays prepared, and a scene stays when every body in it does.
+So a model change prepares only the bodies it changed.
+
+Changing the base view's scale between 1:4 and 1:5, three views redrawn each time, builds run in
+turn (Apple M2 Max, `profiling` builds, display on, load average 17 to 45, 6 runs each):
+
+| | main | views share (above) | this change |
+|---|---:|---:|---:|
+| scale changed, three views redrawn | 8.9 s (8.2 to 10.6) | 3.5 s (3.5 to 3.6) | 0.68 s (0.65 to 0.83) |
+
+A fresh sheet takes what it took (3.7 s in these runs for both). What a scale change still does is
+mesh the bodies drawn from their mesh at the new chord and project them.
+
+The sheets exported as SVG at 1:4, 1:2 and 1:5 after the changes have the same paths from both
+builds.
+
+## A command that reads a drawn sheet draws nothing again (2026-12-03, #25781)
+
+`drawing.export`, `drawing.print`, `drawing.scene` and `drawing.scene.hit` read a sheet by building
+it: every view was drawn again, although the window had just drawn the same views from the same
+model and kept them. On the design above, each export of the sheet the window showed took 5 s. The
+build now takes a view from the provider cache when the cache holds it as it draws now (the same
+model state, or one that shows the same, and the same view settings), and draws only the others.
+A view's job draws as the build does, so the lines are the same.
+
+The sheet with four views, drawn in the window, then read by command (Apple M2 Max, `profiling`
+builds, 2 rounds of each build in turn):
+
+| | Before | After |
+|---|---:|---:|
+| `drawing.export` to SVG (6 runs) | 5.0 s (5.0 to 5.4) | 0.05 s (0.03 to 0.06) |
+| `drawing.export` to PDF (2 runs) | 5.0 s | 0.05 s |
+| `drawing.scene` (2 runs) | 5.0 s (4.9 to 5.1) | 0.05 s |
+
+The SVG has the same paths from both builds (object ids left out, as each run makes new ones). A
+sheet no window has drawn is built as before.

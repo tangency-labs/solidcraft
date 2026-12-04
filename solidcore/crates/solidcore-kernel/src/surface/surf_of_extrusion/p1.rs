@@ -332,7 +332,7 @@ pub struct SurfOfExtrusion {
     /// The `SmBSplineSurface` base object.
     pub(crate) base: BSplineSurface,
     /// `m_pGenCurve`: the generating curve (`None` only for [`Self::empty`]).
-    pub(crate) gen_curve: Option<Curve>,
+    pub gen_curve: Option<Curve>,
     /// `m_vOrigin`: a point on the generator, origin of the extrusion parameter.
     pub(crate) origin: Point3,
     /// `m_vExtrusionVec`: the sweep direction and speed.
@@ -780,7 +780,7 @@ impl SurfOfExtrusion {
     /// missing one is made by [`SurfOfExtrusion::make_nurb`] on a bounded exact copy
     /// and kept on this surface, as upstream keeps it on the object (the copy's
     /// generator adjustments are not kept; see the module docs, **Lazy NURB**).
-    pub(crate) fn base_with_nurb(&self, k: &Kernel) -> Result<Cow<'_, BSplineSurface>> {
+    pub fn base_with_nurb(&self, k: &Kernel) -> Result<Cow<'_, BSplineSurface>> {
         if self.base.gw_nurb().is_none() {
             let mut copy = self.clone_for_evaluation(0)?;
             copy.make_nurb(k)?;

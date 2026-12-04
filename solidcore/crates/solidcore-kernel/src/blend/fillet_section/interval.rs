@@ -17,7 +17,7 @@ use crate::geom::certified::next_up;
 
 /// `std::min(a, b)`: `(b < a) ? b : a` (a NaN `a` is kept).
 #[inline]
-pub(crate) fn cmin(a: f64, b: f64) -> f64 {
+pub fn cmin(a: f64, b: f64) -> f64 {
     if b < a {
         b
     } else {
@@ -27,7 +27,7 @@ pub(crate) fn cmin(a: f64, b: f64) -> f64 {
 
 /// `std::max(a, b)`: `(a < b) ? b : a` (a NaN `a` is kept).
 #[inline]
-pub(crate) fn cmax(a: f64, b: f64) -> f64 {
+pub fn cmax(a: f64, b: f64) -> f64 {
     if a < b {
         b
     } else {
@@ -445,6 +445,77 @@ impl Div for Ivl {
     }
 }
 
+/// The reciprocals [`Ivl`] division multiplies by for the Taylor steps of
+/// [`sin_cos_local`], `k = 2n (2n + 1)` for the sine and `(2n - 1) 2n` for the cosine,
+/// `n = 1..=20`: each `Ivl::checked(1 / k, 1 / k)`, the very interval `x / [k, k]` forms
+/// (a point divisor excludes 0). A pure function of constants, formed per call (forty
+/// divisions, no kept state).
+fn taylor_steps() -> [[Ivl; 20]; 2] {
+    let step = |k: u32| {
+        let k = f64::from(k);
+        Ivl::checked(1.0 / k, 1.0 / k)
+    };
+    // index i is the step n = i + 1
+    let n = |i: usize| u32::try_from(i + 1).unwrap_or(u32::MAX);
+    [
+        std::array::from_fn(|i| step(2 * n(i) * (2 * n(i) + 1))),
+        std::array::from_fn(|i| step((2 * n(i) - 1) * 2 * n(i))),
+    ]
+}
+
+/// Rigorous sine/cosine intervals from Taylor's alternating remainder on |x|<=1.5.
+/// Twenty terms are evaluated with outward arithmetic and widened by the next
+/// term. This primitive makes no assumption about a platform libm error bound.
+fn sin_cos_local(x: Ivl) -> (Ivl, Ivl) {
+    if !x.lo.is_finite() || !x.hi.is_finite() || x.lo > x.hi || x.mag() > 1.5 {
+        return (Ivl::whole(), Ivl::whole());
+    }
+    let square = x * x;
+    let mut sine = x;
+    let mut cosine = Ivl::from(1.0);
+    let mut st = x;
+    let mut ct = Ivl::from(1.0);
+    let [sine_steps, cosine_steps] = taylor_steps();
+    for (n, (s_step, c_step)) in (1..=20_u32).zip(sine_steps.iter().zip(&cosine_steps)) {
+        // `st * square / k` is `st * square * [1/k]`, its divisor's reciprocal kept
+        st = st * square * *s_step;
+        ct = ct * square * *c_step;
+        if n % 2 == 0 {
+            sine = sine + st;
+            cosine = cosine + ct;
+        } else {
+            sine = sine - st;
+            cosine = cosine - ct;
+        }
+    }
+    let sr = (st * square / Ivl::from(42.0 * 43.0)).mag();
+    let cr = (ct * square / Ivl::from(41.0 * 42.0)).mag();
+    (sine + Ivl::new(-sr, sr), cosine + Ivl::new(-cr, cr))
+}
+
+/// Sine/cosine with interval-enclosed quadrant reduction. The selected quadrant
+/// is an exactly representable integer; the remainder must fit the local Taylor
+/// interval. Unproved argument reduction returns the whole line in both outputs.
+pub fn sin_cos_certified(angle: Ivl) -> (Ivl, Ivl) {
+    let quadrant = (angle.mid() / std::f64::consts::FRAC_PI_2).round();
+    // Binary64 represents every integer through 2^52 exactly. This also keeps
+    // the conversion to i64 and subsequent modulo operation in their ranges.
+    if !quadrant.is_finite() || quadrant.abs() > 4_503_599_627_370_496.0 {
+        return (Ivl::whole(), Ivl::whole());
+    }
+    let tau = std::f64::consts::TAU;
+    let reduced = angle - Ivl::from(quadrant) * (Ivl::checked(tau, tau) / Ivl::from(4.0));
+    let (s, c) = sin_cos_local(reduced);
+    let negative = |x: Ivl| Ivl::from(0.0) - x;
+    // `& 3` is the Euclidean remainder by 4 in two's complement.
+    match (quadrant as i64) & 3 {
+        0 => (s, c),
+        1 => (c, negative(s)),
+        2 => (negative(s), negative(c)),
+        _ => (negative(c), s),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,5 +765,44 @@ mod tests {
             Ivl::new(0.0, 1.0).hull(Ivl::new(-1.0, 0.5)),
             Ivl::new(-1.0, 1.0)
         );
+    }
+
+    /// The Taylor steps by kept reciprocals are the steps by division, bit for bit, at
+    /// points and on intervals across the local range.
+    #[test]
+    fn kept_taylor_steps_are_the_divisions() {
+        fn divided(x: Ivl) -> (Ivl, Ivl) {
+            let square = x * x;
+            let (mut sine, mut cosine, mut st, mut ct) = (x, Ivl::from(1.0), x, Ivl::from(1.0));
+            for n in 1..=20_u32 {
+                st = st * square / Ivl::from(f64::from(2 * n * (2 * n + 1)));
+                ct = ct * square / Ivl::from(f64::from((2 * n - 1) * 2 * n));
+                if n % 2 == 0 {
+                    sine = sine + st;
+                    cosine = cosine + ct;
+                } else {
+                    sine = sine - st;
+                    cosine = cosine - ct;
+                }
+            }
+            let sr = (st * square / Ivl::from(42.0 * 43.0)).mag();
+            let cr = (ct * square / Ivl::from(41.0 * 42.0)).mag();
+            (sine + Ivl::new(-sr, sr), cosine + Ivl::new(-cr, cr))
+        }
+        let bits = |(s, c): (Ivl, Ivl)| [s.lo, s.hi, c.lo, c.hi].map(f64::to_bits);
+        for i in -1500..=1500 {
+            let x = f64::from(i) * 1.0e-3 + 1.0e-7;
+            for x in [Ivl::from(x), Ivl::new(x, x + 1.0e-9), Ivl::new(x - 0.2, x)] {
+                if x.mag() <= 1.5 {
+                    assert_eq!(bits(sin_cos_local(x)), bits(divided(x)), "{x:?}");
+                }
+            }
+        }
+        for x in [0.0, -0.0, 1.0e-300, -1.0e-200, 1.5, -1.5] {
+            assert_eq!(
+                bits(sin_cos_local(Ivl::from(x))),
+                bits(divided(Ivl::from(x)))
+            );
+        }
     }
 }

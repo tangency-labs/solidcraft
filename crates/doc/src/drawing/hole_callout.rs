@@ -26,8 +26,12 @@
 //!   start it just outside its widest rim: a hole whose start face a later cut, press-pull or
 //!   boss moved or covered reads as failed. So does a
 //!   through hole with anything of its body on its axis as far as it drills (a later join that
-//!   closed it), and a hole whose body a later pattern or mirror copies (not supported yet). A
-//!   later `solid.move` of the hole's body is followed, so the hole is
+//!   closed it, or a plug across its mouth, which closes its start); a hole a later feature put
+//!   material in off its axis, which says where from exact levels along the hole (its start,
+//!   inside it, its exit, or its line past the exit); and a hole whose body a later pattern or
+//!   mirror copies (not supported yet). Only a later feature that may add material is
+//!   looked for in the hole's space: one that only cuts or intersects, a sketch or construction
+//!   geometry, cannot. A later `solid.move` of the hole's body is followed, so the hole is
 //!   looked for where the move put it, and `start` and `direction` are in the frame of the model
 //!   as it is now (of the hole's own component, the same for every placement of it). A body
 //!   moved any other way reads as failed.
@@ -69,16 +73,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::Vec3;
+use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
 use solidcraft_kernel::affine;
-use solidcraft_kernel::bore_copies;
 
 use super::dimension::DIAMETER_SIGN;
 use crate::display_units::NumberFormat;
 use crate::expr::{Kind, Value};
 use crate::thread_forms::ThreadHand;
-use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Result, display_units};
+use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Operation, Result, display_units};
 
 /// The decimals a callout's numbers get unless asked for others: the one default dimensions take
 /// too, so a callout and a dimension on one sheet read alike.
@@ -318,7 +322,44 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
     let motion = |body: &str| later_motion(doc, model, &vals, f.id, body);
     let copied = |body: &str| later_body_copy(doc, model, f.id, body);
     let copying = later_feature_copy(doc, model, f.id);
-    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, copying)
+    let may_add = later_may_add(doc, model, f.id, &|_, _| true);
+    let lumps = if may_add { join_lumps(doc, model, f.id, &own) } else { Vec::new() };
+    // Only a later feature that can have put material within `reach` of the hole's line (through
+    // `start` along `direction`, in the model as it is now) can have put any in its space.
+    let adds_near = |start: Vec3, direction: Vec3, reach: f64| {
+        may_add
+            && later_may_add(doc, model, f.id, &|now, was| {
+                now.added_since(was).is_none_or(|boxes| boxes.iter().any(|b| line_meets_box(start, direction, reach, b)))
+            })
+    };
+    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, &adds_near, copying, &lumps)
+}
+
+/// Whether the line through `at` along `dir` passes within `reach` of the box `b`: through the
+/// box grown by `reach` each way, which holds every point that near it. Anything it cannot
+/// decide (a value out of range) passes.
+fn line_meets_box(at: Vec3, dir: Vec3, reach: f64, b: &solidcraft_geom::Aabb3) -> bool {
+    let (p, d) = ([at.x, at.y, at.z], [dir.x, dir.y, dir.z]);
+    let (lo, hi) = ([b.min.x - reach, b.min.y - reach, b.min.z - reach], [b.max.x + reach, b.max.y + reach, b.max.z + reach]);
+    if !p.iter().chain(&d).chain(&lo).chain(&hi).all(|v| v.is_finite()) {
+        return true;
+    }
+    let (mut t0, mut t1) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (((p, d), lo), hi) in p.into_iter().zip(d).zip(lo).zip(hi) {
+        if d == 0.0 {
+            if p < lo || p > hi {
+                return false;
+            }
+            continue;
+        }
+        let (a, c) = ((lo - p) / d, (hi - p) / d);
+        t0 = t0.max(a.min(c));
+        t1 = t1.min(a.max(c));
+        if t0 > t1 {
+            return false;
+        }
+    }
+    true
 }
 
 /// The Patterns and Mirrors after feature `id`, as their `features` and `bodies`.
@@ -333,6 +374,44 @@ fn later_copiers<'a>(doc: &'a Document, model: &'a Model, id: u64) -> impl Itera
             _ => None,
         }
     })
+}
+
+/// Whether a feature after feature `id` may have put material where it had none: any but a
+/// sketch or construction feature, and one that only cuts or intersects (its tools take
+/// material away and add none), evaluated or suppressed. A feature that failed counts as one
+/// that may have. Of the others, only those `near` the place in question count: it is given the
+/// model just after the feature and just before it.
+fn later_may_add(doc: &Document, model: &Model, id: u64, near: &dyn Fn(&ModelState, &ModelState) -> bool) -> bool {
+    let Some(i) = model.results.iter().position(|r| r.id == id) else { return true };
+    model.results.iter().skip(i + 1).filter(|r| !r.skipped).any(|r| {
+        let Some(g) = doc.feature(r.id) else { return true };
+        if g.suppressed {
+            return false;
+        }
+        if r.error.is_some() {
+            return true;
+        }
+        let removes = match &g.kind {
+            // Copies of features that only remove material remove material.
+            FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => {
+                copies_only_remove(doc, features)
+            }
+            FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => copies_only_remove(doc, features),
+            _ => matches!(crate::eval::feature_op(g).0, Operation::Cut | Operation::Intersect),
+        };
+        let marks = matches!(g.kind, FeatureKind::Sketch { .. }) || g.kind.is_construction();
+        !(removes || marks) && near(&r.state, &model.state_before(r.id))
+    })
+}
+
+/// Whether every feature a Pattern or Mirror of `features` replays only cuts or intersects (a
+/// hole's copies take material away and add none).
+fn copies_only_remove(doc: &Document, features: &[crate::FeatureId]) -> bool {
+    let sources: Vec<&Feature> = crate::eval::replayed_sources(doc, features)
+        .into_iter()
+        .filter(|g| !matches!(g.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. }))
+        .collect();
+    !sources.is_empty() && sources.iter().all(|g| matches!(crate::eval::feature_op(g).0, Operation::Cut | Operation::Intersect))
 }
 
 /// Whether a Pattern or Mirror after feature `id` copies the body `body` its holes are in.
@@ -400,7 +479,9 @@ fn point_at(doc: &Document, sketch: u64, id: &str) -> Option<usize> {
 
 /// Hole `index` of the Hole feature `f`, drilled into `before`, made in `own` (the model just
 /// after the feature) and found in `after` (the model as it is now), where `motion` (of the body
-/// it is in) carried it. Failed when `after` has no face of that hole there.
+/// it is in) carried it. Failed when `after` has no face of that hole there. `may_add`: whether
+/// a later feature may have put material within a distance of the hole's line (its start and
+/// direction now) ([`later_may_add`]); with none near its space, the space is not measured.
 fn measure(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -411,7 +492,9 @@ fn measure(
     index: usize,
     motion: &dyn Fn(&str) -> Result<Mat>,
     copied: &dyn Fn(&str) -> bool,
+    may_add: &dyn Fn(Vec3, Vec3, f64) -> bool,
     copying: bool,
+    lumps: &[String],
 ) -> Result<Resolution> {
     let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, modeled, face_as_drawn, to, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
@@ -422,7 +505,7 @@ fn measure(
     let frames = crate::eval::ToolFrames::install(doc, f, before);
     let (before, own) = (crate::eval::targets_as_shown(before, f, &[])?, crate::eval::targets_as_shown(own, f, &[])?);
     let before: &ModelState = &before;
-    let (holes, dir) = crate::eval::hole_spots(doc, vals, before, f)?;
+    let (holes, dir, _) = crate::eval::hole_spots(doc, vals, before, f)?;
     if holes.is_empty() || holes.len() > MAX_HOLES {
         return Err(DocError::Invalid(format!("a hole needs 1…{MAX_HOLES} points")));
     }
@@ -450,14 +533,24 @@ fn measure(
     // A hole measured from its position (#21556) is called out from the face it enters.
     let shift = crate::eval::hole_measure_shifts(vals, before, f, &holes, dir)?.get(index).copied().unwrap_or(0.0);
     let hole = &crate::eval::hole_kind_shifted(vals, hole, shift)?;
-    let form = match hole {
-        HoleKind::Simple => Form::Simple,
-        HoleKind::Drilled { tip_angle } => Form::Drilled { tip_angle: angle(tip_angle, "tip angle")? },
+    let (form, head_clearance) = match hole {
+        HoleKind::Simple => (Form::Simple, 0.0),
+        HoleKind::Drilled { tip_angle } => (Form::Drilled { tip_angle: angle(tip_angle, "tip angle")? }, 0.0),
         HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: _, bridge: _ } => {
-            Form::Counterbore { diameter: length(cb_diameter, "counterbore diameter")?, depth: length(cb_depth, "counterbore depth")? }
+            (Form::Counterbore { diameter: length(cb_diameter, "counterbore diameter")?, depth: length(cb_depth, "counterbore depth")? }, 0.0)
         }
-        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle: _ } => {
-            Form::Countersink { diameter: length(cs_diameter, "countersink diameter")?, angle: angle(cs_angle, "countersink angle")? }
+        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle: _, head_clearance } => {
+            let hc = match head_clearance {
+                Some(e) => {
+                    let v = crate::eval::val(vals, e, Kind::Length)?;
+                    if !(v.is_finite() && (0.0..MAX_LENGTH_MM).contains(&v)) {
+                        return Err(DocError::Invalid("the hole's countersink head clearance is not a non-negative length".into()));
+                    }
+                    v
+                }
+                None => 0.0,
+            };
+            (Form::Countersink { diameter: length(cs_diameter, "countersink diameter")?, angle: angle(cs_angle, "countersink angle")? }, hc)
         }
     };
     // Any thread the feature takes, by the thread service's designation of its size however it was
@@ -510,7 +603,7 @@ fn measure(
     // thread starts, below any counterbore or countersink, so that recess is added.
     let recess = match form {
         Form::Counterbore { depth, .. } => depth,
-        Form::Countersink { diameter: sink, angle } => ((sink - diameter) / 2.0).max(0.0) / (angle / 2.0).tan(),
+        Form::Countersink { diameter: sink, angle } => head_clearance + ((sink - diameter) / 2.0).max(0.0) / (angle / 2.0).tan(),
         Form::Simple | Form::Drilled { .. } => 0.0,
     };
     let thread_depth = thread_depth.map(|t| t + recess).filter(|t| t.is_finite());
@@ -566,7 +659,7 @@ fn measure(
     .max(r);
     let rim = rim + 1e-3 * (1.0 + rim);
     let start_hit = |st: &ModelState, from: Vec3, along: Vec3| {
-        first_face(st, &bore, from, along).filter(|(_, name)| !start_face.is_empty() && *name == start_face).map(|(hit, _)| hit)
+        first_face(st, &bore, &[], from, along).filter(|(_, name)| !start_face.is_empty() && *name == start_face).map(|(hit, _)| hit)
     };
     let beside = made
         .outward
@@ -580,24 +673,10 @@ fn measure(
     if !still {
         return Ok(Resolution::Failed { reason: "a later feature moved or covered the face the hole starts on".into() });
     }
-    let extent = match depth {
-        Some(depth) if now.floor => Extent::Blind { depth },
-        _ => Extent::Through,
-    };
-    // A through hole has nothing of its body on its axis, as far as it drills (through all, or
-    // its depth): a later feature closed it or put material in its way.
-    let below = 1e-3 * (1.0 + r);
-    if matches!(extent, Extent::Through)
-        && let Some((hit, _)) = first_face(after, &bore, start + direction * below, direction)
-        && depth.is_none_or(|depth| hit + below < depth)
-    {
-        let deep = hit + below;
-        return Ok(Resolution::Failed {
-            reason: format!("a later feature closed the hole or put material on its axis: it is now blind, {deep:.2} mm deep"),
-        });
-    }
     // The copies later Patterns and Mirrors made of the feature's holes, each a hole where it
-    // found material: counted when it reads as this one, apart when it does not.
+    // found material: counted when it reads as this one, apart when it does not. Read before the
+    // checks of material in the hole's way below, which bores that run into each other leave
+    // meaningless.
     let copies = if copying {
         match count_copies(after, f.id, start, direction, r) {
             Ok(copies) => copies,
@@ -608,6 +687,54 @@ fn measure(
     } else {
         Copies::default()
     };
+    let extent = match depth {
+        Some(depth) if now.floor => Extent::Blind { depth },
+        _ => Extent::Through,
+    };
+    // A through hole has nothing of its body on its axis, as far as it drills (through all, or
+    // its depth): a later feature closed it or put material in its way.
+    let below = 1e-3 * (1.0 + r);
+    // The ray starts just below the start, in the hole's mouth: material there (a plug across
+    // the mouth) closes the hole at its start, and the ray, starting inside it, would read its
+    // far face as the hole's depth.
+    let mouth = start + direction * below;
+    // The hole's space reaches `wide` from its line (the counterbore's or countersink's rim, a
+    // slice across the mouth), less a hair: material farther off is none of it.
+    let wide = match form {
+        Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
+        Form::Simple | Form::Drilled { .. } => 0.0,
+    }
+    .max(r);
+    // The reach is the rim plus twice the hair the point tests use (`below`), so a box that
+    // touches the space anywhere is always measured; a wider reach only measures more.
+    let may_add = may_add(start, direction, wide + 2e-3 * (1.0 + wide));
+    // The bore was empty just after the feature, so with no later feature adding material the
+    // mouth is not in material and nothing is read (the exact point test is left out).
+    if may_add
+        && matches!(extent, Extent::Through)
+        && bore_bodies_and(after, &bore, lumps)
+            .iter()
+            .any(|b| matches!(b.body.classify_point(mouth), Ok(PointClass::Inside | PointClass::OnBoundary)))
+    {
+        return Ok(Resolution::Failed { reason: Filled::Start.reason().into() });
+    }
+    if matches!(extent, Extent::Through)
+        && let Some((hit, _)) = first_face(after, &bore, lumps, start + direction * below, direction)
+        && depth.is_none_or(|depth| hit + below < depth)
+    {
+        let deep = hit + below;
+        return Ok(Resolution::Failed {
+            reason: format!("a later feature closed the hole or put material on its axis: it is now blind, {deep:.2} mm deep"),
+        });
+    }
+    // Material a later feature put across the mouth, in the counterbore's space or in the bore, off
+    // the axis the rays above run on, is a lip or a web the callout's depth does not describe. It
+    // comes after the check above: a through hole closed at its exit by a join is the blind hole
+    // that check names, and the join's material in the hole's way is that same closure.
+    let through = matches!(extent, Extent::Through);
+    if may_add && let Some(filled) = filled_since(&own, after, &bore, lumps, (at, dir), (start, direction), r, &form, depth, through) {
+        return Ok(Resolution::Failed { reason: filled.reason().into() });
+    }
     let callout = HoleCallout {
         count: spots.len() + copies.alike,
         unlike: copies.unlike,
@@ -690,6 +817,341 @@ fn stray_bore(st: &ModelState, id: u64, holes: &[Vec3], dir: Vec3, r: f64) -> bo
     })
 }
 
+/// Where material a later feature put in a hole's space sits, along the hole from its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Filled {
+    /// Across its mouth: it reaches the face the hole starts on.
+    Start,
+    /// In the hole, clear of its start and of a through hole's exit.
+    Inside,
+    /// Across part of a through hole's exit: it reaches the exit's farthest point from inside
+    /// the hole or from past the exit.
+    Exit,
+    /// In a through hole's line past its exit, touching none of it.
+    PastExit,
+    /// Where the material that was already in the hole's line (a through hole past its exit)
+    /// leaves the new material's place unread.
+    Unread,
+}
+
+impl Filled {
+    fn reason(self) -> &'static str {
+        match self {
+            Filled::Start => "a later feature closes part of the hole's start",
+            Filled::Inside => "a later feature puts material inside the hole",
+            Filled::Exit => "a later feature closes part of the hole's exit",
+            Filled::PastExit => "a later feature puts material in the hole's line past its exit",
+            Filled::Unread => "a later feature closes part of the hole or puts material inside it or in its line past its exit",
+        }
+    }
+}
+
+/// The bodies of `st` (B-rep) with a face whose name starts with `prefix`.
+fn bore_bodies<'a>(st: &'a ModelState, prefix: &str) -> Vec<&'a crate::ModelBody> {
+    st.bodies.iter().filter(|b| !b.body.is_mesh() && crate::naming::face_names(b).iter().any(|n| n.starts_with(prefix))).collect()
+}
+
+/// The bodies of `st` (B-rep) with a face whose name starts with `prefix`, and the bodies named in
+/// `lumps` ([`join_lumps`]).
+fn bore_bodies_and<'a>(st: &'a ModelState, prefix: &str, lumps: &[String]) -> Vec<&'a crate::ModelBody> {
+    st.bodies
+        .iter()
+        .filter(|b| !b.body.is_mesh() && (lumps.contains(&b.name) || crate::naming::face_names(b).iter().any(|n| n.starts_with(prefix))))
+        .collect()
+}
+
+/// The bodies of the final model that are material a later Join added to the hole's own body but
+/// that the join left as a lump of its own (a plug meeting a countersink's cone along one circle
+/// is split off the body: the hole's faces are in the other lump), by name in the final model.
+///
+/// Decided by the model's lineage, never by a name or a point: a lump is a body a Join feature
+/// produced that was split off a body (`split_from`) made by the same feature as a body of the
+/// hole (`feature`), and is not one of the hole's own. A body of its own (operation new) has a
+/// feature of its own and no `split_from`, so it is never one, whatever it is called or where it is.
+fn join_lumps(doc: &Document, model: &Model, id: u64, own: &ModelState) -> Vec<String> {
+    let Some(i) = model.results.iter().position(|r| r.id == id) else { return Vec::new() };
+    // The features that made the bodies the hole feature drilled.
+    let prefix = format!("F{id}:");
+    let drilled = |b: &crate::ModelBody| crate::naming::face_names(b).iter().any(|n| n.starts_with(&prefix));
+    let made: Vec<_> = own.bodies.iter().filter(|b| !b.body.is_mesh() && drilled(b)).map(|b| b.feature).collect();
+    let is_lump = |b: &crate::ModelBody| !b.body.is_mesh() && b.split_from.is_some() && made.contains(&b.feature);
+    let mut joined = false;
+    let mut before: &ModelState = own;
+    for r in model.results.iter().skip(i + 1).filter(|r| !r.skipped) {
+        let Some(g) = doc.feature(r.id).filter(|g| !g.suppressed) else { continue };
+        if r.error.is_none() && matches!(crate::eval::feature_op(g).0, Operation::Join) {
+            joined |= r.state.bodies.iter().any(|b| is_lump(b) && before.body(&b.name).is_none());
+        }
+        before = &r.state;
+    }
+    if !joined {
+        return Vec::new();
+    }
+    model.state().bodies.iter().filter(|b| is_lump(b) && !drilled(b)).map(|b| b.name.clone()).collect()
+}
+
+/// How far from the start `at` any point of `bodies` lies, at most: to the farthest corner of
+/// each one's exact box (solidcore-ops' `box_max_distance_to_point`), the farthest of them, so
+/// the hole's space followed this far along it leaves none of them out. `None` when no box
+/// can be measured.
+fn reach_from(bodies: &[&crate::ModelBody], at: Vec3) -> Option<f64> {
+    bodies
+        .iter()
+        .filter_map(|b| b.body.exact_bounds().ok())
+        .filter_map(|bb| {
+            let corner = |v: Vec3| [v.x, v.y, v.z];
+            solidcraft_kernel::box_max_distance_to_point(corner(bb.min), corner(bb.max), [at.x, at.y, at.z]).ok()
+        })
+        .filter(|d| d.is_finite())
+        .reduce(f64::max)
+}
+
+/// The material of `bodies` inside `tools`: each piece of it, and its volume (a failed piece
+/// counts as none).
+fn common(bodies: &[&crate::ModelBody], tools: &[solidcraft_kernel::Body]) -> (f64, Vec<solidcraft_kernel::Body>) {
+    use solidcraft_kernel::BoolOp;
+    let (mut total, mut pieces) = (0.0, Vec::new());
+    for b in bodies {
+        for tool in tools {
+            if let Ok(Some(piece)) = solidcraft_kernel::boolean(tool, &b.body, BoolOp::Intersect) {
+                total += piece.volume_at(0.0).unwrap_or(0.0).max(0.0);
+                pieces.push(piece);
+            }
+        }
+    }
+    (total, pieces)
+}
+
+/// The space a hole leaves empty, from its start `at` (drilling along `dir`) as far as `run`:
+/// the bore of radius `r`, the counterbore or countersink of `form`, and a thin slice above the
+/// start across the mouth, drawn a hair (`e`) inside the hole's faces so that its own walls and
+/// floor are not in it. Empty when the hole is too small to draw one.
+fn hole_space(at: Vec3, dir: Vec3, r: f64, form: &Form, run: f64) -> (Vec<solidcraft_kernel::Body>, f64) {
+    let wide = match form {
+        Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
+        Form::Simple | Form::Drilled { .. } => 0.0,
+    }
+    .max(r);
+    let e = 1e-3 * (1.0 + wide);
+    let top = e;
+    if !(wide.is_finite() && run.is_finite() && run > 4.0 * e && r > 2.0 * e) {
+        return (Vec::new(), e);
+    }
+    // The profile in (distance from the axis, height above the start).
+    let mut pts: Vec<[f64; 2]> = vec![[0.0, top]];
+    match form {
+        Form::Simple | Form::Drilled { .. } => pts.push([r - e, top]),
+        Form::Counterbore { diameter, depth: cb } => {
+            if !(*cb > 2.0 * e && *cb < run) {
+                return (Vec::new(), e);
+            }
+            pts.extend([[diameter / 2.0 - e, top], [diameter / 2.0 - e, e - cb], [r - e, e - cb]]);
+        }
+        Form::Countersink { diameter, angle } => {
+            let sink = ((diameter / 2.0 - r).max(0.0)) / (angle / 2.0).tan();
+            if !(sink.is_finite() && sink > 2.0 * e && sink < run) {
+                return (Vec::new(), e);
+            }
+            pts.extend([[diameter / 2.0 - e, top], [diameter / 2.0 - e, 0.0], [r - e, -sink]]);
+        }
+    }
+    pts.extend([[r - e, e - run], [0.0, e - run]]);
+    (solidcraft_kernel::revolve_about_axis(at, dir, &pts), e)
+}
+
+/// How deep below its start `at` (drilling along `dir`) a through hole of radius `r` exits the
+/// bodies of `own` (the model just after the hole) that hold it, at its exit's farthest point:
+/// the deepest level of their material in a thin sleeve round the bore, `w` wide, followed as
+/// far as `reach`. `None` when no sleeve can be drawn or none of it holds material.
+fn exit_depth(own: &[&crate::ModelBody], at: Vec3, dir: Vec3, r: f64, w: f64, reach: f64) -> Option<f64> {
+    if !(reach.is_finite() && reach > 0.0 && w > 0.0) {
+        return None;
+    }
+    let tools = solidcraft_kernel::revolve_about_axis(at, dir, &[[0.0, w], [r + w, w], [r + w, -reach - w], [0.0, -reach - w]]);
+    let (_, pieces) = common(own, &tools);
+    pieces
+        .iter()
+        .filter_map(|p| solidcraft_kernel::levels_along_direction(p, at, dir).ok())
+        .map(|[_, high]| high)
+        .filter(|h| h.is_finite())
+        .reduce(f64::max)
+}
+
+/// Whether `after` (the model as it is now, the hole at `to`, moved with its body) has more
+/// material in the hole's space than `own` (the model just after the hole feature, the hole at
+/// `from`) had, and where it sits. The space runs to the hole's depth, or for a hole with none
+/// as far as its bodies reach along it, in either model; `through` is a hole that reads through.
+/// The model now is measured first: an open hole has none, and the model before is not read.
+#[allow(clippy::too_many_arguments)]
+fn filled_since(
+    own: &ModelState,
+    after: &ModelState,
+    prefix: &str,
+    lumps: &[String],
+    from: (Vec3, Vec3),
+    to: (Vec3, Vec3),
+    r: f64,
+    form: &Form,
+    depth: Option<f64>,
+    through: bool,
+) -> Option<Filled> {
+    let (was_bodies, now_bodies) = (bore_bodies(own, prefix), bore_bodies_and(after, prefix, lumps));
+    let reach = || match (reach_from(&was_bodies, from.0), reach_from(&now_bodies, to.0)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let run = depth.or_else(reach)?;
+    if prefilter_enabled() && space_clear(&now_bodies, to, r, form, run, through) {
+        return None;
+    }
+    let (tools, e) = hole_space(to.0, to.1, r, form, run);
+    let (now, pieces) = common(&now_bodies, &tools);
+    let least = 1e-6 * (1.0 + r * r);
+    if now <= least {
+        return None;
+    }
+    let (was_tools, _) = hole_space(from.0, from.1, r, form, run);
+    let (was, _) = common(&was_bodies, &was_tools);
+    if now <= was + least {
+        return None;
+    }
+    if was > least {
+        return Some(Filled::Unread);
+    }
+    // Where the new material lies along the hole, from its start, exactly.
+    let levels: Vec<[f64; 2]> = pieces.iter().filter_map(|p| solidcraft_kernel::levels_along_direction(p, to.0, to.1).ok()).collect();
+    let (Some(low), Some(high)) = (levels.iter().map(|l| l[0]).reduce(f64::min), levels.iter().map(|l| l[1]).reduce(f64::max)) else {
+        return Some(Filled::Unread);
+    };
+    if low <= 2.0 * e {
+        return Some(Filled::Start);
+    }
+    if !through {
+        return Some(Filled::Inside);
+    }
+    let Some(exit) = exit_depth(&was_bodies, from.0, from.1, r, 4.0 * e, run) else { return Some(Filled::Unread) };
+    Some(if low > exit + 2.0 * e {
+        Filled::PastExit
+    } else if high >= exit - 2.0 * e {
+        Filled::Exit
+    } else {
+        Filled::Inside
+    })
+}
+
+thread_local! {
+    static PREFILTER_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn prefilter_enabled() -> bool {
+    !PREFILTER_OFF.with(std::cell::Cell::get)
+}
+
+/// Runs `f` with the exact pre-check of [`space_clear`] off on this thread, so every callout
+/// measures the hole's space with the full check. Tests use it to show that the pre-check never
+/// changes an answer.
+#[doc(hidden)]
+pub fn without_space_prefilter<R>(f: impl FnOnce() -> R) -> R {
+    let before = PREFILTER_OFF.with(|c| c.replace(true));
+    let out = f();
+    PREFILTER_OFF.with(|c| c.set(before));
+    out
+}
+
+/// `p` moved `t` along `d`.
+fn axpy(p: [f64; 3], d: [f64; 3], t: f64) -> [f64; 3] {
+    [p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t]
+}
+
+/// Whether the exact geometry of `bodies` proves that none of their material lies in the space
+/// of the hole drilled at `to` (start, direction), so [`filled_since`] has nothing to measure. Only
+/// ever `true` when that is proved; any doubt (a form it does not read, a face it cannot place,
+/// a tolerance, a failure of the kernel) is `false` and the space is measured as always. It
+/// reads each body's exact box and exact record, never a mesh.
+///
+/// The space is the solid of revolution of [`hole_space`]: for a simple or drilled hole, the
+/// cylinder of radius `rho = r - e` about the axis through `at` along `a`, from `e` above the
+/// start to `run - e` below it. Let `m = e / 2`.
+///
+/// Proof. A body's material is a closed region and its boundary is its faces. Say every face
+/// of the body is at least `m` from the space. The inside of the space is connected, so it is
+/// wholly inside the material or wholly outside it, and it holds the mouth point on the axis
+/// (`e` below the start): if that point is not in the material, none of the space is, the
+/// body's share of it has no volume and `filled_since`'s boolean would return nothing. The mouth
+/// point is outside every body already for a through hole (`measure` fails the hole otherwise,
+/// before this); a blind hole is classified here, exactly. A body whose exact box is clear of the
+/// space's box has no face or material there, whatever its faces are. For the other bodies each
+/// face is placed by its exact surface, a superset of the face:
+///
+/// - a plane, when the whole space is on one side of it by more than `m` (a plane beside the
+///   hole, above it or below it);
+/// - a cylinder with an axis parallel to the hole's, when the space is inside it or outside it by
+///   more than `m` (the hole's own bore, another hole, a round corner);
+/// - a plane across the axis (the face the hole starts on, the faces at its exit), by its trim:
+///   every edge of the face (lines and circles) is more than `rho + m` from the point `c` where
+///   the plane meets the axis, so the disc of radius `rho` about `c`, which holds all of the
+///   space that is in the plane, is wholly in the face or wholly out of it, and the kernel says
+///   `c` is not on the face. A plug across the hole has a face with `c` on it, a web has an edge
+///   near `c`, so each fails here and is measured;
+/// - nothing else (cone, sphere, torus, spline, a tilted plane across the hole): not proved.
+///
+/// Faces are placed by geometry, never by name, so a feature that kept or changed the hole's face
+/// names changes nothing. Material in the mouth slice above the start, in the bore or in the
+/// stretch past the exit has a face meeting the space, or the body swallows the space (the mouth
+/// point is in it); each of those is `false`.
+fn space_clear(bodies: &[&crate::ModelBody], to: (Vec3, Vec3), r: f64, form: &Form, run: f64, mouth_open: bool) -> bool {
+    if !matches!(form, Form::Simple | Form::Drilled { .. }) {
+        return false;
+    }
+    let (at, dir) = ([to.0.x, to.0.y, to.0.z], [to.1.x, to.1.y, to.1.z]);
+    let l = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if !((l - 1.0).abs() < 1e-6) {
+        return false;
+    }
+    let a = [dir[0] / l, dir[1] / l, dir[2] / l];
+    let e = 1e-3 * (1.0 + r);
+    if !(r.is_finite() && run.is_finite() && at.iter().all(|x| x.is_finite()) && run > 4.0 * e && r > 2.0 * e) {
+        return false;
+    }
+    let (rho, m) = (r - e, e / 2.0);
+    // The space's axis runs from `top` (e above the start) to `bottom`.
+    let (top, bottom) = (axpy(at, a, -e), axpy(at, a, run - e));
+    let reach = rho + m;
+    let lo = [top[0].min(bottom[0]) - reach, top[1].min(bottom[1]) - reach, top[2].min(bottom[2]) - reach];
+    let hi = [top[0].max(bottom[0]) + reach, top[1].max(bottom[1]) + reach, top[2].max(bottom[2]) + reach];
+    let mouth = axpy(at, a, e);
+    let mouth = Vec3::new(mouth[0], mouth[1], mouth[2]);
+    for b in bodies {
+        let body = &b.body;
+        let tol = body.tolerance();
+        if body.is_mesh() || !(tol.is_finite() && tol <= e / 8.0) {
+            return false;
+        }
+        let Ok(bb) = body.exact_bounds() else { return false };
+        if bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() {
+            return false;
+        }
+        let pad = 2.0 * tol + 1e-6;
+        let apart = bb.max.x + pad < lo[0]
+            || hi[0] < bb.min.x - pad
+            || bb.max.y + pad < lo[1]
+            || hi[1] < bb.min.y - pad
+            || bb.max.z + pad < lo[2]
+            || hi[2] < bb.min.z - pad;
+        if apart {
+            continue;
+        }
+        if !mouth_open && !matches!(body.classify_point(mouth), Ok(PointClass::Outside)) {
+            return false;
+        }
+        let (t, bt) = (Vec3::new(top[0], top[1], top[2]), Vec3::new(bottom[0], bottom[1], bottom[2]));
+        if !body.faces_clear_of_cylinder(t, bt, rho, m) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The cosine of the angle between unit directions `a` and `b`, through the kernel
 /// ([`affine::distance_along`] from the origin).
 fn cosine(a: Vec3, b: Vec3) -> f64 {
@@ -766,13 +1228,13 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, (r, sized): (f
 
 /// The first face met by the ray from `from` along `along` among the bodies of `st` that have a
 /// face of the bore whose names start with `prefix`, as its distance and its name.
-fn first_face(st: &ModelState, prefix: &str, from: Vec3, along: Vec3) -> Option<(f64, String)> {
+fn first_face(st: &ModelState, prefix: &str, lumps: &[String], from: Vec3, along: Vec3) -> Option<(f64, String)> {
     st.bodies
         .iter()
         .filter(|b| !b.body.is_mesh())
         .filter_map(|b| {
             let names = crate::naming::face_names(b);
-            if !names.iter().any(|n| n.starts_with(prefix)) {
+            if !names.iter().any(|n| n.starts_with(prefix)) && !lumps.contains(&b.name) {
                 return None;
             }
             let (hit, face) = b.body.raycast_face(from, along)?;

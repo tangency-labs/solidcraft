@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names]; preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations and placed images ({type: drawing, drawing, object}); each view takes its annotations with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, sketches, fills, images?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names]; preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, placed_symbols, sketches, fills, images?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -58,7 +58,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-/// Deletes the views and annotations `items` name in the drawing open, as one change: the
+/// Deletes the views, annotations and placed symbols `items` name in the drawing open, as one change: the
 /// record's removal ([`solidcraft_doc::drawing::Drawing::remove_objects`]), with no model evaluated. A
 /// view takes its sketches and their fills with it; the reply lists them too.
 fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value> {
@@ -97,17 +97,19 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             notes: None,
             centre_marks: None,
             centre_lines: None,
+            placed_symbols: None,
             sketches: None,
             fills: None,
             images: None,
+            warnings: Vec::new(),
             param_warnings: Vec::new(),
         })
         .map_err(|error| bad(cmd, error.to_string()));
     }
     let with_projected = super::drawing_sheet::contents_delete(cmd, p, "a view goes with the views projected or cut from it")?;
     let open = s.drawing(cmd)?.clone();
-    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines) =
-        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines, mut placed) =
+        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut images = Vec::new();
     for item in items {
         let Sel::Drawing { drawing, object } = item else { return Err(model()) };
@@ -126,6 +128,8 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             centre_marks.push(*object);
         } else if open.centre_line(*object).is_some() {
             centre_lines.push(*object);
+        } else if open.placed_symbols.by_id(*object).is_some() {
+            placed.push(*object);
         } else if open.sheet_images.by_id(*object).is_some() {
             images.push(*object);
         } else {
@@ -138,6 +142,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         && notes.is_empty()
         && centre_marks.is_empty()
         && centre_lines.is_empty()
+        && placed.is_empty()
         && images.is_empty()
     {
         return Err(bad(cmd, "nothing to delete"));
@@ -178,6 +183,9 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     gone.centre_lines.extend(centre_lines);
     gone.centre_lines.sort_unstable();
     gone.centre_lines.dedup();
+    gone.placed_symbols.extend(placed);
+    gone.placed_symbols.sort_unstable();
+    gone.placed_symbols.dedup();
     gone.images.extend(images);
     gone.images.sort_unstable();
     gone.images.dedup();
@@ -202,9 +210,11 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         notes: Some(listed(&gone.notes)),
         centre_marks: Some(listed(&gone.centre_marks)),
         centre_lines: Some(listed(&gone.centre_lines)),
+        placed_symbols: Some(listed(&gone.placed_symbols)),
         sketches: Some(listed(&gone.sketches)),
         fills: Some(listed(&gone.fills)),
         images: (!gone.images.is_empty()).then(|| listed(&gone.images)),
+        warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
@@ -392,8 +402,16 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         done = true;
     }
     // Faces of a body that is going anyway are left to it; the rest become Delete Face features.
+    let mut warnings = Vec::new();
     for (body, points) in faces.iter().filter(|(b, _)| !bodies.contains(b)) {
-        sub(s, "face.delete", json!({ "faces": points, "body": body }))?;
+        // Selection points are in the viewport's frame. A nested feature expects local picks.
+        let params = json!({ "faces": points, "body": body });
+        let params = crate::frames::prepare_world_picks(s, "face.delete", &params)?.unwrap_or(params);
+        let _local = crate::frames::local_geometry();
+        let made = sub(s, "face.delete", params)?;
+        if let Some(id) = made.get("feature").and_then(Value::as_u64) {
+            warnings.extend(s.model.state().grown_faces(id).map(solidcraft_doc::GrownFaces::notice));
+        }
         done = true;
     }
     if !features.is_empty() {
@@ -484,9 +502,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         notes: None,
         centre_marks: None,
         centre_lines: None,
+        placed_symbols: None,
         sketches: None,
         fills: None,
         images: None,
+        warnings,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
