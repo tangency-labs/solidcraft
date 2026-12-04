@@ -454,6 +454,43 @@ cargo run -p solidcraft-gpu --example penumbra_finite_slab -- NEW_OUTPUT_DIRECTO
 python tools/penumbra/checks/check_finite_slab_native.py NEW_OUTPUT_DIRECTORY
 ```
 
+### Native transverse interpenetration control
+
+The experimental contact fixture now renders a genuine intersection between
+two exact aligned closed boxes. It certifies one inset transverse cut,
+refuses multiple-axis, shallow, enclosed or merely bonded inputs in this
+lane, and leaves the normal host unchanged. Analytic closed-volume entry
+and exit events decide which boundary is reached first. When packed float
+distances are close, the renderer compares compensated face parameters;
+if the ordering is still uncertified, the diagnostic refuses. It does
+not apply the bonded-face tie rule to a transverse crossing.
+
+The three typed controls absorb, reflect fixed energy, or evaluate explicit
+synthetic complex index. Reflection inside glass remains in the incident
+dielectric and applies Beer attenuation along both legs. From the opposite
+side a ray can meet the conductor first, through air with no glass absorption.
+Both backends completed 16 native frames with identical reversed-capture
+exports. In the narrow views, front, reverse and oblique rays agreed with the
+independent rational/complex-angle reference within 0.000008 in linear RGB
+for matched-index glass. The additional IOR 1.48 front case matched the
+analytic internal-return series within 0.000082 in channel mean. Of 176
+archived exports, 168 were byte identical; eight Radeon conductor EXRs
+changed at most 2.4e-7 in linear RGB with unchanged alpha. Their PNGs and
+all other archived outputs remained identical.
+
+These are constrained synthetic boxes, not the original curved Opus
+contacts. No inferred material, extra opaque body, mixed finite rig, or
+rough conductor is admitted by this control.
+
+![Actual native optical crossing test](gallery/optical-contact-crossing-native.png)
+
+[Independent references and native evidence](../../tools/penumbra/evidence/optical-contact-crossing-native.json).
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_crossing_contact -- NEW_OUTPUT_DIRECTORY
+python tools/penumbra/checks/check_crossing_contact_native.py NEW_OUTPUT_DIRECTORY
+```
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

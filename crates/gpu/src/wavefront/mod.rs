@@ -223,6 +223,31 @@ pub fn finite_slab_transmission_benchmark_host() -> Result<ImageHost> {
     }))
 }
 
+/// Native crossing of two exact aligned boxes; no arbitrary mesh admission.
+#[doc(hidden)]
+pub fn crossing_absorber_benchmark_host() -> Result<ImageHost> {
+    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    ImageHost::with_executor(Arc::new(Executor {
+        gpu, caustic: None, workload: Workload::CrossingAbsorber, brush: Vec::new(), layout: None,
+    }))
+}
+
+#[doc(hidden)]
+pub fn crossing_reflector_benchmark_host() -> Result<ImageHost> {
+    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    ImageHost::with_executor(Arc::new(Executor {
+        gpu, caustic: None, workload: Workload::CrossingReflector, brush: Vec::new(), layout: None,
+    }))
+}
+
+#[doc(hidden)]
+pub fn crossing_conductor_benchmark_host() -> Result<ImageHost> {
+    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    ImageHost::with_executor(Arc::new(Executor {
+        gpu, caustic: None, workload: Workload::CrossingConductor, brush: Vec::new(), layout: None,
+    }))
+}
+
 /// One certified closed mesh carrying polished C/d/F band dispersion.
 #[doc(hidden)]
 pub fn dispersive_closed_mesh_benchmark_host() -> Result<ImageHost> {
@@ -412,6 +437,9 @@ enum Workload {
     AbsorbingContact,
     ReflectingContact,
     ConductingContact,
+    CrossingAbsorber,
+    CrossingConductor,
+    CrossingReflector,
     FiniteSlabTransmission,
     CompatibilityShadows,
     MixedAuthoredGlass,
@@ -424,7 +452,7 @@ impl Workload {
             Self::Standard => LIMIT_TRIANGLES,
             Self::ManyPolishedOptics => 8192,
             Self::FiniteSlabTransmission => 14,
-            Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact => 24,
+            Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor => 24,
             Self::CombinedOpticalPlacement => 208_000,
             Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
             Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
@@ -447,7 +475,7 @@ impl Workload {
         match self {
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => textured::AtlasPolicy::ExtendedAuthored,
             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
-            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::FiniteSlabTransmission | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
+            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor | Self::FiniteSlabTransmission | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
         }
     }
 
@@ -460,14 +488,18 @@ impl Workload {
     }
 
     fn ideal_contact(self) -> bool {
-        matches!(self, Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact)
+        matches!(self, Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor)
+    }
+
+    fn ideal_crossing(self) -> bool {
+        matches!(self, Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor)
     }
 
     fn ideal_contact_mode(self) -> u8 {
         match self {
-            Self::AbsorbingContact => 1,
-            Self::ReflectingContact => 2,
-            Self::ConductingContact => 3,
+            Self::AbsorbingContact | Self::CrossingAbsorber => 1,
+            Self::ReflectingContact | Self::CrossingReflector => 2,
+            Self::ConductingContact | Self::CrossingConductor => 3,
             _ => 0,
         }
     }
@@ -869,6 +901,7 @@ struct OpticalVolume {
     prism_planes: Option<[[f32; 4]; 5]>,
     ideal_opaque_box: Option<[V3; 2]>,
     ideal_contact_mode: u8,
+    crossing_opaque_occurrence: Option<u32>,
     mesh: bool,
     straight_shadow: bool,
     finite_slab: bool,
@@ -986,6 +1019,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         prism_planes: None,
         ideal_opaque_box: None,
         ideal_contact_mode: 0,
+        crossing_opaque_occurrence: None,
         mesh,
         straight_shadow: dielectric.shadow_transmission() && !finite_slab,
         finite_slab,
@@ -1141,7 +1175,7 @@ fn lower_scene_profile(
 }
 
 fn certify_ideal_contact(scene:&ProductScene, geometry:&mut [Triangle],
-    glass:&mut [OpticalVolume], origin:Vec3, mode:u8)->Result<()> {
+    glass:&mut [OpticalVolume], origin:Vec3, mode:u8, crossing:bool)->Result<()> {
     let [g] = glass else { return Err(scene_error("Penumbra absorber fixture needs one glass box")); };
     if scene.meshes.len()==1 { return Ok(()); } // no-absorber control
     let idx=1-g.body;
@@ -1159,7 +1193,20 @@ fn certify_ideal_contact(scene:&ProductScene, geometry:&mut [Triangle],
     // inset positive-area overlap. Not an interpenetrating-solid rule.
     let bonded=(0..3).any(|axis| (hi[axis]==g.lo[axis] || lo[axis]==g.hi[axis])
         && (0..3).filter(|k|*k!=axis).all(inset));
-    if !enclosed && !bonded {
+    if crossing {
+        // Exactly one transverse slice: a front cap is strictly in glass,
+        // its opposite cap is strictly beyond one glass support plane, and
+        // the other two dimensions are inset. No common face or grazing.
+        let provable=(0..3).any(|axis| {
+            let at_high=lo[axis]-g.lo[axis]>=CLEARANCE && g.hi[axis]-lo[axis]>=CLEARANCE
+                && hi[axis]-g.hi[axis]>=CLEARANCE;
+            let at_low=hi[axis]-g.lo[axis]>=CLEARANCE && g.hi[axis]-hi[axis]>=CLEARANCE
+                && g.lo[axis]-lo[axis]>=CLEARANCE;
+            (at_high || at_low) && (0..3).filter(|k|*k!=axis).all(inset)
+        });
+        if !provable {return Err(scene_error("Penumbra crossing requires exactly one inset transverse slab cut"));}
+        g.crossing_opaque_occurrence=Some(occurrence);
+    } else if !enclosed && !bonded {
         return Err(scene_error("Penumbra absorber requires strict enclosure or one exact inset bonded face"));
     }
     g.ideal_opaque_box=Some([lo,hi]);
@@ -1383,6 +1430,9 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
                 // Box-only descriptor; prism plane interpretation is unchanged.
                 planes[0]=[lo[0],lo[1],lo[2],f32::from(g.ideal_contact_mode)];
                 planes[1]=[hi[0],hi[1],hi[2],0.0];
+                if let Some(occurrence)=g.crossing_opaque_occurrence {
+                    planes[4]=[occurrence as f32,0.0,0.0,1.0];
+                }
                 match g.ideal_contact_mode {
                     // Prescribed passive power fractions.
                     2 => planes[2]=[0.25,0.5,0.75,0.0],
@@ -1549,6 +1599,9 @@ impl ImageExecutor for Executor {
                     || l.directional_lights.iter().next().is_some() || l.sun.is_some()) {
                 return Err(invalid("Penumbra absorber fixture needs bounded environment-only lighting without maps, HDRI or aging"));
             }
+            if self.workload.ideal_crossing() && (scene.meshes.len()!=2 || o.lighting.is_none()) {
+                return Err(invalid("Penumbra crossing fixture requires both boxes and explicit environment lighting"));
+            }
             if scene.meshes.iter().filter(|b|b.transmission.is_some()).count()!=1
                 || scene.meshes.iter().any(|b| b.mesh.triangles.len()!=12 || b.opacity!=1.0 || !b.faces.is_empty()
                 || if let Some(t)=b.transmission {
@@ -1678,7 +1731,7 @@ impl ImageExecutor for Executor {
         let mut geometry = lower_scene_profile(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
             &mut glass, cancel, self.workload.recover_opaque_triangle())?;
         if self.workload.ideal_contact() {
-            certify_ideal_contact(scene, &mut geometry, &mut glass, request.camera.target, self.workload.ideal_contact_mode())?;
+            certify_ideal_contact(scene, &mut geometry, &mut glass, request.camera.target, self.workload.ideal_contact_mode(), self.workload.ideal_crossing())?;
         }
         if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
@@ -1699,7 +1752,7 @@ impl ImageExecutor for Executor {
         let mut geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
             &mut glass, &cancel, self.workload.recover_opaque_triangle())?;
         if self.workload.ideal_contact() {
-            certify_ideal_contact(&scene, &mut geometry, &mut glass, request.camera.target, self.workload.ideal_contact_mode())?;
+            certify_ideal_contact(&scene, &mut geometry, &mut glass, request.camera.target, self.workload.ideal_contact_mode(), self.workload.ideal_crossing())?;
         }
         if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), &cancel)?;

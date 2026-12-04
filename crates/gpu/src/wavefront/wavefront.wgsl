@@ -210,7 +210,8 @@ fn triangle_hit(t: Triangle,o: vec3<f32>,d: vec3<f32>,end: f32) -> f32 {
 struct Hit { distance: f32, index:u32, error:u32 };
 const IDEAL_ABSORBER: u32 = 0xfffffffdu;
 const IDEAL_REFLECTOR_BASE: u32 = 0xfffffff0u;
-fn inside_ideal_contact_entry(slot:u32,o:vec3<f32>,d:vec3<f32>,exit:f32)->Hit {
+fn inside_ideal_contact_entry(slot:u32,o:vec3<f32>,d:vec3<f32>,stop:Hit)->Hit {
+    let exit=stop.distance;
     let lo=camera.optical[slot].planes[0];
     let hi=camera.optical[slot].planes[1].xyz;
     let miss=Hit(exit,MISS,0u);
@@ -234,6 +235,36 @@ fn inside_ideal_contact_entry(slot:u32,o:vec3<f32>,d:vec3<f32>,exit:f32)->Hit {
     }
     // A certified bonded backing shares identical packed plane coordinates,
     // so the repeated slab arithmetic gives the same distance at the tie.
+    let crossing=camera.optical[slot].planes[4].w>0.0;
+    if crossing && near>=0.0 && near<far && exit<FAR {
+        // Different surfaces have no certified coincident-face priority.
+        // Do not guess the ordering when their hit distances are unresolved.
+        let margin=32.0*1.1920929e-7*max(1.0,max(abs(near),abs(exit)));
+        if abs(near-exit)<=margin {
+            // Compare packed rational face parameters before we assign the
+            // material entry. Use compensated differences and the opposite
+            // denominator; no division and no arbitrary bump at the seam.
+            if stop.index<GLASS_SIDE_BASE || stop.index>=IDEAL_REFLECTOR_BASE {
+                return Hit(exit,MISS,16u);
+            }
+            let af=entry_face;
+            let gf=(stop.index-GLASS_SIDE_BASE)%6u;
+            let ax=af/2u;
+            let gx=gf/2u;
+            let ap=select(lo[ax],hi[ax],(af&1u)!=0u);
+            let gp=select(camera.optical[slot].lo[gx],camera.optical[slot].hi[gx],(gf&1u)!=0u);
+            let an=shell_dp_sum(ap,-o[ax])*sign(d[ax]);
+            let gn=shell_dp_sum(gp,-o[gx])*sign(d[gx]);
+            let left=shell_dp_mul(an,vec2(abs(d[gx]),0.0));
+            let right=shell_dp_mul(gn,vec2(abs(d[ax]),0.0));
+            let delta=shell_dp_sub(left,right);
+            let ordering=delta.x+delta.y;
+            let residual=1.0e-12*max(1.0,max(abs(left.x),abs(right.x)));
+            if abs(ordering)<=residual {return Hit(exit,MISS,16u);}
+            if ordering<0.0 {return Hit(near,select(IDEAL_ABSORBER,IDEAL_REFLECTOR_BASE+entry_face,lo.w>=2.0),0u);}
+            return miss;
+        }
+    }
     if near>=0.0 && near<far && near<=exit {
         return Hit(near,select(IDEAL_ABSORBER,IDEAL_REFLECTOR_BASE+entry_face,lo.w>=2.0),0u);
     }
@@ -364,14 +395,13 @@ fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, 
         // With disjoint supports, an interior ray must first exit its own volume.
         if medium>0.0 && camera.optical[slot].lo.w!=medium {continue;}
         let hit=glass_boundary(o,d,result.distance,medium>0.0,slot);
-        if hit.index!=MISS {
-            result=hit;
-            if medium>0.0 {
-                let contact=inside_ideal_contact_entry(slot,o,d,result.distance);
-                if contact.index!=MISS {result=contact;}
-            }
-            if any {return result;}
+        if hit.index!=MISS {result=hit;}
+        if (medium>0.0 && hit.index!=MISS) || (camera.optical[slot].planes[4].w>0.0 && camera.optical[slot].hi.w==0.0) {
+            let contact=inside_ideal_contact_entry(slot,o,d,result);
+            if contact.error!=0u {return Hit(result.distance,result.index,contact.error);}
+            if contact.index!=MISS {result=contact;}
         }
+        if any && result.index!=MISS {return result;}
     }
     let mesh_scene=camera.optical_meta.z>0u;
     var previous_plane=0.0;
@@ -425,7 +455,7 @@ fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, 
                     // can put its origin behind the source despite EPS.
                     // Exclude only the previous triangle, never its body
                     // or adjacent surfaces; primary visibility passes MISS.
-                    if index==excluded || (medium>0.0 && t.color.w<0.0) {continue;}
+                    if index==excluded || (t.color.w<0.0 && (medium>0.0 || camera.optical[0].planes[4].w>0.0)) {continue;}
                     dist=triangle_hit(t,o,d,result.distance);
                     take=dist<result.distance;
                 }
@@ -1033,7 +1063,10 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         rays[i]=ray;return;
     }
     if ray.state.y==IDEAL_ABSORBER {
-        if ray.medium.w==0.0 || ray.value.w==0.0 {ray.state.w|=16u;}
+        if ray.medium.w==0.0 {
+            if camera.optical[0].planes[4].w==0.0 {ray.state.w|=16u;}
+            if ray.value.w==0.0 {ray.o.w=camera.optical[0].planes[4].x;ray.value.w=1.0;}
+        } else if ray.value.w==0.0 {ray.state.w|=16u;}
         // This typed BRDF returns no reflected or emitted energy. Only the
         // certified first opaque event terminates; other interior hits
         // still fail closed below. No fictitious glass-to-air bounce.
@@ -1041,9 +1074,11 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         rays[i]=ray;return;
     }
     if ray.state.y>=IDEAL_REFLECTOR_BASE && ray.state.y<IDEAL_REFLECTOR_BASE+6u {
-        if ray.medium.w==0.0 || ray.value.w==0.0 || camera.optical[0].planes[0].w<2.0 {
+        let inside=ray.medium.w>0.0;
+        if (inside && ray.value.w==0.0) || (!inside && camera.optical[0].planes[4].w==0.0) || camera.optical[0].planes[0].w<2.0 {
             ray.state.w|=16u;rays[i]=ray;return;
         }
+        if ray.value.w==0.0 {ray.o.w=camera.optical[0].planes[4].x;ray.value.w=1.0;}
         let face=ray.state.y-IDEAL_REFLECTOR_BASE;
         let axis=face/2u;
         let high=(face&1u)!=0u;
@@ -1056,7 +1091,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         // Reflection does not exit the dielectric. Beer attenuation must
         // account for this leg as well as the separate reflected leg.
         ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w)
-            *contact_reflectance(abs(reflected[axis]),camera.optical[0].attenuation_ior.w),ray.weight.w);
+            *contact_reflectance(abs(reflected[axis]),select(1.0,camera.optical[0].attenuation_ior.w,inside)),ray.weight.w);
         let q=atomicAdd(&outgoing.size,1u);
         if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
         rays[i]=ray;return;
