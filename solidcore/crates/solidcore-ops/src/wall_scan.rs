@@ -5,8 +5,9 @@
 //! whether the space after a wall is a tube's enclosed hollow. Along scan lines the places where
 //! the answer changes are found by bisection to the body's zone tolerance.
 
-use crate::affine::{direction_cosine, parallelogram_point};
+use crate::affine::{direction_cosine, parallelogram_point, span_along};
 use crate::form_curves::selection_normal;
+use crate::lines::plane_crossing;
 use crate::measure::{point_along_line, point_distance};
 use crate::probe::Probe;
 
@@ -33,6 +34,8 @@ const BISECTION_STEPS: usize = 64;
 const BOUNDARIES_PER_SEGMENT: usize = 8;
 /// The most hits one ray reads.
 const MAX_HITS: usize = 256;
+/// The rays across the face's box, each way, that look for its back faces.
+const BACK_GRID: usize = 12;
 
 /// What [`wall_scan`] is asked: points and lines in the plane of one face of the probed body.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,8 +71,8 @@ pub enum WallVerdict {
     RootRadius,
     /// It enters by a convex curved face: a corner radius.
     CornerRadius,
-    /// It enters by the face, but the material goes on deeper than the wall (a web, a
-    /// stiffener) or ends on a face that is not parallel to the plane.
+    /// It enters by the face, but the material goes on past the wall's back face (a web, a
+    /// stiffener), or ends on a face that is not parallel to the plane within a 14% slope.
     Behind,
     /// It misses the face, outside its outer boundary.
     Off,
@@ -91,12 +94,14 @@ pub struct WallRun {
 /// What [`wall_scan`] found.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallScan {
-    /// The first wall's thickness: the thinnest wall the query's points and lines passed
-    /// through; 0 when they passed none.
+    /// The first wall's thickness at the plane's origin: the distance along `z` from the plane
+    /// to the nearest back face there (a taper's, measured at the origin). A back face is a
+    /// planar face of the body facing `z` within a 14% slope, behind the face and overlapping
+    /// it in the plane. 0 when the face has no back face.
     pub thickness: f64,
     /// A second wall across an enclosed hollow: the member is a tube.
     pub tube: bool,
-    /// A wall's far face slopes (up to 14%): taper washers.
+    /// The back face nearest the origin slopes (up to 14%): taper washers.
     pub taper: bool,
     /// One verdict per query point.
     pub points: Vec<WallVerdict>,
@@ -118,6 +123,18 @@ struct Frame {
     /// How far along a ray from `front` in front of the plane the scan reads hits.
     far: f64,
     tol: f64,
+    /// The face's back faces.
+    backs: Vec<Back>,
+}
+
+/// A back face of the mating face: a planar face of the body facing `z` within a 14% slope,
+/// behind the face and overlapping it in the plane, by a point of it and its outward normal.
+struct Back {
+    face: usize,
+    point: [f64; 3],
+    normal: [f64; 3],
+    /// The cosine between the normal and `z`.
+    cos: f64,
 }
 
 /// Where a ray enters or leaves the body's material.
@@ -126,68 +143,54 @@ struct Crossing {
     point: [f64; 3],
     distance: f64,
     entering: bool,
+    /// The face's outward normal there.
+    normal: [f64; 3],
     /// The cosine between the face's outward normal and the ray.
     cos: f64,
 }
 
-/// One point's ray, before the first wall's thickness is known.
+/// One ray's verdict, and whether it crossed a tube's hollow.
 #[derive(Clone, Copy)]
-enum Column {
-    Verdict(WallVerdict),
-    /// It enters by the face and passes a wall `t` thick (and, for a tube, one more).
-    Wall {
-        t: f64,
-        sloped: bool,
-        tube: bool,
-    },
+struct Column {
+    verdict: WallVerdict,
+    tube: bool,
+}
+
+/// `verdict`, no tube.
+fn only(verdict: WallVerdict) -> Column {
+    Column {
+        verdict,
+        tube: false,
+    }
 }
 
 /// What a ray along the hole axis meets in the probed body at `q`'s points and along `q`'s
 /// lines: per point a [`WallVerdict`], per line the runs where its verdict holds (boundaries
 /// bisected to the body's zone tolerance), the first wall's thickness and whether the member is
-/// a tube or its wall tapers. A wall is the material entered by the face and left by a face
-/// parallel to the plane within a 14% slope; it is the first wall where it is no thicker than
-/// the thinnest such wall the query meets, else the material goes on behind it.
+/// a tube or its wall tapers. The wall is the body's own: a ray that enters by the face is
+/// [`WallVerdict::Flat`] when its material ends on the face's nearest back face there (a planar
+/// face facing `z` within a 14% slope, behind the face and overlapping it in the plane, found by
+/// a grid of rays across the face), and [`WallVerdict::Behind`] when it goes on past it.
 ///
 /// `None` for a query the kernel refuses: a number not finite, a face the body does not have,
 /// `x` and `y` along one line, a reach or front past [`MAX_REACH`], more than [`MAX_POINTS`]
 /// points or [`MAX_LINES`] lines, or a ray the kernel cannot cast.
 pub fn wall_scan(p: &mut Probe<'_>, q: &WallQuery) -> Option<WallScan> {
-    let f = frame(p, q)?;
-    let mut first = Vec::with_capacity(q.points.len());
+    let mut f = frame(p, q)?;
+    f.backs = backs(p, &f)?;
+    let wall = nearest_back(&f, f.origin);
+    let thickness = wall.map_or(0.0, |(d, _)| d);
+    let taper = wall.is_some_and(|(_, b)| b.cos < PARALLEL_COS);
+    let mut tube = false;
+    let mut points = Vec::with_capacity(q.points.len());
     for &at in &q.points {
-        first.push(column(p, &f, at)?);
+        let c = column(p, &f, at)?;
+        tube |= c.tube;
+        points.push(c.verdict);
     }
-    let mut samples = Vec::with_capacity(q.lines.len());
-    for &(a, b) in &q.lines {
-        let mut line = Vec::with_capacity(LINE_SEGMENTS + 1);
-        for i in 0..=LINE_SEGMENTS {
-            let s = fraction(i, LINE_SEGMENTS);
-            line.push((s, column(p, &f, lerp(a, b, s))?));
-        }
-        samples.push(line);
-    }
-    let walls = first
-        .iter()
-        .chain(samples.iter().flatten().map(|(_, c)| c))
-        .filter_map(|c| match *c {
-            Column::Wall { t, sloped, tube } => Some((t, sloped, tube)),
-            Column::Verdict(_) => None,
-        });
-    let (mut thickness, mut taper, mut tube) = (None::<f64>, false, false);
-    for (t, sloped, through) in walls {
-        thickness = Some(thickness.map_or(t, |m| m.min(t)));
-        taper |= sloped;
-        tube |= through;
-    }
-    let thickness = thickness.unwrap_or(0.0);
-    let points = first
-        .iter()
-        .map(|c| verdict(*c, thickness, f.tol))
-        .collect();
     let mut lines = Vec::with_capacity(q.lines.len());
-    for (&(a, b), line) in q.lines.iter().zip(&samples) {
-        lines.push(runs(p, &f, (a, b), line, thickness)?);
+    for &line in &q.lines {
+        lines.push(runs(p, &f, line, &mut tube)?);
     }
     Some(WallScan {
         thickness,
@@ -229,7 +232,59 @@ fn frame(p: &mut Probe<'_>, q: &WallQuery) -> Option<Frame> {
         front: q.front,
         far: sum(q.front, q.reach),
         tol: p.zone_tolerance(),
+        backs: Vec::new(),
     })
+}
+
+/// The face's back faces, found by a grid of rays across the face's box: the planar faces
+/// facing `z` within a 14% slope by which the rays that enter by the face leave material behind
+/// it. `None` when the kernel refuses the box or a ray.
+fn backs(p: &mut Probe<'_>, f: &Frame) -> Option<Vec<Back>> {
+    let (lo, hi) = p.face_box(f.face)?;
+    let sx = span_along(lo, hi, f.origin, f.x).ok()?;
+    let sy = span_along(lo, hi, f.origin, f.y).ok()?;
+    let mut out: Vec<Back> = Vec::new();
+    // ponytail: a back face narrower than a grid cell can be missed; a finer grid if one is
+    for i in 0..BACK_GRID {
+        for j in 0..BACK_GRID {
+            let s = fraction(2 * i + 1, 2 * BACK_GRID);
+            let t = fraction(2 * j + 1, 2 * BACK_GRID);
+            let on = parallelogram_point(f.origin, f.x, f.y, along(sx, s), along(sy, t));
+            let start = point_along_line(on, f.z, minus(f.front))?;
+            let hits = crossings(p, start, f.z, f.far)?;
+            if !hits.first().is_some_and(|c| c.entering && c.face == f.face) {
+                continue;
+            }
+            for c in hits.iter().skip(1) {
+                let back = !c.entering
+                    && c.cos >= TAPER_COS
+                    && less(c.distance, f.front) > f.tol
+                    && !out.iter().any(|b| b.face == c.face);
+                if back && flat(p, c) {
+                    out.push(Back {
+                        face: c.face,
+                        point: c.point,
+                        normal: c.normal,
+                        cos: c.cos,
+                    });
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The back face nearest the plane at plane point `on`, along `z` (a sloped one's plane taken
+/// at `on`), with its distance there.
+fn nearest_back(f: &Frame, on: [f64; 3]) -> Option<(f64, &Back)> {
+    f.backs
+        .iter()
+        .filter_map(|b| {
+            plane_crossing(on, f.z, b.point, b.normal)
+                .filter(|&d| d > f.tol)
+                .map(|d| (d, b))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
 /// The ray along `z` through plane point `at`, from `front` in front of the plane.
@@ -241,44 +296,41 @@ fn column(p: &mut Probe<'_>, f: &Frame, at: [f64; 2]) -> Option<Column> {
         return open_or_off(p, f, on);
     };
     if !first.entering {
-        return Some(Column::Verdict(WallVerdict::Proud));
+        return Some(only(WallVerdict::Proud));
     }
     let depth = less(first.distance, f.front);
     if depth < minus(f.tol) {
-        return Some(Column::Verdict(
-            bend(p, first, depth).unwrap_or(WallVerdict::Proud),
-        ));
+        return Some(only(bend(p, first, depth).unwrap_or(WallVerdict::Proud)));
     }
     if depth > f.tol {
         return match bend(p, first, depth) {
-            Some(v) => Some(Column::Verdict(v)),
+            Some(v) => Some(only(v)),
             None => open_or_off(p, f, on),
         };
     }
     if first.face != f.face && !p.lies_on_face(f.face, on, f.tol) {
-        return Some(Column::Verdict(
-            bend(p, first, depth).unwrap_or(WallVerdict::Off),
-        ));
+        return Some(only(bend(p, first, depth).unwrap_or(WallVerdict::Off)));
     }
-    Some(wall(p, f, start, &hits))
+    Some(wall(p, f, on, start, &hits))
 }
 
-/// The wall entered at the plane by `hits[0]` of the ray from `start`.
-fn wall(p: &mut Probe<'_>, f: &Frame, start: [f64; 3], hits: &[Crossing]) -> Column {
-    let behind = Column::Verdict(WallVerdict::Behind);
+/// The wall entered at plane point `on` by `hits[0]` of the ray from `start`: flat when its
+/// material ends on the nearest back face there.
+fn wall(p: &mut Probe<'_>, f: &Frame, on: [f64; 3], start: [f64; 3], hits: &[Crossing]) -> Column {
+    let behind = only(WallVerdict::Behind);
     let Some(exit) = hits.get(1) else {
         return behind;
     };
     if exit.cos < TAPER_COS || !flat(p, exit) {
         return behind;
     }
-    let t = less(exit.distance, f.front);
-    let sloped = exit.cos < PARALLEL_COS;
-    let open = Column::Wall {
-        t,
-        sloped,
-        tube: false,
+    let Some((depth, _)) = nearest_back(f, on) else {
+        return behind;
     };
+    if less(exit.distance, f.front) > sum(depth, f.tol) {
+        return behind;
+    }
+    let open = only(WallVerdict::Flat);
     let Some(next) = hits.get(2) else {
         return open;
     };
@@ -293,9 +345,8 @@ fn wall(p: &mut Probe<'_>, f: &Frame, start: [f64; 3], hits: &[Crossing]) -> Col
     if next.cos > minus(TAPER_COS) || far.cos < TAPER_COS || !flat(p, next) || !flat(p, far) {
         return behind;
     }
-    Column::Wall {
-        t,
-        sloped: sloped || next.cos > minus(PARALLEL_COS) || far.cos < PARALLEL_COS,
+    Column {
+        verdict: WallVerdict::Flat,
         tube: true,
     }
 }
@@ -312,10 +363,10 @@ fn crossings(p: &mut Probe<'_>, from: [f64; 3], dir: [f64; 3], far: f64) -> Opti
         let Some(face) = h.face else {
             continue;
         };
-        let Some(cos) = p
-            .outward_normal(face, h.point)
-            .and_then(|n| direction_cosine(n, dir))
-        else {
+        let Some(normal) = p.outward_normal(face, h.point) else {
+            continue;
+        };
+        let Some(cos) = direction_cosine(normal, dir) else {
             continue;
         };
         let inside = out.last().is_some_and(|c| c.entering);
@@ -328,6 +379,7 @@ fn crossings(p: &mut Probe<'_>, from: [f64; 3], dir: [f64; 3], far: f64) -> Opti
                 point: h.point,
                 distance: h.distance,
                 entering,
+                normal,
                 cos,
             });
         }
@@ -363,10 +415,10 @@ fn open_or_off(p: &mut Probe<'_>, f: &Frame, on: [f64; 3]) -> Option<Column> {
     for (s, t) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
         let dir = parallelogram_point([0.0; 3], f.x, f.y, s, t);
         if !p.ray_hits(behind, dir)?.iter().any(|h| h.distance > 0.0) {
-            return Some(Column::Verdict(WallVerdict::Off));
+            return Some(only(WallVerdict::Off));
         }
     }
-    Some(Column::Verdict(WallVerdict::Open))
+    Some(only(WallVerdict::Open))
 }
 
 /// Whether the space at `at` is enclosed by the body in the member's section plane: rays
@@ -390,23 +442,14 @@ fn enclosed(p: &mut Probe<'_>, f: &Frame, at: [f64; 3]) -> bool {
     })
 }
 
-/// A sample's verdict once the first wall's `thickness` is known.
-fn verdict(c: Column, thickness: f64, tol: f64) -> WallVerdict {
-    match c {
-        Column::Verdict(v) => v,
-        Column::Wall { t, sloped, .. } if sloped || t <= sum(thickness, tol) => WallVerdict::Flat,
-        Column::Wall { .. } => WallVerdict::Behind,
-    }
-}
-
-/// The runs along line `(a, b)` from its samples: where neighbouring samples differ, each
-/// change between them bisected to the zone tolerance.
+/// The runs along line `(a, b)`, sampled in [`LINE_SEGMENTS`] and each change between
+/// neighbouring samples bisected to the zone tolerance; `tube` set when a sample crossed a
+/// tube's hollow.
 fn runs(
     p: &mut Probe<'_>,
     f: &Frame,
     (a, b): ([f64; 2], [f64; 2]),
-    samples: &[(f64, Column)],
-    thickness: f64,
+    tube: &mut bool,
 ) -> Option<Vec<WallRun>> {
     let length = point_distance(
         parallelogram_point(f.origin, f.x, f.y, a[0], a[1]),
@@ -414,16 +457,19 @@ fn runs(
     )
     .ok()?
     .value;
-    let mut verdicts = samples
-        .iter()
-        .map(|&(s, c)| (s, verdict(c, thickness, f.tol)));
-    let (mut from, mut now) = verdicts.next()?;
+    let first = column(p, f, a)?;
+    *tube |= first.tube;
+    let (mut from, mut now) = (0.0, first.verdict);
     let mut out = vec![WallRun {
         from: 0.0,
         verdict: now,
     }];
-    for (to, next) in verdicts {
-        // ponytail: a verdict narrower than a sample step can be missed; sample finer if needed
+    // ponytail: a verdict narrower than a sample step can be missed; sample finer if needed
+    for i in 1..=LINE_SEGMENTS {
+        let to = fraction(i, LINE_SEGMENTS);
+        let sample = column(p, f, lerp(a, b, to))?;
+        *tube |= sample.tube;
+        let next = sample.verdict;
         for _ in 0..BOUNDARIES_PER_SEGMENT {
             if now == next {
                 break;
@@ -434,7 +480,7 @@ fn runs(
                     break;
                 }
                 let mid = middle(lo, hi);
-                let v = verdict(column(p, f, lerp(a, b, mid))?, thickness, f.tol);
+                let v = column(p, f, lerp(a, b, mid))?.verdict;
                 if v == now {
                     lo = mid;
                 } else {
@@ -538,4 +584,12 @@ fn within_radius(depth: f64, curvature: f64) -> bool {
 )]
 fn skin(tol: f64) -> f64 {
     10.0 * tol
+}
+
+#[allow(
+    clippy::float_arithmetic,
+    reason = "a parameter across a span of the plane to its plane coordinate, not a geometric quantity (docs/layers.md)"
+)]
+fn along(span: [f64; 2], s: f64) -> f64 {
+    span[0] + (span[1] - span[0]) * s
 }

@@ -124,6 +124,15 @@ impl Probe<'_> {
         self.face(face).is_some()
     }
 
+    /// The tight box `(min, max)` of record face `face`
+    /// (`query::api_queries::face_bounding_box`); `None` for a face past the record's or a
+    /// query that fails.
+    pub fn face_box(&mut self, face: usize) -> Option<([f64; 3], [f64; 3])> {
+        let f = self.face(face)?;
+        let e = solidcore::query::api_queries::face_bounding_box(self.k, self.b, f, true).ok()?;
+        Some(([e.min.x, e.min.y, e.min.z], [e.max.x, e.max.y, e.max.z]))
+    }
+
     /// The principal curvatures `(k1, k2)` (1/mm, `k1 >= k2`) of record face `face` where `p`
     /// drops on its surface, signed convex positive against the face's outward normal
     /// (`query::continuity::principal_curvatures_on_use` on its outer use): a solid cylinder's

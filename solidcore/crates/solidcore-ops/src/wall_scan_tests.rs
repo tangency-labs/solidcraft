@@ -132,6 +132,14 @@ fn an_i_section_flange_is_behind_over_the_web_and_flat_beside_it() {
 }
 
 #[test]
+fn a_query_only_over_the_web_still_reads_behind() {
+    // the wall comes from the body's back faces, not from the query's other points
+    let (s, _) = uc_flange(vec![[0.0, 0.0]]);
+    assert_eq!(s.points, vec![Behind], "{s:?}");
+    assert!((s.thickness - 12.0).abs() < 1e-6, "{s:?}");
+}
+
+#[test]
 fn an_i_section_web_has_root_radii_and_flanges() {
     let b = i_section(200.0, 400.0, 8.0, 12.0, 10.0);
     // the web's side at x = 4, the plane's y up the section's height, z = -x into the web
@@ -211,7 +219,8 @@ fn tapered_plate(slope: f64) -> Body {
 
 #[test]
 fn a_tapered_flange_is_flat_with_taper() {
-    for (slope, want, taper) in [(0.08, Flat, true), (0.20, Behind, false)] {
+    // 20 thick at the origin; a 20% slope is no back face, so no wall
+    for (slope, want, taper, thick) in [(0.08, Flat, true, 20.0), (0.20, Behind, false, 0.0)] {
         let b = tapered_plate(slope);
         let face = face_hit(&b, [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
         let mut q = query(face, [0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
@@ -219,6 +228,7 @@ fn a_tapered_flange_is_flat_with_taper() {
         let (s, _) = scan(&b, &q);
         assert_eq!(s.points, vec![want], "{slope}: {s:?}");
         assert_eq!(s.taper, taper, "{slope}: {s:?}");
+        assert!((s.thickness - thick).abs() < 1e-6, "{slope}: {s:?}");
     }
 }
 
