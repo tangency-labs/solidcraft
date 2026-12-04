@@ -83,7 +83,7 @@ use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
 use crate::display_units::unit_scale;
 use crate::format::MAX_REAL;
-use solidcraft_kernel::affine::CircleArc;
+use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
 
 use crate::appearance::face_index_at;
@@ -978,17 +978,11 @@ impl Document {
             .collect();
         let arcs: Vec<CircleArc> = circles
             .iter()
-            .map(|(_, c)| CircleArc {
-                center: c.center.into(),
-                axis: Vec3::from(c.axis).into(),
-                radius: c.radius,
-                start: c.start.into(),
-                angle: c.angle,
-            })
+            .map(|(_, c)| CircleArc { center: c.center, axis: Vec3::from(c.axis), radius: c.radius, start: c.start, angle: c.angle })
             .collect();
         for (i, (e, _)) in circles.iter().enumerate() {
             // Both extremes of the circle that way lie on the body's arcs of it.
-            if !solidcraft_kernel::affine::arcs_span_across(&arcs, i, way, tol) {
+            if !arcs_span_across(&arcs, i, Vec3::from(way), tol) {
                 continue;
             }
             let Ok(edge) = self.edge_reference(model, &pick(*e), path) else { continue };

@@ -5,7 +5,7 @@
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_kernel_api::{Affine, OpKind, Probes};
 
-pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, CircleArc, LoopPlacement, Matrix, OffsetQuad, SignedArea};
+pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea};
 
 use super::{Which, which};
 use crate::backend::Solidcore;
@@ -231,15 +231,6 @@ pub fn pivot_displacement(matrix: &Matrix, pivot: [f64; 3]) -> Result<[f64; 3], 
 pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.same_sense(direction, like),
-    }
-}
-
-/// Whether the arcs of `arcs` on the circle of `arcs[of]` (centre and radius within `tol`)
-/// together reach both of that circle's points farthest along `way` and against it: the circle
-/// then bounds what it is on that way, end to end.
-pub fn arcs_span_across(arcs: &[CircleArc], of: usize, way: [f64; 3], tol: f64) -> bool {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.arcs_span_across(arcs, of, way, tol),
     }
 }
 

@@ -717,40 +717,6 @@ pub fn pivot_displacement(matrix: &Matrix, pivot: [f64; 3]) -> Result<[f64; 3]> 
     Ok(d)
 }
 
-/// An arc of a circle, for [`arcs_span_across`]: about `center` at `radius`, from `start`
-/// counter-clockwise about `axis` through `angle` radians (`2π` for a whole circle).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CircleArc {
-    /// Its circle's centre.
-    pub center: [f64; 3],
-    /// Its circle's axis.
-    pub axis: [f64; 3],
-    /// Its circle's radius.
-    pub radius: f64,
-    /// Its start point.
-    pub start: [f64; 3],
-    /// The angle it spans.
-    pub angle: f64,
-}
-
-/// Whether the arcs of `arcs` on the circle of `arcs[of]` (centre and radius within `tol`)
-/// together reach both of that circle's points farthest along `way` and against it, through
-/// [`Transform::arcs_span_across`]: the circle then bounds what it is on that way, end to end.
-#[must_use]
-pub fn arcs_span_across(arcs: &[CircleArc], of: usize, way: [f64; 3], tol: f64) -> bool {
-    let arcs: Vec<solidcore::math::CircleArc> = arcs
-        .iter()
-        .map(|a| solidcore::math::CircleArc {
-            center: vec3(a.center),
-            axis: vec3(a.axis),
-            radius: a.radius,
-            start: vec3(a.start),
-            angle: a.angle,
-        })
-        .collect();
-    Transform::arcs_span_across(&arcs, of, vec3(way), tol)
-}
-
 /// Cosine of the angle between two directions, computed by the kernel.
 pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
     vec3(a).direction_cosine(vec3(b), 1e-9)
