@@ -2,7 +2,7 @@
 //! the installed plugins and renamed into `plugins/<id>/`. A plugin already installed under that
 //! id is replaced only when the caller says so.
 
-use super::{Manifest, parse_manifest};
+use super::Manifest;
 use craft_plugin::HostError;
 use solidcraft_io::safe_zip;
 #[cfg(not(target_arch = "wasm32"))]
@@ -14,6 +14,19 @@ use std::path::{Path, PathBuf};
 pub const MAX_ZIP_BYTES: usize = 80 << 20;
 pub const LIMITS: safe_zip::Limits =
     safe_zip::Limits { max_entries: 256, max_entry_bytes: craft_plugin::MAX_IMPORTER_COMPONENT_BYTES as u64, max_total_bytes: MAX_ZIP_BYTES as u64 };
+
+/// Whether this build installs plugins from an address (`plugin.install` with `url`): false in the
+/// Mac App Store build (the `mas` feature, issue #26091), where App Review guideline 2.5.2 bars
+/// downloading code that adds features. A `.zip` the user picks installs in every build.
+pub const NETWORK_INSTALLS: bool = !cfg!(feature = "mas");
+
+/// The typed refusal of an install from an address in a build without them ([`NETWORK_INSTALLS`]).
+pub fn network_install_refused() -> HostError {
+    HostError::UnsupportedCapability {
+        capability: "install_from_url".into(),
+        reason: "this version installs plugins from a file only: download the plugin's .zip and pass its path".into(),
+    }
+}
 
 /// Why a `.zip` was not installed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -121,7 +134,12 @@ pub fn from_files(files: Vec<safe_zip::File>, archive: String) -> Result<Unpacke
         .ok()
         .and_then(|v| v.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
         .unwrap_or_default();
-    let manifest = parse_manifest(text, &id).map_err(|e| match e {
+    let manifest = craft_plugin::parse_manifest_with_layouts(text, &id, "SolidCraft", env!("CARGO_PKG_VERSION"), |file| {
+        files.iter().find(|f| f.path == file).map(|f| f.bytes.clone()).ok_or_else(|| super::layout_file_error(file, "file not found in the package"))
+    })
+    .map_err(crate::EngineError::from)
+    .and_then(super::validate_manifest)
+    .map_err(|e| match e {
         crate::EngineError::Plugin(e) => InstallError::Manifest(e),
         e => InstallError::Manifest(HostError::InvalidManifest { field: "manifest".into(), reason: e.to_string() }),
     })?;
@@ -171,7 +189,7 @@ pub fn from_files(files: Vec<safe_zip::File>, archive: String) -> Result<Unpacke
     } else {
         &[]
     };
-    let approval = super::package_hash(text, component);
+    let approval = super::resolved_package_hash(text, component, &manifest);
     Ok(Unpacked { manifest, approval, archive, files })
 }
 
@@ -209,6 +227,30 @@ fn check_themes(manifest: &Manifest, files: &[safe_zip::File]) -> Result<(), Ins
     Ok(())
 }
 
+/// Record the reviewed source for subsequent updates, binding approvals to the published manifest.
+/// A package naming another repository is refused instead of silently changing its update source.
+pub fn with_repository(mut plugin: Unpacked, repository: &str) -> Result<Unpacked, InstallError> {
+    if let Some(updates) = &plugin.manifest.updates {
+        if !updates.github.eq_ignore_ascii_case(repository) {
+            return Err(InstallError::Manifest(HostError::InvalidInput {
+                field: "url".into(),
+                reason: "the package names a different GitHub repository for updates".into(),
+            }));
+        }
+        return Ok(plugin);
+    }
+    let file = plugin.files.iter_mut().find(|file| file.path == "plugin.json").ok_or(InstallError::MissingManifest)?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&file.bytes).map_err(|e| InstallError::Io(e.to_string()))?;
+    let fields = manifest.as_object_mut().ok_or(InstallError::MissingManifest)?;
+    fields.insert("updates".into(), serde_json::json!({"github": repository}));
+    file.bytes = serde_json::to_vec(&manifest).map_err(|e| InstallError::Io(e.to_string()))?;
+    let total = plugin.files.iter().try_fold(0usize, |total, file| total.checked_add(file.bytes.len()));
+    if total.is_none_or(|total| total > MAX_ZIP_BYTES) {
+        return Err(InstallError::Manifest(HostError::LimitExceeded { limit: "the plugin files exceed 80 MiB".into() }));
+    }
+    from_files(plugin.files, plugin.archive)
+}
+
 /// The installed plugin of this id: its name and version, if its folder holds a readable manifest.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn installed(plugins: &Path, id: &str) -> Option<(String, String)> {
@@ -217,7 +259,7 @@ pub fn installed(plugins: &Path, id: &str) -> Option<(String, String)> {
         return None;
     }
     let text = std::fs::read(folder.join("plugin.json")).ok().filter(|t| t.len() <= super::MAX_MANIFEST_BYTES);
-    Some(match text.and_then(|t| parse_manifest(&t, id).ok()) {
+    Some(match text.and_then(|t| super::parse_package_manifest(&t, id, &folder).ok()) {
         Some(m) => (m.name, m.version),
         None => (id.to_string(), String::new()),
     })

@@ -11,15 +11,15 @@
 //! feature's stored point goes back unchanged.
 
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::{EDGES, EXTERNAL_POINTS, FACES, ORIGIN, POINTS, SNAP_POINTS, SelInput, VERTICES};
-use crate::ui_kit::{self, choice_row, expr_row};
+use crate::tool_form::Field;
 use solidcraft_engine::Sel;
-use solidcraft_ui_text::tr;
 
 /// The placement keys a primitive's dialog offers, the choice's first option first.
 fn keys(cmd: &str) -> &'static [&'static str] {
@@ -83,21 +83,29 @@ fn store(cmd: &str, extra: &mut Map<String, Value>, index: usize, coords: &[Stri
 
 /// The placement rows (shown while no pre-selected face or vertex places the primitive). True
 /// when Enter was pressed in a field.
-pub(crate) fn rows(ui: &mut egui::Ui, s: &Session, cmd: &str, extra: &mut Map<String, Value>) -> bool {
+pub(crate) fn rows(
+    host: &mut impl ToolBody,
+    s: &Session,
+    cmd: &str,
+    extra: &mut Map<String, Value>,
+    other_position: &mut Option<[String; 3]>,
+) -> bool {
     let Some((index, mut coords)) = current(s, cmd, extra) else { return false };
     let mut choice = index;
     if keys(cmd).len() > 1 {
-        choice_row(ui, "Placement", "pr_place", &mut choice, &BOX_PLACEMENTS);
+        render(host, [Field::choice("pr_place", "Placement", &mut choice, &BOX_PLACEMENTS)]);
     } else {
-        let point = if keys(cmd) == ["center"] { tr("ui.center") } else { tr("Base Center") };
-        ui_kit::row(ui, "Placement", |ui| {
-            ui_kit::text(ui, point, ui_kit::Text::Cell);
-        });
+        let point = if keys(cmd) == ["center"] { tr!("ui.center") } else { tr!("Base Center") };
+        render(host, [Field::value("placement", "Placement", point)]);
     }
     let before = coords.clone();
+    if choice != index {
+        coords = other_position.replace(coords).unwrap_or_else(|| std::array::from_fn(|_| shown(s, None)));
+    }
     let mut enter = false;
     for (label, value) in ["X", "Y", "Z"].into_iter().zip(coords.iter_mut()) {
-        enter |= expr_row(ui, label, value);
+        let key = format!("{}_{}", keys(cmd).get(choice).copied().unwrap_or("point"), label);
+        enter |= render(host, [Field::expr(&key, label, value, "")]);
     }
     if choice != index || coords != before {
         store(cmd, extra, choice, &coords);
@@ -192,7 +200,7 @@ pub(crate) fn dropped(s: &Session, extra: &mut Map<String, Value>, p: Vec3, n: V
 /// world plane that the Browser and viewport show, unless Direction was edited after the pick.
 pub(crate) fn plane_params(s: &Session, sel: Option<&Sel>, direction: Option<&Value>, p: &mut Map<String, Value>) -> Result<(), String> {
     let Some(Sel::Plane { name }) = sel else { return Ok(()) };
-    let plane = crate::dialogs::plane_by_name(s, name).ok_or_else(|| solidcraft_ui_text::tr("coil.plane_unavailable").to_string())?;
+    let plane = crate::dialogs::plane_by_name(s, name).ok_or_else(|| tr!("coil.plane_unavailable").to_string())?;
     let normal = plane.normal();
     p.insert("base".into(), json!({"x": plane.origin.x, "y": plane.origin.y, "z": plane.origin.z}));
     p.insert("axis".into(), direction.cloned().unwrap_or_else(|| json!({"x": normal.x, "y": normal.y, "z": normal.z})));

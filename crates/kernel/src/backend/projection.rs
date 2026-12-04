@@ -3,7 +3,7 @@
 
 use solidcore_ops::{conic_projection as conic, outline, spline_projection as spline};
 use solidcore_record::brep::{Brep, Curve};
-use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlaneRelation, Projection};
+use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlanarSpline, PlaneRelation, Projection};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{ProjectionRefused, Projections};
 
@@ -68,6 +68,17 @@ impl Projections for Solidcore {
         conic::classify_pieces(target, pieces, limit, max_coord).map_err(refused)
     }
 
+    fn classify_pieces_within(
+        &self,
+        target: &Plane,
+        pieces: &[PlanarPiece],
+        limit: usize,
+        max_coord: f64,
+        nets: &mut usize,
+    ) -> Result<Vec<Projection>, ProjectionRefused> {
+        conic::classify_pieces_within(target, pieces, limit, max_coord, nets).map_err(refused)
+    }
+
     fn project_curve(
         &self,
         curve: &Curve,
@@ -79,6 +90,34 @@ impl Projections for Solidcore {
         work: &mut usize,
     ) -> Option<Vec<PlanarPiece>> {
         spline::project_curve(curve, interval, forward, ends, plane, tol, work)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_curve_within(
+        &self,
+        curve: &Curve,
+        interval: [f64; 2],
+        forward: bool,
+        ends: [Vec3; 2],
+        plane: &Plane,
+        tol: f64,
+        work: &mut usize,
+        nets: &mut usize,
+    ) -> Option<Vec<PlanarPiece>> {
+        spline::project_curve_within(curve, interval, forward, ends, plane, tol, work, nets)
+    }
+
+    fn projected_edge_within(
+        &self,
+        body: &Brep,
+        plane: &Plane,
+        index: usize,
+        tol: f64,
+        limit: usize,
+        max_coord: f64,
+        nets: &mut usize,
+    ) -> Result<Option<Vec<Projection>>, ProjectionRefused> {
+        spline::projected_edge_within(body, plane, index, tol, limit, max_coord, nets).map_err(refused)
     }
 
     fn projected_part(
@@ -124,5 +163,9 @@ impl Projections for Solidcore {
 
     fn drop_coincident(&self, geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece> {
         outline::drop_coincident(geom, tol)
+    }
+
+    fn split_spline_at(&self, spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<Option<Vec<PlanarSpline>>, ProjectionRefused> {
+        spline::split_spline_at(spline, at, tol).map_err(refused)
     }
 }

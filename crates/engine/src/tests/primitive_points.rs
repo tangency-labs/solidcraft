@@ -2,7 +2,8 @@
 //! follow parameter changes, and are refused when they cannot be read (user report: a cylinder
 //! with `base: ["basin_width/2", …]` silently landed at the origin).
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::*;

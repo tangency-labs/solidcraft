@@ -1,7 +1,11 @@
 newer_file_feature
 frame_end_cap
   moves: ends[0].plane.axis_dir[0], ends[0].plane.axis_dir[1], ends[0].plane.axis_origin[0], ends[0].plane.axis_origin[1], ends[0].plane.axis_origin[2]
+frame_end_plate
+  moves: ends[0].plane.axis_dir[0], ends[0].plane.axis_dir[1], ends[0].plane.axis_origin[0], ends[0].plane.axis_origin[1], ends[0].plane.axis_origin[2]
 frame_member_turn
+form
+  moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2]
 dogbone
   moves: along[0], along[2], edges[0][0], edges[0][1], edges[0][2], faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
@@ -34,6 +38,8 @@ fillet_spline
   moves: edges[0][0], edges[0][1], edges[0][2], style.start[0], style.start[1], style.start[2]
 chamfer
   moves: edges[0][0], edges[0][1], edges[0][2]
+vertex_chamfer
+  moves: vertices[0][0], vertices[0][1], vertices[0][2]
 box
   moves: corner[0], corner[1], corner[2]
   placement: box.x, box.y, box.z
@@ -52,6 +58,9 @@ torus
 cone
   moves: axis[0], axis[2], base[0], base[1], base[2]
   placement: cone.x, cone.y, cone.z
+cone_references
+  moves: axis[0], axis[2], base[0], base[1], base[2], references[0].edge[0], references[0].edge[1], references[0].edge[2], references[1].edge[0], references[1].edge[1], references[1].edge[2]
+  placement: 0, 0, 0
 combine
 finger_joint
 pattern_rectangular
@@ -118,7 +127,7 @@ construction_point_planes
 construction_point_along
   moves: def.path.at[0], def.path.at[1], def.path.at[2]
 split_face
-  moves: faces[0][0], faces[0][1], faces[0][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2], tool.point[0], tool.point[1], tool.point[2]
+  moves: direction[0], direction[1], direction[2], faces[0][0], faces[0][1], faces[0][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2], tool.point[0], tool.point[1], tool.point[2]
   face points: [0, 0, 0]
 scale
   moves: origin[0], origin[1], origin[2]
@@ -163,6 +172,8 @@ cell_grid
   moves: anchor[0], anchor[1], anchor[2]
   profiles: 1 indices
   placement: cell_grid.x, cell_grid.y, cell_grid.z
+tab_slot
+  moves: tab_plates[0].near[0], tab_plates[0].near[1], tab_plates[0].near[2]
 sheet_base
   profiles: 1 all
 sheet_contour
@@ -227,6 +238,12 @@ surface_offset
   face points: [0, 0, 0]
 surface_midsurface
   moves: faces[0][0], faces[0][1], faces[0][2], faces[1][0], faces[1][1], faces[1][2]
+  face points: [0, 0, 0], [0, 0, 0]
+surface_fillet
+  moves: a.point[0], a.point[1], a.point[2], b.point[0], b.point[1], b.point[2]
+  face points: [0, 0, 0], [0, 0, 0]
+surface_chamfer
+  moves: a.point[0], a.point[1], a.point[2], b.point[0], b.point[1], b.point[2]
   face points: [0, 0, 0], [0, 0, 0]
 surface_blend
   moves: align[0][0], align[0][1], align[0][2], align[1][0], align[1][1], align[1][2], from.edges[0][0], from.edges[0][1], from.edges[0][2], seam[0][0], seam[0][1], seam[0][2], seam[1][0], seam[1][1], seam[1][2], to.edges[0][0], to.edges[0][1], to.edges[0][2]

@@ -196,9 +196,32 @@ stays, and the rule's **bend relief** (`relief_width` and `relief_depth`; Relief
 Relief Depth in Sheet Metal Rules) is cut into it beside the bend's end: a slot the relief
 width wide, from the relief depth before the bend line to the relief width past the flange's
 far edge in the flat pattern. The bend and the flange are then free of the base, folded and
-flat. A relief that can't be cut (a width under 0.01 mm, one as wide as the base beside the
-bend, or a slot that would cut the base apart) is left out, and the flange feature reports a
-warning saying where.
+flat. Where the base runs on past the bend's end by less than the relief width, no slot is
+cut: the base is cut back to the bend's tangent line there instead, so that none of it lies
+against the bend's end. A relief that can't be
+cut (a width under 0.01 mm, or a slot that would cut the base apart) is left out, and the
+flange feature reports a warning saying where.
+
+An edge flange can also stand short of its edge's ends, or run past them. `start_setback` and
+`end_setback` (Start Set-back and End Set-back under Advanced in the Flange dialog) stop the
+flange, its bend with it, that far short of each end of its edge. The base keeps its edge
+beyond, and the bend relief above is cut beside each end that stops short where the base runs on
+past it. `start_extension` and `end_extension` carry the flange's flat on past its bend's ends,
+from the bend's tangent line out, and the bend stays as long as its edge: a wall extended by
+R + T reaches past a neighbouring wall's outside. The start is the end you reach first walking
+along the edge with the sheet on your left, seen from the sheet's top face. All four are length
+expressions and apply at each end of an edge that no other edge of the feature meets: where two
+of its edges meet, the corner closes as it would without them, so a set-back on a U of three
+edges stops its two free ends short and leaves its corners alone. They never apply at the
+junctions between an edge's segments, and are left off the further bends of `then`. They are
+zero or more.
+
+```json
+{"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
+ "start_setback":"2 mm","end_setback":"2 mm"}}
+{"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
+ "start_extension":"4 mm","end_extension":"4 mm"}}
+```
 
 Where a cut-out has taken part of an edge away (a corner cut off the plate, a notch in the
 middle of an edge), an edge flange picked on that edge runs along the stretch the cut-outs
@@ -245,27 +268,31 @@ The rule's shape and size are the default. An edge flange feature can choose its
 corners its flanges make: `corner_relief_shape` (`notch`, `round`, `rectangular` or `tear`) and
 `corner_relief` (the size across, a length or an expression) in `sheet.flange`, or Corner Relief
 Shape and Corner Relief in the Flange dialog. In the dialog, Rule as the shape and an empty size
-take the rule's; either one left out follows the rule while the other is the feature's. Corners are
-relieved only between the flanges of one feature, so a feature's choice never meets another's at a
-corner, and two edge flange features of one part can have different reliefs under one rule. A
-base or contour flange takes its corners from the rule only and refuses both parameters. The
-flange gap and the rule's other values stay with the rule for every flange. The feature's choice is
-saved with the design (file format 23).
+take the rule's; either one left out follows the rule while the other is the feature's. Where the
+flanges of two features meet at a corner, the corner takes the relief of the later feature in the
+timeline that sets one. A later feature that leaves both parameters out keeps the earlier
+feature's relief at that corner, so two edge flange features of one part can have different
+reliefs under one rule. A base or contour flange takes its corners from the rule only and refuses both
+parameters. The flange gap and the rule's other values stay with the rule for every flange. The
+feature's choice is saved with the design (file format 23).
 
 ```json
 {"command":"sheet.flange","params":{"edges":[[60,0,2],[120,45,2],[60,90,2],[0,45,2]],
  "height":20,"corner_relief_shape":"round","corner_relief":"6 mm"}}
 ```
 
-Where the edge flanges of one feature meet at a corner of the base, their panels are closed
-toward each other at any bend angle: each end is cut square to the sheet, on a line in the flat
-chosen so that the edges nearest each other (on the inner faces) run parallel, the rule's
-**gap** apart, either side of the plane halfway between the flanges. Flanges at 72° get slanted
+Where edge flanges meet at a corner of the base, made by one feature or by separate features,
+their panels are closed toward each other at any bend angle (a mitre): each end is cut square
+to the sheet, on a line in the flat chosen so that the edges nearest each other (on the inner
+faces) run parallel, the rule's **gap** apart, either side of the plane halfway between the
+flanges. Flanges at 72° get slanted
 ends in the flat; corners that aren't square close the same way, and at 90° it is the corner
 the rule always gave. A corner that can't be closed (a gap under 0.01 mm, flanges bending
 opposite ways, ends that would overlap in the flat pattern) stays open, and the flange feature
-reports a warning saying where. A flange added by a later feature leaves the corner as it was:
-the earlier flange keeps its length and the new one ends at its bend.
+reports a warning saying where. A flange added by a later feature closes the corner with the
+flange already there in the same way: the earlier flange runs on to meet it. To keep a flange
+off a corner instead, give it a `start_setback` or `end_setback` (see above) at that end: it
+stops that far short of the corner, and the flange already there keeps its end as it was.
 
 The flanges of one edge flange feature can each have an angle and a height of their own. An
 entry of `edges` is a point `[x, y, z]`, which takes the feature's `height` and `angle`, or an
@@ -274,10 +301,10 @@ object `{"point": [x, y, z], "angle": "105 deg", "height": "30 mm"}` whose `angl
 so parameters work, and each is a feature input of its own (`Edge angle`, `Edge height`) after
 `Height` and `Angle`. The corners between such flanges close like those between equal ones:
 the ends run toward each other the rule's gap apart, either side of the plane halfway between
-the two flanges, and a taller flange's end keeps that line up to its own tip. This is how to
-close a corner between flanges at different angles, because flanges of separate features
-don't close toward each other. In the Flange dialog, picking more than one edge shows a row
-per edge with an angle and a height box; an empty box takes the value above.
+the two flanges, and a taller flange's end keeps that line up to its own tip. Flanges at
+different angles made by separate features close their corner the same way. In the Flange
+dialog, picking more than one edge shows a row per edge with an angle and a height box; an
+empty box takes the value above.
 
 ```json
 {"command":"sheet.flange","params":{"edges":[[60,0,2],{"point":[120,45,2],"angle":"90 deg"},
@@ -396,10 +423,11 @@ one body with a 40 x 30 tab out of that edge, and a flat pattern in one piece.)
 
 A flange can also stand on the far edge of another flange: a return, such as a lip turned in
 along the top of a tray's walls. It runs along that edge from end to end, so it follows the
-closed end of the flange it stands on, slanted or not. Two returns of one feature whose flanges
-meet at a corner of the base are closed toward each other as well, with the rule's gap. They
-are mitred either side of a plane that runs along the mean of the two panels' normals, bisects
-their bend lines and passes where the lines their panels start on cross. Returns that lie in
+closed end of the flange it stands on, slanted or not. Two returns whose flanges meet at a
+corner of the base are closed toward each other as well, with the rule's gap, whether one
+feature or separate features made them. They are mitred either side of a plane that runs along
+the mean of the two panels' normals, bisects their bend lines and passes where the lines their
+panels start on cross. Returns that lie in
 one plane (level returns on a tray's walls, whatever the walls' angle) then meet on the corner's
 bisector, like the sides of a picture frame. Each panel ends on a slanted line in the flat.
 Each bend stops square where all of it keeps half the gap from that plane, at the latest at
@@ -407,8 +435,7 @@ the end of the flange it stands on, which can leave a short stretch of that flan
 Returns turned opposite ways pass each other. A return that meets no other at a corner ends
 with the flange it stands on; where the flange beside that one leans in over it, the return is
 cut back until it keeps as clear of that flange as the end of the flange it stands on does.
-Returns that can't be closed stay open with a warning, as on the base. Returns of separate
-features don't close toward each other either: make the returns round a corner in one feature.
+Returns that can't be closed stay open with a warning, as on the base.
 A corner relief or a tear changes none of this: it leaves the flanges' closed ends as they
 are, so the returns on them close over a relieved or torn corner as over a whole one.
 
@@ -697,9 +724,15 @@ but a pocket crossing a bend zone cannot yet be refolded. Machining folded bend 
 tapered sheet cuts and other unsupported 3D sheet Cut/Intersect operations report an error before changing
 the design; they cannot silently restore removed material during a later sheet rebuild.
 
-Other features that change a sheet body's material without the sheet knowing it (a fillet or
-chamfer on a corner, an extrude joined onto it, a Mirror or Combine joined into it) are not in
-the flat pattern yet. Such a feature warns, and while the body carries its change the flat
+A fillet or chamfer on a corner through the thickness (an edge from one face of the sheet to the
+other) is read back onto the sheet like a cut: an arc or a straight cut of the flat's outline,
+kept through Unfold / Refold and in the DXF. A fillet or chamfer on an edge of the sheet's outline
+across the thickness (where a face meets the edge of the sheet) can't be kept in sheet metal yet
+and is refused, and the sheet stays as it was: round the corner through the thickness instead.
+
+Other features that change a sheet body's material without the sheet knowing it (an extrude
+joined onto it, a Mirror or Combine joined into it) are not in the flat pattern yet. Such a
+feature warns, and while the body carries its change the flat
 pattern, the DXF and the bend table are refused with an error that names it, rather than writing
 a part that does not match the body. A later sheet metal feature rebuilds the body from its sheet
 features and says that the change is not kept. Moving the body, splitting its faces and cosmetic

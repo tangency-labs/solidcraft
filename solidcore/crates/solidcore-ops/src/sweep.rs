@@ -27,20 +27,23 @@ use std::f64::consts::PI;
 
 use solidcore::boolean::api_brep as kboolean;
 use solidcore::curve::arc::{self, ArcDefinition};
-use solidcore::curve::curve::{Curve as KCurve, CurveKind};
+use solidcore::curve::curve::{compute_crvs_normal, Curve as KCurve, CurveKind};
 use solidcore::curve::from_parameters::record_of;
 use solidcore::curve::line::Line;
 use solidcore::curve::path::{self, PathDoubt, PathPiece, PathShape, PathTolerances};
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::extent1d::Extent1d;
-use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT};
+use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT, ZONE_TOL_3D};
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
 use solidcore::math::Transform;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
-use solidcore::nurbs::b_spline_surface::BSplineSurface;
+use solidcore::nurbs::b_spline_surface::{
+    BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
+use solidcore::primitive::primitive_creation::p3::join_collinear_path_lines;
 use solidcore::primitive::primitive_creation::SweepOptions;
 use solidcore::prism::profile as kp;
 use solidcore::surface::surface::p4::NoObject;
@@ -50,15 +53,16 @@ use solidcore::sweep::api_brep::{
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
 };
 use solidcore::sweep::api_surfaces::{
-    create_skin_primitive, create_skin_primitive_with_ends, create_skin_primitive_with_sources,
-    SkinSources,
+    create_skin_primitive, create_skin_primitive_with_ends,
+    create_skin_primitive_with_sources_and_ends, SkinSources,
 };
 use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
+use solidcore::sweep::point_dome::dome_wall_net;
 use solidcore::sweep::screw;
 use solidcore::sweep::segments::{
-    build_faces, line_placements, sweep_along_segments, sweep_round_closed_segments,
-    turn_placements,
+    build_faces, line_placements, section_past_corner, segments_square_to, sweep_along_segments,
+    sweep_round_closed_segments, turn_placements,
 };
 use solidcore::sweep::skin_ends::SkinEnd;
 use solidcore::topology::brep::p1::ParallelProjectionOptions;
@@ -93,6 +97,7 @@ use crate::{Error, Result};
 type Out<T> = std::result::Result<T, Error>;
 
 pub mod birail;
+pub mod centerline;
 pub mod controlled;
 pub mod railed;
 mod record;
@@ -619,6 +624,33 @@ pub fn zone_tolerance() -> Result<f64> {
     })
 }
 
+/// Whether the two ends of a sweep lie back to back in one plane and share area there: the
+/// section `section` (its loops' segments one after another, the outer loop first) drawn on
+/// `start`, where the sweep begins, and on `end`, where the path leaves it
+/// ([`kp::sections_back_to_back`], at the model's zone tolerance, within which the two caps
+/// are one plane to a boolean). Where they do, the sweep made in one piece has two caps over
+/// the area they share, and the swept solid goes on through both: its caller builds it in two
+/// stretches and joins them. `None` where the kernel leaves it undecided: two ends in one
+/// plane, facing the same way, whose segments do not make closed loops or whose shared area
+/// is not decided.
+///
+/// # Errors
+/// Those of the session.
+pub fn ends_back_to_back(
+    section: &[solidcore_record::Seg2],
+    start: &solidcore_record::Plane,
+    end: &solidcore_record::Plane,
+) -> Result<Option<bool>> {
+    let tol = zone_tolerance()?;
+    let segs: Vec<kp::Seg2> = section.iter().map(convert::seg2).collect();
+    Ok(kp::sections_back_to_back(
+        &segs,
+        &convert::plane(start),
+        &convert::plane(end),
+        tol,
+    ))
+}
+
 /// Whether two arcs of a curve list lie on one circle to `tol` (certified), and whether they
 /// share a frame; `None` when either is no arc.
 ///
@@ -1027,7 +1059,10 @@ fn bspline(c: &KCurve) -> solidcore::Result<Option<BSplineCurve>> {
 }
 
 /// A path of end-to-end curves as one B-spline (the curve sweep takes one curve); `None` for a
-/// curve with no B-spline form. The kernel's error of the join is returned as it is.
+/// curve with no B-spline form. Each run of collinear lines is joined into one line first
+/// ([`join_collinear_path_lines`]), so the walls swept along it have no hidden knot. The run is
+/// that line to `ZONE_TOL_3D`, the brep tolerance the curve sweep joins a profile's collinear
+/// lines to. The kernel's error of the join is returned as it is.
 fn one_bspline(path: &[KCurve]) -> solidcore::Result<Option<BSplineCurve>> {
     let mut parts = Vec::new();
     for c in path {
@@ -1036,6 +1071,7 @@ fn one_bspline(path: &[KCurve]) -> solidcore::Result<Option<BSplineCurve>> {
         };
         parts.push(b);
     }
+    let mut parts = join_collinear_path_lines(&parts, ZONE_TOL_3D)?;
     if parts.len() == 1 {
         return Ok(parts.pop());
     }
@@ -1057,6 +1093,93 @@ fn unplaced() -> [Affine; 3] {
     [Affine::of(&Transform::IDENTITY); 3]
 }
 
+/// [`Error::SectionPastCorner`] for a section (the profile's pieces) that the kernel proves to
+/// reach past the centre of an arc of the path of `segments`, carried along it turning with it
+/// ([`section_past_corner`], for a section square to the path to the tolerance a drafted
+/// profile is read square with); `None` for one that does not.
+fn past_corner(
+    k: &Kernel,
+    section: &[PathPiece],
+    segments: &[path::Segment],
+) -> solidcore::Result<Option<Error>> {
+    let past = section_past_corner(k, section, segments, DRAFT.parallel)?;
+    Ok(past.map(|p| Error::SectionPastCorner {
+        piece: p.segment,
+        reach: p.reach,
+        radius: p.radius,
+    }))
+}
+
+/// [`past_corner`] along `path` when it is lines and arcs end to end, open
+/// ([`path::path_as_segments`]) or closed ([`path::path_as_closed_segments`]), and not arcs
+/// about one axis ([`path::path_as_arc`]: a revolve, whose section may lie wholly past the
+/// axis); `None` for any other path.
+fn past_corner_along(
+    k: &Kernel,
+    section: &[PathPiece],
+    path: &[PathPiece],
+) -> solidcore::Result<Option<Error>> {
+    past_corner_where(k, section, path, |_| true)
+}
+
+/// [`past_corner_along`] for a sweep kept upright about `up` ([`SweepFrame::Upright`]), along a
+/// path of lines and arcs lying square to `up` ([`segments_square_to`], to [`DRAFT`]'s parallel
+/// tolerance). There the upright frame turns the section about `up` as the path turns, as
+/// [`SweepFrame::Follow`] does, so the section carried round each arc is the same and passes
+/// its centre the same way (tangency-labs/solidcraft#23824). `None` for any other path: off that
+/// plane the upright section no longer turns with the path, and the test does not apply.
+fn past_corner_upright(
+    k: &Kernel,
+    section: &[PathPiece],
+    path: &[PathPiece],
+    up: Vec3,
+) -> solidcore::Result<Option<Error>> {
+    past_corner_where(k, section, path, |segs| {
+        segments_square_to(segs, up, DRAFT.parallel)
+    })
+}
+
+/// [`past_corner`] along `path` as [`past_corner_along`] takes it, when its segments pass
+/// `keep`; `None` for any other path.
+fn past_corner_where(
+    k: &Kernel,
+    section: &[PathPiece],
+    path: &[PathPiece],
+    keep: impl Fn(&[path::Segment]) -> bool,
+) -> solidcore::Result<Option<Error>> {
+    if path::path_as_arc(k, path, &PATH)? != PathShape::Not {
+        return Ok(None);
+    }
+    let segs = match path::path_as_segments(k, path, &PATH)? {
+        PathShape::Is(segs) => segs,
+        _ => match path::path_as_closed_segments(k, path, &PATH)? {
+            PathShape::Is(segs) => segs,
+            _ => return Ok(None),
+        },
+    };
+    if !keep(&segs) {
+        return Ok(None);
+    }
+    past_corner(k, section, &segs)
+}
+
+/// [`past_corner_along`] for a sweep with `frame`: any such path turning with it
+/// ([`SweepFrame::Follow`]), one square to the up direction kept upright
+/// ([`past_corner_upright`]); `None` for a section that only moves along it
+/// ([`SweepFrame::Translate`]), which does not turn round the arcs.
+fn past_corner_framed(
+    k: &Kernel,
+    section: &[PathPiece],
+    path: &[PathPiece],
+    frame: SweepFrame,
+) -> solidcore::Result<Option<Error>> {
+    match frame {
+        SweepFrame::Follow => past_corner_along(k, section, path),
+        SweepFrame::Upright(u) => past_corner_upright(k, section, path, v3(u)),
+        SweepFrame::Translate => Ok(None),
+    }
+}
+
 /// `profile` swept round `path` turning with it ([`SweepFrame::Follow`]), when the path is one
 /// [`sweep_placed`] sweeps piece by piece round a closed loop: lines and arcs proved end to end
 /// round one closed loop, each joining the next (and the last the first) tangentially, and not
@@ -1072,6 +1195,8 @@ fn unplaced() -> [Affine; 3] {
 ///
 /// # Errors
 /// The kernel's status; [`Error::NotSolid`] for walls that do not close into a solid with `cap`;
+/// [`Error::SectionPastCorner`] for a profile, square to the path where it starts, reaching past
+/// the centre of an arc of the path;
 /// the boolean's errors taking a hole's tube away.
 pub fn sweep_round_closed_path(
     profile: &[Curve],
@@ -1091,6 +1216,9 @@ pub fn sweep_round_closed_path(
         let PathShape::Is(segs) = path::path_as_closed_segments(k, &along.pieces, &PATH)? else {
             return Ok(None);
         };
+        if let Some(e) = past_corner(k, &made.pieces, &segs)? {
+            return Ok(Some(Err(e)));
+        }
         let groups = if cap {
             loops_of(k, &made.curves)?
         } else {
@@ -1187,6 +1315,9 @@ fn round_closed_segments(
 /// [`Error::PathUndecided`] for a `Follow` path
 /// left undecided; [`Error::PathGap`] for a curve-sweep path whose join is not proved to meet,
 /// or whose ends neither meet to the path gap nor are proved apart (the closing join, the last);
+/// [`Error::SectionPastCorner`] for a `Follow` path of lines and arcs, open or closed (not arcs
+/// about one axis), whose section, square to it where it starts, reaches past the centre of one
+/// of its arcs, and for such a path kept `Upright` when it lies square to the up direction;
 /// the kernel's status (an upright path running along its up direction: [`Error::Unsupported`]);
 /// [`Error::Empty`], [`Error::NotSolid`].
 pub fn sweep_placed(
@@ -1248,6 +1379,9 @@ pub fn sweep_placed(
             }
             match path::path_as_segments(k, pieces, &PATH)? {
                 PathShape::Is(segs) => {
+                    if let Some(e) = past_corner(k, &made.pieces, &segs)? {
+                        return Ok(Err(e));
+                    }
                     return match sweep_along_segments(k, &made.curves, &segs, cap, &PATH) {
                         Ok((b, motions)) => {
                             placed = motions.map(|t| Affine::of(&t));
@@ -1262,6 +1396,20 @@ pub fn sweep_placed(
             }
             if let Some(PathDoubt { piece, check }) = doubt {
                 return Ok(Err(Error::PathUndecided { piece, check }));
+            }
+            // round a closed path of lines and arcs the curve sweep turns the section as the
+            // exact sweep does
+            if let PathShape::Is(segs) = path::path_as_closed_segments(k, pieces, &PATH)? {
+                if let Some(e) = past_corner(k, &made.pieces, &segs)? {
+                    return Ok(Err(e));
+                }
+            }
+        }
+        // kept upright about the normal of a flat path, the curve sweep turns the section as
+        // Follow does (tangency-labs/solidcraft#23824)
+        if let SweepFrame::Upright(u) = frame {
+            if let Some(e) = past_corner_upright(k, &made.pieces, pieces, v3(u))? {
+                return Ok(Err(e));
             }
         }
         // The curve sweep joins the path into one curve, which would close gaps far wider than
@@ -1422,7 +1570,10 @@ pub const CURVE_SWEEP_CLOSED: f64 = 1e-6;
 /// [`Error::Argument`] for a curve list refused, a path curve the sweep cannot join, or an up
 /// direction not finite; the kernel's status; [`Error::Empty`]; [`Error::NotSolid`] (with
 /// `cap`: a result that is not a solid under `contract`, or round a closed path a tube left
-/// with a free edge); under [`Contract::Proved`], [`Error::NotSolidBecause`] too.
+/// with a free edge); under [`Contract::Proved`], [`Error::NotSolidBecause`] too;
+/// [`Error::SectionPastCorner`] for a `Follow` path of lines and arcs (not arcs about one axis)
+/// whose section, square to it where it starts, reaches past the centre of one of its arcs, and
+/// for such a path kept `Upright` when it lies square to the up direction.
 ///
 /// # Examples
 ///
@@ -1472,6 +1623,9 @@ pub fn curve_sweep(
             (Ok(c), Ok(p)) => (c, p),
             (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
+        if let Some(e) = past_corner_framed(k, &made.pieces, &along.pieces, frame)? {
+            return Ok(Err(e));
+        }
         Ok(
             match curve_sweep_in(k, &made.curves, &along.curves, frame, cap) {
                 Ok(Ok((b, motions))) => {
@@ -1557,6 +1711,10 @@ pub struct MatchedSection {
     pub segs: Vec<solidcore_record::Seg2>,
     /// For each segment, the given segments it runs over.
     pub from: Vec<Vec<usize>>,
+    /// For each segment, whether it goes on the run of one drawn curve of the segment before it
+    /// ([`match_loft_section_runs`]): the same in every section, never at 0; all `false` from
+    /// [`match_loft_sections`].
+    pub joins: Vec<bool>,
 }
 
 /// A loft's closed sections, in loft order, matched as its walls are built through them (the
@@ -1577,48 +1735,477 @@ pub fn match_loft_sections(
     sections: &[LoftSection],
     max_segments: usize,
 ) -> Result<Option<Vec<MatchedSection>>> {
-    use solidcore::sweep::loft_sections as kl;
-    let given: Vec<kl::LoftSection> = sections
-        .iter()
-        .map(|s| kl::LoftSection {
-            origin: convert::vec3(s.plane.origin),
-            x: convert::vec3(s.plane.x),
-            y: convert::vec3(s.plane.y),
-            segs: s.segs.iter().map(convert::seg2).collect(),
+    Ok(
+        match match_loft_section_runs(sections, &[], &[], &[], max_segments)? {
+            LoftMatched::Matched(m) => Some(m.sections),
+            // (no connectors or rails to refuse)
+            LoftMatched::TooLarge | LoftMatched::Refused(_) => None,
+        },
+    )
+}
+
+/// A point of a loft section as given: its piece (a [`LoftSection::segs`] index) and the
+/// fraction of that piece's own parameter in [0, 1]; and a connector the match shows, with its
+/// vertex in the matched sections and its point on each section as given (the kernel's
+/// `sweep::loft_sections`).
+pub use solidcore::sweep::loft_sections::{
+    SectionPoint as LoftSectionPoint, ShownConnector as LoftShownConnector,
+};
+
+/// Loft sections matched by [`match_loft_section_runs`], and the connectors the match shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoftMatch {
+    /// The matched sections, in loft order.
+    pub sections: Vec<MatchedSection>,
+    /// Every connector given and every vertex pair the match found by itself, in the order of
+    /// their vertices.
+    pub shown: Vec<LoftShownConnector>,
+}
+
+/// Why [`match_loft_section_runs`] refuses its connectors or rails. Connectors and rails are
+/// numbered by their place in the lists given, sections in loft order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoftPointRefusal {
+    /// A connector's point is not on its section (no such piece, a fraction outside [0, 1]),
+    /// or the connector has not one point a section.
+    ConnectorOffSection {
+        /// The connector.
+        connector: usize,
+        /// The section.
+        section: usize,
+    },
+    /// A rail's point is not on its section, as for a connector.
+    RailOffSection {
+        /// The rail.
+        rail: usize,
+        /// The section.
+        section: usize,
+    },
+    /// Two connectors meet on `section` but not on every section.
+    ConnectorsCoincide {
+        /// The first connector.
+        first: usize,
+        /// The second connector.
+        second: usize,
+        /// A section where they meet.
+        section: usize,
+    },
+    /// Two connectors come round `section` in another order than round the first section.
+    ConnectorsCross {
+        /// One connector.
+        first: usize,
+        /// The other.
+        second: usize,
+        /// The section.
+        section: usize,
+    },
+    /// A connector comes round `section` on the other side of a rail than round the first.
+    ConnectorCrossesRail {
+        /// The connector.
+        connector: usize,
+        /// The rail.
+        rail: usize,
+        /// The section.
+        section: usize,
+    },
+    /// Two rails come round `section` in another order than round the first section.
+    RailsCross {
+        /// One rail.
+        first: usize,
+        /// The other.
+        second: usize,
+        /// The section.
+        section: usize,
+    },
+    /// Sections with connectors whose pairing grid is past the whole-grid bound (`most`
+    /// cells): connectors are not taken there.
+    ConnectorsTooLarge {
+        /// The first section's segments.
+        first: usize,
+        /// The second section's segments.
+        second: usize,
+        /// The most cells.
+        most: usize,
+    },
+}
+
+impl LoftPointRefusal {
+    /// The refusal the kernel's error `e` is, if it is one.
+    fn of(e: &SolidError) -> Option<Self> {
+        use solidcore::error::sweep::SweepFailure;
+        use solidcore::error::Reason;
+        let SolidError::Failed(f) = e else {
+            return None;
+        };
+        let Reason::Sweep(failure) = &f.reason else {
+            return None;
+        };
+        Some(match *failure {
+            SweepFailure::LoftConnectorOffSection { connector, section } => {
+                Self::ConnectorOffSection { connector, section }
+            }
+            SweepFailure::LoftRailOffSection { rail, section } => {
+                Self::RailOffSection { rail, section }
+            }
+            SweepFailure::LoftConnectorsCoincide {
+                first,
+                second,
+                section,
+            } => Self::ConnectorsCoincide {
+                first,
+                second,
+                section,
+            },
+            SweepFailure::LoftConnectorsCross {
+                first,
+                second,
+                section,
+            } => Self::ConnectorsCross {
+                first,
+                second,
+                section,
+            },
+            SweepFailure::LoftConnectorCrossesRail {
+                connector,
+                rail,
+                section,
+            } => Self::ConnectorCrossesRail {
+                connector,
+                rail,
+                section,
+            },
+            SweepFailure::LoftRailsCross {
+                first,
+                second,
+                section,
+            } => Self::RailsCross {
+                first,
+                second,
+                section,
+            },
+            SweepFailure::LoftConnectorsTooLarge {
+                first,
+                second,
+                most,
+            } => Self::ConnectorsTooLarge {
+                first,
+                second,
+                most,
+            },
+            _ => return None,
         })
-        .collect();
-    let matched = match kl::match_loft_sections(&given, max_segments) {
-        Err(e) if kl::too_large(&e) => return Ok(None),
-        r => r.map_err(argument_or_status)?,
+    }
+}
+
+/// What [`match_loft_section_runs`] gives.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoftMatched {
+    /// The sections matched.
+    Matched(LoftMatch),
+    /// The match would give a section more than `max_segments` segments, or the sections are
+    /// too large to pair: valid sections the caller builds another way.
+    TooLarge,
+    /// The connectors or rails are refused.
+    Refused(LoftPointRefusal),
+}
+
+/// The kernel's sections for a list of [`LoftSection`].
+fn kernel_sections(sections: &[LoftSection]) -> Vec<solidcore::sweep::loft_sections::LoftSection> {
+    sections.iter().map(kernel_section).collect()
+}
+
+/// The kernel's section for a [`LoftSection`].
+fn kernel_section(s: &LoftSection) -> solidcore::sweep::loft_sections::LoftSection {
+    solidcore::sweep::loft_sections::LoftSection {
+        origin: convert::vec3(s.plane.origin),
+        x: convert::vec3(s.plane.x),
+        y: convert::vec3(s.plane.y),
+        segs: s.segs.iter().map(convert::seg2).collect(),
+    }
+}
+
+/// A kernel match as ops' answer: the match, too large, or the connectors refused.
+fn matched_answer(
+    r: solidcore::Result<solidcore::sweep::loft_sections::LoftMatch>,
+) -> Result<LoftMatched> {
+    use solidcore::sweep::loft_sections as kl;
+    let matched = match r {
+        Err(e) if kl::too_large(&e) => return Ok(LoftMatched::TooLarge),
+        Err(e) => match LoftPointRefusal::of(&e) {
+            Some(r) => return Ok(LoftMatched::Refused(r)),
+            None => return Err(argument_or_status(e)),
+        },
+        Ok(m) => m,
     };
-    Ok(Some(
-        matched
+    Ok(LoftMatched::Matched(LoftMatch {
+        sections: matched
+            .sections
             .into_iter()
             .map(|m| MatchedSection {
                 segs: m.segs.iter().map(convert::record_seg2).collect(),
                 from: m.from,
+                joins: m.joins,
             })
             .collect(),
+        shown: matched.shown,
+    }))
+}
+
+/// Open loft sections matched as [`match_loft_section_runs`] matches closed ones (the kernel's
+/// `sweep::loft_sections::open::match_open_loft_sections`): each turned to run the way the one
+/// before it does, cut at the connectors (one point a section), and given the same number of
+/// runs in every strip between them (the connectors and the sections' ends bound the strips;
+/// runs break where `joins` says and at corners). Without connectors, a section of separately
+/// drawn pieces with fewer than another has its longest piece halved until the counts match and
+/// joined runs are left to [`loft_runs`]. The matched sections' pieces need not be as many on
+/// every section, their runs are; a shown connector's `vertex` is its run joint (0 the starts,
+/// the number of runs the ends), and the starts and the ends are shown too.
+///
+/// # Errors
+/// [`Error::Argument`] for a section refused (no pieces, a point not finite, axes not a frame).
+pub fn match_open_loft_sections(
+    sections: &[LoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<LoftSectionPoint>],
+    max_segments: usize,
+) -> Result<LoftMatched> {
+    matched_answer(
+        solidcore::sweep::loft_sections::open::match_open_loft_sections(
+            &kernel_sections(sections),
+            joins,
+            connectors,
+            max_segments,
+        ),
+    )
+}
+
+/// The point of `section` as given nearest `point` (in space): its piece and the fraction of
+/// that piece's own parameter, and the distance (off the plane included). `None` for a section
+/// with no pieces (the kernel's `sweep::loft_sections::points::section_point_nearest`).
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite.
+pub fn loft_section_point(
+    section: &LoftSection,
+    point: [f64; 3],
+) -> Result<Option<(LoftSectionPoint, f64)>> {
+    solidcore::sweep::loft_sections::points::section_point_nearest(
+        &kernel_section(section),
+        v3(point),
+    )
+    .map_err(argument_or_status)
+}
+
+/// What a loft end's arrows are drawn from, and the directions they stand in (the kernel's
+/// `sweep::loft_sections::handles`).
+pub use solidcore::sweep::loft_sections::handles::{
+    EndArrows as LoftEndArrows, EndArrowsGiven as LoftEndArrowsGiven,
+};
+
+/// The length along a loft section's outline polyline at each of its points, and whether it
+/// closes (the kernel's `sweep::loft_sections::handles::outline_lengths`).
+#[must_use]
+pub fn loft_outline_lengths(points: &[[f64; 3]]) -> (Vec<f64>, bool) {
+    solidcore::sweep::loft_sections::handles::outline_lengths(points)
+}
+
+/// The place along a loft section's outline polyline (its length from the first point) of its
+/// point nearest `point` (the kernel's `sweep::loft_sections::handles::outline_place`).
+#[must_use]
+pub fn loft_outline_place(points: &[[f64; 3]], lengths: &[f64], point: [f64; 3]) -> f64 {
+    solidcore::sweep::loft_sections::handles::outline_place(points, lengths, point)
+}
+
+/// The directions a loft end's arrows stand in (the kernel's
+/// `sweep::loft_sections::handles::end_arrows`). `None` where none can be found.
+#[must_use]
+pub fn loft_end_arrows(given: &LoftEndArrowsGiven) -> Option<LoftEndArrows> {
+    solidcore::sweep::loft_sections::handles::end_arrows(given)
+}
+
+/// The angle (degrees) a pointer's ray turns a loft end's angle arrow to (the kernel's
+/// `sweep::loft_sections::handles::arrow_angle`). `None` where the ray runs nearly in the
+/// arrows' plane.
+#[must_use]
+pub fn loft_arrow_angle(
+    origin: [f64; 3],
+    ray: [f64; 3],
+    foot: [f64; 3],
+    direction: [f64; 3],
+    side: [f64; 3],
+) -> Option<f64> {
+    solidcore::sweep::loft_sections::handles::arrow_angle(origin, ray, foot, direction, side)
+}
+
+/// The point at `fraction` (0 to 1) of a curve given as `pieces` of equal share (the kernel's
+/// `sweep::loft_sections::points::profile_point`).
+///
+/// # Errors
+/// [`Error::Argument`] for no pieces or a fraction that is not a number in [0, 1].
+pub fn profile_curve_point(
+    pieces: &[solidcore_record::Seg2],
+    fraction: f64,
+) -> Result<solidcore_record::Vec2> {
+    let given: Vec<kp::Seg2> = pieces.iter().map(convert::seg2).collect();
+    solidcore::sweep::loft_sections::points::profile_point(&given, fraction)
+        .map(convert::record_vec2)
+        .map_err(argument_or_status)
+}
+
+/// The fraction (0 to 1) of a curve given as `pieces` of equal share nearest `point`, and the
+/// distance: on every piece, or on piece `hint` alone where it is one (the kernel's
+/// `sweep::loft_sections::points::profile_fraction`). `None` for no pieces.
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite.
+pub fn profile_curve_fraction(
+    pieces: &[solidcore_record::Seg2],
+    point: solidcore_record::Vec2,
+    hint: Option<usize>,
+) -> Result<Option<(f64, f64)>> {
+    let given: Vec<kp::Seg2> = pieces.iter().map(convert::seg2).collect();
+    solidcore::sweep::loft_sections::points::profile_fraction(&given, convert::vec2(point), hint)
+        .map_err(argument_or_status)
+}
+
+/// The points the loft's skin pairs with `point` on section `section`, one on every section as
+/// given (the kernel's `sweep::loft_sections::points::paired_points`): the sections matched as
+/// the loft matches them (closed with `connectors` and `guides`, open with `connectors`), their
+/// runs made as the skin takes them, and each section's point its run of the same column at the
+/// same parameter. `None` where that cannot be read (the point off its section's runs by more
+/// than the zone tolerance, runs refused, a section or point not on the sections).
+///
+/// # Errors
+/// [`Error::Argument`] for a section refused or a fraction not in [0, 1]; the kernel's status
+/// for connectors it refuses ([`match_loft_section_runs`] names them).
+pub fn loft_paired_points(
+    sections: &[LoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<LoftSectionPoint>],
+    guides: &[Vec<LoftSectionPoint>],
+    section: usize,
+    point: LoftSectionPoint,
+    max_segments: usize,
+) -> Result<Option<Vec<LoftSectionPoint>>> {
+    solidcore::sweep::loft_sections::points::paired_points(
+        &kernel_sections(sections),
+        joins,
+        connectors,
+        guides,
+        section,
+        point,
+        max_segments,
+    )
+    .map_err(|e| match e {
+        SolidError::InvalidInput { .. } => Error::Argument,
+        e => status(e),
+    })
+}
+
+/// [`match_loft_sections`] for sections whose pieces of one drawn curve are one curve for the
+/// loft (the kernel's `sweep::loft_sections::match_loft_section_runs`): `joins[s][i]` says that
+/// segment `i` of section `s` comes from the drawn curve of the segment before it (segment 0 from
+/// that of the last). A vertex inside such a run without a corner pairs with no feature: it
+/// pairs with such a vertex of the other section between the same features, or cuts it where it
+/// has fewer; a section that is one smooth run starts at its point nearest the
+/// start of the section before it. Every section comes back started at a feature, with the
+/// matched `joins` saying which segments go on the run of the one before. No `joins`: as
+/// [`match_loft_sections`].
+///
+/// `connectors`: points the walls join, each one point on every section in loft order; each is
+/// a vertex of its section (cut there where it is inside a piece) and the points of one
+/// connector pair, the vertices between two connectors pairing as without them. `guides`: a
+/// loft's rails, each one point on every section where the rail meets it; a rail cuts nothing,
+/// it turns a full circle's breaks (and the start of a section that is one smooth run) so the
+/// rail's points pair. No connectors and no guides: the match is the one without them. The
+/// match comes back with the connectors it shows (every one given, and every vertex pair it
+/// found by itself).
+///
+/// # Errors
+/// As [`match_loft_sections`].
+pub fn match_loft_section_runs(
+    sections: &[LoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<LoftSectionPoint>],
+    guides: &[Vec<LoftSectionPoint>],
+    max_segments: usize,
+) -> Result<LoftMatched> {
+    matched_answer(solidcore::sweep::loft_sections::match_loft_section_runs(
+        &kernel_sections(sections),
+        joins,
+        connectors,
+        guides,
+        max_segments,
     ))
 }
 
-/// For a loft's sections as its walls are built through them (each section's segments in its
-/// plane's coordinates, the same number in every section, in the order [`loft`] takes their
-/// curves), which segments the skin should take joined to the segment before them, as one curve
-/// (the kernel's `sweep::loft_sections::one_curve_runs`): `true` at `i` for segment `i` of every
-/// section. Those are the free-form segments that in every section carry on the one before them
-/// with one first derivative on the spans that keep the first section's speed, in a run with a
-/// joint where the speeds differ. A caller that hands such a run to [`loft`] as one B-spline on
-/// those spans, every section on the first section's knots, gets the same walls without a jump
-/// of their first derivative where the segments meet.
-#[must_use]
-pub fn loft_one_curve_runs(sections: &[Vec<solidcore_record::Seg2>]) -> Vec<bool> {
-    use solidcore::sweep::loft_sections as kl;
-    let given: Vec<Vec<kp::Seg2>> = sections
+/// An exact curve of a loft section (degree, clamped knots, homogeneous control points), a
+/// section as its pieces with which come from one drawn curve, and a run of a section as the
+/// skin takes it: the kernel's `sweep::loft_sections::runs`.
+pub use solidcore::sweep::loft_sections::runs::{
+    RunSection as LoftRunSection, SectionCurve as LoftCurve, SectionRun as LoftRun,
+};
+
+/// A loft's sections as runs of one drawn curve each, every section with the same number, in
+/// order (the kernel's `sweep::loft_sections::runs::loft_runs`): each section is cut into runs
+/// where a piece does not come from the drawn curve of the piece before it ([`LoftRunSection`]'s
+/// `joins`) and, for open sections, where it turns a corner; each run's pieces are joined into
+/// one B-spline whose span widths keep the speed through every joint; every column of runs with
+/// a joined run goes on one degree and one knot vector over `[0, 1]`, nearly equal knots of
+/// different sections shared. Open sections with fewer runs have their longest run cut in half
+/// until the counts match; closed sections must have the same number of runs. A section with no
+/// pieces joined gives each piece back as it was (or its half). With `tangent_joints`, the joints
+/// between runs where every section is tangent but their proportions differ are first made
+/// tangent across the sections too: each run either side reparametrised exactly, at twice its
+/// degree, to one speed ratio (a joint that cannot be stays as it is).
+///
+/// # Errors
+/// [`Error::Argument`] for an empty section, a curve that is not a valid clamped NURBS curve, a
+/// run's joint with no speed on one side, or closed sections with different numbers of runs.
+pub fn loft_runs(
+    sections: &[LoftRunSection],
+    closed: bool,
+    tangent_joints: bool,
+) -> Result<Vec<Vec<LoftRun>>> {
+    solidcore::sweep::loft_sections::runs::loft_runs(sections, closed, tangent_joints)
+        .map_err(argument_or_status)
+}
+
+/// A profile's Bézier pieces of one degree ([`Curve::Nurbs`], each `degree + 1` points), end to
+/// end, as the one B-spline they are, exactly (the kernel's
+/// `sweep::loft_sections::runs::joined_pieces`): their points as given, each joint once, on knots
+/// repeated the degree times at each joint, the first piece on a width of 1 and each next on the
+/// width that keeps the speed through the joint, a rational piece's weights scaled to meet the
+/// weight the one before ends with. The pieces of one curve so make one wall of a sweep.
+///
+/// # Errors
+/// [`Error::Argument`] for no pieces, a piece that is not such a Bézier, pieces of different
+/// degrees, or a joint whose weights do not meet at a positive finite ratio.
+pub fn join_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
+    let given = pieces
         .iter()
-        .map(|s| s.iter().map(convert::seg2).collect())
-        .collect();
-    kl::one_curve_runs(&given)
+        .map(|c| match c {
+            Curve::Nurbs { degree, points, .. } => Ok((*degree, points.as_slice())),
+            _ => Err(Error::Argument),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let c =
+        solidcore::sweep::loft_sections::runs::joined_pieces(&given).map_err(argument_or_status)?;
+    Ok(Curve::Nurbs {
+        degree: c.degree,
+        points: c.points,
+        knots: c.knots,
+    })
+}
+
+/// Every column of loft section curves (`columns[k][s]`, curve `k` of section `s`) on one degree
+/// and one knot vector over `[0, 1]`, each curve the same curve; knots of different sections
+/// that nearly agree are shared (the kernel's `sweep::loft_sections::runs::unify_curves`).
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid clamped NURBS curve.
+pub fn unify_loft_curves(columns: &[Vec<LoftCurve>]) -> Result<Vec<Vec<LoftCurve>>> {
+    solidcore::sweep::loft_sections::runs::unify_curves(columns).map_err(argument_or_status)
 }
 
 /// A skin through `sections` (`SmApiCreateSkinPrimitive`), `degree` (1 to 3) across them.
@@ -1627,9 +2214,119 @@ pub fn loft_one_curve_runs(sections: &[Vec<solidcore_record::Seg2>]) -> Vec<bool
 /// [`Error::Argument`] for a section or number refused; the kernel's status; [`Error::Empty`],
 /// [`Error::NotSolid`].
 pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Body> {
+    skinned_loft(sections, degree, cap, [LoftLeave::default(); 2], false)
+}
+
+/// How a loft leaves its first section and arrives at its last, against the loft with no
+/// condition there: today's derivative across the section turned by `angle` (radians, within
+/// 85 degrees either way, positive from the section plane's normal towards the section's
+/// outward normal; only on a section in a plane) and scaled by `strength` (above 0, below 3).
+/// The default, `(0, 1)`, is the loft as without it (the kernel's `sweep::skin_ends::Leave`).
+pub use solidcore::sweep::skin_ends::Leave as LoftLeave;
+
+/// The kernel's ends for `leaves`: free where both are the default, else both conditioned.
+fn leave_ends(leaves: [LoftLeave; 2]) -> [SkinEnd; 2] {
+    if leaves.iter().all(LoftLeave::is_default) {
+        [SkinEnd::Free; 2]
+    } else {
+        leaves.map(SkinEnd::Leave)
+    }
+}
+
+/// The kernel's refusal of a loft's leaves as ops' error, in its words: which end, and why.
+fn leave_refused(e: &SolidError) -> Option<Error> {
+    use solidcore::error::sweep::SweepFailure;
+    use solidcore::error::Reason;
+    let SolidError::Failed(f) = e else {
+        return None;
+    };
+    let Reason::Sweep(failure) = &f.reason else {
+        return None;
+    };
+    let reason = match *failure {
+        SweepFailure::LoftEndStrength { end: 0, .. } => {
+            "the first section's strength is not a number above 0 and below 3"
+        }
+        SweepFailure::LoftEndStrength { .. } => {
+            "the last section's strength is not a number above 0 and below 3"
+        }
+        SweepFailure::LoftEndAngle { end: 0, .. } => {
+            "the first section's angle is not a number within 85 degrees either way"
+        }
+        SweepFailure::LoftEndAngle { .. } => {
+            "the last section's angle is not a number within 85 degrees either way"
+        }
+        SweepFailure::LoftEndAngleOffPlane { end: 0 } => {
+            "an angle at the first section needs a section that lies in a plane"
+        }
+        SweepFailure::LoftEndAngleOffPlane { .. } => {
+            "an angle at the last section needs a section that lies in a plane"
+        }
+        SweepFailure::LoftEndTurnedFlat { end: 0 } => {
+            "the first section's angle turns the loft into the section's plane"
+        }
+        SweepFailure::LoftEndTurnedFlat { .. } => {
+            "the last section's angle turns the loft into the section's plane"
+        }
+        SweepFailure::LoftEndFolds {
+            first: true,
+            last: true,
+        } => {
+            "the loft's walls may fold with the angle and strength at both ends: lower the strength or the angle"
+        }
+        SweepFailure::LoftEndFolds { first: true, .. } => {
+            "the loft's walls may fold with the angle and strength at the first section: lower the strength or the angle"
+        }
+        SweepFailure::LoftEndAngleWithHoles { .. } => "an angle at a loft end whose sections have holes",
+        SweepFailure::LoftEndDegree { .. } => {
+            "an angle or strength at a loft end needs the cubic loft across its sections"
+        }
+        SweepFailure::LoftEndFolds { .. } => {
+            "the loft's walls may fold with the angle and strength at the last section: lower the strength or the angle"
+        }
+        _ => return None,
+    };
+    Some(Error::Refused {
+        operation: "loft",
+        reason,
+    })
+}
+
+/// [`loft`] through sections matched and started alike
+/// ([`match_loft_section_runs`]), leaving its first section and arriving at its last as
+/// `leaves` say: with either not the default, both ends are conditioned against the loft
+/// without them (as built, its parameters across the sections included) and the skin is cubic
+/// across the sections; with both the default it is [`loft`]'s, except that a section whose
+/// plane turns from the one before keeps its start (the match's pairing) where [`loft`] moves
+/// it to the start nearest the section before. A conditioned loft whose walls are not proved
+/// regular is refused, in every mode.
+///
+/// # Errors
+/// As [`loft`]; [`Error::Refused`] for a leave the kernel refuses (a strength or an angle out
+/// of range, an angle at a section that does not lie in a plane or whose sections have holes,
+/// an angle that turns the loft into the section's plane, walls not proved free of folds),
+/// naming the end.
+pub fn loft_leaving(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    cap: bool,
+    leaves: [LoftLeave; 2],
+) -> Result<Body> {
+    skinned_loft(sections, degree, cap, leaves, true)
+}
+
+/// The skin of [`loft`] and [`loft_leaving`]: `matched` keeps the sections' starts.
+fn skinned_loft(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    cap: bool,
+    leaves: [LoftLeave; 2],
+    matched: bool,
+) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
     }
+    let ends = leave_ends(leaves);
     let all: Vec<Curve> = sections.iter().flatten().cloned().collect();
     making("loft", |k| {
         let made = parsed!(parse(k, &all));
@@ -1640,12 +2337,24 @@ pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Body> {
             return Ok(Err(Error::Argument));
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
-        if let Some(planar) = planar_sides(k, &counts, &made.curves, cap)? {
-            return Ok(planar);
+        if ends == [SkinEnd::Free; 2] {
+            if let Some(planar) = planar_sides(k, &counts, &made.curves, cap)? {
+                return Ok(planar);
+            }
         }
-        match create_skin_primitive(k, &counts, &made.refs(), degree as usize, cap) {
+        let curves = made.refs();
+        let skin = create_skin_primitive_with_ends(
+            k,
+            &counts,
+            &curves,
+            degree as usize,
+            cap,
+            ends,
+            matched,
+        );
+        match skin {
             Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
-            Err(e) => Ok(Err(status(e))),
+            Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
 }
@@ -1816,6 +2525,33 @@ type Traced = Option<Vec<(FaceId, Vec<usize>)>>;
 /// degree outside 1 to 3, more than [`MAX_CURVES`] curves in all or a curve refused; the
 /// kernel's status; [`Error::Empty`].
 pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    skinned_sheet(sections, degree, [LoftLeave::default(); 2], false)
+}
+
+/// [`loft_sheet`] through sections matched and started alike, leaving its first section and
+/// arriving at its last as `leaves` say, as [`loft_leaving`] takes them (an angle needs an end
+/// section that lies in a plane: a straight open section has none; a section whose plane turns
+/// keeps its start).
+///
+/// # Errors
+/// As [`loft_sheet`]; [`Error::Refused`] for a leave the kernel refuses, as [`loft_leaving`].
+pub fn loft_sheet_leaving(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    leaves: [LoftLeave; 2],
+) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    skinned_sheet(sections, degree, leaves, true)
+}
+
+/// The skin of [`loft_sheet`] and [`loft_sheet_leaving`]: `matched` keeps the sections'
+/// starts.
+fn skinned_sheet(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    leaves: [LoftLeave; 2],
+    matched: bool,
+) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    let ends = leave_ends(leaves);
     let n = sections.first().map_or(0, Vec::len);
     if sections.len() < 2
         || !(1..=3).contains(&degree)
@@ -1836,15 +2572,17 @@ pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<
                 }
             }
             let counts = vec![n; sections.len()];
-            let (skin, sources) = match create_skin_primitive_with_sources(
+            let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
                 k,
                 &counts,
                 &made.refs(),
                 degree as usize,
                 false,
+                ends,
+                matched,
             ) {
                 Ok(r) => r,
-                Err(e) => return Ok(Err(status(e))),
+                Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
             };
             let traced = match sources {
                 SkinSources::Traced(faces) => Some(faces),
@@ -1868,6 +2606,145 @@ pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<
         .collect::<Option<Vec<_>>>()
         .ok_or(Error::Exception)?;
     Ok((body, Some(faces)))
+}
+
+/// A point of a loft's end section as its curves are given to the loft: the curve (an index
+/// among that section's curves) and the fraction of that curve's own parameter range, in
+/// [0, 1].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftEndAt {
+    /// The curve, an index among the end section's curves.
+    pub curve: usize,
+    /// The fraction of the curve's parameter range.
+    pub fraction: f64,
+}
+
+/// What a loft with no end condition does at a point of an end section: what
+/// [`loft_leaving`]'s angle and strength act on there (the kernel's
+/// `sweep::loft_end_frames::EndFrame`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftEndFrame {
+    /// The point, on the loft.
+    pub foot: [f64; 3],
+    /// The unit direction the loft leaves the section in, into the loft (today's derivative
+    /// across the section, negated at the last section).
+    pub leaving: [f64; 3],
+    /// That derivative's length when the parameter across the sections runs from 0 to 1.
+    pub speed: f64,
+    /// The section's unit tangent there.
+    pub tangent: [f64; 3],
+    /// The section plane's unit normal towards the loft; `None` where the section does not lie
+    /// in a plane (or the loft leaves along it): an angle is refused there.
+    pub normal: Option<[f64; 3]>,
+    /// The section's outward unit normal in its plane there (the side a positive angle turns
+    /// to); `None` with `normal`.
+    pub outward: Option<[f64; 3]>,
+}
+
+impl LoftEndFrame {
+    fn of(f: solidcore::sweep::loft_end_frames::EndFrame) -> Self {
+        let a = |v: Vec3| [v.x, v.y, v.z];
+        Self {
+            foot: a(f.foot),
+            leaving: a(f.leaving),
+            speed: f.speed,
+            tangent: a(f.tangent),
+            normal: f.normal.map(a),
+            outward: f.outward.map(a),
+        }
+    }
+}
+
+/// The frames at `at` (`at[0]` on the first section, `at[1]` on the last) of the loft
+/// [`loft_leaving`] measures its leaves against: the skin through `sections` with no end
+/// condition, `degree` across them, as [`loft_leaving`] builds it before conditioning it.
+///
+/// # Errors
+/// [`Error::Argument`] for a section or number refused, a point not on its section (its curve
+/// not one of the section's, its fraction outside [0, 1], or the loft not passing through it),
+/// and a loft with no derivative there; the kernel's status.
+pub fn loft_end_frames(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    cap: bool,
+    at: [LoftEndAt; 2],
+) -> Result<[LoftEndFrame; 2]> {
+    if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
+        return Err(Error::Argument);
+    }
+    let all: Vec<Curve> = sections.iter().flatten().cloned().collect();
+    end_frames("loft_end_frames", sections, &all, degree, cap, at, false)
+}
+
+/// [`loft_end_frames`] for the sheet [`loft_sheet_leaving`] measures its leaves against: its
+/// curves as [`loft_sheet`] takes them (a line as a NURBS line, a B-spline on [0, 1]),
+/// uncapped.
+///
+/// # Errors
+/// As [`loft_end_frames`].
+pub fn loft_sheet_end_frames(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    at: [LoftEndAt; 2],
+) -> Result<[LoftEndFrame; 2]> {
+    let n = sections.first().map_or(0, Vec::len);
+    if sections.len() < 2
+        || !(1..=3).contains(&degree)
+        || n == 0
+        || sections.iter().any(|s| s.len() != n)
+    {
+        return Err(Error::Argument);
+    }
+    let all: Vec<Curve> = sections.iter().flatten().map(nurbs_line).collect();
+    end_frames(
+        "loft_sheet_end_frames",
+        sections,
+        &all,
+        degree,
+        false,
+        at,
+        true,
+    )
+}
+
+/// The kernel's end frames of the skin through `all` (the curves of `sections`, as the loft
+/// takes them; with `unit`, each B-spline on [0, 1] as [`loft_sheet`] puts it).
+fn end_frames(
+    name: &'static str,
+    sections: &[Vec<Curve>],
+    all: &[Curve],
+    degree: u32,
+    cap: bool,
+    at: [LoftEndAt; 2],
+    unit: bool,
+) -> Result<[LoftEndFrame; 2]> {
+    use solidcore::sweep::loft_end_frames::{loft_end_frames as frames, EndAt};
+    run(name, |k| -> solidcore::Result<Out<[LoftEndFrame; 2]>> {
+        let mut made = parsed!(parse(k, all));
+        if unit {
+            let range = Extent1d::from_min_max(0.0, 1.0);
+            for c in &mut made.curves {
+                if matches!(c.kind(), CurveKind::BSpline(_)) {
+                    c.edit_parameterization(k, &range)?;
+                }
+            }
+        }
+        if sections
+            .iter()
+            .any(|s| s.is_empty() || s.len() > MAX_CURVES)
+        {
+            return Ok(Err(Error::Argument));
+        }
+        let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
+        let at = at.map(|a| EndAt {
+            curve: a.curve,
+            fraction: a.fraction,
+        });
+        match frames(k, &counts, &made.refs(), degree as usize, cap, at) {
+            Ok(f) => Ok(Ok(f.map(LoftEndFrame::of))),
+            Err(e) => Ok(Err(argument_or_status(e))),
+        }
+    })?
 }
 
 /// An exported sheet through two closed planar sections, tangent at one end along their centre connector.
@@ -2002,7 +2879,26 @@ pub fn skin_with_ends(
             *to = SkinEnd::Square { weight };
         }
     }
-    create_skin_primitive_with_ends(k, counts, curves, 3, cap, kernel_ends).map(|r| Ok(r.brep))
+    create_skin_primitive_with_ends(k, counts, curves, 3, cap, kernel_ends, false)
+        .map(|r| Ok(r.brep))
+}
+
+/// How near its section's plane (mm) an apex lies in it, for [`apex_above`]: a distance, the
+/// same `1e-9` [`loft_to_point`] proves an apex off a section of unit size by (there a ratio of
+/// the section's size, at least 1).
+pub const APEX_OFF_PLANE: f64 = 1e-9;
+
+/// Whether `apex` lies on the side of the section's `plane` its normal (`plane.x × plane.y`)
+/// points to: the side a loft of a section on `plane` to `apex` ([`loft_to_point`],
+/// [`loft_to_point_through`]) rises to, which the application winds the section against. The
+/// kernel proves the side past [`APEX_OFF_PLANE`] ([`kp::side`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an apex not proved off the plane: within [`APEX_OFF_PLANE`] of it,
+/// too near that for the rounding to tell, or not finite; and for a plane with no side, its
+/// axes parallel or not finite.
+pub fn apex_above(plane: &solidcore_record::Plane, apex: solidcore_record::Vec3) -> Result<bool> {
+    kp::side(&convert::plane(plane), convert::vec3(apex), APEX_OFF_PLANE).ok_or(Error::Argument)
 }
 
 /// A pyramid or cone from the planar `section` (one closed loop of curves, in order) to `apex`
@@ -2095,6 +2991,93 @@ pub fn loft_to_point(section: &[Curve], apex: [f64; 3]) -> Result<Body> {
                         called(create_face_from_surface(k, b, Some(surface), &bx, fenv))?;
                     }
                 }
+            }
+            Ok(())
+        });
+        if let Err(e) = built {
+            return Ok(Err(e));
+        }
+        if let Err(e) = stitch_and_orient(k, &mut b, &StitchAndOrientOptions::default()) {
+            return Ok(Err(status(e)));
+        }
+        b.refresh_cached_topology();
+        finish_closed(k, b, Expect::SOLID)
+    })
+}
+
+/// A loft from the planar `section` (one closed loop of curves, in order) to `apex` (off the
+/// section's plane) that closes in a dome instead of a point: the base on the section's own
+/// curves, and on each curve one wall, a rational surface of degree 2 from the curve to the apex
+/// (to a curve of no length there, the wall's pole), its face the surface's whole box; stitched
+/// and oriented.
+///
+/// With `n` the section's unit normal and `F` the apex's foot on the section's plane, the walls
+/// are `S(u, t) = F + cos t (C(u) - F) + sin t (apex - F)` for `t` from 0 to a quarter turn: a
+/// quarter ellipse from each point `C(u)` of the section to the apex, as the rational quadratic
+/// through `C(u)`, `C(u) + (apex - F)` and the apex with weights 1, cos 45° and 1 (times the
+/// curve's own). So the walls leave the section square to its plane, and reach the apex tangent
+/// to the plane through it parallel to the section's: `dS/dt` there is `F - C(u)`, which has no
+/// part along `n`. The section at height `z` of `h = |apex - F|` is the base scaled about the
+/// apex's foot by `sqrt(1 - (z / h)^2)`, so the volume is 2/3 of the base's area times `h`,
+/// wherever the foot lies; a circle to a point its radius above its centre is a hemisphere.
+///
+/// # Errors
+/// [`Error::Argument`] for a section that is not one closed loop of lines, arcs and splines, or
+/// an apex not proved off its plane; the kernel's status; [`Error::Empty`], [`Error::NotSolid`].
+pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Body> {
+    if !coord_ok(&apex) {
+        return Err(Error::Argument);
+    }
+    making("loft_to_point_tangent", |k| {
+        let made = parsed!(parse(k, section));
+        let curves = &made.curves;
+        if curves.is_empty() || !path::closed_loop(k, curves, 1e-6)?.is_yes() {
+            return Ok(Err(Error::Argument));
+        }
+        let top: Point3 = v3(apex);
+        match path::point_off_plane_of(k, curves, top, 1e-9) {
+            Ok(v) if v.is_yes() => {}
+            _ => return Ok(Err(Error::Argument)),
+        }
+        let Some((_, normal)) = compute_crvs_normal(k, curves)?.length_and_unit() else {
+            return Ok(Err(Error::Argument));
+        };
+        // Each curve's wall: its control points, the same lifted into the apex's plane, and the
+        // apex, with the quarter ellipse's weights across.
+        let mut walls = Vec::new();
+        for c in curves {
+            let Some(base) = bspline(c)? else {
+                return Ok(Err(Error::Argument));
+            };
+            let base = base.canonical()?;
+            let (points, weights) = dome_wall_net(&base.control_points, &base.weights, normal, top);
+            walls.push((base, points, weights));
+        }
+        let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
+        let region = b.infinite_region();
+        let tol = 1e-6;
+        let built = build_faces(&mut b, |b, fenv| -> Out<()> {
+            // the base, on the section's own curves
+            called(create_planar_face_with_3d_curves(
+                k, b, region, curves, tol, fenv,
+            ))?;
+            for (base, points, weights) in &walls {
+                let wall = called(BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: base.degree,
+                    v_degree: 2,
+                    control_points: points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &base.knot_multiplicities,
+                    v_multiplicities: &[3, 3],
+                    u_knots: &base.knots,
+                    v_knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights: Some(weights),
+                    uv_domain: None,
+                }))?;
+                let surface = Surface::from(wall);
+                let domain = called(surface.natural_uv_domain_with_nurb(k))?;
+                called(create_face_from_surface(k, b, Some(surface), &domain, fenv))?;
             }
             Ok(())
         });
@@ -2396,6 +3379,24 @@ pub fn screw_sweep_with(
     turns: f64,
     options: &ScrewSweepOptions<'_>,
 ) -> Result<Body> {
+    screw_sweep_faces_with(profile, origin, axis, pitch, turns, options).map(|(body, _)| body)
+}
+
+/// [`screw_sweep_with`] with the profile curve each face comes from: entry `i` is the index
+/// into `profile` of the curve that face `i` of the body's record (the order its faces are
+/// numbered in) is a wall of, and `None` for a cap. A trimmed wall keeps the index of the wall
+/// it comes from.
+///
+/// # Errors
+/// Those of [`screw_sweep_with`].
+pub fn screw_sweep_faces_with(
+    profile: &[Curve],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    pitch: f64,
+    turns: f64,
+    options: &ScrewSweepOptions<'_>,
+) -> Result<(Body, Vec<Option<usize>>)> {
     let ScrewSweepOptions {
         law,
         tolerance,
@@ -2435,9 +3436,9 @@ pub fn screw_sweep_with(
         ScrewWalls::Pieces => screw::Walls::Pieces,
         ScrewWalls::Joined => screw::Walls::Joined,
     };
-    making(call, |k| {
+    let built = run(call, |k| {
         let made = parsed!(parse(k, profile));
-        let built = screw::screw_sweep_with_body(
+        let built = screw::screw_sweep_with_walls(
             k,
             &made.curves,
             v3(origin),
@@ -2449,10 +3450,57 @@ pub fn screw_sweep_with(
             walls,
         );
         match built {
-            Ok(b) => finish_closed(k, b, Expect::SOLID),
+            Ok(swept) => Ok(finish_closed(k, swept.brep, Expect::SOLID)?.map(|b| (b, swept.walls))),
             Err(e) => Ok(Err(status(e))),
         }
-    })
+    })?;
+    let (brep, walls) = built?;
+    let body = Body::new(brep);
+    // The faces in the order the record lists them, which is the order a body's record reads.
+    let curves = body.with_record(call, |_, _, order| Ok(wall_curves(&order.faces, &walls)))??;
+    Ok((body, curves))
+}
+
+/// Whether the section's curves lie in one half-plane through the axis (through `origin` along
+/// `axis`): the screw sweep's own test, so a caller's check and the sweep judge a plane alike.
+///
+/// # Errors
+/// [`Error::Argument`] for a non-finite origin, or an axis without a usable length; [`Error::Refused`]
+/// for a profile the sweep refuses (on the axis, or a curve it cannot read); [`Error::Empty`] for an
+/// empty profile.
+pub fn screw_section_holds_axis(
+    profile: &[Curve],
+    origin: [f64; 3],
+    axis: [f64; 3],
+) -> Result<bool> {
+    if !coord_ok(&origin) {
+        return Err(Error::Argument);
+    }
+    run("screw_section_holds_axis", |k| {
+        let made = parsed!(parse(k, profile));
+        match screw::holds_axis(&made.curves, v3(origin), v3(axis)) {
+            Ok(holds) => Ok(Ok(holds)),
+            Err(e) => Ok(Err(status(e))),
+        }
+    })?
+}
+
+/// Each of `faces` (the record's face order): the profile curve index of `walls`' entry for it,
+/// or `None` for a face that is no wall (a cap).
+///
+/// # Errors
+/// [`Error::Internal`] if a listed wall is not one of `faces`.
+fn wall_curves(faces: &[FaceId], walls: &[(FaceId, usize)]) -> Out<Vec<Option<usize>>> {
+    let curves: Vec<Option<usize>> = faces
+        .iter()
+        .map(|f| walls.iter().find(|(w, _)| w == f).map(|(_, curve)| *curve))
+        .collect();
+    if curves.iter().flatten().count() != walls.len() {
+        return Err(Error::Internal(
+            "screw sweep: a wall is not a face of the body".into(),
+        ));
+    }
+    Ok(curves)
 }
 
 /// `c` as the NURBS it is, with its interval; [`Error::Unsupported`] for a curve that is no

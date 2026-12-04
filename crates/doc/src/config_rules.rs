@@ -22,6 +22,11 @@ pub struct ConfigRule {
     /// Unit context for feature-length expressions, fixed when authoring a rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_unit: Option<String>,
+    /// Also hold a range or allowed-values restriction on an ordinary parameter edit
+    /// (`parameters.change`), not only when a row is activated. Off by default, so a design saved
+    /// before it keeps today's behavior; a generator's design turns it on for its limits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce_on_edit: bool,
     pub condition: RuleCondition,
     pub effect: RuleEffect,
 }
@@ -71,70 +76,72 @@ pub struct RuleTrace {
 /// compatible; malformed present data is refused. Runtime evaluation checks it again.
 pub fn validate_rules_json(document: &Value) -> Result<()> {
     let Some(rules) = document.get("configs").and_then(|configs| configs.get("rules")) else { return Ok(()) };
-    let rules = rules.as_array().ok_or_else(|| invalid("rules must be an array"))?;
-    if rules.len() > MAX_RULES {
-        return Err(invalid("too many rules"));
+    // The list rules (an array, at most `MAX_RULES`) are the design validator's: one function.
+    crate::format::validate_rules_list(&rules.to_string())
+}
+
+pub(crate) fn validate_rule_value(rule: &Value) -> Result<()> {
+    let rule = rule.as_object().ok_or_else(|| invalid("rule must be an object"))?;
+    for (key, limit) in [("id", 64), ("name", 128)] {
+        let value = rule.get(key).and_then(Value::as_str).ok_or_else(|| invalid("rule id and name are required"))?;
+        if value.trim().is_empty() || value.chars().count() > limit {
+            return Err(invalid("rule id or name is empty or too long"));
+        }
     }
-    for rule in rules {
-        let rule = rule.as_object().ok_or_else(|| invalid("rule must be an object"))?;
-        for (key, limit) in [("id", 64), ("name", 128)] {
-            let value = rule.get(key).and_then(Value::as_str).ok_or_else(|| invalid("rule id and name are required"))?;
-            if value.trim().is_empty() || value.chars().count() > limit {
-                return Err(invalid("rule id or name is empty or too long"));
-            }
+    if let Some(unit) = rule.get("length_unit") {
+        let unit =
+            unit.as_str().filter(|unit| matches!(*unit, "mm" | "cm" | "m" | "in" | "ft")).ok_or_else(|| invalid("invalid rule length unit"))?;
+        let _ = unit;
+    }
+    if rule.get("enforce_on_edit").is_some_and(|v| !v.is_boolean()) {
+        return Err(invalid("enforce_on_edit must be true or false"));
+    }
+    let mut pending = vec![(rule.get("condition").ok_or_else(|| invalid("condition required"))?, 1usize)];
+    let mut count = 0;
+    while let Some((condition, depth)) = pending.pop() {
+        count += 1;
+        if depth > MAX_DEPTH || count > MAX_NODES {
+            return Err(invalid("condition nesting or node limit exceeded"));
         }
-        if let Some(unit) = rule.get("length_unit") {
-            let unit =
-                unit.as_str().filter(|unit| matches!(*unit, "mm" | "cm" | "m" | "in" | "ft")).ok_or_else(|| invalid("invalid rule length unit"))?;
-            let _ = unit;
-        }
-        let mut pending = vec![(rule.get("condition").ok_or_else(|| invalid("condition required"))?, 1usize)];
-        let mut count = 0;
-        while let Some((condition, depth)) = pending.pop() {
-            count += 1;
-            if depth > MAX_DEPTH || count > MAX_NODES {
-                return Err(invalid("condition nesting or node limit exceeded"));
-            }
-            let kind = condition.get("type").and_then(Value::as_str).ok_or_else(|| invalid("condition type required"))?;
-            match kind {
-                "all" | "any" => {
-                    let children = condition.get("conditions").and_then(Value::as_array).ok_or_else(|| invalid("conditions must be an array"))?;
-                    if children.is_empty() || children.len() > MAX_NODES {
-                        return Err(invalid("condition group is empty or too large"));
-                    }
-                    pending.extend(children.iter().map(|child| (child, depth + 1)));
+        let kind = condition.get("type").and_then(Value::as_str).ok_or_else(|| invalid("condition type required"))?;
+        match kind {
+            "all" | "any" => {
+                let children = condition.get("conditions").and_then(Value::as_array).ok_or_else(|| invalid("conditions must be an array"))?;
+                if children.is_empty() || children.len() > MAX_NODES {
+                    return Err(invalid("condition group is empty or too large"));
                 }
-                "not" => pending.push((condition.get("condition").ok_or_else(|| invalid("nested condition required"))?, depth + 1)),
-                "parameter" => {
-                    check_parameter(condition.get("parameter"))?;
-                    check_expression(condition.get("expression"))?;
-                }
-                "always" | "suppression" => {}
-                _ => return Err(invalid("unknown condition type")),
+                pending.extend(children.iter().map(|child| (child, depth + 1)));
+            }
+            "not" => pending.push((condition.get("condition").ok_or_else(|| invalid("nested condition required"))?, depth + 1)),
+            "parameter" => {
+                check_parameter(condition.get("parameter"))?;
+                check_expression(condition.get("expression"))?;
+            }
+            "always" | "suppression" => {}
+            _ => return Err(invalid("unknown condition type")),
+        }
+    }
+    let effect = rule.get("effect").ok_or_else(|| invalid("effect required"))?;
+    if effect.get("type").and_then(Value::as_str) != Some("drive_suppression") {
+        check_parameter(effect.get("parameter"))?;
+    }
+    match effect.get("type").and_then(Value::as_str) {
+        Some("drive_parameter") => check_expression(effect.get("expression"))?,
+        Some("parameter_range") => {
+            check_expression(effect.get("minimum"))?;
+            check_expression(effect.get("maximum"))?;
+        }
+        Some("allow_parameter_values") => {
+            let expressions = effect.get("expressions").and_then(Value::as_array).ok_or_else(|| invalid("allowed values must be an array"))?;
+            if expressions.is_empty() || expressions.len() > 128 {
+                return Err(invalid("allowed values are empty or too many"));
+            }
+            for expression in expressions {
+                check_expression(Some(expression))?;
             }
         }
-        let effect = rule.get("effect").ok_or_else(|| invalid("effect required"))?;
-        if effect.get("type").and_then(Value::as_str) != Some("drive_suppression") {
-            check_parameter(effect.get("parameter"))?;
-        }
-        match effect.get("type").and_then(Value::as_str) {
-            Some("drive_parameter") => check_expression(effect.get("expression"))?,
-            Some("parameter_range") => {
-                check_expression(effect.get("minimum"))?;
-                check_expression(effect.get("maximum"))?;
-            }
-            Some("allow_parameter_values") => {
-                let expressions = effect.get("expressions").and_then(Value::as_array).ok_or_else(|| invalid("allowed values must be an array"))?;
-                if expressions.is_empty() || expressions.len() > 128 {
-                    return Err(invalid("allowed values are empty or too many"));
-                }
-                for expression in expressions {
-                    check_expression(Some(expression))?;
-                }
-            }
-            Some("drive_suppression") => {}
-            _ => return Err(invalid("unknown effect type")),
-        }
+        Some("drive_suppression") => {}
+        _ => return Err(invalid("unknown effect type")),
     }
     Ok(())
 }
@@ -292,7 +299,64 @@ impl Document {
                 switched.push((feature, value));
             }
         }
+        if !switched.is_empty() {
+            let switched_ids: BTreeSet<u64> = switched.iter().map(|(id, _)| *id).collect();
+            self.restore_active_configuration_body_names(Some(&switched_ids));
+        }
         switched
+    }
+
+    /// Whether the value a restriction (a range or an allowed list) is about satisfies it. Other
+    /// effects have nothing to hold.
+    fn restriction_holds(&self, values: &BTreeMap<String, expr::Value>, effect: &RuleEffect, length_unit: Option<&str>) -> Result<bool> {
+        Ok(match effect {
+            RuleEffect::ParameterRange { parameter, minimum, maximum } => {
+                let (value, min) = operands(self, values, parameter, minimum, length_unit)?;
+                let (_, max) = operands(self, values, parameter, maximum, length_unit)?;
+                min <= max && (value >= min || close(value, min)) && (value <= max || close(value, max))
+            }
+            RuleEffect::AllowParameterValues { parameter, expressions } => {
+                let mut valid = false;
+                for expression in expressions {
+                    let (a, b) = operands(self, values, parameter, expression, length_unit)?;
+                    valid |= close(a, b);
+                }
+                valid
+            }
+            _ => true,
+        })
+    }
+
+    /// After an ordinary parameter edit: the rules that ask for it (`enforce_on_edit`) and whose
+    /// condition holds must still hold. An error names the rule; the edit's command then undoes it.
+    pub fn check_edit_limits(&self) -> Result<()> {
+        if !self.configs.rules.iter().any(|r| r.enabled && r.enforce_on_edit) {
+            return Ok(());
+        }
+        let (values, _) = self.param_values();
+        for rule in self.configs.rules.iter().filter(|r| r.enabled && r.enforce_on_edit) {
+            if !matches!(rule.effect, RuleEffect::ParameterRange { .. } | RuleEffect::AllowParameterValues { .. }) {
+                continue;
+            }
+            let matched =
+                condition(self, &values, &rule.condition, rule.length_unit.as_deref()).map_err(|e| invalid(&format!("rule `{}`: {e}", rule.name)))?;
+            if matched && !self.restriction_holds(&values, &rule.effect, rule.length_unit.as_deref())? {
+                return Err(invalid(&format!("rule `{}` restricts the final value", rule.name)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Build the design as a design link asks: set `values` (existing parameters, name to
+    /// expression), then apply the ordered rules and enforce every matched restriction, so a
+    /// value outside a declared range or allowed list is refused naming the rule (generators,
+    /// docs/formats/generator.md). Atomic: an error leaves `self` as it was.
+    pub fn set_parameters_within_limits(&mut self, values: &[(String, String)]) -> Result<Vec<RuleTrace>> {
+        let mut next = self.clone();
+        next.change_params_atomic(values)?;
+        let trace = next.evaluate_configuration_rules()?;
+        *self = next;
+        Ok(trace)
     }
 
     /// Apply ordered drives, then enforce all matched restrictions on the final state.
@@ -315,13 +379,12 @@ impl Document {
             }
             // Targets must remain configured, including disabled rules, so dormant rules
             // cannot silently become invalid and surprise a subsequent activation.
-            let target = match &rule.effect {
-                RuleEffect::DriveParameter { parameter, .. }
-                | RuleEffect::ParameterRange { parameter, .. }
-                | RuleEffect::AllowParameterValues { parameter, .. } => Column::Param(parameter.clone()),
-                RuleEffect::DriveSuppression { feature, .. } => Column::Suppress(*feature),
-            };
-            if !self.configs.columns.contains(&target) {
+            // Only a drive of a parameter needs its column (it is restored from the row); a
+            // range, an allowed list or a suppression holds without one (generators' limits and
+            // optional features need no table).
+            if let RuleEffect::DriveParameter { parameter, .. } = &rule.effect
+                && !self.configs.columns.contains(&Column::Param(parameter.clone()))
+            {
                 return Err(invalid(&format!("rule `{}` target is not configured", rule.name)));
             }
             let matched = rule.enabled
@@ -352,23 +415,7 @@ impl Document {
             }
         }
         for (name, effect, length_unit) in restrictions {
-            let valid = match effect {
-                RuleEffect::ParameterRange { parameter, minimum, maximum } => {
-                    let (value, min) = operands(self, &values, &parameter, &minimum, length_unit.as_deref())?;
-                    let (_, max) = operands(self, &values, &parameter, &maximum, length_unit.as_deref())?;
-                    min <= max && (value >= min || close(value, min)) && (value <= max || close(value, max))
-                }
-                RuleEffect::AllowParameterValues { parameter, expressions } => {
-                    let mut valid = false;
-                    for expression in expressions {
-                        let (a, b) = operands(self, &values, &parameter, &expression, length_unit.as_deref())?;
-                        valid |= close(a, b);
-                    }
-                    valid
-                }
-                _ => true,
-            };
-            if !valid {
+            if !self.restriction_holds(&values, &effect, length_unit.as_deref())? {
                 return Err(invalid(&format!("rule `{name}` restricts the final value")));
             }
         }
@@ -538,8 +585,40 @@ mod tests {
         doc
     }
     fn rule(id: &str, condition: RuleCondition, effect: RuleEffect) -> ConfigRule {
-        ConfigRule { id: id.into(), name: id.into(), enabled: true, length_unit: None, condition, effect }
+        ConfigRule { id: id.into(), name: id.into(), enabled: true, length_unit: None, enforce_on_edit: false, condition, effect }
     }
+    #[test]
+    fn suppression_without_column_depends_only_on_new_row() {
+        let mut doc = design();
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Box {
+                    corner: ["0".into(), "0".into(), "0".into()],
+                    length: "width".into(),
+                    width: "5 mm".into(),
+                    height: "5 mm".into(),
+                    operation: crate::Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        doc.configs.rows.push(ConfigRow { id: 2, name: "A".into(), cells: vec!["20 mm".into(), "5 mm".into()] });
+        doc.configs.rules.push(rule(
+            "optional",
+            RuleCondition::Parameter { parameter: "width".into(), operator: RuleOperator::Gt, expression: "15 mm".into() },
+            RuleEffect::DriveSuppression { feature, value: true },
+        ));
+        let mut direct = doc.clone();
+        direct.apply_configuration("Default").unwrap();
+        doc.apply_configuration("A").unwrap();
+        assert!(doc.feature(feature).unwrap().suppressed);
+        doc.apply_configuration("Default").unwrap();
+        assert!(!doc.feature(feature).unwrap().suppressed);
+        assert_eq!(doc, direct);
+    }
+
     #[test]
     fn ordered_rules_derive_values_without_overwriting_rows() {
         let mut doc = design();
@@ -584,6 +663,41 @@ mod tests {
         assert_eq!(doc, before);
         doc.configs.rules[0].effect = RuleEffect::ParameterRange { parameter: "width".into(), minimum: "1 deg".into(), maximum: "90 deg".into() };
         assert!(doc.apply_configuration("Default").is_err());
+    }
+    #[test]
+    fn link_values_are_set_within_the_declared_limits_or_refused_atomically() {
+        let mut doc = design();
+        doc.configs.rules = vec![rule(
+            "length-range",
+            RuleCondition::Always,
+            RuleEffect::ParameterRange { parameter: "width".into(), minimum: "5 mm".into(), maximum: "40 mm".into() },
+        )];
+        let trace = doc.set_parameters_within_limits(&[("width".into(), "30 mm".into())]).unwrap();
+        assert!(trace[0].matched);
+        assert_eq!(doc.param_values().0["width"].v, 30.0);
+        let before = doc.clone();
+        let e = doc.set_parameters_within_limits(&[("width".into(), "41 mm".into())]).unwrap_err().to_string();
+        assert!(e.contains("length-range"), "{e}");
+        assert_eq!(doc, before);
+        assert!(doc.set_parameters_within_limits(&[("nope".into(), "1 mm".into())]).is_err());
+    }
+    #[test]
+    fn a_rule_that_asks_for_it_holds_on_an_ordinary_edit() {
+        let mut doc = design();
+        let mut range = rule(
+            "r",
+            RuleCondition::Always,
+            RuleEffect::ParameterRange { parameter: "width".into(), minimum: "5 mm".into(), maximum: "40 mm".into() },
+        );
+        doc.configs.rules = vec![range.clone()];
+        doc.change_params_atomic(&[("width".into(), "90 mm".into())]).unwrap();
+        assert!(doc.check_edit_limits().is_ok(), "off by default: today's behavior");
+        range.enforce_on_edit = true;
+        doc.configs.rules = vec![range];
+        let e = doc.check_edit_limits().unwrap_err().to_string();
+        assert!(e.contains("restricts"), "{e}");
+        doc.change_params_atomic(&[("width".into(), "30 mm".into())]).unwrap();
+        assert!(doc.check_edit_limits().is_ok());
     }
     #[test]
     fn rule_references_follow_rename_and_prevent_delete() {
@@ -755,6 +869,7 @@ mod tests {
                 height: "10 mm".into(),
                 operation: crate::Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )

@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -428,6 +429,34 @@ fn timeline_add_accepts_inspect_result_and_type_names() {
     let added_by_type_name =
         run(&mut s, "timeline.add", json!({"feature": {"type": "BoxFeature", "length": "5", "width": "5", "height": "5", "corner": [50, 0, 0]}}));
     assert!(added_by_type_name["error"].is_null(), "{added_by_type_name}");
+}
+
+/// #24962: a Form keeps its cage in its own field `definition`, the key `timeline.inspect` nests
+/// a feature's fields under. The Form's script step and its `timeline.inspect` result both add it.
+#[test]
+fn a_form_replays_from_its_script_and_its_inspect_result() {
+    let mut s = Session::default();
+    run(&mut s, "form.prototype.create", json!({"primitive": "box", "dimensions": [40, 40, 40], "segments": [1, 1, 1]}));
+    run(&mut s, "form.prototype.commit", json!({"tolerance": 0.02}));
+    assert!(volume(&mut s) > 0.0, "the Form makes a body");
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+
+    // A Form step without its cage is still refused, and adds nothing.
+    let step = sc["commands"].as_array().unwrap().iter().find(|c| c["command"] == "timeline.add").unwrap();
+    let mut broken = step["params"]["feature"].clone();
+    broken["definition"] = json!({});
+    let mut v = Session::default();
+    assert!(v.execute("timeline.add", &json!({"feature": broken})).is_err());
+    assert!(v.doc.features.is_empty());
+
+    let name = s.doc.features[0].name.clone();
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": name}));
+    let mut u = Session::default();
+    let added = run(&mut u, "timeline.add", json!({"feature": inspected}));
+    assert!(added["error"].is_null(), "{added}");
+    same(&mut s, &mut u);
 }
 
 #[test]
@@ -1047,4 +1076,22 @@ fn renamed_occurrences_refuse_and_odd_identification_colours_are_listed() {
     run(&mut s, "component.cycle_color", json!({"component": "Cap"}));
     let r = run(&mut s, "timeline.export_script", json!({}));
     assert!(r["omitted"].to_string().contains("identification colour"), "{r}");
+}
+
+#[test]
+fn explicit_body_requests_and_unnamed_pins_survive_script_replay() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"name": "First", "body_name": "Nut", "length": 10, "width": 10, "height": 10, "operation": "new"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "Second", "body_name": "Nut", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}),
+    );
+    run(&mut s, "solid.box", json!({"name": "Unnamed", "corner": [40, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}));
+    assert_eq!(s.doc.find_feature("Second").unwrap().requested_body_names, vec!["Nut"]);
+    assert!(s.doc.find_feature("Unnamed").unwrap().requested_body_names.is_empty());
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    let mut t = replay(&exported["script"]);
+    assert_eq!(s.doc.features, t.doc.features);
+    same(&mut s, &mut t);
 }

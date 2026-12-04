@@ -441,10 +441,10 @@ fn isocurves(s: &mut Session, p: &Value) -> Result<Value> {
 
 impl Session {
     /// The curves Isocurve Analysis shows, for the viewport to draw: those of each face in
-    /// [`Session::isocurves`] of a visible body, found again from its picked point (worked out
-    /// once per face and count, [`solidcraft_doc::ModelBody::iso_lines`]), at display quality
-    /// `quality` (the one the viewport's window draws at). A pick whose body or face is gone
-    /// shows nothing.
+    /// [`Session::isocurves`] of a visible body drawn at all ([`Session::display_opacity`]), found
+    /// again from its picked point (worked out once per face and count,
+    /// [`solidcraft_doc::ModelBody::iso_lines`]), at display quality `quality` (the one the
+    /// viewport's window draws at). A pick whose body or face is gone shows nothing.
     pub fn isocurve_lines(&self, quality: solidcraft_doc::display_quality::DisplayQuality) -> Vec<std::sync::Arc<[crate::kernel::IsoLine]>> {
         if self.isocurves.is_empty() {
             return Vec::new();
@@ -453,7 +453,7 @@ impl Session {
         self.isocurves
             .iter()
             .filter_map(|k| {
-                let b = st.body(&k.body).filter(|b| self.body_visible(&b.name))?;
+                let b = st.body(&k.body).filter(|b| self.body_visible(&b.name) && self.display_opacity(&b.name) > 0.0)?;
                 let face = solidcraft_doc::appearance::face_index_at(b, k.at)?;
                 b.iso_lines(face, k.count, quality).ok()
             })
@@ -476,8 +476,16 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             skipped.push(SkippedBody { body: b.name.clone(), reason: "it encloses no volume".into() });
             continue;
         }
-        let m = match b.measure() {
-            Ok(m) if m.volume.is_finite() && m.centroid.is_finite() => m,
+        // Volume and centre alone: the topology counts a full measure adds are not wanted here,
+        // and on curved faces counting them can take as long as the integration (#24991). A
+        // full measure already worked out is read back.
+        let measured = if b.has_cached_measure() {
+            b.measure().map(|m| (m.volume, m.centroid))
+        } else {
+            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid))
+        };
+        let (volume, centroid) = match measured {
+            Ok((v, c)) if v.is_finite() && c.is_finite() => (v, c),
             Ok(_) => {
                 skipped.push(SkippedBody { body: b.name.clone(), reason: "its measure is not finite".into() });
                 continue;
@@ -487,9 +495,9 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        vol += m.volume;
-        moment += m.centroid * m.volume;
-        out.push(BodyCenter { body: b.name.clone(), center: m.centroid.into(), volume: m.volume });
+        vol += volume;
+        moment += centroid * volume;
+        out.push(BodyCenter { body: b.name.clone(), center: centroid.into(), volume });
     }
     if out.is_empty() {
         return Err(bad(
@@ -692,6 +700,24 @@ mod tests {
         for bad in [json!(0), json!(-1), json!(1000), json!("2")] {
             assert!(s.execute("inspect.curvature_comb", &json!({"faces": [[6, 0, 15]], "length": bad})).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn center_of_mass_reads_the_same_with_or_without_a_full_measure() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"corner": [1, 2, 3], "length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+        // Volume and centre alone, nothing measured before.
+        let first = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block"]})).unwrap();
+        // By hand: the corner plus half of each side, and 10 × 20 × 30.
+        for (k, want) in [6.0, 12.0, 18.0].into_iter().enumerate() {
+            assert!((first["center"][k].as_f64().unwrap() - want).abs() < 1e-9, "{k}: {first}");
+        }
+        assert!((first["volume"].as_f64().unwrap() - 6000.0).abs() < 1e-9, "{first}");
+        // After a full measure (with the topology counts) the centre reads that measure back: the
+        // same numbers, bit for bit.
+        s.execute("inspect.measure", &json!({"bodies": ["Block"]})).unwrap();
+        let again = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block"]})).unwrap();
+        assert_eq!(first, again);
     }
 
     #[test]
