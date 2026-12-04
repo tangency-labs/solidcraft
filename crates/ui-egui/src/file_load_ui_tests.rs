@@ -2157,6 +2157,57 @@ fn opening_a_saved_link_cycle_in_the_background_warns_and_keeps_the_model() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A mesh dropped on the window joins the design shown, even when that design is new and empty:
+/// two meshes dropped at once leave one design holding both, not a tab each with only the last
+/// one shown (#25908). A design file still opens as a document of its own.
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn meshes_dropped_at_once_join_the_empty_design_instead_of_opening_tabs() {
+    #[derive(Debug)]
+    struct Dropped(std::path::PathBuf);
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+    let dropped = |path: &std::path::Path| std::sync::Arc::new(Dropped(path.to_path_buf())) as egui::DroppedFileHandle;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let tetra = "solid t\nfacet normal 0 0 -1\n outer loop\n  vertex 0 0 0\n  vertex 0 10 0\n  vertex 10 0 0\n endloop\nendfacet\nfacet normal 0 -1 0\n outer loop\n  vertex 0 0 0\n  vertex 10 0 0\n  vertex 0 0 10\n endloop\nendfacet\nfacet normal -1 0 0\n outer loop\n  vertex 0 0 0\n  vertex 0 0 10\n  vertex 0 10 0\n endloop\nendfacet\nfacet normal 1 1 1\n outer loop\n  vertex 10 0 0\n  vertex 0 10 0\n  vertex 0 0 10\n endloop\nendfacet\nendsolid t\n";
+    let first = h.dir.join("first.stl");
+    let second = h.dir.join("second.stl");
+    for path in [&first, &second] {
+        std::fs::write(path, tetra).unwrap();
+    }
+    let tabs = h.app.docs.count();
+    h.drop_files(egui::pos2(800.0, 500.0), vec![dropped(&first), dropped(&second)]);
+    // An STL states no unit: the two files ask for theirs in the order they were dropped.
+    for _ in 0..8 {
+        if h.app.mesh_units.is_none() {
+            break;
+        }
+        h.step(&json!({"click": {"handle": "mesh_units:ok"}})).unwrap();
+        h.frames(2);
+    }
+    assert!(h.app.mesh_units.is_none(), "both files asked for their unit");
+    h.settle();
+    assert_eq!(h.app.docs.count(), tabs, "the drop opens no second design");
+    let bodies: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 2, "both meshes are bodies of the one design: {bodies:?}");
+
+    let design = h.dir.join("plate.sc");
+    let mut saved = Session::default();
+    saved.execute("solid.box", &json!({"length": 40, "width": 30, "height": 2})).unwrap();
+    saved.execute("file.save_as", &json!({"path": design})).unwrap();
+    h.drop_files(egui::pos2(800.0, 500.0), vec![dropped(&design)]);
+    h.settle();
+    assert_eq!(h.app.docs.count(), tabs + 1, "a design file still opens as a document of its own");
+}
+
 /// The statuses of Open Linked Design that name the linked file show the file name as it is in
 /// German: a file named like an engine sentence is not translated, while the reason is.
 #[test]
