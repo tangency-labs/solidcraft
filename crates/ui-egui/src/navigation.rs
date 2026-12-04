@@ -1332,6 +1332,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             let anchor = zoom_anchor(app, rect, touch.centre, caps.orbit);
             zoom_in_view(app, f64::from(touch.zoom).powf(-crate::prefs::zoom_sign(app)), anchor);
         }
+        if app.preferences.touch_twist_turns && touch.settle_twist {
+            touch_twist_finish(app, rect, touch.centre);
+        }
     } else if let Some((mode, delta)) = motion {
         if app.viewport.nav_toggle == Some(mode) {
             ui.ctx().set_cursor_icon(match mode {
@@ -2120,7 +2123,7 @@ pub(crate) struct TouchNavigation {
     mode: Option<NavMode>,
     multiple: bool,
     twist: TouchTwist,
-    snap_pending: f64,
+    twist_flat: Option<bool>,
 }
 
 #[derive(Default)]
@@ -2130,6 +2133,7 @@ struct TouchMotion {
     delta: egui::Vec2,
     zoom: f32,
     rotation: f64,
+    settle_twist: bool,
     centre: Option<Pos2>,
 }
 
@@ -2162,35 +2166,39 @@ impl TouchTwist {
             return 0.0;
         }
         self.turning = true;
-        self.pending - self.pending.signum() * TOUCH_TWIST_DEAD_ZONE
+        // Once deliberate rotation clears the gate, follow the full angle of the fingers.
+        self.pending
     }
 }
 
 fn touch_twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, centre: Option<Pos2>) {
-    let flat = app.cam.aligned_standard_view(1e-4).is_some();
-    let radians = if flat && let Some(step) = app.preferences.touch_twist_snap.radians() {
-        let pending = &mut app.viewport.touch.snap_pending;
-        *pending += radians;
-        // Slack at each step boundary keeps a stationary pinch from flipping between steps.
-        let slack = TOUCH_TWIST_DEAD_ZONE.min(step / 8.0);
-        let turn = if pending.abs() > step * 0.5 + slack { (*pending / step).round() * step } else { 0.0 };
-        *pending -= turn;
-        turn
+    let flat = *app.viewport.touch.twist_flat.get_or_insert_with(|| app.cam.aligned_standard_view(1e-4).is_some());
+    app.cancel_view_animation();
+    app.viewport.orbit_free = None;
+    app.viewport.spin = false;
+    // Flat views follow the fingers in their own plane, including Front, Left and Bottom.
+    if flat {
+        twist_turn_styled(app, rect, radians, centre, true);
     } else {
-        app.viewport.touch.snap_pending = 0.0;
-        radians
-    };
-    if radians != 0.0 {
-        app.cancel_view_animation();
-        app.viewport.orbit_free = None;
-        app.viewport.spin = false;
-        // Flat views turn in their own plane, including Front, Left and Bottom.
-        if flat {
-            twist_turn_styled(app, rect, radians, centre, true);
-        } else {
-            twist_turn(app, rect, radians, centre);
-        }
+        twist_turn(app, rect, radians, centre);
     }
+}
+
+fn touch_twist_finish(app: &mut SolveApp, rect: Rect, centre: Option<Pos2>) {
+    let Some(step) = app.preferences.touch_twist_snap.radians() else { return };
+    if app.cam.aligned_standard_view(1e-4).is_none() {
+        return;
+    }
+    let correction = app.cam.roll - (app.cam.roll / step).round() * step;
+    if correction.abs() < 1e-9 {
+        return;
+    }
+    let from = app.cam;
+    // Use the live twist's pivot and camera path for the final in-plane adjustment too.
+    twist_turn_styled(app, rect, correction, centre, true);
+    let to = app.cam;
+    app.cam = from;
+    app.animate_to(to);
 }
 
 fn screen_point(point: Pos2) -> [f64; 2] {
@@ -2317,10 +2325,11 @@ impl TouchNavigation {
                 }
             }
         }
+        let settle_twist = self.twist_flat == Some(true) && before.len() == 2 && self.contacts.len() < 2 && self.owned;
         if self.contacts.is_empty() {
             *self = Self::default();
             // Suppress a drag's release, but a stationary finger still clicks/selects.
-            return TouchMotion { active: was_owned, mode: old_mode, ..Default::default() };
+            return TouchMotion { active: was_owned, mode: old_mode, settle_twist, ..Default::default() };
         }
         let result = (|| {
             let same_device = self.contacts.first().is_some_and(|(device, _, _)| self.contacts.iter().all(|(d, _, _)| d == device));
@@ -2361,13 +2370,13 @@ impl TouchNavigation {
                     }
                 }
             }
-            let mut out = TouchMotion { active: true, mode: self.mode, zoom: 1.0, centre: Some(current), ..Default::default() };
+            let mut out = TouchMotion { active: true, mode: self.mode, zoom: 1.0, settle_twist, centre: Some(current), ..Default::default() };
             // Fingers that start on a panel cannot take the view. An owned gesture pauses over a
             // panel or outside the view; returning never applies the distance travelled outside it.
             let stable = before.len() == self.contacts.len() && before.iter().zip(&self.contacts).all(|((d, t, _), (nd, nt, _))| (d, t) == (nd, nt));
             if !ui.is_enabled() || !stable || !self.contacts.iter().all(|(_, _, p)| visible(*p)) || !before.iter().all(|(_, _, p)| visible(*p)) {
                 self.twist = TouchTwist::default();
-                self.snap_pending = 0.0;
+                self.twist_flat = None;
                 return out;
             }
             if self.multiple && self.contacts.len() == 1 {
@@ -2418,11 +2427,11 @@ impl TouchNavigation {
             if let ([(.., a), (.., b)], [(.., c), (.., d)]) = (before.as_slice(), self.contacts.as_slice()) {
                 out.rotation = self.twist.motion([*a, *b], [*c, *d]);
                 if !self.twist.turning {
-                    self.snap_pending = 0.0;
+                    self.twist_flat = None;
                 }
             } else {
                 self.twist = TouchTwist::default();
-                self.snap_pending = 0.0;
+                self.twist_flat = None;
             }
             out
         })();
@@ -5462,7 +5471,7 @@ mod tests {
             events.extend([finger(1, Move, 400.0, 400.0), finger(2, Move, 400.0, 200.0)]);
             touchscreen_frame(&mut app, &ctx, events, &mut time, true);
             if enabled {
-                assert!((app.cam.yaw - before.yaw - (std::f64::consts::FRAC_PI_2 - super::TOUCH_TWIST_DEAD_ZONE)).abs() < 1e-6);
+                assert!((app.cam.yaw - before.yaw - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
             } else {
                 assert_eq!(app.cam, before);
             }
@@ -5509,59 +5518,85 @@ mod tests {
         for (choice, degrees) in [(TouchTwistSnap::Fifteen, 15.0_f64), (TouchTwistSnap::FortyFive, 45.0), (TouchTwistSnap::Ninety, 90.0)] {
             app.preferences.touch_twist_snap = choice;
             app.cam.set_view(StandardView::Front);
-            app.viewport.touch.snap_pending = 0.0;
+            app.viewport.touch.twist_flat = None;
             let step = degrees.to_radians();
-            super::touch_twist_turn(&mut app, rect, step * 0.2, None);
-            assert_eq!(app.cam.roll, 0.0);
-            super::touch_twist_turn(&mut app, rect, step * 0.9, None);
-            assert!((app.cam.roll + step).abs() < 1e-9, "{choice:?}");
+            super::touch_twist_turn(&mut app, rect, step * 0.6, None);
+            assert!((app.cam.roll + step * 0.6).abs() < 1e-9, "live for {choice:?}");
+            super::touch_twist_finish(&mut app, rect, None);
+            assert!((app.settled_cam().roll + step).abs() < 1e-9, "settled for {choice:?}");
+            app.cancel_view_animation();
             app.cam = Default::default();
+            app.viewport.touch.twist_flat = None;
             let before = app.cam;
             super::touch_twist_turn(&mut app, rect, 0.23, None);
             assert!((app.cam.yaw - before.yaw - 0.23).abs() < 1e-9, "3D stays free for {choice:?}");
+            super::touch_twist_finish(&mut app, rect, None);
+            assert!(app.cam_anim.is_none());
         }
         app.preferences.touch_twist_snap = TouchTwistSnap::Off;
         app.cam.set_view(StandardView::Front);
-        app.viewport.touch.snap_pending = 0.7;
+        app.viewport.touch.twist_flat = None;
         super::touch_twist_turn(&mut app, rect, 0.23, None);
+        super::touch_twist_finish(&mut app, rect, None);
         assert!((app.cam.roll + 0.23).abs() < 1e-9);
-        assert_eq!(app.viewport.touch.snap_pending, 0.0);
-        app.cam = Default::default();
-        let before = app.cam;
-        super::touch_twist_turn(&mut app, rect, 0.23, None);
-        assert!((app.cam.yaw - before.yaw - 0.23).abs() < 1e-9);
+        assert!(app.cam_anim.is_none());
     }
 
     #[test]
-    fn touchscreen_twist_snaps_each_axis_view_and_keeps_oblique_turns_continuous() {
+    fn touchscreen_twist_follows_fingers_and_settles_when_a_finger_lifts() {
+        use crate::prefs::TouchTwistSnap;
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        for (snap, degrees, settled, lift) in [
+            (TouchTwistSnap::Ninety, 35.0_f64, 0.0_f64, End),
+            (TouchTwistSnap::Ninety, 50.0, 90.0, End),
+            (TouchTwistSnap::Fifteen, 20.0, 15.0, End),
+            (TouchTwistSnap::FortyFive, 35.0, 45.0, End),
+            (TouchTwistSnap::Off, 35.0, 35.0, End),
+            (TouchTwistSnap::Ninety, 35.0, 35.0, Cancel),
+        ] {
+            let ctx = crate::fonts::test_context();
+            let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+            app.cam.set_view(solidcraft_viewport::StandardView::Front);
+            app.preferences.touchscreen_navigation = true;
+            app.preferences.touch_twist_turns = true;
+            app.preferences.touch_twist_snap = snap;
+            app.preferences.look_at_anim = true;
+            let mut time = 0.0;
+            touchscreen_frame(&mut app, &ctx, pointer(350.0, 300.0, None), &mut time, true);
+            let mut events = pointer(350.0, 300.0, Some(true));
+            events.extend([finger(1, Start, 250.0, 300.0), finger(2, Start, 450.0, 300.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let a = (350.0 - 100.0 * cos as f32, 300.0 + 100.0 * sin as f32);
+            let b = (350.0 + 100.0 * cos as f32, 300.0 - 100.0 * sin as f32);
+            touchscreen_frame(&mut app, &ctx, vec![finger(1, Move, a.0, a.1), finger(2, Move, b.0, b.1)], &mut time, true);
+            assert!((app.cam.roll + degrees.to_radians()).abs() < 1e-6, "live: {snap:?}/{degrees}");
+            assert!(app.cam_anim.is_none());
+            touchscreen_frame(&mut app, &ctx, vec![finger(2, lift, b.0, b.1)], &mut time, true);
+            assert!((app.settled_cam().roll + settled.to_radians()).abs() < 1e-6, "lift: {snap:?}/{degrees}");
+            assert_eq!(app.cam_anim.is_some(), snap != TouchTwistSnap::Off && lift == End);
+        }
+    }
+
+    #[test]
+    fn touchscreen_twist_settles_each_axis_view_and_keeps_oblique_turns_continuous() {
         use solidcraft_viewport::StandardView;
         let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
-        assert!(!app.preferences.touch_twist_turns);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         for view in [StandardView::Top, StandardView::Bottom, StandardView::Front, StandardView::Back, StandardView::Left, StandardView::Right] {
             app.cam.set_view(view);
-            app.viewport.touch.snap_pending = 0.0;
+            app.viewport.touch.twist_flat = None;
             let before = app.cam;
-            super::touch_twist_turn(&mut app, rect, 0.4, None);
-            assert_eq!(app.cam, before);
-            super::touch_twist_turn(&mut app, rect, 0.5, None);
+            super::touch_twist_turn(&mut app, rect, 0.9, None);
+            assert_ne!(app.cam, before);
+            super::touch_twist_finish(&mut app, rect, None);
             let mut expected = before;
             expected.roll_by(-std::f64::consts::FRAC_PI_2);
-            assert_eq!(app.cam, expected);
-            super::touch_twist_turn(&mut app, rect, 0.1, None);
-            assert_eq!(app.cam, expected);
+            assert_eq!(app.settled_cam(), expected);
+            app.cancel_view_animation();
         }
-        app.cam.set_view(StandardView::Front);
-        app.viewport.touch.snap_pending = 0.0;
-        let before = app.cam;
-        super::touch_twist_turn(&mut app, rect, 0.8, None);
-        assert_eq!(app.cam, before, "the half-step boundary has angular slack");
-        super::touch_twist_turn(&mut app, rect, 0.1, None);
-        let snapped = app.cam;
-        assert_ne!(snapped, before);
-        super::touch_twist_turn(&mut app, rect, -0.1, None);
-        assert_eq!(app.cam, snapped, "small reversals at the boundary do not unsnap");
         app.cam = Default::default();
+        app.viewport.touch.twist_flat = None;
         let before = app.cam;
         super::touch_twist_turn(&mut app, rect, 0.2, None);
         assert!((app.cam.yaw - before.yaw - 0.2).abs() < 1e-9);
