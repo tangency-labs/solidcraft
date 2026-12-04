@@ -556,22 +556,23 @@ fn profile_fallback_crosses_note(between: &str) -> bool {
     between.contains("; no profile of ") || between.contains("; the profile of ")
 }
 
-/// The structural ` that lies ` starts a side clause only outside backticks. Curve ids are
-/// entered as given, so one may itself contain that phrase inside its quotes. A sketch name may
-/// also contain it unquoted; only the last structural clause belongs to the note.
-fn profile_fallback_sided_at(text: &str) -> Option<usize> {
-    let needle = " that lies ";
-    let mut quoted = false;
+/// Find the last occurrence of `needle` outside backticks. Curve ids are entered as given, so one
+/// may itself contain the phrase inside its quotes; a sketch name may contain it unquoted too, and
+/// only the last unquoted clause belongs to the note. Compare bytes, never slice `str` at an
+/// arbitrary offset: a UTF-8 name such as `Équerre` must not panic the parser.
+fn profile_fallback_clause_at(text: &str, needle: &str) -> Option<usize> {
     let bytes = text.as_bytes();
+    let pat = needle.as_bytes();
+    let mut quoted = false;
     let mut found = None;
     let mut at = 0;
-    while at + needle.len() <= bytes.len() {
+    while at + pat.len() <= bytes.len() {
         if bytes[at] == b'`' {
             quoted = !quoted;
             at += 1;
-        } else if !quoted && &text[at..at + needle.len()] == needle {
+        } else if !quoted && &bytes[at..at + pat.len()] == pat {
             found = Some(at);
-            at += needle.len();
+            at += pat.len();
         } else {
             at += 1;
         }
@@ -594,8 +595,9 @@ fn profile_fallback_cut_note(text: &str, start: usize) -> Option<ProfileFallback
         }
         // Choose the structural clause nearest the cut terminator: a sketch name can itself
         // contain ` bounded by ` / ` that lies ` wording, and only the last one is structural.
-        let sided = profile_fallback_sided_at(between);
-        let (kind, sketch, curves, sides) = match (between.rfind(" bounded by "), sided) {
+        let sided = profile_fallback_clause_at(between, " that lies ");
+        let bounded = profile_fallback_clause_at(between, " bounded by ");
+        let (kind, sketch, curves, sides) = match (bounded, sided) {
             (bounded, Some(sided)) if bounded.is_none_or(|b| sided > b) => {
                 let (sketch, sides) = between.split_at(sided);
                 let sides = &sides[" that lies ".len()..];

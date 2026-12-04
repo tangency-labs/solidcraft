@@ -176,6 +176,27 @@ fn profile_fallback_notes_keep_neighbouring_warnings_and_names_with_markers() {
     assert_eq!(read.sketch, "Good");
     assert_eq!(read.before, "the profile of Broken bounded by curves is cut by another curve now; ");
 
+    // The quote-aware scan compares bytes, so a multi-byte sketch name must not panic: the old
+    // `&text[at..]` slice landed inside `É` on the first unquoted offset.
+    let unicode_name = concat!(
+        "the profile of Équerre bounded by `l1` is cut by another curve now; ",
+        "using the 2 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(unicode_name);
+    assert_eq!(read.kind, ProfileFallbackKind::CutByCurve);
+    assert_eq!(read.sketch, "Équerre");
+    assert_eq!(read.curves, "`l1`");
+
+    // A bounded phrase inside a quoted curve id must not beat the structural sided clause.
+    let bounded_in_curve_id = concat!(
+        "the profile of Bowl that lies inside `rim bounded by x` is cut by another curve now; ",
+        "using the 2 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(bounded_in_curve_id);
+    assert_eq!(read.kind, ProfileFallbackKind::SidedCut);
+    assert_eq!(read.sketch, "Bowl");
+    assert_eq!(read.sides, "inside `rim bounded by x`");
+
     for other in [
         "no profile of Sketch1 is bounded by exactly curves any more",
         "no profile of Sketch1 is bounded by exactly `l1` any more (); using the profile that shares x of its 2 curves",
