@@ -217,6 +217,15 @@ pub fn conducting_contact_benchmark_host() -> Result<ImageHost> {
     }))
 }
 
+/// Native single-scatter GGX for the synthetic explicitly indexed bonded box.
+#[doc(hidden)]
+pub fn rough_bonded_contact_benchmark_host() -> Result<ImageHost> {
+    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    ImageHost::with_executor(Arc::new(Executor {
+        gpu, caustic: None, workload: Workload::RoughBondedContact, brush: Vec::new(), layout: None,
+    }))
+}
+
 /// Native single-pass light transmission through one certified planar slab.
 #[doc(hidden)]
 pub fn finite_slab_transmission_benchmark_host() -> Result<ImageHost> {
@@ -440,6 +449,7 @@ enum Workload {
     AbsorbingContact,
     ReflectingContact,
     ConductingContact,
+    RoughBondedContact,
     CrossingAbsorber,
     CrossingConductor,
     CrossingReflector,
@@ -455,7 +465,7 @@ impl Workload {
             Self::Standard => LIMIT_TRIANGLES,
             Self::ManyPolishedOptics => 8192,
             Self::FiniteSlabTransmission => 14,
-            Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor => 24,
+            Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor => 24,
             Self::CombinedOpticalPlacement => 208_000,
             Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
             Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
@@ -478,7 +488,7 @@ impl Workload {
         match self {
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => textured::AtlasPolicy::ExtendedAuthored,
             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
-            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor | Self::FiniteSlabTransmission | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
+            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor | Self::FiniteSlabTransmission | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
         }
     }
 
@@ -491,7 +501,7 @@ impl Workload {
     }
 
     fn ideal_contact(self) -> bool {
-        matches!(self, Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor)
+        matches!(self, Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor)
     }
 
     fn ideal_crossing(self) -> bool {
@@ -503,6 +513,7 @@ impl Workload {
             Self::AbsorbingContact | Self::CrossingAbsorber => 1,
             Self::ReflectingContact | Self::CrossingReflector => 2,
             Self::ConductingContact | Self::CrossingConductor => 3,
+            Self::RoughBondedContact => 4,
             _ => 0,
         }
     }
@@ -1196,6 +1207,9 @@ fn certify_ideal_contact(scene:&ProductScene, geometry:&mut [Triangle],
     // inset positive-area overlap. Not an interpenetrating-solid rule.
     let bonded=(0..3).any(|axis| (hi[axis]==g.lo[axis] || lo[axis]==g.hi[axis])
         && (0..3).filter(|k|*k!=axis).all(inset));
+    if mode==4 && !bonded {
+        return Err(scene_error("Penumbra rough-conductor control requires one exact inset bonded face"));
+    }
     if crossing {
         // Exactly one transverse slice: a front cap is strictly in glass,
         // its opposite cap is strictly beyond one glass support plane, and
@@ -1441,8 +1455,8 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
                     2 => planes[2]=[0.25,0.5,0.75,0.0],
                     // Explicit synthetic absolute complex indices n+i*k, not
                     // a reconstruction from a material's existing RGB F0.
-                    3 => {
-                        planes[2]=[0.20,0.82,1.35,0.0];
+                    3 | 4 => {
+                        planes[2]=[0.20,0.82,1.35,if g.ideal_contact_mode==4 {0.36} else {0.0}];
                         planes[3]=[3.1,2.4,1.9,0.0];
                     }
                     _ => {}

@@ -22,7 +22,7 @@ pub struct BondProbe {
     pub both_orders_reconcile_to_same_certified_event: bool,
     pub both_orders_gpu_arbitrated_bond_hits: usize,
     pub gpu_nonbond_controls_per_order: usize,
-    pub oblique_refusals_per_order: usize,
+    pub angled_patch_hits_per_order: [usize; 3],
     pub nearer_blocker_refusals_per_order: usize,
 }
 fn f64point(p: V3) -> [f64; 3] {
@@ -259,14 +259,59 @@ pub fn probe_bonded_native_hits(
         .filter_map(|(&ray, &(_, kind))| (kind == BondHit::Interior).then_some(ray))
         .take(16)
         .collect();
-    let oblique: Vec<_> = strict
-        .iter()
-        .map(|&(o, mut d)| {
-            d[u] = 0.001;
-            let length = (1.0_f32 + d[u] * d[u]).sqrt();
-            (o, d.map(|x| x / length))
-        })
-        .collect();
+    let mut oblique = Vec::new();
+    let mut angle_counts = [0; 3];
+    for (angle, transverse) in [[0.35_f32, 0.1], [-0.60, 0.25], [0.85, -0.15]]
+        .into_iter()
+        .enumerate()
+    {
+        for (&(mut o, mut d), &(ordinal, kind)) in rays.iter().zip(&expected) {
+            if kind != BondHit::Interior {
+                continue;
+            }
+            let delta = plane - f64::from(o[axis]);
+            o[u] = (f64::from(o[u]) - delta * f64::from(transverse[0] / d[axis])) as f32;
+            o[v] = (f64::from(o[v]) - delta * f64::from(transverse[1] / d[axis])) as f32;
+            d[u] = transverse[0];
+            d[v] = transverse[1];
+            let length = d.iter().map(|x| x * x).sum::<f32>().sqrt();
+            d = d.map(|x| x / length);
+            let travel = delta / f64::from(d[axis]);
+            let mut projected = std::array::from_fn(|k| f64::from(o[k]) + travel * f64::from(d[k]));
+            projected[axis] = plane;
+            if certificate.classify_hit(ordinal, projected) != BondHit::Interior {
+                continue;
+            }
+            let winding = world.iter().try_fold(0i32, |acc, &face| {
+                origin_crossing(face, numeric(o)).map(|n| acc + i32::from(n))
+            });
+            if !matches!(winding, Ok(1)) {
+                continue;
+            }
+            oblique.push(((o, d), ordinal));
+            angle_counts[angle] += 1;
+        }
+    }
+    if angle_counts.contains(&0) {
+        return Err(scene_error(
+            "No independent inside oblique witness for an angular stratum",
+        ));
+    }
+    let oblique_rays: Vec<_> = oblique.iter().map(|(ray, _)| *ray).collect();
+    let verify_oblique = |g: Vec<Triangle>| -> Result<()> {
+        let hits = gpu
+            .capture_bond_diagnostic(&params, g, &oblique_rays, support)
+            .map_err(device_error)?;
+        for (h, &(_, ordinal)) in hits.iter().zip(&oblique) {
+            if h.bond_ordinal != Some(ordinal) {
+                return Err(scene_error(format!(
+                    "Unexpected oblique bond identity: expected {ordinal}, got {:?}",
+                    h.bond_ordinal
+                )));
+            }
+        }
+        Ok(())
+    };
     let blockers: Vec<_> = strict
         .iter()
         .map(|&(mut o, d)| {
@@ -295,9 +340,9 @@ pub fn probe_bonded_native_hits(
         }
         Ok(())
     };
-    reject(geometry.clone(), &oblique, false)?;
+    verify_oblique(geometry.clone())?;
     geometry.reverse();
-    reject(geometry.clone(), &oblique, false)?;
+    verify_oblique(geometry.clone())?;
     geometry.extend(fill(&blockers, 3, None, None));
     reject(geometry.clone(), &strict, true)?;
     geometry.reverse();
@@ -344,7 +389,7 @@ pub fn probe_bonded_native_hits(
         both_orders_reconcile_to_same_certified_event: true,
         both_orders_gpu_arbitrated_bond_hits: 2 * inside,
         gpu_nonbond_controls_per_order: outside,
-        oblique_refusals_per_order: strict.len(),
+        angled_patch_hits_per_order: angle_counts,
         nearer_blocker_refusals_per_order: strict.len(),
         reversed_input_first_kind_matches: joint
             .iter()

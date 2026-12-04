@@ -604,6 +604,23 @@ fn ggx_half_normal(f:SurfaceFrame,v:vec3<f32>,uv:vec2<f32>)->vec3<f32> {
     return normalize(f.t*m.x+f.b*m.y+f.n*m.z);
 }
 
+// Synthetic explicit-index single-scatter GGX conductor. The visible-normal
+// proposal cancels D*G1(v)/(4*n.v) in f*cos/pdf, leaving F*G1(l).
+// An outgoing direction below the macroscopic support is a zero-weight
+// sample; resampling it without renormalizing would bias the estimator.
+struct RoughContactDraw { direction:vec3<f32>, weight:vec3<f32> };
+fn rough_contact(n:vec3<f32>,v:vec3<f32>,incident_ior:f32,rng:ptr<function,u32>)->RoughContactDraw {
+    let a=camera.optical[0].planes[2].w;
+    let f=make_ggx_frame(n,a,vec4(0.0),vec3(0.0));
+    let h=ggx_half_normal(f,v,vec2(random(rng),random(rng)));
+    let vh=dot(v,h);
+    let direction=reflect(-v,h);
+    let nl=dot(n,direction);
+    if vh<=0.0 || nl<=0.0 {return RoughContactDraw(vec3(0.0),vec3(0.0));}
+    let g1=2.0*nl/(nl+smith_root(nl,a));
+    return RoughContactDraw(direction,g1*contact_reflectance(vh,incident_ior));
+}
+
 // Compatibility opaque dielectric (not glass): Schlick GGX and a
 // Lambert substrate attenuated at both interfaces. This returns f * cos.
 fn eval_opaque_dielectric(f:SurfaceFrame,v:vec3<f32>,l:vec3<f32>,color:vec3<f32>,f0:f32)->vec3<f32> {
@@ -1090,12 +1107,25 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         origin[axis]=select(camera.optical[0].planes[0][axis],camera.optical[0].planes[1][axis],high);
         var reflected=ray.d.xyz;
         reflected[axis]=-reflected[axis];
+        let incident_ior=select(1.0,camera.optical[0].attenuation_ior.w,inside);
+        var returned=vec3(0.0);
+        if camera.optical[0].planes[0].w==4.0 {
+            var n=vec3(0.0);
+            n[axis]=select(-1.0,1.0,high);
+            var rng=ray.state.x;
+            let draw=rough_contact(n,-ray.d.xyz,incident_ior,&rng);
+            ray.state.x=rng;
+            if all(draw.weight==vec3(0.0)) {rays[i]=ray;return;}
+            reflected=draw.direction;
+            returned=draw.weight;
+        } else {
+            returned=contact_reflectance(abs(reflected[axis]),incident_ior);
+        }
         ray.o=vec4(origin,ray.o.w);
         ray.d=vec4(reflected,1.0);
-        // Reflection does not exit the dielectric. Beer attenuation must
-        // account for this leg as well as the separate reflected leg.
-        ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w)
-            *contact_reflectance(abs(reflected[axis]),select(1.0,camera.optical[0].attenuation_ior.w,inside)),ray.weight.w);
+        // Keep the incident dielectric. Beer accounts for this leg and
+        // subsequent tracing integrates the separate reflected leg.
+        ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w)*returned,ray.weight.w);
         let q=atomicAdd(&outgoing.size,1u);
         if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
         rays[i]=ray;return;
@@ -1240,9 +1270,20 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         origin[axis]=t.a[axis];
         var reflected=ray.d.xyz;
         reflected[axis]=-reflected[axis];
+        var returned=vec3(0.0);
+        if camera.optical[0].planes[0].w==4.0 {
+            var rng=ray.state.x;
+            let draw=rough_contact(ng,-ray.d.xyz,1.0,&rng);
+            ray.state.x=rng;
+            if all(draw.weight==vec3(0.0)) {rays[i]=ray;return;}
+            reflected=draw.direction;
+            returned=draw.weight;
+        } else {
+            returned=contact_reflectance(abs(reflected[axis]),1.0);
+        }
         ray.o=vec4(origin,ray.o.w);
         ray.d=vec4(reflected,1.0);
-        ray.weight=vec4(ray.weight.xyz*contact_reflectance(abs(reflected[axis]),1.0),ray.weight.w);
+        ray.weight=vec4(ray.weight.xyz*returned,ray.weight.w);
         let q=atomicAdd(&outgoing.size,1u);
         if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
         rays[i]=ray;return;

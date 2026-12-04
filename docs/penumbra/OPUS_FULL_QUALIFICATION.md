@@ -546,6 +546,36 @@ full-scene rendering remain open. No original file or material changed.
 
 [On-device geometric arbitration evidence](../../tools/penumbra/evidence/opus-real-bond-gpu-arbitration.json).
 
+### Oblique retained Opus bond and native rough-contact control
+
+The retained Opus patch diagnostic now admits bounded oblique rays. It
+tests edges with a homogeneous ray-plane intercept, refusing the
+roundoff envelope rather than projecting the rounded closest-hit
+position or assuming the direction is normal. Both native backends
+returned every one of the 100 certified primitive identities at three
+additional inclinations (about 20°, 33° and 41°), in both capture orders.
+The independent winding, negative and nearer-blocker controls remained
+in place. This geometry receipt does not shade the retained Opus bodies.
+
+A separate native ImageHost fixture adds a single-scatter GGX conductor
+at a certified exact inset bond between aligned boxes. It samples
+visible normals, preserves the incident medium on reflection, applies
+Beer extinction on both legs, and evaluates complex-index Fresnel at the
+microfacet angle. The synthetic channels use absolute n = (0.20, 0.82,
+1.35), k = (3.1, 2.4, 1.9), and GGX alpha = 0.36. Its independent
+hemisphere/complex-amplitude integral matched the normal and oblique
+matched-index image means within 0.000316 linear RGB on both backends.
+A real dielectric IOR 1.48 control exhibited the expected attenuation
+without coverage changes. The standard job still refuses the synthetic
+contact, and the 104 previous crossing and finite-light exports remained
+byte-identical. No authored optical constants were inferred. This
+bounded fixture does not yet combine the rough closure with the actual
+Opus bond or enable any production preflight.
+
+[Quantitative evidence](../../tools/penumbra/evidence/opus-bond-oblique-and-rough-control.json).
+
+![Native synthetic controls: absorber, polished conductor, rough conductor](gallery/optical-contact-rough-conductor-native.png)
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

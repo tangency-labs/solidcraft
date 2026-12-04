@@ -7,37 +7,52 @@ struct BondProbeSupport { header:vec4<f32>, first:vec4<f32>, last:vec4<f32> };
 @group(0) @binding(9) var<storage,read_write> bond_probe_hits:array<BondProbeResult>;
 @group(0) @binding(10) var<uniform> bond_probe_support:BondProbeSupport;
 
-fn bond_strict_side(a:vec2<f32>,b:vec2<f32>,p:vec2<f32>)->bool {
-    let v=b-a;
-    let u=p-a;
-    let pos=v.x*u.y;
-    let neg=v.y*u.x;
-    // Refuse the rounding envelope, including exact edges. Normal-range
-    // Float32 inputs are bounded by the retained CPU geometry certificate.
-    return pos-neg > max(1.0e-30,1.0e-6*(abs(pos)+abs(neg)));
-}
-
 fn bond_project(p:vec3<f32>,axis:u32)->vec2<f32> {
     return vec2(p[(axis+1u)%3u],p[(axis+2u)%3u]);
 }
 
+// Sign of orient(a,b,c) at the analytic ray/plane crossing c, multiplied
+// by the positive axial direction. No rounded hit-point projection or
+// division participates in this decision.
+fn bond_strict_side(a:vec2<f32>,b:vec2<f32>,o:vec2<f32>,d:vec2<f32>,
+                    axial_origin:f32, plane:f32, speed:f32, outward:f32)->bool {
+    let v=b-a;
+    let u=o-a;
+    let travel=(plane-axial_origin)*outward;
+    let p0=v.x*u.y*speed;
+    let p1=v.y*u.x*speed;
+    let p2=v.x*d.y*travel;
+    let p3=v.y*d.x*travel;
+    // Above the roundoff envelope of axis subtraction, products and all
+    // additions. The subnormal floor deliberately refuses tiny edges.
+    // Difference error is relative to each exact subtraction of two
+    // represented inputs; the summed magnitude accounts for cancellation.
+    let magnitude=abs(p0)+abs(p1)+abs(p2)+abs(p3);
+    return ((p0-p1)+(p2-p3))>max(1.0e-27,3.8e-6*magnitude);
+}
 fn bond_on_plane(t:Triangle,axis:u32,plane:f32)->bool {
     return t.a[axis]==plane && t.b[axis]==plane && t.c[axis]==plane;
 }
 
-fn bond_event(q:BondProbeRay,h:Hit,p:vec3<f32>)->u32 {
+fn bond_event(q:BondProbeRay,h:Hit)->u32 {
     let axis=u32(bond_probe_support.header.x);
     let plane=bond_probe_support.header.y;
-    let moving_out=bond_probe_support.header.z;
-    // Only the retained normal-incidence lane. No projection of off-plane
-    // points, fuzzy distances, UV interpolation, or presumed oblique support.
-    if p[axis]!=plane || q.direction[axis]!=moving_out ||
-        any(bond_project(q.direction.xyz,axis)!=vec2(0.0)) {return 0u;}
-    let v=bond_project(p,axis);
+    let outward=bond_probe_support.header.z;
+    let start=q.origin[axis];
+    let speed=q.direction[axis]*outward;
+    // Admit the bounded strictly inside, outward ray lane. Rays with
+    // grazing incidence, starting on/beyond the support or too far away
+    // are not qualified by this diagnostic.
+    let axial=(plane-start)*outward;
+    if speed<0.125 || axial<=0.0 || axial>2.0 {return 0u;}
+    let o=bond_project(q.origin.xyz,axis);
+    let d=bond_project(q.direction.xyz,axis);
     let f=bond_probe_support.first;
     let l=bond_probe_support.last;
-    if !(bond_strict_side(f.xy,f.zw,v) && bond_strict_side(f.zw,l.xy,v) &&
-         bond_strict_side(l.xy,l.zw,v) && bond_strict_side(l.zw,f.xy,v)) {return 0u;}
+    if !(bond_strict_side(f.xy,f.zw,o,d,start,plane,speed,outward) &&
+         bond_strict_side(f.zw,l.xy,o,d,start,plane,speed,outward) &&
+         bond_strict_side(l.xy,l.zw,o,d,start,plane,speed,outward) &&
+         bond_strict_side(l.zw,f.xy,o,d,start,plane,speed,outward)) {return 0u;}
 
     // Independently obtain the nearest hit of each certified occurrence,
     // from the same packed scene. Both must coincide with the unrestricted
@@ -48,20 +63,22 @@ fn bond_event(q:BondProbeRay,h:Hit,p:vec3<f32>)->u32 {
         g.index>=arrayLength(&triangles) || c.index>=arrayLength(&triangles) {return 0u;}
     let t=triangles[g.index];
     let k=triangles[c.index];
+    let raw=triangles[h.index];
+    if raw.a.w!=1.0 && raw.a.w!=2.0 {return 0u;}
     // Eligibility is published only on the glass primitive from the exact
     // host certificate. The carrier hit must also be on its support face.
-    // Normal incidence on the identical retained plane has one exact ray
+    // A nonparallel ray to the identical retained plane has one exact ray
     // parameter. Do not compare F32 distances calculated by the two different
     // intersection predicates; compare the underlying packed supports.
     if t.nb.x!=1.0 || !bond_on_plane(t,axis,plane) ||
-        !bond_on_plane(k,axis,plane) || !bond_on_plane(triangles[h.index],axis,plane) {
+        !bond_on_plane(k,axis,plane) || !bond_on_plane(raw,axis,plane) {
         return 0u;
     }
     let a=bond_project(t.a.xyz,axis);
     let b=bond_project(t.b.xyz,axis);
-    let d=bond_project(t.c.xyz,axis);
-    let ccw=bond_strict_side(a,b,v) && bond_strict_side(b,d,v) && bond_strict_side(d,a,v);
-    let cw=bond_strict_side(a,d,v) && bond_strict_side(d,b,v) && bond_strict_side(b,a,v);
+    let c2=bond_project(t.c.xyz,axis);
+    let ccw=bond_strict_side(a,b,o,d,start,plane,speed,outward) && bond_strict_side(b,c2,o,d,start,plane,speed,outward) && bond_strict_side(c2,a,o,d,start,plane,speed,outward);
+    let cw=bond_strict_side(a,c2,o,d,start,plane,speed,outward) && bond_strict_side(c2,b,o,d,start,plane,speed,outward) && bond_strict_side(b,a,o,d,start,plane,speed,outward);
     if !(ccw || cw) {return 0u;}
     return u32(t.na.x);
 }
@@ -78,7 +95,7 @@ fn bond_probe(@builtin(global_invocation_id) id:vec3<u32>){
     }
     let primitive=triangles[h.index];
     let p=q.origin.xyz+q.direction.xyz*h.distance;
-    let event=bond_event(q,h,p);
+    let event=bond_event(q,h);
     bond_probe_hits[i]=BondProbeResult(vec4(p,h.distance),
         vec4(u32(primitive.a.w),u32(primitive.na.x),h.error,event));
 }
