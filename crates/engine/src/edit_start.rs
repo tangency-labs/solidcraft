@@ -156,8 +156,13 @@ impl Session {
             // handler skip those entities as geometry outside an open sketch.
             if self.active_sketch.is_some()
                 && selected.as_deref().unwrap_or(&self.selection).iter().any(|item| {
-                    matches!(item, crate::Sel::SketchCurve { .. } | crate::Sel::SketchPoint { .. } | crate::Sel::SketchConstraint { .. })
-                        || matches!(item, crate::Sel::Profile { sketch, .. } if Some(*sketch) == self.active_sketch)
+                    matches!(
+                        item,
+                        crate::Sel::SketchCurve { .. }
+                            | crate::Sel::SketchPoint { .. }
+                            | crate::Sel::SketchMidpoint { .. }
+                            | crate::Sel::SketchConstraint { .. }
+                    ) || matches!(item, crate::Sel::Profile { sketch, .. } if Some(*sketch) == self.active_sketch)
                 })
             {
                 return false;

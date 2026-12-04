@@ -664,10 +664,7 @@ mod tests {
         let spare = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
         run(&mut s, "sketch.finish", json!({}));
         let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
-        let curve = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}))["curves"][0]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let curve = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}))["curves"][0].as_str().unwrap().to_string();
         let items = json!([{"type": "sketch_curve", "id": curve}, {"type": "feature", "id": spare}]);
         let before = s.doc.clone();
         run(&mut s, "selection.delete", json!({"items": items, "dry_run": true}));
