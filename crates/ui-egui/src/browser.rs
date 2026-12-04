@@ -378,6 +378,9 @@ pub struct TreeState {
     /// Show components marked out of the History bar anyway (#10393). Held by the session; the
     /// History controls' menu carries the switch.
     pub history_show_hidden: bool,
+    /// Which features changed which bodies, for the History bar to list a cut on every part it
+    /// changed (#25288). Filled when that list is drawn.
+    pub(crate) touch: std::sync::Mutex<crate::timeline_scope::TouchCache>,
     /// The runs and folders opened and folded in the active design's History (`history_folds`).
     pub(crate) history_folds: crate::history_folds::Folds,
     /// Those of designs with a file, by file, kept between runs (`history_folds`).

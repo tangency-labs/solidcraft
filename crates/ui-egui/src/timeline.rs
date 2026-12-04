@@ -159,8 +159,7 @@ fn transport_view(app: &SolveApp) -> crate::timeline_fold::View {
     if side_history {
         return crate::timeline_fold::View::of(doc, None, app.tree.history_show_hidden);
     }
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden)
+    crate::timeline_fold::component_view(app)
 }
 
 /// The History controls' menu: shows or hides the Play button, and — when the design marks any
@@ -189,8 +188,7 @@ pub(crate) fn transport_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
 /// which with `history_steps_component` off also lists the components marked out of the bar.
 pub(crate) fn clear_targets(app: &SolveApp) -> (Vec<u64>, Vec<u64>) {
     let doc = &app.session.doc;
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    let view = crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden);
+    let view = crate::timeline_fold::component_view(app);
     match view.shown() {
         None => {
             let features = doc.features.iter().map(|f| f.id).collect();
@@ -783,8 +781,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     }
     let marker = doc.marker.unwrap_or(doc.features.len());
     // The features the bar shows (`timeline_scope`), as it draws them.
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    let view = crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden);
+    let view = crate::timeline_fold::component_view(app);
     if let Some((label, ids)) = after_marker(app, id, index, marker, view.shown()) {
         // Its own id, so `ui.menuPick` can tell it from Delete.
         v.push(Item::action("ui.deleteAfterMarker", &label, "delete").with(json!({ "features": ids })));
@@ -1977,6 +1974,52 @@ mod tests {
         let within = crate::timeline_scope::components_within(&h.app, copy);
         assert!(names(View::of(doc, Some(&within), false)).is_empty(), "the component filter shows nothing of a hidden component");
         assert_eq!(names(View::of(doc, Some(&within), true)), ["CopyBox", "InnerBox"], "Copy owns CopyBox and InnerBox");
+    }
+
+    /// A cut made while one component is active still shows in the other component's History
+    /// when that cut changed its body (#25288). The cut stays owned by the component that was
+    /// active.
+    #[test]
+    fn a_cut_that_changes_another_components_body_shows_in_that_components_history() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({ "name": "A" })).unwrap();
+        h.app.run("solid.box", json!({ "length": 10, "width": 10, "height": 10, "name": "BoxA", "body_name": "BoxA" })).unwrap();
+        h.app.run("component.activate", json!({ "component": "root" })).unwrap();
+        h.app.run("component.create", json!({ "name": "B" })).unwrap();
+        h.app
+            .run("solid.box", json!({ "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "BoxB", "body_name": "BoxB" }))
+            .unwrap();
+        h.app.run("component.activate", json!({ "component": "A" })).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({
+                    "corner": [-1, -1, 4],
+                    "length": 40,
+                    "width": 14,
+                    "height": 2,
+                    "operation": "cut",
+                    "targets": ["BoxA", "BoxB"],
+                    "name": "CutBoth"
+                }),
+            )
+            .unwrap();
+        let (cut_id, cut_owner, a) = {
+            let doc = &h.app.session.doc;
+            let cut = doc.features.iter().find(|f| f.name == "CutBoth").expect("the cut is a feature");
+            let a = doc.components.iter().find(|c| c.name == "A").unwrap().id;
+            (cut.id, cut.component, a)
+        };
+        assert_eq!(cut_owner, a, "the cut stays on the component that was active");
+        let names = |app: &crate::SolveApp| {
+            let view = crate::timeline_fold::component_view(app);
+            view.indices(0, view.len()).iter().map(|i| app.session.doc.features[*i].name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&h.app), ["BoxA", "CutBoth"], "A's history lists the cut it owns");
+        h.app.run("component.activate", json!({ "component": "B" })).unwrap();
+        assert_eq!(names(&h.app), ["BoxB", "CutBoth"], "B's history lists the cut that changed BoxB");
+        let built = h.app.session.body_features();
+        assert!(built.get("BoxB").is_some_and(|ids| ids.contains(&cut_id)), "the cut did change BoxB");
     }
 
     #[test]
