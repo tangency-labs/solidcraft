@@ -527,6 +527,33 @@ fn an_iso_line_piece_within_reach_of_a_point_is_certified() {
     assert!(!iso_within(&plane, at, 1, (0.0, 1.0), centre, 0.45).unwrap());
 }
 
+#[test]
+fn a_whole_spline_boundary_refuses_invalid_knots_in_either_direction() {
+    let clamped = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    for bad in [
+        [0.0, f64::NAN, 0.0, 1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0, 1.0, f64::INFINITY],
+        [0.0, 0.5, 0.0, 1.0, 1.0, 1.0],
+    ] {
+        for knots in [[clamped, bad], [bad, clamped]] {
+            // All control points are at the origin and the active ranges are still [0, 1].
+            // The whole U boundary at v = 0 would pass if only the control row were checked.
+            let s = EvalSurface::nurbs_closed(
+                [2, 2],
+                knots.map(Vec::from),
+                [3, 3],
+                vec![[0.0, 0.0, 0.0, 1.0]; 9],
+                [false; 2],
+            );
+            let result = iso_within(&s, [0.0, 0.0], 0, (0.0, 1.0), Vec3::ZERO, 0.0);
+            assert!(
+                matches!(result, Err(EvalError::Invalid(_))),
+                "{knots:?}: {result:?}"
+            );
+        }
+    }
+}
+
 /// R2-6: knots with an empty span where one is needed are malformed (Invalid), not a point off
 /// the surface; a revolution's axis must be of unit length.
 #[test]
