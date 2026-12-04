@@ -569,14 +569,27 @@ fn profile_fallback_cut_note(text: &str, start: usize) -> Option<ProfileFallback
         if profile_fallback_crosses_note(between) {
             continue;
         }
-        let (kind, sketch, curves, sides) =
-            if let Some((sketch, curves)) = between.rsplit_once(" bounded by ").filter(|(_, curves)| curves.starts_with('`')) {
-                (ProfileFallbackKind::CutByCurve, sketch, curves, "")
-            } else if let Some((sketch, sides)) = between.rsplit_once(" that lies ").filter(|(_, sides)| profile_fallback_looks_sided(sides)) {
+        // Choose the structural clause nearest the cut terminator: a sketch name can itself
+        // contain ` bounded by ` / ` that lies ` wording, and only the last one is structural.
+        let (kind, sketch, curves, sides) = match (between.rfind(" bounded by "), between.rfind(" that lies ")) {
+            (bounded, Some(sided)) if bounded.is_none_or(|b| sided > b) => {
+                let (sketch, sides) = between.split_at(sided);
+                let sides = &sides[" that lies ".len()..];
+                if sketch.is_empty() || !profile_fallback_looks_sided(sides) {
+                    continue;
+                }
                 (ProfileFallbackKind::SidedCut, sketch, "", sides)
-            } else {
-                continue;
-            };
+            }
+            (Some(bounded), _) => {
+                let (sketch, curves) = between.split_at(bounded);
+                let curves = &curves[" bounded by ".len()..];
+                if sketch.is_empty() || !curves.starts_with('`') || curves.contains(" that lies ") {
+                    continue;
+                }
+                (ProfileFallbackKind::CutByCurve, sketch, curves, "")
+            }
+            _ => continue,
+        };
         if sketch.is_empty() {
             continue;
         }

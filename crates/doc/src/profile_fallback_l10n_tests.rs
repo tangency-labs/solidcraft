@@ -100,6 +100,17 @@ fn profile_fallback_notes_keep_neighbouring_warnings_and_names_with_markers() {
     assert_eq!(read.sketch, "Plate bounded by rim");
     assert_eq!(read.sides, "inside `l1`");
 
+    // A quoted curve in the sketch name must not be taken as a bounded-cut clause: the sided
+    // clause nearest the cut terminator wins and the full sketch name is kept.
+    let sided_after_quoted_bounded = concat!(
+        "the profile of Plate bounded by `rim` that lies inside `l1` is cut by another curve now; ",
+        "using the 2 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(sided_after_quoted_bounded);
+    assert_eq!(read.kind, ProfileFallbackKind::SidedCut);
+    assert_eq!(read.sketch, "Plate bounded by `rim`");
+    assert_eq!(read.sides, "inside `l1`");
+
     let joined_shared_then_hairline = concat!(
         "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves; ",
         "no profile of Second is bounded by exactly `s2` any more (`s2` no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves",
