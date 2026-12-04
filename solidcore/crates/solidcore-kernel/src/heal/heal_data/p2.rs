@@ -3073,14 +3073,22 @@ impl<O: LoopObject> HealData<O> {
         set_brep_tolerance(k, b, this_est_zone_tol_3d)?;
         // the size class's limit: a vertex below it needs no clearance proof, whatever limit a
         // raise below gives the check (validity-and-tolerances.md §8)
-        let class_limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
+        let class = b.tolerance();
+        let class_limit = LARGE_SMALL_SIZE_RATIO * class;
 
         // Not upstream (#21097): the body's tolerance holds the edges' enclosed gaps under
         // the pointer check's limit, where the size class alone would leave one past it
-        // ([`HealData::gap_holding_body_tolerance`]).
+        // ([`HealData::gap_holding_body_tolerance`]). An edge the step keeps at or past the
+        // size class's limit is re-measured under the raise, to its certified bound.
         let raised = self.gap_holding_body_tolerance(k, b)?;
-        if let Some(raised) = raised {
-            set_brep_tolerance(k, b, raised)?;
+        let mut kept_past = std::collections::BTreeSet::new();
+        if let Some((raised, kept)) = &raised {
+            set_brep_tolerance(k, b, *raised)?;
+            for &id in kept {
+                self.edge_props.props_mut(id)?.bad_large_zone_tol_3d = Tri::True;
+                bad_tol_edge_props.push(id);
+                kept_past.insert(id);
+            }
         }
         let raised_body = raised.is_some();
         // Not upstream (#21097): every local tolerance at least the body's
@@ -3150,7 +3158,7 @@ impl<O: LoopObject> HealData<O> {
             }
 
             // update the tolerance
-            let (zone_tol_3d, certified) = edge_branch_tolerance(
+            let branch = edge_branch(
                 k,
                 b,
                 bad_tol_edge,
@@ -3158,8 +3166,11 @@ impl<O: LoopObject> HealData<O> {
                 p.max_edge_face_gap_length(b)?,
                 max_face_tol,
                 b.tolerance(),
+                class,
+                kept_past.contains(&id),
             )?;
-            if certified || raised_body {
+            let zone_tol_3d = branch.tolerance;
+            if branch.certified || raised_body {
                 set_edges.push((bad_tol_edge, zone_tol_3d));
             }
             if p.orig_zone_tol_3d == UNDEF_DOUBLE {
@@ -3256,18 +3267,24 @@ impl<O: LoopObject> HealData<O> {
     /// tolerance reaches the pointer check's limit (`LARGE_SMALL_SIZE_RATIO` times the body's,
     /// `SmBrep` Test #59) holds its enclosed gap under it; `None` to keep the size class's.
     ///
-    /// The edges counted are those this step re-measures (a bad tolerance), each with the
-    /// tolerance the edge branch below gives it: the formula of validity-and-tolerances.md
-    /// §5.2, floored at its faces' tolerances as the face branch leaves them. Where that
-    /// reaches the limit, the edge needs the certified bound of its edge/face gap
-    /// ([`certified_edge_face_gap`]) with the formula's other terms, as the edge branch below
-    /// takes it. The body's tolerance is the largest need over 990 (the check's own 1% margin
-    /// under the limit), when:
+    /// The edges counted are those this step re-measures (a bad tolerance), each as the edge
+    /// branch below takes it ([`edge_branch`], one expression for both): the formula of
+    /// validity-and-tolerances.md §5.2, floored at its faces' tolerances as the face branch
+    /// leaves them. Where that reaches the size class's limit, the edge needs the certified bound
+    /// of its edge/face gap ([`certified_edge_face_gap`]) with the formula's other terms. The
+    /// body's tolerance is the largest need over 990 (the check's own 1% margin under the
+    /// limit), when:
     /// - the heal's targets are the whole body ([`HealData::targets_whole_body`]): the check
     ///   holds every entity to the raised band, and one left out was neither measured nor
     ///   proved;
-    /// - every edge at the limit has a certified bound (a sampled gap justifies no growth,
+    /// - every edge that needs a certified bound has one (a sampled gap justifies no growth,
     ///   §8: "a bound must be a bound");
+    /// - every edge that needs one under the raise holds it under the raised limit: the
+    ///   threshold from which a gap needs a bound stays the size class's limit, so an edge whose
+    ///   formula falls between that and the raised limit takes its bound, not the sample; and
+    ///   an edge the step keeps (read at its formula) at or past the class's limit is
+    ///   re-measured to its bound ([`HealData::raised_edge_tolerances`]); such an edge does not
+    ///   raise the body itself, as it would not without the raise;
     /// - it is above the size class's, which it only raises;
     /// - it is within the clamp the read puts on a stored zone tolerance (§7.1: 1e-4 of the
     ///   vertices' size, `topology::brep::p10::zone_tolerance`);
@@ -3280,13 +3297,18 @@ impl<O: LoopObject> HealData<O> {
     ///   where the growth is decided.
     ///
     /// Otherwise the body keeps the size class's tolerance and the check refuses the edges
-    /// past the limit, as before.
+    /// past the limit, as before. With the raise, the kept edges at or past the class's limit,
+    /// to be re-measured.
     ///
     /// # Errors
     ///
     /// Those of the props lookups and the topology and gap queries. A props record whose
     /// entity is gone is passed over, as the edge branch never reaches one.
-    fn gap_holding_body_tolerance(&self, k: &Kernel, b: &mut Brep) -> Result<Option<f64>> {
+    fn gap_holding_body_tolerance(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+    ) -> Result<Option<(f64, Vec<EdgePropsId>)>> {
         // the raise is decided over the targets, but the check holds every entity of the body
         // to the raised band: an entity the call leaves out has no props, so no bound was
         // measured for it nor any ball proved
@@ -3313,17 +3335,26 @@ impl<O: LoopObject> HealData<O> {
             }
         }
         let face_reset = brep_calc_face_zone_tol_3d(k, b);
+        let class = b.tolerance();
         let mut need = 0.0_f64;
+        // the edges the step keeps (both flags clear) at or past the limit: the raise would lift
+        // the check's limit past their read tolerances, so they are re-measured under it
+        let mut kept_past = Vec::new();
         for &id in &self.tgt_edge_props {
             let p = self.edge_props.props(id)?;
-            // only an edge this step re-measures: one it keeps holds the tolerance it was read
-            // with, which a later step of the heal may still change
-            if p.bad_small_zone_tol_3d == Tri::False && p.bad_large_zone_tol_3d == Tri::False {
-                continue;
-            }
             let Some(e) = p.edge.filter(|&e| b.edge(e).is_ok()) else {
                 continue;
             };
+            // an edge this step re-measures counts towards the raise; one it keeps holds the
+            // tolerance it was read with, and needs re-measuring only if it is past the limit
+            let kept =
+                p.bad_small_zone_tol_3d == Tri::False && p.bad_large_zone_tol_3d == Tri::False;
+            if kept {
+                if edge::tolerance(b, e)? < limit {
+                    continue;
+                }
+                kept_past.push(id);
+            }
             let mut max_face_tol = zone_tol3d(k, 0.0);
             for f in edge::faces(b, e, None)? {
                 let t = if reset.contains(&f) {
@@ -3335,22 +3366,28 @@ impl<O: LoopObject> HealData<O> {
             }
             let edge_edge = p.max_edge_edge_gap_length(b)?;
             let edge_face = p.max_edge_face_gap_length(b)?;
-            remeasured.push((e, edge_edge, edge_face));
-            let tolerance =
-                edge_formula_tolerance(k, edge_edge, edge_face, max_face_tol, b.tolerance());
-            if tolerance < limit {
+            remeasured.push((e, edge_edge, edge_face, kept));
+            if kept {
                 continue;
             }
-            let Some(bound) = certified_edge_face_gap(k, b, e, limit / 100.0)? else {
+            let branch = edge_branch(
+                k,
+                b,
+                e,
+                edge_edge,
+                edge_face,
+                max_face_tol,
+                class,
+                class,
+                false,
+            )?;
+            if !branch.needs_bound {
+                continue;
+            }
+            let Some(covered) = branch.covered else {
                 return Ok(None);
             };
-            need = need.max(zone_tol3d(
-                k,
-                bound
-                    .max(edge_face)
-                    .max(gap_gain(k) * edge_edge / 2.0)
-                    .max(max_face_tol),
-            ));
+            need = need.max(covered);
         }
         let raised = need / (LARGE_SMALL_SIZE_RATIO * 0.99);
         let mut corners = Extent3d::new();
@@ -3369,13 +3406,18 @@ impl<O: LoopObject> HealData<O> {
         // below the limit the raise gives it, so every vertex the raised body leaves at or past
         // the size class's limit is proved clear here, at the tolerance the step will give it,
         // or the body keeps its size class
-        let edges = Self::raised_edge_tolerances(k, b, &reset, &remeasured, raised)?;
+        // under a raise, no edge holds a tolerance at or past the size class's limit that is not
+        // its certified bound, a kept one included (§8: "a bound must be a bound")
+        let Some(edges) = Self::raised_edge_tolerances(k, b, &reset, &remeasured, raised, class)?
+        else {
+            return Ok(None);
+        };
         for (v, t) in self.raised_vertex_tolerances(k, b, &edges, raised)? {
             if t >= limit && !ball_clears(k, b, v, t)? {
                 return Ok(None);
             }
         }
-        Ok(Some(raised))
+        Ok(Some((raised, kept_past)))
     }
 
     /// Not upstream (#21097): whether every vertex, edge and face of `b` is a target of this
@@ -3393,9 +3435,15 @@ impl<O: LoopObject> HealData<O> {
 
     /// Not upstream (#21097): the tolerance `Fix_TolSizes`'s edge branch gives each of the
     /// `remeasured` edges (with their edge/edge and edge/face gaps) once the body's tolerance is
-    /// `raised` ([`edge_branch_tolerance`], the branch's own expression): floored at its faces'
-    /// tolerances as the raise and the face branch leave them, the `reset` faces at the raised
-    /// body's and every other face at least at it.
+    /// `raised` within the size class whose tolerance is `class` ([`edge_branch`], the branch's
+    /// own expression): floored at its faces' tolerances as the raise and the face branch leave
+    /// them, the `reset` faces at the raised body's and every other face at least at it; an edge
+    /// the step would keep at or past the size class's limit (`kept`) needs its bound.
+    ///
+    /// `None` where an edge that needs its certified bound does not hold one under the raised
+    /// limit ([`EdgeBranch::raise_holds`]). So **under a raise, no edge holds a tolerance at or
+    /// past the size class's limit that is not its certified bound**, and no edge that needs one
+    /// falls back to its sampled formula below it.
     ///
     /// # Errors
     ///
@@ -3404,12 +3452,13 @@ impl<O: LoopObject> HealData<O> {
         k: &Kernel,
         b: &Brep,
         reset: &std::collections::BTreeSet<FaceId>,
-        remeasured: &[(EdgeId, f64, f64)],
+        remeasured: &[(EdgeId, f64, f64, bool)],
         raised: f64,
-    ) -> Result<std::collections::BTreeMap<EdgeId, f64>> {
+        class: f64,
+    ) -> Result<Option<std::collections::BTreeMap<EdgeId, f64>>> {
         let face_reset = zone_tol3d(k, raised);
         let mut out = std::collections::BTreeMap::new();
-        for &(e, edge_edge, edge_face) in remeasured {
+        for &(e, edge_edge, edge_face, kept) in remeasured {
             let mut max_face_tol = zone_tol3d(k, 0.0);
             for f in edge::faces(b, e, None)? {
                 let t = if reset.contains(&f) {
@@ -3419,11 +3468,23 @@ impl<O: LoopObject> HealData<O> {
                 };
                 max_face_tol = max_face_tol.max(t);
             }
-            let (t, _) =
-                edge_branch_tolerance(k, b, e, edge_edge, edge_face, max_face_tol, raised)?;
-            out.insert(e, t);
+            let branch = edge_branch(
+                k,
+                b,
+                e,
+                edge_edge,
+                edge_face,
+                max_face_tol,
+                raised,
+                class,
+                kept,
+            )?;
+            if !branch.raise_holds() {
+                return Ok(None);
+            }
+            out.insert(e, branch.tolerance);
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// Not upstream (#21097): the tolerance `Fix_TolSizes` leaves on each target vertex once the
@@ -3902,20 +3963,56 @@ fn edge_formula_tolerance(
     }
 }
 
-/// The tolerance `Fix_TolSizes`'s edge branch gives edge `e` at body tolerance `body`, and
-/// whether it took the certified bound: [`edge_formula_tolerance`], unless that reaches the limit
-/// the pointer check refuses (`LARGE_SMALL_SIZE_RATIO` times `body`, Test #59).
+/// What `Fix_TolSizes`'s edge branch makes of an edge ([`edge_branch`]).
+#[derive(Debug, Clone, Copy)]
+struct EdgeBranch {
+    /// The tolerance the branch gives the edge.
+    tolerance: f64,
+    /// Whether the edge needs the certified bound of its gap: its formula at the size class's
+    /// tolerance reaches the size class's limit.
+    needs_bound: bool,
+    /// The certified bound with the formula's other terms, where the edge needs one and its gap
+    /// is enclosed.
+    covered: Option<f64>,
+    /// Whether the tolerance is that bound (it is under the limit).
+    certified: bool,
+}
+
+impl EdgeBranch {
+    /// Whether a raise may leave the edge as the branch makes it: it needs no certified bound,
+    /// or it holds one under the raised limit. An edge that needs one and has none (no bound,
+    /// or one past the raised limit) keeps the size class: its fallback, the sampled formula, is
+    /// no bound. Since an edge whose formula reaches the size class's limit at the body's
+    /// tolerance needs a bound, this also keeps every tolerance a raise leaves at or past that
+    /// limit a certified bound.
+    fn raise_holds(&self) -> bool {
+        !self.needs_bound || self.certified
+    }
+}
+
+/// What `Fix_TolSizes`'s edge branch makes of edge `e` (its gaps and the largest tolerance of its
+/// faces given), at body tolerance `body` within the size class whose tolerance is `class`:
+/// [`edge_formula_tolerance`] at `body`, unless the edge needs the certified bound of its gap.
+/// It does where its formula at `class` or at `body` reaches the size class's limit
+/// (`LARGE_SMALL_SIZE_RATIO` times `class`, the limit the pointer check holds the body to without
+/// a raise, Test #59; the formula subtracts the body's tolerance, so a raise can move it either
+/// way), and where it is `kept`: an edge the step would keep at a read tolerance at or past that
+/// limit, re-measured under a raise. Such an edge takes the bound ([`certified_edge_face_gap`],
+/// at a hundredth of the class's limit) with the formula's other terms, where that is under the
+/// limit at `body`; a gap with no bound, or one past that limit, keeps the formula and is left to
+/// the check, as before. Without a raise `body` is `class` and no edge is `kept`.
 ///
 /// Not upstream: the gain is a margin over a sampled gap. Where it takes the edge to the limit,
-/// the certified bound of the gap needs no margin; the edge keeps the formula's other terms and
-/// takes that bound when the result is under the limit (validity-and-tolerances.md §8: a
-/// tolerance grows to a bound, not a sample). A gap whose bound is past the limit is left to the
-/// check, as before.
+/// the certified bound of the gap needs no margin (validity-and-tolerances.md §8: a tolerance
+/// grows to a bound, not a sample). Not upstream (#21097): a raise lifts the check's limit, but
+/// not the threshold from which a gap needs a bound: sampled below the size class's limit,
+/// certified from it up, with or without a raise.
 ///
 /// # Errors
 ///
 /// Those of [`certified_edge_face_gap`].
-fn edge_branch_tolerance(
+#[allow(clippy::too_many_arguments)]
+fn edge_branch(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
@@ -3923,27 +4020,43 @@ fn edge_branch_tolerance(
     edge_face: f64,
     max_face_tol: f64,
     body: f64,
-) -> Result<(f64, bool)> {
+    class: f64,
+    kept: bool,
+) -> Result<EdgeBranch> {
     let formula = edge_formula_tolerance(k, edge_edge, edge_face, max_face_tol, body);
-    let limit = LARGE_SMALL_SIZE_RATIO * body;
-    if formula < limit {
-        return Ok((formula, false));
+    let class_limit = LARGE_SMALL_SIZE_RATIO * class;
+    let needs_bound = kept
+        || formula >= class_limit
+        || (class != body
+            && edge_formula_tolerance(k, edge_edge, edge_face, max_face_tol, class) >= class_limit);
+    if !needs_bound {
+        return Ok(EdgeBranch {
+            tolerance: formula,
+            needs_bound,
+            covered: None,
+            certified: false,
+        });
     }
-    let Some(bound) = certified_edge_face_gap(k, b, e, limit / 100.0)? else {
-        return Ok((formula, false));
-    };
-    let covered = zone_tol3d(
-        k,
-        bound
-            .max(edge_face)
-            .max(gap_gain(k) * edge_edge / 2.0)
-            .max(max_face_tol)
-            .max(body),
-    );
-    Ok(if covered < limit {
-        (covered, true)
-    } else {
-        (formula, false)
+    let covered = certified_edge_face_gap(k, b, e, class_limit / 100.0)?.map(|bound| {
+        zone_tol3d(
+            k,
+            bound
+                .max(edge_face)
+                .max(gap_gain(k) * edge_edge / 2.0)
+                .max(max_face_tol)
+                .max(body),
+        )
+    });
+    let limit = LARGE_SMALL_SIZE_RATIO * body;
+    let certified = covered.is_some_and(|c| c < limit);
+    Ok(EdgeBranch {
+        tolerance: match covered {
+            Some(c) if certified => c,
+            _ => formula,
+        },
+        needs_bound,
+        covered,
+        certified,
     })
 }
 
@@ -4080,6 +4193,31 @@ mod tests {
         fn from_loop(_l: LoopId) -> Self {
             H
         }
+    }
+
+    /// #21097 review of #25838: a raise holds only where every edge that needs its certified bound
+    /// holds one under the raised limit. A kept edge read at the size class's limit (1e-2) whose
+    /// formula lies a hair under it needs its bound; where none can be had, the edge branch falls
+    /// back to its sampled formula at the raised body, 0.00998, under the limit, so no tolerance
+    /// past the limit would be uncertified, but the edge would drop from its read tolerance to a
+    /// sample. The raise is refused for it, as for one whose bound passes the raised limit. An
+    /// edge that needs no bound, or holds one, keeps the raise.
+    #[test]
+    fn a_raise_holds_only_where_every_edge_that_needs_a_bound_holds_one() {
+        let branch = |tolerance, needs_bound, covered: Option<f64>, certified| EdgeBranch {
+            tolerance,
+            needs_bound,
+            covered,
+            certified,
+        };
+        // kept at the limit, no bound to be had: the sampled formula under the limit
+        assert!(!branch(0.009_98, true, None, false).raise_holds());
+        // a bound past the raised limit (3.03e-2): the formula stands
+        assert!(!branch(0.0331, true, Some(0.031), false).raise_holds());
+        // the bound held
+        assert!(branch(0.0091, true, Some(0.0091), true).raise_holds());
+        // no bound needed: a sample under the limit, as without a raise
+        assert!(branch(0.005, false, None, false).raise_holds());
     }
 
     #[test]

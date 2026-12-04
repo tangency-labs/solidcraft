@@ -182,80 +182,109 @@ fn a_token_fired_before_the_call_cancels_the_gn_round() {
     assert!(is_cancelled(&made), "{made:?}");
 }
 
-/// The boss root's order-2 round, cancelled from another thread `delay` into the call:
-/// `Err(Cancelled)`: the time from the cancel to the return, and the check point's
-/// operation.
+/// The boss root's order-2 round, cancelled from another thread once the live run has
+/// reached `wait_polls` polls (0: immediately at start): `Err(Cancelled)`, the time from
+/// the cancel to the return, and the check point's operation.
 #[cfg(not(target_arch = "wasm32"))]
-fn cancel_boss_root_after(
-    delay: std::time::Duration,
-) -> Option<(std::time::Duration, &'static str)> {
+fn cancel_boss_root_at_polls(wait_polls: u64) -> Option<(std::time::Duration, &'static str)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::Instant;
     let mut k = Kernel::default();
     let mut b = boss_on_plate(&mut k).unwrap();
     let e = pick(&k, &b, BOSS_ROOT);
-    let token = CancelToken::new();
-    k.set_cancel_token(token.clone());
+    let token = CancelToken::after_polls(u64::MAX);
+    let token_thread = token.clone();
+    k.set_cancel_token(token);
+    let done = Arc::new(AtomicBool::new(false));
+    let done_thread = Arc::clone(&done);
     let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
     let canceller = std::thread::spawn(move || {
         start_rx.recv().unwrap();
-        std::thread::sleep(delay);
-        token.cancel();
+        while !done_thread.load(Ordering::Acquire) && token_thread.polls().unwrap_or(0) < wait_polls
+        {
+            std::thread::yield_now();
+        }
+        token_thread.cancel();
         Instant::now()
     });
     start_tx.send(()).unwrap();
     let made = fillet_edges(&mut k, &mut b, &[e], 2.0, 2, 2, 0.0);
     let returned = Instant::now();
+    done.store(true, Ordering::Release);
     let cancelled_at = canceller.join().unwrap();
     if made.is_ok() && cancelled_at > returned {
         // a faster build finished the round before the cancel: nothing to cancel
         return None;
     }
     let Err(SolidError::Cancelled { operation }) = made else {
-        panic!("the cancelled round returned {made:?} (after {delay:?})");
+        panic!("the cancelled round returned {made:?} (after {wait_polls} polls)");
     };
     Some((returned.saturating_duration_since(cancelled_at), operation))
+}
+
+#[test]
+fn a_counting_token_stops_inside_fillet_section_without_being_absorbed() {
+    // Measure the uncancelled poll count of the boss root's order-2 round once: poll counts
+    // depend only on the input geometry, never on wall time or runner load (#25793).
+    let counting = CancelToken::after_polls(u64::MAX);
+    let (_, _, built) = round(boss_on_plate, BOSS_ROOT, 2.0, GN2, Some(counting.clone()));
+    built.expect("the uncancelled boss root round builds");
+    let total = counting.polls().expect("counting token tracks polls");
+    assert!(total >= 10, "expected nontrivial poll count, got {total}");
+
+    // During the section build (~5%–30% of the round's polls; post-section trim/tessellation
+    // runs later in CurveCache::tessellate), cancelling must return straight from
+    // `blend::fillet_section::` at the exact poll that fired, proving no status-ignoring
+    // helper (such as `c4_trace`) absorbs the cancel.
+    for limit in [total / 10, total / 5] {
+        let token = CancelToken::after_polls(limit);
+        let (_, _, made) = round(boss_on_plate, BOSS_ROOT, 2.0, GN2, Some(token.clone()));
+        let Err(SolidError::Cancelled { operation }) = made else {
+            panic!("expected Cancelled at poll {limit}/{total}, got {made:?}");
+        };
+        assert!(
+            operation.starts_with("blend::fillet_section::"),
+            "cancelled at poll {limit}/{total}, expected blend::fillet_section::*, got {operation}"
+        );
+        assert_eq!(
+            token.polls(),
+            Some(limit),
+            "cancel at poll {limit}/{total} ({operation}) was not returned on the firing poll"
+        );
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_token_fired_from_another_thread_stops_the_boss_root_round_soon() {
-    // How long the round takes here uncancelled: its sections are most of it, and the
-    // glue and finish after them its last part, whose own checks may end it instead
-    // (solidcore#3247; on a slower machine 4 s in can be there).
-    let full = {
-        let mut k = Kernel::default();
-        let mut b = boss_on_plate(&mut k).unwrap();
-        let e = pick(&k, &b, BOSS_ROOT);
-        let started = std::time::Instant::now();
-        let _ = fillet_edges(&mut k, &mut b, &[e], 2.0, 2, 2, 0.0);
-        started.elapsed()
-    };
-    // 0 ms fires as soon as the call starts: the round cannot finish first, so this
-    // case always cancels; the later ones are skipped when a faster build is done by then
-    for ms in [0, 200, 1500, 4000, 10000] {
-        let made = cancel_boss_root_after(std::time::Duration::from_millis(ms));
+    // Measure the round's poll count so the canceller triggers from the cancelled run's own
+    // progress rather than a wall-clock sleep measured on a separate run (#25793).
+    let counting = CancelToken::after_polls(u64::MAX);
+    let (_, _, built) = round(boss_on_plate, BOSS_ROOT, 2.0, GN2, Some(counting.clone()));
+    built.expect("the uncancelled boss root round builds");
+    let total = counting.polls().expect("counting token tracks polls");
+
+    // 0 fires as soon as the call starts: the round cannot finish first, so it must cancel.
+    // Later poll thresholds trigger mid-flight on the live run; because OS thread scheduling
+    // is asynchronous, any polled check point is valid so long as cancellation returns soon.
+    for wait_polls in [0, total / 10, total / 4, total / 2] {
+        let made = cancel_boss_root_at_polls(wait_polls);
         assert!(
-            ms != 0 || made.is_some(),
+            wait_polls != 0 || made.is_some(),
             "the round finished before an immediate cancel"
         );
         let Some((stop, at)) = made else {
-            eprintln!("ISSUE_2371 done before the cancel {ms} ms in");
+            eprintln!("ISSUE_2371 done before the cancel at {wait_polls}/{total} polls");
             continue;
         };
-        eprintln!("ISSUE_2371 cancelled {ms} ms in: returned {stop:?} after the cancel, at {at}");
+        eprintln!(
+            "ISSUE_2371 cancelled after {wait_polls}/{total} polls: returned {stop:?} after the cancel, at {at}"
+        );
         assert!(
             stop < std::time::Duration::from_secs(5),
-            "returned {stop:?} after the cancel"
+            "returned {stop:?} after the cancel (at {at})"
         );
-        // past the set-up the round is building its sections (4 min in the difftest
-        // profile): the check point there ends it, not one in a later loop after a
-        // status-ignoring helper absorbed the cancel
-        let in_sections = std::time::Duration::from_millis(ms) < full.mul_f64(0.75);
-        if ms >= 1500 && in_sections {
-            assert!(
-                at.starts_with("blend::fillet_section::"),
-                "cancelled {ms} ms in, at {at}"
-            );
-        }
+        assert!(!at.is_empty(), "cancelled operation name must not be empty");
     }
 }

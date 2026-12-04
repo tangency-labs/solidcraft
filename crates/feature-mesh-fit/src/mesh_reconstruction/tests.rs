@@ -601,6 +601,33 @@ fn chained_collinear_slivers_are_resolved_in_either_order() {
     }
 }
 
+/// A closed tetrahedron with a fin on one edge: two triangles on the same three corners, running
+/// opposite ways. The fin adds no surface and no volume, so it is removed and the tetrahedron
+/// converts. The same triangle given twice the same way is not a fin, and stays refused.
+#[test]
+fn a_fin_of_two_opposite_triangles_is_removed() {
+    let positions = vec![Vec3::ZERO, Vec3::new(10., 0., 0.), Vec3::new(0., 10., 0.), Vec3::new(0., 0., 10.), Vec3::new(5., 3., 3.)];
+    let oriented = |mut t: [u32; 3]| {
+        let [a, b, c] = t.map(|i| positions[i as usize]);
+        if (b - a).cross(c - a).dot((a + b + c) / 3. - Vec3::new(2.5, 2.5, 2.5)) < 0. {
+            t.swap(1, 2);
+        }
+        t
+    };
+    let tetrahedron = vec![oriented([0, 1, 2]), oriented([0, 1, 3]), oriented([0, 2, 3]), oriented([1, 2, 3])];
+    let mut k = Kernel::default();
+    let mut fin = tetrahedron.clone();
+    fin.extend([[0, 1, 4], [1, 0, 4]]);
+    let result = reconstruct(&mut k, &positions, &fin, 0.05).unwrap();
+    assert_eq!(result.kind, ReconstructionKind::Faceted);
+    assert_eq!(result.body.face_list().len(), 4);
+    assert_volume(&mut k, &mut { result.body }, 1000. / 6., 1e-7);
+    let mut twice = tetrahedron;
+    twice.extend([[0, 1, 4], [0, 1, 4]]);
+    let error = reconstruct(&mut k, &positions, &twice, 0.05).unwrap_err();
+    assert!(error.to_string().contains("closed and consistently oriented"));
+}
+
 /// A pyramid on a concave quadrilateral, its base split along the outside diagonal: the small
 /// triangle lies inside the large one and faces the other way, a fold in the base plane.
 /// Listed first, it must not join the large one: each keeps its own side as its own face.
