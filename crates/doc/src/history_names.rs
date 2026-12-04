@@ -180,18 +180,33 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
 /// What starts the role of a piece of a Split Face (`F7:split:in`): no face has it.
 const SPLIT_ROLE: &str = "split:";
 
+/// If `q` is a feature's piece role (`F7:split:in`, `F30:fold:1`), returns its prefix
+/// (`"split:"` or `"fold:"`); otherwise `None`.
+pub(crate) fn piece_role_prefix(q: &str) -> Option<&'static str> {
+    let (id, role) = q.strip_prefix('F')?.split_once(':')?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if role.starts_with(SPLIT_ROLE) {
+        Some(SPLIT_ROLE)
+    } else if role.starts_with(crate::sheet::FOLD_ROLE) {
+        Some(crate::sheet::FOLD_ROLE)
+    } else {
+        None
+    }
+}
+
 /// Whether a piece qualifier is a feature's role of the piece, not a face around it: a Split
 /// Face's (`F7:split:in`) or a Fold's of a piece of a panel's cap (`F30:fold:1`).
 pub(crate) fn is_piece_role(q: &str) -> bool {
-    q.strip_prefix('F').and_then(|rest| rest.split_once(':')).is_some_and(|(id, role)| {
-        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && (role.starts_with(SPLIT_ROLE) || role.starts_with(crate::sheet::FOLD_ROLE))
-    })
+    piece_role_prefix(q).is_some()
 }
 
 /// Whether `name` names a piece of a face by a feature's own role for it (a piece a Split Face cut,
 /// a piece of a cap a Fold parted): then it stands for that piece alone, not every piece of the face.
 pub fn names_split_piece(name: &str) -> bool {
-    crate::piece_names::piece_parts(name).is_some_and(|(_, around)| around.iter().any(|q| is_piece_role(q)))
+    let (core, _) = instance_suffix(name);
+    crate::piece_names::piece_parts(core).is_some_and(|(_, around)| around.iter().any(|q| is_piece_role(q)))
 }
 
 /// The pieces of panel caps folds parted that nothing around them told apart (numbered by place,

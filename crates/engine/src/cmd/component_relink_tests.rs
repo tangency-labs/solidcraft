@@ -1105,6 +1105,116 @@ fn linked_face_removal_without_a_body_look_does_not_reveal_baked_source_paint() 
 }
 
 #[test]
+fn linked_split_face_strips_keep_distinct_colours_through_link_reopen_update_and_local_edits() {
+    use solidcraft_doc::appearance::Look;
+    use solidcraft_kernel::api::record::Vec3;
+
+    let dir = folder("split-face-strip-colours");
+    let part_path = dir.join("cp.sc");
+    let asm_path = dir.join("ca.sc");
+    let legacy_path = dir.join("ca-legacy.sc");
+
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 30, "width": 10, "height": 10, "name": "Bar", "body_name": "Bar"}));
+    run(&mut part, "solid.split_face", json!({"faces": [[15, 5, 10]], "body": "Bar", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut part, "solid.split_face", json!({"faces": [[20, 5, 10]], "body": "Bar", "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut part, "appearance.assign", json!({"faces": [[5, 5, 10]], "body": "Bar", "color": "#ff0000"}));
+    run(&mut part, "appearance.assign", json!({"faces": [[15, 5, 10]], "body": "Bar", "color": "#00ff00"}));
+    run(&mut part, "appearance.assign", json!({"faces": [[25, 5, 10]], "body": "Bar", "color": "#0000ff"}));
+    run(&mut part, "file.save", json!({"path": part_path}));
+
+    let chain_color = |s: &mut Session, pt: [f64; 3]| -> Option<String> {
+        let idx = {
+            let state = s.model.state();
+            let b = state.body("Bar")?;
+            solidcraft_doc::appearance::face_index_at(b, Vec3::new(pt[0], pt[1], pt[2]))?
+        };
+        let out = run(s, "appearance.chain", json!({"target": {"body": "Bar", "face": idx}}));
+        out["steps"][0]["look"]["color"].as_str().map(String::from)
+    };
+    let rgb = |s: &Session, pt: [f64; 3]| -> Option<[u8; 3]> {
+        let state = s.model.state();
+        let b = state.body("Bar")?;
+        let p = Vec3::new(pt[0], pt[1], pt[2]);
+        let idx = solidcraft_doc::appearance::face_index_at(b, p)?;
+        s.doc.face_colors(b).into_iter().find(|(i, _)| *i == idx).map(|(_, l)| l.color)
+    };
+
+    assert_eq!(chain_color(&mut part, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut part, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut part, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Linking the part into an assembly must keep each strip's own colour (#26115).
+    let mut asm = Session::default();
+    let comp = run(&mut asm, "component.insert_design", json!({"path": part_path}))["component"].as_u64().unwrap();
+    assert_eq!(chain_color(&mut asm, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut asm, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut asm, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+    assert!(
+        asm.doc.appearances.faces.iter().all(|f| f.name.as_deref().is_some_and(solidcraft_doc::naming::names_split_piece)),
+        "linked split strip face overrides should carry piece-role qualifiers: {:?}",
+        asm.doc.appearances.faces
+    );
+
+    // Save and reopen preserves all three strip colours.
+    run(&mut asm, "file.save", json!({"path": asm_path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": asm_path}));
+    assert_eq!(chain_color(&mut reopened, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut reopened, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut reopened, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Nested link (subassembly linked into a top-level assembly) keeps all three strip colours.
+    let mut top_asm = Session::default();
+    run(&mut top_asm, "component.insert_design", json!({"path": asm_path}));
+    assert_eq!(chain_color(&mut top_asm, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut top_asm, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut top_asm, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Legacy saved assembly (plain `F<fid>:link:…` qualifiers without `split:`) shows distinct
+    // strip colours immediately upon reopening without rewriting the file.
+    for face in &mut reopened.doc_mut().appearances.faces {
+        if let Some(name) = &mut face.name {
+            *name = name.replace(":split:link:", ":link:");
+        }
+    }
+    if let Some(link) = reopened.doc_mut().links.get_mut(&comp) {
+        for snap in &mut link.inherited {
+            if let Some(faces) = &mut snap.faces {
+                for face in faces {
+                    if let Some(name) = &mut face.name {
+                        *name = name.replace(":split:link:", ":link:");
+                    }
+                }
+            }
+        }
+    }
+    run(&mut reopened, "file.save", json!({"path": legacy_path}));
+    let mut from_legacy = Session::default();
+    run(&mut from_legacy, "doc.open", json!({"path": legacy_path}));
+    assert_eq!(chain_color(&mut from_legacy, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut from_legacy, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut from_legacy, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Locally removing one strip's inherited colour must NOT block sibling strips on Update Links.
+    let red_pos = asm.doc.appearances.faces.iter().position(|f| f.look.color == [255, 0, 0]).unwrap();
+    asm.doc_mut().appearances.faces.remove(red_pos);
+    assert_eq!(rgb(&asm, [5.0, 5.0, 10.0]), None);
+    assert_eq!(rgb(&asm, [15.0, 5.0, 10.0]), Some([0, 255, 0]));
+    assert_eq!(rgb(&asm, [25.0, 5.0, 10.0]), Some([0, 0, 255]));
+
+    let green_pos = part.doc.appearances.faces.iter().position(|f| f.look.color == [0, 255, 0]).unwrap();
+    part.doc_mut().appearances.faces[green_pos].look = Look::custom([255, 255, 0], 1.0);
+    run(&mut part, "file.save", json!({}));
+    run(&mut asm, "component.update_links", json!({}));
+    assert_eq!(rgb(&asm, [5.0, 5.0, 10.0]), None, "locally removed strip must stay removed");
+    assert_eq!(rgb(&asm, [15.0, 5.0, 10.0]), Some([255, 255, 0]), "sibling strip must still update from source");
+    assert_eq!(rgb(&asm, [25.0, 5.0, 10.0]), Some([0, 0, 255]), "untouched sibling strip must keep its colour");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn unchanged_linked_face_overrides_do_not_reorder_assignments_or_report_updates() {
     use solidcraft_doc::appearance::{FaceLook, Look};
     let dir = folder("properties-face-cache");
