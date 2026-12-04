@@ -2,6 +2,8 @@
 
 use egui::{Rect, RichText, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
+use solidcraft_engine::doc::drawing::template;
+use solidcraft_engine::geom::cell::Projection;
 use solidcraft_engine::geom::drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet, SheetSize};
 use solidcraft_theme::Tokens;
 
@@ -39,6 +41,21 @@ fn tr(key: &str) -> &str {
 
 fn can_create(app: &SolveApp) -> bool {
     app.session.open_drawing.is_none() && !app.session.doc.features.is_empty() && !app.file_picker_busy()
+}
+
+fn default_caption(app: &SolveApp) -> String {
+    let chosen = crate::prefs::new_drawing_template(&app.session.doc, &app.preferences);
+    let projection = match app.preferences.default_projection {
+        Projection::First => tr!("ui.first_angle"),
+        Projection::Third => tr!("ui.third_angle"),
+    };
+    if let Some(paper) = template::title(chosen) {
+        tr!("ui.drawing_first.builtin_template_summary", paper = &paper, projection = projection)
+    } else {
+        // A file can set its own paper and units. Its contents are only read on creation.
+        let name = std::path::Path::new(chosen).file_name().and_then(|name| name.to_str()).unwrap_or(chosen);
+        tr!("ui.drawing_first.file_template_summary", name = name, projection = projection)
+    }
 }
 
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect) {
@@ -85,18 +102,16 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect) {
                 } else {
                     options.into_iter().fold(None, |chosen, option| card(ui, option, enabled, picker).or(chosen))
                 };
-                let blank = BlankSheet::new(app);
-                if enabled && let Some(Sheet { size: SheetSize::Standard(size), .. }) = blank.paper.selected() {
+                if enabled {
                     ui.add_space(t.space_12);
-                    let paper = super::panels::size_caption(size);
-                    let defaults = tr!("ui.drawing_first.defaults", paper = &paper);
+                    let defaults = default_caption(app);
                     ui.vertical_centered(|ui| ui.label(RichText::new(defaults).size(t.font_caption).color(t.form_dim)));
                 }
                 match chosen {
                     Some(Choice::Standard) => {
                         create(app, json!({"standard_views": true}));
                     }
-                    Some(Choice::Blank) => app.drawing_workspace.first_sheet = Some(blank),
+                    Some(Choice::Blank) => app.drawing_workspace.first_sheet = Some(BlankSheet::new(app)),
                     Some(Choice::Template) => choose_template(app),
                     None => {}
                 }

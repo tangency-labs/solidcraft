@@ -4,6 +4,49 @@
 use serde_json::{Value, json};
 use solidcraft_ui_egui::scenario::{Harness, check, rect_of};
 
+/// Read the caption the start screen actually paints, then create the layout and compare its
+/// saved settings. A custom file's contents are unknown until it is opened.
+#[test]
+fn first_sheet_caption_matches_the_preferred_template_and_projection() {
+    use solidcraft_engine::doc::drawing::Units;
+    use solidcraft_engine::geom::cell::Projection;
+    use solidcraft_engine::geom::drawing_sheet::{PaperSize, SheetSize};
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+    solidcraft_ui_egui::workspace::enter(&mut h.app, "drawing").unwrap();
+    h.app.preferences.default_projection = Projection::First;
+    // Collect the first font atlas as well, so an optional screenshot has all its textures.
+    h.ctx = egui::Context::default();
+    solidcraft_ui_egui::fonts::setup_bundled_fonts(&h.ctx);
+    let mut textures = std::collections::HashMap::new();
+    for (chosen, expected, width, height) in [
+        ("company/fixture.scdwg", "Standard view layout · fixture.scdwg · First angle", 960, 640),
+        ("iso-a1-part", "Standard view layout · ISO A1 · First angle · Model units", 1280, 720),
+    ] {
+        h.app.preferences.part_drawing_template = chosen.into();
+        let size = egui::vec2(width as f32, height as f32);
+        for _ in 0..4 {
+            crate::raster::paint_at(&mut h, &mut textures, Vec::new(), size);
+        }
+        let out = crate::raster::paint_at(&mut h, &mut textures, Vec::new(), size);
+        let found = out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == expected));
+        if let Some(dir) = std::env::var_os("SOLIDCRAFT_DRAWING_CAPTION_CAPTURE") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::raster::raster(&mut h, &textures, out).save(dir.join(format!("drawing-start-{width}x{height}.png"))).unwrap();
+        }
+        assert!(found, "the sheet setup page should show {expected:?}");
+    }
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"drawing:first:standard"}})).unwrap();
+    let drawing = h.app.session.drawing("test").unwrap();
+    assert_eq!(drawing.projection, Projection::First);
+    assert_eq!(drawing.units, Units::FollowModel);
+    assert_eq!(drawing.sheets[0].sheet.size, SheetSize::Standard(PaperSize::A1));
+}
+
 /// A box body (its sketch finished) to give feature dialogs something to work on.
 fn harness() -> Harness {
     let mut h = Harness::new();

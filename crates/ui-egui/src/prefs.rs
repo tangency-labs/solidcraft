@@ -2402,11 +2402,15 @@ pub fn new_drawing_params(app: &SolveApp, params: Value) -> Value {
     new_drawing_params_for(&app.session.doc, &app.preferences, params)
 }
 
+/// The saved template preference that applies to this design, without reading a template file.
+pub(crate) fn new_drawing_template<'a>(doc: &solidcraft_engine::doc::Document, prefs: &'a Prefs) -> &'a str {
+    if template::is_assembly(doc) { &prefs.assembly_drawing_template } else { &prefs.part_drawing_template }
+}
+
 pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: &Prefs, mut params: Value) -> Value {
     let Some(given) = params.as_object_mut() else { return params };
     if !given.contains_key("template") {
-        let chosen = if template::is_assembly(doc) { &p.assembly_drawing_template } else { &p.part_drawing_template };
-        given.insert("template".into(), json!(chosen));
+        given.insert("template".into(), json!(new_drawing_template(doc, p)));
         given.entry("projection").or_insert_with(|| json!(p.default_projection));
         let font = p.ui_font.trim();
         if solidcraft_engine::sketch::check_family(font).is_ok() {
