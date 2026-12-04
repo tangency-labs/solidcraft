@@ -9,7 +9,7 @@ Use the current rendering path only on **distinct opaque dielectric bodies witho
 - [Poly Haven Oak Veneer 01](https://polyhaven.com/a/oak_veneer_01), Jenelle van Heerden. The source identifies a 1.8 m wide tile and offers diffuse, OpenGL normal and roughness separately. [Poly Haven's license](https://polyhaven.com/license) states CC0. The oak roughness JPEG has an sRGB ICC metadata tag even though it is selected as a scalar roughness asset. The preparation plan must explicitly approve removing that tag from the grayscale codes, without changing their values; the receipt records this.
 - [ambientCG Tree End 003](https://ambientcg.com/view?id=TreeEnd003) is labeled **Approximation** by the source. It is an independent end-grain proxy, not a confirmed cross-section of the Oak Veneer specimen and not verified walnut. [ambientCG's license](https://docs.ambientcg.com/license/) states CC0. The asset includes an opacity map. Use only a hash-pinned, fully opaque crop for this prototype. The 1K JPG validation sample used original pixel bounds [230, 230, 794, 794), where every opacity value was 255. Referenced CAD demo scale on this crop was a deliberately chosen 22 mm coupon repeat; it is **not** known source scale.
 
-Source maps, images of those assets, and the CAD benchmark are not bundled. The preparer preserves source pages and hashes in a local receipt but a manifest's license declaration is not a license certification. For coherent closeups of a single species, prefer paired photographs or scans of both cuts from the same board. Test at grazing light, at macro distance and as a whole product; match board scale, surface finish, lighting and exposure.
+The original source maps and authored CAD are not bundled. The gallery includes a new Penumbra render derived from the licensed oak maps. The preparer preserves source pages and hashes in a local receipt but a manifest's license declaration is not a license certification. For coherent closeups of a single species, prefer paired photographs or scans of both cuts from the same board. Test at grazing light, at macro distance and as a whole product; match board scale, surface finish, lighting and exposure.
 
 ## Prepare and import
 
@@ -39,3 +39,10 @@ Use new paths and the actual setup name when following these commands. The tool 
 ## Validation to date
 
 Eight CPU contract tests passed. The two official reference packs above were exercised with local downloads. Six uniquely pinned prepared textures imported into one normal SolidCraft design. Moving the original prepared directory out of the way and reopening reproduced both saved bindings; all six embedded resource blobs matched their prepared SHA-256 values. This proves content-addressed asset preparation and CAD persistence, not native Penumbra render quality or the realism of a material library yet.
+
+
+## Native photographed oak fixture
+
+A distinct 1100 × 700 × 18 mm board was rendered through the saved-setup path on Radeon and software Vulkan, using the official 1800 mm texture repeat. The first 512 px triplet exceeded the bounded 16 MiB atlas by 2688 bytes and was correctly refused. The explicit 480 px preparation preserves the scale and all three roles: color is averaged in linear and re-encoded in sRGB, normal vectors are averaged and renormalized, and roughness is averaged as scalar data. Run `tools/penumbra/fit_wood_atlas.py PREPARED_IMPORT.json NEW_DIRECTORY --size 480` on an existing prepared import if it needs the same treatment. The tool verifies its original SHA pins and leaves the input files and frame unchanged.
+
+The [native oak render](gallery/scanned-oak-veneer.jpg) and [fixture receipt](../../tools/penumbra/evidence/saved-workspace-native.json) demonstrate real photo-based veneer inputs, not a fully qualified matched oak end cut or measured coating library.

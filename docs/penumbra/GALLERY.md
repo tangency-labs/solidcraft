@@ -28,6 +28,7 @@ The cards are made from archived actual renderer outputs or explicitly labeled e
 | ![FDM printed layers with an unmapped reference](gallery/fdm-native-scale.jpg) | Native Radeon: 0.20 mm along two orthogonal directions and 0.40 mm along one direction, all sourced from embedded CAD maps. |
 | ![Measured native polymer finish lobes](gallery/polymer-finish-lobes.jpg) | Original Radeon swatches and measured EXR curves for matte/satin plastic, rubber, and bare/clearcoated paint. |
 | ![Five material finishes in one assembly](gallery/five-finish-library.jpg) | The same portable CAD assembly contains polymer, print layers, rubber, coated paint and directional wood, with native macro crops. |
+| ![Native render of scanned oak veneer at physical scale](gallery/scanned-oak-veneer.jpg) | Real CC0 oak veneer asset with three embedded maps on a 1.1 m CAD board. Not a matched side/end photograph. |
 
 ## Lights, color, optics and motion
 

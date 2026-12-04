@@ -1,5 +1,5 @@
 {
-  "cards": 24,
+  "cards": 25,
   "items": [
     {
       "file": "first-wavefront-prototypes.jpg",
@@ -136,6 +136,14 @@
         850
       ],
       "sha256": "2444fba711b06c860368806c458cf2237f39e3fd0f72beb8daebf4e660deb356"
+    },
+    {
+      "file": "scanned-oak-veneer.jpg",
+      "dimensions": [
+        796,
+        569
+      ],
+      "sha256": "10bd2965d484384fa00c63daaf2914ce34c7a8cce32082d4fb959fa58605fb9d"
     },
     {
       "file": "directional-glass-shadows.jpg",
