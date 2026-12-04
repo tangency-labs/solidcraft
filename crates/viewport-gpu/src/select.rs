@@ -459,16 +459,26 @@ mod tests {
         assert!(offered_on(Backend::Vulkan, both) && offered_on(Backend::Dx12, both) && !offered_on(Backend::Metal, both));
         // What the path tracer may use is always among the native backends, so it never lists anew.
         assert!(native_backends().contains(path_backends()));
+        let same = |a: &[wgpu::AdapterInfo], b: &[wgpu::AdapterInfo]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a.backend, &a.name, a.vendor, a.device) == (b.backend, &b.name, b.vendor, b.device))
+        };
         let native: Vec<_> = native_adapters().iter().map(|a| a.get_info()).collect();
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-        desc.backends = path_backends();
-        let path: Vec<_> = list_adapters(desc, path_backends()).iter().map(|a| a.get_info()).collect();
+        let path_desc = || {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+            desc.backends = path_backends();
+            desc
+        };
+        let path: Vec<_> = list_adapters(path_desc(), path_backends()).iter().map(|a| a.get_info()).collect();
         let expected: Vec<_> = native.into_iter().filter(|i| offered_on(i.backend, path_backends())).collect();
-        assert_eq!(path.len(), expected.len());
-        assert!(
-            path.iter().zip(&expected).all(|(a, b)| (a.backend, &a.name, a.device) == (b.backend, &b.name, b.device)),
-            "{path:?} vs {expected:?}"
-        );
+        assert!(same(&path, &expected), "{path:?} vs {expected:?}");
+        // The same adapters in the same order as a listing of those backends alone, on an instance
+        // of its own, which is what the path tracer listed before. Only where wgpu names no object
+        // (the `ci` profile): with the names, a second listing is the crash this avoids.
+        if !path_desc().flags.contains(wgpu::InstanceFlags::DEBUG) {
+            let alone = pollster::block_on(start_instance(path_desc()).enumerate_adapters(path_backends()));
+            let alone: Vec<_> = alone.iter().map(|a| a.get_info()).collect();
+            assert!(same(&alone, &expected), "{alone:?} vs {expected:?}");
+        }
     }
 
     #[test]
