@@ -323,8 +323,7 @@ impl LocaleNames for Locale {
         if solidcraft_engine::doc::profile_fallback_parts(text).is_some() {
             let mut out = String::new();
             let mut rest = text;
-            loop {
-                let Some(note) = solidcraft_engine::doc::profile_fallback_parts(rest) else { break };
+            while let Some(note) = solidcraft_engine::doc::profile_fallback_parts(rest) {
                 let sketch = self.given_name(note.sketch);
                 let sketch = if self.catalog().id.starts_with("en") { note.sketch } else { sketch.as_str() };
                 let (curves, sides) = (note.curves, profile_fallback_sides(self, note.sides));
