@@ -300,7 +300,7 @@ fn world_body(s: &Session, name: &str, path: Option<&[u64]>) -> Option<WorldBody
         if doc.world_body_name(&state, &b.name, component, &first) == name
             && let Some(placement) = doc.path_transform(component, &first)
         {
-            let frame = doc.model_body_offset(b).map(|o| solidcraft_doc::mat_mul(&placement, o)).unwrap_or(placement);
+            let frame = doc.placed_body_frame(b, &placement);
             return Some(WorldBody { own: b.definition_name().to_string(), component, path: first, frame });
         }
     }
@@ -308,7 +308,7 @@ fn world_body(s: &Session, name: &str, path: Option<&[u64]>) -> Option<WorldBody
         && let Some((component, placement)) = doc.path_placement(target_path)
         && let Some(b) = state.bodies.iter().filter(|b| doc.model_body_component(b) == component).find(|b| b.definition_name() == name)
     {
-        let frame = doc.model_body_offset(b).map(|o| solidcraft_doc::mat_mul(&placement, o)).unwrap_or(placement);
+        let frame = doc.placed_body_frame(b, &placement);
         return Some(WorldBody { own: b.definition_name().to_string(), component, path: target_path.to_vec(), frame });
     }
     doc.body_frames_with_source(&state)

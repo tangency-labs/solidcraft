@@ -11602,18 +11602,30 @@ fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated
 
     // 2. Project an edge of Base (at a non-identity placement in another component): must move
     // Base into the sketch's frame without moving the 10 unrelated placed components.
+    // Perturb the seeded endpoints before evaluating so the assertion proves `eval_sketch`
+    // actively refreshed the edge from Base's placed frame rather than keeping stale geometry.
     let edge_src = LinkSource::Edge { body: "Base".into(), at: Vec3::new(30.0, 20.0, 10.0) };
     let edge_res = crate::project::resolve(&doc, &BTreeMap::new(), &world, &picked, LinkKind::Project, &edge_src).unwrap();
     let edge_link = doc.sketch_mut(sk_id).unwrap().add_link(LinkKind::Project, edge_src, &edge_res.geom).unwrap();
+    let sk_mut = doc.sketch_mut(sk_id).unwrap();
+    for idx in sk_mut.link_points(&edge_link) {
+        if let Some(pt) = sk_mut.points.get_mut(idx) {
+            pt.pos = Vec2::new(-999.0, -999.0);
+        }
+    }
 
     let second = counted(|| model.evaluate(&doc));
-    assert!(model.result(sk_id).unwrap().error.is_none(), "{:?}", model.result(sk_id).unwrap().error);
+    let res = model.result(sk_id).unwrap();
+    assert!(res.error.is_none(), "{:?}", res.error);
+    assert!(res.warning.is_none(), "projected edge must refresh without warning: {:?}", res.warning);
+    assert!(res.lost_projections.is_none(), "projected edge must not be lost: {:?}", res.lost_projections);
     assert_eq!(second.kept_before_scanned, 0, "projecting an edge must not scan every historical state: {second:?}");
     assert!(second.moved <= 2, "projecting an edge of Base must not move the 10 unrelated placed components: {second:?}");
     // Verify the projected edge lands at Base's placed world coordinates (x in [10, 50], y = 20),
-    // not Base's unplaced local coordinates (x in [0, 40], y = 0).
+    // not Base's unplaced local coordinates (x in [0, 40], y = 0) or the perturbed seed (-999, -999).
     let solved = model.state();
     let sk = solved.sketch(sk_id).unwrap();
+    assert!(sk.sketch.links.iter().all(|l| !l.lost), "projected links must not be marked lost: {:?}", sk.sketch.links);
     let pts: Vec<Vec3> =
         sk.sketch.link_points(&edge_link).into_iter().filter_map(|idx| sk.sketch.points.get(idx)).map(|pt| sk.plane.to_world(pt.pos)).collect();
     assert_eq!(pts.len(), 2, "projected edge must produce 2 endpoints: {pts:?}");

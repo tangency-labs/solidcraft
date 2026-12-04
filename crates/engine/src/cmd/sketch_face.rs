@@ -206,7 +206,7 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
                 && bb.min.is_finite()
                 && bb.max.is_finite()
             {
-                let grow = tolerance + body.body.ray_tolerance().max(0.0) * 2.0;
+                let grow = tolerance + body.body.ray_tolerance().max(0.0);
                 if !bb.inflated(grow).contains(local_point) {
                     continue;
                 }

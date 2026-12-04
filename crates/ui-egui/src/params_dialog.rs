@@ -1716,9 +1716,10 @@ pub(crate) fn request_completions(ctx: &egui::Context) {
 }
 
 /// Populate the completion cache before dialogs and inline editors run when a focused text box
-/// receives identifier-editing input (`Text`, `Paste`, `Ctrl+Space`, `ArrowDown`, `Backspace`,
-/// `Delete`), so a cold cache still opens its popup on that very frame and never misses a
-/// next-frame `Tab` or `Enter` completion (#24011).
+/// receives identifier-editing or caret-moving keyboard input (`Text`, `Paste`, `Ctrl+Space`,
+/// `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `Backspace`, `Delete`), so a cold cache
+/// still opens its popup on that very frame and never misses a next-frame `Tab` or `Enter`
+/// completion (#24011).
 pub(crate) fn publish_if_typing(app: &mut SolveApp, ctx: &egui::Context) {
     if ctx.memory(|m| m.focused().is_none()) {
         return;
@@ -1729,7 +1730,18 @@ pub(crate) fn publish_if_typing(app: &mut SolveApp, ctx: &egui::Context) {
                 egui::Event::Text(t) => t.chars().any(|c| c.is_alphabetic() || c == '_'),
                 egui::Event::Paste(_) => true,
                 egui::Event::Key { key: egui::Key::Space, pressed: true, modifiers, .. } if modifiers.ctrl => true,
-                egui::Event::Key { key: egui::Key::ArrowDown | egui::Key::Backspace | egui::Key::Delete, pressed: true, .. } => true,
+                egui::Event::Key {
+                    key:
+                        egui::Key::ArrowDown
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::Home
+                        | egui::Key::End
+                        | egui::Key::Backspace
+                        | egui::Key::Delete,
+                    pressed: true,
+                    ..
+                } => true,
                 _ => false,
             })
         });
@@ -4477,8 +4489,35 @@ mod tests {
         h.frames(3);
         assert_eq!(publish_count::take(), 0, "focusing a default numeric+unit Radius box (`2 mm`) must not rebuild parameter completions");
 
-        // Typing a prefix into a cold-cache Radius box and pressing Tab on the very next frame
-        // must still complete `wall` (no dropped first completion on cold cache, #24011).
+        // Moving the caret inside an existing expression (`2 mm|` -> Left exposes `m`) on a cold
+        // cache must also populate completions before dialogs run so next-frame Tab accepts.
+        h.step(&json!({"key": "End"})).unwrap();
+        h.ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        let _ = publish_count::take();
+        h.step(&json!({"key": "ArrowLeft"})).unwrap();
+        assert_eq!(publish_count::take(), 1, "caret movement inside a focused expression builds completions on a cold cache");
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(1);
+        let after_caret = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+            crate::dialogs::Kind::Fillet { radius, .. } => Some(radius.clone()),
+            _ => None,
+        });
+        assert!(
+            after_caret.as_deref().is_some_and(|s| s != "2 mm"),
+            "next-frame Tab after ArrowLeft on a cold cache must accept a completion, got {after_caret:?}"
+        );
+
+        // Reset the cache and verify typing a prefix into a cold-cache Radius box and pressing Tab
+        // on the very next frame completes `wall` (no dropped first completion on cold cache, #24011).
+        h.ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        if let Some(d) = h.app.dialog.as_mut() {
+            if let crate::dialogs::Kind::Fillet { radius, .. } = &mut d.kind {
+                radius.clear();
+            }
+            d.restore_value_focus = true;
+        }
+        h.frames(2);
+        let _ = publish_count::take();
         h.step(&json!({"text": "wa"})).unwrap();
         assert_eq!(publish_count::take(), 1, "typing an identifier builds completions once");
         assert!(suggestions(&h.ctx, "wa").iter().any(|s| s.text == "wall"));

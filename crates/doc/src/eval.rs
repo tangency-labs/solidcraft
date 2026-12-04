@@ -7583,6 +7583,18 @@ impl Model {
         let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
         let mut kept_before: Option<std::collections::HashSet<usize>> = None;
         let mut built_this_pass: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        fn record_built_this_pass(before: &ModelState, after: &ModelState, built: &mut std::collections::HashSet<usize>) {
+            for (idx, b) in after.bodies.iter().enumerate() {
+                if before.bodies.get(idx).is_some_and(|prev| prev.body.solid_id() == b.body.solid_id()) {
+                    continue;
+                }
+                let mut cur = Some(&b.body);
+                while let Some(body) = cur {
+                    built.insert(body.solid_id());
+                    cur = body.rounds().map(|(earlier, _)| earlier);
+                }
+            }
+        }
         self.context = base_ctx;
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
@@ -7917,16 +7929,17 @@ impl Model {
                     }
                     restored += 1;
                     component_keys.insert(f.id, key.reached);
-                    let before_rolled = stepper.is_some().then(|| state.clone());
+                    let before_rolled = state.clone();
                     if r.error.is_none() {
                         state = r.state.clone();
+                        record_built_this_pass(&before_rolled, &state, &mut built_this_pass);
                     }
                     reuse &= r.error.is_some() == unkept_error;
                     let ok = r.error.is_none();
                     let warning = if ok { with_retained_notes(doc, r.warning.clone(), f, &state) } else { r.warning.clone() };
                     out.push(FeatureResult { state: state.clone(), unkept: false, unkept_error: false, warning, ..r.clone() });
-                    if ok && let (Some(s), Some(before_rolled)) = (stepper.as_mut(), before_rolled.as_ref()) {
-                        s.advance(&mut resolved_joints, vals, f, before_rolled, &state);
+                    if ok && let Some(s) = stepper.as_mut() {
+                        s.advance(&mut resolved_joints, vals, f, &before_rolled, &state);
                     }
                     continue;
                 }
@@ -7943,9 +7956,10 @@ impl Model {
                         k.put(key.whole, &c);
                     }
                     restored += 1;
-                    let before_cache = stepper.is_some().then(|| state.clone());
+                    let before_cache = state.clone();
                     if c.error.is_none() {
                         state = c.state.clone();
+                        record_built_this_pass(&before_cache, &state, &mut built_this_pass);
                     }
                     // A kept result after an unexpected failure (or unexpected recovery) would not
                     // be this evaluation's; a feature saved as errored leaves `state` unchanged (#18815).
@@ -7980,8 +7994,8 @@ impl Model {
                         unkept_error: false,
                         state: state.clone(),
                     });
-                    if ok && let (Some(s), Some(before_cache)) = (stepper.as_mut(), before_cache.as_ref()) {
-                        s.advance(&mut resolved_joints, vals, f, before_cache, &state);
+                    if ok && let Some(s) = stepper.as_mut() {
+                        s.advance(&mut resolved_joints, vals, f, &before_cache, &state);
                     }
                     continue;
                 }
@@ -8325,16 +8339,7 @@ impl Model {
                         }
                         // Record bodies introduced or changed by this feature so a later feature
                         // in the same pass knows whether any superseded body was built here.
-                        for (idx, b) in state.bodies.iter().enumerate() {
-                            if before.bodies.get(idx).is_some_and(|prev| prev.body.solid_id() == b.body.solid_id()) {
-                                continue;
-                            }
-                            let mut cur = Some(&b.body);
-                            while let Some(body) = cur {
-                                built_this_pass.insert(body.solid_id());
-                                cur = body.rounds().map(|(earlier, _)| earlier);
-                            }
-                        }
+                        record_built_this_pass(&before, &state, &mut built_this_pass);
                         // A window opening the design can show what is built so far.
                         watched.offer_with(i + 1, || {
                             if let Some(s) = stepper.as_mut() {
