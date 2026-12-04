@@ -3672,7 +3672,8 @@ mod wr664_near_knot_trims {
                 let a = curve.evaluate_point(&k, pair[0]).unwrap();
                 let b = curve.evaluate_point(&k, pair[1]).unwrap();
                 let chord = a.distance(b);
-                if chord < zone {
+                // Written to accept, so a NaN chord or zone is recorded as short.
+                if !(chord.is_finite() && zone.is_finite() && chord >= zone) {
                     short.push((e, pair[0], pair[1], chord));
                 }
             }
