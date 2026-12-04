@@ -3787,6 +3787,23 @@ fn fillet_turn_defaults_to_mitre_round_trips_and_refuses_unknown_turns() {
     assert!(e.contains("unknown variant `round`") && e.contains("mitre") && e.contains("swept"), "{e}");
 }
 
+/// A fillet saved with `fit: keep_edge`, which an earlier release wrote, reads as the default exact
+/// fit (the exact round builds the same edge-contact round) and saves back without `fit`
+/// (`format/pending/fillet-keep-edge-reads-exact.rs`); the other fits keep their names.
+#[test]
+fn fillet_fit_keep_edge_reads_as_exact_and_saves_without_fit() {
+    let saved = serde_json::json!({"type": "fillet", "edges": [[20.0, 0.0, 10.0]], "radius": "1", "fit": "keep_edge"});
+    let kind: FeatureKind = serde_json::from_value(saved).unwrap();
+    let FeatureKind::Fillet { fit, .. } = &kind else { panic!("{kind:?}") };
+    assert_eq!(*fit, crate::FilletFit::Exact);
+    assert!(serde_json::to_value(&kind).unwrap().get("fit").is_none(), "{kind:?}");
+    for (word, want) in [("exact", crate::FilletFit::Exact), ("reduce", crate::FilletFit::Reduce), ("taper", crate::FilletFit::Taper)] {
+        let read: crate::FilletFit = serde_json::from_value(serde_json::json!(word)).unwrap();
+        assert_eq!(read, want, "{word}");
+    }
+    assert_eq!(serde_json::to_value(crate::FilletFit::Taper).unwrap(), serde_json::json!("taper"));
+}
+
 /// A fillet saved before per-edge radii reads with none and writes no `edge_radii`; one with them
 /// keeps them through a save and an open, each an expression, and evaluates each picked edge at its
 /// own radius. A file whose radii do not match its edges, or that asks for them with another

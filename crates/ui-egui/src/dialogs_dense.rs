@@ -172,12 +172,7 @@ fn fillet_corner_tip() -> String {
 /// What `solid.fillet` does with a radius too large for the faces beside an edge (`fit`): stop
 /// and say so (the default), round every edge with the largest radius that fits, or keep the
 /// radius and narrow it only where the faces run out.
-const FILLET_FITS: [(&str, &str); 4] = [
-    ("ui.fillet_fit_exact", "exact"),
-    ("ui.fillet_fit_reduce", "reduce"),
-    ("ui.fillet_fit_taper", "taper"),
-    ("ui.fillet_fit_keep_edge", "keep_edge"),
-];
+const FILLET_FITS: [(&str, &str); 3] = [("ui.fillet_fit_exact", "exact"), ("ui.fillet_fit_reduce", "reduce"), ("ui.fillet_fit_taper", "taper")];
 
 /// How two rounds turn where they meet at a sharp corner edge (`turn`): swept round the edge
 /// where the rolling ball can pass it and mitred elsewhere (the default, `auto`, not sent), in a
@@ -288,8 +283,7 @@ fn fillet_corner_rows(
 
 /// A Constant radius fillet's "Face limits" row (`fit`), with the radius a reduced fillet used.
 fn fillet_fit_rows(app: &SolveApp, host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
-    let tip = format!("{}\n{}", tr!("ui.fillet_fit_tip"), tr!("ui.fillet_fit_keep_edge_tip"));
-    let fit = fillet_choice(host, extra, "fi_fit", "ui.fillet_fit", "fit", &FILLET_FITS, &tip);
+    let fit = fillet_choice(host, extra, "fi_fit", "ui.fillet_fit", "fit", &FILLET_FITS, tr!("ui.fillet_fit_tip"));
     if fit == 1
         && let Some((lo, hi)) = app.preview.applied
     {
