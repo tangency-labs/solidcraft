@@ -9,8 +9,10 @@ fn read_back(text: &str) -> super::ProfileFallbackText<'_> {
 
 #[test]
 fn all_five_profile_fallback_notes_read_back_with_their_parts() {
-    let cut =
-        concat!("the profile of Sketch1 bounded by `l1`, `a2` is cut by another curve now; ", "using the 3 pieces inside it (islands inside it stay holes)",);
+    let cut = concat!(
+        "the profile of Sketch1 bounded by `l1`, `a2` is cut by another curve now; ",
+        "using the 3 pieces inside it (islands inside it stay holes)",
+    );
     let read = read_back(cut);
     assert_eq!(read.kind, ProfileFallbackKind::CutByCurve);
     assert_eq!((read.before, read.after), ("", ""));

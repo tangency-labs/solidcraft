@@ -926,7 +926,11 @@ mod tests {
                 "no profile of Sketch6 is bounded by exactly `l3`, `l9`, `a1`, `l6`, `a2`, `l7` any more ",
                 "(`a1`, `a2` no longer on it, `l4` new); using the profile that shares 4 of its 6 curves",
             ),
-            concat!("no profile of Quarter is bounded by exactly `s1`, `s2` any more ", "(`s2` no longer on it, a hairline piece the profile search now leaves out); ", "using the profile with the rest of its curves",),
+            concat!(
+                "no profile of Quarter is bounded by exactly `s1`, `s2` any more ",
+                "(`s2` no longer on it, a hairline piece the profile search now leaves out); ",
+                "using the profile with the rest of its curves",
+            ),
             concat!(
                 "the profile of Bowl that lies inside `l1`, outside `a2` is cut by another curve now; ",
                 "using the 7 pieces inside it (islands inside it stay holes)",
@@ -943,7 +947,16 @@ mod tests {
                         assert!(translated.contains(&format!("`{id}`")), "{language}: {translated}");
                     }
                 }
-                assert!(translated.contains(if message.contains("no profile of Quarter") { '2' } else if message.contains('6') { '6' } else { '3' }), "{language}: {translated}");
+                assert!(
+                    translated.contains(if message.contains("no profile of Quarter") {
+                        '2'
+                    } else if message.contains('6') {
+                        '6'
+                    } else {
+                        '3'
+                    }),
+                    "{language}: {translated}"
+                );
             }
         }
     }
