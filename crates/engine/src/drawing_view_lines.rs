@@ -1242,10 +1242,14 @@ mod tests {
         });
         let (group, owners) = paper_lines(&lines, 7, LineGroup::DEFAULT);
         assert_eq!(owners, [Some(2), Some(0), Some(0), Some(0), Some(0), Some(1), Some(0)]);
-        let phases: Vec<Option<f64>> = group.items.iter().map(|item| match item {
-            Item::Stroke { pattern, .. } => pattern.as_ref().map(|pattern| pattern.phase_mm),
-            _ => panic!("only strokes"),
-        }).collect();
+        let phases: Vec<Option<f64>> = group
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Stroke { pattern, .. } => pattern.as_ref().map(|pattern| pattern.phase_mm),
+                _ => panic!("only strokes"),
+            })
+            .collect();
         assert_eq!(phases, [Some(0.0), Some(0.0), Some(1.0), Some(0.0), Some(0.0), Some(0.0), None]);
     }
 
@@ -1260,16 +1264,16 @@ mod tests {
         let (svg, _) = paper_svg(&prepared, &NoPictures, 300.0).unwrap();
         let mut png = Vec::new();
         paper_png(&prepared, PngOptions { dpi: 254.0, colour: PngColour::Grey }, &NoPictures, &mut png).unwrap();
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
-        let evidence = target.join("hidden-dash-review");
-        std::fs::create_dir_all(&evidence).unwrap();
-        std::fs::write(evidence.join("segmented-hidden-edge.svg"), &svg).unwrap();
-        std::fs::write(evidence.join("segmented-hidden-edge.png"), &png).unwrap();
+        if let Some(dir) = std::env::var_os("SOLIDCRAFT_DRAWING_REVIEW_DIR") {
+            let evidence = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::write(evidence.join("segmented-hidden-edge.svg"), &svg).unwrap();
+            std::fs::write(evidence.join("segmented-hidden-edge.png"), &png).unwrap();
+        }
         let svg = String::from_utf8(svg).unwrap();
         assert!(svg.contains("stroke-dasharray=\"2.75 1\""));
         let pixels = image::load_from_memory(&png).unwrap().to_luma8();
         assert!(pixels.get_pixel(30, 50).0[0] < 32, "3 mm lies inside the first dash");
-        assert!(pixels.get_pixel(53, 50).0[0] > 240, "5.375 mm lies inside the first gap");
+        assert!(pixels.get_pixel(53, 50).0[0] > 240, "the pixel at x = 5.3 mm lies inside the first gap");
     }
 }
