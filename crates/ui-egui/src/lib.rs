@@ -265,6 +265,7 @@ pub(crate) mod frame_watch;
 #[cfg(test)]
 mod history_off_thread_tests;
 mod move_preview;
+pub use file_load::running_summary as file_load_running_summary;
 pub use file_picker::{FilePickerFuture, FilesPickerFuture};
 #[cfg(test)]
 mod blend_arrow_tests;
@@ -5935,6 +5936,75 @@ impl SolveApp {
         view_window_drag::paint_hover_outline(self, ui);
     }
 
+    fn control_waits(&self) -> bool {
+        // A file loading (also when the person can go on working: an agent's open and the edit
+        // after it go in that order), a ready file result waiting to land on the active tab, a
+        // save being written, an agent's design change computing, or the agent cursor acting one
+        // out: commands that change the design wait their turn (the window, inspection and
+        // screenshots still answer, #1989). `engine.script` runs directly, past `SolveApp::run`'s
+        // guard, so without the save here it changed the design the save was taken up for (#6003).
+        self.file_load.holds_tab(self.docs.current_tab(), self.session.path.as_deref())
+            || self.file_picker.is_some()
+            || self.saving.is_some()
+            || self.control_job.is_some()
+            || self.chat_jobs.job.is_some()
+            || self.agent.busy()
+    }
+
+    fn control_shot_waits(&self) -> bool {
+        open_meshing::active(self)
+            && (self.control_held.front().is_some_and(|r| r.method == "ui.screenshot")
+                || self.chat_jobs.held.front().is_some_and(|r| r.method == "ui.screenshot"))
+    }
+
+    fn request_must_hold(&self, req: &ControlRequest, waits: bool, shot_waits: bool) -> bool {
+        shot_waits
+            || (!control_job::is_read_only_request(req) && waits && control_job::changes_the_design(&req.method))
+            || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
+            || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
+            // A screenshot shows the whole design: it waits until an opened one is meshed.
+            || (open_meshing::active(self) && req.method == "ui.screenshot")
+    }
+
+    fn dispatch_control_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
+        if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
+            return;
+        }
+        // A Plugins-menu run is for the design its dialog was opened on (`plugin_menu`).
+        if target == control_job::JobTarget::App
+            && let Err(error) = plugin_menu::check_dispatch(self, &req)
+        {
+            let _ = req.reply.send(json!({"ok":false,"error":error}));
+            return;
+        }
+        if let Err(error) = plugins::normalize_request(&self.session, &req.method, &mut req.params) {
+            let _ = req.reply.send(json!({"ok":false,"error":error}));
+            return;
+        }
+        // Its client cancelled it while it waited (`control.cancel`): it does not run.
+        if !req.ticket.take() {
+            let _ = req.reply.send(control_job::cancelled_reply(&req.method));
+            return;
+        }
+        req.started.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Opening or importing a file: answered when the file is in, without freezing the window.
+        let Some(req) = file_load::control(self, req) else {
+            ctx.request_repaint();
+            return;
+        };
+        if agent_cursor::intercept(self, &req) {
+            ctx.request_repaint();
+            return;
+        }
+        // A slow design change or export: computed off the window thread (#1989).
+        let Some(req) = self.offload_control_into(ctx, req, target) else {
+            ctx.request_repaint();
+            return;
+        };
+        self.run_control(ctx, req);
+        control::post_request_open_close(self);
+    }
+
     fn drain_control(&mut self, ctx: &egui::Context) {
         /// Requests run on this thread, so a flood would starve rendering. The rest stay
         /// queued for the next frame.
@@ -5953,36 +6023,16 @@ impl SolveApp {
         }
         let rx = self.control_rx.take();
         for _ in 0..PER_FRAME {
-            // A file loading (also when the person can go on working: an agent's open and the
-            // edit after it go in that order), a save being written, an agent's design change
-            // computing, or the agent cursor acting one out: commands that change the design wait their turn (the
-            // window, inspection and screenshots still answer, #1989). `engine.script` runs
-            // directly, past `SolveApp::run`'s guard, so without the save here it changed the
-            // design the save was taken up for (#6003).
-            let waits = self.file_load.busy()
-                || self.file_picker.is_some()
-                || self.saving.is_some()
-                || self.control_job.is_some()
-                || self.chat_jobs.job.is_some()
-                || self.agent.busy();
-            // A screenshot waiting for an opened design to be meshed holds what came after it.
-            let shot_waits = open_meshing::active(self) && self.control_held.front().is_some_and(|r| r.method == "ui.screenshot");
-            // Held requests go first, in order, once nothing makes them wait.
-            let held = if waits || shot_waits { None } else { self.control_held.pop_front() };
-            let Some(mut req) = held.or_else(|| rx.as_ref().and_then(|rx| rx.try_recv().ok())) else { break };
+            let Some(req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
             if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
             }
-            // A Plugins-menu run is for the design its dialog was opened on (`plugin_menu`).
-            if let Err(error) = plugin_menu::check_dispatch(self, &req) {
-                let _ = req.reply.send(json!({"ok":false,"error":error}));
-                continue;
-            }
-            if let Err(error) = plugins::normalize_request(&self.session, &req.method, &mut req.params) {
-                let _ = req.reply.send(json!({"ok":false,"error":error}));
-                continue;
-            }
-            if shot_waits {
+            let waits = self.control_waits();
+            let shot_waits = self.control_shot_waits();
+            let older_held_waits = (!self.control_held.is_empty() || !self.chat_jobs.held.is_empty())
+                && control_job::changes_the_design(&req.method)
+                && !control_job::is_read_only_request(&req);
+            if older_held_waits || self.request_must_hold(&req, waits, shot_waits) {
                 if self.control_held.len() < MAX_HELD {
                     self.control_held.push_back(req);
                 } else {
@@ -5990,95 +6040,45 @@ impl SolveApp {
                 }
                 continue;
             }
-            if (waits && control_job::changes_the_design(&req.method) && !control_job::lists_designs(&req))
-                || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
-                || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
-                // A screenshot shows the whole design: it waits until an opened one is meshed.
-                || (open_meshing::active(self) && req.method == "ui.screenshot")
-            {
-                if self.control_held.len() < MAX_HELD {
-                    self.control_held.push_back(req);
-                } else {
-                    let _ = req.reply.send(json!({"ok": false, "error": "a file operation is in progress"}));
-                }
-                continue;
-            }
-            // Its client cancelled it while it waited (`control.cancel`): it does not run.
-            if !req.ticket.take() {
-                let _ = req.reply.send(control_job::cancelled_reply(&req.method));
-                continue;
-            }
-            req.started.store(true, std::sync::atomic::Ordering::Relaxed);
-            // Opening or importing a file: answered when the file is in, without freezing the window.
-            let Some(req) = file_load::control(self, req) else {
-                ctx.request_repaint();
-                continue;
-            };
-            if agent_cursor::intercept(self, &req) {
-                ctx.request_repaint();
-                continue;
-            }
-            // A slow design change or export: computed off the window thread (#1989).
-            let Some(req) = self.offload_control(ctx, req) else {
-                ctx.request_repaint();
-                continue;
-            };
-            self.run_control(ctx, req);
-            control::post_request_open_close(self);
+            self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
         }
         self.control_rx = rx;
-        // Foreground per-tab Assistant requests: run through the full foreground path while
-        // storing their off-thread jobs in `self.chat_jobs` so switching tabs moves them with
-        // their own design tab.
+        // Drain held external MCP requests (`control_held`) and foreground per-tab Assistant
+        // requests (`chat_jobs.held`) fairly in FIFO `serial` order while nothing holds them.
         for _ in 0..PER_FRAME {
+            while self.control_held.front().is_some_and(|r| control::chat_turn_cancelled(r.chat_turn.as_deref())) {
+                if let Some(req) = self.control_held.pop_front() {
+                    req.refuse_cancelled_chat();
+                }
+            }
             while self.chat_jobs.held.front().is_some_and(|r| control::chat_turn_cancelled(r.chat_turn.as_deref())) {
                 if let Some(req) = self.chat_jobs.held.pop_front() {
                     req.refuse_cancelled_chat();
                 }
             }
-            let waits = self.file_load.busy()
-                || self.file_picker.is_some()
-                || self.saving.is_some()
-                || self.control_job.is_some()
-                || self.chat_jobs.job.is_some()
-                || self.agent.busy();
-            let shot_waits = open_meshing::active(self) && self.chat_jobs.held.front().is_some_and(|r| r.method == "ui.screenshot");
-            if waits || shot_waits {
-                break;
-            }
-            let Some(mut req) = self.chat_jobs.held.pop_front() else { break };
-            if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
-                continue;
-            }
-            if let Err(error) = plugins::normalize_request(&self.session, &req.method, &mut req.params) {
-                let _ = req.reply.send(json!({"ok":false,"error":error}));
-                continue;
-            }
-            if (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
-                || (open_meshing::active(self) && req.method == "ui.screenshot")
-            {
-                self.chat_jobs.held.push_front(req);
-                break;
-            }
-            if !req.ticket.take() {
-                let _ = req.reply.send(control_job::cancelled_reply(&req.method));
-                continue;
-            }
-            req.started.store(true, std::sync::atomic::Ordering::Relaxed);
-            let Some(req) = file_load::control(self, req) else {
-                ctx.request_repaint();
-                continue;
+            let waits = self.control_waits();
+            let shot_waits = self.control_shot_waits();
+            let control_ready = self.control_held.front().filter(|req| !self.request_must_hold(req, waits, shot_waits)).map(|r| r.serial);
+            let chat_ready = self.chat_jobs.held.front().filter(|req| !self.request_must_hold(req, waits, shot_waits)).map(|r| r.serial);
+            let next = match (control_ready, chat_ready) {
+                (Some(a), Some(b)) => Some(if a <= b { control_job::JobTarget::App } else { control_job::JobTarget::Chat }),
+                (Some(_), None) => Some(control_job::JobTarget::App),
+                (None, Some(_)) => Some(control_job::JobTarget::Chat),
+                (None, None) => None,
             };
-            if agent_cursor::intercept(self, &req) {
-                ctx.request_repaint();
-                continue;
+            match next {
+                Some(control_job::JobTarget::App) => {
+                    if let Some(req) = self.control_held.pop_front() {
+                        self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
+                    }
+                }
+                Some(control_job::JobTarget::Chat) => {
+                    if let Some(req) = self.chat_jobs.held.pop_front() {
+                        self.dispatch_control_request(ctx, req, control_job::JobTarget::Chat);
+                    }
+                }
+                None => break,
             }
-            let Some(req) = self.offload_control_into(ctx, req, control_job::JobTarget::Chat) else {
-                ctx.request_repaint();
-                continue;
-            };
-            self.run_control(ctx, req);
-            control::post_request_open_close(self);
         }
         self.drain_background_chat_jobs(ctx);
     }
