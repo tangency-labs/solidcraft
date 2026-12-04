@@ -84,6 +84,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|error| {
             plugin::PluginFailure {
                 requested_limits: package.requested_limits.clone(),
+                fixed_budget: false,
                 plugin: package.manifest.name.clone(),
                 file: None,
                 exporting: false,
@@ -300,6 +301,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 view: None,
                 param_warnings: vec![],
                 messages: vec![],
+                usage: None,
             })
             .map_err(|e| bad("plugin.run", e.to_string()));
         }
