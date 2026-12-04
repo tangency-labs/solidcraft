@@ -647,6 +647,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("hover_edge", "hover highlight"),
     ("hover_edge_halo", "hover highlight"),
     ("hover_edge_lit", "hover highlight"),
+    ("hover_feature_edge", "hover highlight"),
     ("sel_profile", "selection highlight"),
     ("sel_profile_edge", "selection highlight"),
     ("hover_profile", "hover highlight"),
