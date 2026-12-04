@@ -503,7 +503,8 @@ impl Workload {
             Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact(_) | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor => 24,
             Self::CombinedOpticalPlacement => 208_000,
             Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
-            Self::LargeGeometry | Self::TiledFinal => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
+            Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
+            Self::TiledFinal => film::TILED_GEOMETRY_TRIANGLES,
             Self::LargeAtlas => ATLAS_BENCHMARK_TRIANGLES,
             Self::Combined => COMBINED_BENCHMARK_TRIANGLES,
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => EXTENDED_AUTHORED_TRIANGLES,
@@ -1770,7 +1771,10 @@ impl ImageExecutor for Executor {
         // Each buffer must fit independently even when the host lease fits.
         let binding_limit = self.gpu.geometry_binding_limit();
         if triangles * core::TRIANGLE_BYTES > binding_limit || 2 * triangles * core::NODE_BYTES > binding_limit {
-            return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra geometry buffers exceed the device binding envelope"));
+            return Err(JobError::new(ErrorCode::LimitExceeded, format!(
+                "Penumbra geometry buffers exceed the device binding envelope: triangle upper bound {} B, node upper bound {} B, binding {} B",
+                triangles * core::TRIANGLE_BYTES, 2 * triangles * core::NODE_BYTES, binding_limit
+            )));
         }
         let geometry_bytes = triangles * 164 + vertices * 48 + faces * 256;
         let pixel_scratch_bytes = pixels * 240;
