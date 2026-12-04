@@ -420,6 +420,39 @@ test('checkSlowdown: the author asks, a maintainer decides with the label', asyn
   assert.deepEqual(await pc.checkSlowdown(f), { skipped: 'bot' });
 });
 
+test('syncSlowdownLabel takes an approval off once the PR accepts no slowdown, and never adds one', async () => {
+  const pr = mk(26304, 'alice', 'Fix.');
+  const labelled = { ...pr, labels: [{ name: pc.SLOWDOWN_LABEL }] };
+  const accepting = [slowdowns(['+ladder/04-x/012-loft 3x exact fit'])];
+  const fixed = [{ filename: 'solidcore/src/loft.rs', status: 'modified' }];
+  // Still accepting: the maintainer's label stays.
+  let f = fakes(labelled, { files: accepting });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { kept: true });
+  assert.deepEqual(f.calls, []);
+  // The author fixed it instead: the label comes off, so a later line needs a new decision.
+  f = fakes(labelled, { files: fixed });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: true });
+  assert.deepEqual(f.calls, [['remove', pc.SLOWDOWN_LABEL]]);
+  // A line the PR removes is not one it accepts: the label comes off too.
+  f = fakes(labelled, { files: [slowdowns(['-areas/a 2x fixed now'])] });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: true });
+  // No label: nothing to do, and the label is never added here.
+  f = fakes(pr, { files: accepting });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { kept: false });
+  assert.deepEqual(f.calls, []);
+  // A fork PR's read-only token: a notice, not a failure.
+  f = fakes(labelled, { files: fixed });
+  f.github.rest.issues.removeLabel = async () => { const e = new Error('forbidden'); e.status = 403; throw e; };
+  const notices = [];
+  f.core.notice = (m) => notices.push(m);
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: false });
+  assert.match(notices[0], /could not be taken off/);
+  // Any other error is a real one.
+  f = fakes(labelled, { files: fixed });
+  f.github.rest.issues.removeLabel = async () => { const e = new Error('boom'); e.status = 500; throw e; };
+  await assert.rejects(pc.syncSlowdownLabel(f), /boom/);
+});
+
 test('checkTestChange passes added tests, ledgers, non-kernel PRs and bots', async () => {
   const pr = mk(50, 'alice', 'Fix.');
   const added = [

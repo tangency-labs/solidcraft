@@ -236,7 +236,10 @@ line a case, where the limit is how many times as slow the case may get (`3x`): 
 again. The line is the author's request; **a maintainer decides**, as they decide what goes into
 main: the PR checks fail a pull request that adds a line until a maintainer adds the
 `slowdown-accepted` label (the check re-runs when the label is added, and fails again if it is
-taken off). A line counts only for the change that adds it (the gate compares the list with the base's);
+taken off). When a later push fixes the slowdown instead, nobody has to unblock anything: the gate
+passes, it asks to remove the line it no longer needs, and once the pull request adds no line the
+PR checks take the label off again (best effort: a fork's token can't), so an old approval never
+stands for a line a later push adds. A line counts only for the change that adds it (the gate compares the list with the base's);
 once merged, the base has the slowdown too and the line stays as its record. A line for a case
 the change does not make slower or worse fails, as does one naming no case.
 

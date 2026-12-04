@@ -13,7 +13,8 @@
 # fails again, so an acceptance of a 3x slowdown never lets a 40x one through.
 #
 # A line is a request: a maintainer decides. The PR checks fail a pull request that adds one until a
-# maintainer adds the `slowdown-accepted` label (scripts/pr-checks/pr-checks.js, checkSlowdown).
+# maintainer adds the `slowdown-accepted` label (scripts/pr-checks/pr-checks.js, checkSlowdown);
+# once the pull request adds no line, the label is taken off again (syncSlowdownLabel).
 #
 # A line counts only for the change that adds it (CI compares the list with the base's): once it
 # is in main, the base build has the slowdown too, and the line stays as the record of why the case

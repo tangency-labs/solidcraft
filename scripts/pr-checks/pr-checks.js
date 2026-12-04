@@ -8,7 +8,9 @@
 //      line. Added tests are fine; a fix that edits the test it is judged by needs a reason.
 //   5. slowdown: a PR that adds a case to tests/kernel-cases/SLOWDOWNS_ACCEPTED (the speed and quality
 //      gate lets that case be dramatically slower or worse than on main) needs the `slowdown-accepted`
-//      label, which only a maintainer can add: the author asks, a maintainer decides (#26304).
+//      label, which only a maintainer can add: the author asks, a maintainer decides (#26304). Once
+//      the PR adds no such line (the slowdown was fixed), the label is taken off again, so an old
+//      approval never lets a later line through (best effort: a fork PR's token is read-only).
 // The parsing is pure and tested in scripts/pr-checks/pr-checks.test.js; the functions that talk to
 // GitHub take the github-script `github` client and `context`, so the tests can pass fakes.
 'use strict';
@@ -318,6 +320,31 @@ async function checkSlowdown({ github, context, core }) {
   return { added, accepted: false };
 }
 
+// The `slowdown-accepted` label holds only while the PR adds a line to SLOWDOWNS_ACCEPTED: once it
+// adds none (the author fixed the slowdown instead), it is taken off, so a line a later push adds
+// needs a maintainer's label again. Never added here: that is a maintainer's decision. Removing needs
+// write access, which a fork PR's token never has, so it is best effort, as syncDefaultLabel is.
+async function syncSlowdownLabel({ github, context, core }) {
+  const pull = context.payload.pull_request;
+  if (!hasLabel(pull, SLOWDOWN_LABEL)) return { kept: false };
+  const files = await github.paginate(github.rest.pulls.listFiles, {
+    ...context.repo, pull_number: pull.number, per_page: 100,
+  });
+  if (addedSlowdowns(files).length) return { kept: true };
+  try {
+    await github.rest.issues.removeLabel({ ...context.repo, issue_number: pull.number, name: SLOWDOWN_LABEL });
+    core.info(`This PR accepts no slowdown any more: the ${SLOWDOWN_LABEL} label is taken off.`);
+    return { removed: true };
+  } catch (e) {
+    if (e.status !== 403) throw e;
+    core.notice(
+      `This PR accepts no slowdown any more, but the ${SLOWDOWN_LABEL} label could not be taken off (read-only token): ` +
+        'a maintainer can remove it, so that it does not stand for a line a later push adds.',
+    );
+    return { removed: false };
+  }
+}
+
 async function checkDefaults({ github, context, core }) {
   const pull = context.payload.pull_request;
   if (isBot(pull.user)) return { skipped: 'bot' };
@@ -365,5 +392,5 @@ module.exports = {
   findDuplicates, checkDuplicate, checkDefaults, syncDefaultLabel,
   PICTURE_ENFORCED_FROM, hasPicture, needsPicture, checkPicture,
   isTestFile, isKernelSource, testChangeReason, changedTestLines, testEdits, checkTestChange,
-  SLOWDOWN_LABEL, SLOWDOWNS_FILE, addedSlowdowns, checkSlowdown,
+  SLOWDOWN_LABEL, SLOWDOWNS_FILE, addedSlowdowns, checkSlowdown, syncSlowdownLabel,
 };

@@ -90,6 +90,16 @@ jobs:
           script: |
             const checks = require('./scripts/pr-checks/pr-checks.js');
             await checks.syncDefaultLabel({ github, context, core });
+      # The slowdown-accepted label stands for the lines a maintainer approved: once the PR adds none
+      # (the slowdown was fixed), it comes off, so a later line needs a new decision. Best effort like
+      # the step above: a fork PR's token can't remove it, and the step says so.
+      - name: Take off a slowdown-accepted label the PR no longer needs
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const checks = require('./scripts/pr-checks/pr-checks.js');
+            core.info(JSON.stringify(await checks.syncSlowdownLabel({ github, context, core })));
       - name: Summary
         if: always()
         env:
