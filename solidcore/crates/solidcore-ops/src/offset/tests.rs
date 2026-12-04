@@ -6132,6 +6132,142 @@ mod drafts {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// #26100: a round boss hanging from a pocket's ceiling and merging into the pocket's
+    /// concave cylindrical wall drafts 1.5° together with the pocket wall regardless of where
+    /// the boss or pocket cylinder seams sit (all at exact centre distance 8: `(8, 0)` at 0°
+    /// with neither seam on the wall, `(6.4, -4.8)` at -36.87° where the open boss seam crosses
+    /// the cone-cone edge, and `(792/101, 160/101)` at +11.42° where the closed pocket seam
+    /// ends on the boss notch). The drafted volume is the closed-form block frustum less the
+    /// widening pocket frustum plus the intersection of the two circles
+    /// `R(z) = 10 + z tan(1.5°)` and `r(z) = 3 - z tan(1.5°)` at centre distance 8 integrated
+    /// over `z ∈ [5, 15]`:
+    /// `31169.364669662580 - 4899.909825388188 + 223.831247871726 = 26493.286092146118`.
+    #[test]
+    fn boss_merging_into_curved_pocket_wall_drafts_at_every_seam_azimuth() {
+        const WANT: f64 = 26_493.286_092_146_118;
+        const ANGLE: f64 = 1.5 * PI / 180.0;
+        all_fixes();
+        for (label, bx, by) in [
+            ("0 deg (neither seam on wall)", 8.0_f64, 0.0_f64),
+            (
+                "-36.87 deg (open boss seam crosses cone-cone edge)",
+                6.4_f64,
+                -4.8_f64,
+            ),
+            (
+                "+11.42 deg (pocket seam ends on boss notch)",
+                792.0 / 101.0,
+                160.0 / 101.0,
+            ),
+        ] {
+            let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+            let pocket = make_cylinder([0.0, 0.0, 0.0], 10.0, 15.0).unwrap();
+            let b = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let boss = make_cylinder([bx, by, 5.0], 3.0, 10.0).unwrap();
+            let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let mut sides = Vec::new();
+            for &(axis, at) in &[(0, 20.0), (0, -20.0), (1, 20.0), (1, -20.0)] {
+                sides.push(side(&b, &o, axis, at));
+            }
+            {
+                let k = super::Kernel::default();
+                let brep = b.lock();
+                for (i, &f) in o.faces.iter().enumerate() {
+                    let bb = super::face_bounding_box(&k, &brep, f, true).unwrap();
+                    let is_pocket = (bb.max().z - 15.0).abs() < 1e-3
+                        && bb.min().z.abs() < 1e-3
+                        && (bb.max().y > 9.0 || bb.min().y < -9.0);
+                    let is_boss = (bb.min().z - 5.0).abs() < 1e-3
+                        && (bb.max().z - 15.0).abs() < 1e-3
+                        && (bb.max().x - bb.min().x) < 7.0;
+                    if is_pocket || is_boss {
+                        sides.push(i);
+                    }
+                }
+            }
+            draft(&b, &o, &sides, [0.0; 3], Z, Z, ANGLE).unwrap();
+            let got = volume(&b);
+            assert!(rel(got, WANT) < 1e-9, "{label}: got {got}, want {WANT}");
+            assert!(b.is_manifold_solid().unwrap(), "{label}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{label}: {}", report.text);
+        }
+    }
+
+    /// (solidcore#3476, solidcore#3477) A cylinder r 10 × 20 with a blind radial hole r 2 whose
+    /// mouth passes `1e-5` from the cylinder's `+x` seam builds both an outward offset (+0.5)
+    /// and a 3° draft about `z = 0`, matching the rotationally identical body whose hole sits
+    /// a quarter turn away from the seam (on `+y`) to within `1e-9` relative volume.
+    #[test]
+    fn hole_hair_off_seam_offset_and_draft_match_quarter_turn_away() {
+        all_fixes();
+        let make_part = |quarter_turn: bool| {
+            let cyl = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+            let off = 2.0 + 1e-5;
+            let hole = make_cylinder([0.0; 3], 2.0, 8.0).unwrap();
+            let xf = if quarter_turn {
+                // Hole along +y from (-off, 6, 10): z -> +y, y -> -z, x -> +x (det +1).
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, -1.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [-off, 6.0, 10.0, 1.0],
+                ]
+            } else {
+                // Hole along +x from (6, off, 10): z -> +x, x -> -z, y -> +y (det +1).
+                [
+                    [0.0, 0.0, -1.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [6.0, off, 10.0, 1.0],
+                ]
+            };
+            hole.transform(&xf).unwrap();
+            crate::boolean::boolean(cyl, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let pick_outer = |b: &crate::Body| -> usize {
+            crate::pick::faces(b, &[[-10.0, 0.0, 10.0]], 1e-3)
+                .unwrap()
+                .unwrap()[0]
+        };
+        // Offset +0.5
+        let hair_off = make_part(false);
+        let ref_off = make_part(true);
+        let f_hair = pick_outer(&hair_off);
+        let f_ref = pick_outer(&ref_off);
+        crate::offset_faces(&hair_off, &order(&hair_off), &[f_hair], 0.5).unwrap();
+        crate::offset_faces(&ref_off, &order(&ref_off), &[f_ref], 0.5).unwrap();
+        assert!(hair_off.is_manifold_solid().unwrap());
+        assert_eq!(hair_off.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let (v_hair_off, v_ref_off) = (volume(&hair_off), volume(&ref_off));
+        assert!(
+            rel(v_hair_off, v_ref_off) < 1e-9,
+            "offset: {v_hair_off} vs {v_ref_off}"
+        );
+        // Draft 3 deg
+        let hair_dr = make_part(false);
+        let ref_dr = make_part(true);
+        let f_hair = pick_outer(&hair_dr);
+        let f_ref = pick_outer(&ref_dr);
+        let angle = 3.0 * PI / 180.0;
+        draft(&hair_dr, &order(&hair_dr), &[f_hair], [0.0; 3], Z, Z, angle).unwrap();
+        draft(&ref_dr, &order(&ref_dr), &[f_ref], [0.0; 3], Z, Z, angle).unwrap();
+        assert!(hair_dr.is_manifold_solid().unwrap());
+        assert_eq!(hair_dr.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let (v_hair_dr, v_ref_dr) = (volume(&hair_dr), volume(&ref_dr));
+        assert!(
+            rel(v_hair_dr, v_ref_dr) < 1e-9,
+            "draft: {v_hair_dr} vs {v_ref_dr}"
+        );
+    }
+
     /// A boss r 10 about (20, 20), z 10 to 20, drawn as two faces: a circle extruded as two
     /// half arcs, so its wall is split along the rulings through (10, 20) and (30, 20) and its
     /// top has a vertex on each, where the two wall faces and the top meet.
