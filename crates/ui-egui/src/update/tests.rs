@@ -614,7 +614,7 @@ fn help_menu_checks_with_automatic_checks_off_and_offers_installation() {
     assert!(h.app.preferences.update.skipped.is_empty());
     assert_eq!(h.app.preferences.update.remind_after, 0.0);
     assert!(h.widget(&format!("SolidCraft {version} is available")).is_some());
-    assert!(h.widget("Download and open").is_some(), "the macOS installation is offered immediately");
+    assert!(h.widget("Download and verify").is_some(), "the macOS download is offered immediately");
     assert!(h.app.updater.job.is_none());
 }
 
