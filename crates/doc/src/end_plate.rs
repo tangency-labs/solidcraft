@@ -604,13 +604,19 @@ pub fn holes_at(vals: &BTreeMap<String, Value>, holes: &[Hole]) -> Result<Vec<Ho
     holes.iter().map(|h| Ok(HoleAt { x: len(&h.x)?, y: len(&h.y)?, vertical: h.vertical })).collect()
 }
 
-/// The plate built in plate coordinates for each hand an end has, `[right, left]`: the left-handed
-/// one is its mirror image (x negated), so placing it with its x reversed is a rigid motion.
-fn both_hands(p: &PlateNums, holes: &[HoleAt], hands: [bool; 2]) -> Result<[Option<Body>; 2]> {
-    let right = if hands[0] { Some(plate_solid(p, holes)?) } else { None };
+/// The solid `build` makes of a plate (by default [`plate_solid`]) in plate coordinates for each
+/// hand an end has, `[right, left]`: the left-handed one is its mirror image (x negated), so
+/// placing it with its x reversed is a rigid motion.
+pub(crate) fn both_hands(
+    p: &PlateNums,
+    holes: &[HoleAt],
+    hands: [bool; 2],
+    build: impl Fn(&PlateNums, &[HoleAt]) -> Result<Body>,
+) -> Result<[Option<Body>; 2]> {
+    let right = if hands[0] { Some(build(p, holes)?) } else { None };
     let left = if hands[1] {
         let holes: Vec<HoleAt> = holes.iter().map(|h| HoleAt { x: -h.x, ..*h }).collect();
-        Some(plate_solid(&PlateNums { x0: -p.x1, x1: -p.x0, ..*p }, &holes)?)
+        Some(build(&PlateNums { x0: -p.x1, x1: -p.x0, ..*p }, &holes)?)
     } else {
         None
     };
@@ -619,7 +625,7 @@ fn both_hands(p: &PlateNums, holes: &[HoleAt], hands: [bool; 2]) -> Result<[Opti
 
 /// A copy of the plate of `fr`'s hand from `solids` ([`both_hands`]), its face against the member
 /// `z0` out along the end's outward normal.
-fn place(solids: &[Option<Body>; 2], fr: &EndFrame, z0: f64) -> Result<Body> {
+pub(crate) fn place(solids: &[Option<Body>; 2], fr: &EndFrame, z0: f64) -> Result<Body> {
     let [right, left] = solids;
     let solid = if fr.hand < 0 { left } else { right };
     let solid = solid.as_ref().ok_or_else(|| DocError::Invalid("the plate for this end wasn't built".into()))?;
@@ -742,8 +748,8 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     }
     // Every plate solid is built here, at most once per kind and hand; the ends only place copies.
     let hands = [1, -1].map(|h| fitted.iter().any(|(_, _, fr)| fr.hand == h));
-    let end_solids = both_hands(&ep, &at, hands)?;
-    let face_solids = fp.map(|p| both_hands(&p, &at, hands)).transpose()?;
+    let end_solids = both_hands(&ep, &at, hands, plate_solid)?;
+    let face_solids = fp.map(|p| both_hands(&p, &at, hands, plate_solid)).transpose()?;
     let (end_z, face_z) = if inward { (-(t + ft), -ft) } else { (0.0, t) };
     // Body-name slots are fixed by end: 2·i for end i's plate, 2·i + 1 for its face plate. A
     // stored name (a pin or a rename) in its slot wins.
@@ -788,11 +794,11 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
             placed.push((end.number, fr.clone()));
         }
     }
-    // The mating faces, found with every plate placed and nothing cut into them yet; their check
-    // lines join the warnings.
+    // The mating faces, found with every plate placed and nothing cut into them yet, then their
+    // holes cut; their check lines join the warnings.
     st.mating.remove(&f.id);
     if mating.is_some() && !placed.is_empty() {
-        let report = crate::end_plate_mating::report(doc, vals, f, st, &placed);
+        let report = crate::end_plate_mating::mate(doc, vals, f, st, &placed);
         skipped.extend(report.lines.iter().cloned());
         st.mating.insert(f.id, std::sync::Arc::new(report));
     }
@@ -1161,7 +1167,7 @@ pub(crate) mod tests {
         PlateNums { x0: -50.0, x1: 50.0, y0: -50.0, y1: 50.0, t: 10.0, hole: 18.0, slot: 0.0, limit: 0.0, ch: [0.0, top, bottom, 0.0, 0.0] }
     }
 
-    fn volume(b: &solidcraft_kernel::Body) -> f64 {
+    pub(crate) fn volume(b: &solidcraft_kernel::Body) -> f64 {
         b.volume_at(1e-6).unwrap()
     }
 

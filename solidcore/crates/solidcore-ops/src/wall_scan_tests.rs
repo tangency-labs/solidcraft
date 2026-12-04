@@ -173,6 +173,11 @@ fn a_box_section_face_has_corner_radii_and_a_far_wall() {
     let (s, _) = scan(&b, &q);
     assert_eq!(s.points, vec![Flat, CornerRadius], "{s:?}");
     assert!(s.tube, "{s:?}");
+    // a flat ray leaves the tube by the far wall's outside, 200 deep; a radius gives no exit
+    assert!(
+        (s.exits[0] - 200.0).abs() < 1e-6 && s.exits[1] == 0.0,
+        "{s:?}"
+    );
     assert!((s.thickness - 10.0).abs() < 1e-6, "{s:?}");
 }
 
@@ -183,6 +188,8 @@ fn between_an_i_sections_flanges_is_open_not_a_tube() {
     assert_eq!(s.points, vec![Flat], "{s:?}");
     assert!(!s.tube, "{s:?}");
     assert!((s.thickness - 12.0).abs() < 1e-6, "{s:?}");
+    // the hole stops at the near flange: it leaves the member 12 deep
+    assert!((s.exits[0] - 12.0).abs() < 1e-6, "{s:?}");
 }
 
 #[test]

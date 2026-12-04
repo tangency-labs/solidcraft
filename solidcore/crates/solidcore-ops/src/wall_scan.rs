@@ -110,6 +110,10 @@ pub struct WallScan {
     pub taper: bool,
     /// One verdict per query point.
     pub points: Vec<WallVerdict>,
+    /// Per query point, how deep a [`WallVerdict::Flat`] ray leaves the member (the first
+    /// wall's back face, or for a tube the far wall's outside), mm from the plane; 0 for any
+    /// other verdict.
+    pub exits: Vec<f64>,
     /// One list per query line, its runs in order along it.
     pub lines: Vec<Vec<WallRun>>,
 }
@@ -159,18 +163,21 @@ struct Crossing {
     cos: f64,
 }
 
-/// One ray's verdict, and whether it crossed a tube's hollow.
+/// One ray's verdict, whether it crossed a tube's hollow, and for a flat one how deep it
+/// leaves the member.
 #[derive(Clone, Copy)]
 struct Column {
     verdict: WallVerdict,
     tube: bool,
+    exit: f64,
 }
 
-/// `verdict`, no tube.
+/// `verdict`, no tube, no exit.
 fn only(verdict: WallVerdict) -> Column {
     Column {
         verdict,
         tube: false,
+        exit: 0.0,
     }
 }
 
@@ -195,10 +202,12 @@ pub fn wall_scan(p: &mut Probe<'_>, q: &WallQuery) -> Option<WallScan> {
     let taper = wall.is_some_and(|(_, b)| b.cos < PARALLEL_COS);
     let mut tube = false;
     let mut points = Vec::with_capacity(q.points.len());
+    let mut exits = Vec::with_capacity(q.points.len());
     for &at in &q.points {
         let c = column(p, &mut f, at)?;
         tube |= c.tube;
         points.push(c.verdict);
+        exits.push(c.exit);
     }
     let mut lines = Vec::with_capacity(q.lines.len());
     for &line in &q.lines {
@@ -209,6 +218,7 @@ pub fn wall_scan(p: &mut Probe<'_>, q: &WallQuery) -> Option<WallScan> {
         tube,
         taper,
         points,
+        exits,
         lines,
     })
 }
@@ -355,7 +365,10 @@ fn wall(
     if less(exit.distance, f.front) > sum(depth, f.tol) {
         return behind;
     }
-    let open = only(WallVerdict::Flat);
+    let open = Column {
+        exit: less(exit.distance, f.front),
+        ..only(WallVerdict::Flat)
+    };
     let Some(next) = hits.get(2) else {
         return open;
     };
@@ -383,6 +396,7 @@ fn wall(
     Column {
         verdict: WallVerdict::Flat,
         tube: true,
+        exit: less(far.distance, f.front),
     }
 }
 

@@ -2,12 +2,14 @@
 //! ([`mating_face`]), what the kernel's wall scan finds across that face (one query per end: its
 //! holes, a coarse grid over the plate and a few lines across it), and the ends grouped into
 //! kinds of mating face with their check lines ([`MatingReport`]). The connector finds them as it
-//! places its plates, before it cuts anything, and keeps them in its result
-//! ([`crate::ModelState::mating_report`]); nothing is saved in the document. The editor asks for
-//! one kind's scan lines on demand ([`MatingReport::scanned`]).
-use crate::end_plate::{EndFrame, HoleAt, PlateNums, along, holes_at, nums, seg_dist, slot_ends};
+//! places its plates, before it cuts anything, keeps them in its result
+//! ([`crate::ModelState::mating_report`]; nothing is saved in the document) and cuts the holes
+//! through each mating body ([`mate`]). The editor asks for one kind's scan lines on demand
+//! ([`MatingReport::scanned`]).
+use crate::end_plate::{EndFrame, HoleAt, PlateNums, along, both_hands, holes_at, nums, place, plate_solid, seg_dist, slot_ends};
 use crate::expr::{Kind, Value};
-use crate::{Document, Feature, FeatureKind, ModelBody, ModelState, frame};
+use crate::lineage::{Traced, numbered_tool};
+use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, frame};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3, WallQuery, WallRun, WallScan, WallVerdict};
 use solidcraft_kernel::{self as kernel, BoolOp};
@@ -23,6 +25,12 @@ const SPACING: f64 = 2.0;
 const LINES: usize = 32;
 /// Points round each hole's rim.
 const RIM: usize = 16;
+/// How far inside the hole's edge its rim points lie, mm (at most half its radius), so an existing
+/// hole of exactly its size reads open rather than grazing that hole's wall.
+const RIM_INSET: f64 = 0.05;
+/// How far the hole tool reaches past the member's faces at either end, mm, so the cut never
+/// leaves a face lying in the tool's.
+const OVERSHOOT: f64 = 0.5;
 /// The widest spacing of the grid over the plate, mm.
 const GRID_SPACING: f64 = 20.0;
 /// The most grid intervals along each side of the plate (16 x 16 points at most).
@@ -186,6 +194,7 @@ struct Asked {
 
 fn asked(p: &PlateNums, holes: &[HoleAt], hole: f64, slot: f64) -> Asked {
     let r = hole / 2.0;
+    let rim = r - RIM_INSET.min(r / 2.0);
     let mut points = Vec::new();
     let mut ranges = Vec::with_capacity(holes.len());
     let mut capsules = Vec::with_capacity(holes.len());
@@ -198,11 +207,11 @@ fn asked(p: &PlateNums, holes: &[HoleAt], hole: f64, slot: f64) -> Asked {
             let (c, s) = (t.cos(), t.sin());
             // The half circle round the slot end the direction points to.
             let end = if (if h.vertical { s } else { c }) >= 0.0 { b } else { a };
-            points.push([end.x + r * c, end.y + r * s]);
+            points.push([end.x + rim * c, end.y + rim * s]);
         }
         if slot > 0.0 {
             // The middles of the slot's straight sides.
-            let side = if h.vertical { [r, 0.0] } else { [0.0, r] };
+            let side = if h.vertical { [rim, 0.0] } else { [0.0, rim] };
             points.push([h.x + side[0], h.y + side[1]]);
             points.push([h.x - side[0], h.y - side[1]]);
         }
@@ -339,21 +348,61 @@ enum Outcome {
     Refused,
 }
 
+/// The mating holes of the ends of `f` fitted at `ends` (number and frame), cut into `st`: the
+/// state with `f`'s plates placed (members cut back for Inward) and nothing cut for them yet. Per
+/// kind one hole tool (each hand once), placed per end; the ends on one mating body cut it in
+/// one subtraction. Nothing is cut into an Endplate Connector's plate, nor where a hole is
+/// shared with an existing one. Returns what [`report`] found, with a line for a cut that failed.
+pub(crate) fn mate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, ends: &[(u32, EndFrame)]) -> MatingReport {
+    let (mut report, cuts) = report(doc, vals, f, st, ends);
+    let failed = cuts.map(|c| cut(st, &c)).unwrap_or_default();
+    // Warnings come first, the info lines last.
+    report.lines.splice(0..0, failed);
+    report
+}
+
+/// The holes [`mate`] cuts: the mating holes' numbers, per kind the holes it cuts and how deep,
+/// and per end what it cuts.
+struct Cuts {
+    hole: f64,
+    slot: f64,
+    /// The chamfers on the face against the plate and where the hole leaves the member.
+    top: f64,
+    bottom: f64,
+    /// Per kind: its holes not shared with an existing one, and the depth the tool cuts to, mm
+    /// from the face (none: it cuts nothing).
+    tools: Vec<(Vec<HoleAt>, Option<f64>)>,
+    ends: Vec<EndCut>,
+}
+
+/// One end's cut: its kind, its name, its mating body, its frame and how far along its outward
+/// normal from the end's plane the mating face lies.
+struct EndCut {
+    kind: usize,
+    name: String,
+    body: String,
+    frame: EndFrame,
+    face: f64,
+}
+
 /// The mating faces of the ends of `f` fitted at `ends` (number and frame), in `st`: the state
 /// with `f`'s plates placed (members cut back for Inward) and nothing cut for the mating holes
-/// yet, its bodies the candidates (those that exist at `f`'s evaluation).
-pub(crate) fn report(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, ends: &[(u32, EndFrame)]) -> MatingReport {
-    let empty = MatingReport { kinds: Vec::new(), lines: Vec::new(), sources: Vec::new() };
+/// yet, its bodies the candidates (those that exist at `f`'s evaluation). With what to cut, when
+/// the mating numbers evaluate.
+fn report(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, ends: &[(u32, EndFrame)]) -> (MatingReport, Option<Cuts>) {
+    let empty = || (MatingReport { kinds: Vec::new(), lines: Vec::new(), sources: Vec::new() }, None);
     let FeatureKind::FrameEndPlate { mark, ends: all, plate, holes, bolt, slot, mating: Some(m), direction, .. } = &f.kind else {
-        return empty;
+        return empty();
     };
     let len = |e: &crate::Expr| crate::eval::val(vals, e, Kind::Length);
-    let Ok((ep, at)) = nums(vals, plate, bolt, slot).and_then(|ep| Ok((ep, holes_at(vals, holes)?))) else { return empty };
-    let (Ok(hole), Ok(mslot)) = (m.hole.as_ref().map_or(Ok(ep.hole), len), len(&m.slot)) else { return empty };
+    let Ok((ep, at)) = nums(vals, plate, bolt, slot).and_then(|ep| Ok((ep, holes_at(vals, holes)?))) else { return empty() };
+    let (Ok(hole), Ok(mslot)) = (m.hole.as_ref().map_or(Ok(ep.hole), len), len(&m.slot)) else { return empty() };
+    // A chamfer that won't evaluate refuses the cut (hole_tool_nums), not the checks.
+    let (top, bottom) = (len(&m.hole_top).unwrap_or(f64::NAN), len(&m.hole_bottom).unwrap_or(f64::NAN));
     let finite =
         [ep.x0, ep.x1, ep.y0, ep.y1, ep.t, hole, mslot].iter().all(|v| v.is_finite()) && at.iter().all(|h| h.x.is_finite() && h.y.is_finite());
     if !(finite && hole > 0.0 && mslot >= 0.0 && ep.x1 > ep.x0 && ep.y1 > ep.y0) {
-        return empty;
+        return empty();
     }
     let ask = asked(&ep, &at, hole, mslot);
     let outer_z = if *direction == crate::end_cap::Direction::Inward { 0.0 } else { ep.t };
@@ -384,19 +433,51 @@ pub(crate) fn report(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature
     let names = |ends: &[u32]| ends.iter().map(|n| format!("{mark}.{n}")).collect::<Vec<_>>().join(", ");
     let (mut lines, mut info) = (Vec::new(), Vec::new());
     let (mut kinds, mut sources) = (Vec::with_capacity(groups.len()), Vec::with_capacity(groups.len()));
-    for (k, ends) in groups {
+    let mut cuts = Cuts { hole, slot: mslot, top, bottom, tools: Vec::new(), ends: Vec::new() };
+    for (k, numbers) in groups {
         let Some(r) = reads.get(k) else { continue };
-        let kind = kind_of(r, ends, &ask);
+        let kind = kind_of(r, numbers, &ask);
         let who = names(&kind.ends);
         for (i, h) in kind.holes.iter().enumerate() {
-            let on = match h.state {
-                HoleState::OnRoot => "on the root radius",
-                HoleState::OnCorner => "on the corner radius",
-                HoleState::Behind => "on structure behind",
-                HoleState::Off => "off the member",
+            let what = match h.state {
+                HoleState::OnRoot => "sits on the root radius",
+                HoleState::OnCorner => "sits on the corner radius",
+                HoleState::Behind => "sits on structure behind",
+                HoleState::Off => "sits off the member",
+                HoleState::Overlap => "overlaps an existing hole",
                 _ => continue,
             };
-            lines.push(format!("{who}: hole {} sits {on}", i + 1));
+            lines.push(format!("{who}: hole {} {what}", i + 1));
+        }
+        if let Some(other) = &kind.plate_to_plate
+            && kind.holes.iter().any(|h| h.state == HoleState::NoPartner)
+        {
+            lines.push(format!("{who}: {other} has no hole here"));
+        }
+        // Plate to plate nothing is cut: the other plate's holes are its own.
+        let cut: Vec<usize> = if kind.plate_to_plate.is_some() {
+            Vec::new()
+        } else {
+            kind.holes.iter().enumerate().filter(|(_, h)| h.state != HoleState::Shared).map(|(i, _)| i).collect()
+        };
+        // Through the wall, or as deep as any point of a hole leaves the member (a tube's far wall).
+        // ponytail: one depth per kind, so on a tapered flange the bottom chamfer sits at the
+        // deepest hole's exit, and a hole over structure behind reaches OVERSHOOT into it; a
+        // tool per hole depth if that shows.
+        let exits = cut.iter().filter_map(|&i| ask.holes.get(i)).flat_map(|range| r.scan.exits.get(range.clone()).unwrap_or_default());
+        let depth = exits.fold(r.scan.thickness, |d, &e| d.max(e));
+        cuts.tools.push((cut.iter().filter_map(|&i| at.get(i).copied()).collect(), (depth > r.tol && !cut.is_empty()).then_some(depth)));
+        for &number in &kind.ends {
+            let (Some(read), Some((_, fr))) = (reads.iter().find(|r| r.number == number), ends.iter().find(|(n, _)| *n == number)) else {
+                continue;
+            };
+            cuts.ends.push(EndCut {
+                kind: kinds.len(),
+                name: format!("{mark}.{number}"),
+                body: read.face.body.clone(),
+                frame: fr.clone(),
+                face: outer_z + read.face.gap,
+            });
         }
         for on in plate_conflicts(&kind) {
             lines.push(format!("{who}: the plate runs onto the {on}, so it can't sit flat"));
@@ -417,7 +498,107 @@ pub(crate) fn report(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature
         info.push(format!("{}: nothing behind this plate", names(&nothing)));
     }
     lines.extend(info);
-    MatingReport { kinds, lines, sources }
+    (MatingReport { kinds, lines, sources }, Some(cuts))
+}
+
+/// Cuts each kind's holes into the mating bodies of its ends, in `st`: the tool built once per
+/// kind and hand, placed per end, and the tools on one body cut in one subtraction. A line per
+/// kind whose tool won't build and per body the cut fails on, naming their ends.
+fn cut(st: &mut ModelState, c: &Cuts) -> Vec<String> {
+    let mut lines = Vec::new();
+    let names = |ends: &[&EndCut]| ends.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ");
+    let mut placed: BTreeMap<&str, (Vec<Traced>, Vec<&EndCut>)> = BTreeMap::new();
+    for (k, (holes, depth)) in c.tools.iter().enumerate() {
+        let ends: Vec<&EndCut> = c.ends.iter().filter(|e| e.kind == k).collect();
+        let Some(depth) = depth.filter(|_| !ends.is_empty()) else { continue };
+        let hands = [1, -1].map(|h| ends.iter().any(|e| e.frame.hand == h));
+        let solids = match hole_tool_nums(c, holes, depth).and_then(|p| both_hands(&p, holes, hands, hole_tool)) {
+            Ok(s) => s,
+            Err(e) => {
+                lines.push(format!("{}: couldn't cut the mating holes: {e}", names(&ends)));
+                continue;
+            }
+        };
+        for e in ends {
+            // The tool's z = 0 lies its reach in front of the face.
+            match place(&solids, &e.frame, e.face - 2.0 * OVERSHOOT) {
+                Ok(tool) => {
+                    let (tools, on) = placed.entry(e.body.as_str()).or_default();
+                    tools.push(numbered_tool(tool));
+                    on.push(e);
+                }
+                Err(err) => lines.push(format!("{}: couldn't cut the mating holes: {err}", e.name)),
+            }
+        }
+    }
+    for (body, (tools, ends)) in placed {
+        if let Err(e) = cut_body(st, body, &tools) {
+            lines.push(format!("{}: couldn't cut the mating holes: {e}", names(&ends)));
+        }
+    }
+    lines
+}
+
+/// Body `body` of `st` with `tools` cut from it in one subtraction.
+fn cut_body(st: &mut ModelState, body: &str, tools: &[Traced]) -> crate::Result<()> {
+    let gone = || DocError::Invalid("the mating body no longer exists".into());
+    let i = st.bodies.iter().position(|b| b.name == body).ok_or_else(gone)?;
+    let mb = st.bodies.get(i).ok_or_else(gone)?;
+    let tool = match tools {
+        [one] => one.clone(),
+        _ => Traced::step(kernel::union_all(&tools.iter().map(|t| &t.body).collect::<Vec<_>>())?, &tools.iter().collect::<Vec<_>>()),
+    };
+    let cut = kernel::boolean(&mb.body, &tool.body, BoolOp::Cut)?
+        .ok_or_else(|| DocError::Invalid("cutting the mating holes left nothing of the member".into()))?;
+    let made = mb.remade(Traced::step(cut, &[&mb.traced(), &tool]));
+    if let Some(slot) = st.bodies.get_mut(i) {
+        *slot = made;
+    }
+    Ok(())
+}
+
+/// The plate whose holes make the hole tool ([`hole_tool`]): its holes' bounds grown past their
+/// chamfers, and `depth` plus 2 × [`OVERSHOOT`] at each side thick. Its z runs into the member,
+/// the face at z = 2 × OVERSHOOT and the hole's exit as far short of z = t; so the plate's hole
+/// chamfer at z = 0 (`plate_solid`'s bottom) is the mating top chamfer and the one at z = t the
+/// mating bottom chamfer, each grown by 2 × OVERSHOOT to be its size at the member's face.
+fn hole_tool_nums(c: &Cuts, holes: &[HoleAt], depth: f64) -> crate::Result<PlateNums> {
+    let reach = 2.0 * OVERSHOOT;
+    let grow = |d: f64| if d > 0.0 { d + reach } else { d };
+    let margin = c.hole / 2.0 + c.slot / 2.0 + c.top.max(c.bottom) + 2.0 * reach + 1.0;
+    let (lo, hi) = holes
+        .iter()
+        .fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), h| ([lo[0].min(h.x), lo[1].min(h.y)], [hi[0].max(h.x), hi[1].max(h.y)]));
+    if !(c.top.is_finite() && c.top >= 0.0 && c.bottom.is_finite() && c.bottom >= 0.0) {
+        return Err(DocError::Invalid("the mating hole chamfers must be numbers of 0 or more".into()));
+    }
+    if ![lo[0], lo[1], hi[0], hi[1], margin, depth].iter().all(|v| v.is_finite()) {
+        return Err(DocError::Invalid("the mating holes' sizes must be finite numbers".into()));
+    }
+    Ok(PlateNums {
+        x0: lo[0] - margin,
+        x1: hi[0] + margin,
+        y0: lo[1] - margin,
+        y1: hi[1] + margin,
+        t: depth + 2.0 * reach,
+        hole: c.hole,
+        slot: c.slot,
+        limit: 0.0,
+        ch: [0.0, 0.0, 0.0, grow(c.bottom), grow(c.top)],
+    })
+}
+
+/// The mating holes of `holes` as one solid in plate coordinates: a slab inside the plate of `p`
+/// ([`hole_tool_nums`]), [`OVERSHOOT`] short of its faces, less that plate with its chamfered
+/// holes ([`plate_solid`], as the end plate's own): the holes and their chamfer cones, reaching
+/// [`OVERSHOOT`] past the member's faces. No face of the slab lies in one of the plate's.
+fn hole_tool(p: &PlateNums, holes: &[HoleAt]) -> crate::Result<kernel::Body> {
+    let plate = plate_solid(p, holes)?;
+    let (lo, hi) = (Vec2::new(p.x0 + 0.5, p.y0 + 0.5), Vec2::new(p.x1 - 0.5, p.y1 - 0.5));
+    let slab = Region2 { outer: Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]), holes: Vec::new() };
+    let mut slabs = kernel::extrude(&Plane::XY, std::slice::from_ref(&slab), OVERSHOOT, p.t - OVERSHOOT)?;
+    let slab = slabs.pop().filter(|_| slabs.is_empty()).ok_or_else(|| DocError::Invalid("the hole tool is not one solid".into()))?;
+    kernel::boolean(&slab, &plate, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the hole tool came out empty".into()))
 }
 
 /// One end's mating face and its scan: [`Outcome::Nothing`] when no face lies behind its plate,
@@ -514,8 +695,8 @@ fn label(doc: &Document, vals: &BTreeMap<String, Value>, b: &ModelBody, thicknes
 }
 
 /// Whether two ends' scans match relative to the plate: wall, tube, taper, gap and the plate
-/// bolted to within the zone tolerance, every hole and grid point's verdict, and the verdicts
-/// along the plate's lines.
+/// bolted to within the zone tolerance, every hole and grid point's verdict and depth (one hole
+/// tool fits both), and the verdicts along the plate's lines.
 fn same(a: &Read, b: &Read) -> bool {
     let tol = 2.0 * a.tol.max(b.tol);
     let (s, t) = (&a.scan, &b.scan);
@@ -526,6 +707,8 @@ fn same(a: &Read, b: &Read) -> bool {
         && a.face.plate_body == b.face.plate_body
         && (!a.face.plate_body || a.face.body == b.face.body)
         && s.points == t.points
+        && s.exits.len() == t.exits.len()
+        && s.exits.iter().zip(&t.exits).all(|(a, b)| (a - b).abs() <= tol)
         && run_verdicts(s) == run_verdicts(t)
 }
 
@@ -541,14 +724,20 @@ fn kind_of(r: &Read, ends: Vec<u32>, ask: &Asked) -> MatingKind {
         .iter()
         .map(|range| {
             let seen = r.scan.points.get(range.clone()).unwrap_or_default();
+            // An existing hole of the face round all of ours: one bolt through both. Plate to
+            // plate, the other plate's holes are the only place for one.
+            let shared = !seen.is_empty() && seen.iter().all(|v| *v == WallVerdict::Open);
+            if shared || r.face.plate_body {
+                let state = if shared { HoleState::Shared } else { HoleState::NoPartner };
+                return HoleVerdict { state, clearance: None };
+            }
             let state = [
                 (WallVerdict::RootRadius, HoleState::OnRoot),
                 (WallVerdict::CornerRadius, HoleState::OnCorner),
                 (WallVerdict::Behind, HoleState::Behind),
                 (WallVerdict::Proud, HoleState::Behind),
                 (WallVerdict::Off, HoleState::Off),
-                // ponytail: any existing hole under ours reads as an overlap; a shared bolt needs
-                // the cut's rule (an existing hole at least our size).
+                // Partly over an existing hole.
                 (WallVerdict::Open, HoleState::Overlap),
             ]
             .into_iter()

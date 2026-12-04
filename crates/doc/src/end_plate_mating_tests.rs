@@ -234,3 +234,289 @@ fn a_root_radius_narrower_than_the_grid_is_still_a_plate_conflict() {
     assert!(!kinds[0].plate_on.contains(&WallVerdict::RootRadius), "the grid misses it: {:?}", kinds[0].plate_on);
     assert!(lines.contains(&"EP-1.1: the plate runs onto the root radius, so it can't sit flat".to_string()), "{lines:?}");
 }
+
+// Cutting the holes, shared bolts and plate to plate.
+
+/// Mating holes of `hole` Ø, round, with the chamfers `top` (on the face) and `bottom` (where the
+/// hole leaves the member).
+fn mating_of(hole: &str, top: &str, bottom: &str) -> Mating {
+    Mating { hole: Some(e(hole)), slot: e("0"), hole_top: e(top), hole_bottom: e(bottom) }
+}
+
+/// Adds Endplate Connector `mark` on `ends` with `mating`, and returns its id.
+#[allow(clippy::too_many_arguments)]
+fn add_type(
+    doc: &mut Document,
+    st: &ModelState,
+    mark: &str,
+    ends: Vec<End>,
+    plate: Plate,
+    holes: Vec<Hole>,
+    mating: Mating,
+    direction: Direction,
+) -> u64 {
+    let mut kind = connector(doc, st, ends, plate, holes, None, direction);
+    let FeatureKind::FrameEndPlate { mating: m, mark: k, .. } = &mut kind else { panic!() };
+    (*m, *k) = (Some(mating), mark.into());
+    doc.add_feature(kind, None).unwrap()
+}
+
+/// The state connector `fid` leaves, which must have no error.
+fn state_of(doc: &Document, fid: u64) -> std::sync::Arc<ModelState> {
+    let mut model = crate::Model::new();
+    model.evaluate(doc);
+    let r = model.result(fid).unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    r.state.clone()
+}
+
+fn volume_of(st: &ModelState, name: &str) -> f64 {
+    crate::end_plate::tests::volume(&st.body(name).unwrap_or_else(|| panic!("no body {name}")).body)
+}
+
+/// Whether `got` is `want` within 1e-3 of it.
+fn near(got: f64, want: f64) -> bool {
+    (got - want).abs() <= 1e-3 * want.abs()
+}
+
+/// A Ø22 hole's ring taken off by a 45° chamfer `d` wide: the triangle d × d / 2 turned round the
+/// hole at its centroid's radius, 11 + d/3.
+fn ring(d: f64) -> f64 {
+    std::f64::consts::PI * (11.0 * d * d + d * d * d / 3.0)
+}
+
+/// Four Ø22 holes beside the web of `beam_onto_column`'s flange (the web and its radii reach 12
+/// from the middle, the flange 100).
+fn four_holes() -> Vec<Hole> {
+    vec![hole(50.0, 30.0), hole(-50.0, 30.0), hole(50.0, -30.0), hole(-50.0, -30.0)]
+}
+
+#[test]
+fn a_column_flange_loses_exactly_the_hole_volume() {
+    let (mut doc, st) = beam_onto_column(500.0, turned());
+    let before = volume_of(&st, "C");
+    let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
+    let fid =
+        add_type(&mut doc, &st, "EP-1", vec![end], rect(-80.0, 80.0, -60.0, 60.0, 10.0), four_holes(), mating_of("22", "0", "0"), Direction::Inward);
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(kinds[0].holes.iter().all(|h| h.state == HoleState::Clear), "{:?}", kinds[0].holes);
+    let lost = before - volume_of(&state_of(&doc, fid), "C");
+    let want = 4.0 * std::f64::consts::PI * 11.0 * 11.0 * 12.0;
+    assert!(near(lost, want), "{lost} vs {want}");
+}
+
+#[test]
+fn a_box_column_is_cut_through_both_walls() {
+    let rhs = json!({"kind": "rect_tube", "width": "200", "height": "200", "wall": "10"});
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], rhs, "C", turned());
+    add_member(&mut doc, [[0.0, 0.0], [500.0, 0.0]], tube(), "B", turned());
+    let st = evaluated(&doc);
+    assert!((bounds(&st, "C").min.x - 500.0).abs() < 1e-6);
+    let before = volume_of(&st, "C");
+    let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
+    let fid =
+        add_type(&mut doc, &st, "EP-1", vec![end], rect(-80.0, 80.0, -60.0, 60.0, 10.0), four_holes(), mating_of("22", "0", "0"), Direction::Inward);
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(kinds[0].tube && (kinds[0].thickness - 10.0).abs() < 1e-6, "{:?}", kinds[0]);
+    let lost = before - volume_of(&state_of(&doc, fid), "C");
+    let want = 2.0 * 4.0 * std::f64::consts::PI * 11.0 * 11.0 * 10.0;
+    assert!(near(lost, want), "{lost} vs {want}");
+}
+
+#[test]
+fn chamfers_cut_on_the_entry_face_and_the_far_side() {
+    let (mut doc, st) = beam_onto_column(500.0, turned());
+    let before = volume_of(&st, "C");
+    let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
+    let fid =
+        add_type(&mut doc, &st, "EP-1", vec![end], rect(-80.0, 80.0, -60.0, 60.0, 10.0), four_holes(), mating_of("22", "2", "1"), Direction::Inward);
+    let lost = before - volume_of(&state_of(&doc, fid), "C");
+    let want = 4.0 * (std::f64::consts::PI * 11.0 * 11.0 * 12.0 + ring(2.0) + ring(1.0));
+    assert!(near(lost, want), "{lost} vs {want}");
+}
+
+#[test]
+fn beams_on_both_sides_of_a_web_share_bolts() {
+    // An upright I-column: its web stands across X at x 596 to 604, flat for 80 either side of
+    // the middle; a beam onto each side of it.
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C", json!({}));
+    add_member(&mut doc, [[0.0, 0.0], [596.0, 0.0]], tube(), "B1", turned());
+    add_member(&mut doc, [[1200.0, 0.0], [604.0, 0.0]], tube(), "B2", turned());
+    let st = evaluated(&doc);
+    assert!(has_face(&st, "C", |p| (p.origin.x - 596.0).abs() < 1e-6 && p.normal().x < -0.999));
+    let before = volume_of(&st, "C");
+    let holes = || vec![hole(40.0, 25.0), hole(-40.0, 25.0), hole(40.0, -25.0), hole(-40.0, -25.0)];
+    let plate = || rect(-60.0, 60.0, -40.0, 40.0, 10.0);
+    let end = end_at(&doc, &st, "B1", Vec3::X, 596.0, 1);
+    let first = add_type(&mut doc, &st, "EP-1", vec![end], plate(), holes(), mating(), Direction::Inward);
+    let end = end_at(&doc, &st, "B2", Vec3::X, 604.0, 1);
+    let second = add_type(&mut doc, &st, "EP-2", vec![end], plate(), holes(), mating(), Direction::Inward);
+    let (kinds, lines) = kinds_of(&doc, first);
+    assert!(lines.is_empty() && kinds[0].holes.iter().all(|h| h.state == HoleState::Clear), "{lines:?} {kinds:?}");
+    let (kinds, lines) = kinds_of(&doc, second);
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(kinds[0].holes.iter().all(|h| h.state == HoleState::Shared), "{:?}", kinds[0].holes);
+    // Cut once, by the first; the second cuts nothing.
+    let after_first = volume_of(&state_of(&doc, first), "C");
+    let after = volume_of(&state_of(&doc, second), "C");
+    let want = 4.0 * std::f64::consts::PI * 9.0 * 9.0 * 8.0;
+    assert!(near(before - after_first, want), "{} vs {want}", before - after_first);
+    assert!((after - after_first).abs() < 1e-6, "{after} vs {after_first}");
+}
+
+/// An L of 40 tubes named `L`, mitred at (600, 0), and its two mitred ends (numbers 1 and 2).
+fn mitred_pair() -> (Document, std::sync::Arc<ModelState>, Vec<End>) {
+    let mut doc = Document::new("mating");
+    let lines = [[[0.0, 0.0], [600.0, 0.0]], [[600.0, 0.0], [600.0, 400.0]]];
+    let sketch = doc.add_feature(crate::end_plate::tests::lines_sketch(&lines), None).unwrap();
+    let member = doc.add_feature(crate::end_plate::tests::member_kind(sketch, tube(), "L", json!({"corner": "mitre"})), None).unwrap();
+    let st = evaluated(&doc);
+    let dir = Vec3::new(1.0, 1.0, 0.0).normalized().unwrap();
+    let names: Vec<String> = st.bodies.iter().filter(|b| b.feature == member).map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let ends = names.iter().zip(1..).map(|(n, i)| end_at(&doc, &st, n, dir, 600.0 * dir.x, i)).collect();
+    (doc, st, ends)
+}
+
+#[test]
+fn a_mitred_pair_of_one_type_bolts_plate_to_plate() {
+    let (mut doc, st, ends) = mitred_pair();
+    // The holes suit the mirror: the plates face each other, x one way on one and the other way
+    // on the other.
+    let holes = vec![hole(15.0, 15.0), hole(-15.0, 15.0), hole(15.0, -15.0), hole(-15.0, -15.0)];
+    let m = Mating { hole: None, ..mating() };
+    let fid = add_type(&mut doc, &st, "EP-1", ends, rect(-30.0, 30.0, -30.0, 30.0, 5.0), holes, m, Direction::Inward);
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert!(lines.is_empty(), "{lines:?}");
+    let mut partners: Vec<_> = kinds.iter().map(|k| k.plate_to_plate.clone()).collect();
+    partners.sort();
+    assert_eq!(partners, vec![Some("EP-1.1".to_string()), Some("EP-1.2".to_string())]);
+    for k in &kinds {
+        assert!(k.holes.iter().all(|h| h.state == HoleState::Shared), "{:?}", k.holes);
+    }
+    // Neither plate is cut: each keeps its own four Ø18 holes.
+    let st = state_of(&doc, fid);
+    let plate = (60.0 * 60.0 - 4.0 * std::f64::consts::PI * 81.0) * 5.0;
+    for name in ["EP-1.1", "EP-1.2"] {
+        assert!(near(volume_of(&st, name), plate), "{name}: {}", volume_of(&st, name));
+    }
+}
+
+/// Tube `A` along X from the origin with a square end at x 500, and tube `B` at 30° from (520, 0)
+/// trimmed flat to the plane x = 520: an angled end facing A's. `EP-1` (outward, its outer face
+/// at 510) on A's end with `ep1` holes, then `EP-2` (outward onto it) on B's with `ep2`. Their ids.
+fn square_meets_angled(ep1: Vec<Hole>, ep2: Vec<Hole>) -> (Document, u64, u64) {
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[0.0, 0.0], [500.0, 0.0]], tube(), "A", json!({}));
+    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let b = add_member(&mut doc, [[520.0, 0.0], [520.0 + 400.0 * c, 400.0 * s]], tube(), "B", json!({}));
+    let name = doc.feature(b).unwrap().name.clone();
+    let trim = json!({"type": "frame_trim", "members": [{"feature": name, "line": "l1"}],
+        "to": [{"type": "plane", "plane": {"type": "offset", "distance": "520", "base": {"type": "origin", "name": "YZ"}}}]});
+    doc.add_feature(serde_json::from_value(trim).unwrap(), None).unwrap();
+    let st = evaluated(&doc);
+    let plate = || rect(-40.0, 40.0, -40.0, 40.0, 10.0);
+    let end = end_at(&doc, &st, "A", Vec3::X, 500.0, 1);
+    let first = add_type(&mut doc, &st, "EP-1", vec![end], plate(), ep1, mating(), Direction::Outward);
+    let st = evaluated(&doc);
+    let end = end_at(&doc, &st, "B", Vec3::X, 520.0, 1);
+    let fr = end_frame(&doc, &doc.evaluation_values(), 0, &st, &end).unwrap();
+    assert!((fr.variant.tilt - 30f64.to_radians()).abs() < 1e-6, "an angled end: {:?}", fr.variant);
+    let second = add_type(&mut doc, &st, "EP-2", vec![end], plate(), ep2, mating(), Direction::Outward);
+    (doc, first, second)
+}
+
+fn corners() -> Vec<Hole> {
+    vec![hole(25.0, 25.0), hole(-25.0, 25.0), hole(25.0, -25.0), hole(-25.0, -25.0)]
+}
+
+#[test]
+fn a_square_end_meeting_an_angled_end_reports_a_missing_hole() {
+    let mut ep2 = corners();
+    ep2.push(hole(0.0, 0.0));
+    let (doc, _, second) = square_meets_angled(corners(), ep2);
+    let (kinds, lines) = kinds_of(&doc, second);
+    assert_eq!(kinds.len(), 1, "{lines:?}");
+    assert_eq!(kinds[0].plate_to_plate.as_deref(), Some("EP-1.1"));
+    let states: Vec<HoleState> = kinds[0].holes.iter().map(|h| h.state).collect();
+    assert_eq!(states, [vec![HoleState::Shared; 4], vec![HoleState::NoPartner]].concat());
+    assert_eq!(lines, vec!["EP-2.1: EP-1.1 has no hole here".to_string()]);
+}
+
+#[test]
+fn two_connectors_bolting_to_each_other_do_not_loop() {
+    let (doc, first, second) = square_meets_angled(corners(), corners());
+    // The earlier sees nothing (the later plate is not there yet); the later checks against it.
+    assert_eq!(kinds_of(&doc, first), (Vec::new(), vec!["EP-1.1: nothing behind this plate".to_string()]));
+    let (kinds, lines) = kinds_of(&doc, second);
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(kinds[0].holes.iter().all(|h| h.state == HoleState::Shared), "{:?}", kinds[0].holes);
+    // Neither plate is cut.
+    let st = state_of(&doc, second);
+    let plate = (80.0 * 80.0 - 4.0 * std::f64::consts::PI * 81.0) * 10.0;
+    for name in ["EP-1.1", "EP-2.1"] {
+        assert!(near(volume_of(&st, name), plate), "{name}: {}", volume_of(&st, name));
+    }
+}
+
+#[test]
+fn a_left_handed_end_reads_and_cuts_an_asymmetric_pattern_where_it_lies() {
+    // Beam B between two columns, end 1 (at x 0) and end 2 (at x 500) of opposite hands. Each
+    // column has a stiffener behind its flange on one side of the web only, where plate x 55
+    // lands at both ends (the same place on the profile): hole 1 is over it, hole 2 at -30
+    // clear. Both ends read alike: one kind.
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C1", turned());
+    add_member(&mut doc, [[-100.0, -300.0], [-100.0, 300.0]], column(), "C2", turned());
+    add_member(&mut doc, [[0.0, 0.0], [500.0, 0.0]], tube(), "B", turned());
+    let st = evaluated(&doc);
+    let ends = vec![end_at(&doc, &st, "B", Vec3::X, 0.0, 1), end_at(&doc, &st, "B", Vec3::X, 500.0, 2)];
+    let frames: Vec<EndFrame> = ends.iter().map(|e| end_frame(&doc, &doc.evaluation_values(), 0, &st, e).unwrap()).collect();
+    assert_eq!(frames[0].hand, -frames[1].hand);
+    let side = along(Vec3::ZERO, Vec3::Z, frames[0].plane.x).signum();
+    assert_eq!(along(Vec3::ZERO, Vec3::Z, frames[1].plane.x).signum(), side);
+    for (column, inside) in [("C1", 512.0), ("C2", -188.0)] {
+        let z = if side > 0.0 { 40.0 } else { -70.0 };
+        let stiffener = json!({"type": "box", "corner": [inside, -100, z], "length": "176", "width": "200", "height": "30"});
+        let sid = doc.add_feature(serde_json::from_value(stiffener).unwrap(), None).unwrap();
+        let made = evaluated(&doc).bodies.iter().find(|b| b.feature == sid).unwrap().name.clone();
+        let join = json!({"type": "combine", "target": column, "tools": [made], "operation": "join"});
+        doc.add_feature(serde_json::from_value(join).unwrap(), None).unwrap();
+    }
+    let st = evaluated(&doc);
+    let before = [volume_of(&st, "C1"), volume_of(&st, "C2")];
+    let holes = vec![hole(55.0, 0.0), hole(-30.0, 0.0)];
+    let fid = add_type(&mut doc, &st, "EP-1", ends, rect(-80.0, 80.0, -60.0, 60.0, 10.0), holes, mating(), Direction::Inward);
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert_eq!(kinds.len(), 1, "{lines:?}");
+    assert_eq!(kinds[0].ends, vec![1, 2]);
+    assert_eq!(kinds[0].holes.iter().map(|h| h.state).collect::<Vec<_>>(), vec![HoleState::Behind, HoleState::Clear]);
+    assert_eq!(lines, vec!["EP-1.1, EP-1.2: hole 1 sits on structure behind".to_string()]);
+    // Each column loses both Ø18 holes through its flange, the one over the stiffener reaching
+    // the tool's overshoot into it.
+    let st = state_of(&doc, fid);
+    let want = std::f64::consts::PI * 81.0 * (2.0 * 12.0 + OVERSHOOT);
+    for (name, was) in ["C1", "C2"].iter().zip(before) {
+        let lost = was - volume_of(&st, name);
+        assert!(near(lost, want), "{name}: {lost} vs {want}");
+    }
+}
+
+#[test]
+fn an_outward_plate_cuts_the_face_it_stands_on() {
+    // The beam stops 10 short of the flange; the outward plate fills the gap.
+    let (mut doc, st) = beam_onto_column(490.0, turned());
+    let before = volume_of(&st, "C");
+    let end = end_at(&doc, &st, "B", Vec3::X, 490.0, 1);
+    let fid =
+        add_type(&mut doc, &st, "EP-1", vec![end], rect(-80.0, 80.0, -60.0, 60.0, 10.0), four_holes(), mating_of("22", "0", "0"), Direction::Outward);
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert!(lines.is_empty() && kinds[0].gap.abs() < 1e-6, "{lines:?} {kinds:?}");
+    let lost = before - volume_of(&state_of(&doc, fid), "C");
+    let want = 4.0 * std::f64::consts::PI * 11.0 * 11.0 * 12.0;
+    assert!(near(lost, want), "{lost} vs {want}");
+}

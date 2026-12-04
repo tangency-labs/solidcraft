@@ -101,6 +101,10 @@ pub struct WallScan {
     pub taper: bool,
     /// One verdict per query point.
     pub points: Vec<WallVerdict>,
+    /// Per query point, how deep a [`WallVerdict::Flat`] ray leaves the member (the first
+    /// wall's back face, or for a tube the far wall's outside), mm from the plane; 0 for any
+    /// other verdict.
+    pub exits: Vec<f64>,
     /// One list per query line, its runs in order along it.
     pub lines: Vec<Vec<WallRun>>,
 }

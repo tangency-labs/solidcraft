@@ -53,6 +53,7 @@ impl BodyProbe for Session<'_, '_> {
             tube: s.tube,
             taper: s.taper,
             points: s.points.into_iter().map(verdict).collect(),
+            exits: s.exits,
             lines: s
                 .lines
                 .into_iter()
