@@ -41,7 +41,7 @@ impl Action {
 /// Whether to offer Pencil mode: a pen has been used, Pencil mode is off, the offer hasn't been
 /// answered, and it hasn't gone for this run. No side effects.
 pub(crate) fn offerable(app: &SolveApp) -> bool {
-    app.pointers.pen_caps().pen && !app.preferences.pencil_mode && !app.preferences.pen_offered && !app.pen_offer.hidden
+    app.pointers.observed_pen_caps().pen && !app.preferences.pencil_mode && !app.preferences.pen_offered && !app.pen_offer.hidden
 }
 
 /// Whether the offer is due this frame, for the shared toast (`viewport::transient_messages`) to

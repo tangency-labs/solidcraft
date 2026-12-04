@@ -77,9 +77,12 @@ impl ImageExecutor for CpuExecutor {
 
 // Completion notification precedes destruction of the worker's temporary handle.
 // Lease tests join their owned, idle worker before checking exact retained bytes.
-#[cfg(all(test, feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
 impl ImageHost {
-    pub(super) fn join_worker_for_test(&mut self) -> Result<()> {
+    /// Stop the worker and wait until it has exited, dropping the work it held. `Drop` leaves the
+    /// worker detached so a closing host never stalls the window; a test that returns while the
+    /// worker still drops a GPU job races the driver's exit handlers (a SIGSEGV with NVIDIA).
+    pub fn join_worker_for_test(&mut self) -> Result<()> {
         if !self.close(std::time::Duration::from_secs(60)) {
             return Err(JobError::new(ErrorCode::Internal, "test worker did not stop"));
         }

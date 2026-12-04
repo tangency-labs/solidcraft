@@ -1850,6 +1850,31 @@ fn a_three_band_cylinder_with_inner_window_assigns_window_to_its_band() {
     assert_eq!(loop_counts, vec![1, 2, 1], "middle band carries the window hole, outer bands have 1 loop each");
 }
 
+/// The rim's winding and height range also come from its whole spline, even though it has no
+/// analytic circle record. Construct it as the exact rational form of the upper circle.
+#[test]
+fn a_cone_band_with_a_rational_spline_rim_repairs_winding() {
+    let mut asm = Assembly::new(1e-6, None);
+    let (lower, lower_forward) = add_circle_edge(&mut asm, 1, 3.0, 0.0, 0.0);
+    let (upper, upper_forward) = add_circle_edge(&mut asm, 2, 5.0, 2.0, 0.0);
+    let edge = &mut asm.edges[upper as usize];
+    let (curve, interval) = crate::kernel::form::curve(&edge.curve, edge.interval).unwrap();
+    assert!(matches!(curve, BCurve::RationalSpline { .. }));
+    edge.curve = curve;
+    edge.interval = interval;
+
+    let cone = BSurface::Cone {
+        frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        radius_at_origin: 3.0,
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+    let bounds = vec![Bound::Edges(vec![(lower, lower_forward)]), Bound::Edges(vec![(upper, upper_forward)])];
+    let face = asm.add_face(3, cone, bounds, None, true).unwrap();
+    assert_eq!(asm.add_seams(&mut [vec![(face, true)]]).unwrap(), (1, 0));
+    assert_eq!(asm.inner_loops_turned, 1);
+    assert_eq!(asm.faces[face as usize].loops.len(), 1);
+}
+
 /// #25900: a cone with an apex vertex loop and a mid-height groove (apex cap + upper band in one
 /// conical face) splits into a pole cap and a band and closes with the exact analytic volume.
 #[test]
