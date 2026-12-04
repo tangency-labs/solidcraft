@@ -1,0 +1,447 @@
+//! GD&T on a drawing (#26059): feature control frames and datum features on its views, and the
+//! drawing's ISO or ASME choice. The grammar is #7362's ([`solidcraft_geom::gdt`]); the record and
+//! what needs attention are [`solidcraft_doc::drawing::gdt`]'s.
+//!
+//! Adding or editing refuses a frame its standard or pick refuses, and a datum letter no datum
+//! feature has, so a frame is right when it is made. What later breaks one (a datum feature deleted
+//! or given another letter, the standard changed, a lost reference) never deletes or changes the
+//! frame: the reply lists the frames that now need attention, and so does `drawing.check`.
+
+use std::sync::Arc;
+
+use serde_json::Value;
+use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::dimension::Status;
+use solidcraft_doc::drawing::gdt::{self, Attention, Controls, DatumFeature, FeatureFrame, check_letters, choices};
+use solidcraft_doc::ids;
+use solidcraft_geom::gdt::{Characteristic, DatumReference, Feature, Standard, Zone, ZoneShape};
+
+use super::CommandSpec;
+use super::drawing_dimension::status_words;
+use super::drawing_view::check_drawn;
+use crate::params::bad;
+use crate::schema::drawing_gdt::{
+    ChangeResult, ChoiceResult, ChoicesParams, ChoicesResult, ControlsParam, DatumAddParams, DatumEditParams, DatumParams, DatumRefParam,
+    DatumResult, FrameAddParams, FrameEditParams, FrameParams, FrameResult, PickKind, StandardParams, StandardResult, standard_word,
+};
+use crate::schema::{TypedContract, output_schema_for};
+use crate::{EngineError, Result, Session};
+
+const FRAME_ADD: &str = "drawing.gdt.frame.add";
+const FRAME_EDIT: &str = "drawing.gdt.frame.edit";
+const FRAME_INSPECT: &str = "drawing.gdt.frame.inspect";
+const FRAME_REMOVE: &str = "drawing.gdt.frame.remove";
+const DATUM_ADD: &str = "drawing.gdt.datum.add";
+const DATUM_EDIT: &str = "drawing.gdt.datum.edit";
+const DATUM_INSPECT: &str = "drawing.gdt.datum.inspect";
+const DATUM_REMOVE: &str = "drawing.gdt.datum.remove";
+const STANDARD: &str = "drawing.gdt.standard";
+const CHOICES: &str = "drawing.gdt.choices";
+
+const FRAME_ADD_CONTRACT: TypedContract<FrameAddParams> = TypedContract::new();
+const FRAME_EDIT_CONTRACT: TypedContract<FrameEditParams> = TypedContract::new();
+const FRAME_CONTRACT: TypedContract<FrameParams> = TypedContract::new();
+const DATUM_ADD_CONTRACT: TypedContract<DatumAddParams> = TypedContract::new();
+const DATUM_EDIT_CONTRACT: TypedContract<DatumEditParams> = TypedContract::new();
+const DATUM_CONTRACT: TypedContract<DatumParams> = TypedContract::new();
+const STANDARD_CONTRACT: TypedContract<StandardParams> = TypedContract::new();
+const CHOICES_CONTRACT: TypedContract<ChoicesParams> = TypedContract::new();
+
+pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new(FRAME_ADD, "Add Feature Control Frame", crate::checked!("drawing.gdt.frame.add", frame_add))
+        .icon("new").in_drawing().doc_only().contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<FrameResult>)
+        .params("view: id; controls; at: [x, y] the frame's lower-left corner, paper mm from the view's centre; characteristic: straightness|flatness|roundness|cylindricity|line_profile|surface_profile|parallelism|perpendicularity|angularity|position|concentricity|symmetry|circular_runout|total_runout; tolerance_mm; diameter?: bool; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] primary to tertiary, letters of the drawing's datum features; dry_run? → the frame, its text and status. The drawing's standard (drawing.gdt.standard) and the pick decide what is allowed (drawing.gdt.choices): an edge or a face is a surface, a size dimension a feature of size. One undo step."),
+    CommandSpec::new(FRAME_EDIT, "Edit Feature Control Frame", crate::checked!("drawing.gdt.frame.edit", frame_edit))
+        .icon("edit").in_drawing().doc_only().contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
+        .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, diameter?, material?, projected_height_mm? (0 removes it), datums?}; dry_run? → what changed. The frame after the change keeps the add rules. One undo step if changed."),
+    CommandSpec::new(FRAME_INSPECT, "Inspect Feature Control Frame", crate::checked!("drawing.gdt.frame.inspect", frame_inspect))
+        .icon("inspect").in_drawing().noundo().doc_only().contract(&FRAME_CONTRACT).output(output_schema_for::<FrameResult>)
+        .params("frame: id → the saved record, its text, its reference's status and why it needs attention (a datum letter no datum feature has, a grammar the standard or pick refuses, a lost reference)."),
+    CommandSpec::new(FRAME_REMOVE, "Remove Feature Control Frame", crate::checked!("drawing.gdt.frame.remove", frame_remove))
+        .icon("delete").in_drawing().doc_only().contract(&FRAME_CONTRACT).output(output_schema_for::<ChangeResult>)
+        .params("frame: id → removed. One undo step."),
+    CommandSpec::new(DATUM_ADD, "Add Datum Feature", crate::checked!("drawing.gdt.datum.add", datum_add))
+        .icon("new").in_drawing().doc_only().contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<DatumResult>)
+        .params("view: id; controls; at: [x, y] the middle of the box's lower side, paper mm from the view's centre; letters?: one or two capitals without I, O and Q, not already used (default: the next free letter); dry_run? → the datum feature. One undo step."),
+    CommandSpec::new(DATUM_EDIT, "Edit Datum Feature", crate::checked!("drawing.gdt.datum.edit", datum_edit))
+        .icon("edit").in_drawing().doc_only().contract(&DATUM_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
+        .params("datum: id; set: {controls?, at?, letters?}; dry_run? → what changed, and needs_attention: the frames that name its old letters, which no datum feature has now. Frames are never changed by it. One undo step if changed."),
+    CommandSpec::new(DATUM_INSPECT, "Inspect Datum Feature", crate::checked!("drawing.gdt.datum.inspect", datum_inspect))
+        .icon("inspect").in_drawing().noundo().doc_only().contract(&DATUM_CONTRACT).output(output_schema_for::<DatumResult>)
+        .params("datum: id → the saved record, its reference's status, the frames that name its letters."),
+    CommandSpec::new(DATUM_REMOVE, "Remove Datum Feature", crate::checked!("drawing.gdt.datum.remove", datum_remove))
+        .icon("delete").in_drawing().doc_only().contract(&DATUM_CONTRACT).output(output_schema_for::<ChangeResult>)
+        .params("datum: id → removed, and needs_attention: the frames that name its letters, which stay and need attention. One undo step."),
+    CommandSpec::new(STANDARD, "Set GD&T Standard", crate::checked!("drawing.gdt.standard", standard))
+        .icon("edit").in_drawing().doc_only().contract(&STANDARD_CONTRACT).output(output_schema_for::<StandardResult>)
+        .params("standard: iso|asme → the drawing's GD&T standard, saved with it, and needs_attention: frames it refuses (concentricity and symmetry are ISO only). Unset, a drawing on an ISO 216 A-size first sheet reads as ISO, any other as ASME. One undo step if changed."),
+    CommandSpec::new(CHOICES, "GD&T Choices", crate::checked!("drawing.gdt.choices", choices_of))
+        .icon("inspect").in_drawing().noundo().doc_only().contract(&CHOICES_CONTRACT).output(output_schema_for::<ChoicesResult>)
+        .params("pick: surface (an edge or a face) | size (a size dimension); characteristic → the drawing's standard, each characteristic with why_not when the pick or standard refuses it, the options (diameter, material, projected, datums) with why_not, needs_datum, the datum letters on the drawing and the next free one. Read-only."),
+];
+
+fn json(value: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(value).map_err(EngineError::from)
+}
+
+/// `controls` as the record saves it, read on view `view`: refused when it names nothing, or a part
+/// the view doesn't draw, or a dimension that isn't a size of the same view.
+fn read_controls(s: &Session, record: &Drawing, view: u64, controls: &ControlsParam, cmd: &str) -> Result<Controls> {
+    let controls = match controls {
+        ControlsParam::Edge(edge) => {
+            Controls::Edge { edge: s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(|e| bad(cmd, e.to_string()))?, along: None }
+        }
+        ControlsParam::Face { face, end } => {
+            Controls::Face { face: s.doc.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(cmd, e.to_string()))?, end: *end }
+        }
+        ControlsParam::Dimension(id) => {
+            let dimension = record.dimension(id.0).ok_or_else(|| bad(cmd, format!("the drawing has no dimension {}", ids::encode(id.0))))?;
+            if dimension.view != view {
+                return Err(bad(cmd, "a dimension it controls is in its own view"));
+            }
+            if !gdt::is_size(&dimension.kind) {
+                return Err(bad(cmd, "a frame or datum goes on a size dimension, not an angle or a set"));
+            }
+            Controls::Dimension(id.0)
+        }
+    };
+    if let Some(reference) = controls.reference() {
+        check_drawn(s, record, view, [reference], cmd)?;
+    }
+    let (status, _) = s.doc.resolve_controls(&s.model, record, &controls);
+    if !matches!(status, Status::Ok) {
+        let (word, why, _) = status_words(status);
+        return Err(bad(cmd, why.unwrap_or_else(|| format!("the reference is {word}"))));
+    }
+    Ok(controls)
+}
+
+fn datums(record: &Drawing, given: &[DatumRefParam], cmd: &str) -> Result<Vec<DatumReference>> {
+    given
+        .iter()
+        .map(|d| {
+            check_letters(&d.letters).map_err(|e| bad(cmd, e.to_string()))?;
+            if record.datum_lettered(&d.letters).is_none() {
+                return Err(bad(cmd, format!("no datum feature on the drawing is lettered {}: add it first (drawing.gdt.datum.add)", d.letters)));
+            }
+            Ok(DatumReference { identifier: d.letters.clone(), material: d.material.and_then(|m| m.modifier()) })
+        })
+        .collect()
+}
+
+fn check_frame(record: &Drawing, frame: &FeatureFrame, cmd: &str) -> Result<()> {
+    frame.frame(record.gdt_standard_in_use()).validate().map_err(|e| bad(cmd, e.0))?;
+    Ok(())
+}
+
+fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: FrameAddParams = crate::schema::read(FRAME_ADD, p)?;
+    let record = s.drawing(FRAME_ADD)?.clone();
+    let view = request.view.0;
+    record.view(view).ok_or_else(|| bad(FRAME_ADD, format!("the drawing has no view {}", ids::encode(view))))?;
+    let controls = read_controls(s, &record, view, &request.controls, FRAME_ADD)?;
+    let zone = Zone {
+        value_mm: request.tolerance_mm,
+        shape: if request.diameter { ZoneShape::Diameter } else { ZoneShape::Width },
+        material: request.material.and_then(|m| m.modifier()),
+        projected_height_mm: request.projected_height_mm,
+    };
+    let datums = datums(&record, &request.datums, FRAME_ADD)?;
+    let id = record.allocate_id(&mut s.ids).map_err(|e| bad(FRAME_ADD, e.to_string()))?;
+    let frame = FeatureFrame { id, view, controls, at: request.at, characteristic: request.characteristic.0, zone, datums };
+    check_frame(&record, &frame, FRAME_ADD)?;
+    let mut probe = (*record).clone();
+    probe.feature_frames.add([Arc::new(frame.clone())]);
+    probe.validate().map_err(|e| bad(FRAME_ADD, e.to_string()))?;
+    if request.dry_run {
+        let mut reply = frame_reply(s, &probe, id)?;
+        reply.dry_run = true;
+        return json(reply);
+    }
+    s.edit_drawing(FRAME_ADD, |d| {
+        d.feature_frames.add([Arc::new(frame)]);
+        Ok(())
+    })?;
+    json(frame_reply(s, s.drawing(FRAME_ADD)?, id)?)
+}
+
+fn frame_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: FrameEditParams = crate::schema::read(FRAME_EDIT, p)?;
+    let id = request.frame.0;
+    let record = s.drawing(FRAME_EDIT)?.clone();
+    let old = record.feature_frame(id).ok_or_else(|| bad(FRAME_EDIT, format!("no feature control frame {}", ids::encode(id))))?;
+    let set = &request.set;
+    let mut new = old.clone();
+    let mut changed = Vec::new();
+    if let Some(controls) = &set.controls {
+        new.controls = read_controls(s, &record, old.view, controls, FRAME_EDIT)?;
+    }
+    if let Some(at) = set.at {
+        new.at = at;
+    }
+    if let Some(c) = set.characteristic {
+        new.characteristic = c.0;
+    }
+    if let Some(value) = set.tolerance_mm {
+        new.zone.value_mm = value;
+    }
+    if let Some(diameter) = set.diameter {
+        new.zone.shape = if diameter { ZoneShape::Diameter } else { ZoneShape::Width };
+    }
+    if let Some(material) = set.material {
+        new.zone.material = material.modifier();
+    }
+    if let Some(height) = set.projected_height_mm {
+        new.zone.projected_height_mm = (height != 0.0).then_some(height);
+    }
+    if let Some(given) = &set.datums {
+        new.datums = datums(&record, given, FRAME_EDIT)?;
+    }
+    for (field, differs) in [
+        ("controls", new.controls != old.controls),
+        ("at", new.at != old.at),
+        ("characteristic", new.characteristic != old.characteristic),
+        ("zone", new.zone != old.zone),
+        ("datums", new.datums != old.datums),
+    ] {
+        if differs {
+            changed.push(field.to_owned());
+        }
+    }
+    check_frame(&record, &new, FRAME_EDIT)?;
+    let reply = ChangeResult { id: ids::encode(id), changed: changed.clone(), needs_attention: Vec::new(), dry_run: request.dry_run };
+    if request.dry_run || changed.is_empty() {
+        return json(reply);
+    }
+    s.edit_drawing(FRAME_EDIT, |d| {
+        let index = d.feature_frames.index_of(id).ok_or_else(|| bad(FRAME_EDIT, "the frame no longer exists"))?;
+        if let Some(slot) = d.feature_frames.get_mut(index) {
+            *slot = Arc::new(new);
+        }
+        Ok(())
+    })?;
+    json(reply)
+}
+
+fn frame_remove(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = crate::schema::read::<FrameParams>(FRAME_REMOVE, p)?.frame.0;
+    s.edit_drawing(FRAME_REMOVE, |d| {
+        let index = d.feature_frames.index_of(id).ok_or_else(|| bad(FRAME_REMOVE, format!("no feature control frame {}", ids::encode(id))))?;
+        d.feature_frames.remove(index);
+        Ok(())
+    })?;
+    json(ChangeResult { id: ids::encode(id), changed: vec!["removed".into()], needs_attention: Vec::new(), dry_run: false })
+}
+
+fn frame_inspect(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = crate::schema::read::<FrameParams>(FRAME_INSPECT, p)?.frame.0;
+    json(frame_reply(s, s.drawing(FRAME_INSPECT)?, id)?)
+}
+
+/// Why each GD&T record of `d` needs attention, in a sentence, by its id: its reference's status
+/// first, then [`Drawing::gdt_findings`].
+pub fn attention(s: &Session, d: &Drawing) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let reference = |controls: &Controls| match s.doc.resolve_controls(&s.model, d, controls).0 {
+        Status::Ok | Status::Overridden => None,
+        status => {
+            let (word, why, _) = status_words(status);
+            Some(why.unwrap_or_else(|| format!("its reference is {word}")))
+        }
+    };
+    for f in &d.feature_frames {
+        out.extend(reference(&f.controls).map(|why| (f.id, why)));
+    }
+    for datum in &d.datum_features {
+        out.extend(reference(&datum.controls).map(|why| (datum.id, why)));
+    }
+    for finding in d.gdt_findings() {
+        out.push(match finding {
+            Attention::MissingDatum { frame, letters } => (frame, format!("no datum feature on the drawing is lettered {letters}")),
+            Attention::InvalidFrame { frame, why } => (frame, why),
+            Attention::DuplicateDatum { datum, letters } => (datum, format!("another datum feature is lettered {letters} too")),
+        });
+    }
+    out
+}
+
+fn frame_reply(s: &Session, d: &Drawing, id: u64) -> Result<FrameResult> {
+    let frame = d.feature_frame(id).ok_or_else(|| bad(FRAME_INSPECT, format!("no feature control frame {}", ids::encode(id))))?;
+    let standard = d.gdt_standard_in_use();
+    let (status, ..) = status_words(s.doc.resolve_controls(&s.model, d, &frame.controls).0);
+    Ok(FrameResult {
+        frame: ids::encode(id),
+        view: ids::encode(frame.view),
+        record: json(frame)?,
+        standard: standard_word(standard).into(),
+        text: frame.frame(standard).text().ok(),
+        status: status.into(),
+        attention: attention(s, d).into_iter().filter(|(of, _)| *of == id).map(|(_, why)| why).collect(),
+        dry_run: false,
+    })
+}
+
+fn datum_add(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: DatumAddParams = crate::schema::read(DATUM_ADD, p)?;
+    let record = s.drawing(DATUM_ADD)?.clone();
+    let view = request.view.0;
+    record.view(view).ok_or_else(|| bad(DATUM_ADD, format!("the drawing has no view {}", ids::encode(view))))?;
+    let controls = read_controls(s, &record, view, &request.controls, DATUM_ADD)?;
+    let letters = match request.letters {
+        Some(letters) => letters,
+        None => record.next_datum_letter().ok_or_else(|| bad(DATUM_ADD, "every datum letter is taken"))?,
+    };
+    check_free_letters(&record, &letters, None, DATUM_ADD)?;
+    let id = record.allocate_id(&mut s.ids).map_err(|e| bad(DATUM_ADD, e.to_string()))?;
+    let datum = DatumFeature { id, view, controls, at: request.at, letters };
+    let mut probe = (*record).clone();
+    probe.datum_features.add([Arc::new(datum.clone())]);
+    probe.validate().map_err(|e| bad(DATUM_ADD, e.to_string()))?;
+    if request.dry_run {
+        let mut reply = datum_reply(s, &probe, id)?;
+        reply.dry_run = true;
+        return json(reply);
+    }
+    s.edit_drawing(DATUM_ADD, |d| {
+        d.datum_features.add([Arc::new(datum)]);
+        Ok(())
+    })?;
+    json(datum_reply(s, s.drawing(DATUM_ADD)?, id)?)
+}
+
+fn check_free_letters(record: &Drawing, letters: &str, except: Option<u64>, cmd: &str) -> Result<()> {
+    check_letters(letters).map_err(|e| bad(cmd, e.to_string()))?;
+    match record.datum_features.iter().find(|d| d.letters == letters && Some(d.id) != except) {
+        Some(_) => Err(bad(cmd, format!("datum {letters} is already on the drawing: choose another letter"))),
+        None => Ok(()),
+    }
+}
+
+/// The frames that name `letters` and that no other datum feature than `gone` would answer.
+fn orphaned(d: &Drawing, letters: &str, gone: u64) -> Vec<String> {
+    if d.datum_features.iter().any(|other| other.id != gone && other.letters == letters) {
+        return Vec::new();
+    }
+    d.frames_naming(letters).into_iter().map(ids::encode).collect()
+}
+
+fn datum_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: DatumEditParams = crate::schema::read(DATUM_EDIT, p)?;
+    let id = request.datum.0;
+    let record = s.drawing(DATUM_EDIT)?.clone();
+    let old = record.datum_feature(id).ok_or_else(|| bad(DATUM_EDIT, format!("no datum feature {}", ids::encode(id))))?;
+    let mut new = old.clone();
+    if let Some(controls) = &request.set.controls {
+        new.controls = read_controls(s, &record, old.view, controls, DATUM_EDIT)?;
+    }
+    if let Some(at) = request.set.at {
+        new.at = at;
+    }
+    let mut needs_attention = Vec::new();
+    if let Some(letters) = &request.set.letters
+        && *letters != old.letters
+    {
+        check_free_letters(&record, letters, Some(id), DATUM_EDIT)?;
+        needs_attention = orphaned(&record, &old.letters, id);
+        new.letters = letters.clone();
+    }
+    let changed: Vec<String> = [("controls", new.controls != old.controls), ("at", new.at != old.at), ("letters", new.letters != old.letters)]
+        .into_iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(field, _)| field.to_owned())
+        .collect();
+    let reply = ChangeResult { id: ids::encode(id), changed: changed.clone(), needs_attention, dry_run: request.dry_run };
+    if request.dry_run || changed.is_empty() {
+        return json(reply);
+    }
+    s.edit_drawing(DATUM_EDIT, |d| {
+        let index = d.datum_features.index_of(id).ok_or_else(|| bad(DATUM_EDIT, "the datum feature no longer exists"))?;
+        if let Some(slot) = d.datum_features.get_mut(index) {
+            *slot = Arc::new(new);
+        }
+        Ok(())
+    })?;
+    json(reply)
+}
+
+fn datum_remove(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = crate::schema::read::<DatumParams>(DATUM_REMOVE, p)?.datum.0;
+    let record = s.drawing(DATUM_REMOVE)?.clone();
+    let datum = record.datum_feature(id).ok_or_else(|| bad(DATUM_REMOVE, format!("no datum feature {}", ids::encode(id))))?;
+    let needs_attention = orphaned(&record, &datum.letters, id);
+    s.edit_drawing(DATUM_REMOVE, |d| {
+        let index = d.datum_features.index_of(id).ok_or_else(|| bad(DATUM_REMOVE, "the datum feature no longer exists"))?;
+        d.datum_features.remove(index);
+        Ok(())
+    })?;
+    json(ChangeResult { id: ids::encode(id), changed: vec!["removed".into()], needs_attention, dry_run: false })
+}
+
+fn datum_inspect(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = crate::schema::read::<DatumParams>(DATUM_INSPECT, p)?.datum.0;
+    json(datum_reply(s, s.drawing(DATUM_INSPECT)?, id)?)
+}
+
+fn datum_reply(s: &Session, d: &Drawing, id: u64) -> Result<DatumResult> {
+    let datum = d.datum_feature(id).ok_or_else(|| bad(DATUM_INSPECT, format!("no datum feature {}", ids::encode(id))))?;
+    let (status, ..) = status_words(s.doc.resolve_controls(&s.model, d, &datum.controls).0);
+    Ok(DatumResult {
+        datum: ids::encode(id),
+        view: ids::encode(datum.view),
+        record: json(datum)?,
+        letters: datum.letters.clone(),
+        status: status.into(),
+        attention: attention(s, d).into_iter().filter(|(of, _)| *of == id).map(|(_, why)| why).collect(),
+        frames: d.frames_naming(&datum.letters).into_iter().map(ids::encode).collect(),
+        dry_run: false,
+    })
+}
+
+fn standard(s: &mut Session, p: &Value) -> Result<Value> {
+    let wanted = crate::schema::read::<StandardParams>(STANDARD, p)?.standard.0;
+    let record = s.drawing(STANDARD)?;
+    let changed = record.gdt_standard != Some(wanted);
+    let refused = |d: &Drawing| -> Vec<u64> {
+        d.gdt_findings().into_iter().filter_map(|f| if let Attention::InvalidFrame { frame, .. } = f { Some(frame) } else { None }).collect()
+    };
+    let before = refused(record);
+    if changed {
+        s.edit_drawing(STANDARD, |d| {
+            d.gdt_standard = Some(wanted);
+            Ok(())
+        })?;
+    }
+    let after = refused(s.drawing(STANDARD)?);
+    let needs_attention = after.into_iter().filter(|id| !before.contains(id)).map(ids::encode).collect();
+    json(StandardResult { standard: standard_word(wanted).into(), changed, needs_attention })
+}
+
+fn choices_of(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: ChoicesParams = crate::schema::read(CHOICES, p)?;
+    let d = s.drawing(CHOICES)?;
+    let standard: Standard = d.gdt_standard_in_use();
+    let feature = match request.pick {
+        PickKind::Surface => Feature::Surface,
+        PickKind::Size => Feature::DerivedFeatureOfSize,
+    };
+    let found = choices(standard, feature, request.characteristic.0);
+    let name = |c: Characteristic| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let option = |name: &str, why: Option<String>| ChoiceResult { name: name.into(), why_not: why };
+    json(ChoicesResult {
+        standard: standard_word(standard).into(),
+        characteristics: found.characteristics.into_iter().map(|(c, why)| ChoiceResult { name: name(c), why_not: why }).collect(),
+        options: vec![
+            option("diameter", found.diameter),
+            option("material", found.material),
+            option("projected", found.projected),
+            option("datums", found.datums),
+        ],
+        needs_datum: found.needs_datum,
+        letters: d.datum_features.iter().map(|datum| datum.letters.clone()).collect(),
+        next_letter: d.next_datum_letter(),
+    })
+}
+
+#[cfg(test)]
+#[path = "drawing_gdt_tests.rs"]
+mod tests;
