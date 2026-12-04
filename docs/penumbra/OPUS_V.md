@@ -47,8 +47,7 @@ shadow flags in an additional trial setup; this retains the light rig and
 stochastic glass/refraction paths, but is not finite-light caustic parity.
 
 This was the first complete frame from the private candidate, not qualified
-high-quality output and not a release claim. A 768×432, 12-sample stress test
-is still exposing optical-boundary ambiguities and is intentionally refused.
+high-quality output and not a release claim. An initial 768×432, 12-sample stress test exposed optical-boundary ambiguities and was intentionally refused.
 The pilot image and EXR remain private; the repository contains no original
 CAD asset, retained coordinates, renderer captures of the full private project
 or material-identifying data.
@@ -68,3 +67,7 @@ calculation; diagnostic errors are not dropped from the image.
 This still qualifies only the expressly named compatibility trial, not the
 unmodified source render settings, a production contact material, or final
 quality. Wider raster and higher sample-count runs remain acceptance tests.
+
+The subsequent private 1280×720, 24-sample frame also completed on the
+RX 9070 XT, with all 609 bodies and 11 lights admitted, no trajectory errors,
+and decoded PNG and finite raw linear EXR. This is not a final denoised master.
