@@ -100,6 +100,28 @@ fn profile_fallback_notes_keep_neighbouring_warnings_and_names_with_markers() {
     assert_eq!(read.sketch, "Plate bounded by rim");
     assert_eq!(read.sides, "inside `l1`");
 
+    // A quoted curve in the sketch name must not be taken as a bounded-cut clause: the sided
+    // clause nearest the cut terminator wins and the full sketch name is kept.
+    let sided_after_quoted_bounded = concat!(
+        "the profile of Plate bounded by `rim` that lies inside `l1` is cut by another curve now; ",
+        "using the 2 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(sided_after_quoted_bounded);
+    assert_eq!(read.kind, ProfileFallbackKind::SidedCut);
+    assert_eq!(read.sketch, "Plate bounded by `rim`");
+    assert_eq!(read.sides, "inside `l1`");
+
+    // A quoted curve id may itself contain the structural wording; it must stay one unit and be
+    // read as a bounded cut, not split into a sketch name and side clause.
+    let curve_id_with_lies = concat!(
+        "the profile of Plate bounded by `l1 that lies east`, `a2` is cut by another curve now; ",
+        "using the 2 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(curve_id_with_lies);
+    assert_eq!(read.kind, ProfileFallbackKind::CutByCurve);
+    assert_eq!(read.sketch, "Plate");
+    assert_eq!(read.curves, "`l1 that lies east`, `a2`");
+
     let joined_shared_then_hairline = concat!(
         "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves; ",
         "no profile of Second is bounded by exactly `s2` any more (`s2` no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves",
@@ -130,6 +152,61 @@ fn profile_fallback_notes_keep_neighbouring_warnings_and_names_with_markers() {
     let read = read_back(cut_in_name);
     assert_eq!(read.kind, ProfileFallbackKind::SharedCurves);
     assert_eq!(read.sketch, "Plate is cut by another curve now; using the draft");
+
+    // A rejected note must not consume the next note's terminator and name: keep the rejected
+    // prefix in `before` and read the valid shared-curves note for `Second`.
+    let rejected_then_shared = concat!(
+        "no profile of Sketch1 is bounded by exactly curves any more; ",
+        "no profile of Second is bounded by exactly `l1` any more (`l1` no longer on it); ",
+        "using the profile that shares 1 of its 2 curves",
+    );
+    let read = read_back(rejected_then_shared);
+    assert_eq!(read.kind, ProfileFallbackKind::SharedCurves);
+    assert_eq!(read.sketch, "Second");
+    assert_eq!(read.before, "no profile of Sketch1 is bounded by exactly curves any more; ");
+
+    // A rejected cut note must not swallow a later cut note either.
+    let rejected_then_cut = concat!(
+        "the profile of Broken bounded by curves is cut by another curve now; ",
+        "the profile of Good bounded by `l1` is cut by another curve now; ",
+        "using the 3 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(rejected_then_cut);
+    assert_eq!(read.kind, ProfileFallbackKind::CutByCurve);
+    assert_eq!(read.sketch, "Good");
+    assert_eq!(read.before, "the profile of Broken bounded by curves is cut by another curve now; ");
+
+    // The quote-aware scan compares bytes, so a multi-byte sketch name must not panic: the old
+    // `&text[at..]` slice landed inside `É` on the first unquoted offset.
+    let unicode_name = concat!(
+        "the profile of Équerre bounded by `l1` is cut by another curve now; ",
+        "using the 2 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(unicode_name);
+    assert_eq!(read.kind, ProfileFallbackKind::CutByCurve);
+    assert_eq!(read.sketch, "Équerre");
+    assert_eq!(read.curves, "`l1`");
+
+    // Consecutive structural clauses share a space; the last one is the real cut clause and the
+    // first is part of the sketch name.
+    let repeated_bounded = concat!(
+        "the profile of Plate bounded by bounded by `l1` is cut by another curve now; ",
+        "using the 2 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(repeated_bounded);
+    assert_eq!(read.kind, ProfileFallbackKind::CutByCurve);
+    assert_eq!(read.sketch, "Plate bounded by");
+    assert_eq!(read.curves, "`l1`");
+
+    // A bounded phrase inside a quoted curve id must not beat the structural sided clause.
+    let bounded_in_curve_id = concat!(
+        "the profile of Bowl that lies inside `rim bounded by x` is cut by another curve now; ",
+        "using the 2 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(bounded_in_curve_id);
+    assert_eq!(read.kind, ProfileFallbackKind::SidedCut);
+    assert_eq!(read.sketch, "Bowl");
+    assert_eq!(read.sides, "inside `rim bounded by x`");
 
     for other in [
         "no profile of Sketch1 is bounded by exactly curves any more",

@@ -1598,6 +1598,12 @@ fn on_closed_seam(
 /// onto it. `None` where `stop` is not on such a seam, where the rest is not traced, or where it
 /// does not run from `stop` to `end`: the curve is then a candidate as it was.
 ///
+/// Not the #21416 case (#26203): a trace that never left the start, because the start lies on
+/// the seam and was taken on the side away from `end` (a split face's edge on a cone's seam,
+/// the trace leaving the domain at once). It has no direction of its own: the rest is traced
+/// from the start along the caller's `start_dir`, on the seam's side `end` lies nearer, and is
+/// the whole curve, with its UV curves on both surfaces (it does not cross the seam).
+///
 /// # Errors
 /// Those of the seam tests, the evaluations, the join and the drop.
 #[allow(clippy::too_many_arguments)]
@@ -1606,6 +1612,7 @@ fn on_across_closed_seam(
     traced: &Curve,
     stop: Point3,
     end: Point3,
+    start_dir: Vec3,
     end_dir: Option<Vec3>,
     surfaces: [(&Surface, &Extent2d); 2],
     ssi_tol: f64,
@@ -1620,11 +1627,17 @@ fn on_across_closed_seam(
         return Ok(None);
     };
     let ivl = traced.natural_interval();
-    let dir = traced
-        .evaluate(k, ivl.max(), 1, true, true)?
-        .get(1)
-        .copied()
-        .ok_or_else(|| defect(OP_SRF_SRF, SHORT_EVALUATION))?;
+    // a trace that stopped where it started has no piece to run on from
+    let from_start = traced.evaluate_point(k, ivl.min())?.distance(stop) < near;
+    let dir = if from_start {
+        start_dir
+    } else {
+        traced
+            .evaluate(k, ivl.max(), 1, true, true)?
+            .get(1)
+            .copied()
+            .ok_or_else(|| defect(OP_SRF_SRF, SHORT_EVALUATION))?
+    };
     let Ok(dir) = dir.unitize() else {
         return Ok(None);
     };
@@ -1673,7 +1686,7 @@ fn on_across_closed_seam(
         *slot = dropped;
     }
     let [uvs1, uvs2] = &uvs;
-    let Some(rest) = ignore_status(surf1.point_based_surface_intersect(
+    let Some(pi) = ignore_status(surf1.point_based_surface_intersect(
         k,
         domain1,
         surf2,
@@ -1685,7 +1698,10 @@ fn on_across_closed_seam(
         Some(ssi_tol),
         Some(PI / 6.0),
     ))?
-    .and_then(|pi| pi.curve_3d) else {
+    else {
+        return Ok(None);
+    };
+    let Some(rest) = pi.curve_3d else {
         return Ok(None);
     };
     let rest_ivl = rest.natural_interval();
@@ -1693,6 +1709,13 @@ fn on_across_closed_seam(
         || rest.evaluate_point(k, rest_ivl.max())?.distance(end) >= near
     {
         return Ok(None);
+    }
+    if from_start {
+        return Ok(Some(SrfSrfCurves {
+            curve_3d: Some(rest),
+            uv_curve1: pi.surface1_uv_curve,
+            uv_curve2: pi.surface2_uv_curve,
+        }));
     }
     joined_across_seam(k, [traced, &rest], crossed, surfaces, approx_tol)
 }
@@ -2172,6 +2195,7 @@ pub fn srf_srf_intersection_with_context(
             // error here just means that it couldn't find a solution), so the intersector's
             // own failures still mean "no curve" and the search goes on below.
             let mut fallback_dir = *dir;
+            let start_dir = *dir;
             let r = ignore_status(two_pnts_intersection(
                 k,
                 start_pnt,
@@ -2236,6 +2260,7 @@ pub fn srf_srf_intersection_with_context(
                             &curve_3d,
                             p2,
                             end_pnt,
+                            start_dir,
                             opt_end_dir,
                             [(surf1, &domain1), (surf2, &domain2)],
                             ssi_tol,

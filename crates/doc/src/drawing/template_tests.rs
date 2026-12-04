@@ -251,7 +251,7 @@ fn a_template_drops_centre_annotations_with_their_views() {
         origin_feature: 1,
         edges: vec![name.into()],
         centre: true,
-        end_of_first: false,
+        end_of_first: None,
         path: Vec::new(),
     };
     let line = d.allocate_id(&mut ids).unwrap();

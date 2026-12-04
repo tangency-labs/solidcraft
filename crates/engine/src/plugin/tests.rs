@@ -237,6 +237,7 @@ fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
         forms: vec![],
         form_source: Some(("sample".into(), parse_manifest(&serde_json::to_vec(&manifest()).unwrap(), "sample").unwrap().runtime.unwrap().entries)),
         messages: vec![],
+        usage: None,
     };
     assert!(matches!(host.open_form("make", &json!({})), Err(HostError::InteractiveRequired { .. })));
     host.session.plugin_forms_interactive = true;
@@ -623,6 +624,7 @@ fn design_host(session: Session) -> SolidCraftHost {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
     }
 }
 
@@ -715,6 +717,7 @@ fn panel_host() -> SolidCraftHost {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
     }
 }
 
@@ -879,6 +882,7 @@ fn an_importer_checks_its_own_design_apart_from_the_open_one() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
@@ -914,6 +918,7 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let catalog = host.command_catalog();
@@ -968,6 +973,7 @@ fn plugin_log_messages_accumulate_with_levels_and_appear_in_run_result() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -1053,6 +1059,7 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -1091,6 +1098,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         form_source: None,
         input_folders: Vec::new(),
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.session.plugin_state.file_grants = vec![
@@ -1155,6 +1163,7 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
         form_source: None,
         input_folders: Vec::new(),
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.session.plugin_state.file_grants = vec![FileGrant { name: "lib".into(), folder: lib.clone(), read: true, write: false }];
@@ -1207,6 +1216,7 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -1243,6 +1253,7 @@ fn nested_plugin_edits_save_their_current_token_without_retagging_at_acceptance(
         file_read_folders: Vec::new(),
         evaluation: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let before = host.session.design_token();
@@ -1287,6 +1298,7 @@ fn a_command_in_another_spelling_is_never_granted() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -2101,6 +2113,28 @@ mod native {
         drop(f);
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert_eq!(reopened.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"], 72.);
+    }
+    /// A finished run says what it used of its budgets, so an author sees the headroom before a
+    /// heavier input fails (#26189). Until then only a run that trapped reported its fuel.
+    #[test]
+    fn a_finished_run_reports_what_it_used_of_each_budget() {
+        let mut s = Session::default();
+        let one = Fixture::new("call $box").run(&mut s).unwrap()["usage"].clone();
+        let two = Fixture::new("call $box call $box").run(&mut s).unwrap()["usage"].clone();
+        let figure = |usage: &Value, name: &str| usage[name].as_u64().unwrap_or_else(|| panic!("no {name} in {usage}"));
+        for usage in [&one, &two] {
+            assert_eq!((figure(usage, "fuel_limit"), figure(usage, "host_calls_limit")), (100_000, 256), "the manifest's budgets: {usage}");
+            assert!(figure(usage, "fuel_consumed") > 0 && figure(usage, "fuel_consumed") < 100_000, "{usage}");
+            // The fixture's memory is one 64 KiB page, of the 1 MiB the manifest asks for.
+            assert_eq!((figure(usage, "memory_peak_bytes"), figure(usage, "memory_limit_bytes")), (65_536, 1_048_576), "{usage}");
+            assert!(figure(usage, "running_ms") < 5000 && figure(usage, "deadline_ms") == 5000, "{usage}");
+        }
+        // A plugin whose memory starts at three pages reports three pages.
+        let fixture = Fixture::new("call $box");
+        std::fs::write(fixture.0.join("sample/plugin.wasm"), component_with_memory_pages("call $box", 3)).unwrap();
+        assert_eq!(fixture.run(&mut s).unwrap()["usage"]["memory_peak_bytes"], 3 * 65_536);
+        assert_eq!((figure(&one, "host_calls"), figure(&two, "host_calls")), (1, 2));
+        assert!(figure(&two, "fuel_consumed") > figure(&one, "fuel_consumed"), "a second command costs fuel: {one} then {two}");
     }
     #[test]
     fn component_file_reads_and_writes_need_a_host_grant_even_when_declared() {
@@ -3314,6 +3348,7 @@ mod native {
             file_read_folders: Vec::new(),
             evaluation: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         assert_eq!(catalog_command("pointcloud.deviation").unwrap().effect, Effect::Read);
@@ -3488,6 +3523,7 @@ mod native {
                     forms: Vec::new(),
                     form_source: None,
                     messages: Vec::new(),
+                    usage: None,
                     user_data: None,
                 };
                 solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([f.0.clone()])), || {
@@ -4527,6 +4563,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let catalog = host.command_catalog();
@@ -4597,6 +4634,7 @@ fn granted_roots_allow_hidden_ancestors_but_exclude_hidden_descendants() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     solidcraft_io::vfs::scoped(None, || {
@@ -4635,6 +4673,7 @@ fn a_write_may_reach_a_missing_folder_exactly_when_its_nearest_existing_folder_i
         form_source: None,
         input_folders: Vec::new(),
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([root.clone()])), || {
@@ -7026,6 +7065,7 @@ fn user_storage_host(root: &Path, id: &str) -> SolidCraftHost {
         file_read_folders: Vec::new(),
         evaluation: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     }
 }
@@ -7465,6 +7505,7 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
     let consent = folders::DialogFolders { plugin: "sample".into(), approval: "reviewed".into(), entry: "make".into(), folders: vec![grant.clone()] };
     let host = SolidCraftHost {
         messages: Vec::new(),
+        usage: None,
         user_data: None,
         session: Session::default(),
         input_folders: vec![grant.clone()],
@@ -7865,6 +7906,7 @@ fn a_design_a_plugin_links_keeps_the_plugins_folders_for_later_reads() {
     source.execute("file.save", &json!({"path":part})).unwrap();
     let mut host = SolidCraftHost {
         messages: Vec::new(),
+        usage: None,
         user_data: None,
         session: Session::default(),
         input_folders: Vec::new(),
@@ -7906,6 +7948,7 @@ fn the_links_of_a_design_a_plugin_opens_keep_the_plugins_folders() {
     source.execute("file.save", &json!({"path":assembly})).unwrap();
     let mut host = SolidCraftHost {
         messages: Vec::new(),
+        usage: None,
         user_data: None,
         session: Session::default(),
         input_folders: Vec::new(),

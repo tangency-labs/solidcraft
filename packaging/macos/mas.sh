@@ -151,7 +151,9 @@ for code in "$APP" "$APP/Contents/MacOS/solidcraft-cli" "$APP"/Contents/PlugIns/
   info="$(codesign --display --entitlements - --xml "$code" 2>/dev/null)"
   grep -q 'com.apple.security.app-sandbox' <<<"$info" || { echo "$code is not sandboxed" >&2; exit 1; }
 done
-"$APP/Contents/MacOS/SolidCraft" --version
+# A store-signed app (distribution certificate + App Store profile) can't launch outside the store:
+# macOS kills it on start (exit 137). Only the ad-hoc build is run as a smoke test.
+if [ "$ADHOC" = 1 ]; then "$APP/Contents/MacOS/SolidCraft" --version; fi
 
 if [ "$ADHOC" = 1 ]; then
   rm -f "$ADHOC_ZIP"

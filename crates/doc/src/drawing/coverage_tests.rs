@@ -38,7 +38,7 @@ fn corner(edges: &[&str]) -> ModelPoint {
         origin_feature: 1,
         edges: edges.iter().map(|e| e.to_string()).collect(),
         centre: false,
-        end_of_first: false,
+        end_of_first: None,
         path: Vec::new(),
     }
 }

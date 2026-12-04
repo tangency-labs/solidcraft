@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.mesh_convert.method": "Method",
+    "ui.mesh_convert.method.reconstruct": "Reconstruct",
+    "ui.mesh_convert.method.standard": "Standard",
+    "ui.mesh_convert.method_tip": "Standard: planes and cylinders where they can be certified, else the mesh's facets. Reconstruct: the mesh is painted into faces, each fitted a plane, cylinder, cone, sphere or torus within the tolerance; faces no primitive holds stay facets."
+  },
+  "ar": {
+    "ui.mesh_convert.method": "الطريقة",
+    "ui.mesh_convert.method.reconstruct": "إعادة البناء",
+    "ui.mesh_convert.method.standard": "قياسي",
+    "ui.mesh_convert.method_tip": "قياسي: مستويات وأسطوانات حيث يمكن التحقق منها، وإلا فأوجه الشبكة. إعادة البناء: تُقسَّم الشبكة إلى أوجه، ويُلائَم لكل منها مستوٍ أو أسطوانة أو مخروط أو كرة أو طارة ضمن التفاوت؛ وتبقى الأوجه التي لا يناسبها شكل أساسي أوجهًا مسطحة."
+  },
+  "de": {
+    "ui.mesh_convert.method": "Methode",
+    "ui.mesh_convert.method.reconstruct": "Rekonstruieren",
+    "ui.mesh_convert.method.standard": "Standard",
+    "ui.mesh_convert.method_tip": "Standard: Ebenen und Zylinder, wo sie sich nachweisen lassen, sonst die Facetten des Netzes. Rekonstruieren: Das Netz wird in Flächen eingeteilt, jede wird innerhalb der Toleranz an eine Ebene, einen Zylinder, Kegel, eine Kugel oder einen Torus angepasst; Flächen, die keine Grundform trägt, bleiben Facetten."
+  },
+  "he": {
+    "ui.mesh_convert.method": "שיטה",
+    "ui.mesh_convert.method.reconstruct": "שחזור",
+    "ui.mesh_convert.method.standard": "רגיל",
+    "ui.mesh_convert.method_tip": "רגיל: מישורים וגלילים במקום שבו ניתן לאשר אותם, ואחרת הפאות של הרשת. שחזור: הרשת מחולקת לפאות, ולכל אחת מותאם מישור, גליל, חרוט, כדור או טורוס בתוך הטולרנס; פאות שאף צורה בסיסית אינה מתאימה להן נשארות פאות שטוחות."
+  },
+  "ja": {
+    "ui.mesh_convert.method": "方法",
+    "ui.mesh_convert.method.reconstruct": "再構築",
+    "ui.mesh_convert.method.standard": "標準",
+    "ui.mesh_convert.method_tip": "標準: 確認できる箇所は平面と円柱、それ以外はメッシュのファセット。再構築: メッシュを面に分け、各面を公差内で平面・円柱・円錐・球・トーラスに当てはめます。どの基本形状にも合わない面はファセットのままです。"
+  },
+  "ko": {
+    "ui.mesh_convert.method": "방법",
+    "ui.mesh_convert.method.reconstruct": "재구성",
+    "ui.mesh_convert.method.standard": "표준",
+    "ui.mesh_convert.method_tip": "표준: 확인할 수 있는 곳은 평면과 원통, 그 외는 메시의 패싯. 재구성: 메시를 면으로 나누고 각 면을 공차 안에서 평면, 원통, 원뿔, 구 또는 토러스에 맞춥니다. 어떤 기본 형상도 맞지 않는 면은 패싯으로 남습니다."
+  },
+  "vi": {
+    "ui.mesh_convert.method": "Phương pháp",
+    "ui.mesh_convert.method.reconstruct": "Tái dựng",
+    "ui.mesh_convert.method.standard": "Tiêu chuẩn",
+    "ui.mesh_convert.method_tip": "Tiêu chuẩn: mặt phẳng và hình trụ ở nơi có thể xác nhận, còn lại là các mặt tam giác của lưới. Tái dựng: lưới được chia thành các mặt, mỗi mặt được khớp với mặt phẳng, hình trụ, hình nón, hình cầu hoặc hình xuyến trong dung sai; mặt nào không khớp hình cơ bản nào vẫn giữ các mặt tam giác."
+  },
+  "zh": {
+    "ui.mesh_convert.method": "方法",
+    "ui.mesh_convert.method.reconstruct": "重建",
+    "ui.mesh_convert.method.standard": "标准",
+    "ui.mesh_convert.method_tip": "标准：可确认处为平面和圆柱，其余为网格的面片。重建：将网格划分为若干面，每个面在公差内拟合为平面、圆柱、圆锥、球面或圆环面；没有基本形状能拟合的面保留为面片。"
+  }
+}
