@@ -5053,4 +5053,55 @@ mod tests {
             "the turned cone is taken as the moved one, {off} off it a quarter turn on"
         );
     }
+
+    /// solidcore#3472 (review): the moved cone is built as a full turn and reparameterised
+    /// onto the face's own NURB domain, so on a cone that sweeps less than a full turn (a
+    /// profile revolved by 90°) each parameter of the face lands at another angle: the moved
+    /// cone still lies on the given cone, but not at the face's points. Such a cone is taken
+    /// only where each of the face's parameters keeps its point, `own`'s point there moved by
+    /// the shift along the axis; here it does not (up to about 8 off), so the given cone is used as
+    /// it came, as before the bound.
+    #[test]
+    fn a_part_cone_moved_past_its_apex_is_taken_only_where_its_parameters_keep_their_points() {
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let tolerance = 1e-6;
+        let mut cone = Cone::new_bounded(
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            4.0,
+            2.0,
+            0.0,
+            90.0,
+            2.0,
+            false,
+            false,
+            false,
+        );
+        cone.make_nurb(&k).unwrap();
+        let axis = cone.rev.position.z_axis();
+        let own = Surface::from(cone.clone());
+        let face_domain = own.natural_uv_domain_with_nurb(&k).unwrap();
+        let offset = cone
+            .create_offset_surface(&k, -2.9, tolerance)
+            .unwrap()
+            .unwrap();
+        let shift = (offset.apex(&k).unwrap().point - cone.apex(&k).unwrap().point).dot(axis);
+        let offset = Surface::from(offset);
+        let moved = moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance).unwrap();
+        if let Some(moved) = &moved {
+            for (s, t) in [(0.0, 0.5), (0.5, 0.5), (1.0, 0.0), (1.0, 1.0)] {
+                let uv = face_domain.evaluate(s, t);
+                let at = moved.evaluate_point(&k, uv).unwrap();
+                let want = own.evaluate_point(&k, uv).unwrap() + shift * axis;
+                assert!(
+                    at.distance(want) <= tolerance,
+                    "at {uv:?} the moved cone is {} from the face's point moved by {shift}",
+                    at.distance(want)
+                );
+            }
+        }
+        assert!(moved.is_none(), "the part cone's moved cone is taken");
+    }
 }
