@@ -321,6 +321,21 @@ pub fn hint_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> boo
     })
 }
 
+/// Expression row that lets the host format the value after its editor loses focus.
+pub fn committing_expr_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str, positive: bool, commit: impl FnOnce(&mut String)) -> bool {
+    scrub_row(ui, label, |ui, scrub| {
+        if let Some(scrub) = scrub {
+            super::fields::scrub(ui, scrub, value, positive);
+        }
+        let (enter, _, response) = super::fields::editor(ui, value, hint, true);
+        if response.lost_focus() {
+            commit(value);
+            ui.ctx().request_repaint();
+        }
+        enter
+    })
+}
+
 /// Expression row with a hint whose scrubbed value stops at zero.
 pub fn hint_row_positive(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> bool {
     scrub_row(ui, label, |ui, scrub| {

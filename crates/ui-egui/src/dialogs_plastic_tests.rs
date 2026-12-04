@@ -277,3 +277,64 @@ fn optional_field_hints_have_messages() {
         assert_ne!(ja.label(hint), hint, "`{hint}` has a Japanese message");
     }
 }
+
+#[test]
+fn plastic_dimensions_show_units_after_tab() {
+    use crate::scenario::Harness;
+
+    let cases = [
+        ("plastic.lip", json!({"body":"Enclosure","face":[1,25,30],"width":"1","height":"2","side":"inside","type":"lip"}), "Height"),
+        (
+            "plastic.boss",
+            json!({"body":"Enclosure","position":[40,25,2],"direction":[0,0,1],"diameter":"6","height":"10","draft":"1","fillet":"0.25","ribs":"2"}),
+            "Height",
+        ),
+        (
+            "plastic.snap_fit",
+            json!({"body":"Enclosure","position":[60,25,2],"direction":[0,0,1],"hook":[1,0,0],"length":"12","thickness":"1.5",
+                "width":"5","catch_depth":"0.8","catch_length":"2"}),
+            "Length",
+        ),
+    ];
+    let type_value = |h: &mut Harness, field: &str, input: &str| {
+        h.step(&json!({"click":{"handle":format!("dialog:{field}")}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":input})).unwrap();
+    };
+    let tab = |h: &mut Harness| {
+        h.step(&json!({"key":"Tab"})).unwrap();
+        h.frames(3);
+    };
+    for (command, input, field) in cases {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":80,"width":50,"height":30,"body_name":"Enclosure"})).unwrap();
+        h.app.run("solid.shell", json!({"body":"Enclosure","faces":[[40,25,30]],"thickness":2})).unwrap();
+        h.call("ui.view", json!({"view":"iso"}));
+        h.call("ui.camera", json!({"target":[40,25,15],"distance":150}));
+        h.app.run(command, input).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        h.frames(3);
+        let read = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+            Kind::Plastic(Pl::Lip { height, .. } | Pl::Boss { height, .. }) => height.clone(),
+            Kind::Plastic(Pl::SnapFit { length, .. }) => length.clone(),
+            other => panic!("unexpected dialog for {command}: {other:?}"),
+        };
+        let edits: &[(&str, &str)] =
+            if command == "plastic.lip" { &[("3", "3 mm"), ("4 cm", "4 cm"), ("2 * 3", "2 * 3"), ("=2", "=2")] } else { &[("3", "3 mm")] };
+        for &(input, expected) in edits {
+            type_value(&mut h, field, input);
+            assert_eq!(read(&h), input, "{command}: typing leaves the text editable");
+            tab(&mut h);
+            assert_eq!(read(&h), expected, "{command}: text after leaving the field");
+        }
+        if command == "plastic.lip" {
+            h.app.session.doc_mut().units = "in".into();
+            h.frames(3);
+            type_value(&mut h, field, "0.1");
+            tab(&mut h);
+            assert_eq!(read(&h), "0.1 in", "{command}: typed lengths use the design unit");
+        }
+    }
+}
