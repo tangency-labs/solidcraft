@@ -2858,22 +2858,20 @@ mod tests {
         h.app.session.selection = vec![face];
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
+        // A face pick is sent as the face (#25469); the rebuild reads its edges.
         let p = parameters(&h);
-        let edges = p["edges"].as_array().unwrap();
-        assert!(!edges.is_empty(), "{p}");
-        for e in edges {
-            let (x, y) = (e[0].as_f64().unwrap(), e[1].as_f64().unwrap());
-            assert!(((x - 5.0).hypot(y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {e}");
-        }
-        // The edges the dialog's corners and bodies are read from leave them out too.
+        assert_eq!(p["faces"].as_array().map(Vec::len), Some(1), "{p}");
+        assert!(p.get("edges").is_none(), "{p}");
+        // The edges the dialog's corners and bodies are read from leave the round-met edges out.
         let items = h.app.dialog.as_ref().unwrap().items();
         let ids = super::super::fillet_edge_ids(&h.app.session, &items);
         let world = crate::open_meshing::session_world(&h.app.session);
-        assert_eq!(ids.len(), edges.len(), "{ids:?}");
+        assert!(!ids.is_empty(), "{ids:?}");
         for (body, i) in &ids {
             let mid = polyline_mid(&world.body(body).unwrap().mesh().edges[*i]);
             assert!(((mid.x - 5.0).hypot(mid.y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {mid:?}");
         }
+        // Fillet refuses a round's smooth joins, so this builds only if the rebuild leaves them out too.
         h.app.run("solid.fillet", p).unwrap();
     }
 
@@ -2894,10 +2892,17 @@ mod tests {
         h.app.session.selection = vec![face];
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
+        // A face pick is sent as the face (#25469); the dialog's edges for it keep the crease.
         let p = parameters(&h);
-        let edges = p["edges"].as_array().unwrap();
-        let crease = |e: &Value| (e[0].as_f64().unwrap() - 10.0).abs() < 1e-6 && (e[1].as_f64().unwrap() - 5.0).abs() < 1e-6;
-        assert!(edges.iter().any(crease), "the 1° crease at x = 10 left out: {p}");
+        assert_eq!(p["faces"].as_array().map(Vec::len), Some(1), "{p}");
+        let items = h.app.dialog.as_ref().unwrap().items();
+        let ids = super::super::fillet_edge_ids(&h.app.session, &items);
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let crease = ids.iter().any(|(body, i)| {
+            let mid = polyline_mid(&world.body(body).unwrap().mesh().edges[*i]);
+            (mid.x - 10.0).abs() < 1e-6 && (mid.y - 5.0).abs() < 1e-6
+        });
+        assert!(crease, "the 1° crease at x = 10 left out: {ids:?}");
     }
 
     fn parameters(h: &Harness) -> Value {
