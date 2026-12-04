@@ -3,6 +3,7 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+#[cfg_attr(feature = "mas", allow(dead_code))] // only the GitHub tests use it, and the store build leaves them out
 const API: &str = "https://api.github.com/repos/maker/gears/releases/latest";
 const ASSET: &str = "https://github.com/maker/gears/releases/download/v1.1.0/gears.zip";
 
@@ -18,6 +19,7 @@ fn package(id: &str, version: &str) -> Vec<u8> {
     package_with_repository(id, version, Some("maker/gears"))
 }
 
+#[cfg_attr(feature = "mas", allow(dead_code))] // only the GitHub tests use it, and the store build leaves them out
 fn package_without_repository(id: &str, version: &str) -> Vec<u8> {
     package_with_repository(id, version, None)
 }
@@ -111,6 +113,7 @@ fn page(h: &mut crate::scenario::Harness, size: egui::Vec2, evidence: Option<&st
     }
 }
 
+#[cfg_attr(feature = "mas", allow(dead_code))] // only the GitHub tests use it, and the store build leaves them out
 fn review_dialog(h: &mut crate::scenario::Harness, evidence: &str) -> String {
     let ctx = crate::fonts::test_context();
     let mut textures = std::collections::HashMap::new();

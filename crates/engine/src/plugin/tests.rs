@@ -6207,6 +6207,7 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
     fn release_metadata(archive: &[u8]) -> Value {
         use sha2::Digest;
         json!({
@@ -6217,6 +6218,7 @@ mod install_zip {
         })
     }
 
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
     fn stub_fetch(s: &mut Session, metadata: Value, archive: Vec<u8>) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
         stub_host(
             s,
@@ -6228,6 +6230,7 @@ mod install_zip {
     }
 
     /// Recorded answers: the release API at `api` says `metadata`, and the one asset is at `asset`.
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
     fn stub_host(
         s: &mut Session,
         api: &'static str,
