@@ -41,3 +41,10 @@ On each Vulkan backend, 129 native frames sweep incident angle at a fixed view; 
 - Each uncoated lobe matches a separately evaluated double-precision GGX scalar reference to less than `3e-7` relative L2 in this fixture. Both backends reject three wrong-finish controls.
 
 These are deliberately chosen bounded model presets, not measured optical constants for all real formulations; pigment, flakes and microstructure still require dedicated validation. See [the image and angular curves](gallery/polymer-finish-lobes.jpg), [the numeric report](../../tools/penumbra/evidence/polymer-native-controls.json), and [how to run it](../../tools/penumbra/README.md).
+
+
+## Integrated CAD material library
+
+A single new setup captures five material families across six finished bodies and leaves an extra body unassigned. It stores two unique embedded assets and an independent paint clearcoat. Both native backends reproduce beauty PNG and raw EXR exactly after reopening. The wood macro crops show orthogonal grain with equal observed dominant spacing (1.47 mm in the discrete crop), and the FDM layer pitch is recovered as 0.203 mm from the mixed scene. A duplicated wood direction and a missing PLA map both fail the image checker. Stale or duplicate CAD targets and an ignored wood-pigment override are refused; the command preserves source bytes, does not overwrite existing output, and does not deliver a failed batch.
+
+[Run the library](MATERIAL_LIBRARY.md) · [numeric and negative controls](../../tools/penumbra/evidence/material-library-native.json) · [native captures](gallery/five-finish-library.jpg).

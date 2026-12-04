@@ -27,6 +27,7 @@ The cards are made from archived actual renderer outputs or explicitly labeled e
 | ![Brushing with an embedded normal map](gallery/embedded-normal-map.jpg) | Raw native display output from a saved embedded map and independent 90-degree edit. |
 | ![FDM printed layers with an unmapped reference](gallery/fdm-native-scale.jpg) | Native Radeon: 0.20 mm along two orthogonal directions and 0.40 mm along one direction, all sourced from embedded CAD maps. |
 | ![Measured native polymer finish lobes](gallery/polymer-finish-lobes.jpg) | Original Radeon swatches and measured EXR curves for matte/satin plastic, rubber, and bare/clearcoated paint. |
+| ![Five material finishes in one assembly](gallery/five-finish-library.jpg) | The same portable CAD assembly contains polymer, print layers, rubber, coated paint and directional wood, with native macro crops. |
 
 ## Lights, color, optics and motion
 

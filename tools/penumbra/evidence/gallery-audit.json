@@ -1,5 +1,5 @@
 {
-  "cards": 23,
+  "cards": 24,
   "items": [
     {
       "file": "first-wavefront-prototypes.jpg",
@@ -128,6 +128,14 @@
         594
       ],
       "sha256": "99ad27deeecafb17f40523d4f564f65c784934b4e02a87011137723b3168216a"
+    },
+    {
+      "file": "five-finish-library.jpg",
+      "dimensions": [
+        792,
+        850
+      ],
+      "sha256": "2444fba711b06c860368806c458cf2237f39e3fd0f72beb8daebf4e660deb356"
     },
     {
       "file": "directional-glass-shadows.jpg",
