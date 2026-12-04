@@ -275,6 +275,7 @@ fn a_projection_saved_by_a_guessed_name_is_found_again_where_its_face_is_unchang
         assert!(warnings.iter().any(|w| w.contains("has a new name; it was found again at its saved point")), "{guessed}: {warnings:?}");
         assert!(!sketch.links[0].lost, "{guessed}");
         assert_eq!(sketch.curves, saved.curves, "{guessed}: the profile's curve ids stay unchanged");
+        assert_eq!(sketch.points.len(), saved.points.len(), "{guessed}");
         assert!(sketch.points.iter().zip(&saved.points).all(|(a, b)| a.id == b.id && a.pos.dist(b.pos) < 1e-9), "{guessed}");
     }
 
