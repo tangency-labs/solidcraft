@@ -5544,8 +5544,10 @@ impl SolveApp {
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
-        let _ = self.pointers.begin_frame(input, &raw.events);
-        self.raw_input_hook(raw);
+        let taps = self.pointers.begin_frame(input, &raw.events);
+        self.raw_input_hook_with_pen(raw, taps.pen_release);
+        self.viewport.pen_line_press = taps.pen_press;
+        self.viewport.pen_line_lost = taps.lost;
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
@@ -5553,11 +5555,15 @@ impl SolveApp {
     pub fn raw_input_hook_with_taps(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps) {
         pencil::filter(self, ctx, raw, &taps);
         self.raw_input_hook_with_pen(raw, taps.pen_release);
+        self.viewport.pen_line_press = taps.pen_press;
+        self.viewport.pen_line_lost = taps.lost;
     }
 
     /// Process a frame with a platform-identified pen-tip release in egui coordinates.
     pub fn raw_input_hook_with_pen(&mut self, raw: &mut egui::RawInput, pen_release: Option<egui::Pos2>) {
         self.pen_release = pen_release;
+        self.viewport.pen_line_press = None;
+        self.viewport.pen_line_lost = false;
         let later = self.control_click.remap(&mut raw.events);
         self.synthetic_input(raw);
         finite_input(raw);
