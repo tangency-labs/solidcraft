@@ -325,6 +325,10 @@ fn offset_refused(
         OffsetFailure::ShellFeatureOverhangsRound { at } => {
             OffsetRefusal::FeatureOverhangsOpening { at }
         }
+        OffsetFailure::ShellVoidsTouch { face, at } => OffsetRefusal::VoidsTouch {
+            face: face_index(index(EntityRef::Face(face))),
+            at,
+        },
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
             None => unnamed(&o),

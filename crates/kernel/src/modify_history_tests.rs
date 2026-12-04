@@ -805,6 +805,10 @@ mod smlib {
                 typed(Why::Collapses { distance: -2.0, radius: 1.5 }),
                 "a face's offset collapses onto a line or point, as the face curves with a radius of 1.5 mm",
             ),
+            (
+                typed(Why::VoidsTouch { face: Some(7), at: [0.0, 0.0, 23.0] }),
+                "the kernel refuses the offset: the wall is exactly half the radius of the dome of face 7: its inset ball, kept as a void of its own above that wall, would touch the main cavity at one point (0.0000, 0.0000, 23.0000)",
+            ),
         ];
         for (failure, why) in cases {
             let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
